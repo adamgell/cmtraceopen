@@ -1301,7 +1301,8 @@ loadGeneration: number;
   enumerateRemoteChannels: (machine: string) => Promise<void>;
   queryChannels: (channels: string[], maxEvents?: number) => Promise<void>;
   loadSelectedChannels: () => Promise<void>;
-  refreshLoadedChannels: () => Promise<void>;
+  /** A completed refresh returns its generation. Stop, refusal and supersession return null. */
+  refreshLoadedChannels: () => Promise<number | null>;
   startLiveTail: () => Promise<EvtxTailStatus[]>;
   stopLiveTail: () => Promise<void>;
   clearChannel: (channel: string, confirmed: boolean) => Promise<EvtxClearStatusResult>;
@@ -2230,15 +2231,15 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (unloaded.length === 0) return;
     await get().queryChannels(unloaded);
   },
-  refreshLoadedChannels: async (mode?: typeof preserveSourceOpenError): Promise<void> => {
+  refreshLoadedChannels: async (mode?: typeof preserveSourceOpenError): Promise<number | null> => {
     const state = get();
     if (pendingSourceOpenGeneration === state.loadGeneration) {
       refreshBeforeLoad();
-      return;
+      return null;
     }
-    if (state.sourceMode === "live" && isEventLogSourceClearing(state)) return;
+    if (state.sourceMode === "live" && isEventLogSourceClearing(state)) return null;
     const loaded = [...state.loadedChannels];
-    if (loaded.length === 0) return;
+    if (loaded.length === 0) return null;
     const requestId = beginRequest("liveQuery", (generation) => {
       if (pendingSourceOpenGeneration !== generation) {
         // Expansion failed and finished before the subscriber returned.
@@ -2246,14 +2247,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       }
       refreshBeforeLoad();
     });
-    if (requestId === null) return;
+    if (requestId === null) return null;
     const current = get();
     // A subscriber can start Clear while beginRequest publishes the tail reset.
     if (state.sourceMode === "live" && isEventLogSourceClearing(current)) {
       activeLiveQueryRequestId = null;
       refreshRequested = true;
       if (mode === preserveSourceOpenError) sourceOpenErrorGeneration = state.loadGeneration;
-      return;
+      return null;
     }
     const generation = state.loadGeneration + 1;
     const remoteMachine = state.remoteMachine;
@@ -2312,7 +2313,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
       }
     );
-    if (!isCurrentRequest(requestId)) return;
+    if (!isCurrentRequest(requestId)) return null;
     const recordsToMerge: EvtxRecord[] = [];
     const eventCounts = new Map<string, number>();
     const channelUsability = new Map<string, boolean>();
@@ -2322,12 +2323,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     let loadError: string | null = null;
 
     for (const { channel, result, error, stale, read } of results) {
-      if (stale || !isCurrentRequest(requestId)) return;
+      if (stale || !isCurrentRequest(requestId)) return null;
       const context = remoteMachine ? `${remoteMachine}/${channel}` : channel;
       try {
         if (!result) {
           await waitForStreamReconciliation(channel, requestId);
-          if (!isCurrentRequest(requestId)) return;
+          if (!isCurrentRequest(requestId)) return null;
           appendRecords(recordsToMerge, drainStreamedRecords(channel, requestId).records);
           acknowledgeStreamedRecords(channel, requestId);
           const message = error ?? "unknown error";
@@ -2341,7 +2342,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
 
         await waitForStreamReconciliation(channel, requestId);
-        if (!isCurrentRequest(requestId)) return;
+        if (!isCurrentRequest(requestId)) return null;
         const reconciliation = reconcileStreamedResult(
           channel,
           requestId,
@@ -2350,7 +2351,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           read,
           "automatic"
         );
-        if (!isCurrentRequest(requestId)) return;
+        if (!isCurrentRequest(requestId)) return null;
         const { checked, records } = reconciliation;
         appendRecords(recordsToMerge, records);
         for (const resultChannel of result.channels) {
@@ -2369,7 +2370,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         if (usable && read !== null) channelReads.set(channel, read);
         acknowledgeStreamedRecords(channel, requestId);
       } catch (processingError) {
-        if (!isCurrentRequest(requestId)) return;
+        if (!isCurrentRequest(requestId)) return null;
         appendRecords(recordsToMerge, drainStreamedRecords(channel, requestId).records);
         acknowledgeStreamedRecords(channel, requestId);
         const message =
@@ -2384,7 +2385,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     }
 
     const stopped = liveQueryStop && await liveQueryStop;
-    if (!isCurrentRequest(requestId)) return;
+    if (!isCurrentRequest(requestId)) return null;
     const cancelled = reportedDetails.some((gap) => gap.kind === "cancelled");
     if (!stopped && cancelled) discardQueuedRefresh();
     const finalState = get();
@@ -2425,6 +2426,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadingProgress: null,
     });
     if (isCurrentRequest(requestId) && refreshRequested) refreshBeforeLoad();
+    // Stop can arrive after successful native replies while their last batches settle.
+    return stopped || cancelled || !isCurrentRequest(requestId) ? null : generation;
   },
   startLiveTail: async () => {
     const state = get();
@@ -3042,14 +3045,17 @@ const COMPARISON_INPUTS: ReadonlyArray<keyof EvtxState> = [
   "filterEventIds",
   "filterSearch",
   "quickFilter",
-  "loadGeneration",
 ];
 /** Only a quick filter reads the clock a timestamp is printed in or the columns it scans. */
 const QUICK_FILTER_INPUTS: ReadonlyArray<keyof EvtxState> = ["timeZoneMode", "columnConfig"];
-useEvtxStore.subscribe((state, previous) => {
+export function comparisonInputsChanged(state: EvtxState, previous: EvtxState): boolean {
   const changed = (keys: ReadonlyArray<keyof EvtxState>) =>
     keys.some((key) => state[key] !== previous[key]);
-  if (changed(COMPARISON_INPUTS) || (state.quickFilter.query.trim() !== "" && changed(QUICK_FILTER_INPUTS))) {
+  return changed(COMPARISON_INPUTS) || (state.quickFilter.query.trim() !== "" && changed(QUICK_FILTER_INPUTS));
+}
+
+useEvtxStore.subscribe((state, previous) => {
+  if (state.loadGeneration !== previous.loadGeneration || comparisonInputsChanged(state, previous)) {
     cancelComparison();
     return;
   }
@@ -3106,7 +3112,7 @@ interface PendingStream {
   records: EvtxRecord[];
   numberedRecords: NumberedRecordIndex;
   producerlessRecords: Set<EvtxRecord>;
-  receivedRecordCount: number;
+  hasForeignRows: boolean;
   sequences: Set<number>;
   terminal?: { sequenceCount: number; totalRecords: number };
   terminalSynthetic: boolean;
@@ -3237,7 +3243,7 @@ function createPendingStream(channel: string, requestId: string): PendingStream 
     records: [],
     numberedRecords: new Map(),
     producerlessRecords: new Set<EvtxRecord>(),
-    receivedRecordCount: 0,
+    hasForeignRows: false,
     sequences: new Set<number>(),
     terminalSynthetic: false,
     consumerAcknowledged: false,
@@ -3247,6 +3253,11 @@ function createPendingStream(channel: string, requestId: string): PendingStream 
   };
   pendingBatches.set(streamKey(channel, requestId), pending);
   return pending;
+}
+
+function liveChannelRows(channel: string, records: EvtxRecord[]): EvtxRecord[] {
+  const matches = (row: EvtxRecord) => row?.channel === channel;
+  return records.every(matches) ? records : records.filter(matches);
 }
 
 function appendPendingStreamRecords(
@@ -3387,32 +3398,27 @@ function reconcileStreamedResult(
     checked.coverageGaps.push({ ...source, kind: "limitReached", reason });
   };
   const streamed = drainStreamedRecords(channel, requestId);
+  const pending = pendingFor(channel, requestId);
+  const replyRows = liveChannelRows(channel, result.records);
+  const hasForeignRows = pending?.hasForeignRows === true || replyRows.length !== result.records.length;
   const appended =
-    result.records.length === 0
+    replyRows.length === 0
       ? { records: streamed.records, droppedAgainstExisting: 0 }
-      : appendUniqueRecords(streamed.records, result.records, {
+      : appendUniqueRecords(streamed.records, replyRows, {
           deduplicateProducerless: true,
         });
   const records = appended.records;
   if (streamed.missingSequences.length > 0) {
     addReadLimit(`${streamed.missingSequences.length} batches of events were not received`);
   }
-  const pending = pendingFor(channel, requestId);
-  const expectedRaw =
-    checked.totalRecords ??
-    (pending?.terminal && pending.terminal.totalRecords > 0
-      ? pending.terminal.totalRecords
-      : null);
-  // The stream and invoke reply can carry the same logical record. The backend count reflects
-  // transport records, while the view owns the canonical identity set, so discount duplicates
-  // observed across those two transport legs before deciding that records are missing.
-  const duplicateRecordCount = appended.droppedAgainstExisting;
-  const expected =
-    expectedRaw === null
-      ? null
-      : Math.max(records.length, expectedRaw - duplicateRecordCount);
-  const recordShortfall = expected !== null && records.length < expected;
-  if (recordShortfall) {
+  // Neither transport leg can lower the number of rows the other says it sent.
+  const expectedRaw = Math.max(checked.totalRecords ?? 0, pending?.terminal?.totalRecords ?? 0);
+  // A logical row repeated across the batch and reply counts only once in the view.
+  const expected = expectedRaw - appended.droppedAgainstExisting;
+  const recordShortfall = records.length < expected;
+  if (hasForeignRows) {
+    addReadLimit("events from another channel were excluded from this read");
+  } else if (recordShortfall) {
     addReadLimit(`${expected - records.length} of ${expected} events did not reach the view`);
   }
   if (mode === "automatic" && read && read.limit !== "zero" && records.length >= AUTO_LOAD_MAX_EVENTS) {
@@ -3426,7 +3432,7 @@ function reconcileStreamedResult(
     result,
     records,
     missingSequences: streamed.missingSequences,
-    recordShortfall,
+    recordShortfall: recordShortfall || hasForeignRows,
     gaps: [...checked.errorMessages, ...checked.coverageGaps.map(formatCoverageGap)],
   };
 }
@@ -3448,9 +3454,11 @@ listen<{ channel: string; requestId: string; sequence: number; records: EvtxReco
     if (pending.consumerAcknowledged || pending.sequences.has(sequence)) return;
 
     pending.sequences.add(sequence);
-    pending.receivedRecordCount += records.length;
     if (records.length > 0) {
-      const appended = appendPendingStreamRecords(pending, records);
+      // Early publication and interrupted reads both consume the pending stream.
+      const matching = liveChannelRows(channel, records);
+      if (matching.length !== records.length) pending.hasForeignRows = true;
+      const appended = appendPendingStreamRecords(pending, matching);
 
       // Publish the first rows immediately, then double the visible prefix across the whole
       // request. A 400,000-record all-channel scan therefore causes O(log n) full-list merges
@@ -3739,6 +3747,36 @@ function incompleteCurrentPeriodDetail(
 }
 
 /**
+ * The criteria a comparison counts under, other than the time window: the view's own channel
+ * selection, levels, event IDs, search and quick filter, plus the columns and clock a quick filter
+ * reads. The comparison counts its previous period with these, and whoever counts its current
+ * period from the result (`countCurrentPeriod`) must count with the very same object, so the two
+ * sides cannot be taken under different criteria. Any change to one of them cancels the comparison.
+ */
+export function comparisonVisibility(
+  state: Pick<
+    EvtxState,
+    | "selectedChannels"
+    | "filterLevels"
+    | "filterEventIds"
+    | "filterSearch"
+    | "quickFilter"
+    | "columnConfig"
+    | "timeZoneMode"
+  >
+): ComparisonVisibility {
+  return {
+    selectedChannels: state.selectedChannels,
+    filterLevels: state.filterLevels,
+    filterEventIds: state.filterEventIds,
+    filterSearch: state.filterSearch,
+    quickFilter: state.quickFilter,
+    visibleColumns: state.columnConfig.order,
+    timeZoneMode: state.timeZoneMode,
+  };
+}
+
+/**
  * Compares the current time window with the period of the same length immediately before it.
  *
  * Files are compared from the records already loaded, when they cover the previous period.
@@ -3774,15 +3812,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     return;
   }
 
-  const visibility: ComparisonVisibility = {
-    selectedChannels: state.selectedChannels,
-    filterLevels: state.filterLevels,
-    filterEventIds: state.filterEventIds,
-    filterSearch: state.filterSearch,
-    quickFilter: state.quickFilter,
-    visibleColumns: state.columnConfig.order,
-    timeZoneMode: state.timeZoneMode,
-  };
+  const visibility = comparisonVisibility(state);
   if (state.sourceMode === "files") {
     publishFilesComparison({
       records: state.records,
@@ -3790,6 +3820,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
       anchorEpoch: nowEpoch,
       visibility,
       coverageDetails: state.coverageDetails,
+      coverageGaps: state.coverageGaps,
       sourceCoverage: state.sourceManifest?.coverage ?? [],
     });
     return;
@@ -3897,19 +3928,15 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
   // Tail gaps are not among these: the comparison never counts the tail's events, so what the tail
   // did or did not deliver does not bear on its completeness. The note below covers it.
 
-  // What the tail appends to the compared channels is on the grid and never counted, whatever its
-  // timestamp. The note says so without a number: the tail keeps appending after the result is on
-  // show, and a count taken here would drift from the rows then on the grid (a consumer states the
-  // number from `countCurrentPeriod`, over the same records as its counts). It is given when a
-  // compared channel already holds the tail's rows, which a later load keeps for the channels it
-  // does not read, or is being tailed now, so the rows that are about to arrive are announced too.
+  // Keep the exclusion policy in the comparison result. Charts count excluded rows
+  // from the displayed snapshot because the tail can append after this comparison starts.
   const comparedChannels = new Set(channels);
-  let tailTouchesCompared = state.tailRequestId !== null &&
+  let hasTailForComparedChannels = state.tailRequestId !== null &&
     channels.some((channel) => state.tailChannels.has(channel));
   const unplaced: EvtxRecord[] = [];
   for (const record of state.records) {
     if (!comparedChannels.has(record.channel)) continue;
-    if (isTailAppended(record)) tailTouchesCompared = true;
+    if (isTailAppended(record)) hasTailForComparedChannels = true;
     else if (isUnplaced(record)) unplaced.push(record);
   }
   if (unplaced.length > 0) {
@@ -3918,9 +3945,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
       reportedGaps.add(`${channel}: a visible event has no usable timestamp or level and could not be counted.`);
     }
   }
-  const notes = tailTouchesCompared
-    ? ["Events the live tail appends to the compared channels are not counted in the current period."]
-    : [];
+  const notes: string[] = [];
   // A collector's forwarded events arrive through subscriptions, in batches, after they were
   // written. The current period was read once; the previous period is read later and includes its
   // own late arrivals, so the current side can be low against it.
@@ -3936,6 +3961,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     anchorEpoch,
     remote: state.remoteMachine !== null,
     notes,
+    hasTailForComparedChannels,
     currentPeriodGaps: [[...missingStarts], [...possibleStarts], [...reportedGaps]],
     currentPeriodHoleChannels: [...currentPeriodHoleChannels],
     channels,

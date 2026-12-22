@@ -8,9 +8,12 @@ import {
   computePriorWindow,
   countCurrentPeriod,
   createAggregator,
+  currentPeriodOf,
   eventIdentityKey,
+  filesWindowAnchor,
   getComparisonState,
   isComparisonRequestId,
+  isComparisonStale,
   markTailAppended,
   comparedChannelsOfComparison,
   messageTextCriterionActive,
@@ -18,6 +21,7 @@ import {
   observeComparisonComplete,
   observeComparisonProgress,
   publishFilesComparison,
+  resolveFilesPrior,
   useComparisonStore,
   type ComparisonVisibility,
   type LiveComparisonSession,
@@ -1377,6 +1381,278 @@ describe("compareLoadedFiles", () => {
     });
   });
 
+  describe("rotated EVTX coverage", () => {
+    const prior = priorFor();
+    const firstEnd = prior.fromMs + 8 * HOUR;
+    const secondEnd = prior.fromMs + 16 * HOUR;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const archive = (end: number) =>
+      `host-a/Archive-System-${iso(end).replace(/[T:.]/g, "-").slice(0, -1)}.evtx`;
+    const span = (sourceLabel: string, start: number, end: number, computer = "HOST") =>
+      [start, end].map((timestampEpoch) =>
+        record({ sourceLabel, computer, timestampEpoch, timestamp: iso(timestampEpoch) })
+      );
+    const rotation = (middleStart = firstEnd, middleEnd = secondEnd, lastStart = secondEnd - HOUR, end = ANCHOR) => [
+      ...span(archive(firstEnd), prior.fromMs, firstEnd),
+      ...span(archive(middleEnd), middleStart, middleEnd),
+      ...span("host-a/System.evtx", lastStart, end),
+    ];
+
+    it("accepts three touching and overlapping files in any load order without false anchor gaps", () => {
+      const records = rotation().reverse();
+      expect(checkFilesCoverage(records, new Set(["System"]), prior).covered).toBe(true);
+      expect(compareLoadedFiles(input(records))).toMatchObject({
+        status: "complete", result: { counts: { total: 5 }, gaps: [], channelsWithGaps: [] },
+      });
+    });
+
+    it.each([
+      { period: "prior", at: prior.toMs },
+      { period: "current", at: prior.toMs + 1 },
+    ])("marks a copied $period event across overlapping rotations partial", ({ at }) => {
+      const base = "host-a/System.evtx";
+      const older = span(base + ".1", prior.fromMs, at);
+      const newer = span(base, at - HOUR, ANCHOR);
+      const event = older[1];
+      const sibling = record({ sourceLabel: base, timestampEpoch: at, timestamp: iso(at) });
+      const records = [...older, ...newer, sibling];
+      expect(compareLoadedFiles(input(records)).status).toBe("complete");
+
+      sibling.eventRecordId = event.eventRecordId;
+      const original = records.map((row) => ({ ...row }));
+      expect(compareLoadedFiles(input(records))).toMatchObject({
+        status: "partial",
+        result: { channelsWithGaps: ["System"], gaps: [expect.stringContaining("System")] },
+      });
+      expect(records).toEqual(original);
+    });
+
+    it.each([prior.fromMs - 1, ANCHOR + 1])("ignores rotation copies outside both periods at %i", (at) => {
+      const base = "host-a/System.evtx";
+      const event = record({ sourceLabel: base + ".1", timestampEpoch: at, timestamp: iso(at) });
+      const records = [
+        ...span(base + ".1", prior.fromMs, secondEnd),
+        ...span(base, firstEnd, ANCHOR),
+        event,
+        record({ sourceLabel: base, timestampEpoch: at, timestamp: iso(at), eventRecordId: event.eventRecordId }),
+      ];
+      expect(compareLoadedFiles(input(records))).toMatchObject({
+        status: "complete", result: { gaps: [], channelsWithGaps: [], counts: { total: 3 } },
+      });
+    });
+
+    it("joins adjacent numeric rotations within one archive member directory", () => {
+      const base = "capture.zip::logs/System.evtx";
+      expect(compareLoadedFiles(input([
+        ...span(base + ".002", prior.fromMs, firstEnd),
+        ...span(base + ".001", firstEnd + 1, secondEnd),
+        ...span(base, secondEnd + 1, ANCHOR),
+      ])).status).toBe("complete");
+    });
+
+    it("keeps a filtered System zero when a sibling archive text member was read empty", () => {
+      const base = "capture.zip::logs/System.evtx";
+      const records = [
+        ...span(base + ".001", prior.fromMs, firstEnd),
+        ...span(base, firstEnd + 1, ANCHOR),
+      ];
+      const outcome = compareLoadedFiles(input(records, {
+        visibility: visibility({
+          selectedChannels: new Set(["System"]),
+          quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" },
+        }),
+        coverageDetails: [
+          { source: "capture.zip::logs/app.log", kind: "empty", reason: "text member is empty" },
+        ],
+      }));
+      expect(outcome).toMatchObject({
+        status: "complete", result: { gaps: [], channelsWithGaps: [], counts: { total: 0 } },
+      });
+      if (outcome.status === "complete") expect(outcome.result.counts.channels.get("System")).toBe(0);
+    });
+
+    it("does not let a typed empty notice fill a rotation hole or establish a missing span", () => {
+      const options = {
+        visibility: visibility({
+          selectedChannels: new Set(["System"]),
+          quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" },
+        }),
+        coverageDetails: [{ source: "capture.zip::logs/app.log", kind: "empty" as const, reason: "text member is empty" }],
+      };
+      const partial = compareLoadedFiles(input(rotation(firstEnd + 2), options));
+      expect(partial.status).toBe("partial");
+      if (partial.status === "partial") {
+        expect(partial.result.gaps).toEqual([expect.stringContaining(iso(firstEnd + 1))]);
+        expect(partial.result.counts.channels.has("System")).toBe(false);
+      }
+      expect(compareLoadedFiles(input(span("host-a/System.evtx", firstEnd, ANCHOR), options)))
+        .toMatchObject({ status: "unavailable", reason: "priorPeriodNotSpanned" });
+      expect(compareLoadedFiles(input([], options)))
+        .toMatchObject({ status: "unavailable", reason: "noTimedRecords" });
+    });
+
+    it("names a one millisecond prior gap and refuses to invent a zero when the filter matches nothing", () => {
+      const criteria = visibility({ quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" } });
+      const outcome = compareLoadedFiles(input(rotation(firstEnd + 2), { visibility: criteria }));
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.counts.channels.has("System")).toBe(false);
+      expect(outcome.result.gaps).toHaveLength(1);
+      expect(outcome.result.gaps[0]).toContain("System");
+      expect(outcome.result.gaps[0]).toContain(iso(firstEnd + 1));
+    });
+
+    it("names an internal current-period hole even when the final file reaches the anchor", () => {
+      const left = ANCHOR - 6 * HOUR;
+      const right = ANCHOR - 5 * HOUR;
+      const outcome = compareLoadedFiles(input(rotation(firstEnd, left, right)));
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.gaps).toHaveLength(1);
+      expect(outcome.result.gaps[0]).toContain(iso(left + 1));
+      expect(outcome.result.gaps[0]).toContain(iso(right - 1));
+    });
+
+    it("reports only the final shortfall when the rotation ends before the anchor", () => {
+      const outcome = compareLoadedFiles(input(rotation(firstEnd, secondEnd, secondEnd - HOUR, ANCHOR - 2 * HOUR)));
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      expect(outcome.result.channelsWithGaps).toEqual(["System"]);
+      expect(outcome.result.gaps).toHaveLength(1);
+      expect(outcome.result.gaps[0]).toContain("the last 2 h of the current period");
+    });
+
+    it.each([
+      ["host-b/System.evtx", "HOST"],
+      ["host-a/other.evtx", "HOST"],
+      ["host-a/System.evtx", "OTHER"],
+      ["host-a/System.evtx", "Unknown"],
+      ["host-a/System.evtx", ""],
+    ])("does not pool independent sources for %s on %s", (path, computer) => {
+      const records = [
+        ...span("host-a/System.evtx.1", prior.fromMs, firstEnd),
+        ...span(path, firstEnd, ANCHOR, computer),
+      ];
+      expect(compareLoadedFiles(input(records)).status).toBe("unavailable");
+    });
+
+    it.each([false, true])("keeps unmarked files separate with a numbered sibling present %s", (numbered) => {
+      const records = [
+        ...span("host-a/x.EVTX", prior.fromMs, firstEnd),
+        ...span("host-a/x.evtx", firstEnd, ANCHOR),
+        ...(numbered ? span("host-a/x.evtx.1", prior.fromMs, firstEnd) : []),
+      ];
+      expect(compareLoadedFiles(input(records)).status).toBe("unavailable");
+    });
+
+    it.each([
+      ["host-a/Archive-System-2026-99-08-20-00-00-000.evtx", "host-a/System.evtx"],
+      ["host-a/Archive-System-2026-02-30-20-00-00.evtx", "host-a/System.evtx"],
+      ["a.zip::logs/System.evtx.1", "b.zip::logs/System.evtx"],
+    ])("does not use %s to complete %s", (first, last) => {
+      const records = [...span(first, prior.fromMs, firstEnd), ...span(last, firstEnd, ANCHOR)];
+      expect(compareLoadedFiles(input(records)).status).toBe("unavailable");
+    });
+
+    it.each([
+      ["", "HOST"], ["  ", "HOST"], [" UnKnOwN ", "HOST"],
+      ["System", ""], ["System", "  "], ["System", " UnKnOwN "],
+    ])("requires a known channel %j and computer %j on both numeric fragments", (channel, computer) => {
+      const records = [
+        ...span("host-a/System.evtx.2", prior.fromMs, firstEnd, computer),
+        ...span("host-a/System.evtx.1", firstEnd, ANCHOR, computer),
+      ].map((row) => ({ ...row, channel }));
+      expect(checkFilesCoverage(records, new Set([channel]), prior)).toMatchObject({
+        covered: false, reason: "priorPeriodNotSpanned",
+      });
+    });
+
+    it("refuses a prior period entirely between two disconnected rotations", () => {
+      const records = [
+        ...span("host-a/System.evtx.1", prior.fromMs - HOUR, prior.fromMs - 1),
+        ...span("host-a/System.evtx", prior.toMs + 1, ANCHOR),
+      ];
+      expect(compareLoadedFiles(input(records))).toMatchObject({
+        status: "unavailable", reason: "priorPeriodNotSpanned",
+      });
+    });
+
+    it("names both computers when neither covers the same export", () => {
+      const outcome = compareLoadedFiles(input([
+        ...span("System.evtx", prior.fromMs, firstEnd, "HOST-A"),
+        ...span("System.evtx", firstEnd, ANCHOR, "HOST-B"),
+      ]));
+      expect(outcome.status).toBe("unavailable");
+      if (outcome.status !== "unavailable") return;
+      expect(outcome.detail).toMatch(/System\.evtx \(System\) on host-a/i);
+      expect(outcome.detail).toMatch(/System\.evtx \(System\) on host-b/i);
+    });
+
+    it("distinguishes rotation overflow from shortfall overflow at the five-line cap", () => {
+      const records = Array.from({ length: 6 }, (_, i) => `HOST-${i}`).flatMap((host) => [
+        ...span("System.evtx.1", prior.fromMs, firstEnd, host),
+        ...span("System.evtx", firstEnd + 2, ANCHOR - HOUR, host),
+      ]);
+      const outcome = compareLoadedFiles(input(records));
+      expect(outcome.status).toBe("partial");
+      if (outcome.status !== "partial") return;
+      const { gaps } = outcome.result;
+      expect(gaps).toHaveLength(12);
+      expect(gaps.filter((line) => line.includes("has a rotation gap"))).toHaveLength(5);
+      expect(gaps.filter((line) => line.includes("has no events after"))).toHaveLength(5);
+      expect(gaps[5]).toBe("and 1 more rotation gap not shown.");
+      expect(gaps[11]).toBe("and 1 more not shown.");
+    });
+
+    it("distinguishes equal shortfalls from a third computer with complete coverage", () => {
+      const records = [
+        ...span("System.evtx", prior.fromMs, ANCHOR, "HOST-A"),
+        ...span("System.evtx", prior.fromMs, ANCHOR - HOUR, "HOST-C"),
+        ...span("System.evtx", prior.fromMs, ANCHOR - HOUR, "HOST-B"),
+      ];
+      for (const order of [records, [...records].reverse()]) {
+        expect(compareLoadedFiles(input(order))).toMatchObject({
+          status: "partial",
+          result: { gaps: [expect.stringMatching(/on host-b has no events/i), expect.stringMatching(/on host-c has no events/i)] },
+        });
+      }
+    });
+
+    it.each(["", " UnKnOwN "])("identifies a short capture with missing computer %j", (computer) => {
+      const outcome = compareLoadedFiles(input([
+        ...span("System.evtx", prior.fromMs, ANCHOR, "HOST-A"),
+        ...span("System.evtx", prior.fromMs, ANCHOR - HOUR, computer),
+      ]));
+      expect(outcome).toMatchObject({
+        status: "partial",
+        result: { gaps: [expect.stringMatching(/System\.evtx \(System\) on (unknown|unnamed) computer has no events/i)] },
+      });
+    });
+
+    it("identifies a rotation hole even when only one host has the later member", () => {
+      const outcome = compareLoadedFiles(input([
+        ...span("System.evtx.1", prior.fromMs, firstEnd, "HOST-A"),
+        ...span("System.evtx", firstEnd + 2, ANCHOR, " host-a "),
+        ...span("System.evtx.1", prior.fromMs, ANCHOR, "HOST-B"),
+      ]));
+      expect(outcome).toMatchObject({
+        status: "partial", result: { gaps: [expect.stringMatching(/System\.evtx \(System\) on host-a has a rotation gap/i)] },
+      });
+    });
+
+    it("keeps a single computer's ordinary label across case and whitespace variants", () => {
+      const outcome = compareLoadedFiles(input([
+        ...span("System.evtx.1", prior.fromMs, firstEnd, "HOST-A"),
+        ...span("System.evtx", firstEnd + 2, ANCHOR, " host-a "),
+      ]));
+      expect(outcome).toMatchObject({
+        status: "partial", result: { gaps: [expect.stringContaining("System.evtx (System) has a rotation gap")] },
+      });
+    });
+  });
+
   it("aggregates only the previous period and reports it complete", () => {
     const prior = priorFor();
     const inCurrent = record({ timestampEpoch: prior.toMs + 1, level: "Critical" });
@@ -2021,6 +2297,7 @@ describe("a live comparison", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
+      hasTailForComparedChannels: false,
       currentPeriodHoleChannels: [],
       currentPeriodGaps: [],
       channels,
@@ -2340,7 +2617,8 @@ describe("a live comparison", () => {
   it("carries the caller's notes after the remote one, without calling any of them a gap", () => {
     const session = begin({
       remote: true,
-      notes: ["2 events the live tail appended to the compared channels are not counted in the current period."],
+      hasTailForComparedChannels: true,
+      notes: ["ForwardedEvents may receive late deliveries."],
     });
     deliver(session, "System", systemEvents(1));
     deliver(session, "Application", []);
@@ -2349,8 +2627,9 @@ describe("a live comparison", () => {
     if (outcome.status === "complete") {
       expect(outcome.result.notes).toEqual([
         "Periods are computed on this computer's clock",
-        "2 events the live tail appended to the compared channels are not counted in the current period.",
+        "ForwardedEvents may receive late deliveries.",
       ]);
+      expect(outcome.result.hasTailForComparedChannels).toBe(true);
       expect(outcome.result.gaps).toEqual([]);
     }
   });
@@ -2572,6 +2851,7 @@ describe("a live comparison", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
+      hasTailForComparedChannels: false,
       currentPeriodHoleChannels: [],
       currentPeriodGaps: [],
       channels: ["System"],
@@ -2873,6 +3153,7 @@ describe("a live comparison", () => {
         anchorEpoch: ANCHOR,
         remote: false,
         notes: [],
+        hasTailForComparedChannels: false,
         currentPeriodHoleChannels: [],
         currentPeriodGaps: [],
         channels,
@@ -2891,6 +3172,7 @@ describe("a live comparison", () => {
         anchorEpoch: ANCHOR,
         remote: false,
         notes: [],
+        hasTailForComparedChannels: false,
         currentPeriodHoleChannels: [],
         currentPeriodGaps: [],
         channels: [],
@@ -2955,6 +3237,7 @@ describe("publishing a files comparison", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
+      hasTailForComparedChannels: false,
       currentPeriodHoleChannels: [],
       currentPeriodGaps: [],
       channels: ["System"],
@@ -2971,5 +3254,191 @@ describe("publishing a files comparison", () => {
       sourceCoverage: [],
     });
     expect(cancelQuery).toHaveBeenCalledWith(session?.requestId);
+  });
+});
+
+describe("resolveFilesPrior", () => {
+  const selected = new Set(["System", "Application"]);
+  const prior = priorFor();
+  const spans = [
+    record({ timestampEpoch: prior.fromMs, channel: "System" }),
+    record({ timestampEpoch: prior.toMs, channel: "System" }),
+    record({ timestampEpoch: ANCHOR, channel: "System" }),
+  ];
+
+  it("returns the previous period and the captures when the loaded files cover it", () => {
+    const resolved = resolveFilesPrior(spans, selected, "24h", ANCHOR);
+    expect(resolved).toMatchObject({ status: "available", prior });
+    expect(resolved.status === "available" && resolved.captures.map((c) => c.channel)).toEqual([
+      "System",
+    ]);
+  });
+
+  it("says why it is unavailable in the words the comparison itself uses", () => {
+    expect(resolveFilesPrior(spans, selected, "all", ANCHOR)).toEqual({
+      status: "unavailable",
+      reason: "allTime",
+      detail: "All time has no previous period.",
+    });
+    // The spec's sentence comes first, as written, then the capture it is about and the one action.
+    expect(resolveFilesPrior([record({ timestampEpoch: ANCHOR })], selected, "24h", ANCHOR)).toEqual({
+      status: "unavailable",
+      reason: "priorPeriodNotSpanned",
+      detail: `${NOT_COVERED} System.evtx (System) does not span it. ${NONE}`,
+    });
+    expect(resolveFilesPrior([], selected, "24h", ANCHOR)).toEqual({
+      status: "unavailable",
+      reason: "noTimedRecords",
+      detail: "No entries are loaded for the selected channels.",
+    });
+  });
+
+  // A control that is disabled for a reason the comparison would not give, or enabled when the
+  // comparison would refuse, is a false statement. The two answer from one definition, and this
+  // pins it over every kind of input the comparison distinguishes.
+  it.each([
+    ["covered", spans, "24h" as const, ANCHOR],
+    ["covered but with an unplaced event", [...spans, record({ timestampEpoch: null })], "24h" as const, ANCHOR],
+    ["all time", spans, "all" as const, ANCHOR],
+    ["not spanned", [record({ timestampEpoch: ANCHOR })], "24h" as const, ANCHOR],
+    ["nothing loaded", [], "24h" as const, ANCHOR],
+    ["only unplaced events", [record({ timestampEpoch: null })], "24h" as const, ANCHOR],
+    ["an unusable anchor", spans, "24h" as const, Number.NaN],
+    ["another channel only", [record({ timestampEpoch: prior.fromMs, channel: "Setup" })], "24h" as const, ANCHOR],
+  ])("agrees with compareLoadedFiles on %s", (_name, records, window, anchorEpoch) => {
+    const resolved = resolveFilesPrior(records, selected, window, anchorEpoch);
+    const outcome = compareLoadedFiles({
+      records,
+      window,
+      anchorEpoch,
+      visibility: visibility({ selectedChannels: selected }),
+      coverageDetails: [],
+      sourceCoverage: [],
+    });
+    if (outcome.status === "unavailable") {
+      expect(resolved).toEqual({
+        status: "unavailable",
+        reason: outcome.reason,
+        detail: outcome.detail,
+      });
+    } else {
+      expect(resolved.status).toBe("available");
+    }
+  });
+});
+
+describe("currentPeriodOf", () => {
+  it.each(["1h", "24h", "7d", "30d"] as const)(
+    "is the %s ending at the anchor, meeting the previous period without overlap or gap",
+    (window) => {
+      const p = priorFor(window);
+      const current = currentPeriodOf(p);
+      expect(current).toEqual({ fromMs: ANCHOR - EVTX_TIME_WINDOW_MS[window], toMs: ANCHOR });
+      expect(current.toMs - current.fromMs).toBe(p.lengthMs);
+      // The previous period ends one millisecond before this one starts, so an instant is in one.
+      expect(p.toMs + 1).toBe(current.fromMs);
+    },
+  );
+
+  it("is what the current side is counted over", () => {
+    const p = priorFor("24h");
+    const { fromMs, toMs } = currentPeriodOf(p);
+    const records = [fromMs - 1, fromMs, toMs, toMs + 1].map((timestampEpoch) =>
+      record({ timestampEpoch }),
+    );
+    expect(countCurrentPeriod(records, basisOf(p), visibility()).counts.total).toBe(2);
+  });
+});
+
+describe("isComparisonStale", () => {
+  const windows = ["1h", "24h", "7d", "30d"] as const;
+
+  it.each(windows)("is not stale at the anchor or up to 1% of a %s window either side of it", (window) => {
+    const length = EVTX_TIME_WINDOW_MS[window];
+    const p = priorFor(window);
+    expect(isComparisonStale(p, ANCHOR)).toBe(false);
+    expect(isComparisonStale(p, ANCHOR + length / 100)).toBe(false);
+    expect(isComparisonStale(p, ANCHOR - length / 100)).toBe(false);
+  });
+
+  it.each(windows)("is stale one millisecond beyond 1% of a %s window, later or earlier", (window) => {
+    const length = EVTX_TIME_WINDOW_MS[window];
+    const p = priorFor(window);
+    expect(isComparisonStale(p, ANCHOR + length / 100 + 1)).toBe(true);
+    expect(isComparisonStale(p, ANCHOR - length / 100 - 1)).toBe(true);
+  });
+
+  it("cannot be shown to be current when the instant it is compared with is not a usable date", () => {
+    const p = priorFor("24h");
+    for (const unusable of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(isComparisonStale(p, unusable)).toBe(true);
+    }
+  });
+
+  // A late reply creates uncertainty. A late issue time is always a definite coverage gap.
+  it.each(windows)("uses the possible start-gap tolerance for a %s window", (window) => {
+    const length = EVTX_TIME_WINDOW_MS[window];
+    const p = priorFor(window);
+    for (const offset of [length / 100 - 1, length / 100, length / 100 + 1]) {
+      const silent =
+        channelStartGap(
+          "System",
+          { issuedEpoch: ANCHOR, repliedEpoch: ANCHOR + offset },
+          ANCHOR,
+          length
+        ) === null;
+      expect(isComparisonStale(p, ANCHOR + offset)).toBe(!silent);
+    }
+  });
+});
+
+describe("filesWindowAnchor", () => {
+  const CLOCK = ANCHOR + 400 * DAY;
+
+  it("is the latest usable timestamp across all the loaded records", () => {
+    const records = [
+      record({ timestampEpoch: ANCHOR - 3 * HOUR, channel: "System" }),
+      record({ timestampEpoch: ANCHOR, channel: "Application" }),
+      record({ timestampEpoch: ANCHOR - HOUR, channel: "System" }),
+    ];
+    expect(filesWindowAnchor(records, CLOCK)).toBe(ANCHOR);
+  });
+
+  it("does not depend on which channels are selected, so toggling a channel never moves the window", () => {
+    // The function takes the records alone: there is no selection for it to read.
+    expect(filesWindowAnchor.length).toBe(2);
+  });
+
+  it("reads a record that has no usable timestamp as no evidence of when the capture ended", () => {
+    const records = [
+      record({ timestampEpoch: ANCHOR - HOUR }),
+      record({ timestampEpoch: null }),
+      record({ timestampEpoch: Number.NaN }),
+      record({ timestampEpoch: Number.POSITIVE_INFINITY }),
+      record({ timestampEpoch: -5 }),
+    ];
+    expect(filesWindowAnchor(records, CLOCK)).toBe(ANCHOR - HOUR);
+  });
+
+  it("falls back to the clock when nothing is loaded or nothing can be placed", () => {
+    expect(filesWindowAnchor([], CLOCK)).toBe(CLOCK);
+    expect(filesWindowAnchor([record({ timestampEpoch: null })], CLOCK)).toBe(CLOCK);
+  });
+
+  it("preserves Unix epoch zero and dates before it as valid capture ends", () => {
+    expect(filesWindowAnchor([record({ timestampEpoch: 0 })], CLOCK)).toBe(0);
+    expect(filesWindowAnchor([record({ timestampEpoch: -5 })], CLOCK)).toBe(-5);
+  });
+
+  it("counts an archived text-log line, which is among the loaded records", () => {
+    const records = [
+      record({ timestampEpoch: ANCHOR - 2 * HOUR }),
+      textLogLine({ timestampEpoch: ANCHOR - HOUR }),
+    ];
+    expect(filesWindowAnchor(records, CLOCK)).toBe(ANCHOR - HOUR);
+  });
+
+  it("does not look at the clock when the records give an answer", () => {
+    expect(filesWindowAnchor([record({ timestampEpoch: ANCHOR })], 1)).toBe(ANCHOR);
   });
 });
