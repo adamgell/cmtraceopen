@@ -2361,24 +2361,25 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         })),
         loadedChannels,
         coverageGaps: mergeCoverageGaps(
+          reportedGaps,
           state.coverageGaps.filter(
             (gap) =>
               !processedChannelNames.some((channel) =>
                 coverageBelongsToChannel(gap, channel, remoteMachine)
               )
-          ),
-          reportedGaps
+          )
         ),
-        coverageDetails: mergeStructuredCoverageGaps(
-          state.coverageDetails.filter(
+        // The channel pane shows three distinct reasons. Give this attempt priority over retained history.
+        coverageDetails: mergeStructuredCoverageGaps([], [
+          ...reportedDetails,
+          ...state.coverageDetails.filter(
             (detail) => isTailDeliveryLoss(detail)
               ? keepTailCoverage(detail)
               : !processedChannelNames.some((channel) =>
                   coverageDetailBelongsToChannel(detail, channel, remoteMachine)
                 )
           ),
-          reportedDetails
-        ),
+        ]),
         tailCoverageGaps: state.tailCoverageGaps.filter(keepTailCoverage),
         ...settledCriteria(filterSnapshot, state.sourceMode === "live"),
         isLoading: false,

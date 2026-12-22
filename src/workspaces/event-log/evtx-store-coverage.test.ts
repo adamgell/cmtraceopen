@@ -323,6 +323,98 @@ describe("coverage gaps through the store", () => {
     },
   );
 
+  it.each([
+    ["resolved", false], ["resolved", true],
+    ["rejected", false], ["rejected", true],
+  ] as const)(
+    "shows the latest %s failure once after repeated denials with retained rows (repeated reason: %s)",
+    async (outcome, repeated) => {
+      const { buildChannelPaneModel } = await import("./evtx-channel-stats");
+      const channel = "Security";
+      useEvtxStore.setState({
+        sourceMode: "live",
+        selectedChannels: new Set([channel]),
+        channels: [{ name: channel, eventCount: 1, sourceType: "live" }],
+        records: [streamedRecord(channel, 1)],
+      });
+      const deny = (reason: string) => invoke.mockResolvedValueOnce({
+        ...result(channel, []),
+        parseErrors: 1,
+        coverageGaps: [{ source: channel, kind: "accessDenied", reason, unreadChannel: channel }],
+      });
+      const latest = outcome === "resolved" ? "Current denial" : "not read (bridge disconnected)";
+      for (const reason of ["Earlier denial A", "Earlier denial B", "Earlier denial C"]) {
+        deny(reason);
+        await useEvtxStore.getState().queryChannels([channel]);
+      }
+      if (repeated) {
+        if (outcome === "resolved") deny(latest);
+        else invoke.mockRejectedValueOnce(new Error("bridge disconnected"));
+        await useEvtxStore.getState().queryChannels([channel]);
+        deny("Intervening reason");
+        await useEvtxStore.getState().queryChannels([channel]);
+      }
+      if (outcome === "resolved") deny(latest);
+      else invoke.mockRejectedValueOnce(new Error("bridge disconnected"));
+      await useEvtxStore.getState().queryChannels([channel]);
+
+      const state = useEvtxStore.getState();
+      expect(state.coverageDetails.map((gap) => gap.reason)).toEqual(
+        expect.arrayContaining(["Earlier denial A", "Earlier denial B", "Earlier denial C"]),
+      );
+      expect(state.coverageDetails.filter((gap) => gap.unreadChannel === channel).map((gap) => gap.reason))
+        .toEqual(outcome === "resolved" ? [latest] : []);
+      const row = buildChannelPaneModel({
+        ...state, nowMs: 2_000, timeWindow: "all", manifestCoverage: [],
+        legacyCoverage: state.coverageGaps, tailCoverage: [], isSwitchedOff: () => false,
+      }).rows.get(channel);
+      expect(row).toMatchObject({ state: "partial", stats: { total: 1 } });
+      expect(row?.reasons.filter((reason) => reason === latest)).toEqual([latest]);
+    },
+  );
+
+  it.each([null, "lab-host"])(
+    "shows the current string-only failure for the exact retained channel on %s",
+    async (remoteMachine) => {
+      const { buildChannelPaneModel } = await import("./evtx-channel-stats");
+      const channel = "Security";
+      const sibling = "SecurityExtended";
+      const source = remoteMachine ? `${remoteMachine}/${channel}` : channel;
+      const other = remoteMachine ? `${remoteMachine}/${sibling}` : sibling;
+      const earlier = ["Earlier denial A", "Earlier denial B", "Earlier denial C"];
+      useEvtxStore.setState({
+        sourceMode: "live", remoteMachine, selectedChannels: new Set([channel, sibling]),
+        channels: [channel, sibling].map((name) => ({ name, eventCount: 1, sourceType: "live" as const })),
+        records: [streamedRecord(channel, 1)],
+        coverageDetails: earlier.map((reason) => ({
+          source, kind: "accessDenied" as const, reason,
+          ...(remoteMachine ? { remoteMachine } : {}),
+        })),
+        coverageGaps: earlier.map((reason) => `${source}: ${reason}`),
+      });
+      const elsewhere = "another-host/Security: Different host";
+      invoke.mockResolvedValueOnce(result(channel, [
+        `${other}: Sibling failure`, elsewhere, `${source}: Current failure`,
+      ]));
+      await useEvtxStore.getState().queryChannels([channel]);
+
+      const state = useEvtxStore.getState();
+      expect(state.coverageDetails.filter((gap) => gap.kind === "accessDenied").map((gap) => gap.reason))
+        .toEqual(earlier);
+      expect(state.coverageDetails.some((gap) => gap.unreadChannel !== undefined)).toBe(false);
+      const pane = buildChannelPaneModel({
+        ...state, nowMs: 2_000, timeWindow: "all", manifestCoverage: [],
+        legacyCoverage: state.coverageGaps, tailCoverage: [], isSwitchedOff: () => false,
+      });
+      expect(pane.unattributed.reasons).toContain(elsewhere);
+      expect(pane.rows.get(sibling)).toMatchObject({ state: "notRead", reasons: ["Sibling failure"] });
+      const row = pane.rows.get(channel);
+      expect(row).toMatchObject({ state: "partial", stats: { total: 1 } });
+      expect(row?.reasons).not.toContain("Sibling failure");
+      expect(row?.reasons).not.toContain("Different host");
+      expect(row?.reasons.filter((reason) => reason === "Current failure")).toEqual(["Current failure"]);
+    },
+  );
   it("clears a failed channel gap after a clean retry", async () => {
     invoke.mockRejectedValueOnce(new Error("access denied"));
     await useEvtxStore.getState().queryChannels(["Application"]);
