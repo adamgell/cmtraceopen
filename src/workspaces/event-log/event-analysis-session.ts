@@ -268,6 +268,43 @@ function boundedNullableAnalysisText(value: string | null): string | null {
     : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
 }
 
+function normalizedEnrollmentId(value: string): string | undefined {
+  const match = /^\p{White_Space}*(\{?)([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})(\}?)\p{White_Space}*$/u.exec(value);
+  if (!match || match[1].length !== match[3].length) return undefined;
+  const guid = match[2].toLowerCase();
+  return guid === "00000000-0000-0000-0000-000000000000" ? undefined : guid;
+}
+
+// A projected peer can challenge uniqueness only when the original XML confirms the field.
+function projectedEnrollmentHint(record: EvtxRecord): EvtxRecord["eventData"] {
+  if (record.originKind === "log") return [];
+  let candidate: string | undefined;
+  for (const { name, value } of record.eventData) {
+    if (!/^EnrollmentId$/i.test(name)) continue;
+    const id = normalizedEnrollmentId(value);
+    if (!id || (candidate !== undefined && candidate !== id)) return [];
+    candidate = id;
+  }
+  if (!candidate || !record.rawXml) return [];
+
+  const xml = new DOMParser().parseFromString(record.rawXml, "application/xml");
+  if (xml.doctype !== null) return [];
+  const root = xml.documentElement;
+  if (root.localName !== "Event" || xml.getElementsByTagNameNS("*", "parsererror").length) return [];
+  let confirmed = false;
+  for (const section of root.children) {
+    if (section.localName !== "EventData") continue;
+    for (const field of section.children) {
+      if (field.localName !== "Data") continue;
+      const name = Array.from(field.attributes).find((attr) => attr.localName === "Name");
+      if (!name || !/^EnrollmentId$/i.test(name.value)) continue;
+      if (field.childElementCount || normalizedEnrollmentId(field.textContent ?? "") !== candidate) return [];
+      confirmed = true;
+    }
+  }
+  return confirmed ? [{ name: "EnrollmentId", value: candidate }] : [];
+}
+
 function projectRecordForAnalysis(record: EvtxRecord): EvtxRecord {
   return {
     id: record.id,
@@ -299,7 +336,7 @@ function projectRecordForAnalysis(record: EvtxRecord): EvtxRecord {
       record.message,
       EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT,
     ),
-    eventData: [],
+    eventData: projectedEnrollmentHint(record),
     rawXml: "",
     sourceLabel: boundUtf8WithDigest(
       record.sourceLabel,

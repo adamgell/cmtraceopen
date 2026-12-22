@@ -2,6 +2,55 @@ use super::*;
 use cmtraceopen_parser::unified_timeline::origin_id;
 
 #[test]
+fn enrollment_id_requires_matching_direct_event_data() {
+    use crate::event_log::event_node::{extract_event_data, parse_event_xml};
+    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength;
+
+    let guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let event = |number: u64, body: String| {
+        let mut row = record(1_000, guid, EvtxLevel::Information);
+        row.event_record_id = number;
+        row.raw_xml = format!("<Event>{body}</Event>");
+        row.event_data = extract_event_data(&parse_event_xml(&row.raw_xml).unwrap()).fields;
+        row
+    };
+    let data = format!(r#"<Data Name="EnrollmentId">{guid}</Data>"#);
+    let first = event(1, format!("<EventData>{data}</EventData>"));
+    let mut second = event(
+        2,
+        format!(
+            r#"<EventData><Data Name="EnrollmentID">{{{}}}</Data></EventData>"#,
+            guid.to_ascii_uppercase()
+        ),
+    );
+    second.computer = "testhost-01.".into();
+    let timeline = build(&[], &[first.clone(), second.clone()]);
+    assert_eq!(timeline.edges.len(), 1);
+    let edge = &timeline.edges[0];
+    assert_eq!(
+        serde_json::to_value(&edge.key.kind).unwrap(),
+        "enrollmentId"
+    );
+    assert_eq!(edge.strength, TimelineCorrelationStrength::Exact);
+
+    for body in [
+        format!("<UserData><Wrapper><EnrollmentId>{guid}</EnrollmentId></Wrapper></UserData>"),
+        format!("<UserData>{data}</UserData>"),
+        format!("<EventData><EnrollmentId>{guid}</EnrollmentId></EventData>"),
+        format!("<EventData><Wrapper>{data}</Wrapper></EventData>"),
+        format!(r#"<EventData><Data Name="Enrollment-Id">{guid}</Data></EventData>"#),
+        format!(
+            r#"<EventData>{data}<Data Name="EnrollmentId">11111111-2222-3333-4444-555555555555</Data></EventData>"#
+        ),
+    ] {
+        let other = event(2, body);
+        assert!(build(&[], &[first.clone(), other]).edges.is_empty());
+    }
+    second.event_data[0].value = "11111111-2222-3333-4444-555555555555".into();
+    assert!(build(&[], &[first, second]).edges.is_empty());
+}
+
+#[test]
 fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
     let undated = record(None, "undated", EvtxLevel::Information);
     let mut epoch = undated.clone();

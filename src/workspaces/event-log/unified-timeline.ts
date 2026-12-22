@@ -81,6 +81,7 @@ export type TimelineOrigin =
       relatedActivityId?: string | null;
       sessionId?: string | null;
       deviceId?: string | null;
+      enrollmentId?: string | null;
       userId?: string | null;
       processStartTime?: string | null;
       identityConflicts?: string[];
@@ -124,6 +125,7 @@ export type TimelineCorrelationKeyKind =
   | "processStart"
   | "sessionId"
   | "deviceId"
+  | "enrollmentId"
   | "userId"
   | "secondary";
 
@@ -235,6 +237,7 @@ const TIMELINE_KEY_KINDS = [
   "processStart",
   "sessionId",
   "deviceId",
+  "enrollmentId",
   "userId",
   "secondary",
 ] as const;
@@ -286,6 +289,7 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
   );
   const sessionId = timelineOptionalNullableString(origin, "sessionId", path);
   const deviceId = timelineOptionalNullableString(origin, "deviceId", path);
+  const enrollmentId = timelineOptionalNullableString(origin, "enrollmentId", path);
   const userId = timelineOptionalNullableString(origin, "userId", path);
   const processStartTime = timelineOptionalNullableString(
     origin,
@@ -313,6 +317,7 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
     ...(relatedActivityId === undefined ? {} : { relatedActivityId }),
     ...(sessionId === undefined ? {} : { sessionId }),
     ...(deviceId === undefined ? {} : { deviceId }),
+    ...(enrollmentId === undefined ? {} : { enrollmentId }),
     ...(userId === undefined ? {} : { userId }),
     ...(processStartTime === undefined ? {} : { processStartTime }),
     ...(decodedIdentityConflicts === undefined

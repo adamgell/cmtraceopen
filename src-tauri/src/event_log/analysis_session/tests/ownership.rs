@@ -207,6 +207,76 @@ fn neutral_timeline_labels_survive_an_unrelated_numeric_machine() {
 }
 
 #[test]
+fn projected_enrollment_hint_only_weakens_the_matching_timeline_pair() {
+    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength::{Ambiguous, Exact};
+
+    let guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let run = |complete: u64, hint: Option<(&str, &str)>| {
+        let mut inputs = Vec::new();
+        for id in 1..=complete {
+            let mut row = mdm_success_record(id);
+            row.event_data = vec![EvtxField {
+                name: "EnrollmentId".into(),
+                value: guid.into(),
+            }];
+            row.raw_xml = format!(
+                r#"<Event><EventData><Data Name="EnrollmentId">{guid}</Data></EventData></Event>"#
+            );
+            inputs.push(EventLogAnalysisRecordInput::complete(row));
+        }
+        let mut projected = mdm_success_record(3);
+        // An unnumbered diagnosis derives its fallback identity from the input fields.
+        projected.event_record_id = 0;
+        projected.event_record_id_text = None;
+        projected.event_data = hint
+            .into_iter()
+            .map(|(name, value)| EvtxField {
+                name: name.into(),
+                value: value.into(),
+            })
+            .collect();
+        inputs.push(EventLogAnalysisRecordInput {
+            record: projected,
+            original_serialized_bytes: Some(12 * 1024 * 1024),
+        });
+        let mut session = EventLogAnalysisSession::new("test-session".into());
+        session.append_inputs(inputs, Vec::new()).unwrap();
+        session.finalize().unwrap();
+        session
+    };
+
+    let matching = Some(("EnrollmentId", guid));
+    let affected = run(2, matching);
+    let edges = &affected.timeline.as_ref().unwrap().edges;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].strength, Ambiguous);
+    assert!(edges[0]
+        .coverage
+        .gap
+        .as_ref()
+        .unwrap()
+        .reason
+        .contains("transport projection"));
+    assert_eq!(
+        affected.diagnosis_snapshot().unwrap().event_projection,
+        run(2, None).diagnosis_snapshot().unwrap().event_projection
+    );
+    assert!(run(1, matching).timeline.unwrap().edges.is_empty());
+    for hint in [
+        ("Enrollment-Id", guid),
+        ("EnrollmentId", "11111111-2222-3333-4444-555555555555"),
+    ] {
+        let timeline = run(2, Some(hint)).timeline.unwrap();
+        assert_eq!(timeline.edges.len(), 1);
+        assert_eq!(timeline.edges[0].strength, Exact);
+        if hint.0 == "Enrollment-Id" {
+            let origin = serde_json::to_value(&timeline.items[2].origin).unwrap();
+            assert!(origin["enrollmentId"].is_null());
+        }
+    }
+}
+
+#[test]
 fn zero_record_warning_counts_its_source_only_once() {
     let mut event = mdm_success_record(0);
     event.level = EvtxLevel::Warning;

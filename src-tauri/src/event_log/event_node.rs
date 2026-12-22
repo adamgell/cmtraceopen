@@ -327,6 +327,54 @@ pub fn extract_event_data(root: &EventNode) -> EventFields {
     EventFields { fields, insertions }
 }
 
+/// Flattened fields also include UserData and nested elements. Only a direct
+/// EventData/Data field can establish enrollment identity on the timeline.
+pub(super) fn extract_enrollment_id(
+    fields: &[EvtxField],
+    raw_xml: &str,
+    conflicts: &mut Vec<String>,
+) -> Option<String> {
+    use cmtraceopen_parser::unified_timeline::normalized_enrollment_id;
+
+    let mut named = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("EnrollmentId"));
+    let id = named
+        .clone()
+        .find_map(|field| normalized_enrollment_id(&field.value))?;
+    let root = parse_event_xml(raw_xml).ok()?;
+    if root.name != "Event" {
+        return None;
+    }
+    let mut direct = root
+        .children
+        .iter()
+        .filter(|node| node.name == "EventData")
+        .flat_map(|node| &node.children)
+        .filter(|node| {
+            node.name == "Data"
+                && node
+                    .attribute("Name")
+                    .is_some_and(|name| name.eq_ignore_ascii_case("EnrollmentId"))
+        })
+        .peekable();
+    direct.peek()?;
+    if direct.any(|node| {
+        !node.children.is_empty()
+            || node
+                .text
+                .as_deref()
+                .and_then(normalized_enrollment_id)
+                .as_ref()
+                != Some(&id)
+    }) || named.any(|field| normalized_enrollment_id(&field.value).as_ref() != Some(&id))
+    {
+        conflicts.push("enrollmentId".into());
+        return None;
+    }
+    Some(id)
+}
+
 /// Explicit identity values promoted from provider event data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventIdentityFields {

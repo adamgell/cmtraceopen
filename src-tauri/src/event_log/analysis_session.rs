@@ -318,6 +318,12 @@ impl EventLogAnalysisSession {
 
             match record.origin_kind {
                 EvtxOriginKind::Event => {
+                    if original_serialized_bytes.is_some()
+                        && super::timeline::projected_enrollment_hint(&record).is_some()
+                    {
+                        // The transport hint belongs only to timeline peer detection.
+                        record.event_data.clear();
+                    }
                     if relevant_event {
                         let mut diagnosis_bytes = 0usize;
                         if let Err(detail) =

@@ -460,6 +460,11 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
     }
 
     let mut identity_conflicts = identity_conflicts_for(record);
+    let enrollment_id = super::event_node::extract_enrollment_id(
+        &record.event_data,
+        &record.raw_xml,
+        &mut identity_conflicts,
+    );
     let observation_digest = match observation_digest(record) {
         Ok(digest) => Some(digest),
         Err(_) => {
@@ -481,6 +486,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         related_activity_id: normalized_identity(record.related_activity_id.as_deref()),
         session_id: record.session_id.clone(),
         device_id: record.device_id.clone(),
+        enrollment_id,
         user_id: record.user_id.clone().or_else(|| record.user_sid.clone()),
         process_start_time: record.process_start_time.clone(),
         identity_conflicts,
@@ -715,6 +721,7 @@ fn carries_meaningful_correlation_identity(origin: &TimelineOrigin) -> bool {
             related_activity_id,
             session_id,
             device_id,
+            enrollment_id,
             user_id,
             process_start_time,
             identity_conflicts,
@@ -724,6 +731,7 @@ fn carries_meaningful_correlation_identity(origin: &TimelineOrigin) -> bool {
                 || related_activity_id.is_some()
                 || session_id.is_some()
                 || device_id.is_some()
+                || enrollment_id.is_some()
                 || user_id.is_some()
                 || process_start_time.is_some()
                 || identity_conflicts
@@ -957,6 +965,14 @@ impl PendingEvent {
     }
 }
 
+pub(super) fn projected_enrollment_hint(record: &EvtxRecord) -> Option<&str> {
+    let [field] = record.event_data.as_slice() else {
+        return None;
+    };
+    (record.raw_xml.is_empty() && field.name.eq_ignore_ascii_case("EnrollmentId"))
+        .then_some(field.value.as_str())
+}
+
 /// Incremental, compact input for a timeline that is sorted and correlated exactly once.
 ///
 /// Event records can arrive over several bounded IPC calls. The builder immediately projects each
@@ -1053,11 +1069,15 @@ impl TimelineBuilder {
             if let TimelineOrigin::Event {
                 observation_digest,
                 identity_conflicts,
+                enrollment_id,
                 ..
             } = &mut origin
             {
                 *observation_digest = None;
                 identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());
+                // A stripped peer can disprove uniqueness but cannot establish a link.
+                *enrollment_id = projected_enrollment_hint(record)
+                    .and_then(cmtraceopen_parser::unified_timeline::normalized_enrollment_id);
             }
         }
         let origin_was_compacted = compact_timeline_origin(&mut origin);
