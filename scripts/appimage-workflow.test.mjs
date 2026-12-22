@@ -70,9 +70,9 @@ test("release evidence retains the uploaded AppImage and report under their bund
   assert.ok(buildIndex >= 0);
   const build = steps[buildIndex];
   const evidence = steps[buildIndex + 1];
-  // The pinned action awaits buildProject(), then uploadReleaseAssets(). Keep
-  // this upload immediately after it, with no rebuild, signing or copy step.
-  assert.match(build, /uses: tauri-apps\/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f /);
+  // The action builds locally. Retain the inspected bundle immediately,
+  // before another step can rebuild, sign or copy it.
+  assert.match(build, /^\s*uses: tauri-apps\/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1\.0\.1\s*$/m);
   assert.ok(build.includes("TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}"));
   assert.ok(build.includes("args: --target ${{ matrix.target }}"));
   assert.ok(evidence.startsWith("Upload AppImage inspection evidence\n"));

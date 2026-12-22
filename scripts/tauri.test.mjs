@@ -212,7 +212,7 @@ test("documented build scripts retain their arguments through the narrow wrapper
 });
 
 test("CI and release retain the pinned action's npm-script contract", async () => {
-  // Verified source: tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f
+  // Verified source: tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb
   // src/runner.ts:55-70 picks npm run tauri when the package has a tauri script;
   // src/utils.ts:401-428 checks that script and package-lock.json. Keep those
   // inputs and the audited action revision intact, rather than assuming every
@@ -223,7 +223,7 @@ test("CI and release retain the pinned action's npm-script contract", async () =
   assert.ok((await stat(new URL("../package-lock.json", import.meta.url))).isFile());
   for (const name of ["cmtrace-ci.yml", "cmtrace-release.yml", "cmtrace-nightly-signed.yml"]) {
     const workflow = await readFile(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
-    assert.match(workflow, /uses: tauri-apps\/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f/);
+    assert.match(workflow, /^\s*uses: tauri-apps\/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1\.0\.1\s*$/m);
     assert.match(workflow, /projectPath: \./);
     assert.doesNotMatch(workflow, /\btauriScript:/);
   }
