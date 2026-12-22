@@ -345,9 +345,13 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // Ignore stray brackets only to detect damage. A repaired name must
             // never be counted as an enrollment or matched to a task.
             if segment.contains(['{', '}'])
-                || (segment.contains(['[', ']'])
-                    && unbraced_guid(&segment.replace(['[', ']'], "")).is_some())
                 || (segment.len() == 32 && segment.bytes().all(|b| b.is_ascii_hexdigit()))
+                || (segment.contains(['[', ']']) && {
+                    let stripped = segment.replace(['[', ']'], "");
+                    unbraced_guid(&stripped).is_some()
+                        || (matches!(stripped.len(), 31 | 32)
+                            && stripped.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
                 || segment
                     .split('-')
                     .map(|group| group.chars().count())
@@ -1038,6 +1042,9 @@ mod tests {
             format!("[{guid}"),
             format!("{guid}]"),
             format!("[{guid}]"),
+            "[0123456789abcdef0123456789abcdef]".to_owned(),
+            "0123456789abcdef]0123456789abcdef".to_owned(),
+            "0123456789abcdef]123456789abcdef".to_owned(),
             guid.replacen("1111", "11]11", 1),
             guid.replacen("3333", "3[333", 1),
         ] {
@@ -1046,6 +1053,7 @@ mod tests {
         }
         for child in [
             format!("Status[{guid}]"),
+            "Status[0123456789abcdef0123456789abcdef]".to_owned(),
             format!(r"Context\[{guid}]"),
             format!("{guid} "),
         ] {
