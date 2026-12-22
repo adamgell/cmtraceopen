@@ -73,7 +73,8 @@ function resizeEdgeAt(
   const { x, width } = position;
   const startDistance = range.clippedLeft ? Infinity : Math.abs(x - range.left * width);
   const endDistance = range.clippedRight ? Infinity : Math.abs(x - range.right * width);
-  if (Math.min(startDistance, endDistance) > RESIZE_EDGE_HIT_PX) return null;
+  // Converting a fractional edge back to pixels can round a four-pixel hit outward.
+  if (Math.min(startDistance, endDistance) > RESIZE_EDGE_HIT_PX + Number.EPSILON * width) return null;
   return startDistance <= endDistance ? "start" : "end";
 }
 
@@ -136,6 +137,7 @@ export function useTimeBrush<Plot>({
     ? pointer.original === timeRange ? pointer.draft : null
     : draft === null ? null : rangeOfSpan(axis, draft);
   const draftOnPlot = ready && draftRange !== null ? rangeOnPlot(axis, draftRange) : null;
+  const resizableRange = draftOnPlot === null ? appliedOnPlot : null;
 
   const hasPress = pointer !== null;
   useLayoutEffect(() => {
@@ -173,7 +175,7 @@ export function useTimeBrush<Plot>({
     const index = indexAt(event);
     const position = resizeAppliedRange ? positionOnPlot(event) : null;
     setHoverPosition(position);
-    const edge = resizeEdgeAt(position, appliedOnPlot);
+    const edge = resizeEdgeAt(position, resizableRange);
     if (edge !== null && appliedOnPlot !== null && appliedSpan !== null && timeRange !== null) {
       setPointer({
         kind: "resize",
@@ -295,7 +297,7 @@ export function useTimeBrush<Plot>({
 
   return {
     timeRange, view, count, ready, cursor, focused, keyboardMode, dragging, resizing,
-    showResizeCursor: resizing || (!dragging && resizeEdgeAt(hoverPosition, appliedOnPlot) !== null),
+    showResizeCursor: resizing || (!dragging && resizeEdgeAt(hoverPosition, resizableRange) !== null),
     appliedOnPlot, draftRange, draftOnPlot,
     // A draft replaces the applied wash so the two do not add together.
     shownRange: draftOnPlot ?? appliedOnPlot,
