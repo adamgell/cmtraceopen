@@ -2738,6 +2738,66 @@ describe("the current period's own gaps", () => {
     return settled();
   }
 
+  it.each([
+    { kind: "accessDenied", reason: "Access is denied." },
+    { kind: "cancelled", reason: "operator stopped the load before this channel was read" },
+  ] as const)("retains a selected zero-row $kind gap while comparing the readable subset", async ({ kind, reason }) => {
+    useEvtxStore.setState({
+      channels: ["System", "Security", "Setup"].map(liveInfo),
+      selectedChannels: new Set(["System", "Security", "Setup"]),
+      loadedChannels: new Set(["System"]),
+      records: [record("System")],
+    });
+    invoke.mockImplementation(async (_name: string, rawArgs: unknown) =>
+      streamedReply(rawArgs as QueryArgs, [], [{ source: "Security", kind, reason }])
+    );
+    await withClockRunning(useEvtxStore.getState().queryChannels(["Security"]));
+    installBridge();
+    const state = useEvtxStore.getState();
+    expect(state.loadedChannels).toEqual(new Set(["System"]));
+    expect(state.coverageDetails).toContainEqual({ source: "Security", kind, reason });
+
+    const outcome = await compareAndSettle();
+    expect(comparisonQueries().map((query) => query.args.channels)).toEqual([["System"]]);
+    expect(outcome.status).toBe("partial");
+    if (outcome.status !== "partial") return;
+    expect(outcome.result.comparedChannels).toEqual(["System"]);
+    expect(outcome.result.gaps).toEqual([`Current period: Security: ${reason}`]);
+    expect(outcome.result.counts.channels).toEqual(new Map([["System", 0]]));
+    const current = countCurrentPeriod(state.records, outcome.result, state);
+    expect(current.counts.channels).toEqual(new Map([["System", 1]]));
+  });
+
+  it.each([
+    { selected: true, retry: false },
+    { selected: false, retry: false },
+    { selected: true, retry: true },
+  ])("keeps Vendor/System.evtx distinct from live System (selected=$selected, retry=$retry)", async ({ selected, retry }) => {
+    const source = "Vendor/System.evtx";
+    const denial = { source, kind: "accessDenied" as const, reason: "Access is denied." };
+    const banner = `${source}: ${denial.reason}`;
+    const archive = { source: "/logs/System.evtx", kind: "chunk" as const, chunkId: 12, reason: "chunk 12 could not be parsed" };
+    useEvtxStore.setState({
+      channels: [liveInfo("System"), liveInfo(source)],
+      selectedChannels: new Set(selected ? ["System", source] : ["System"]),
+      loadedChannels: new Set(["System"]),
+      coverageDetails: retry ? [denial, archive] : [denial],
+      coverageGaps: retry ? [banner, `${archive.source} chunk 12: ${archive.reason}`] : [banner],
+    });
+    if (retry) await loadLive(["System"]);
+    const state = useEvtxStore.getState();
+    expect(state.coverageDetails).toEqual([denial]);
+    expect(state.coverageGaps).toEqual([banner]);
+
+    const outcome = await compareAndSettle();
+    expect(outcome.status).toBe(selected ? "partial" : "complete");
+    if (outcome.status !== "partial" && outcome.status !== "complete") return;
+    expect(outcome.result.comparedChannels).toEqual(["System"]);
+    expect(outcome.result.gaps).toEqual(selected ? [`Current period: ${banner}`] : []);
+    expect(outcome.result.channelsWithGaps).toEqual([]);
+    expect(countCurrentPeriod(state.records, outcome.result, state).counts.channels).toEqual(new Map([["System", 0]]));
+  });
+
   const renderGap = {
     source: "System",
     kind: "record" as const,

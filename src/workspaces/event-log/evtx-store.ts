@@ -1361,13 +1361,19 @@ function coverageBelongsToChannel(
   channel: string,
   remoteMachine: string | null
 ): boolean {
-  const source = remoteMachine ? `${remoteMachine}/${channel}` : channel;
+  const source = liveCoverageSource(remoteMachine, channel).source;
   if (value === source || value.startsWith(`${source}:`)) return true;
+  if (!hasStructuredEvtxBasename(value, channel)) return false;
 
-  // Structured file coverage keeps the source path (for example
-  // `/logs/Application.evtx`) rather than the live channel banner. Match only an exact
-  // basename, not arbitrary channel substrings such as `App` in `Application.evtx`.
-  return hasStructuredEvtxBasename(value, channel);
+  // An enumerated live channel such as Vendor/System.evtx owns its own gap.
+  // Only an archive path can belong to System by basename.
+  return !useEvtxStore.getState().channels.some(({ name, sourceType }) => {
+    if (sourceType !== "live" && !("remote" in sourceType)) return false;
+    const machine = sourceType === "live" ? null : sourceType.remote.machine;
+    if (machine !== remoteMachine) return false;
+    const owner = liveCoverageSource(machine, name).source;
+    return value === owner || value.startsWith(`${owner}:`);
+  });
 }
 
 function coverageDetailBelongsToChannel(
@@ -1375,6 +1381,7 @@ function coverageDetailBelongsToChannel(
   channel: string,
   remoteMachine: string | null,
 ): boolean {
+  if (detail.unreadChannel !== undefined && detail.unreadChannel !== channel) return false;
   if (remoteMachine !== null || detail.remoteMachine !== undefined || isTailDeliveryLoss(detail)) {
     return matchesLiveCoverageSource(detail, liveCoverageSource(remoteMachine, channel));
   }
@@ -3884,12 +3891,20 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
     }
   }
   const textCriterion = messageTextCriterionActive(visibility);
+  const unloadedSources = [...state.selectedChannels]
+    .filter((channel) => !state.loadedChannels.has(channel))
+    .map((channel) => liveCoverageSource(state.remoteMachine, channel));
   for (const detail of state.coverageDetails) {
     if (isTailDeliveryLoss(detail) || (detail.kind === "provider" && !textCriterion)) continue;
     const concerned = channels.filter((channel) =>
       coverageDetailBelongsToChannel(detail, channel, state.remoteMachine)
     );
-    if (concerned.length > 0) {
+    // A failed current read with no rows limits coverage but has no comparable count.
+    const failedCurrentRead =
+      (detail.kind === "accessDenied" || detail.kind === "cancelled" ||
+        detail.kind === "record" || detail.kind === "limitReached") &&
+      unloadedSources.some((source) => matchesLiveCoverageSource(detail, source));
+    if (concerned.length > 0 || failedCurrentRead) {
       reportedGaps.add(formatCoverageGap(detail));
       for (const channel of concerned) currentPeriodHoleChannels.add(channel);
     }
