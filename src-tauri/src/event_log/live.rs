@@ -97,10 +97,11 @@ const MIN_FETCH_BATCH: usize = 8;
 /// but not all of it". A partial read then reported as a complete one: the caller saw `Ok`, counted
 /// the events, and showed a channel that looked fully loaded. Events that were never fetched are
 /// indistinguishable on screen from events that do not exist.
+#[derive(Default)]
 pub struct ChannelScan {
     /// Records the caller did not take. Empty for a caller that streamed every batch away.
     pub records: Vec<EvtxRecord>,
-    /// How many records this channel produced in total, whether or not the caller kept them.
+    /// Records in successfully accepted batches, including rows drained by a streaming caller.
     ///
     /// Separate from `records.len()` because a streaming caller empties that vector as it goes.
     /// Reporting the length instead would tell the frontend a fully read channel held no events,
@@ -116,6 +117,58 @@ pub struct ChannelScan {
 }
 
 impl ChannelScan {
+    #[cfg(any(target_os = "windows", test))]
+    fn deliver_batch(
+        &mut self,
+        mut batch: super::comparison_projection::QueryBatch,
+        provider_gaps: Vec<EvtxCoverageGap>,
+        on_progress: impl Fn(usize, Option<usize>),
+        mut on_batch: impl FnMut(&mut super::comparison_projection::QueryBatch) -> Result<(), String>,
+    ) -> bool {
+        // Streaming consumers can drain either vector before reporting a failure.
+        let count = batch.len();
+        if on_batch(&mut batch).is_err() {
+            push_bounded_scan_gap(
+                &mut self.gaps,
+                ScanGap::record(format!(
+                    "Event batch delivery failed after {} delivered events. The channel may hold more.",
+                    self.delivered
+                )),
+            );
+            return false;
+        }
+        self.provider_gaps.extend(provider_gaps);
+        self.delivered += count;
+        self.records.append(&mut batch.records);
+        on_progress(self.delivered, None);
+        true
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn finish_comparison_retention(
+        &mut self,
+        channel: &str,
+        from: Option<&str>,
+        stop_requested: bool,
+        oldest_retained: impl FnOnce() -> Option<String>,
+    ) {
+        let Some(from) = from else { return };
+        if self.cancelled || stop_requested {
+            self.cancelled = true;
+            return;
+        }
+        let unread = self.is_entirely_unread()
+            && self.gaps.iter().any(|gap| {
+                gap.read_failure_path
+                    .as_deref()
+                    .is_some_and(|path| path.eq_ignore_ascii_case(channel))
+            });
+        if !unread {
+            let oldest = oldest_retained();
+            self.note_comparison_retention(channel, from, oldest.as_deref());
+        }
+    }
+
     pub fn is_entirely_unread(&self) -> bool {
         self.delivered == 0
             && !self.cancelled
@@ -1130,7 +1183,7 @@ pub fn query_channel_filtered_with_progress(
 ///
 /// The callback takes streamed rows from each batch. Ordinary rows it leaves behind are
 /// returned in the [`ChannelScan`]. Compact comparison rows are only streamed. A callback
-/// error aborts the query and is returned to the caller.
+/// error stops the fetch and returns the partial scan with a record gap.
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn query_channel_streamed(
@@ -1144,6 +1197,8 @@ pub(super) fn query_channel_streamed(
     on_progress: impl Fn(usize, Option<usize>),
     on_batch: impl FnMut(&mut QueryBatch) -> Result<(), String>,
 ) -> Result<(ChannelScan, ChannelEnabledState), ChannelQueryError> {
+    let mut delivery_failed = false;
+    let mut on_batch = on_batch;
     let scan = query_channel_inner(
         channel,
         filter,
@@ -1155,13 +1210,16 @@ pub(super) fn query_channel_streamed(
         is_cancelled,
         comparison_projection,
         on_progress,
-        on_batch,
+        |batch| {
+            let outcome = on_batch(batch);
+            delivery_failed = outcome.is_err();
+            outcome
+        },
     )?;
-    Ok(
-        scan.with_configuration(is_cancelled.load(Ordering::Relaxed), || {
-            channel_enabled_state(None, channel)
-        }),
-    )
+    Ok(scan.with_configuration(
+        delivery_failed || is_cancelled.load(Ordering::Relaxed),
+        || channel_enabled_state(None, channel),
+    ))
 }
 
 /// Queries one channel from a remote computer using the current Windows credentials.
@@ -1181,6 +1239,8 @@ pub(super) fn query_remote_channel_streamed(
 ) -> Result<(ChannelScan, ChannelEnabledState), ChannelQueryError> {
     let (session, machine) = open_remote_session(machine)?;
     let source_label = format!("Remote: {machine}");
+    let mut delivery_failed = false;
+    let mut on_batch = on_batch;
     let scan = query_channel_inner(
         channel,
         filter,
@@ -1192,20 +1252,23 @@ pub(super) fn query_remote_channel_streamed(
         is_cancelled,
         comparison_projection,
         on_progress,
-        on_batch,
+        |batch| {
+            let outcome = on_batch(batch);
+            delivery_failed = outcome.is_err();
+            outcome
+        },
     )?;
-    Ok(
-        scan.with_configuration(is_cancelled.load(Ordering::Relaxed), || {
-            channel_enabled_state(Some(session.raw()), channel)
-        }),
-    )
+    Ok(scan.with_configuration(
+        delivery_failed || is_cancelled.load(Ordering::Relaxed),
+        || channel_enabled_state(Some(session.raw()), channel),
+    ))
 }
 
 /// Reads a channel, handing each fetched batch to `on_batch` as it is built.
 ///
 /// Ordinary records left in the batch are accumulated into the returned [`ChannelScan`].
 /// The comparison command drains its compact rows through the same callback. A callback
-/// error aborts the query and is returned to the caller.
+/// error stops the fetch and returns the partial scan with a record gap.
 ///
 /// The distinction matters because one channel dominates a scan. On a measured seven-day scan,
 /// Security was 286,401 of 404,769 events and 191.8 seconds of 267, so a caller waiting for this
@@ -1254,14 +1317,12 @@ fn query_channel_inner(
     let query_handle = OwnedEvtHandle::new(query_handle);
     log::info!("event=evtx_live_query channel=\"{channel}\" limit={limit}");
 
-    let mut records = Vec::new();
+    let mut scan = ChannelScan::default();
     let mut publisher_metadata = HashMap::<String, PublisherMetadata>::new();
     let mut unparsable = 0usize;
     let mut unrenderable = 0usize;
     let mut first_render_error = None;
     let mut message_failures = 0usize;
-    let mut gaps = Vec::new();
-    let mut provider_gaps = Vec::new();
     let mut provider_gap_dedup = ProviderGapDedup::exact_scan();
     let mut batch = EVENT_FETCH_BATCH;
     let query_statuses = inspect_query_statuses(
@@ -1270,20 +1331,14 @@ fn query_channel_inner(
         source_label.strip_prefix("Remote: "),
         remote,
     );
-    // Counted separately from `records`, which a streaming caller empties as it goes. Using the
-    // length of a vector the caller is allowed to drain would restart the limit at zero after every
-    // batch and read the channel forever.
-    let mut produced = 0usize;
-    // Set when the operator cancels the request. The stop is recorded on the scan so the caller
-    // can say so rather than presenting a deliberately partial read as the whole channel.
-    let mut cancelled = false;
-
-    while produced < limit {
+    let mut delivery_failed = false;
+    while scan.delivered < limit {
         if is_cancelled.load(Ordering::Relaxed) {
-            cancelled = true;
+            scan.cancelled = true;
             log::info!(
-                "event=evtx_live_query_cancelled channel=\"{channel}\" records={produced} \
-                 reason=\"the operator stopped the load\""
+                "event=evtx_live_query_cancelled channel=\"{channel}\" records={} \
+                 reason=\"the operator stopped the load\"",
+                scan.delivered
             );
             break;
         }
@@ -1327,13 +1382,13 @@ fn query_channel_inner(
                     // A refusal partway through is still a refusal, so it reports as one; the
                     // message keeps how much of the channel was read before it.
                     push_bounded_scan_gap(
-                        &mut gaps,
+                        &mut scan.gaps,
                         ScanGap::read_stopped(
                             channel_query_error(
                                 &error,
                                 format!(
                                     "{coverage_channel}: stopped after {} events, the channel could not be read further ({})",
-                                    produced,
+                                    scan.delivered,
                                     format_source_error("EvtNext", &error, remote),
                                 ),
                             ),
@@ -1355,9 +1410,10 @@ fn query_channel_inner(
         // a channel the size of Security from occupying its whole result set before anything is
         // shown.
         let mut batch_records = QueryBatch::default();
+        let mut batch_provider_gaps = Vec::new();
 
         for raw_handle in raw_handles.into_iter().take(returned as usize) {
-            if produced + batch_records.len() >= limit {
+            if scan.delivered + batch_records.len() >= limit {
                 // Close remaining handles we won't use
                 unsafe {
                     let _ = EvtClose(EVT_HANDLE(raw_handle));
@@ -1441,15 +1497,14 @@ fn query_channel_inner(
                         }
                         None => MessageRenderOutcome::default(),
                     };
-                    recover_unregistered_provider_message(&mut message_outcome, &event_fields.fields);
+                    recover_unregistered_provider_message(
+                        &mut message_outcome,
+                        &event_fields.fields,
+                    );
                     for gap in message_outcome.provider_gaps.iter() {
                         message_failures += 1;
                         if provider_gap_dedup.keep(gap) {
-                            log::warn!(
-                                "event=evtx_provider_message_gap channel=\"{channel}\" diagnostic=\"{}\"",
-                                gap.reason
-                            );
-                            provider_gaps.push(gap.clone());
+                            batch_provider_gaps.push(gap.clone());
                         }
                     }
                     message_outcome.message
@@ -1470,12 +1525,22 @@ fn query_channel_inner(
             );
         }
 
-        produced += batch_records.len();
-        on_progress(produced, None);
-
-        // Draining makes delivery incremental. Any ordinary rows left over are collected.
-        on_batch(&mut batch_records)?;
-        records.append(&mut batch_records.records);
+        let prior_gaps = scan.provider_gaps.len();
+        if !scan.deliver_batch(
+            batch_records,
+            batch_provider_gaps,
+            &on_progress,
+            &mut on_batch,
+        ) {
+            delivery_failed = true;
+            break;
+        }
+        for gap in &scan.provider_gaps[prior_gaps..] {
+            log::warn!(
+                "event=evtx_provider_message_gap channel=\"{channel}\" diagnostic=\"{}\"",
+                gap.reason
+            );
+        }
     }
 
     if unparsable > 0 {
@@ -1483,7 +1548,7 @@ fn query_channel_inner(
         // evidence that the thing being investigated did not happen.
         log::warn!("event=evtx_live_query_gap channel=\"{channel}\" unparsable={unparsable}");
         push_bounded_scan_gap(
-            &mut gaps,
+            &mut scan.gaps,
             ScanGap::record(format!(
                 "{coverage_channel}: {unparsable} events could not be read and are missing from this view"
             )),
@@ -1494,7 +1559,7 @@ fn query_channel_inner(
         // Per-event failures counted together under the first one's text. One code does not
         // describe them all, and the channel itself was read, so they stay record gaps.
         push_bounded_scan_gap(
-            &mut gaps,
+            &mut scan.gaps,
             ScanGap::record(format!(
                 "{coverage_channel}: {unrenderable} events could not be rendered and are missing \
                  from this view ({})",
@@ -1507,34 +1572,24 @@ fn query_channel_inner(
             "event=evtx_live_query_gap channel=\"{channel}\" message_failures={message_failures}"
         );
     }
-    let mut scan = ChannelScan {
-        records,
-        delivered: produced,
-        gaps,
-        provider_gaps,
-        cancelled,
-    };
     append_query_status_gaps(remote, &mut scan, &query_statuses);
-    if comparison_projection.is_some() && !scan.cancelled && !is_cancelled.load(Ordering::Relaxed) {
-        if let Some(cmtraceopen_parser::event_query::TimeWindow::Between {
-            from: Some(from), ..
-        }) = &filter.time
-        {
-            let unread = scan.is_entirely_unread()
-                && scan.gaps.iter().any(|gap| {
-                    gap.read_failure_path
-                        .as_deref()
-                        .is_some_and(|path| path.eq_ignore_ascii_case(&coverage_channel))
-                });
-            if !unread {
-                let oldest = oldest_retained_time(session, &channel_hstring);
-                scan.note_comparison_retention(&coverage_channel, from, oldest.as_deref());
-            }
-        }
+    if comparison_projection.is_some() && !delivery_failed {
+        let from = match &filter.time {
+            Some(cmtraceopen_parser::event_query::TimeWindow::Between {
+                from: Some(from), ..
+            }) => Some(from.as_str()),
+            _ => None,
+        };
+        scan.finish_comparison_retention(
+            &coverage_channel,
+            from,
+            is_cancelled.load(Ordering::Relaxed),
+            || oldest_retained_time(session, &channel_hstring),
+        );
     }
     log::info!(
         "event=evtx_live_query_done channel=\"{channel}\" records={} unparsable={unparsable} unrenderable={unrenderable} record_gaps={} provider_gaps={}",
-        scan.records.len(),
+        scan.delivered,
         scan.gaps.len(),
         scan.provider_gaps.len()
     );
@@ -2948,6 +3003,9 @@ fn is_insufficient_buffer(error: &Error) -> bool {
 #[cfg(test)]
 #[path = "tests/remote_refusal.rs"]
 mod remote_refusal;
+#[cfg(test)]
+#[path = "tests/stream_delivery.rs"]
+mod stream_delivery;
 
 #[cfg(test)]
 mod portable_tests {
@@ -4266,7 +4324,7 @@ mod portable_tests {
         }
     }
 
-    fn test_record(message: &str) -> EvtxRecord {
+    pub(super) fn test_record(message: &str) -> EvtxRecord {
         EvtxRecord {
             id: 0,
             event_record_id: 7,

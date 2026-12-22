@@ -278,3 +278,34 @@ fn reading_events_without_configuration_evidence_keeps_the_state_unknown() {
         assert_eq!(state, ChannelEnabledState::Unknown, "delivered {count}");
     }
 }
+
+#[test]
+fn streamed_drained_batches_preserve_exact_delivery_on_partial_refusal() {
+    use crate::event_log::live::ScanGap;
+    use crate::event_log::query_failure::ChannelQueryError;
+    let channel = "Security";
+    for code in [5, 1314] {
+        let gap = ScanGap::read_stopped(
+            ChannelQueryError::win32(code, "Security: stopped after 5 events".to_string()),
+            channel,
+            false,
+        );
+        let scan = scan_with(5, vec![gap]);
+        let mut aggregation = QueryAggregation::default();
+        let (count, _) = aggregation.absorb_channel(
+            channel,
+            channel,
+            Ok((scan, ChannelEnabledState::Unknown)),
+            Ok(()),
+        );
+        assert_eq!(count, 5);
+        assert!(aggregation.records.is_empty());
+        assert_eq!(aggregation.coverage_gaps.len(), 1);
+        let gap = &aggregation.coverage_gaps[0];
+        assert_eq!(gap.kind, EvtxCoverageGapKind::AccessDenied);
+        assert_eq!(gap.unread_channel, None);
+        let wire = serde_json::to_value(gap).unwrap();
+        assert_eq!(wire["kind"], "accessDenied");
+        assert!(wire.get("unreadChannel").is_none());
+    }
+}
