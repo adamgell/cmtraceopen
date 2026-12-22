@@ -34,6 +34,38 @@ fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
 }
 
 #[test]
+fn numbered_event_duplicates_preserve_insertion_slots() {
+    let mut first = record(1_000, "first record", EvtxLevel::Information);
+    let leading = Some(vec![String::new(), "value".into()]);
+    let trailing = Some(vec!["value".into(), String::new()]);
+    for (left, right, expected_copies) in [
+        (leading.clone(), trailing, 0),
+        (None, Some(Vec::new()), 0),
+        (leading.clone(), leading, 1),
+    ] {
+        first.insertion_strings = left;
+        let mut second = first.clone();
+        second.insertion_strings = right;
+        let timeline = build(&[], &[first.clone(), second]);
+        assert_eq!(timeline.items.len(), 2);
+        let copies = timeline
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    &item.origin,
+                    TimelineOrigin::Event {
+                        duplicate_of: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(copies, expected_copies);
+    }
+}
+
+#[test]
 fn refresh_copy_omissions_keeps_the_strongest_reason_in_both_orders() {
     let event = record(1_000, "first record", EvtxLevel::Information);
     let mut timeline = build(&[], &[event.clone(), event]);

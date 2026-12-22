@@ -262,7 +262,7 @@ describe("a section follows its inputs", () => {
     view.rerender(<EvtxDetailContext {...props({ counts: countsFor([synthetic("e", rid(20), rid(18))]) })} />);
     expect(within(section()).getAllByRole("img", { name: /link to this event/ })).toHaveLength(1);
 
-    const other = recordFor(21);
+    const other = { ...recordFor(21), timestampEpoch: t + 3_300 };
     view.rerender(<EvtxDetailContext {...props({ record: other, window: windowAround(other, items()) })} />);
     const marked = within(section()).getAllByRole("listitem").filter((row) => row.getAttribute("aria-current") === "true");
     expect(marked).toHaveLength(1);
@@ -317,6 +317,15 @@ describe("a section follows its inputs", () => {
       view.rerender(<EvtxDetailContext {...alone} counts={{ ...counts, unplacedList: { items: [], total: 3 } }} />);
       expect(text()).toContain("No other visible entries within \u00b15 min.");
       expect(text()).toContain("3 entries have no usable time");
+    });
+
+    it("withdraws the zero claim when only unplaced completeness changes", () => {
+      const alone = props({ counts, window: windowAround(record, [eventItem(20, t)]) });
+      const view = render(<EvtxDetailContext {...alone} />);
+      expect(text()).toContain("No other entries within ±5 min.");
+      view.rerender(<EvtxDetailContext {...alone} counts={{ ...counts, unplacedListComplete: false }} />);
+      expect(text()).toContain("No other visible entries within ±5 min.");
+      expect(text()).toContain("How many entries have no usable time is not known");
     });
 
     it("reads whether a source went unread", () => {

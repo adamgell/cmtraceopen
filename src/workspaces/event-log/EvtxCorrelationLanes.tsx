@@ -33,6 +33,7 @@ import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-com
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
 import { CONNECTOR_STYLES, ConnectorSwatch, LegendItem, MarkerSwatch } from "./EvtxCorrelationLegendParts";
 import { useRailTextColors } from "./evtx-rail-text";
+import { EvtxCorrelationTicks } from "./EvtxCorrelationTicks";
 import type { CorrelationSizes } from "./evtx-correlation-sizes";
 import type { EvtxTimeZoneMode } from "./evtx-time";
 import { tickLabels, type ChainPlot, type PlotConnector, type PlotLane, type PlotMarker } from "./evtx-correlation-view-model";
@@ -358,7 +359,6 @@ export function EvtxCorrelationLanes({
   };
 
   const trackHeight = Math.max(1, plot.lanes.length) * laneHeight;
-  const tickLast = plot.ticks.length - 1;
   // With seconds always: a lane window can be as narrow as 10 s. The day (and year) join the label
   // when the window crosses midnight or is not in this year, so one clock never names two days.
   const axisLabels = tickLabels(plot.ticks, timeZoneMode, { withSeconds: true });
@@ -512,27 +512,8 @@ export function EvtxCorrelationLanes({
               );
             })}
           </div>
-          <div
-            aria-hidden="true"
-            data-axis=""
-            style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}
-          >
-            {axisLabels.map((text, index) => (
-              <span
-                key={index}
-                style={{
-                  position: "absolute",
-                  left: pct(tickLast <= 0 ? 0 : index / tickLast),
-                  transform: index === 0 ? "none" : index === tickLast ? "translateX(-100%)" : "translateX(-50%)",
-                  fontSize: `${sizes.tick}px`,
-                  fontFamily: tokens.fontFamilyNumeric,
-                  color: cardSecondary,
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {text}
-              </span>
-            ))}
+          <div data-axis="" style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}>
+            <EvtxCorrelationTicks labels={axisLabels} size={sizes.tick} color={cardSecondary} />
           </div>
         </div>
       </div>

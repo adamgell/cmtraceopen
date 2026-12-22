@@ -5,9 +5,9 @@
  *
  * It takes the session (`status`), the instant (`centerMs`), the half width and whether the surface
  * is `active`; it knows nothing of the surface. Rules, all enforced here:
- * - R5, no query while the surface is collapsed or hidden (`active` false). Nothing is asked for,
- *   and what was last read is kept; reactivating re-reads only if the selection, the width or the
- *   session is not what the kept read answered.
+ * - R5, no query while the surface is collapsed or hidden (`active` false). Keep the last read.
+ *   On reopening, retry a failed read even if it returned some rows.
+ *   Complete reads and intentional call or byte limits remain reusable.
  * - A read answers one session, revision, center, and requested width. Details also keys its
  *   widening decision by selection because two records at one instant can have different matches.
  *   A dock request still depends only on the instant, so renumbering its record costs no query.
@@ -107,6 +107,7 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
       previous.requestedWidthMs === halfWidthMs &&
       previous.selectionId === selectionId &&
       previous.window.windowItems !== null &&
+      previous.window.stoppedBy !== "error" &&
       previous.window.sessionKey === key &&
       previous.window.centerMs === centerMs
     ) {

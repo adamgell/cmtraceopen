@@ -7,11 +7,10 @@
  *   an edge belongs to the later bucket, and a brush over buckets `a` to `b` is
  *   `{ startMs: edges[a], endMs: edges[b + 1] }`, so the table shows exactly the events those bars
  *   count.
- * - The x axis is the extent of the TIMED records it is given, never a time window. A load is capped
- *   (`AUTO_LOAD_MAX_EVENTS`), so a stretch of the window the load never read must not draw as
- *   zero. Nothing here reads the clock.
- * - A record with no usable timestamp (`hasUsableTimestamp`) cannot be placed. It is counted in
- *   `untimed` and nowhere else, so the placed buckets plus `untimed` are the records given.
+ * - The x axis spans the timed Windows events. A capped load (`AUTO_LOAD_MAX_EVENTS`) must
+ *   never draw unread stretches of the requested window as zero.
+ * - Events without a usable timestamp contribute only to `untimed`. Archived text contributes
+ *   to neither the domain nor the counts.
  * - Buckets are edges in the displayed zone's wall clock. Epoch flooring is right only in UTC: a
  *   local day is 23 or 25 hours across a DST change and some zones sit at +5:30 or +5:45. The zone
  *   arrives as a `ZoneClock` so the DST and the half-hour paths are tested without the host's zone.
@@ -19,7 +18,7 @@
  *   (the labels, not the counts, shift by a DST jump). A bucket of a day or more steps by calendar
  *   days, so on a DST change it lasts 23 or 25 hours.
  */
-import { hasUsableTimestamp, type EvtxTimeRange } from "./evtx-filter";
+import { hasUsableTimestamp, isEventRecord, type EvtxTimeRange } from "./evtx-filter";
 import { formatCount } from "./evtx-insights-data";
 import {
   eventDateKey,
@@ -172,9 +171,9 @@ export interface EvtxHistogram {
   /** `buckets.length + 1` instants, strictly increasing. Empty when nothing is placed. */
   edges: readonly number[];
   buckets: readonly HistogramBucket[];
-  /** Records with no usable timestamp: counted here and in no bucket. */
+  /** Events with no usable timestamp. */
   untimed: number;
-  /** Records in a bucket. `placed + untimed` is the number of records given. */
+  /** Events in buckets. `placed + untimed` counts all Windows events in the input. */
   placed: number;
   /** The tallest bucket's total, for scaling. */
   maxTotal: number;
@@ -311,6 +310,7 @@ export function buildHistogram(
   let maxMs = -Infinity;
   let untimed = 0;
   for (const record of records) {
+    if (!isEventRecord(record)) continue;
     if (!hasUsableTimestamp(record)) {
       untimed += 1;
       continue;
@@ -338,7 +338,7 @@ export function buildHistogram(
   const flat = new Uint32Array(count * stride);
   const slotOf = new Map<EvtxLevel, number>(HISTOGRAM_STACK_ORDER.map((level, slot) => [level, slot]));
   for (const record of records) {
-    if (!hasUsableTimestamp(record)) continue;
+    if (!isEventRecord(record) || !hasUsableTimestamp(record)) continue;
     const at = record.timestampEpoch;
     let low = 0;
     let high = count - 1;

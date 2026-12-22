@@ -167,14 +167,16 @@ describe("what it shows", () => {
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }, archive] }));
     expect(button).not.toHaveAttribute("aria-disabled", "true");
     const state = useEvtxStore.getState();
-    const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue({ ...state, records: [timed] });
-    try {
-      fireEvent.click(button);
-    } finally {
-      latest.mockRestore();
+    for (const replacement of [timed, { ...archive, id: 43, message: "replacement" }]) {
+      const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue({ ...state, records: [replacement] });
+      try {
+        fireEvent.click(button);
+      } finally {
+        latest.mockRestore();
+      }
+      expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+      expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
     }
-    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
-    expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
     fireEvent.click(button);
     expect(useEvtxStore.getState().selectedRecordId).toBe(42);
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");
@@ -355,23 +357,21 @@ describe("Escape", () => {
 });
 
 describe("Open in Log Viewer: which rows get a button, and its name", () => {
-  it("is on log rows only, named for what it does ('near line n'), and never on an event row", () => {
+  it("names the exact line on log rows and leaves event rows without a button", () => {
     singleFileViewer();
     mount();
     const buttons = openButtons();
     expect(buttons).toHaveLength(2);
-    expect(buttons[0]).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, near line 7");
-    expect(buttons[1]).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, near line 9");
+    expect(buttons[0]).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, line 7");
+    expect(buttons[1]).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, line 9");
     const eventRow = screen.getAllByRole("listitem")[2]!;
     expect(within(eventRow).queryByRole("button")).toBeNull();
   });
 
   it("is named by its visible words first (WCAG 2.5.3), whether it is enabled or disabled", () => {
-    // Enabled: the open single file. Disabled: a merged view. The name is read from the DOM against the
-    // text the button shows, so a rewording of either side is caught.
     for (const [state, setup] of [
       ["enabled", () => singleFileViewer()],
-      ["disabled", () => singleFileViewer({ sourceOpenMode: "merged" })],
+      ["disabled", () => singleFileViewer({ sourceOpenMode: "diff" })],
     ] as const) {
       setup();
       const { unmount } = mount();
@@ -380,7 +380,7 @@ describe("Open in Log Viewer: which rows get a button, and its name", () => {
         expect(visible, state).toBe("Open in Log Viewer");
         expect(button.getAttribute("aria-label"), state).toMatch(/^Open in Log Viewer(?=: )/);
         expect(button.getAttribute("aria-label")?.startsWith(visible), state).toBe(true);
-        expect(button).toHaveAccessibleName(expect.stringMatching(/near line \d+$/));
+        expect(button).toHaveAccessibleName(expect.stringMatching(/, line \d+$/));
       }
       unmount();
     }
@@ -394,6 +394,41 @@ describe("Open in Log Viewer: which rows get a button, and its name", () => {
 });
 
 describe("Open in Log Viewer: arming the target", () => {
+  const sibling = "C:\\Logs\\other.log";
+  const retired = { ...entry(FILE, 7), retiredSource: { path: "old.lo_", identity: "old" } };
+
+  it.each(["merged", "aggregate-folder", "single-file"] as const)("arms the exact visible active line in %s", (mode) => {
+    const rows = [entry(FILE, 8, 800), retired, entry(FILE, 7)];
+    if (mode !== "single-file") rows.unshift(entry(sibling, 7));
+    singleFileViewer({ sourceOpenMode: mode, openFilePath: mode === "merged" ? sibling : mode === "single-file" ? FILE : null, entries: rows });
+    mount();
+    const button = openButtons()[0]!;
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(button);
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 7, entries: rows });
+    expect(useUiStore.getState().activeView).toBe("log");
+  });
+
+  it("names the exact visible active line", () => {
+    singleFileViewer();
+    mount();
+    expect(openButtons()[0]).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, line 7");
+  });
+
+  it.each([
+    { why: "retired only", mode: "single-file", rows: [retired] },
+    { why: "ambiguous", mode: "single-file", rows: [entry(FILE, 7), entry(FILE, 7)] },
+    { why: "hidden in merged entries", mode: "merged", rows: [entry(sibling, 7)] },
+    { why: "missing in aggregate entries", mode: "aggregate-folder", rows: [entry(sibling, 7)] },
+  ])("refuses an exact visible active line when $why", ({ mode, rows }) => {
+    singleFileViewer({ sourceOpenMode: mode, openFilePath: mode === "aggregate-folder" ? null : FILE, entries: rows });
+    mount();
+    const button = openButtons()[0]!;
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(button);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("event-log");
+  });
   it("sets the pending target for the exact file and line, then switches to the Log view, with no reload", () => {
     singleFileViewer();
     mount();
@@ -424,16 +459,12 @@ describe("Open in Log Viewer: arming the target", () => {
   // One test per state that must not arm. In each the button is disabled with its reason and a click
   // arms nothing and leaves the view where it is.
   const refused: [string, Record<string, unknown>, RegExp][] = [
-    ["a merged view with the other files hidden", { sourceOpenMode: "merged" }, /merged view/],
+    ["a hidden merged file", { sourceOpenMode: "merged", entries: [entry(sibling, 7)] }, /not among the lines/],
     ["diff mode", { sourceOpenMode: "diff" }, /comparison/],
-    ["an aggregate folder", { sourceOpenMode: "aggregate-folder", openFilePath: null }, /folder of files/],
+    ["an aggregate holding only a sibling", { sourceOpenMode: "aggregate-folder", openFilePath: null, entries: [entry(sibling, 7)] }, /not among the lines/],
     ["no mode (after a diff closed)", { sourceOpenMode: null }, /no single file open/],
-    ["a different file open", { openFilePath: "C:\\Logs\\other.log" }, /different file open/],
-    [
-      "entries out of line order (the firewall tail, #967)",
-      { entries: [entry(FILE, 1, 100), entry(FILE, 8, 800), entry(FILE, 7), entry(FILE, 9)] },
-      /own line order/,
-    ],
+    ["a different file open", { openFilePath: sibling }, /different file open/],
+    ["ambiguous active entries", { entries: [entry(FILE, 7), entry(FILE, 7)] }, /more than one active entry/i],
     [
       "a rotated file whose line 7 is timed now",
       { entries: [entry(FILE, 1, 100), entry(FILE, 7, 700), entry(FILE, 8, 800), entry(FILE, 9)] },
@@ -463,6 +494,20 @@ describe("Open in Log Viewer: arming the target", () => {
     expect(first.getAttribute("title")).toMatch(/being updated/);
     fireEvent.click(first);
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+  });
+
+  it("does not arm the Log Viewer when the source is now a known archive member", () => {
+    singleFileViewer();
+    mount();
+    const button = openButtons()[0]!;
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    const state = useEvtxStore.getState();
+    vi.spyOn(useEvtxStore, "getState").mockReturnValue({
+      ...state, archiveMembers: [{ path: FILE, kind: "text", outcome: "parsed" }],
+    });
+    fireEvent.click(button);
+    expect.soft(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("event-log");
   });
 
   it("judges the click from the log store as it is NOW, not from what it drew", () => {

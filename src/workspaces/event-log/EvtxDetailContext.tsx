@@ -79,6 +79,7 @@ export function EvtxDetailContext({
       counts?.gaps,
       counts?.scope,
       counts?.unplacedList,
+      counts?.unplacedListComplete,
       counts?.updating,
       unreadSources,
       session,

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { EventLogSourceCoverage, EvtxCoverageGap, EvtxCoverageGapKind } from "./types";
 import {
   assertParseResultShape,
+  coverageForDisplay,
   formatCoverageGap,
   mergeCoverageGaps,
   mergeDiagnosisCoverageGaps,
@@ -540,6 +541,23 @@ describe("typed tail coverage", () => {
       .toEqual([unqualified, remote, total(source, "9007199254741004")]);
   });
 
+  it("keeps mirrored polling out of displayed gaps", () => {
+    const polling = { source: "System", kind: "tailPollingFallback" as const, reason: "using polling" };
+    const message = formatCoverageGap(polling);
+    expect(coverageForDisplay([message], [], [polling])).toEqual({
+      gaps: [], tailTotals: [], polling: [message], gapCount: 0,
+    });
+  });
+
+  it("counts a mirrored tail omission summary once alongside an independent read error", () => {
+    const summary = total("System", "3");
+    const message = formatCoverageGap(summary);
+    const error = "System: read interrupted";
+    expect(coverageForDisplay([message, error], [], [summary])).toEqual({
+      gaps: [error], tailTotals: [message], polling: [], gapCount: 2,
+    });
+  });
+
   it("keeps a successful polling fallback out of diagnosis gaps", () => {
     expect(mergeDiagnosisCoverageGaps([], [], [], [{
       kind: "tailPollingFallback",
@@ -747,6 +765,20 @@ describe("unreadSourcesFrom: the store's coverage state, merged as the diagnosis
     expect(unreadSourcesFrom({ ...none, coverageGaps: ["Security: access denied"] })).toBe(true);
     expect(unreadSourcesFrom({ ...none, coverageGaps: ["System: stopped at 100000 events"] })).toBe(true);
     expect(unreadSourcesFrom({ ...none, coverageGaps: ["Setup: no events"] })).toBe(true);
+  });
+
+  it.each([
+    { kind: "tailPollingFallback", reason: "using polling after subscription was unsupported" },
+    { kind: "provider", reason: "message text unavailable\r\n" },
+  ] as const)("does not count a mirrored $kind notice as an unread source", ({ kind, reason }) => {
+    const gap = { source: "System", kind, reason };
+    const state = {
+      ...none,
+      ...(kind === "tailPollingFallback" ? { tailCoverageGaps: [gap] } : { coverageDetails: [gap] }),
+      coverageGaps: [formatCoverageGap(gap)],
+    };
+    expect(unreadSourcesFrom(state)).toBe(false);
+    expect(unreadSourcesFrom({ ...state, coverageGaps: [...state.coverageGaps, "System: read interrupted"] })).toBe(true);
   });
 
   it("reads the live-tail gaps", () => {

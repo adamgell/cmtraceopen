@@ -347,10 +347,11 @@ export function mergeDiagnosisCoverageGaps(
     kind: gap.kind,
     reason: gap.reason,
   }));
-  const tailGaps = tailCoverageGaps.filter((gap) => gap.kind !== "tailPollingFallback");
+  // Match display copies before excluding successful polling from diagnosis.
   const formattedCoverageGaps = new Set(
-    [...coverageDetails, ...typedManifestGaps, ...tailGaps].map(formatCoverageGap)
+    [...coverageDetails, ...typedManifestGaps, ...tailCoverageGaps].map((gap) => formatCoverageGap(gap).trim())
   );
+  const tailGaps = tailCoverageGaps.filter((gap) => gap.kind !== "tailPollingFallback");
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
     .map((gap) => legacyCoverageGap(gap, "event-log"));
@@ -441,6 +442,40 @@ export function unreadSourcesFrom(state: CoverageState): boolean {
       state.tailCoverageGaps,
     ),
   );
+}
+
+/** Remove display copies before applying any criterion-specific exclusions to typed gaps. */
+export function unmatchedReadErrors(reply: {
+  errorMessages: readonly string[];
+  coverageGaps: readonly EvtxCoverageGap[];
+}): string[] {
+  const unmatched = new Set(reply.errorMessages);
+  for (const gap of reply.coverageGaps) {
+    if (unmatched.size === 0) break;
+    unmatched.delete(formatCoverageGap(gap));
+  }
+  return [...unmatched];
+}
+
+export function coverageForDisplay(
+  legacyGaps: readonly string[],
+  structuredGaps: readonly EvtxCoverageGap[],
+  tailGaps: readonly EvtxCoverageGap[],
+) {
+  const tailDetails = tailGaps.filter(
+    (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
+  );
+  const tailTotals = tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort();
+  const polling = [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))];
+  const displayedSeparately = new Set([...tailTotals, ...polling].map((message) => message.trim()));
+  const gaps = [...new Set([
+    ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
+    ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
+    ...legacyGaps.filter((message) => !displayedSeparately.has(message.trim())),
+    ...tailDetails.map(formatCoverageGap),
+    ...structuredGaps.map(formatCoverageGap),
+  ])];
+  return { gaps, tailTotals, polling, gapCount: gaps.length + tailTotals.length };
 }
 
 /** Wording for the legacy string banner summary. */

@@ -634,7 +634,7 @@ export function timelineWindowRecord(parseResult: EvtxParseResult, windowName: s
 
 /** The window requests with their centers and bounds filled in from the dataset's own records. */
 export function timelineWindowRequests(parseResult: EvtxParseResult) {
-  const newest = parseResult.records.at(-1);
+  const newest = parseResult.records[parseResult.records.length - 1];
   if (newest?.eventId !== 1098) throw new Error("Unexpected newest viewport selection");
   const requests = [...TIMELINE_WINDOW_REQUESTS, { name: "viewportContext", halfWidthMs: 300_000 }];
   return requests.flatMap(({ name, halfWidthMs }) => {

@@ -430,6 +430,16 @@ describe("a reply for a session that is not the one asked about", () => {
     expect(loaded.stoppedBy).toBe("error");
   };
 
+  it("drops widening probes whose session totals disagree at the same revision", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(2) });
+    engine.tamperWindow.set(1, (reply) => ({ ...reply, totalItems: reply.totalItems + 1 }));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    dropped(loaded);
+  });
+
   it("drops the read when the window reply is for another revision, and asks for nothing more", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(300), replyCap: 100 });
     engine.tamperWindow.set(0, (reply) => ({ ...reply, revision: 3 }));

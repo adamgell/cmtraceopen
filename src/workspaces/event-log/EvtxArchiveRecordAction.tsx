@@ -42,7 +42,10 @@ export function EvtxArchiveRecordAction({ origin, label, updating, fontSize, nav
       aria-description={reason ?? undefined}
       title={reason ?? undefined}
       disabledFocusable={reason !== null}
-      onClick={reason === null && origin !== null ? () => show(origin, citedRecord, untimedOnly) : undefined}
+      onClick={reason === null && origin !== null && match?.kind === "select" ? () => {
+        const rendered = citedRecord ?? records.find((record) => record.id === match.recordId);
+        if (rendered !== undefined) show(origin, rendered, untimedOnly);
+      } : undefined}
     >
       Show in table
     </Button>

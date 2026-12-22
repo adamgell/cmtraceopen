@@ -721,7 +721,7 @@ describe("the row of the selected event", () => {
   it("lists the steps in time order, four at most, and counts the rest", () => {
     const record = recordFor(1);
     const edges = [1, 2, 3, 4, 5, 6].slice(1).map((n) => synthetic(`e${n}`, rid(1), rid(n + 0)));
-    const items = [1, 2, 3, 4, 5, 6].map((n) => eventItem(n, record.timestampEpoch + (6 - n) * 1_000));
+    const items = [1, 2, 3, 4, 5, 6].map((n) => eventItem(n, record.timestampEpoch - (n - 1) * 1_000));
     const model = ready({ record, window: windowAround(record, items), counts: counts(edges), unreadSources: false });
     expect(model.steps).toHaveLength(4);
     expect(model.steps.map((step) => step.timestampMs)).toEqual([...model.steps.map((s) => s.timestampMs)].sort((a, b) => a - b));
@@ -781,7 +781,7 @@ describe("a window that was not read whole makes no definite claim about the res
   it("words the counts of what the lists leave out as lower bounds, and as exact ones for a window read whole", () => {
     const members = [1, 2, 3, 4, 5, 6];
     const edges = members.slice(1).map((n) => synthetic(`e${n}`, rid(1), rid(n)));
-    const items = members.map((n) => eventItem(n, t + (6 - n) * 1_000));
+    const items = members.map((n) => eventItem(n, t - (n - 1) * 1_000));
     const context = [20, 21, 22, 23, 24, 25].map((n, i) => eventItem(n, t + 10_000 + i * 1_000));
     const whole = ready({ record, window: windowAround(record, [...items, ...context]), counts: counts(edges), unreadSources: false });
     expect(whole.complete).toBe(true);
@@ -1086,7 +1086,7 @@ describe("the lanes: five at most, the event's first", () => {
     expect(plot.members).toHaveLength(150);
     expect(plot.omittedMarkers).toBe(1);
     expect.soft(plot.lanes.map((lane) => lane.label)).toContain("Zulu");
-    expect.soft(plot.members.at(-1)).toMatchObject({ id: rid(1), timestampMs: t, sequenceIndex: 150 });
+    expect.soft(plot.members[plot.members.length - 1]).toMatchObject({ id: rid(1), timestampMs: t, sequenceIndex: 150 });
     expect.soft(model.facts.get(rid(1))?.role).toBe("selected");
     const times = plot.members.map((marker) => marker.timestampMs);
     expect(times).toEqual([...times].sort((a, b) => a - b));
@@ -1164,8 +1164,18 @@ describe("what the dock does not claim", () => {
 
   describe("entries the session could not place are in no window (#842, review A1)", () => {
     const own = () => [eventItem(1, t)];
-    const withUnplaced = (unplacedList: { items: never[]; total: number | null }, extra: Partial<DockModelInput> = {}) =>
+    const withUnplaced = (unplacedList: NonNullable<CountsOptions["unplacedList"]>, extra: Partial<DockModelInput> = {}) =>
       ready({ record, window: windowAround(record, own()), counts: counts([], { unplacedList }), unreadSources: false, ...extra });
+
+    it.each([
+      [1, "How many entries have no usable time is not known"],
+      [7, "7 entries have no usable time and appear in no window."],
+    ] as const)("checks the unplaced total %i against two preview entries", (total, message) => {
+      const items = [2, 3].map((n) => ({ origin: eventItem(n, t).origin, message: "", reason: "missingTimestamp" as const }));
+      const { empty } = withUnplaced({ items, total });
+      expect(empty?.absolute).toBe(false);
+      expect(empty?.text).toContain(message);
+    });
 
     it("makes the absence claim for a known count of zero, from the paired counts", () => {
       expect(withUnplaced({ items: [], total: 0 }).empty).toEqual({
