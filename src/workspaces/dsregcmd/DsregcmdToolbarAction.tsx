@@ -26,6 +26,37 @@ function run(label: string, action: () => Promise<void>) {
   });
 }
 
+export function EmptySourceActions() {
+  const {
+    commandState,
+    captureDsregcmdSource,
+    pasteDsregcmdSource,
+    openSourceFileDialog,
+    openSourceFolderDialog,
+  } = useAppActions();
+
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 16 }}>
+      {([
+        ["Capture now", captureDsregcmdSource, Camera16Regular],
+        ["Paste", pasteDsregcmdSource, ClipboardPaste16Regular],
+        ["Open file", openSourceFileDialog, DocumentText16Regular],
+        ["Open folder", openSourceFolderDialog, FolderOpen16Regular],
+      ] as const).map(([label, action, Icon]) => (
+        <Button
+          key={label}
+          icon={<Icon />}
+          appearance={label === "Capture now" ? "primary" : "secondary"}
+          disabled={!commandState.canOpenSources}
+          onClick={() => run(label, action)}
+        >
+          {label}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
 export function DsregcmdToolbarAction() {
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const {

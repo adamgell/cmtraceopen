@@ -17,6 +17,7 @@ import {
   type DsregcmdSectionId,
 } from "./dsregcmd-store";
 import { useDsregcmdDerived } from "./use-dsregcmd-derived";
+import { EmptySourceActions } from "./DsregcmdToolbarAction";
 import { DsregcmdEventLogSurface } from "./DsregcmdEventLogSurface";
 import { redactDsregcmdStatusText, writeTextOutputFile } from "../../lib/commands";
 import {
@@ -341,7 +342,9 @@ export function DsregcmdWorkspace() {
       <EmptyWorkspace
         title="No dsregcmd source loaded"
         body="Use the toolbar actions to analyze dsregcmd /status output. Open a bundle root, its evidence folder, or its command-output folder, or run a live capture that stages dsregcmd and registry evidence together."
-      />
+      >
+        <EmptySourceActions />
+      </EmptyWorkspace>
     );
   }
 
