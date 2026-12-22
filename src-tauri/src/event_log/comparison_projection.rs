@@ -112,11 +112,15 @@ impl ComparisonProjection {
             keywords: record.keywords.as_deref().filter(|_| has(Field::Keywords)),
             message: has(Field::Message).then_some(record.message.as_str()),
             mapped: if self.all_mapped || !self.mapped_properties.is_empty() {
+                let mut seen = HashSet::new();
                 record
                     .mapped
                     .iter()
                     .filter(|value| {
-                        self.all_mapped || self.mapped_properties.contains(&value.property)
+                        // columnValue uses the first exact match, even when it renders empty.
+                        (self.all_mapped || self.mapped_properties.contains(&value.property))
+                            && seen.insert(value.property.as_str())
+                            && value.complete
                     })
                     .collect()
             } else {
@@ -312,12 +316,14 @@ mod tests {
         .expect("valid test record")
     }
 
+    const COUNT_EVENT_XML: &str = "<Event><System><Provider Name='Fixture Provider'/><EventID>42</EventID>                   <Level>2</Level><TimeCreated SystemTime='2026-08-11T12:00:00.001Z'/>                   <Channel>Application</Channel></System>                   <EventData><Data Name='detail'>fixture text</Data></EventData></Event>";
+
     #[test]
     fn default_live_comparison_skips_provider_resolution_and_record_build() {
         use super::super::{event_node::parse_event_xml, rendered};
         use cmtraceopen_parser::eventmap::MapRegistry;
 
-        let xml = "<Event><System><Provider Name='Fixture Provider'/><EventID>42</EventID>                   <Level>2</Level><TimeCreated SystemTime='2026-08-11T12:00:00.001Z'/>                   <Channel>Application</Channel></System>                   <EventData><Data Name='detail'>fixture text</Data></EventData></Event>";
+        let xml = COUNT_EVENT_XML;
         let parsed = parse_event_xml(xml).expect("well-formed fixture");
         let channel = "ForwardedEvents";
         let maps = MapRegistry::new();
@@ -348,6 +354,45 @@ mod tests {
         assert_eq!(payload, to_value(projection.record(&expected)).unwrap());
         assert_eq!(payload["channel"], "ForwardedEvents");
         assert_eq!((resolution_calls, record_builds), (0, 0));
+    }
+
+    #[test]
+    #[ignore = "opt-in count-only comparison payload measurement"]
+    fn measure_count_only_comparison_batches() {
+        use super::super::event_node::parse_event_xml;
+
+        const TOTAL: usize = 100_000;
+        const CHUNK: usize = 256;
+        let keys = ["timestampEpoch", "provider", "channel", "eventId", "level"];
+        let parsed = parse_event_xml(COUNT_EVENT_XML).expect("well-formed fixture");
+        let projection = ComparisonProjection::default();
+        let (mut rows, mut bytes) = (0usize, 0usize);
+        for start in (0..TOTAL).step_by(CHUNK) {
+            let size = CHUNK.min(TOTAL - start);
+            let mut batch = QueryBatch::default();
+            for _ in 0..size {
+                batch.push_event(
+                    Some(&projection),
+                    &parsed,
+                    "ForwardedEvents",
+                    |_, _| panic!("unexpected provider resolution"),
+                    |_, _, _| panic!("unexpected full-record build"),
+                );
+            }
+            assert!(batch.records.is_empty());
+            let payload = to_vec(&batch.counts).unwrap();
+            let decoded: Vec<serde_json::Value> = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(decoded.len(), size);
+            for row in &decoded {
+                let fields = row.as_object().expect("count row");
+                assert_eq!(fields.len(), keys.len());
+                assert!(keys.iter().all(|key| fields.contains_key(*key)));
+            }
+            rows += decoded.len();
+            bytes += payload.len();
+        }
+        assert_eq!(rows, TOTAL);
+        println!("count-only JSON arrays: {rows} rows, {bytes} bytes");
     }
 
     #[test]
@@ -472,6 +517,52 @@ mod tests {
             .expect("serializable count batch")
             .len();
         assert!(comparison_bytes < ordinary_bytes / 10);
+    }
+
+    fn check_mapped_duplicates(all_mapped: bool, complete: bool) {
+        let mut sample = record();
+        let mut duplicate = sample.mapped[0].clone();
+        duplicate.text = sample.message.clone();
+        sample.mapped.push(duplicate);
+        sample.mapped[0].complete = complete;
+
+        let mut projection = ComparisonProjection::default();
+        let mut expected = to_value(projection.record(&sample)).unwrap();
+        projection.all_mapped = all_mapped;
+        if !all_mapped {
+            projection.mapped_properties.insert("RemoteHost".into());
+        }
+        let mut mapped = Vec::new();
+        if complete {
+            mapped.push(&sample.mapped[0]);
+        }
+        if all_mapped {
+            mapped.push(&sample.mapped[1]); // distinct lowercase property
+        }
+        if !mapped.is_empty() {
+            expected["mapped"] = json!(mapped);
+        }
+        assert_eq!(to_value(projection.record(&sample)).unwrap(), expected);
+    }
+
+    #[test]
+    fn mapped_selected_complete_first() {
+        check_mapped_duplicates(false, true);
+    }
+
+    #[test]
+    fn mapped_selected_partial_first() {
+        check_mapped_duplicates(false, false);
+    }
+
+    #[test]
+    fn mapped_all_complete_first() {
+        check_mapped_duplicates(true, true);
+    }
+
+    #[test]
+    fn mapped_all_partial_first() {
+        check_mapped_duplicates(true, false);
     }
 
     #[test]

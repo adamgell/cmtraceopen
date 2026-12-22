@@ -174,6 +174,40 @@ describe("computePriorWindow", () => {
 });
 
 describe("createAggregator", () => {
+  it.each([
+    ["visibleColumns", "show"], ["visibleColumns", "hide"],
+    ["allColumns", "show"], ["allColumns", "hide"],
+  ] as const)("keeps mapped comparison counts identical for %s / %s", (scope, action) => {
+    const all = scope === "allColumns";
+    for (const complete of [true, false]) {
+      const first = { property: "RemoteHost", text: "selected value", complete };
+      const other = { property: "remotehost", text: "different column", complete: true };
+      const duplicate = { ...first, text: "lab target", complete: true };
+      const full = record({ mapped: [first, other, duplicate] });
+      const { timestampEpoch, provider, channel, eventId, level } = full;
+      const mapped = [...(complete ? [first] : []), ...(all ? [other] : [])];
+      const projected = {
+        timestampEpoch, provider, channel, eventId, level,
+        ...(mapped.length ? { mapped } : {}),
+      };
+      for (const [query, matches] of [
+        [first.text, complete], [other.text, all], [duplicate.text, false],
+      ] as const) {
+        const criteria = visibility({
+          visibleColumns: ["mapped:RemoteHost"],
+          quickFilter: { ...DEFAULT_QUICK_FILTER, query, scope, action },
+        });
+        const expected = Number(action === "show" ? matches : !matches);
+        const totals = [full, projected].map((row) => {
+          const aggregator = createAggregator(priorFor(), criteria);
+          aggregator.add([row]);
+          return aggregator.finish().counts.total;
+        });
+        expect(totals, `${query}, complete=${complete}`).toEqual([expected, expected]);
+      }
+    }
+  });
+
   it("counts levels, channels and the distinct (provider, event id) set across batches", () => {
     const prior = priorFor();
     const aggregator = createAggregator(prior, visibility());
