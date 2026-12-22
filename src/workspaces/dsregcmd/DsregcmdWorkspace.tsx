@@ -5,9 +5,9 @@ import {
   useRef,
   useState,
 } from "react";
-import { Button, Textarea, tokens } from "@fluentui/react-components";
+import { Button, tokens } from "@fluentui/react-components";
 import { ArrowLeft16Regular } from "@fluentui/react-icons";
-import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
+import { DsregcmdRawInput, indexRawLines, rawKey } from "./DsregcmdRawInput";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
@@ -60,8 +60,12 @@ export function DsregcmdWorkspace() {
     message: string;
   } | null>(null);
   const exportStatus = feedback?.revision === revision ? feedback : null;
-  const [revealedRevision, setRevealedRevision] = useState<number | null>(null);
-  const showRawInput = revealedRevision === revision;
+  const { lines, byKey } = useMemo(() => indexRawLines(rawInput), [rawInput]);
+  const [reveal, setReveal] = useState<{
+    revision: number;
+    highlighted: ReadonlySet<number>;
+  } | null>(null);
+  const showRawInput = reveal?.revision === revision;
   const showNotReported = useDsregcmdStore((s) => s.showNotReported);
   const setShowNotReported = useDsregcmdStore((s) => s.setShowNotReported);
   const activeTab = useDsregcmdStore((s) => s.activeTab);
@@ -627,9 +631,18 @@ export function DsregcmdWorkspace() {
                 gap: "12px",
               }}
             >
-              {diagnostics.map((issue) => (
-                <IssueCard key={issue.id} issue={issue} />
-              ))}
+              {diagnostics.map((issue) => {
+                const matches = issue.evidence.flatMap((item) => byKey.get(rawKey(item)) ?? []);
+                return (
+                  <IssueCard
+                    key={issue.id}
+                    issue={issue}
+                    onViewRaw={matches.length
+                      ? () => setReveal({ revision, highlighted: new Set(matches) })
+                      : undefined}
+                  />
+                );
+              })}
             </div>
           )}
         </SectionFrame>
@@ -967,7 +980,8 @@ export function DsregcmdWorkspace() {
             </Button>
             <Button
               appearance={showRawInput ? "primary" : "secondary"}
-              onClick={() => setRevealedRevision(showRawInput ? null : revision)}
+              aria-expanded={showRawInput}
+              onClick={() => setReveal(showRawInput ? null : { revision, highlighted: new Set() })}
             >
               {showRawInput ? "Hide raw input" : "Show raw input"}
             </Button>
@@ -984,21 +998,7 @@ export function DsregcmdWorkspace() {
             </div>
           )}
           {showRawInput && (
-            <Textarea
-              readOnly
-              value={rawInput}
-              style={{
-                marginTop: "12px",
-                width: "100%",
-                minHeight: "220px",
-                resize: "vertical",
-                fontFamily: LOG_MONOSPACE_FONT_FAMILY,
-                fontSize: "12px",
-                padding: "10px",
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                backgroundColor: tokens.colorNeutralBackground2,
-              }}
-            />
+            <DsregcmdRawInput lines={lines} highlighted={reveal.highlighted} />
           )}
         </SectionFrame>
         </div>

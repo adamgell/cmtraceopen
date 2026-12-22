@@ -1,8 +1,11 @@
-import { Badge, tokens } from "@fluentui/react-components";
+import { Badge, Button, tokens } from "@fluentui/react-components";
 import type { DsregcmdDiagnosticInsight } from "./types";
 import { getSeverityColor } from "./dsregcmd-formatters";
 
-export function IssueCard({ issue }: { issue: DsregcmdDiagnosticInsight }) {
+export function IssueCard({ issue, onViewRaw }: {
+  issue: DsregcmdDiagnosticInsight;
+  onViewRaw?: () => void;
+}) {
   const colors = getSeverityColor(issue.severity);
 
   return (
@@ -125,6 +128,9 @@ export function IssueCard({ issue }: { issue: DsregcmdDiagnosticInsight }) {
             ))}
           </ul>
         </div>
+      )}
+      {onViewRaw && (
+        <Button appearance="subtle" size="small" onClick={onViewRaw}>View raw lines</Button>
       )}
     </article>
   );

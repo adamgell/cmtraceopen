@@ -259,11 +259,62 @@ describe("DsregcmdWorkspace export boundary", () => {
     render(<DsregcmdWorkspace />);
     const reveal = () => fireEvent.click(screen.getByRole("button", { name: "Show raw input" }));
     reveal();
-    expect(screen.getByRole("textbox")).toHaveValue("AzureAdJoined : YES");
+    const raw = () => screen.getByRole("region", { name: "Raw input" });
+    expect(raw()).toHaveTextContent("AzureAdJoined : YES");
     act(() => useDsregcmdStore.getState().setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext()));
-    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+    expect(screen.queryByText(/adele\.vance@contoso/)).toBeNull();
     reveal();
-    expect(screen.getByRole("textbox")).toHaveValue(CLEARTEXT_STATUS);
+    for (const line of CLEARTEXT_STATUS.trim().split("\n")) {
+      expect(raw()).toHaveTextContent(line.trim());
+    }
+    expect(writeText).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("reveals exact raw keys, including repeats, and focuses the first matching line", () => {
+    const result = analysisResult();
+    const [prt, domain] = result.diagnostics;
+    const [update, time] = prt.evidence;
+    const [domainLine] = domain.evidence;
+    const raw = [
+      `AzureAdJoined : ${domainLine}`,
+      `  ${update.replace(":", " :")}`,
+      "",
+      `AzureAd${domainLine}`,
+      time,
+      update,
+    ].join("\r\n");
+    const load = () => useDsregcmdStore.getState().setResults(raw, result, sourceContext());
+    load();
+    render(<DsregcmdWorkspace />);
+    const card = (title: string) => {
+      const article = screen.getAllByRole("article").find((node) => within(node).queryByText(title));
+      if (!article) throw new Error(`Missing finding ${title}`);
+      return within(article);
+    };
+    const action = { name: "View raw lines" };
+    expect(card(domain.title).queryByRole("button", action)).toBeNull();
+    expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+    const open = () => fireEvent.click(card(prt.title).getByRole("button", action));
+    open();
+    const panel = () => screen.getByRole("region", { name: "Raw input" });
+    const rows = within(panel()).getAllByRole("listitem");
+    expect(rows).toHaveLength(6);
+    rows.forEach((row, index) => expect(row.firstElementChild?.textContent).toBe(String(index + 1)));
+    expect(rows.filter((row) => row.querySelector("mark"))).toEqual([rows[1], rows[4], rows[5]]);
+    expect(rows[1]).toHaveFocus();
+    card(prt.title).getByRole("button", action).focus();
+    open();
+    expect(rows[1]).toHaveFocus();
+    act(load);
+    expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show raw input" }));
+    expect(panel().querySelector("mark")).toBeNull();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it("ignores a late projection after a newer capture has been copied", async () => {
