@@ -1,14 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   compileFieldQuery,
   countByLevel,
-  countHiddenForWantOfTimestamp,
   EVTX_LEVELS,
-  EVTX_LEVEL_RANK,
-  EVTX_RAW_LEVEL,
   fieldQueryError,
-  hasUsableTimestamp,
-  isWithinTimeRange,
+  type EvtxEventIdSelector,
+  isEventRecord,
   isWithinTimeWindow,
   levelsAfterToggle,
   levelsFilteredAtSource,
@@ -18,7 +15,6 @@ import {
   selectVisibleRecords,
   sortRecords,
   type EvtxQuickFilter,
-  type VisibleRecordsInput,
 } from "./evtx-filter";
 import * as evtxColumns from "./evtx-columns";
 import * as evtxQueryGrammar from "./evtx-query-grammar";
@@ -45,13 +41,11 @@ const record = (overrides: Partial<EvtxRecord> = {}): EvtxRecord => ({
   computer: "DESKTOP",
   message: "Boot completed",
   eventData: [{ name: "User", value: "Ada" }],
+  insertionStrings: ["Ada"],
   rawXml: "<Event />",
   sourceLabel: "Application",
   ...overrides,
 });
-
-/** The two transient criteria off: every call of the selector states them (they are required). */
-const NO_TRANSIENT = { timeRange: null, scopeRecords: null } as const;
 
 const quick = (overrides: Partial<EvtxQuickFilter> = {}): EvtxQuickFilter => ({
   mode: "oneString",
@@ -68,7 +62,6 @@ const visible = (
   records: EvtxRecord[] = [record()]
 ) =>
   selectVisibleRecords({
-    ...NO_TRANSIENT,
     records,
     selectedChannels: new Set(["Application"]),
     filterLevels: new Set(EVTX_LEVELS),
@@ -79,6 +72,12 @@ const visible = (
   });
 
 describe("Event ID selectors", () => {
+  it("requires an ID for singles and both endpoints for ranges", () => {
+    expectTypeOf<{ kind: "single" }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; high: number }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; low: number }>().not.toExtend<EvtxEventIdSelector>();
+  });
+
   it("returns no selectors for an empty filter", () => {
     expect(parseEventIdSelectors("   ")).toEqual({ selectors: [], invalid: false });
   });
@@ -165,6 +164,29 @@ describe("quick filter semantics", () => {
       visible(quick({ query: "Ada", scope: "allColumns" }))
     ).toHaveLength(1);
   });
+  it("does not search the presentation-only unavailable marker", () => {
+    expect(selectVisibleRecords({
+      records: [record({ insertionStrings: undefined })],
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "",
+      filterSearch: "",
+      quickFilter: quick({ query: "Unavailable", scope: "visibleColumns" }),
+      visibleColumns: ["string:3"],
+    })).toEqual([]);
+  });
+  it("discovers insertion-string candidates when visible columns are unset", () => {
+    const insertionOnly = record({ eventData: [] });
+    expect(selectVisibleRecords({
+      records: [insertionOnly],
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "",
+      filterSearch: "",
+      quickFilter: quick({ query: "Ada", scope: "visibleColumns" }),
+    })).toEqual([insertionOnly]);
+  });
+
   it("discovers all-column fields once for a visible-record pass", () => {
     const records = [
       record({ id: 1, eventRecordId: 1 }),
@@ -204,7 +226,6 @@ describe("quick filter semantics", () => {
     const providerOnly = record({ provider: "ProviderOnly", message: "Other message" });
     expect(
       selectVisibleRecords({
-        ...NO_TRANSIENT,
         records: [providerOnly],
         selectedChannels: new Set(["Application"]),
         filterLevels: new Set(["Information"]),
@@ -239,7 +260,6 @@ describe("ordinary Event ID invalid input", () => {
   it.each(["4294967296", "-1", "not-an-id"])("matches no records for %s", (filterEventIds) => {
     expect(
       selectVisibleRecords({
-        ...NO_TRANSIENT,
         records: [record()],
         selectedChannels: new Set(["Application"]),
         filterLevels: new Set(["Information"]),
@@ -252,7 +272,6 @@ describe("ordinary Event ID invalid input", () => {
 it("excludes records outside the selected level set", () => {
   expect(
     selectVisibleRecords({
-      ...NO_TRANSIENT,
       records: [record({ level: "Error" })],
       selectedChannels: new Set(["Application"]),
       filterLevels: new Set(["Information"]),
@@ -271,7 +290,6 @@ describe("event id range matching", () => {
     );
     expect(
       selectVisibleRecords({
-        ...NO_TRANSIENT,
         records,
         selectedChannels: new Set(["Application"]),
         filterLevels: new Set(["Information"]),
@@ -281,6 +299,21 @@ describe("event id range matching", () => {
     ).toHaveLength(4999);
   });
 });
+
+describe("isEventRecord", () => {
+  it("is false only for an archived text-log line", () => {
+    expect(isEventRecord(record({ originKind: "log" }))).toBe(false);
+    expect(isEventRecord(record({ originKind: "event" }))).toBe(true);
+    // A live or file record carries no origin; it is a Windows event.
+    expect(isEventRecord(record())).toBe(true);
+  });
+
+  it("does not read the event ID, which is 0 on a text-log line and may be 0 on an event", () => {
+    expect(isEventRecord(record({ originKind: "log", eventId: 4624 }))).toBe(false);
+    expect(isEventRecord(record({ originKind: "event", eventId: 0 }))).toBe(true);
+  });
+});
+
 describe("time-window boundaries", () => {
   it("includes the exact lower boundary and excludes older records", () => {
     const now = 10_000;
@@ -296,7 +329,6 @@ describe("time-window boundaries", () => {
     const inWindow = record({ timestampEpoch: now - 60 * 60 * 1000 });
     const old = record({ timestampEpoch: now - 60 * 60 * 1000 - 1 });
     const visibleRecords = selectVisibleRecords({
-      ...NO_TRANSIENT,
       records: [inWindow, old],
       selectedChannels: new Set(["Application"]),
       filterLevels: new Set(["Information"]),
@@ -366,35 +398,6 @@ describe("countByLevel", () => {
   it("has a key for every level the filter bar lists, in severity order", () => {
     expect(EVTX_LEVELS).toEqual(["Critical", "Error", "Warning", "Information", "Verbose"]);
     expect(Object.keys(countByLevel([]))).toEqual([...EVTX_LEVELS]);
-  });
-});
-
-describe("the level maps", () => {
-  it("names the Windows raw level of every level, apart from the display order", () => {
-    expect(EVTX_RAW_LEVEL).toEqual({
-      Critical: 1,
-      Error: 2,
-      Warning: 3,
-      Information: 4,
-      Verbose: 5,
-    });
-    expect(Object.keys(EVTX_RAW_LEVEL).sort()).toEqual([...EVTX_LEVELS].sort());
-  });
-
-  it("ranks the levels by their place in EVTX_LEVELS, most severe first", () => {
-    expect(EVTX_LEVEL_RANK).toEqual({
-      Critical: 0,
-      Error: 1,
-      Warning: 2,
-      Information: 3,
-      Verbose: 4,
-    });
-    const sorted = sortRecords(
-      [record({ level: "Verbose" }), record({ level: "Critical" }), record({ level: "Warning" })],
-      "level",
-      "asc",
-    );
-    expect(sorted.map((r) => r.level)).toEqual(["Critical", "Warning", "Verbose"]);
   });
 });
 
@@ -497,7 +500,6 @@ const names = (records: EvtxRecord[]) =>
 const searched = (filterSearch: string, quickFilter?: EvtxQuickFilter) =>
   names(
     selectVisibleRecords({
-      ...NO_TRANSIENT,
       records: allFieldRecords,
       selectedChannels: fieldChannels,
       filterLevels: new Set(EVTX_LEVELS),
@@ -513,6 +515,30 @@ const fieldQuick = (query: string, overrides: Partial<EvtxQuickFilter> = {}) =>
   searched("", quick({ mode: "fieldQuery", query, ...overrides }));
 
 describe("field query terms", () => {
+  it("distinguishes Event ID zero from an archived text row without an Event ID", () => {
+    const event = record({ id: 1, originKind: "event", eventId: 0 });
+    const log = record({ id: 2, originKind: "log", eventId: 0, sourceLabel: "bundle.zip::App.log" });
+    const records = [event, log];
+    const search = (filterSearch: string, filterEventIds = "") => selectVisibleRecords({
+      records, selectedChannels: new Set(["Application"]), filterLevels: new Set(EVTX_LEVELS),
+      filterEventIds, filterSearch,
+    });
+    expect.soft(search("id:0")).toEqual([event]);
+    expect.soft(search("-id:0")).toEqual([log]);
+    expect.soft(search("", "0")).toEqual([event]);
+    expect.soft(visible(quick({ mode: "eventIds", query: "0" }), records)).toEqual([event]);
+    expect.soft(visible(quick({ mode: "fieldQuery", query: "id:0-1" }), records)).toEqual([event]);
+    expect.soft(visible(quick({ mode: "fieldQuery", query: "id:0", action: "hide" }), records)).toEqual([log]);
+    expect(search("source:App.log OR id:0")).toEqual(records);
+    const visibleZero = (action: "show" | "hide") => selectVisibleRecords({
+      records, selectedChannels: new Set(["Application"]), filterLevels: new Set(EVTX_LEVELS),
+      filterSearch: "", filterEventIds: "", visibleColumns: ["eventId"],
+      quickFilter: quick({ mode: "fieldQuery", query: "0", scope: "visibleColumns", action }),
+    });
+    expect.soft(visibleZero("show")).toEqual([event]);
+    expect.soft(visibleZero("hide")).toEqual([log]);
+  });
+
   it("id: matches single IDs and inclusive ranges exactly, as the Event IDs mode does", () => {
     expect(searched("id:76")).toEqual(["mdm"]);
     expect(searched("id:1098,76")).toEqual(["aad", "mdm"]);
@@ -669,7 +695,6 @@ describe("the fieldQuery quick-filter mode", () => {
     try {
       for (const query of ["provider:installer", "installer"]) {
         expect.soft(selectVisibleRecords({
-          ...NO_TRANSIENT,
           records: [installer],
           selectedChannels: new Set([installer.channel]),
           filterLevels: new Set(EVTX_LEVELS),
@@ -840,7 +865,6 @@ describe("source: matches the grid record's source label", () => {
   const sources = [evtxFile, archiveText, live, remote];
   const matching = (query: string) =>
     selectVisibleRecords({
-      ...NO_TRANSIENT,
       records: sources,
       selectedChannels: new Set(sources.map((entry) => entry.channel)),
       filterLevels: new Set(EVTX_LEVELS),
@@ -856,223 +880,5 @@ describe("source: matches the grid record's source label", () => {
     expect(matching("source:evidence.zip::")).toEqual([22]);
     expect(matching("source:live")).toEqual([23]);
     expect(matching('source:"Remote: PC-07"')).toEqual([24]);
-  });
-});
-
-describe("transient criteria in selectVisibleRecords", () => {
-  const at = (id: number, timestampEpoch: number | null, overrides: Partial<EvtxRecord> = {}) =>
-    record({ id, eventRecordId: id, timestampEpoch, ...overrides });
-  const base = (records: EvtxRecord[]) => ({
-    records,
-    selectedChannels: new Set(["Application", "System"]),
-    filterLevels: new Set(EVTX_LEVELS),
-    filterEventIds: "",
-    filterSearch: "",
-    ...NO_TRANSIENT,
-  });
-  const ids = (list: EvtxRecord[]) => list.map((r) => r.id);
-
-  describe("the time range", () => {
-    const records = [at(1, 99), at(2, 100), at(3, 200), at(4, 299), at(5, 300), at(6, 301)];
-    const range = { startMs: 100, endMs: 300 };
-
-    it("is half open: the start is inside it and the end is not", () => {
-      expect(ids(selectVisibleRecords({ ...base(records), timeRange: range }))).toEqual([2, 3, 4]);
-      expect(isWithinTimeRange(at(1, 100), range)).toBe(true);
-      expect(isWithinTimeRange(at(1, 300), range)).toBe(false);
-    });
-
-    it("lets two adjacent ranges share no event", () => {
-      const left = selectVisibleRecords({ ...base(records), timeRange: { startMs: 100, endMs: 200 } });
-      const right = selectVisibleRecords({ ...base(records), timeRange: { startMs: 200, endMs: 300 } });
-      expect(ids(left)).toEqual([2]);
-      expect(ids(right)).toEqual([3, 4]);
-    });
-
-    it("places finite timestamps on either side of epoch zero and excludes missing clocks", () => {
-      const rows = [at(1, 0), at(2, Number.NaN), at(3, -5), at(4, 150), at(5, null)];
-      const input = { ...base(rows), timeRange: { startMs: -10, endMs: 1000 } };
-      expect(ids(selectVisibleRecords(input))).toEqual([1, 3, 4]);
-      expect(countHiddenForWantOfTimestamp(input)).toBe(2);
-      expect(isWithinTimeRange(at(1, 0), { startMs: 0, endMs: 1 })).toBe(true);
-      expect(isWithinTimeRange(at(1, 0), { startMs: -1, endMs: 0 })).toBe(false);
-      for (const timestamp of [null, Number.NaN, Infinity, -Infinity]) {
-        expect(hasUsableTimestamp(at(1, timestamp))).toBe(false);
-      }
-    });
-
-    it("changes nothing when it is null", () => {
-      expect(selectVisibleRecords({ ...base(records), timeRange: null })).toEqual(records);
-    });
-  });
-
-  describe("the record scope", () => {
-    const records = [at(1, 10), at(2, 20), at(3, 30), at(4, 40)];
-
-    it("keeps only the scoped records, and nothing for an empty scope", () => {
-      expect(ids(selectVisibleRecords({ ...base(records), scopeRecords: new Set([records[1], records[3]]) }))).toEqual([
-        2, 4,
-      ]);
-      expect(selectVisibleRecords({ ...base(records), scopeRecords: new Set() })).toEqual([]);
-    });
-
-    it("changes nothing when it is null", () => {
-      expect(selectVisibleRecords({ ...base(records), scopeRecords: null })).toEqual(records);
-    });
-
-    it("holds records by object, so a record that merely looks the same is not in the scope", () => {
-      const twin = { ...records[1] };
-      expect(selectVisibleRecords({ ...base(records), scopeRecords: new Set([twin]) })).toEqual([]);
-    });
-
-    it("keeps its records when the store renumbers their ids in place", () => {
-      const scope = new Set([records[0], records[2]]);
-      // A merge sorts the list again and rewrites every id; the objects stay.
-      const renumbered = [at(0, 5), ...records];
-      renumbered.forEach((r, index) => {
-        r.id = index;
-      });
-      expect(selectVisibleRecords({ ...base(renumbered), scopeRecords: scope })).toEqual([
-        records[0],
-        records[2],
-      ]);
-      expect(ids(selectVisibleRecords({ ...base(renumbered), scopeRecords: scope }))).toEqual([1, 3]);
-    });
-  });
-
-  describe("with every other criterion", () => {
-    const records = [
-      at(1, 100, { level: "Error", channel: "System", message: "disk failure" }),
-      at(2, 110, { level: "Error", channel: "Application", message: "disk failure" }),
-      at(3, 120, { level: "Warning", channel: "System", message: "disk failure" }),
-      at(4, 130, { level: "Error", channel: "System", message: "network down" }),
-      at(5, 500, { level: "Error", channel: "System", message: "disk failure" }),
-    ];
-    const everything = {
-      ...base(records),
-      selectedChannels: new Set(["System"]),
-      filterLevels: new Set<EvtxLevel>(["Error"]),
-      filterSearch: "disk",
-      timeRange: { startMs: 100, endMs: 200 },
-      scopeRecords: new Set(records),
-    };
-
-    it("ANDs the range and the scope with channels, levels and the search", () => {
-      expect(ids(selectVisibleRecords(everything))).toEqual([1]);
-    });
-
-    it("lets each one narrow what the rest leave", () => {
-      expect(ids(selectVisibleRecords({ ...everything, timeRange: null }))).toEqual([1, 5]);
-      expect(ids(selectVisibleRecords({ ...everything, scopeRecords: new Set([records[4]]) }))).toEqual([]);
-      expect(ids(selectVisibleRecords({ ...everything, scopeRecords: new Set([records[0], records[3]]) }))).toEqual([1]);
-    });
-
-    it("ANDs them with a hide rule", () => {
-      // Hiding "disk" leaves record 4, which the range and the scope still allow.
-      const hide = quick({ query: "disk", action: "hide" });
-      expect(ids(selectVisibleRecords({ ...everything, filterSearch: "", quickFilter: hide }))).toEqual([4]);
-    });
-
-    it("ANDs them with the time window", () => {
-      const hour = 60 * 60 * 1000;
-      // The window's lower edge is 100 ms: record 1 sits on it and stays, one ms later it does not.
-      expect(ids(selectVisibleRecords({ ...everything, timeWindow: "1h", nowEpoch: 100 + hour }))).toEqual([1]);
-      expect(ids(selectVisibleRecords({ ...everything, timeWindow: "1h", nowEpoch: 101 + hour }))).toEqual([]);
-    });
-  });
-
-  describe("countHiddenForWantOfTimestamp", () => {
-    const records = [
-      at(1, 150),
-      at(2, null, { message: "no clock" }),
-      at(3, Number.NaN, { message: "no clock either" }),
-      at(4, null, { channel: "Elsewhere" }),
-      at(5, null, { level: "Verbose" }),
-    ];
-    const input = {
-      ...base(records),
-      filterLevels: new Set<EvtxLevel>(["Error", "Information"]),
-      timeRange: { startMs: 100, endMs: 200 },
-    };
-
-    it("counts the events the other criteria show and the range cannot place", () => {
-      // Record 4 is in a channel that is not selected and record 5 is a level that is not.
-      expect(countHiddenForWantOfTimestamp(input)).toBe(2);
-    });
-
-    it("is zero without a range", () => {
-      expect(countHiddenForWantOfTimestamp({ ...input, timeRange: null })).toBe(0);
-    });
-
-    it("is zero when every record has a usable timestamp", () => {
-      expect(countHiddenForWantOfTimestamp({ ...input, records: [at(1, 150), at(2, 160)] })).toBe(0);
-    });
-
-    describe("against the two-pass count it replaces", () => {
-      /** The first version: run every criterion over every record, then keep the untimed. */
-      const twoPass = (value: VisibleRecordsInput) =>
-        selectVisibleRecords({ ...value, timeRange: null }).filter((r) => !hasUsableTimestamp(r)).length;
-      const mapped = (property: string, text: string) => [{ property, text, complete: true }];
-      const mixed = [
-        at(1, 150, { message: "disk failure", mapped: mapped("Path", "C:\\data") }),
-        at(2, null, { message: "disk failure", mapped: mapped("Path", "D:\\data") }),
-        at(3, Number.NaN, { message: "network down", channel: "System" }),
-        at(4, -1, { message: "disk failure", level: "Warning" }),
-        at(5, null, { message: "quiet", mapped: mapped("Other", "disk") }),
-        at(6, 175, { message: "disk failure", channel: "System" }),
-        at(7, 0, { message: "disk failure", channel: "Elsewhere" }),
-        at(8, Infinity, { message: "disk failure", eventId: 7036 }),
-      ];
-      const variants: [string, Partial<VisibleRecordsInput>][] = [
-        ["no other criterion", {}],
-        ["a search", { filterSearch: "disk" }],
-        ["a field query in the search", { filterSearch: "level:error disk" }],
-        ["a show quick filter over all columns", { quickFilter: quick({ query: "disk" }) }],
-        ["a hide quick filter", { quickFilter: quick({ query: "disk", action: "hide" }) }],
-        ["a quick filter over a mapped column", { quickFilter: quick({ query: "data" }) }],
-        ["a quick filter over the visible columns", { quickFilter: quick({ query: "disk", scope: "visibleColumns" }), visibleColumns: ["message"] }],
-        ["a quick filter on Event IDs", { quickFilter: quick({ mode: "eventIds", query: "7036" }) }],
-        ["levels", { filterLevels: new Set<EvtxLevel>(["Error"]) }],
-        ["the Event ID list", { filterEventIds: "4624" }],
-        ["a scope", { scopeRecords: new Set([mixed[1], mixed[2], mixed[4], mixed[5]]) }],
-        ["an empty scope", { scopeRecords: new Set() }],
-        ["a deselected channel", { selectedChannels: new Set(["Application"]) }],
-      ];
-
-      it.each(variants)("counts what the old pass counted, with %s", (_label, overrides) => {
-        const value: VisibleRecordsInput = {
-          ...base(mixed),
-          timeRange: { startMs: 100, endMs: 200 },
-          ...overrides,
-        };
-        expect(countHiddenForWantOfTimestamp(value)).toBe(twoPass(value));
-      });
-
-      it("runs the other criteria on the untimed records only, not on every loaded one", () => {
-        class CountingChannels extends Set<string> {
-          lookups = 0;
-          override has(value: string) {
-            this.lookups += 1;
-            return super.has(value);
-          }
-        }
-        const timed = Array.from({ length: 500 }, (_, i) => at(100 + i, 150));
-        const untimed = [at(1, null), at(2, Number.NaN), at(3, Infinity)];
-        const channels = new CountingChannels(["Application", "System"]);
-        const count = countHiddenForWantOfTimestamp({
-          ...base([...timed, ...untimed]),
-          selectedChannels: channels,
-          timeRange: { startMs: 100, endMs: 200 },
-        });
-        expect(count).toBe(3);
-        // The channel test is the predicate's first step for every record it examines.
-        expect(channels.lookups).toBe(untimed.length);
-      });
-
-      it("is not trivially zero on the mixed set", () => {
-        const value: VisibleRecordsInput = { ...base(mixed), timeRange: { startMs: 100, endMs: 200 } };
-        expect(twoPass(value)).toBeGreaterThan(3);
-      });
-    });
   });
 });
