@@ -5,12 +5,10 @@
  *
  * It takes the session (`status`), the instant (`centerMs`), the half width and whether the surface
  * is `active`; it knows nothing of the surface. Rules, all enforced here:
- * - R5, no query while the surface is collapsed or hidden (`active` false). Nothing is asked for,
- *   and what was last read is kept; reactivating re-reads only if the selection, the width or the
- *   session is not what the kept read answered.
- * - A read answers ONE request: the session and revision, the center, the half width. The same
- *   request is never asked twice, so a live-tail batch that renumbers record ids but keeps the
- *   selected event's instant costs no query.
+ * - R5, no query while the surface is collapsed or hidden (`active` false). Keep the last read.
+ *   On reopening, retry a failed read even if it returned some rows.
+ * - Reuse a complete read or one stopped by a call or byte limit for the same session, revision,
+ *   center and half width. Renumbering record ids alone costs no query.
  * - A true debounce, in the generation-guard sleep pattern the correlation hook uses: a request
  *   waits `selectionSettleMs` (150 ms) after a selection or width change, and `sessionSettleMs`
  *   (the hook's `CORRELATION_SETTLE_MS`, 500 ms) after the session changed, so a held arrow key and
@@ -67,6 +65,7 @@ function answers(
   return (
     read !== null &&
     read.windowItems !== null &&
+    read.stoppedBy !== "error" &&
     read.sessionKey === key &&
     read.centerMs === centerMs &&
     read.halfWidthMs === halfWidthMs
