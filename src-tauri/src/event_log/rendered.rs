@@ -109,6 +109,7 @@ pub fn record_from_parts(
         timestamp,
         timestamp_epoch,
     } = take_record_header(&mut system);
+    let computer_missing = system.computer.is_none();
     let computer = system.computer.unwrap_or_else(|| UNKNOWN.to_string());
     let event_record_id = system.event_record_id.unwrap_or(0);
 
@@ -166,6 +167,8 @@ pub fn record_from_parts(
         // The queried channel names the record. The caller knows which channel it asked for, and a
         // forwarded event names the channel it came from rather than the one holding it.
         channel: channel.to_string(),
+        event_channel: system.channel,
+        computer_missing,
         event_id,
         level,
         computer,
@@ -311,6 +314,45 @@ mod tests {
         assert_eq!(record.user_sid.as_deref(), Some("S-1-5-18"));
         assert_eq!(record.keywords.as_deref(), Some("0x8020000000000000"));
         assert_eq!(field(&record, "TargetUserName"), Some("adam"));
+    }
+
+    /// A collector log holds events that name another log in their own `System/Channel`.
+    const FORWARDED: &str = r#"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Provider'/>
+    <EventID>7</EventID>
+    <EventRecordID>101</EventRecordID>
+    <Channel>Security</Channel>
+    <Computer>HOST-A</Computer>
+  </System>
+</Event>"#;
+
+    #[test]
+    fn a_record_keeps_the_events_own_channel_beside_the_log_that_was_queried() {
+        let record = record_for(FORWARDED, "ForwardedEvents");
+        // The queried log still names the record: it is the log to export from.
+        assert_eq!(record.channel, "ForwardedEvents");
+        // The event's own channel is what tells two events of one machine apart.
+        assert_eq!(record.event_channel.as_deref(), Some("Security"));
+    }
+
+    #[test]
+    fn literal_unknown_and_missing_computers_are_distinct_on_the_wire() {
+        for (computer, missing) in [("<Computer>Unknown</Computer>", false), ("", true)] {
+            let xml = FORWARDED.replace("<Computer>HOST-A</Computer>", computer);
+            let record = record_for(&xml, "ForwardedEvents");
+            assert_eq!(record.computer, "Unknown");
+            let json = serde_json::to_value(&record).unwrap();
+            assert_eq!(json["computerMissing"].as_bool().unwrap_or(false), missing);
+        }
+    }
+
+    #[test]
+    fn an_event_that_names_no_channel_has_none_rather_than_the_queried_log() {
+        let xml = FORWARDED.replace("<Channel>Security</Channel>", "");
+        let record = record_for(&xml, "ForwardedEvents");
+        assert_eq!(record.channel, "ForwardedEvents");
+        assert_eq!(record.event_channel, None);
     }
 
     #[test]
