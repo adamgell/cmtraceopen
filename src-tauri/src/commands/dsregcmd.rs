@@ -904,7 +904,15 @@ $env:PSModulePath = "$PSHOME\Modules"
 # A wildcard TaskPath with no match can throw. Filter a completed enumeration
 # so a provider error still fails the query and zero matches serialize as [].
 $paths = @(ScheduledTasks\Get-ScheduledTask |
-    Microsoft.PowerShell.Core\Where-Object { $_.TaskPath -like '\Microsoft\Windows\EnterpriseMgmt\*' } |
+    Microsoft.PowerShell.Core\Where-Object {
+        # Validate before filtering. Dropping a malformed row could turn a
+        # failed enumeration into false evidence of an empty task scope.
+        $path = $_.TaskPath
+        if ($path -isnot [string] -or $path -notmatch '\A\\(?:[^\\/\p{Cc}]+\\)*\z') {
+            throw 'Invalid scheduled task path'
+        }
+        $path -like '\Microsoft\Windows\EnterpriseMgmt\*'
+    } |
     Microsoft.PowerShell.Utility\Select-Object -ExpandProperty TaskPath -Unique)
 Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $paths -Compress
 "#;
@@ -1985,30 +1993,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn task_query_distinguishes_empty_scope_from_provider_failure_without_reading_live_tasks() {
-        let exe = super::resolve_system32_binary(r"WindowsPowerShell\v1.0\powershell.exe").unwrap();
-        let query = super::ENTERPRISE_MGMT_QUERY
-            .replace(r"ScheduledTasks\Get-ScheduledTask", "Read-FixtureTasks");
-        assert!(!query.to_ascii_lowercase().contains("get-scheduledtask"));
-        let run = |body: &str| {
-            let script = format!("function Read-FixtureTasks {{ param($TaskPath) if ($TaskPath) {{ throw 'no match' }} {body} }}\n{query}");
-            super::classify_enterprise_mgmt_tasks(
-                crate::process_util::hidden_command(&exe)
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                    .output(),
-            )
-        };
-        let empty = run(r"[pscustomobject]@{TaskPath='\Microsoft\Windows\Other\'}")
-            .expect("completed provider enumeration must allow zero matching tasks");
-        assert!(empty.enterprise_mgmt_guids.is_empty());
-        assert!(run("throw 'unavailable'").is_none());
-        let observed = run(r"[pscustomobject]@{TaskPath='\Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\'}").unwrap();
-        assert_eq!(
-            observed.enterprise_mgmt_guids,
-            ["aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"]
-        );
-    }
+    mod enterprise_mgmt;
 
     #[test]
     fn an_observed_empty_enterprise_mgmt_folder_is_collected() {
