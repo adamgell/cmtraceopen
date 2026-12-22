@@ -7,6 +7,7 @@
  */
 import {
   EVTX_TIME_WINDOW_MS,
+  type EvtxFilterRecord,
   type EvtxLevel,
   type EvtxRecord,
   type EvtxTimeWindow,
@@ -14,6 +15,7 @@ import {
 import {
   availableColumns,
   columnValue,
+  discoverInsertionStrings,
   discoverMappedProperties,
   type EvtxColumnId,
 } from "./evtx-columns";
@@ -289,9 +291,9 @@ export interface EvtxTransientCriteria {
 }
 
 /** Epoch zero and finite pre-epoch values are valid instants. */
-export function hasUsableTimestamp(
-  record: EvtxRecord,
-): record is EvtxRecord & { timestampEpoch: number } {
+export function hasUsableTimestamp<T extends Pick<EvtxFilterRecord, "timestampEpoch">>(
+  record: T,
+): record is T & { timestampEpoch: number } {
   return record.timestampEpoch !== null && Number.isFinite(record.timestampEpoch);
 }
 
@@ -299,7 +301,7 @@ export function hasUsableTimestamp(
  * Whether a record lies inside the range. A record with no usable timestamp lies in no range: it
  * cannot be shown to be inside one.
  */
-export function isWithinTimeRange(record: EvtxRecord, range: EvtxTimeRange): boolean {
+export function isWithinTimeRange(record: Pick<EvtxFilterRecord, "timestampEpoch">, range: EvtxTimeRange): boolean {
   return (
     hasUsableTimestamp(record) &&
     record.timestampEpoch >= range.startMs &&
@@ -315,6 +317,19 @@ export const DEFAULT_QUICK_FILTER: EvtxQuickFilter = {
   caseSensitive: false,
   highlight: true,
 };
+/**
+ * Whether a record is a Windows event, as opposed to a line of an archived text log.
+ *
+ * A text-log line is shaped like a record (archive.rs `text_entry_to_record`) but has no event ID
+ * (it carries 0), names its component as the provider and its source label as the channel, so
+ * event identity, channel summaries, event level counts and the event histogram exclude it.
+ * The origin determines whether a record is an event because an event may carry ID 0.
+ * Every consumer asks here, so the rule has one definition.
+ */
+export function isEventRecord(record: Pick<EvtxRecord, "originKind">): boolean {
+  return record.originKind !== "log";
+}
+
 /** Tests the same inclusive lower boundary used by the server's `timediff <=` XPath predicate. */
 export function isWithinTimeWindow(
   timestampEpoch: number | null,
@@ -326,12 +341,9 @@ export function isWithinTimeWindow(
 }
 
 /** One parsed Event ID or inclusive range from the filter grammar. */
-export interface EvtxEventIdSelector {
-  kind: "single" | "range";
-  id?: number;
-  low?: number;
-  high?: number;
-}
+export type EvtxEventIdSelector =
+  | { kind: "single"; id: number }
+  | { kind: "range"; low: number; high: number };
 
 export interface EvtxEventIdSelectorParseResult {
   selectors: EvtxEventIdSelector[];
@@ -378,13 +390,13 @@ export function parseEventIdSelectors(raw: string): EvtxEventIdSelectorParseResu
   }
   return { selectors, invalid };
 }
-function eventIdMatchesSelectors(record: EvtxRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
+function eventIdMatchesSelectors(record: EvtxFilterRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
   if (record.originKind === "log") return false;
   const { eventId } = record;
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"
       ? selector.id === eventId
-      : eventId >= (selector.low ?? 0) && eventId <= (selector.high ?? 0)
+      : eventId >= selector.low && eventId <= selector.high
   );
 }
 
@@ -396,8 +408,8 @@ function eventIdMatchesSelectors(record: EvtxRecord, parsed: EvtxEventIdSelector
  */
 const MAX_EVENT_ID = 0xffffffff;
 /** The subset of store state that decides which records are on screen. */
-export interface VisibleRecordsInput {
-  records: EvtxRecord[];
+export interface VisibleRecordsInput<T extends EvtxFilterRecord = EvtxRecord> {
+  records: readonly T[];
   selectedChannels: Set<string>;
   filterLevels: Set<EvtxLevel>;
   filterEventIds: string;
@@ -423,7 +435,7 @@ export interface VisibleRecordsInput {
    * The records of the transient record scope, or null for none. Required for the same reason as
    * `timeRange`. An empty set is a scope of nothing and shows nothing; it is not the same as null.
    */
-  scopeRecords: ReadonlySet<EvtxRecord> | null;
+  scopeRecords: ReadonlySet<T> | null;
 }
 
 function normalizeText(value: string, caseSensitive: boolean): string {
@@ -438,7 +450,7 @@ function queryParts(query: string, separator: RegExp, caseSensitive: boolean): s
 }
 
 function searchableValues(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   scope: EvtxQuickFilterScope,
   visibleColumns: readonly EvtxColumnId[] | undefined,
   caseSensitive: boolean,
@@ -449,30 +461,35 @@ function searchableValues(
     scope === "visibleColumns" && visibleColumns
       ? visibleColumns
       : discoveredColumns ??
-        availableColumns(discoverMappedProperties([record])).map((column) => column.id);
+        availableColumns(
+          discoverMappedProperties([record]),
+          discoverInsertionStrings([record])
+        ).map((column) => column.id);
   const values = columns.map((id) => columnValue(record, id, timeZoneMode));
-  if (scope === "allColumns") values.push(...record.eventData.map((field) => field.value));
+  if (scope === "allColumns") {
+    for (const field of record.eventData ?? []) values.push(field.value);
+  }
   return values.map((value) => normalizeText(value, caseSensitive)).filter(Boolean);
 }
 
 /** The fields whose term is a substring of one record property. */
 type EvtxQueryTextField = Exclude<EvtxQueryField, "id" | "level">;
 
-function queryFieldText(record: EvtxRecord, field: EvtxQueryTextField): string {
+function queryFieldText(record: EvtxFilterRecord, field: EvtxQueryTextField): string {
   switch (field) {
     case "provider":
       return record.provider;
     case "channel":
       return record.channel;
     case "computer":
-      return record.computer;
+      return record.computer ?? "";
     case "source":
       // The label the backend gives the record: an EVTX file's path, an archive member's
       // "<archive>::<member>" label (text members too), or "Live" / "Remote: <machine>". For a
       // text-log line that is the file it came from, the analysis session's origin.file, never
       // the code file a CCM line names. The grid filters these records only; the text logs
       // correlated from the Log workspace are not grid records.
-      return record.sourceLabel;
+      return record.sourceLabel ?? "";
   }
 }
 
@@ -602,7 +619,7 @@ export function quickFilterApplies(filter: EvtxQuickFilter): boolean {
 }
 
 function termMatches(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   term: EvtxCompiledTerm,
   matchesText: (pattern: RegExp) => boolean
 ): boolean {
@@ -617,15 +634,15 @@ function termMatches(
       return term.pattern.test(queryFieldText(record, term.field));
     case "data":
       // A record without the field does not match, so a negated term keeps it.
-      return record.eventData.some(
-        (field) => field.name.toLowerCase() === term.name && term.pattern.test(field.value)
+      return (record.eventData ?? []).some(
+        (field) => field.name?.toLowerCase() === term.name && term.pattern.test(field.value)
       );
   }
 }
 
 /** Tests a record against a compiled field query; `matchesText` decides what free text searches. */
 function matchesFieldQuery(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   query: EvtxCompiledFieldQuery,
   matchesText: (pattern: RegExp) => boolean
 ): boolean {
@@ -637,13 +654,13 @@ function matchesFieldQuery(
   );
 }
 
-function searchBoxText(record: EvtxRecord): (pattern: RegExp) => boolean {
-  return (pattern) => pattern.test(record.message) || pattern.test(record.provider);
+function searchBoxText(record: EvtxFilterRecord): (pattern: RegExp) => boolean {
+  return (pattern) => pattern.test(record.message ?? "") || pattern.test(record.provider);
 }
 
 /** True when a record's quick-filter grammar matches at least one searched value. */
 export function matchesQuickFilter(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   quickFilter: EvtxQuickFilter,
   visibleColumns?: readonly EvtxColumnId[],
   timeZoneMode: EvtxTimeZoneMode = "local",
@@ -722,10 +739,10 @@ export function matchesQuickFilter(
 }
 
 /** A record's final visibility after all filter stages have been evaluated. */
-export function recordMatchesVisibleFilter(
-  record: EvtxRecord,
+export function recordMatchesVisibleFilter<T extends EvtxFilterRecord>(
+  record: T,
   input: Pick<
-    VisibleRecordsInput,
+    VisibleRecordsInput<T>,
     | "filterEventIds"
     | "filterSearch"
     | "filterLevels"
@@ -811,12 +828,15 @@ export function recordMatchesVisibleFilter(
  * the export site would let the two drift, and an export that quietly differs from the view is
  * worse than no export at all.
  */
-export function selectVisibleRecords(input: VisibleRecordsInput): EvtxRecord[] {
+export function selectVisibleRecords<T extends EvtxFilterRecord>(input: VisibleRecordsInput<T>): T[] {
   const quickFilterColumns =
     input.quickFilter?.query.trim() &&
     input.quickFilter.mode !== "eventIds" &&
     (input.quickFilter.scope === "allColumns" || input.visibleColumns === undefined)
-      ? availableColumns(discoverMappedProperties(input.records)).map((column) => column.id)
+      ? availableColumns(
+          discoverMappedProperties(input.records),
+          discoverInsertionStrings(input.records)
+        ).map((column) => column.id)
       : undefined;
   const predicateInput = {
     ...input,

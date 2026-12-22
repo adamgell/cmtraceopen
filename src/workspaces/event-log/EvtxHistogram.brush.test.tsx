@@ -495,17 +495,45 @@ describe("a gesture that does not finish", () => {
     expect(storeRange()).toEqual(rangeOf(30, 33));
   });
 
-  it("draws nothing and sets nothing when a load starts before the release", () => {
+  it("cancels the draft before release without calling the setter when a load starts", () => {
     const { slider, container } = mount();
     down(slider, x(3));
+    move(slider, x(7));
+    expect(wash(container)?.dataset.evtxDraft).toBe("true");
     act(() => {
       useEvtxStore.setState({ isLoading: true });
     });
+    expect(wash(container)).toBeNull();
+    expect(edges(container)).toHaveLength(0);
     up(slider, x(7));
-    expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
     expect(storeRange()).toBeNull();
     expect(wash(container)).toBeNull();
     expect(edges(container)).toHaveLength(0);
+  });
+
+  it("keeps the draft across a refused source preflight and commits it once on release", () => {
+    const { slider, container } = mount();
+    const { loadGeneration, loadError } = useEvtxStore.getState();
+    down(slider, x(3));
+    move(slider, x(7));
+    expect(wash(container)?.dataset.evtxDraft).toBe("true");
+    try {
+      act(() => {
+        const operation = useEvtxStore.getState().beginSourceOpen();
+        useEvtxStore.getState().setLoadError("No .evtx files were found.");
+        operation.finish();
+      });
+      expect(useEvtxStore.getState()).toMatchObject({ loadGeneration: loadGeneration + 1, isLoading: false });
+      expect(wash(container)?.dataset.evtxDraft).toBe("true");
+      expect(setTimeRangeSpy).not.toHaveBeenCalled();
+      up(slider, x(7));
+      expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+      expect(storeRange()).toEqual(rangeOf(3, 7));
+      expect(wash(container)?.dataset.evtxDraft).toBe("false");
+    } finally {
+      act(() => { useEvtxStore.setState({ loadGeneration, loadError }); });
+    }
   });
 });
 
@@ -736,6 +764,23 @@ describe("keeping the overlay and the Time chip in step", () => {
     expect(edges(container)).toHaveLength(0);
   });
 
+  it("does not restore a removed Time chip when a pending resize releases", () => {
+    const { slider, container } = mount();
+    seedRange(rangeOf(20, 24));
+    down(slider, x(20, 0));
+    move(slider, x(17, 0));
+    expect(wash(container)?.dataset.evtxDraft).toBe("true");
+
+    const label = chipLabel(edge(20), edge(25));
+    fireEvent.click(screen.getByRole("button", { name: `Remove ${label}` }));
+    expect(storeRange()).toBeNull();
+    up(slider, x(17, 0));
+
+    expect(storeRange()).toBeNull();
+    expect(wash(container)).toBeNull();
+    expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("clears the overlay when a load starts, which clears the range", () => {
     const { container } = mount();
     seedRange(rangeOf(10, 19));
@@ -812,6 +857,43 @@ describe("a load that ends a gesture", () => {
     act(() => {
       vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
     });
+
+  it.each(["pointer", "keyboard"] as const)("drops a pending %s selection when a load completes in one render", (gesture) => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    const { slider, container, rerender } = mount();
+    if (gesture === "pointer") {
+      down(slider, x(3));
+      move(slider, x(7));
+    } else {
+      fireEvent.focus(slider);
+      key(slider, "ArrowLeft", { shiftKey: true });
+    }
+    expect(wash(container)?.dataset.evtxDraft).toBe("true");
+
+    const replacement = [rec(FIRST + 7 * DAY), rec(FIRST + 8 * DAY - 1, "Warning", 2)];
+    const fresh = buildHistogram(replacement, "utc");
+    const { loadGeneration } = useEvtxStore.getState();
+    try {
+      act(() => {
+        useEvtxStore.setState({ loadGeneration: loadGeneration + 1, isLoading: true });
+        useEvtxStore.setState({ isLoading: false });
+        rerender(withChips(replacement, false));
+      });
+      settle();
+      expect(screen.getByRole("slider", { name: "Time range" })).toBe(slider);
+      if (gesture === "pointer") {
+        up(slider, x(7));
+        expect(storeRange()).toBeNull();
+        expect(setTimeRangeSpy).not.toHaveBeenCalled();
+      } else {
+        key(slider, "Enter");
+        const last = fresh.buckets.length - 1;
+        expect(storeRange()).toEqual({ startMs: fresh.edges[last], endMs: fresh.edges[last + 1] });
+      }
+    } finally {
+      act(() => { useEvtxStore.setState({ loadGeneration, isLoading: false }); });
+    }
+  });
 
   it("derives the cursor from the chart once it is ready, when focus arrived during the load", () => {
     vi.useFakeTimers({ now: PINNED_NOW });

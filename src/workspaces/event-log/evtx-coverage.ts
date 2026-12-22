@@ -399,6 +399,39 @@ export function mergeCoverageGaps(
   return [...new Set([...existing, ...incoming])];
 }
 
+/** Remove display copies before applying any criterion-specific exclusions to typed gaps. */
+export function unmatchedReadErrors(reply: {
+  errorMessages: readonly string[];
+  coverageGaps: readonly EvtxCoverageGap[];
+}): string[] {
+  const unmatched = new Set(reply.errorMessages);
+  for (const gap of reply.coverageGaps) {
+    if (unmatched.size === 0) break;
+    unmatched.delete(formatCoverageGap(gap));
+  }
+  return [...unmatched];
+}
+
+export function coverageForDisplay(
+  legacyGaps: readonly string[],
+  structuredGaps: readonly EvtxCoverageGap[],
+  tailGaps: readonly EvtxCoverageGap[],
+) {
+  const tailDetails = tailGaps.filter(
+    (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
+  );
+  const gaps = [...new Set([
+    ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
+    ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
+    ...legacyGaps,
+    ...tailDetails.map(formatCoverageGap),
+    ...structuredGaps.map(formatCoverageGap),
+  ])];
+  const tailTotals = tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort();
+  const polling = [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))];
+  return { gaps, tailTotals, polling, gapCount: gaps.length + tailTotals.length };
+}
+
 /** Wording for the legacy string banner summary. */
 export function summarizeCoverageGaps(gaps: readonly string[]): string {
   return gaps.length === 1 ? "1 gap in this view" : `${gaps.length} gaps in this view`;

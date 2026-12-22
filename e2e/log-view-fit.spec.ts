@@ -251,7 +251,7 @@ test("resizing or toggling wrapped Log Text preserves the first visible row and 
   }, offset);
 
   const before = await readingPosition(8);
-  const firstLine = Number(before.id.split("-").at(-1));
+  const firstLine = Number(before.id.split("-").pop());
   expect(firstLine).toBeGreaterThan(25);
   expect(firstLine).toBeLessThan(175);
   expect(before.offset).toBeCloseTo(8, 0);
@@ -359,7 +359,7 @@ test("keeps following the newest log entry when wrapping changes row heights", a
   const appendEntry = () => page.evaluate(async () => {
     const { useLogStore } = await import("/src/stores/log-store.ts");
     const store = useLogStore.getState();
-    const last = store.entries.at(-1)!;
+    const last = store.entries[store.entries.length - 1];
     store.appendEntries([{ ...last, id: last.id + 1, lineNumber: last.lineNumber + 1 }]);
   });
   await appendEntry();

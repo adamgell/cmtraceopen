@@ -246,7 +246,19 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
     static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
     });
+    static DWORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^dword:[0-9a-f]{8}$").expect("valid exported DWORD")
+    });
+    static HEX_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^hex(?:\([0-9a-f]{1,8}\))?:").expect("valid registry hex prefix")
+    });
+    static HEX_ROW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^[0-9a-f]{2}(?:,\s*[0-9a-f]{2})*(?:,\s*\\)?$")
+            .expect("valid registry hex row")
+    });
     let mut continuing_hex = false;
+    let mut saw_key = false;
+    let mut enrollment_key = false;
     if !reg_key_headers(&content)
         .any(|key_path| key_path.eq_ignore_ascii_case(ENROLLMENTS_ROOT_KEY))
         || content.lines().any(|line| {
@@ -258,15 +270,12 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 return false;
             }
             if continuing_hex {
-                static HEX_ROW: std::sync::LazyLock<regex::Regex> =
-                    std::sync::LazyLock::new(|| {
-                        regex::Regex::new(r"(?i)^[0-9a-f]{2}(?:,\s*[0-9a-f]{2})*(?:,\s*\\)?$")
-                            .expect("valid registry hex continuation")
-                    });
                 continuing_hex = line.ends_with('\\');
                 return !HEX_ROW.is_match(line);
             }
             if let Some(path) = reg_key_header(line) {
+                saw_key = true;
+                enrollment_key = enrollment_key_of(path).is_some_and(|(key, _, _)| key == path);
                 // A lost line break can make two key headers look like one path.
                 static JOINED_HEADER: std::sync::LazyLock<regex::Regex> =
                     std::sync::LazyLock::new(|| {
@@ -293,27 +302,35 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             if preamble.eq_ignore_ascii_case("Windows Registry Editor Version 5.00")
                 || preamble.eq_ignore_ascii_case("REGEDIT4")
             {
-                return false;
+                // A new export cannot inherit a key from the previous one.
+                return saw_key;
+            }
+            // Values before the first key have no provable owner.
+            if !saw_key {
+                return true;
             }
             let (name, value) = reg_field_or_damaged_name(line);
+            // Only a tracked field directly under a GUID can cast an unknown vote.
+            let tracked = enrollment_key
+                && ["EnrollmentState", "UPN", "ProviderID"]
+                    .iter()
+                    .any(|known| name.trim_matches('"').eq_ignore_ascii_case(known));
             if let Some(value) = value {
-                // A lost newline can join the next key header to this value.
-                // Brackets are data only within a complete quoted string.
-                if value.contains(['[', ']']) && !QUOTED.is_match(value) {
+                if QUOTED.is_match(value) || DWORD.is_match(value) {
+                    return false;
+                }
+                // Brackets outside a complete string can hide a joined key header.
+                if value.contains(['[', ']']) {
                     return true;
                 }
-                continuing_hex = value.ends_with('\\')
-                    && value
-                        .get(..3)
-                        .is_some_and(|s| s.eq_ignore_ascii_case("hex"));
-                return false;
+                if let Some(prefix) = HEX_PREFIX.find(value) {
+                    let bytes = &value[prefix.end()..];
+                    continuing_hex = bytes.ends_with('\\');
+                    return !tracked && !bytes.is_empty() && !HEX_ROW.is_match(bytes);
+                }
+                return !tracked;
             }
-            // A damaged tracked name can cast an unknown vote only if it has
-            // not swallowed the next key header after its closing quote.
-            line.contains(['[', ']'])
-                || !["EnrollmentState", "UPN", "ProviderID"]
-                    .iter()
-                    .any(|known| name.eq_ignore_ascii_case(known))
+            !tracked || line.contains(['[', ']'])
         })
         || continuing_hex
     {
@@ -332,8 +349,16 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // Context, Ownership and Status are ordinary metadata. A broken GUID
             // could hide an enrollment, so it cannot support an empty result.
             let segment = child.split('\\').next().unwrap_or_default();
+            // Ignore stray brackets only to detect damage. A repaired name must
+            // never be counted as an enrollment or matched to a task.
             if segment.contains(['{', '}'])
                 || (segment.len() == 32 && segment.bytes().all(|b| b.is_ascii_hexdigit()))
+                || (segment.contains(['[', ']']) && {
+                    let stripped = segment.replace(['[', ']'], "");
+                    unbraced_guid(&stripped).is_some()
+                        || (matches!(stripped.len(), 31 | 32)
+                            && stripped.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
                 || segment
                     .split('-')
                     .map(|group| group.chars().count())
@@ -372,11 +397,9 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // A malformed name casts an unknown vote even alongside a valid duplicate.
             let state = value
                 .filter(|_| raw_name.eq_ignore_ascii_case("\"EnrollmentState\""))
-                .and_then(parse_registry_value)
-                .and_then(|value| match value {
-                    RegistryValue::Dword(state) => Some(state),
-                    RegistryValue::String(_) => None,
-                });
+                .filter(|raw| DWORD.is_match(raw))
+                .and_then(|raw| raw.split_once(':'))
+                .and_then(|(_, digits)| u32::from_str_radix(digits, 16).ok());
             record_vote(&mut fields.state, state);
         } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
             let text = value
@@ -1014,6 +1037,49 @@ mod tests {
                 load_enrollment_evidence(bundle.path()).is_some(),
             ),
             (0, false)
+        );
+    }
+
+    #[test]
+    fn enrollments_export_rejects_values_before_the_first_key() {
+        for preamble in ["Windows Registry Editor Version 5.00", "REGEDIT4", ""] {
+            let valid = format!("; comment\r\n{preamble}\r\n{ROOT}\r\n");
+            assert_eq!(collected(&valid).enrollment_count, 0);
+            let orphan = format!("{preamble}\r\n\"EnrollmentState\"=dword:00000001\r\n{ROOT}\r\n");
+            let bundle = bundle_with_enrollments_export(&utf16le_export(&orphan));
+            assert_eq!(load_enrollment_evidence(bundle.path()), None, "{preamble}");
+        }
+    }
+
+    #[test]
+    fn enrollments_export_brackets_in_guid_are_inconclusive() {
+        let guid = "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB";
+        let key =
+            |child: &str| export_with_root(&format!(r"[{}\{child}]", super::ENROLLMENTS_ROOT_KEY));
+        for child in [
+            format!("[{guid}"),
+            format!("{guid}]"),
+            format!("[{guid}]"),
+            "[0123456789abcdef0123456789abcdef]".to_owned(),
+            "0123456789abcdef]0123456789abcdef".to_owned(),
+            "0123456789abcdef]123456789abcdef".to_owned(),
+            guid.replacen("1111", "11]11", 1),
+            guid.replacen("3333", "3[333", 1),
+        ] {
+            let bundle = bundle_with_enrollments_export(key(&child).as_bytes());
+            assert_eq!(load_enrollment_evidence(bundle.path()), None, "{child}");
+        }
+        for child in [
+            format!("Status[{guid}]"),
+            "Status[0123456789abcdef0123456789abcdef]".to_owned(),
+            format!(r"Context\[{guid}]"),
+            format!("{guid} "),
+        ] {
+            assert_eq!(collected(&key(&child)).enrollment_count, 0, "{child}");
+        }
+        assert_eq!(
+            guids(&collected(&key(&format!(r"{guid}\Status[0]")))),
+            [guid]
         );
     }
 

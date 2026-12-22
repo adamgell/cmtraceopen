@@ -2050,6 +2050,39 @@ describe("records that arrive in batches while the query runs", () => {
     expect(state.records[state.selectedRecordId ?? -1]?.channel).toBe("System");
   });
 
+  it.each([
+    { other: ["", "m"], selected: ["m", ""] },
+    { other: null, selected: [] },
+    { other: undefined, selected: [] },
+  ])("restores insertion strings $selected separately from $other on refresh", async ({ other, selected }) => {
+    const base = streamedRecord("Application", 42);
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      loadedChannels: new Set(["Application"]),
+      records: [{ ...base, id: 0, insertionStrings: selected }],
+      selectedRecordId: 0,
+    });
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, [
+        { ...base, id: 0, insertionStrings: other },
+        { ...base, id: 1, insertionStrings: [...selected] },
+      ]);
+      emitTerminal("Application", 1, 3);
+      const copy = {
+        ...base, id: 99, insertionStrings: [...selected],
+        mapped: [{ property: "Data", text: "m", complete: true }],
+      };
+      return { ...streamedReply("Application", 3), records: [copy] };
+    });
+
+    await useEvtxStore.getState().refreshLoadedChannels();
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.insertionStrings)).toEqual([other, selected]);
+    expect(state.selectedRecordId).toBe(1);
+    expect(state.coverageGaps).toEqual([]);
+  });
+
   it("remaps selection when refresh merges a replacement channel", async () => {
     const selected = { ...record("Application", 100), id: 1 } as unknown as EvtxRecord;
     useEvtxStore.setState({
