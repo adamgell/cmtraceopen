@@ -184,7 +184,7 @@ fn report_scope() -> ReportScope {
     serde_json::from_value(serde_json::json!({
         "sourceMode": "live",
         "window": [0, 1000],
-        "filters": ["level", "eventId", "search"]
+        "filters": ["level", "eventId", "search"], "chains":[]
     }))
     .unwrap()
 }
@@ -263,6 +263,8 @@ fn session_report_projects_engine_findings_without_source_markdown_or_identifier
         "Level",
         "Search",
         "## Findings",
+        "2 findings, 1 coverage gap\n",
+        "Confirmed failure",
         "Coverage gap",
         "Access denied",
         &finding.title,
@@ -288,7 +290,7 @@ fn session_report_projects_engine_findings_without_source_markdown_or_identifier
 
 #[test]
 fn session_report_rejects_free_text_and_invalid_windows() {
-    let valid = serde_json::json!({"sourceMode":"files","filters":[],"window":null});
+    let valid = serde_json::json!({"sourceMode":"files","filters":[],"window":null,"chains":[]});
     for field in ["sourceMode", "machine", "filters", "findings", "levels"] {
         let mut bad = valid.clone();
         bad[field] = serde_json::json!("# forged");
@@ -404,4 +406,155 @@ fn session_report_keeps_access_denied_when_actionable_findings_fill_the_preview(
     let report = render(&session, session.status().revision, &ids, vec![gap]).unwrap();
     assert_eq!(report.matches("Access denied").count(), 1);
     assert!(!report.contains("PRIVATEHOST"));
+}
+
+fn chain_scope(
+    session: &EventLogAnalysisSession,
+    chains: serde_json::Value,
+) -> Result<String, String> {
+    let ids = visible_ids(session.finalized_timeline()?);
+    let scope: ReportScope = serde_json::from_value(serde_json::json!({
+        "sourceMode":"live","window":null,"filters":[],"chains":chains
+    }))
+    .unwrap();
+    prepare_report(session, session.revision, &ids, scope)?.render(vec![])
+}
+
+fn exact_chains(timeline: &UnifiedTimeline) -> Vec<serde_json::Value> {
+    timeline
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, edge)| {
+            serde_json::json!({
+                "strength":"exact","members":[edge.from_id,edge.to_id],"edgeOffsets":[i]
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn session_report_chain_uses_all_edges_without_emitting_identifiers() {
+    let session = finalized_session(correlated_records(203));
+    let timeline = session.finalized_timeline().unwrap();
+    let chains = exact_chains(timeline);
+    assert_eq!(chains.len(), 101);
+    let report = chain_scope(&session, chains.into()).unwrap();
+    assert_eq!(report.matches("### Exact").count(), 101);
+    assert_eq!(report.matches("Activity ID").count(), 101);
+    assert!(report.contains("## Nearby, not linked"));
+    assert!(!report.contains("1 edges"));
+    for edge in &timeline.edges {
+        for private in [
+            &edge.id,
+            &edge.from_id,
+            edge.to_id.as_ref().unwrap(),
+            &edge.key.value,
+        ] {
+            assert!(!report.contains(private.as_str()));
+        }
+    }
+}
+
+#[test]
+fn session_report_chain_rejects_incomplete_disconnected_or_foreign_groups() {
+    use serde_json::json;
+    let session = finalized_session(correlated_records(5));
+    let t = session.finalized_timeline().unwrap();
+    let chains = exact_chains(t);
+    let (a, b) = (&t.edges[0], &t.edges[1]);
+    assert!(chain_scope(&session, json!([chains[0]])).is_err());
+    let disconnected = json!({"strength":"exact","members":[a.from_id,a.to_id,b.from_id,b.to_id],"edgeOffsets":[0,1]});
+    assert!(chain_scope(&session, json!([disconnected])).is_err());
+    for (field, value) in [
+        ("members", json!([a.from_id, b.to_id])),
+        ("members", json!([a.from_id, "PRIVATE"])),
+        ("members", json!([a.from_id, a.to_id, a.to_id])),
+        ("edgeOffsets", json!([0, 0])),
+        ("edgeOffsets", json!([2])),
+        ("strength", json!("candidate")),
+    ] {
+        let mut bad = chains.clone();
+        bad[0][field] = value;
+        assert!(!chain_scope(&session, bad.into())
+            .unwrap_err()
+            .contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn session_report_chain_last_page_veto_removes_the_entire_pair() {
+    use cmtraceopen_parser::unified_timeline::{
+        TimelineCorrelationConfidence, TimelineCorrelationStrength,
+    };
+    let mut session = finalized_session(correlated_records(203));
+    let timeline = session.timeline.as_mut().unwrap();
+    let mut chains = exact_chains(timeline);
+    let mut veto = timeline.edges[0].clone();
+    veto.strength = TimelineCorrelationStrength::Ambiguous;
+    veto.confidence = TimelineCorrelationConfidence::Unknown;
+    veto.candidate_ids.clear();
+    timeline.edges.push(veto);
+    assert!(chain_scope(&session, chains.clone().into()).is_err());
+    chains.remove(0);
+    let report = chain_scope(&session, chains.into()).unwrap();
+    assert_eq!(report.matches("### Exact").count(), 100);
+}
+
+#[test]
+fn session_report_chain_requires_both_witnesses_and_the_weakest_strength() {
+    use cmtraceopen_parser::unified_timeline::{
+        TimelineCorrelationConfidence, TimelineCorrelationKeyKind, TimelineCorrelationStrength,
+    };
+    let mut session = finalized_session(correlated_records(3));
+    let timeline = session.timeline.as_mut().unwrap();
+    let mut chains = exact_chains(timeline);
+    let mut other = timeline.edges[0].clone();
+    other.strength = TimelineCorrelationStrength::Candidate;
+    other.confidence = TimelineCorrelationConfidence::Low;
+    other.key.kind = TimelineCorrelationKeyKind::Secondary;
+    for witness in &mut other.evidence {
+        witness.field = "secondary".into();
+    }
+    timeline.edges.push(other);
+    assert!(chain_scope(&session, chains.clone().into()).is_err());
+    chains[0]["edgeOffsets"] = serde_json::json!([0, 1]);
+    assert!(chain_scope(&session, chains.clone().into()).is_err());
+    chains[0]["strength"] = "candidate".into();
+    let report = chain_scope(&session, chains.clone().into()).unwrap();
+    assert!(report.contains("### Candidate"));
+    assert!(!report.contains("### Exact"));
+    session.timeline.as_mut().unwrap().edges[0].evidence.pop();
+    assert!(chain_scope(&session, chains.into()).is_err());
+}
+
+#[test]
+fn session_report_chain_discloses_coverage_exclusion() {
+    use cmtraceopen_parser::unified_timeline::{
+        TimelineCorrelationCoverageState, TimelineCoverageGap,
+    };
+    let mut session = finalized_session(correlated_records(3));
+    let timeline = session.timeline.as_mut().unwrap();
+    assert_eq!(timeline.edges.len(), 1);
+    let coverage = &mut timeline.edges[0].coverage;
+    coverage.state = TimelineCorrelationCoverageState::Gap;
+    coverage.gap = Some(TimelineCoverageGap {
+        source: "PRIVATEHOST/Security".into(),
+        reason: "PRIVATEHOST access denied".into(),
+    });
+    let report = chain_scope(&session, serde_json::json!([])).unwrap();
+    assert!(!report.contains("### Exact"));
+    assert!(!report.contains("PRIVATEHOST"));
+    assert!(report.contains("1 pair excluded because of incomplete coverage"));
+    assert!(!report.contains("links in the retained evidence"));
+}
+
+#[test]
+fn session_report_chain_identifies_events_beyond_table_cap() {
+    let session = finalized_session(correlated_records(503));
+    let chains = exact_chains(session.finalized_timeline().unwrap());
+    let report = chain_scope(&session, chains.into()).unwrap();
+    assert!(report.contains("| 500 | 100 | Info | 500 |"));
+    assert!(!report.contains("| 501 | 100 | Info | 501 |"));
+    assert!(report.contains("Event 503 (event ID 100, record 503)"));
 }

@@ -1807,6 +1807,7 @@ describe("event-log analysis report IPC boundary", () => {
   const request = {
     sessionId: "analysis-session",
     revision: 7,
+    totalEdges: 0,
     ids: ["event:1", "event:2"],
     scope,
     coverageGaps: [] as EvtxCoverageGap[],
@@ -1822,7 +1823,7 @@ describe("event-log analysis report IPC boundary", () => {
       ...request,
       coverageGaps,
       findings: ["# forged"],
-      scope: { ...scope, machine: "PRIVATEHOST", searchText: "private query" },
+      scope: { ...scope, machine: "PRIVATEHOST", searchText: "private query", chains: [{ members: ["PRIVATE"] }] },
     };
     vi.mocked(invoke)
       .mockResolvedValueOnce(makeValidDiagnosisSummary())
@@ -1839,7 +1840,7 @@ describe("event-log analysis report IPC boundary", () => {
         sessionId: "analysis-session",
         revision: 7,
         ids: ["event:1", "event:2"],
-        scope: { sourceMode: "live", window: [0, 1000], filters: ["level"] },
+        scope: { sourceMode: "live", window: [0, 1000], filters: ["level"], chains: [] },
         coverageGaps: bounded,
       },
     ]);
@@ -2635,6 +2636,52 @@ describe("event-log analysis window and edge IPC boundary", () => {
     edges: [edge("edge-2"), edge("edge-3")],
     serializedBytes: 1_024,
   };
+
+  const reportInput = {
+    sessionId: edgeReply.sessionId,
+    revision: 4,
+    totalEdges: 2,
+    ids: [edge("a").fromId, edge("a").toId],
+    scope: { sourceMode: "live" as const, window: null, filters: [] },
+    coverageGaps: [],
+  };
+  const first = { ...edgeReply, offset: 0, nextOffset: 1, totalEdges: 2, edges: [edge("first")] };
+  const last = {
+    ...first, offset: 1, nextOffset: null,
+    edges: [{ ...edge("veto"), strength: "ambiguous", confidence: "unknown" }],
+  };
+
+  it("waits for the final veto before sending report chains", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(first).mockResolvedValueOnce(last).mockResolvedValueOnce("report");
+    await renderEventLogAnalysisReport(reportInput);
+    expect(invoke).toHaveBeenNthCalledWith(3, "evtx_render_analysis_report",
+      expect.objectContaining({ scope: { ...reportInput.scope, chains: [] } }));
+  });
+
+  it("sends the member IDs and both evidence references across report pages", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({ ...last, edges: [edge("second")] }).mockResolvedValueOnce("report");
+    await renderEventLogAnalysisReport(reportInput);
+    expect(invoke).toHaveBeenNthCalledWith(3, "evtx_render_analysis_report",
+      expect.objectContaining({
+        scope: { ...reportInput.scope, chains: [
+          { strength: "exact", members: reportInput.ids, edgeOffsets: [0, 1] },
+        ] },
+      }));
+  });
+
+  it.each([
+    { revision: 5 },
+    { sessionId: "foreign" },
+    { offset: 0, nextOffset: 1 },
+    { totalEdges: 3, nextOffset: 2 },
+  ])("rejects mismatched report edge pages %j", async (change) => {
+    vi.mocked(invoke).mockResolvedValueOnce(first).mockResolvedValueOnce({ ...last, ...change });
+    await expect(renderEventLogAnalysisReport(reportInput)).rejects.toThrow();
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual([
+      "evtx_query_analysis_edges", "evtx_query_analysis_edges",
+    ]);
+  });
 
   it("invokes the window command with camelCase arguments and accepts an inclusive-bound reply", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(windowReply);

@@ -191,6 +191,7 @@ function isLinking(
 
 /** One reduced relation: every observation of one ordered pair, combined. */
 interface Relation {
+  edgeOffsets: number[];
   left: string;
   right: string | null;
   strength: CorrelationChainStrength;
@@ -222,10 +223,11 @@ export function timelineEdgeStrength(edge: TimelineCorrelationEdge): Correlation
   return edge.strength;
 }
 
-function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
+function classifyTimelineEdge(edge: TimelineCorrelationEdge, offset: number): Relation {
   const gap = edge.coverage.gap;
   return {
     ...orderEndpoints(edge.fromId, edge.toId),
+    edgeOffsets: [offset],
     strength: timelineEdgeStrength(edge),
     candidateIds: [...edge.candidateIds],
     keys: [{ kind: edge.key.kind, value: edge.key.value }],
@@ -276,6 +278,7 @@ function combine(relations: readonly Relation[]): Relation {
   return {
     left: first.left,
     right: first.right,
+    edgeOffsets: relations.flatMap((r) => r.edgeOffsets),
     strength,
     candidateIds: uniqueSortedStrings(relations.flatMap((r) => r.candidateIds)),
     keys: uniqueSorted(
@@ -538,17 +541,8 @@ function toRow(
   };
 }
 
-export function buildCorrelationChains(
-  input: CorrelationChainInput,
-): CorrelationChainModel {
-  const itemsById = new Map<string, TimelineItem>();
-  for (const item of input.items) {
-    const id = timelineOriginId(item.origin);
-    const existing = itemsById.get(id);
-    itemsById.set(id, existing === undefined ? item : preferItem(existing, item));
-  }
-
-  const reduced = reduceByPair(input.timelineEdges.map(classifyTimelineEdge));
+function groupRelations(edges: readonly TimelineCorrelationEdge[]) {
+  const reduced = reduceByPair(edges.map(classifyTimelineEdge));
 
   const links: Relation[] = [];
   const nonLinking = new Map<string, Relation[]>();
@@ -584,18 +578,41 @@ export function buildCorrelationChains(
     else group.push(relation);
   }
 
+  return { components, nonLinking, ignoredRelationCount };
+}
+
+function componentSummary(relations: readonly Relation[]) {
+  const strength: "exact" | "candidate" = relations.some((r) => r.strength === "candidate")
+    ? "candidate"
+    : "exact";
+  const members = uniqueSortedStrings(relations.flatMap((r) => [r.left, r.right as string]));
+  return { members, strength };
+}
+
+/** Use the same vetoes and components as the screen, before the display limit.
+ * Offsets reference the original finalized session, including repeated observations. */
+export function buildReportChains(edges: readonly TimelineCorrelationEdge[]) {
+  return Array.from(groupRelations(edges).components.values(), (relations) => ({
+    ...componentSummary(relations),
+    edgeOffsets: relations.flatMap((r) => r.edgeOffsets).sort((a, b) => a - b),
+  }));
+}
+
+export function buildCorrelationChains(
+  input: CorrelationChainInput,
+): CorrelationChainModel {
+  const itemsById = new Map<string, TimelineItem>();
+  for (const item of input.items) {
+    const id = timelineOriginId(item.origin);
+    const existing = itemsById.get(id);
+    itemsById.set(id, existing === undefined ? item : preferItem(existing, item));
+  }
+
+  const { components, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges);
   const rows: CorrelationChain[] = [];
   for (const componentRelations of components.values()) {
-    const members = componentRelations.flatMap((relation) => [
-      relation.left,
-      relation.right as string,
-    ]);
-    const smallest = uniqueSortedStrings(members)[0] as string;
-    const strength = componentRelations.reduce<"exact" | "candidate">(
-      (weakest, relation) =>
-        relation.strength === "candidate" ? "candidate" : weakest,
-      "exact",
-    );
+    const { members, strength } = componentSummary(componentRelations);
+    const smallest = members[0] as string;
     rows.push(
       toRow(
         keyOf("chain", smallest),

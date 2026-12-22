@@ -1,4 +1,6 @@
-//! Markdown tables for the events selected in one finalized analysis timeline.
+//! Markdown report for one finalized analysis timeline.
+
+mod chains;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
@@ -21,6 +23,7 @@ pub struct ReportScope {
     source_mode: SourceMode,
     window: Option<[i64; 2]>,
     filters: std::collections::BTreeSet<ReportFilter>,
+    chains: Vec<chains::ReportChain>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +47,7 @@ enum ReportFilter {
 pub(super) struct PreparedReport {
     scope: ReportScope,
     tables: Option<String>,
+    correlations: String,
     text_count: usize,
     diagnosis: DiagnosisSnapshot,
 }
@@ -84,12 +88,31 @@ pub(super) fn prepare_report(
     } else {
         Some(render_event_tables(timeline, ids)?)
     };
+    let correlations = chains::render_chains(timeline, &scope.chains)?;
     Ok(PreparedReport {
+        correlations,
         scope,
         tables,
         text_count,
         diagnosis: session.diagnosis_snapshot()?,
     })
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    let suffix = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{suffix}")
+}
+
+fn finding_label(class: FindingClass) -> &'static str {
+    match class {
+        FindingClass::ConfirmedFailure => "Confirmed failure",
+        FindingClass::LikelyContributor => "Likely contributor",
+        FindingClass::Symptom => "Symptom",
+        FindingClass::Recovered => "Recovered",
+        FindingClass::ContradictoryEvidence => "Contradictory evidence",
+        FindingClass::CoverageGap => "Coverage gap",
+        _ => "Unknown",
+    }
 }
 
 impl PreparedReport {
@@ -132,8 +155,9 @@ impl PreparedReport {
         writeln!(out, "Text log entries in analysis: {}\n", self.text_count).unwrap();
         writeln!(
             out,
-            "## Findings\n\n{} findings, {} coverage gaps\n",
-            totals.finding_count, totals.coverage_gap_count
+            "## Findings\n\n{}, {}\n",
+            counted(totals.finding_count, "finding"),
+            counted(totals.coverage_gap_count, "coverage gap")
         )
         .unwrap();
         // The engine bounds findings and coverage separately. An access denial can
@@ -157,7 +181,7 @@ impl PreparedReport {
             .coverage_gap_count
             .saturating_sub(summary.coverage_gaps.len());
         if omitted_gaps > 0 {
-            writeln!(out, "\n{omitted_gaps} coverage gaps omitted\n").unwrap();
+            writeln!(out, "\n{} omitted\n", counted(omitted_gaps, "coverage gap")).unwrap();
         }
         for finding in &summary.findings {
             if finding.class == FindingClass::CoverageGap {
@@ -171,24 +195,27 @@ impl PreparedReport {
             );
             writeln!(
                 out,
-                "- `{title}` ({:?}, {:?}, {:?} confidence)",
-                finding.class, finding.severity, finding.confidence
+                "- `{title}` ({}, {:?}, {:?} confidence)",
+                finding_label(finding.class),
+                finding.severity,
+                finding.confidence
             )
             .unwrap();
             if finding.evidence_omitted > 0 {
                 writeln!(
                     out,
-                    "  - {} evidence references omitted",
-                    finding.evidence_omitted
+                    "  - {} omitted",
+                    counted(finding.evidence_omitted, "evidence reference")
                 )
                 .unwrap();
             }
         }
         let omitted = totals.finding_count.saturating_sub(summary.findings.len());
         if omitted > 0 {
-            writeln!(out, "\n{omitted} findings omitted").unwrap();
+            writeln!(out, "\n{} omitted", counted(omitted, "finding")).unwrap();
         }
         out.push('\n');
+        out.push_str(&self.correlations);
         out.push_str(self.tables.as_deref().unwrap_or("No event rows\n"));
         Ok(out)
     }

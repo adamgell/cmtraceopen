@@ -3,6 +3,7 @@ import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
   CORRELATION_CHAIN_RENDER_LIMIT,
   buildCorrelationChains,
+  buildReportChains,
   type CorrelationChain,
   type CorrelationChainInput,
   type CorrelationChainModel,
@@ -1496,5 +1497,30 @@ describe("properties over every real backend fixture", () => {
           model.counts.coverageBlocked,
       );
     }
+  });
+});
+
+describe("Markdown report chains", () => {
+  it("preserves original offsets, weakens a repeated pair and honors later vetoes", () => {
+    const edges = [
+      tEdge("one", "a", "b", "exact"),
+      tEdge("two", "c", "d", "exact"),
+      tEdge("three", "d", "e", "exact"),
+      tEdge("veto", "b", "a", "ambiguous"),
+      tEdge("weak", "d", "c", "candidate"),
+    ];
+    expect(buildReportChains(edges)).toEqual([
+      { strength: "candidate", members: ["c", "d", "e"], edgeOffsets: [1, 2, 4] },
+    ]);
+  });
+
+  it("does not apply the 100-row display limit to report evidence", () => {
+    const edges = Array.from({ length: 101 }, (_, i) =>
+      tEdge(String(i), `a${i}`, `b${i}`, "exact"),
+    );
+    expect(buildReportChains(edges)).toHaveLength(101);
+    expect(buildReportChains(edges)).toContainEqual({
+      strength: "exact", members: ["a100", "b100"], edgeOffsets: [100],
+    });
   });
 });

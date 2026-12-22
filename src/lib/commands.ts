@@ -4,6 +4,7 @@ import type { FirewallControlToken } from "../types/log";
 import { invoke } from "@tauri-apps/api/core";
 import { boundUtf8WithDigest } from "./bounded-utf8";
 import { remoteHostKey } from "./event-log-machine";
+import { buildReportChains } from "../workspaces/event-log/evtx-correlation-chains";
 import type {
   AggregateParseResult,
   FolderListingResult,
@@ -2539,6 +2540,7 @@ export async function diagnoseEventLogAnalysisSession(
 export interface EventLogAnalysisReportInput {
   sessionId: string;
   revision: number;
+  totalEdges: number;
   ids: string[];
   scope: {
     sourceMode: "live" | "files" | "remote";
@@ -2551,13 +2553,30 @@ export interface EventLogAnalysisReportInput {
 export async function renderEventLogAnalysisReport(
   input: EventLogAnalysisReportInput,
 ): Promise<string> {
+  const { sessionId, revision, totalEdges, ids, coverageGaps } = input;
   const { sourceMode, window, filters } = input.scope;
+  if (!Number.isSafeInteger(totalEdges) || totalEdges < 0) {
+    throw new Error("Invalid report edge count");
+  }
+  // A later observation can invalidate a link on an earlier page. The edge
+  // decoder enforces forward progress and validates the continuation offset.
+  const edges: TimelineCorrelationEdge[] = [];
+  while (edges.length < totalEdges) {
+    const page = await queryEventLogAnalysisEdges(sessionId, edges.length, 1_000);
+    if (
+      page.sessionId !== sessionId || page.revision !== revision ||
+      page.totalEdges !== totalEdges || page.offset !== edges.length
+    ) {
+      throw new Error("Analysis changed while preparing the report");
+    }
+    edges.push(...page.edges);
+  }
   return invokeCommand("evtx_render_analysis_report", {
-    sessionId: input.sessionId,
-    revision: input.revision,
-    ids: input.ids,
-    scope: { sourceMode, window, filters },
-    coverageGaps: diagnosisCoverageGapsForTransport(input.coverageGaps),
+    sessionId,
+    revision,
+    ids,
+    scope: { sourceMode, window, filters, chains: buildReportChains(edges) },
+    coverageGaps: diagnosisCoverageGapsForTransport(coverageGaps),
   });
 }
 
