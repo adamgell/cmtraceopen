@@ -64,15 +64,23 @@ test("CI runs the archive policy and wrapper regressions", () => {
   assert.ok(text.includes(".appimage-abi-venv/bin/python -B -m unittest discover -s scripts -p appimage_abi_test.py"));
 });
 
+for (const [name, step] of [["cmtrace-ci", "Upload artifacts"], ["cmtrace-release", "Attest release artifacts"]]) {
+  test(`${name} excludes staged tooling from ${step}`, () => {
+    const body = workflow(name).split(`      - name: ${step}\n`)[1].split("\n      - name:")[0];
+    const images = body.split("\n").map((line) => line.trim()).filter((line) => line.endsWith(".AppImage"));
+    assert.deepEqual(images, ["src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage"]);
+  });
+}
+
 test("release evidence retains the uploaded AppImage and report under their bundle directories", () => {
   const steps = workflow("cmtrace-release").split("\n      - name: ");
   const buildIndex = steps.findIndex((step) => step.startsWith("Build and create release\n"));
   assert.ok(buildIndex >= 0);
   const build = steps[buildIndex];
   const evidence = steps[buildIndex + 1];
-  // The pinned action awaits buildProject(), then uploadReleaseAssets(). Keep
-  // this upload immediately after it, with no rebuild, signing or copy step.
-  assert.match(build, /uses: tauri-apps\/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f /);
+  // The action builds locally. Retain the inspected bundle immediately,
+  // before another step can rebuild, sign or copy it.
+  assert.match(build, /^\s*uses: tauri-apps\/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1\.0\.1\s*$/m);
   assert.ok(build.includes("TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}"));
   assert.ok(build.includes("args: --target ${{ matrix.target }}"));
   assert.ok(evidence.startsWith("Upload AppImage inspection evidence\n"));
@@ -221,5 +229,8 @@ test("every verified upload bundle format has build provenance", () => {
   const upload = text.split("      - name: Upload verified release bundles\n")[1];
   const formats = [...upload.matchAll(/\$BUNDLE_ROOT\/[^\n]*?"\*(\.[A-Za-z.]+)\s*$/gm)].map(match => match[1]);
   assert.equal(new Set(formats).size, 5, "inspect all five actual upload bundle formats");
-  for (const format of formats) assert.ok(attest.includes(`/**/*${format}`), `missing provenance for ${format}`);
+  for (const format of formats) {
+    const directory = format === ".AppImage" ? "appimage" : "**";
+    assert.ok(attest.includes(`/bundle/${directory}/*${format}`), `missing provenance for ${format}`);
+  }
 });

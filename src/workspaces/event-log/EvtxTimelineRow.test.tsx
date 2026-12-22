@@ -338,6 +338,20 @@ describe("EvtxTimelineRow field-query marks (spec 8.3, #833)", () => {
     expect(marks(cell("Description"))).toEqual([]);
   });
 
+  it("marks a real zero in an archived description without showing or marking an Event ID", () => {
+    const columnConfig = { order: ["eventId" as const, "message" as const], widths: {} };
+    renderRow({
+      record: { ...record(), originKind: "log", eventId: 0, message: "Exit code 0" },
+      columnConfig,
+      columns: visibleColumns(columnConfig),
+      quickFilter: { ...fieldFilter("0"), scope: "visibleColumns" },
+      quickFilterMatch: true,
+    });
+    expect(marks(cell("Description"))).toEqual(["0"]);
+    expect.soft(cell("Event ID").textContent).toBe("");
+    expect(marks(cell("Event ID"))).toEqual([]);
+  });
+
   it("keeps marking free text in every cell, beside the field marks", () => {
     const { container } = renderRow({
       record: aadRecord(),
@@ -454,5 +468,40 @@ describe("EvtxTimelineRow field-query marks (spec 8.3, #833)", () => {
     });
     expect(marks(cell("Description"))).toEqual(["a", "a"]);
     expect(cell("Description").textContent).toBe("baab");
+  });
+
+  it.each([undefined, null])("keeps unavailable string positions unmarked when other fields match (%s)", (insertionStrings) => {
+    const columnConfig = { order: ["provider" as const, "message" as const, "string:3" as const], widths: {} };
+    renderRow({
+      record: { ...aadRecord(), message: "Unavailable", insertionStrings },
+      columnConfig,
+      columns: visibleColumns(columnConfig),
+      quickFilter: fieldFilter("provider:AAD Unavailable"),
+      quickFilterMatch: true,
+    });
+    expect(marks(cell("Provider"))).toEqual(["AAD"]);
+    expect(marks(cell("Description"))).toEqual(["Unavailable"]);
+    const unknown = screen.getByRole("gridcell", { name: "String 3: Unavailable" });
+    expect(unknown).toHaveTextContent(/^Unavailable$/);
+    expect(marks(unknown)).toEqual([]);
+  });
+});
+
+describe("insertion-string availability", () => {
+  it.each([undefined, null])("labels unknown positions without inventing values (%s)", (insertionStrings) => {
+    const columnConfig = { order: ["string:3"] as const, widths: {} };
+    const mutableConfig = { ...columnConfig, order: [...columnConfig.order] };
+    renderRow({ record: { ...record(), insertionStrings }, columnConfig: mutableConfig, columns: visibleColumns(mutableConfig) });
+    expect(screen.getByRole("gridcell", { name: "String 3: Unavailable" })).toHaveTextContent("Unavailable");
+    expect(screen.getByTitle("Insertion-string positions are unavailable for this record.")).toHaveAttribute(
+      "aria-description", "Insertion-string positions are unavailable for this record.",
+    );
+  });
+
+  it("keeps observed short records blank", () => {
+    const columnConfig = { order: ["string:3" as const], widths: {} };
+    renderRow({ record: { ...record(), insertionStrings: ["alpha"] }, columnConfig, columns: visibleColumns(columnConfig) });
+    expect(screen.getByRole("gridcell", { name: "String 3: Empty" })).toBeEmptyDOMElement();
+    expect(screen.queryByText("Unavailable")).toBeNull();
   });
 });

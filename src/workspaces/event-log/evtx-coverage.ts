@@ -396,6 +396,19 @@ export function mergeCoverageGaps(
   return [...new Set([...existing, ...incoming])];
 }
 
+/** Remove display copies before applying any criterion-specific exclusions to typed gaps. */
+export function unmatchedReadErrors(reply: {
+  errorMessages: readonly string[];
+  coverageGaps: readonly EvtxCoverageGap[];
+}): string[] {
+  const unmatched = new Set(reply.errorMessages);
+  for (const gap of reply.coverageGaps) {
+    if (unmatched.size === 0) break;
+    unmatched.delete(formatCoverageGap(gap));
+  }
+  return [...unmatched];
+}
+
 /** Wording for the legacy string banner summary. */
 export function summarizeCoverageGaps(gaps: readonly string[]): string {
   return gaps.length === 1 ? "1 gap in this view" : `${gaps.length} gaps in this view`;

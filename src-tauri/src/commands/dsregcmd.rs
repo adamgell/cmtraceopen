@@ -1911,6 +1911,36 @@ mod tests {
         assert_eq!(result.derived.confirmed_enrollment_count, None);
         assert!(!missing(&result));
 
+        let guid = "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB";
+        let matching = DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec![guid.to_owned()],
+        };
+        let state = "\"EnrollmentState\"=dword:00000001\r\n";
+        let valid = format!("{prefix}{guid}]\r\n{state}");
+        let control = analyze_with_tasks(Some(valid.as_bytes()), false, Some(&matching));
+        assert_eq!(control.derived.mdm_enrolled, Some(true));
+        for header in ["Windows Registry Editor Version 5.00", "REGEDIT4"] {
+            let orphan = format!("{prefix}{guid}]\r\n{header}\r\n\r\n{state}");
+            let result = analyze_with_tasks(Some(orphan.as_bytes()), false, Some(&matching));
+            assert_eq!(result.derived.mdm_enrolled, None, "{header}");
+            assert_eq!(result.derived.confirmed_enrollment_count, None);
+            assert!(!missing(&result));
+        }
+
+        for child in [
+            "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]",
+            "[0123456789abcdef0123456789abcdef]",
+            "0123456789abcdef]123456789abcdef",
+        ] {
+            let damaged = format!("{prefix}{child}]\r\n\"EnrollmentState\"=dword:00000001\r\n");
+            let tasks = super::classify_enterprise_mgmt_tasks(native_task_output(0, b"[]"));
+            let result = analyze_with_tasks(Some(damaged.as_bytes()), false, tasks.as_ref());
+            assert_eq!(result.derived.mdm_enrolled, None);
+            assert!(result.enrollment_evidence.is_none());
+            assert_eq!(result.derived.confirmed_enrollment_count, None);
+            assert!(!missing(&result));
+        }
+
         for code in [0, 1] {
             let tasks = super::classify_enterprise_mgmt_tasks(native_task_output(code, b"[]"));
             let result = analyze_with_tasks(Some(root_only), false, tasks.as_ref());
