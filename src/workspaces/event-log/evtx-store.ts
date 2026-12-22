@@ -3806,6 +3806,7 @@ export async function comparePreviousPeriod(nowEpoch: number): Promise<void> {
       anchorEpoch: nowEpoch,
       visibility,
       coverageDetails: state.coverageDetails,
+      coverageGaps: state.coverageGaps,
       sourceCoverage: state.sourceManifest?.coverage ?? [],
     });
     return;

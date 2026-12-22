@@ -934,6 +934,8 @@ export interface FilesComparisonInput {
   visibility: ComparisonVisibility;
   /** Structured gaps the load recorded (damaged chunks and records, XML, record budget). */
   coverageDetails: readonly EvtxCoverageGap[];
+  /** Display messages can include warnings with no structured counterpart. */
+  coverageGaps?: readonly string[];
   /** Sources the manifest could not read or truncated. */
   sourceCoverage: readonly EventLogSourceCoverage[];
 }
@@ -1002,9 +1004,13 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     }
   }
   const carried = new Map<string, string>();
+  const unmatched = new Set(unmatchedReadErrors({
+    errorMessages: input.coverageGaps ?? [],
+    coverageGaps: input.coverageDetails,
+  }));
   let hasUnscopedEventLoss = false;
   for (const gap of input.coverageDetails) {
-    if (!gapAffectsCounts(gap.kind, input.visibility)) continue;
+    if (gap.kind === "empty" || !gapAffectsCounts(gap.kind, input.visibility)) continue;
     const mayOmitEvents =
       gap.kind === "file" ||
       gap.kind === "unsupported" ||
@@ -1020,8 +1026,12 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     }
     carried.set(formatCoverageGap(gap), gap.source);
   }
-  for (const entry of input.sourceCoverage) carried.set(`${entry.path}: ${entry.reason}`, entry.path);
-  gaps.push(...limitGapLines([...carried.keys()].sort(byCharacterCode)));
+  for (const entry of input.sourceCoverage) {
+    const message = `${entry.path}: ${entry.reason}`;
+    unmatched.delete(message);
+    if (entry.kind !== "empty") carried.set(message, entry.path);
+  }
+  gaps.push(...limitGapLines([...carried.keys(), ...unmatched].sort(byCharacterCode)));
 
   if (tally.unplacedRecords > 0) gaps.push(unplacedGap(tally.unplacedRecords, "files"));
 
@@ -1031,7 +1041,7 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
   const gapSources = new Set(carried.values());
   const captureSources = new Set(captures.map((capture) => capture.source));
   const hasUnscopedGap =
-    hasUnscopedEventLoss || [...gapSources].some((source) => !captureSources.has(source));
+    unmatched.size > 0 || hasUnscopedEventLoss || [...gapSources].some((source) => !captureSources.has(source));
   const channelsWithAHole = new Set(
     captures
       .filter((capture) => gapSources.has(capture.source))

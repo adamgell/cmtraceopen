@@ -1595,6 +1595,38 @@ describe("comparing loaded files with their previous period", () => {
     return record("System", { sourceLabel: "System.evtx", ...overrides });
   }
 
+  it.each(["mirrored", "untyped", "unreadable sibling"] as const)(
+    "distinguishes empty manifest evidence from missing coverage (%s)",
+    async (mode) => {
+      const empty = { kind: "empty", path: "C:/logs/empty", reason: "folder contains no EVTX files" } as const;
+      const denied = { kind: "accessDenied", path: "C:/logs/Security.evtx", reason: "access denied" } as const;
+      const coverage = mode === "untyped" ? [] : mode === "mirrored" ? [empty] : [empty, denied];
+      const notice = `${empty.path}: ${empty.reason}`;
+      const loss = `${denied.path}: ${denied.reason}`;
+      await resetStore({
+        sourceMode: "files", loadedChannels: new Set<string>(), selectedChannels: new Set(["System"]),
+        records: [
+          fileRecord({ sourceLabel: "System.evtx.1", timestampEpoch: PRIOR_FROM }),
+          fileRecord({ sourceLabel: "System.evtx.1", timestampEpoch: PRIOR_TO }),
+          fileRecord({ timestampEpoch: PRIOR_TO + 1 }), fileRecord({ timestampEpoch: ANCHOR }),
+        ],
+        quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" },
+        sourceManifest: { entries: [], coverage },
+        coverageDetails: coverage.map(({ path, ...gap }) => ({ source: path, ...gap })),
+        coverageGaps: mode === "unreadable sibling" ? [notice, loss] : [notice],
+      });
+      await comparePreviousPeriod(ANCHOR);
+      const outcome = settled();
+      const clean = mode === "mirrored";
+      expect(outcome.status).toBe(clean ? "complete" : "partial");
+      if (outcome.status === "unavailable") return;
+      expect(outcome.result.gaps).toEqual(clean ? [] : [mode === "untyped" ? notice : loss]);
+      expect(outcome.result.channelsWithGaps).toEqual(clean ? [] : ["System"]);
+      expect(outcome.result.counts.channels.get("System")).toBe(clean ? 0 : undefined);
+      expect(useEvtxStore.getState().coverageGaps).toContain(notice);
+    },
+  );
+
   it("computes locally from the loaded records without querying anything", async () => {
     const records = [
       fileRecord({ timestampEpoch: PRIOR_FROM }),

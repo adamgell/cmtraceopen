@@ -1415,6 +1415,47 @@ describe("compareLoadedFiles", () => {
       ])).status).toBe("complete");
     });
 
+    it("keeps a filtered System zero when a sibling archive text member was read empty", () => {
+      const base = "capture.zip::logs/System.evtx";
+      const records = [
+        ...span(base + ".001", prior.fromMs, firstEnd),
+        ...span(base, firstEnd + 1, ANCHOR),
+      ];
+      const outcome = compareLoadedFiles(input(records, {
+        visibility: visibility({
+          selectedChannels: new Set(["System"]),
+          quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" },
+        }),
+        coverageDetails: [
+          { source: "capture.zip::logs/app.log", kind: "empty", reason: "text member is empty" },
+        ],
+      }));
+      expect(outcome).toMatchObject({
+        status: "complete", result: { gaps: [], channelsWithGaps: [], counts: { total: 0 } },
+      });
+      if (outcome.status === "complete") expect(outcome.result.counts.channels.get("System")).toBe(0);
+    });
+
+    it("does not let a typed empty notice fill a rotation hole or establish a missing span", () => {
+      const options = {
+        visibility: visibility({
+          selectedChannels: new Set(["System"]),
+          quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" },
+        }),
+        coverageDetails: [{ source: "capture.zip::logs/app.log", kind: "empty" as const, reason: "text member is empty" }],
+      };
+      const partial = compareLoadedFiles(input(rotation(firstEnd + 2), options));
+      expect(partial.status).toBe("partial");
+      if (partial.status === "partial") {
+        expect(partial.result.gaps).toEqual([expect.stringContaining(iso(firstEnd + 1))]);
+        expect(partial.result.counts.channels.has("System")).toBe(false);
+      }
+      expect(compareLoadedFiles(input(span("host-a/System.evtx", firstEnd, ANCHOR), options)))
+        .toMatchObject({ status: "unavailable", reason: "priorPeriodNotSpanned" });
+      expect(compareLoadedFiles(input([], options)))
+        .toMatchObject({ status: "unavailable", reason: "noTimedRecords" });
+    });
+
     it("names a one millisecond prior gap and refuses to invent a zero when the filter matches nothing", () => {
       const criteria = visibility({ quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" } });
       const outcome = compareLoadedFiles(input(rotation(firstEnd + 2), { visibility: criteria }));
