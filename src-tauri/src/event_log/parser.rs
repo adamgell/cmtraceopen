@@ -239,7 +239,7 @@ fn coverage_identity_path(path: &str) -> String {
     let normalized = normalize_source_path(Path::new(path));
     #[cfg(target_os = "windows")]
     {
-        normalized.to_ascii_lowercase()
+        normalized.replace('/', "\\").to_ascii_lowercase()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -340,7 +340,7 @@ fn expand_wildcard(
         }
         Ok(None) => {}
         Err(error) => {
-            push_wildcard_io_coverage(coverage, &root, error);
+            push_source_io_coverage(coverage, &root, error);
             return Vec::new();
         }
     }
@@ -517,7 +517,7 @@ fn read_wildcard_children(
         }
         Ok(None) => {}
         Err(error) => {
-            push_wildcard_io_coverage(coverage, directory, error);
+            push_source_io_coverage(coverage, directory, error);
             return None;
         }
     }
@@ -532,7 +532,7 @@ fn read_wildcard_children(
     let read_dir = match fs::read_dir(directory) {
         Ok(value) => value,
         Err(error) => {
-            push_wildcard_io_coverage(coverage, directory, error);
+            push_source_io_coverage(coverage, directory, error);
             return None;
         }
     };
@@ -546,7 +546,7 @@ fn read_wildcard_children(
         }
         match entry {
             Ok(entry) => entries.push(entry.path()),
-            Err(error) => push_wildcard_io_coverage(coverage, directory, error),
+            Err(error) => push_source_io_coverage(coverage, directory, error),
         }
     }
     entries.sort_by(|left, right| {
@@ -606,7 +606,7 @@ fn wildcard_entry_metadata(
         }
         Ok(None) => {}
         Err(error) => {
-            push_wildcard_io_coverage(coverage, path, error);
+            push_source_io_coverage(coverage, path, error);
             return None;
         }
     }
@@ -621,17 +621,13 @@ fn wildcard_entry_metadata(
         }
         Ok(metadata) => Some(metadata),
         Err(error) => {
-            push_wildcard_io_coverage(coverage, path, error);
+            push_source_io_coverage(coverage, path, error);
             None
         }
     }
 }
 
-fn push_wildcard_io_coverage(
-    coverage: &mut Vec<SourceCoverage>,
-    path: &Path,
-    error: std::io::Error,
-) {
+fn push_source_io_coverage(coverage: &mut Vec<SourceCoverage>, path: &Path, error: std::io::Error) {
     let path = path.to_string_lossy().to_string();
     let reason = error.to_string();
     coverage.push(match error.kind() {
@@ -895,23 +891,63 @@ fn expand_path(
         return Ok(());
     }
 
-    let normalized_path = normalize_source_path(path);
-    let source_id = source_identity(&normalized_path);
-    if let Some(existing_index) = source_indices.get(&source_id).copied() {
-        let existing = &mut manifest.entries[existing_index];
+    insert_manifest_source(manifest, source_indices, path, kind);
+    Ok(())
+}
+
+// Resolve aliases only for this manifest. Never copy the working directory into
+// a relative source label, a serialized ID, or the archive member's provenance.
+fn insert_manifest_source(
+    manifest: &mut EventLogSourceManifest,
+    source_indices: &mut HashMap<String, usize>,
+    path: &Path,
+    kind: EventLogSourceKind,
+) {
+    let (normalized_path, key) = if matches!(kind, EventLogSourceKind::Vss) {
+        let normalized = normalize_source_path(path);
+        let key = source_identity(&normalized);
+        (normalized, key)
+    } else {
+        let absolute = match std::path::absolute(path) {
+            Ok(absolute) => absolute,
+            Err(error) => {
+                push_source_io_coverage(&mut manifest.coverage, path, error);
+                return;
+            }
+        };
+        let (Some(original), Some(resolved)) = (path.to_str(), absolute.to_str()) else {
+            manifest.coverage.push(SourceCoverage::Unsupported {
+                path: path.to_string_lossy().into_owned(),
+                reason: "source path cannot be represented as UTF-8".into(),
+            });
+            return;
+        };
+        #[cfg(windows)]
+        let (normalized, absolute_key) = (
+            normalize_source_path(Path::new(original)),
+            normalize_windows_path(resolved),
+        );
+        // Backslashes in local Unix filenames are literal, including next to dots.
+        #[cfg(not(windows))]
+        let (normalized, absolute_key) = (
+            normalize_slash_path(original),
+            normalize_slash_path(resolved),
+        );
+        (normalized, source_identity(&absolute_key))
+    };
+    if let Some(&index) = source_indices.get(&key) {
+        let existing = &mut manifest.entries[index];
         if source_kind_priority(kind) > source_kind_priority(existing.kind) {
             existing.kind = kind;
         }
-        return Ok(());
+        return;
     }
-    let entry_index = manifest.entries.len();
+    source_indices.insert(key, manifest.entries.len());
     manifest.entries.push(EventLogSource {
-        source_id: source_id.clone(),
+        source_id: source_identity(&normalized_path),
         path: normalized_path,
         kind,
     });
-    source_indices.insert(source_id, entry_index);
-    Ok(())
 }
 
 fn record_manifest_limit(manifest: &mut EventLogSourceManifest, path: &Path, reason: &str) {
@@ -1119,6 +1155,18 @@ fn is_archive_candidate(path: &Path) -> bool {
 }
 fn normalize_source_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    if !path.is_absolute()
+        && (path.has_root()
+            || matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ))
+    {
+        // A drive-relative or current-drive-rooted name depends on Windows drive
+        // context. Folding its first component could select a different file.
+        return raw.into_owned();
+    }
     let windows_native = raw.starts_with("\\\\")
         || raw.starts_with("//")
         || (raw.len() >= 3
@@ -1141,6 +1189,10 @@ fn normalize_source_path(path: &Path) -> String {
         let slash_normalized = raw.replace('\\', "/");
         return normalize_source_path(Path::new(&slash_normalized));
     }
+    normalize_slash_path(&raw)
+}
+
+fn normalize_slash_path(raw: &str) -> String {
     let is_absolute = raw.starts_with('/');
     let mut components: Vec<&str> = Vec::new();
     for component in raw.split('/') {
@@ -1256,6 +1308,7 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
         entries: Vec::new(),
         coverage,
     };
+    let mut source_indices = HashMap::<String, usize>::new();
     for (inspected, source) in input.entries.iter().enumerate() {
         if inspected >= MAX_SOURCE_MANIFEST_ENTRIES {
             record_manifest_limit(
@@ -1337,20 +1390,20 @@ fn validate_source_manifest(input: &EventLogSourceManifest) -> EventLogSourceMan
             });
             continue;
         }
-        let normalized_path = normalize_source_path(path);
-        let source_id = source_identity(&normalized_path);
-        if validated
-            .entries
-            .iter()
-            .any(|entry| entry.source_id == source_id)
+        // Expansion has already statted the full path. A direct manifest can
+        // skip that step. Do not erase an unresolved prefix before a parent step.
+        if source_metadata.is_none()
+            && !matches!(kind, EventLogSourceKind::Vss)
+            && path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
         {
-            continue;
+            if let Err(error) = fs::symlink_metadata(path) {
+                push_source_io_coverage(&mut validated.coverage, path, error);
+                continue;
+            }
         }
-        validated.entries.push(EventLogSource {
-            source_id,
-            path: normalized_path,
-            kind,
-        });
+        insert_manifest_source(&mut validated, &mut source_indices, path, kind);
     }
     if validated.coverage.len() > MAX_SOURCE_MANIFEST_ENTRIES {
         validated.coverage.truncate(MAX_SOURCE_MANIFEST_ENTRIES - 1);
@@ -2601,6 +2654,8 @@ pub(crate) fn describe_event(
 
 #[cfg(test)]
 mod tests {
+    mod source_alias;
+
     use std::io::{Cursor, Error, Read, Seek, SeekFrom, Write};
     use std::sync::Arc;
 
