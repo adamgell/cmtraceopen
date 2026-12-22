@@ -40,6 +40,7 @@ import {
   type EvidenceIndex,
 } from "./evtx-insights-data";
 import { gapsClearCompleteness, type CorrelationGaps } from "./evtx-correlation-gaps";
+import { preferItem } from "./evtx-correlation-chains";
 import type { EvtxRecord } from "./types";
 import {
   timelineOriginId,
@@ -50,14 +51,15 @@ import {
 
 type EventOrigin = Extract<TimelineOrigin, { kind: "event" }>;
 
-/** Placed items by the origin id the edges name them with. The first of two equal ids wins. */
+/** Pick the same representative for a placed origin as the chain title. */
 export function itemsByOriginId(
   items: readonly TimelineItem[],
 ): Map<string, TimelineItem> {
   const byId = new Map<string, TimelineItem>();
   for (const item of items) {
     const id = timelineOriginId(item.origin);
-    if (!byId.has(id)) byId.set(id, item);
+    const existing = byId.get(id);
+    byId.set(id, existing === undefined ? item : preferItem(existing, item));
   }
   return byId;
 }
@@ -72,7 +74,7 @@ export type OriginLookup = ReadonlyMap<string, TimelineOrigin>;
  * loaded. A placed item wins over an unplaced one with the same id.
  */
 export function originLookup(
-  items: readonly TimelineItem[],
+  items: Iterable<TimelineItem>,
   unplaced: readonly UnplacedItem[],
 ): Map<string, TimelineOrigin> {
   const byId = new Map<string, TimelineOrigin>();

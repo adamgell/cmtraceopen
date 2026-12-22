@@ -48,6 +48,8 @@ import { openUnplacedList, useEvtxCorrelationStore } from "./evtx-correlation-st
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { pickRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
+import { allGroupKeys } from "./evtx-filter";
+import { EvtxTimeline } from "./EvtxTimeline";
 import { TIME_RANGE_SEPARATOR } from "./evtx-time";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import {
@@ -800,13 +802,26 @@ describe("selecting an entry's record from the plot", () => {
     }
   });
 
-  it("selects the one loaded record the marker names, and opens Details", () => {
-    seedStore([recordFor(1), recordFor(2)]);
+  it("keeps Details for a unique marker in a collapsed table group until filtered out", () => {
+    const records = [recordFor(1), recordFor(2)];
+    seedStore(records);
+    useEvtxStore.setState({
+      selectedChannels: new Set(["System"]),
+      loadedChannels: new Set(["System"]),
+      timeWindow: "all",
+      groupBy: ["channel"],
+      collapsedGroups: allGroupKeys(records, ["channel"]),
+    });
     useEvtxLayoutStore.setState({ railTab: "insights" });
+    render(<div hidden><EvtxTimeline nowEpoch={T0} /></div>);
     show(pairData());
     fireEvent.click(document.querySelector(`[data-marker="${rid(2)}"]`)!);
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+    expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
+
+    act(() => useEvtxStore.setState({ filterEventIds: "101" }));
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
   });
 
   it("does not open replacement records through a stale marker while updating", () => {

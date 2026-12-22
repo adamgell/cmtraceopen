@@ -549,12 +549,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           ({ origin }) => !pendingIds.has(timelineOriginId(origin)),
         );
         const full = build(loadedEdges, resolvedItems);
+        const itemsById = itemsByOriginId(resolvedItems);
         const detail: ModelState = {
           builtFor: sessionKey,
           model: full,
           hasItems: true,
-          itemsById: itemsByOriginId(resolvedItems),
-          origins: originLookup(resolvedItems, resolvedUnplaced),
+          itemsById,
+          origins: originLookup(itemsById.values(), resolvedUnplaced),
           edges: edgeState(loadedEdges),
           gaps,
           scope,

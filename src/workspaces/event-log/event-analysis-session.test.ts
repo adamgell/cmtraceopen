@@ -189,6 +189,7 @@ describe("buildEventLogAnalysisSession", () => {
       message: oversizedMessage,
       sessionId: "S".repeat(300) + suffix,
       eventData,
+      insertionStrings: ["alpha", "", "gamma"],
       rawXml: "<Event><System><EventID>42</EventID></System></Event>",
       sourceLabel: "sample.evtx",
       originKind: "event",
@@ -236,6 +237,8 @@ describe("buildEventLogAnalysisSession", () => {
     expect(projected.eventRecordId).toBe(record.eventRecordId);
     expect(projected.rawXml).toBe("");
     expect(projected.eventData).toEqual([]);
+    expect(projected).not.toHaveProperty("insertionStrings");
+    expect(record.insertionStrings).toEqual(["alpha", "", "gamma"]);
     expect(Object.prototype.hasOwnProperty.call(projected, "mapped")).toBe(
       false,
     );

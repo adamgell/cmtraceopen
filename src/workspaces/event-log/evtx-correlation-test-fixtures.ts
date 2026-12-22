@@ -241,14 +241,15 @@ export function makeData(options: DataOptions): EvtxCorrelationData {
     totalTimelineEdges: options.totalEdges ?? options.edges.length,
     findings: [],
   });
+  const itemsById = itemsByOriginId(items);
   return {
     ...UNAVAILABLE_CORRELATION,
     stage: options.stage ?? "ready",
     builtFor: options.builtFor ?? "session:1",
     model,
     hasItems,
-    itemsById: itemsByOriginId(items),
-    origins: originLookup(items, []),
+    itemsById,
+    origins: originLookup(itemsById.values(), []),
     edges: {
       loaded: options.edges.length,
       totalEdges: knownEdgeTotal(options.totalEdges ?? options.edges.length),
