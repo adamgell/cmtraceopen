@@ -5,7 +5,7 @@
  * showed six with no control at all. The model is kept pure so ordering and validation are
  * testable without a React or Tauri runtime.
  */
-import type { EvtxRecord } from "./types";
+import type { EvtxFilterRecord } from "./types";
 import { formatEventTime, type EvtxTimeZoneMode } from "./evtx-time";
 
 /**
@@ -24,8 +24,7 @@ export type EvtxFixedColumnId =
   | "processId"
   | "threadId"
   | "keywords"
-  | "message"
-  | "links";
+  | "message";
 
 /**
  * A column produced by an event map, such as `PayloadData1` or `RemoteHost`.
@@ -94,7 +93,7 @@ export function mappedColumnProperty(id: string): string | null {
  * with columns that are empty for the log in front of the operator.
  */
 export function discoverMappedProperties(
-  records: readonly EvtxRecord[]
+  records: readonly Pick<EvtxFilterRecord, "mapped">[]
 ): string[] {
   const seen = new Set<string>();
   for (const record of records) {
@@ -121,7 +120,9 @@ function mappedColumnSpec(id: EvtxMappedColumnId): EvtxColumnSpec {
  * A record set where one event carries twelve values and the rest carry two would otherwise offer
  * ten columns that are empty for almost every row.
  */
-export function discoverInsertionStrings(records: readonly EvtxRecord[]): number {
+export function discoverInsertionStrings(
+  records: readonly Pick<EvtxFilterRecord, "insertionStrings">[]
+): number {
   let widest = 0;
   for (const record of records) {
     widest = Math.max(widest, record.insertionStrings?.length ?? 0);
@@ -182,45 +183,35 @@ export function availableColumns(
 export interface EvtxColumnSpec {
   id: EvtxColumnId;
   label: string;
-  /**
-   * The table header's text when `label` does not fit the column's default width. `label` stays
-   * the name used by the chooser and by each cell's accessible name.
-   */
-  headerLabel?: string;
   /** Default width in pixels, or null for the column that absorbs remaining space. */
   defaultWidth: number | null;
   /** Shown when no configuration has been saved. */
   defaultVisible: boolean;
 }
 
-/**
- * Every column, in the order a fresh install presents them.
- *
- * Default widths are the mockup widths scaled by 13/12 and rounded (spec 8.7). They apply only
- * where a configuration carries no width override, so a saved width is never replaced.
- */
+/** Every column, in the order a fresh install presents them. */
 export const EVTX_COLUMNS: EvtxColumnSpec[] = [
-  { id: "level", label: "Level", defaultWidth: 32, defaultVisible: true },
-  { id: "timestamp", label: "Event Time", defaultWidth: 154, defaultVisible: true },
-  // "Event ID" in 600 weight is wider than the 52 px column and ellipsized in the header.
-  { id: "eventId", label: "Event ID", headerLabel: "ID", defaultWidth: 52, defaultVisible: true },
+  { id: "level", label: "Level", defaultWidth: 40, defaultVisible: true },
+  { id: "timestamp", label: "Event Time", defaultWidth: 165, defaultVisible: true },
+  { id: "eventId", label: "Event ID", defaultWidth: 50, defaultVisible: true },
   { id: "recordId", label: "Record ID", defaultWidth: 70, defaultVisible: false },
-  { id: "channel", label: "Channel", defaultWidth: 120, defaultVisible: true },
-  { id: "provider", label: "Provider", defaultWidth: 162, defaultVisible: true },
+  { id: "channel", label: "Channel", defaultWidth: 140, defaultVisible: true },
+  { id: "provider", label: "Provider", defaultWidth: 160, defaultVisible: true },
   { id: "computer", label: "Computer", defaultWidth: 120, defaultVisible: false },
   { id: "task", label: "Task", defaultWidth: 60, defaultVisible: false },
   { id: "opcode", label: "Opcode", defaultWidth: 60, defaultVisible: false },
   { id: "processId", label: "PID", defaultWidth: 60, defaultVisible: false },
   { id: "threadId", label: "TID", defaultWidth: 60, defaultVisible: false },
   { id: "keywords", label: "Keywords", defaultWidth: 140, defaultVisible: false },
-  // Unbounded: the description absorbs whatever width remains.
+  // Last and unbounded: the description absorbs whatever width remains.
   { id: "message", label: "Description", defaultWidth: null, defaultVisible: true },
-  // After the description, at the right edge (spec 8.7). It holds a count of correlation edges,
-  // not a field of the event, so it has no text value (see `fixedColumnValue`).
-  { id: "links", label: "Links", defaultWidth: 44, defaultVisible: true },
 ];
 
 const COLUMN_IDS = new Set<string>(EVTX_COLUMNS.map((column) => column.id));
+
+export function isFixedColumnId(candidate: string): candidate is EvtxFixedColumnId {
+  return COLUMN_IDS.has(candidate);
+}
 
 /**
  * Fixed columns keyed by id.
@@ -241,7 +232,7 @@ const FIXED_COLUMNS_BY_ID = new Map<string, EvtxColumnSpec>(
  * empty, exactly as an event that the map did not match already does.
  */
 function isKnownColumnId(candidate: string): boolean {
-  if (COLUMN_IDS.has(candidate)) return true;
+  if (isFixedColumnId(candidate)) return true;
   if (stringColumnPosition(candidate) !== null) return true;
   const property = mappedColumnProperty(candidate);
   return property !== null && property.length > 0;
@@ -364,7 +355,7 @@ export function toggleColumn(config: EvtxColumnConfig, id: EvtxColumnId): EvtxCo
  * event carried two different clocks depending on where it was read.
  */
 export function columnValue(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   id: EvtxColumnId,
   timeZone: EvtxTimeZoneMode = "local"
 ): string {
@@ -393,7 +384,7 @@ export function columnValue(
  * newly added column nobody wrote a case for.
  */
 function fixedColumnValue(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   id: EvtxFixedColumnId,
   timeZone: EvtxTimeZoneMode
 ): string {
@@ -402,19 +393,19 @@ function fixedColumnValue(
       return record.level;
     case "timestamp":
       if (record.timestampEpoch === null) {
-        return record.originKind === "log" ? record.timestamp : "";
+        return record.originKind === "log" ? record.timestamp ?? "" : "";
       }
       return formatEventTime(record.timestampEpoch, timeZone, record.timestamp);
     case "eventId":
       return String(record.eventId);
     case "recordId":
-      return record.eventRecordIdText ?? String(record.eventRecordId);
+      return record.eventRecordIdText ?? (record.eventRecordId == null ? "" : String(record.eventRecordId));
     case "channel":
       return record.channel;
     case "provider":
       return record.provider;
     case "computer":
-      return record.computer;
+      return record.computer ?? "";
     // Absent values render empty rather than as 0, matching the record model: the provider wrote
     // nothing, and 0 would be a value it never claimed.
     case "task":
@@ -428,11 +419,6 @@ function fixedColumnValue(
     case "keywords":
       return record.keywords ?? "";
     case "message":
-      return record.message;
-    // Not a field of the event: the count comes from the correlation edges, which the record does
-    // not carry. Empty rather than "0", so quick-filter search never matches a value nothing
-    // established, and an unknown count is never read as none.
-    case "links":
-      return "";
+      return record.message ?? "";
   }
 }
