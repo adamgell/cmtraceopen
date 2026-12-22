@@ -1,3 +1,4 @@
+import { Profiler } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1832,6 +1833,42 @@ describe("EventLogWorkspace fixtures", () => {
       expect(eventIds).toHaveFocus();
     });
 
+    function renderWithSpinnerProbe() {
+      let watched: HTMLElement | null = null;
+      let seen = false;
+      const { container } = render(
+        <Profiler id="event-log-workspace" onRender={() => {
+          if (watched?.textContent?.includes("Loading event logs...")) seen = true;
+        }}>
+          <EventLogWorkspace />
+        </Profiler>,
+      );
+      return {
+        start: () => {
+          seen = false;
+          watched = container;
+        },
+        finish: () => {
+          watched = null;
+          return seen;
+        },
+      };
+    }
+
+    it("detects a spinner committed and removed before the next microtask", async () => {
+      const probe = renderWithSpinnerProbe();
+      probe.start();
+      act(() => useEvtxStore.setState({
+        sourceMode: "live", records: [], isLoading: true,
+        channels: [{ name: "Application", eventCount: 0, sourceType: "live" }],
+      }));
+      expect(screen.getByText("Loading event logs...")).toBeVisible();
+      act(() => useEvtxStore.setState({ isLoading: false }));
+      expect(screen.queryByText("Loading event logs...")).toBeNull();
+      await Promise.resolve();
+      expect(probe.finish()).toBe(true);
+    });
+
     it("never brings the full-screen spinner back when a change made during the first live load is replayed", async () => {
       // A real first load: Application streams in and finishes while System is still reading, the
       // operator widens the window from the enabled Time window, and the load then ends. The replay
@@ -1875,7 +1912,7 @@ describe("EventLogWorkspace fixtures", () => {
         return reply;
       });
 
-      render(<EventLogWorkspace />);
+      const probe = renderWithSpinnerProbe();
       act(() => {
         void useEvtxStore.getState().enumerateChannels();
       });
@@ -1883,11 +1920,7 @@ describe("EventLogWorkspace fixtures", () => {
       const group = await screen.findByRole("group", { name: "Level" });
       expect(useEvtxStore.getState().isLoading).toBe(true);
 
-      let spinnerSeen = false;
-      const observer = new MutationObserver(() => {
-        if (document.body.textContent?.includes("Loading event logs...")) spinnerSeen = true;
-      });
-      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      probe.start();
 
       fireEvent.click(screen.getByRole("combobox", { name: "Time window" }));
       fireEvent.click(await screen.findByRole("option", { name: "Last 7 days" }));
@@ -1899,9 +1932,7 @@ describe("EventLogWorkspace fixtures", () => {
         expect(invoke.mock.calls.filter(([name]) => name === "evtx_query_channels")).toHaveLength(4),
       );
       await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
-      observer.disconnect();
-
-      expect(spinnerSeen).toBe(false);
+      expect(probe.finish()).toBe(false);
       expect(screen.getByRole("group", { name: "Level" })).toBe(group);
     });
 
@@ -2045,8 +2076,10 @@ describe("EventLogWorkspace fixtures", () => {
     useEvtxStore.setState({ filterSearch: "no event says this" });
     render(<EventLogWorkspace />);
 
-    const filterRow = document.querySelector("[data-evtx-region='filter-row']")!;
-    const chipRow = document.querySelector("[data-evtx-region='chip-row']")!;
+    const filterRow = document.querySelector("[data-evtx-region='filter-row']");
+    const chipRow = document.querySelector("[data-evtx-region='chip-row']");
+    if (!filterRow) throw new Error("Missing filter-row region");
+    if (!chipRow) throw new Error("Missing chip-row region");
     expect(screen.getByRole("button", { name: "Remove Search: no event says this" })).toBeInTheDocument();
     // Directly after the filter row, above the body.
     expect(filterRow.nextElementSibling).toBe(chipRow);
