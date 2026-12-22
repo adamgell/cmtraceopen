@@ -15,7 +15,8 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 
 SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "lane_state.py"
@@ -62,7 +63,7 @@ def artifact_path(reference: object) -> Path:
     assert isinstance(reference, dict)
     uri = reference["uri"]
     assert isinstance(uri, str)
-    return Path(unquote(urlparse(uri).path))
+    return Path(url2pathname(urlparse(uri).path))
 
 
 def write_repo_check_artifact(
@@ -591,7 +592,7 @@ def rewrite_review_raw(
 ) -> None:
     evidence_path = artifact_path(observation["artifact"])
     artifact = json.loads(evidence_path.read_text(encoding="utf-8"))
-    raw_path = Path(unquote(urlparse(artifact["rawEvidenceUri"]).path))
+    raw_path = Path(url2pathname(urlparse(artifact["rawEvidenceUri"]).path))
     raw_path.write_text(json.dumps(raw), encoding="utf-8")
     artifact["rawEvidenceSha256"] = hashlib.sha256(raw_path.read_bytes()).hexdigest()
     evidence_path.write_text(json.dumps(artifact), encoding="utf-8")
@@ -811,6 +812,18 @@ def write_manifest(root: Path, manifest: dict[str, object]) -> Path:
     path = common / "omp" / "lanes.json"
     lane_state.atomic_write(path, manifest)
     return path
+def create_dangling_link(path: Path, target: Path) -> None:
+    if os.name == "nt":
+        import _winapi
+
+        # A junction exercises reparse-point rejection without symlink privileges.
+        target.mkdir()
+        _winapi.CreateJunction(str(target), str(path))
+        target.rmdir()
+    else:
+        path.symlink_to(target)
+
+
 def valid_feature_owner(worktree: Path, *, state: str = "active") -> dict[str, object]:
     return {
         "schemaVersion": 2,
@@ -858,6 +871,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(manifest, lane_state.load_manifest(path))
             self.assertEqual([path], list(path.parent.iterdir()))
 
+    @unittest.skipIf(os.name == "nt", "Windows denies rename of pinned directories at source")
     def test_state_directory_swap_cannot_redirect_atomic_write(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1137,6 +1151,7 @@ class ManifestTests(unittest.TestCase):
             self.assertTrue(created)
             self.assertEqual(manifest, lane_state.load_manifest(path))
 
+    @unittest.skipIf(os.name == "nt", "Windows denies rename of pinned directories at source")
     def test_init_rejects_state_directory_replacement_after_create(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             common = Path(directory) / "common"
@@ -1203,7 +1218,8 @@ class ManifestTests(unittest.TestCase):
 
             mode = stat.S_IMODE(path.parent.lstat().st_mode)
             self.assertTrue(path.parent.is_dir())
-            self.assertEqual(0o700, mode)
+            if os.name != "nt":
+                self.assertEqual(0o700, mode)
 
     def test_state_directory_symlink_or_file_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1216,7 +1232,12 @@ class ManifestTests(unittest.TestCase):
                     if kind == "symlink":
                         target = root / f"{kind}-target"
                         target.mkdir()
-                        state_dir.symlink_to(target, target_is_directory=True)
+                        if os.name == "nt":
+                            import _winapi
+
+                            _winapi.CreateJunction(str(target), str(state_dir))
+                        else:
+                            state_dir.symlink_to(target, target_is_directory=True)
                     else:
                         state_dir.write_text("not a directory", encoding="utf-8")
 
@@ -1224,7 +1245,10 @@ class ManifestTests(unittest.TestCase):
                         lane_state.ensure_state_dir(state_dir)
                     self.assertFalse((state_dir / "lanes.json").exists())
 
-            wrong_mode = root / "wrong-mode" / "omp"
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_wrong_mode_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            wrong_mode = Path(directory) / "wrong-mode" / "omp"
             wrong_mode.mkdir(parents=True, mode=0o755)
             wrong_mode.chmod(0o755)
             with self.assertRaises(ValueError):
@@ -1245,11 +1269,18 @@ class ManifestTests(unittest.TestCase):
 
             self.assertEqual(original, path.read_bytes())
 
+    def test_init_rejects_dangling_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory) / "omp"
+            state_dir.mkdir(mode=0o700)
             dangling = state_dir / "dangling-lanes.json"
-            dangling.symlink_to(state_dir / "missing-target.json")
+            create_dangling_link(dangling, state_dir / "missing-target.json")
             with self.assertRaises(ValueError):
                 lane_state.initialize_manifest(dangling)
-            self.assertTrue(dangling.is_symlink())
+            if os.name == "nt":
+                self.assertTrue(dangling.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            else:
+                self.assertTrue(dangling.is_symlink())
 
 
 class LifecycleTests(unittest.TestCase):
@@ -1591,10 +1622,13 @@ class FeatureOwnerTests(unittest.TestCase):
             self.assertEqual(original, path.read_bytes())
 
             dangling = common / "omp" / "dangling-owner.json"
-            dangling.symlink_to(common / "omp" / "missing-owner.json")
+            create_dangling_link(dangling, common / "omp" / "missing-owner.json")
             with self.assertRaises(ValueError):
                 lane_state.record_feature_owner(dangling, owner)
-            self.assertTrue(dangling.is_symlink())
+            if os.name == "nt":
+                self.assertTrue(dangling.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            else:
+                self.assertTrue(dangling.is_symlink())
 
     def test_stage1_owner_requires_exact_allowed_paths(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1676,7 +1710,8 @@ class FeatureOwnerTests(unittest.TestCase):
             lane_state.record_feature_owner(path, valid_feature_owner(Path(directory)))
 
             self.assertTrue(path.is_file())
-            self.assertEqual(0o700, stat.S_IMODE(path.parent.lstat().st_mode))
+            if os.name != "nt":
+                self.assertEqual(0o700, stat.S_IMODE(path.parent.lstat().st_mode))
 
 
 class EvidenceTests(unittest.TestCase):
@@ -4265,7 +4300,7 @@ class BaseEvidenceTests(unittest.TestCase):
                         evidence_path.read_text(encoding="utf-8")
                     )
                     raw_path = Path(
-                        unquote(urlparse(artifact["rawEvidenceUri"]).path)
+                        url2pathname(urlparse(artifact["rawEvidenceUri"]).path)
                     )
                     raw = json.loads(raw_path.read_text(encoding="utf-8"))
                     if variant == "unapproved":
@@ -4344,7 +4379,7 @@ class BaseEvidenceTests(unittest.TestCase):
                         evidence_path.read_text(encoding="utf-8")
                     )
                     raw_path = Path(
-                        unquote(urlparse(artifact["rawEvidenceUri"]).path)
+                        url2pathname(urlparse(artifact["rawEvidenceUri"]).path)
                     )
                     raw = json.loads(raw_path.read_text(encoding="utf-8"))
                     if variant == "findings":
@@ -4398,7 +4433,7 @@ class BaseEvidenceTests(unittest.TestCase):
                         evidence_path.read_text(encoding="utf-8")
                     )
                     raw_path = Path(
-                        unquote(urlparse(artifact["rawEvidenceUri"]).path)
+                        url2pathname(urlparse(artifact["rawEvidenceUri"]).path)
                     )
                     raw_path.write_bytes(raw_path.read_bytes() + b"\n")
 
@@ -4420,7 +4455,7 @@ class BaseEvidenceTests(unittest.TestCase):
             evidence_path = artifact_path(observation["artifact"])
             artifact = json.loads(evidence_path.read_text(encoding="utf-8"))
             raw_path = Path(
-                unquote(urlparse(artifact["rawEvidenceUri"]).path)
+                url2pathname(urlparse(artifact["rawEvidenceUri"]).path)
             )
             raw = json.loads(raw_path.read_text(encoding="utf-8"))
             raw["summary"]["approved_at_head"] = False
@@ -4618,6 +4653,7 @@ class SemaphoreTests(unittest.TestCase):
 
 
 class MutationRetryTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows denies rename of pinned directories at source")
     def test_manifest_publication_rejects_state_directory_replacement(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -4662,6 +4698,7 @@ class MutationRetryTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertTrue((detached / path.name).is_file())
 
+    @unittest.skipIf(os.name == "nt", "Windows denies rename of pinned directories at source")
     def test_atomic_write_rejects_state_directory_replacement(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -4795,6 +4832,35 @@ class MutationRetryTests(unittest.TestCase):
             self.assertEqual("317", persisted["aggregateGate"]["holder"])
             self.assertEqual(["318"], persisted["aggregateGate"]["queue"])
             self.assertNotEqual(manifest["updatedAt"], persisted["updatedAt"])
+
+    def test_mutation_rechecks_aggregate_file_uri_after_success(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "aggregate evidence #1"
+            root.mkdir()
+            manifest = lane_state.empty_manifest()
+            allocate_issue(manifest, root, 317)
+            observation = base_observation(root, "aggregate")
+            record_test_observation(manifest, "317", "aggregate", observation)
+            path = write_manifest(root, manifest)
+            first = lane_state.mutate_manifest(
+                path,
+                manifest["updatedAt"],
+                lambda data: transition_test_lane(data, "317", "running"),
+            )
+            self.assertEqual(first, lane_state.load_manifest(path))
+            self.assertEqual("passed", first["lanes"]["317"]["gates"]["aggregate"]["state"])
+            original = path.read_bytes()
+            evidence = artifact_path(observation["artifact"])
+            content = evidence.read_bytes()
+            evidence.write_bytes(content + b"\n")
+            mutation = mock.Mock(return_value=None)
+            with self.assertRaisesRegex(lane_state.TerminalRejection, "sha256 does not match"):
+                lane_state.mutate_manifest(path, first["updatedAt"], mutation)
+            mutation.assert_not_called()
+            self.assertEqual(original, path.read_bytes())
+            evidence.write_bytes(content)
+            lane_state.mutate_manifest(path, first["updatedAt"], mutation)
+            mutation.assert_called_once()
 
     def test_reload_revalidates_base_artifacts_before_mutation(self) -> None:
         variants = (
@@ -5649,6 +5715,165 @@ class PosixLockHelperTests(unittest.TestCase):
 
 
 class WindowsLockBranchTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows delete sharing")
+    def test_directory_and_lock_cannot_be_renamed_while_held(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root) / "omp"
+            lock = state / "lanes.json.lock"
+            with lane_state._open_state_dir(state) as directory:
+                with self.assertRaises(PermissionError):
+                    state.rename(state.with_name("moved"))
+                fd = lane_state._acquire_lock(directory, lock.name)
+                try:
+                    with self.assertRaises(PermissionError):
+                        lock.rename(lock.with_suffix(".moved"))
+                finally:
+                    try:
+                        lane_state._unlock_fd(fd)
+                    finally:
+                        os.close(fd)
+                lock.rename(lock.with_suffix(".moved"))
+            state.rename(state.with_name("moved"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows delete sharing")
+    def test_publication_blocks_directory_swap_until_write_completes(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "omp" / "lanes.json"
+            moved = Path(root) / "displaced"
+            write = lane_state._write_temporary_json
+
+            def attempt_swap(*args, **kwargs):
+                with self.assertRaises(PermissionError):
+                    path.parent.rename(moved)
+                return write(*args, **kwargs)
+
+            with mock.patch.object(lane_state, "_write_temporary_json", side_effect=attempt_swap) as hook:
+                original, created = lane_state.initialize_manifest(path)
+                self.assertTrue(created)
+                lane_state.atomic_write(path, original)
+                updated = lane_state.mutate_manifest(path, original["updatedAt"], lambda _: None)
+                self.assertEqual(3, hook.call_count)
+            self.assertFalse(moved.exists())
+            self.assertEqual(updated, lane_state.load_manifest_readonly(path))
+            path.parent.rename(moved)
+
+    @unittest.skipUnless(os.name == "nt", "Windows delete sharing")
+    def test_reader_conflict_is_retriable_without_partial_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "omp" / "lanes.json"
+            original, _ = lane_state.initialize_manifest(path)
+            with os.fdopen(lane_state._windows_state_fd(path), encoding="utf-8") as reader:
+                with self.assertRaisesRegex(lane_state.RetriableConflict, "contended"):
+                    lane_state.mutate_manifest(path, original["updatedAt"], lambda _: None)
+                self.assertEqual(original, json.load(reader))
+                self.assertEqual(original, lane_state.load_manifest_readonly(path))
+                self.assertEqual([], list(path.parent.glob(".lane-state-*.tmp")))
+            updated = lane_state.mutate_manifest(path, original["updatedAt"], lambda _: None)
+            self.assertNotEqual(original["updatedAt"], updated["updatedAt"])
+            self.assertEqual(updated, lane_state.load_manifest_readonly(path))
+
+    @unittest.skipUnless(os.name == "nt", "Windows access denied")
+    def test_readonly_manifest_is_terminal_without_a_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "omp" / "lanes.json"
+            original, _ = lane_state.initialize_manifest(path)
+            path.chmod(stat.S_IREAD)
+            try:
+                with self.assertRaises(lane_state.TerminalRejection):
+                    lane_state.mutate_manifest(path, original["updatedAt"], lambda _: None)
+                self.assertEqual(original, lane_state.load_manifest_readonly(path))
+            finally:
+                path.chmod(stat.S_IWRITE)
+
+    @unittest.skipUnless(os.name == "nt", "Windows delete sharing")
+    def test_new_reader_after_probe_is_still_retriable(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "omp" / "lanes.json"
+            original, _ = lane_state.initialize_manifest(path)
+            replace = os.replace
+            from contextlib import ExitStack
+
+            def race(source, target):
+                if attempts.call_count == 1:
+                    with path.open("rb"):
+                        replace(source, target)
+                else:
+                    readers.enter_context(path.open("rb"))
+                    replace(source, target)
+
+            with ExitStack() as readers, mock.patch.object(os, "replace", side_effect=race) as attempts:
+                with self.assertRaisesRegex(lane_state.RetriableConflict, "contended"):
+                    lane_state.mutate_manifest(path, original["updatedAt"], lambda _: None)
+                self.assertEqual(2, attempts.call_count)
+            self.assertEqual(original, lane_state.load_manifest_readonly(path))
+
+    def test_simulated_windows_lock_uses_open_always_without_delete_sharing(self) -> None:
+        api = mock.Mock(FILE_GENERIC_READ=0x120089, FILE_GENERIC_WRITE=0x120116)
+        crt = mock.Mock()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "lanes.json.lock"
+            path.write_bytes(b"existing")
+            api.CreateFile.side_effect = lambda *args: os.open(path, os.O_RDWR)
+            crt.open_osfhandle.side_effect = lambda handle, flags: handle
+            with (
+                mock.patch.dict(sys.modules, {"_winapi": api, "msvcrt": crt}),
+                mock.patch.object(lane_state.os, "O_BINARY", 0, create=True),
+            ):
+                fd = lane_state._windows_state_fd(path, lock=True)
+                try:
+                    api.CreateFile.assert_called_once_with(
+                        str(path), api.FILE_GENERIC_READ | api.FILE_GENERIC_WRITE,
+                        3, 0, 4, 0x00200000, 0,
+                    )
+                    self.assertEqual(b"existing", os.read(fd, 8))
+                finally:
+                    os.close(fd)
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive paths")
+    def test_evidence_rejects_unc_before_filesystem_access(self) -> None:
+        with mock.patch.object(Path, "lstat", side_effect=AssertionError):
+            with self.assertRaises(ValueError):
+                lane_state._read_hashed_json_uri(
+                    "file:////server/share/evidence.json", "a" * 64, "artifact"
+                )
+
+    def test_manifest_lifecycle_and_real_lock_contention(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "omp" / "lanes.json"
+            with self.assertRaises(ValueError):
+                lane_state.load_manifest_readonly(path)
+            self.assertFalse(path.parent.exists())
+            initial, created = lane_state.initialize_manifest(path)
+            self.assertTrue(created)
+            self.assertEqual(initial, lane_state.load_manifest(path))
+            self.assertEqual((initial, False), lane_state.initialize_manifest(path))
+            mutation = mock.Mock(return_value=None)
+            first = lane_state.mutate_manifest(path, initial["updatedAt"], mutation)
+            mutation.assert_called_once()
+            self.assertNotEqual(initial["updatedAt"], first["updatedAt"])
+            self.assertEqual(first, lane_state.load_manifest_readonly(path))
+            original = path.read_bytes()
+            mutation.reset_mock()
+            with self.assertRaisesRegex(lane_state.RetriableConflict, "stale"):
+                lane_state.mutate_manifest(path, initial["updatedAt"], mutation)
+
+            with path.with_name("lanes.json.lock").open("r+b") as held:
+                lane_state._lock_fd_nonblocking(held.fileno())
+                try:
+                    with (
+                        mock.patch.object(lane_state, "LOCK_TIMEOUT_SECONDS", 0.0),
+                        self.assertRaisesRegex(lane_state.RetriableConflict, "contended"),
+                    ):
+                        lane_state.mutate_manifest(path, first["updatedAt"], mutation)
+                finally:
+                    lane_state._unlock_fd(held.fileno())
+            mutation.assert_not_called()
+            self.assertEqual(original, path.read_bytes())
+            retried = lane_state.mutate_manifest(path, first["updatedAt"], mutation)
+            mutation.assert_called_once()
+            self.assertNotEqual(first["updatedAt"], retried["updatedAt"])
+            self.assertEqual(retried, lane_state.load_manifest(path))
+
     def _run_windows_branch(self, side_effect: BaseException) -> None:
         fake_msvcrt = mock.Mock(LK_NBLCK=2, LK_UNLCK=0)
         fake_msvcrt.locking.side_effect = side_effect
