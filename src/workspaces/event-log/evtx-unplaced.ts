@@ -222,84 +222,47 @@ export function unplacedCardLine(list: UnplacedListInput | null): string | null 
   return `At least ${count(list.items.length)} timeline ${list.items.length === 1 ? "item" : "items"} could not be placed: no timestamp. The total is not known.`;
 }
 
-/**
- * What the Log Viewer holds: the log store's own mode, the file it has open, which lines of that
- * file are loaded, and whether the entries are in line order.
- */
-interface LogViewerLines {
-  openFilePath: string | null;
-  /**
-   * The log store's `sourceOpenMode`. The modes other than "single-file" keep `openFilePath` and the
-   * entries in states that look like a file and are not (see `openAtLineAvailability`), and diff
-   * mounts a different view altogether. But "single-file" alone does not guarantee that the entries
-   * are in the file's order either: the aggregate firewall tail (`applyFirewallTail`, log-store.ts)
-   * writes a file's rows into its "single-file" snapshot in the aggregate's timestamp order, untimed
-   * rows last, and the file sidebar restores that snapshot as the open file (#967). So the mode is
-   * necessary and the order is checked as well (`inLineOrder`).
-   */
-  sourceOpenMode: SourceOpenMode;
-  /** The wanted line numbers loaded for `openFilePath`. */
-  lines: ReadonlySet<number>;
-  /**
-   * Of those, the lines that have an UNTIMED entry. An unplaced log row always names an entry whose
-   * timestamp is null (unified_timeline/mod.rs, `from_log_entry`), so a line the list names must be
-   * untimed here.
-   */
-  untimed: ReadonlySet<number>;
-  /**
-   * Of those, the lines that have a TIMED entry. One at a line the list names proves the list is
-   * stale: after a rotation or a reload of the same path, line n is a different record now.
-   */
-  timed: ReadonlySet<number>;
-  /**
-   * The entries' line numbers never decrease, in the order the Log Viewer holds them. This is the
-   * order the consumer of a scroll target needs: it selects the first shown entry whose line is at
-   * or after the target, which is the target's own line only when no earlier entry has a larger
-   * number. It is "never decreases", not "strictly increases": a parser may emit several entries for
-   * one line, and equal numbers in a row do not move the find.
-   */
-  inLineOrder: boolean;
+interface LineMatch {
+  count: number;
+  timed: boolean;
 }
 
-/**
- * The Log Viewer's mode, open file, that file's loaded lines (timed and untimed apart) and whether
- * the entries are in line order, in one pass over the entries.
- *
- * `wanted` narrows the three line sets to the lines the list names (at most a hundred), so a large
- * tailed file does not build a set of every line. The caller memoizes the result on the entries it
- * read; the pass is O(n) and the sets are small. Null keeps every line.
- */
+interface LogViewerLines {
+  openFilePath: string | null;
+  sourceOpenMode: SourceOpenMode;
+  lines: Map<string, Map<number, LineMatch>>;
+}
+
+/** Index only the preview's requested file and line pairs. Store entries already reflect merged file visibility. */
 export function logViewerLines(
   openFilePath: string | null,
   sourceOpenMode: SourceOpenMode,
-  entries: readonly { filePath: string; lineNumber: number; timestamp: number | null }[],
-  wanted: ReadonlySet<number> | null = null,
+  entries: readonly { filePath: string; lineNumber: number; timestamp: number | null; retiredSource?: unknown }[],
+  wanted: readonly Pick<UnplacedRow, "file" | "line">[],
 ): LogViewerLines {
-  const lines = new Set<number>();
-  const untimed = new Set<number>();
-  const timed = new Set<number>();
-  let inLineOrder = true;
-  let previous = Number.NEGATIVE_INFINITY;
-  for (const entry of entries) {
-    if (entry.filePath === openFilePath && (wanted === null || wanted.has(entry.lineNumber))) {
-      lines.add(entry.lineNumber);
-      (entry.timestamp === null ? untimed : timed).add(entry.lineNumber);
-    }
-    if (entry.lineNumber < previous) inLineOrder = false;
-    previous = entry.lineNumber;
+  const lines = new Map<string, Map<number, LineMatch>>();
+  for (const { file, line } of wanted) {
+    if (file === null || line === null) continue;
+    const byLine = lines.get(file) ?? new Map<number, LineMatch>();
+    byLine.set(line, { count: 0, timed: false });
+    lines.set(file, byLine);
   }
-  return { openFilePath, sourceOpenMode, lines, untimed, timed, inLineOrder };
+  if (lines.size > 0 && sourceOpenMode !== null && sourceOpenMode !== "diff") {
+    for (const entry of entries) {
+      if (entry.retiredSource) continue;
+      const match = lines.get(entry.filePath)?.get(entry.lineNumber);
+      if (!match) continue;
+      match.count += 1;
+      match.timed ||= entry.timestamp !== null;
+    }
+  }
+  return { openFilePath, sourceOpenMode, lines };
 }
 
 interface OpenAtLine {
   enabled: boolean;
-  /** Why it is disabled; null when enabled. */
   reason: string | null;
-  /**
-   * The accessible name. It begins with the button's visible label (WCAG 2.5.3, Label in Name), so a
-   * person who says the words on the button reaches it, then says which file and "near" the line,
-   * because the Log Viewer selects the next line it shows.
-   */
+  /** The visible label followed by the exact source and line (WCAG 2.5.3). */
   name: string;
 }
 
@@ -314,72 +277,38 @@ export const WAIT_FOR_UPDATE_REASON = "Wait for the update to finish.";
 
 const NO_SINGLE_FILE = "The Log Viewer has no single file open, so this line cannot be opened there.";
 
-/** Why each mode other than "single-file" cannot open a line at its place. */
-const MODE_REASONS: Record<Exclude<SourceOpenMode, "single-file" | null>, string> = {
-  merged:
-    "The Log Viewer is showing a merged view of several files, which does not keep each file's lines in order.",
-  diff: "The Log Viewer is showing a comparison, not the file, so it cannot open this line there.",
-  "aggregate-folder":
-    "The Log Viewer is showing a folder of files, so it cannot open one line of one file there.",
-};
-
-/**
- * Whether "Open in Log Viewer" may be offered for a log line. The Log Viewer consumes the target in
- * one place (LogListView), only when its open file is the target's, and selects the first line it
- * SHOWS whose number is at or after the target, without looking at the file. That is the right line
- * only when the entries are the one file in file order and that list is the one mounted. So it is
- * enabled only when the log store is in "single-file" mode, its open file is exactly the line's
- * file, the entries' line numbers never decrease, it holds exactly that line, that line is UNTIMED
- * there, and the correlation data is not being updated. Every other state is disabled with its
- * reason:
- * - merged: the entries are in timestamp order, untimed lines last, so with the other files hidden
- *   the open file's line 7 is loaded and a click selects some other line; with them shown it can
- *   select another file's line;
- * - diff: the diff view is mounted instead of the list, so the target would never be consumed and
- *   would fire when the diff closes;
- * - aggregate-folder, and no mode (after the diff closes): there is no single file open;
- * - single-file with the entries out of line order (#967): the aggregate firewall tail leaves a
- *   file's rows in timestamp order with the untimed ones last, so line 7 is loaded, at the end,
- *   and the first shown line at or after 7 is some other row. The order check also refuses the
- *   hidden-merged state on its own, whatever the mode;
- * - a TIMED entry at the line: an unplaced row names an entry with no timestamp, so the list on
- *   show is stale (a rotation or a reload of the same path made line n a different record);
- * - updating: the list belongs to the model on show, an older session than the one being scanned.
- * The button is "near line n" because a filter in the Log Viewer can hide the line itself.
- */
+/** LogListView checks the exact active file and line against its final filtered display. */
 export function openAtLineAvailability(
   viewer: LogViewerLines,
   file: string,
   line: number,
   updating: boolean,
 ): OpenAtLine {
-  const name = `${OPEN_IN_LOG_VIEWER_LABEL}: ${getBaseName(file)}, near line ${count(line)}`;
+  const name = `${OPEN_IN_LOG_VIEWER_LABEL}: ${getBaseName(file)}, line ${count(line)}`;
   const no = (reason: string): OpenAtLine => ({ enabled: false, reason, name });
   if (updating) {
     return no(
       "The correlation is being updated, so this list may belong to an earlier session. Try again when it has finished.",
     );
   }
-  if (viewer.sourceOpenMode !== "single-file") {
-    return no(
-      viewer.sourceOpenMode === null
-        ? NO_SINGLE_FILE
-        : MODE_REASONS[viewer.sourceOpenMode],
-    );
+  if (viewer.sourceOpenMode === null) return no(NO_SINGLE_FILE);
+  if (viewer.sourceOpenMode === "diff") {
+    return no("The Log Viewer is showing a comparison, not the file, so it cannot open this line there.");
   }
-  if (viewer.openFilePath === null) return no(NO_SINGLE_FILE);
-  if (viewer.openFilePath !== file) {
-    return no(`The Log Viewer has a different file open. Open ${getBaseName(file)} there first.`);
+  if (viewer.sourceOpenMode === "single-file") {
+    if (viewer.openFilePath === null) return no(NO_SINGLE_FILE);
+    if (viewer.openFilePath !== file) {
+      return no(`The Log Viewer has a different file open. Open ${getBaseName(file)} there first.`);
+    }
   }
-  if (!viewer.inLineOrder) {
-    return no(
-      "The Log Viewer is not showing this file in its own line order, so it cannot open this line at its place.",
-    );
-  }
-  if (!viewer.lines.has(line)) {
+  const match = viewer.lines.get(file)?.get(line);
+  if (!match?.count) {
     return no(`Line ${count(line)} is not among the lines the Log Viewer has loaded.`);
   }
-  if (viewer.timed.has(line)) {
+  if (match.count > 1) {
+    return no(`More than one active entry matches line ${count(line)} in ${getBaseName(file)}.`);
+  }
+  if (match.timed) {
     return no(
       `Line ${count(line)} of this file now has a timestamp in the Log Viewer, so the list of lines without one is out of date.`,
     );

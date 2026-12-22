@@ -41,6 +41,7 @@ vi.mock("./evtx-correlation-view-model", async (importOriginal) => {
 import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
+import { deferred } from "../../test-utils/deferred";
 import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS, scopeFailureText } from "./EvtxCorrelationView";
 import viewSource from "./EvtxCorrelationView.tsx?raw";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
@@ -1345,6 +1346,31 @@ const axisLabels = () =>
 const pinned = () => document.querySelectorAll("[data-pinned]").length;
 
 describe("the overview strip in the view (spec 8.11)", () => {
+  it.each(["overview", "lanes"])("keeps five prior-year %s ticks separate at 180 px", (which) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-02-01T12:00:00Z"));
+    show(mixedData());
+    const axis = which === "overview" ? screen.getByTestId("overview-axis") : document.querySelector<HTMLElement>("[data-axis]")!;
+    expect(axis.children).toHaveLength(5);
+    expect.soft(axis).not.toHaveAttribute("aria-hidden", "true");
+    let right = 0;
+    for (const tick of axis.querySelectorAll<HTMLElement>(":scope > span")) {
+      expect(tick.textContent).toMatch(/^Oct 6 2026 [0-9]{2}:[0-9]{2}:[0-9]{2}$/);
+      const { left, transform, maxWidth, width, overflow } = tick.style;
+      const bound = maxWidth || width;
+      expect(bound).toMatch(/^[0-9.]+%$/);
+      const size = 180 * parseFloat(bound) / 100;
+      const anchor = transform === "translateX(-100%)" ? 1 : transform === "translateX(-50%)" ? 0.5 : 0;
+      const start = 180 * parseFloat(left) / 100 - size * anchor;
+      expect(size).toBeGreaterThan(0);
+      expect(start).toBeGreaterThanOrEqual(right - 0.001);
+      right = start + size;
+      expect(overflow).toBe("hidden");
+      expect(tick.title).toBe(tick.textContent);
+    }
+    expect(right).toBeLessThanOrEqual(180.001);
+  });
+
   it("sits between the header (with its legend) and the lane plot, above the plot", () => {
     show(mixedData());
     const legend = screen.getByTestId("correlation-legend");
@@ -1675,6 +1701,22 @@ describe("the Not placed option (spec 8.11, 8.11a)", () => {
     expect(useEvtxCorrelationStore.getState().unplacedOpen).toBe(true);
   });
 
+  it.each(["success", "failure"])("ignores delayed chain copy %s after opening Not placed", async (result) => {
+    const request = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(request.promise);
+    show(mixedData({ unplacedList: { items: unplacedItems(3), total: 3 } }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    fireEvent.click(notPlaced());
+    expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+    await act(async () => {
+      if (result === "success") request.resolve(undefined);
+      else request.reject(new Error("clipboard denied"));
+    });
+    expect(status().textContent).toBe("");
+    expect(screen.queryByTestId("correlation-action-alert")).toBeNull();
+  });
+
   it("holds exactly two status regions with the pane open, and its replies use the action region", async () => {
     vi.mocked(writeText).mockResolvedValue(undefined);
     useEvtxCorrelationStore.setState({ unplacedOpen: true });
@@ -1721,6 +1763,33 @@ describe("the Not placed option (spec 8.11, 8.11a)", () => {
     });
     expect(announcer().textContent).not.toContain("no longer present");
     expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+  });
+
+  it.each(["success", "failure", "updating", "pending"])("retires unplaced copy feedback across session changes (%s)", async (outcome) => {
+    const request = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(request.promise);
+    useEvtxCorrelationStore.setState({ unplacedOpen: true });
+    const session = (builtFor: string, total: number) => makeData({
+      items: [], edges: [], totalEdges: 0, builtFor,
+      unplacedList: { items: unplacedItems(total), total },
+    });
+    const first = session("session:1", 2);
+    const view = show(first);
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    if (outcome !== "pending") {
+      await act(async () => {
+        if (outcome === "failure") request.reject(new Error("clipboard denied"));
+        else request.resolve(undefined);
+      });
+      if (outcome === "failure") expect(alertText()).toHaveTextContent("Copy failed: clipboard denied");
+      else expect(status()).toHaveTextContent("Copied the unplaced list as text.");
+    }
+    view.update(outcome === "updating" ? { ...first, updating: true } : session("session:2", 3));
+    if (outcome === "pending") await act(async () => { request.resolve(undefined); });
+    expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+    expect(status().textContent).toBe("");
+    expect(screen.queryByTestId("correlation-action-alert")).toBeNull();
   });
 
   it("holds exactly two status regions with the pane open and no chain at all", () => {

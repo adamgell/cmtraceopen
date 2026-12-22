@@ -14,6 +14,7 @@
 import {
   memo,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -24,7 +25,7 @@ import { makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
-import { formatCoverageGap } from "./evtx-coverage";
+import { coverageForDisplay } from "./evtx-coverage";
 import {
   HISTOGRAM_BAR_AREA_PX,
   HISTOGRAM_LEVEL_LABELS,
@@ -59,7 +60,7 @@ import {
   type BucketSpan,
 } from "./evtx-histogram-brush";
 import type { EvtxTimeRange } from "./evtx-filter";
-import { useEvtxStore } from "./evtx-store";
+import { sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import { formatTimeRange, timeRangeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
@@ -297,8 +298,21 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const structuredGaps = useEvtxStore((s) => s.coverageDetails);
   const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
 
-  // Published at most once per 75 ms (spec section 11), so a live tail does not rebucket per batch.
-  const shown = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
+  // A load can start and finish between renders. Observe the same transitions that clear
+  // transient criteria so a refused preflight or a live append leaves the gesture intact.
+  const [resetGrid, setResetGrid] = useState(false);
+  useLayoutEffect(() => useEvtxStore.subscribe((state, previous) => {
+    if ((!previous.isLoading && state.isLoading) || sourceKeyOf(state) !== sourceKeyOf(previous)) {
+      setResetGrid(true);
+    }
+  }), []);
+
+  // Flush both published and pending bars before accepting the replacement grid. Keep the
+  // slider mounted while the new records await the usual 75 ms publication (spec section 11).
+  const shown = useThrottledRecords(resetGrid ? [] : records, DERIVATION_THROTTLE_MS);
+  useLayoutEffect(() => {
+    if (resetGrid) setResetGrid(false);
+  }, [resetGrid]);
   // Only a nonempty arrival awaiting publication should show the loading state.
   const catchingUp = records.length > 0 && shown.length === 0;
   const histogram = useMemo(() => buildHistogram(shown, timeZoneMode), [shown, timeZoneMode]);
@@ -310,8 +324,8 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     [visual],
   );
   const gapCount = useMemo(
-    () => new Set([...legacyGaps, ...tailGaps, ...structuredGaps.map(formatCoverageGap)]).size,
-    [legacyGaps, tailGaps, structuredGaps],
+    () => coverageForDisplay(legacyGaps, structuredGaps, tailGaps).gapCount,
+    [legacyGaps, structuredGaps, tailGaps],
   );
 
   const plotRef = useRef<HTMLDivElement>(null);
@@ -370,8 +384,9 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     drag?.kind === "select"
       ? spanOfIndices(drag.anchor, drag.current)
       : key === null ? null : draftSpan(key);
+  const staleResize = drag?.kind === "resize" && drag.original !== timeRange;
   const draft = drag?.kind === "resize"
-    ? drag.draft
+    ? staleResize ? null : drag.draft
     : draftSpanOnGrid === null ? null : rangeOfSpan(view, draftSpanOnGrid);
   const draftOnPlot = ready && draft !== null ? rangeOnPlot(view, draft) : null;
   // A gesture in progress shows its draft alone: the wash over an applied range as well would be
@@ -498,6 +513,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     const index = indexAt(event);
     event.currentTarget.releasePointerCapture?.(event.pointerId);
     endGesture();
+    if (staleResize) return;
     setKeys({ cursor: index, anchor: null });
     if (drag.kind === "select") {
       commit(spanOfIndices(drag.anchor, index));

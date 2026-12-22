@@ -1086,7 +1086,7 @@ describe("the lanes: five at most, the event's first", () => {
     expect(plot.members).toHaveLength(150);
     expect(plot.omittedMarkers).toBe(1);
     expect.soft(plot.lanes.map((lane) => lane.label)).toContain("Zulu");
-    expect.soft(plot.members.at(-1)).toMatchObject({ id: rid(1), timestampMs: t, sequenceIndex: 150 });
+    expect.soft(plot.members[plot.members.length - 1]).toMatchObject({ id: rid(1), timestampMs: t, sequenceIndex: 150 });
     expect.soft(model.facts.get(rid(1))?.role).toBe("selected");
     const times = plot.members.map((marker) => marker.timestampMs);
     expect(times).toEqual([...times].sort((a, b) => a - b));
@@ -1164,8 +1164,18 @@ describe("what the dock does not claim", () => {
 
   describe("entries the session could not place are in no window (#842, review A1)", () => {
     const own = () => [eventItem(1, t)];
-    const withUnplaced = (unplacedList: { items: never[]; total: number | null }, extra: Partial<DockModelInput> = {}) =>
+    const withUnplaced = (unplacedList: NonNullable<CountsOptions["unplacedList"]>, extra: Partial<DockModelInput> = {}) =>
       ready({ record, window: windowAround(record, own()), counts: counts([], { unplacedList }), unreadSources: false, ...extra });
+
+    it.each([
+      [1, "How many entries have no usable time is not known"],
+      [7, "7 entries have no usable time and appear in no window."],
+    ] as const)("checks the unplaced total %i against two preview entries", (total, message) => {
+      const items = [2, 3].map((n) => ({ origin: eventItem(n, t).origin, reason: "missingTimestamp" as const }));
+      const { empty } = withUnplaced({ items, total });
+      expect(empty?.absolute).toBe(false);
+      expect(empty?.text).toContain(message);
+    });
 
     it("makes the absence claim for a known count of zero, from the paired counts", () => {
       expect(withUnplaced({ items: [], total: 0 }).empty).toEqual({

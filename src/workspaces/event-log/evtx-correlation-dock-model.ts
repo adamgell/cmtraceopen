@@ -570,8 +570,10 @@ export function buildDockModel(input: DockModelInput): DockModel {
           narrowed: scopeNarrowed,
           unreadSources: input.unreadSources,
           updating,
-          // A zero proves absence only when the preview and session status agree.
+          // A bounded preview can be shorter than the total. Zero also requires agreement with the session.
           unplacedTotal: pairedCounts === null ||
+            pairedCounts.unplacedList.total === null ||
+            pairedCounts.unplacedList.total < pairedCounts.unplacedList.items.length ||
             (pairedCounts.unplacedList.total === 0 && !pairedCounts.unplacedListComplete)
             ? null
             : pairedCounts.unplacedList.total,

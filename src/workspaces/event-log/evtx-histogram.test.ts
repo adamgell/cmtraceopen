@@ -267,6 +267,24 @@ describe("the width ladder", () => {
 });
 
 describe("buildHistogram", () => {
+  const archivedText: EvtxRecord[] = [
+    { ...rec(utc(1, 1), "Error", 3), originKind: "log" },
+    { ...rec(null, "Warning", 4), originKind: "log" },
+  ];
+
+  it("charts no events for archived text alone", () => {
+    expect(buildHistogram(archivedText, "utc")).toEqual(buildHistogram([], "utc"));
+  });
+
+  it("excludes archived text from the event domain, level buckets and untimed count", () => {
+    const events: EvtxRecord[] = [
+      { ...rec(utc(10, 6), "Warning", 1), originKind: "event", eventId: 0 },
+      rec(null, "Error", 2),
+    ];
+    const histogram = buildHistogram([...archivedText, ...events], "utc");
+    expect(histogram).toMatchObject({ placed: 1, untimed: 1 });
+    expect(histogram).toEqual(buildHistogram(events, "utc"));
+  });
   it("puts a record on an edge in the later bucket and the one before it in the earlier", () => {
     const first = utc(10, 6, 10, 0);
     const records = [

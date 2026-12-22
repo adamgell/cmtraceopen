@@ -1241,6 +1241,21 @@ describe("the unplaced list (Phase 10b)", () => {
     expect(counted.result.current.unplacedList).toEqual({ items: [], total: 0 });
   });
 
+  it.each(["session", "revision"])("rejects unplaced evidence from a different %s", async (mismatch) => {
+    const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], revision: 2, unplacedCount: 2 });
+    const initialPage = session.page();
+    if (mismatch === "session") initialPage.sessionId = "00000000-0000-4000-8000-0000000008a2";
+    else initialPage.revision = 1;
+    const props = session.props({ initialPage, needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplacedList).toEqual({ items: [], total: null });
+    expect(result.current.counts?.unplacedList).toEqual({ items: [], total: null });
+    expect(result.current.unplaced.unplacedIds.size).toBe(0);
+    expect(result.current.unplaced.unplacedListComplete).toBe(false);
+    expect(result.current.origins.size).toBe(0);
+  });
+
   it("carries the first reply's preview and its own count, on the model and on the counts", async () => {
     const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount: 3, totalUnplaced: 8 });
     // The props are made once: the hook keys what it loads on the identity of the first reply.
