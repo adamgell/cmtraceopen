@@ -1,7 +1,7 @@
 import {
   hasEnrollmentMissingOnJoined,
   selectTopFindings,
-} from "./dsregcmd-formatters";
+} from "./dsregcmd-findings";
 import type {
   DsregcmdAnalysisResult,
   DsregcmdDiagnosticInsight,

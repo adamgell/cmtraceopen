@@ -7,6 +7,7 @@ import type {
   DsregcmdAnalysisResult,
   DsregcmdSourceContext,
 } from "./types";
+import { hasEnrollmentMissingOnJoined } from "./dsregcmd-findings";
 import {
   type DisplayConfidenceAssessment,
   type DisplayPhaseAssessment,
@@ -25,7 +26,6 @@ import {
   getPolicyDisplayValue,
   getPolicyEvidenceSummary,
   getPolicyValueTone,
-  hasEnrollmentMissingOnJoined,
   toneForBool,
   toneForCaptureConfidence,
   toneForDomainJoined,

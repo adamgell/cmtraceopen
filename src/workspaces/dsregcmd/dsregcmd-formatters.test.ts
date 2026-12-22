@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { selectTopFindings } from "./dsregcmd-findings";
 import {
   enrollmentGuidKey,
   getMdmVisibilityLabel,
-  selectTopFindings,
   toneForMdmVisibility,
   toneForPrtState,
 } from "./dsregcmd-formatters";

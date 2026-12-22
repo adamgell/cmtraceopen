@@ -17,6 +17,7 @@ import {
   type DsregcmdSectionId,
 } from "./dsregcmd-store";
 import { useDsregcmdDerived } from "./use-dsregcmd-derived";
+import { sortDiagnostics } from "./dsregcmd-verdict";
 import { DsregcmdEventLogSurface } from "./DsregcmdEventLogSurface";
 import { redactDsregcmdStatusText, writeTextOutputFile } from "../../lib/commands";
 import {
@@ -71,7 +72,10 @@ export function DsregcmdWorkspace() {
   // while the event-log view shows so "Back to analysis" can return there.
   const analysisScrollTopRef = useRef(0);
 
-  const diagnostics = result?.diagnostics ?? [];
+  const diagnostics = useMemo(
+    () => sortDiagnostics(result?.diagnostics ?? []),
+    [result?.diagnostics],
+  );
   const {
     displayPhase,
     displayConfidence,
@@ -345,10 +349,7 @@ export function DsregcmdWorkspace() {
     );
   }
 
-  const issueSpotlight =
-    diagnostics.find((item) => item.severity === "Error") ??
-    diagnostics[0] ??
-    null;
+  const issueSpotlight = diagnostics[0] ?? null;
   const stage = displayPhase ?? {
     phase: result.derived.dominantPhase,
     label: formatPhaseLabel(result.derived.dominantPhase),
