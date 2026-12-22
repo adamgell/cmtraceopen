@@ -174,6 +174,53 @@ function everySecond(count: number, before = 0): number[] {
 }
 
 describe("what it asks for", () => {
+  it("keeps a complete centered probe when a wider prefix stops short of the center with fewer rows", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 1_000], replyCap: 1 });
+    const window = await engine.load({
+      maxCalls: 3,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(window.items).toEqual(engine.items.slice(1));
+    expect(window).toMatchObject({
+      halfWidthMs: 5_000, complete: true, windowItems: 2, omittedItems: 0,
+      stoppedBy: "callLimit", calls: 3, retainedBytes: 3_000,
+    });
+  });
+
+  it("keeps the last complete probe when a much larger budget-limited prefix misses it", async () => {
+    const engine = new FakeEngine({
+      timestamps: [...Array<number>(300).fill(CENTER - 200_000), CENTER, CENTER + 10_000],
+      replyCap: 100,
+    });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const window = await engine.load({
+      halfWidthMs: 300_000,
+      byteBudget: 3 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+      widening: { narrowHalfWidthsMs: [5_000, 30_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(3);
+    expect(window.items).toEqual(engine.items.slice(300));
+    expect(window).toMatchObject({
+      halfWidthMs: 30_000, complete: true, windowItems: 2, omittedItems: 0,
+      stoppedBy: "budget", calls: 3, retainedBytes: 3 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+    });
+  });
+
+  it("keeps both center rows when widening cuts through a timestamp tie", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 20_000, CENTER, CENTER], replyCap: 2 });
+    const window = await engine.load({
+      maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(window.items).toEqual(engine.items.slice(1));
+    expect(window).toMatchObject({
+      halfWidthMs: 5_000, complete: true, windowItems: 2, omittedItems: 0,
+      stoppedBy: "callLimit", calls: 2, retainedBytes: 2_000,
+    });
+  });
+
   it("explains a call limit after a complete narrow probe", async () => {
     const { windowNotice } = await import("./evtx-correlation-copy");
     const engine = new FakeEngine({ timestamps: everySecond(4) });
@@ -187,7 +234,7 @@ describe("what it asks for", () => {
 
   it("reserves the widest window's continuation budget across all narrower probes", async () => {
     const engine = new FakeEngine({
-      timestamps: [...Array<number>(200).fill(CENTER - 200_000), ...everySecond(100, 50), ...Array<number>(200).fill(CENTER + 200_000)],
+      timestamps: [...Array<number>(100).fill(CENTER - 200_000), ...everySecond(100, 50), ...Array<number>(300).fill(CENTER + 200_000)],
       replyCap: 100,
     });
     engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;

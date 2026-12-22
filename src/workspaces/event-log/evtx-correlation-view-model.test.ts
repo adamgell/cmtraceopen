@@ -437,26 +437,19 @@ describe("evidenceForEdge", () => {
   ];
 
   it("takes the rows of the edge's two endpoints for a key the edge carries", () => {
-    const rows = evidenceForEdge(
-      { evidence },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge({ evidence, left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] });
     expect(rows).toEqual([evidence[0], evidence[1]]);
   });
 
   it("reads the related-activity alias as the activity id, as the engine does", () => {
-    const rows = evidenceForEdge(
-      { evidence: [evidence[1]!] },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge({
+      evidence: [evidence[1]!], left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }],
+    });
     expect(rows).toHaveLength(1);
   });
 
   it("leaves out another edge's row on a shared endpoint, a third entry's row, and a different key kind with the same value", () => {
-    const rows = evidenceForEdge(
-      { evidence },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge({ evidence, left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] });
     expect(rows).not.toContain(evidence[2]); // b's sessionId=y belongs to the edge b-c
     expect(rows).not.toContain(evidence[4]); // z is no endpoint
     expect(rows).not.toContain(evidence[5]); // sessionId=x is not the activityId key
@@ -464,7 +457,7 @@ describe("evidenceForEdge", () => {
 
   it("is empty for an edge with no second endpoint", () => {
     expect(
-      evidenceForEdge({ evidence }, { left: "a", right: null, keys: [{ kind: "activityId", value: "x" }] }),
+      evidenceForEdge({ evidence, left: "a", right: null, keys: [{ kind: "activityId", value: "x" }] }),
     ).toEqual([]);
   });
 });
@@ -1291,11 +1284,11 @@ describe("memberLinkSummary", () => {
   it("counts distinct exact and candidate partners and ignores edges that are not links", () => {
     const summary = memberLinkSummary({
       edges: [
-        { left: "a", right: "b", strength: "exact", keys: [] },
-        { left: "a", right: "c", strength: "candidate", keys: [] },
-        { left: "a", right: "d", strength: "ambiguous", keys: [] },
-        { left: "b", right: "a", strength: "exact", keys: [] },
-        { left: "e", right: null, strength: "exact", keys: [] },
+        { left: "a", right: "b", strength: "exact", keys: [], evidence: [] },
+        { left: "a", right: "c", strength: "candidate", keys: [], evidence: [] },
+        { left: "a", right: "d", strength: "ambiguous", keys: [], evidence: [] },
+        { left: "b", right: "a", strength: "exact", keys: [], evidence: [] },
+        { left: "e", right: null, strength: "exact", keys: [], evidence: [] },
       ],
     });
     expect(summary.get("a")).toEqual({ exact: 1, candidate: 1 });
