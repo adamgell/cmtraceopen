@@ -8,7 +8,191 @@ use cmtraceopen_parser::unified_timeline::{
     timeline_rows, TimelineOrigin, TimelineSeverity, UnifiedTimeline,
 };
 
-use super::MAX_SAFE_EVENT_RECORD_ID;
+use super::{
+    CoverageState, DiagnosisSnapshot, EventLogAnalysisSession, EvtxCoverageGap, FindingClass,
+    MAX_SAFE_EVENT_RECORD_ID,
+};
+use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReportScope {
+    source_mode: SourceMode,
+    window: Option<[i64; 2]>,
+    filters: std::collections::BTreeSet<ReportFilter>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SourceMode {
+    Live,
+    Files,
+    Remote,
+}
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+enum ReportFilter {
+    Channel,
+    Level,
+    EventId,
+    Search,
+    QuickFilter,
+}
+
+pub(super) struct PreparedReport {
+    scope: ReportScope,
+    tables: Option<String>,
+    text_count: usize,
+    diagnosis: DiagnosisSnapshot,
+}
+
+// The diagnosis covers every input rather than a page of results. A narrower event
+// selection must be analyzed in its own session before it can use the findings.
+pub(super) fn prepare_report(
+    session: &EventLogAnalysisSession,
+    revision: u64,
+    ids: &[String],
+    scope: ReportScope,
+) -> Result<PreparedReport, String> {
+    let timeline = session.finalized_timeline()?;
+    if session.revision != revision {
+        return Err("Analysis revision changed".into());
+    }
+    if let Some([from, to]) = scope.window {
+        if from > to
+            || from.unsigned_abs() > MAX_SAFE_EVENT_RECORD_ID
+            || to.unsigned_abs() > MAX_SAFE_EVENT_RECORD_ID
+            || !timeline.unplaced.is_empty()
+            || timeline
+                .items
+                .iter()
+                .any(|item| !(from..=to).contains(&item.timestamp_ms))
+        {
+            return Err("Invalid report time window".into());
+        }
+    }
+    let text_count = timeline_rows(&timeline.items, &timeline.unplaced)
+        .filter(|(origin, _)| matches!(origin, TimelineOrigin::Log { .. }))
+        .count();
+    if ids.len() != timeline.items.len() + timeline.unplaced.len() - text_count {
+        return Err(INVALID_SELECTION.into());
+    }
+    let tables = if ids.is_empty() {
+        None
+    } else {
+        Some(render_event_tables(timeline, ids)?)
+    };
+    Ok(PreparedReport {
+        scope,
+        tables,
+        text_count,
+        diagnosis: session.diagnosis_snapshot()?,
+    })
+}
+
+impl PreparedReport {
+    pub(super) fn render(self, gaps: Vec<EvtxCoverageGap>) -> Result<String, String> {
+        super::validate_diagnosis_coverage_gaps(&gaps)?;
+        // summarize collects known machines before truncation and applies the native
+        // redacted display projection. Never publish gap labels, paths or message bodies.
+        let summary = self.diagnosis.summarize(gaps);
+        let totals = &summary.overview;
+        if self.tables.is_none() && self.text_count == 0 && totals.coverage_gap_count == 0 {
+            return Err(INVALID_SELECTION.into());
+        }
+        let mut out = format!(
+            "# Event Logs report\n\nSource mode: {:?}\n\nMachine: [redacted]\n\n",
+            self.scope.source_mode
+        );
+        match self.scope.window {
+            Some([from, to]) => writeln!(out, "Time window (epoch ms): {from} to {to}\n").unwrap(),
+            None => out.push_str("Time window: All available times\n\n"),
+        }
+        let filters = self
+            .scope
+            .filters
+            .iter()
+            .map(|filter| match filter {
+                ReportFilter::Channel => "Channel",
+                ReportFilter::Level => "Level",
+                ReportFilter::EventId => "Event ID",
+                ReportFilter::Search => "Search",
+                ReportFilter::QuickFilter => "Quick filter",
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            out,
+            "Filters: {}\n",
+            if filters.is_empty() { "None" } else { &filters }
+        )
+        .unwrap();
+        writeln!(out, "Text log entries in analysis: {}\n", self.text_count).unwrap();
+        writeln!(
+            out,
+            "## Findings\n\n{} findings, {} coverage gaps\n",
+            totals.finding_count, totals.coverage_gap_count
+        )
+        .unwrap();
+        // The engine bounds findings and coverage separately. An access denial can
+        // survive in the coverage list after its mirrored finding has been dropped.
+        let mut coverage = BTreeMap::new();
+        for gap in &summary.coverage_gaps {
+            let state = match gap.state {
+                CoverageState::AccessDenied => "Access denied".to_owned(),
+                CoverageState::ParseFailed => "Parse failed".to_owned(),
+                CoverageState::ProviderDescriptionUnavailable => {
+                    "Provider description unavailable".to_owned()
+                }
+                state => format!("{state:?}"),
+            };
+            *coverage.entry(state).or_insert(0usize) += 1;
+        }
+        for (state, count) in coverage {
+            writeln!(out, "- Coverage gap: {state} ({count})").unwrap();
+        }
+        let omitted_gaps = totals
+            .coverage_gap_count
+            .saturating_sub(summary.coverage_gaps.len());
+        if omitted_gaps > 0 {
+            writeln!(out, "\n{omitted_gaps} coverage gaps omitted\n").unwrap();
+        }
+        for finding in &summary.findings {
+            if finding.class == FindingClass::CoverageGap {
+                continue;
+            }
+            // Engine titles are the only text field. A single-line code span prevents
+            // Markdown, HTML and automatic links from executing in the saved report.
+            let title = redact_text(&finding.title).replace(
+                |c: char| c.is_control() || c == '`' || matches!(c, '\u{2028}' | '\u{2029}'),
+                " ",
+            );
+            writeln!(
+                out,
+                "- `{title}` ({:?}, {:?}, {:?} confidence)",
+                finding.class, finding.severity, finding.confidence
+            )
+            .unwrap();
+            if finding.evidence_omitted > 0 {
+                writeln!(
+                    out,
+                    "  - {} evidence references omitted",
+                    finding.evidence_omitted
+                )
+                .unwrap();
+            }
+        }
+        let omitted = totals.finding_count.saturating_sub(summary.findings.len());
+        if omitted > 0 {
+            writeln!(out, "\n{omitted} findings omitted").unwrap();
+        }
+        out.push('\n');
+        out.push_str(self.tables.as_deref().unwrap_or("No event rows\n"));
+        Ok(out)
+    }
+}
 
 const ROW_LIMIT: usize = 500;
 const INVALID_SELECTION: &str = "Missing or ambiguous event selection";

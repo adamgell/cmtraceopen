@@ -37,6 +37,7 @@ import {
   openWindowsDefaultApps,
   registerLogFileHandler,
   diagnoseEventLogAnalysisSession,
+  renderEventLogAnalysisReport,
   EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
   createEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
@@ -1796,6 +1797,61 @@ const malformedDiagnosisCases: Array<
       withDiagnosisFindingChange(summary, { recommendedChecks: [42] }),
   ],
 ];
+
+describe("event-log analysis report IPC boundary", () => {
+  const scope = {
+    sourceMode: "live" as const,
+    window: [0, 1000] as [number, number],
+    filters: ["level" as const],
+  };
+  const request = {
+    sessionId: "analysis-session",
+    revision: 7,
+    ids: ["event:1", "event:2"],
+    scope,
+    coverageGaps: [] as EvtxCoverageGap[],
+  };
+
+  it("sends only explicit report fields and the same bounded coverage as diagnosis", async () => {
+    const coverageGaps: EvtxCoverageGap[] = [{
+      source: "Application",
+      kind: "provider",
+      reason: "x".repeat(EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT + 100),
+    }];
+    const input = {
+      ...request,
+      coverageGaps,
+      findings: ["# forged"],
+      scope: { ...scope, machine: "PRIVATEHOST", searchText: "private query" },
+    };
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(makeValidDiagnosisSummary())
+      .mockResolvedValueOnce("# Event Logs report");
+    await diagnoseEventLogAnalysisSession(request.sessionId, coverageGaps);
+    const bounded = (vi.mocked(invoke).mock.calls[0][1] as {
+      coverageGaps: EvtxCoverageGap[];
+    }).coverageGaps;
+    expect(bounded).not.toEqual(coverageGaps);
+    await expect(renderEventLogAnalysisReport(input)).resolves.toBe("# Event Logs report");
+    expect(vi.mocked(invoke).mock.calls[1]).toStrictEqual([
+      "evtx_render_analysis_report",
+      {
+        sessionId: "analysis-session",
+        revision: 7,
+        ids: ["event:1", "event:2"],
+        scope: { sourceMode: "live", window: [0, 1000], filters: ["level"] },
+        coverageGaps: bounded,
+      },
+    ]);
+  });
+
+  it.each([null, 42, { markdown: "# forged" }])("rejects a non-string native report reply %j", async (reply) => {
+    vi.mocked(invoke).mockResolvedValueOnce(reply);
+    await expect(renderEventLogAnalysisReport(request)).rejects.toThrow(
+      "Command 'evtx_render_analysis_report' returned an invalid response.",
+    );
+  });
+});
 
 describe("event-log analysis diagnosis IPC boundary", () => {
   it("passes ordinary coverage gaps through without changing them", async () => {

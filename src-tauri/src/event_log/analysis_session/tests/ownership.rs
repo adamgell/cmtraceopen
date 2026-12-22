@@ -280,3 +280,70 @@ fn reused_record_number_keeps_both_activity_references_across_chunks() {
     });
     assert_eq!(forward_refs, reversed_refs);
 }
+
+#[test]
+fn session_owner_blocks_foreign_lookup_and_close_without_refreshing_access() {
+    let owner = ("main".to_owned(), "events".to_owned());
+    let registry = Mutex::new(EventLogAnalysisSessionRegistry::new());
+    let session = shared_session("owned");
+    let inserted = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    insert_analysis_session(
+        &mut registry.lock().unwrap(),
+        "owned".into(),
+        session.clone(),
+        owner.clone(),
+        inserted,
+    )
+    .unwrap();
+    for foreign in [
+        ("other".to_owned(), "events".to_owned()),
+        ("main".to_owned(), "sibling".to_owned()),
+    ] {
+        let denied = find_session_in(&registry, "owned", &foreign)
+            .err()
+            .expect("foreign lookup");
+        let absent = find_session_in(&registry, "absent", &foreign)
+            .err()
+            .expect("missing lookup");
+        assert_eq!(denied, absent);
+        assert_eq!(
+            close_session_in(&registry, "owned", &foreign),
+            close_session_in(&registry, "absent", &foreign),
+        );
+        assert_eq!(registry.lock().unwrap()["owned"].last_access, inserted);
+    }
+    let found = find_session_in(&registry, "owned", &owner).unwrap();
+    assert!(Arc::ptr_eq(&found, &session));
+    assert!(registry.lock().unwrap()["owned"].last_access > inserted);
+    close_session_in(&registry, "owned", &owner).unwrap();
+    assert!(find_session_in(&registry, "owned", &owner).is_err());
+}
+
+#[test]
+fn session_owner_retirement_respects_webview_and_window_boundaries() {
+    let mut registry = EventLogAnalysisSessionRegistry::new();
+    for (id, window, webview) in [
+        ("first", "main", "events"),
+        ("second", "main", "events"),
+        ("sibling", "main", "other"),
+        ("separate", "other", "events"),
+    ] {
+        insert_analysis_session(
+            &mut registry,
+            id.into(),
+            shared_session(id),
+            (window.into(), webview.into()),
+            Instant::now(),
+        )
+        .unwrap();
+    }
+    retire_analysis_sessions(&mut registry, "main", Some("events"));
+    assert_eq!(registry.len(), 2);
+    assert!(registry.contains_key("sibling"));
+    assert!(registry.contains_key("separate"));
+    retire_analysis_sessions(&mut registry, "main", None);
+    assert_eq!(registry.len(), 1);
+    assert!(registry.contains_key("separate"));
+    retire_analysis_sessions(&mut registry, "other", None);
+    assert!(registry.is_empty());
+}

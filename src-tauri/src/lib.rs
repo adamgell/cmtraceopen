@@ -179,11 +179,21 @@ pub fn run() {
                         webview.window().label(),
                         Some(webview.label()),
                     );
+                    event_log::analysis_session::retire_analysis_owner(
+                        &webview.state::<AppState>(),
+                        webview.window().label(),
+                        Some(webview.label()),
+                    );
                 }
             })
             .on_window_event(|window, event| {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
                     event_log::commands::retire_query_owner(
+                        &window.state::<AppState>(),
+                        window.label(),
+                        None,
+                    );
+                    event_log::analysis_session::retire_analysis_owner(
                         &window.state::<AppState>(),
                         window.label(),
                         None,
@@ -530,6 +540,8 @@ pub fn run() {
             event_log::analysis_session::evtx_diagnose_analysis_session,
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_close_analysis_session,
+            #[cfg(feature = "event-log")]
+            event_log::analysis_session::evtx_render_analysis_report,
             #[cfg(target_os = "windows")]
             commands::graph_api::graph_authenticate,
             #[cfg(target_os = "windows")]

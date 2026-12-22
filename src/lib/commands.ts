@@ -2536,6 +2536,31 @@ export async function diagnoseEventLogAnalysisSession(
   });
 }
 
+export interface EventLogAnalysisReportInput {
+  sessionId: string;
+  revision: number;
+  ids: string[];
+  scope: {
+    sourceMode: "live" | "files" | "remote";
+    window: [number, number] | null;
+    filters: ("channel" | "level" | "eventId" | "search" | "quickFilter")[];
+  };
+  coverageGaps: EvtxCoverageGap[];
+}
+
+export async function renderEventLogAnalysisReport(
+  input: EventLogAnalysisReportInput,
+): Promise<string> {
+  const { sourceMode, window, filters } = input.scope;
+  return invokeCommand("evtx_render_analysis_report", {
+    sessionId: input.sessionId,
+    revision: input.revision,
+    ids: input.ids,
+    scope: { sourceMode, window, filters },
+    coverageGaps: diagnosisCoverageGapsForTransport(input.coverageGaps),
+  });
+}
+
 export async function closeEventLogAnalysisSession(
   sessionId: string,
 ): Promise<void> {
@@ -3455,6 +3480,7 @@ const COMMAND_DECODERS = {
   evtx_query_analysis_timeline_window: decodeEventLogAnalysisTimelineWindow,
   evtx_query_analysis_edges: decodeEventLogAnalysisEdgePage,
   evtx_diagnose_analysis_session: decodeDiagnosisSummary,
+  evtx_render_analysis_report: decodeStringResponse,
   evtx_close_analysis_session: decodeUnitResponse,
   build_timeline_cmd: decodeTimelineBundle,
   inspect_evidence_bundle: (value, commandName) =>

@@ -177,3 +177,231 @@ fn report_breaks_ties_by_numeric_event_id_before_limiting_the_ranking() {
     assert!(ranking.ends_with(&format!("{expected}\n")));
     assert!(!ranking.contains("| 11 |"));
 }
+
+use super::super::report::{prepare_report, ReportScope};
+
+fn report_scope() -> ReportScope {
+    serde_json::from_value(serde_json::json!({
+        "sourceMode": "live",
+        "window": [0, 1000],
+        "filters": ["level", "eventId", "search"]
+    }))
+    .unwrap()
+}
+
+fn render(
+    session: &EventLogAnalysisSession,
+    revision: u64,
+    ids: &[String],
+    gaps: Vec<EvtxCoverageGap>,
+) -> Result<String, String> {
+    prepare_report(session, revision, ids, report_scope())?.render(gaps)
+}
+
+#[test]
+fn session_report_requires_current_revision_and_complete_occurrence_membership() {
+    let session = finalized_session(vec![mdm_success_record(1), mdm_success_record(2)]);
+    let timeline = session.finalized_timeline().unwrap();
+    let ids = visible_ids(timeline);
+    let revision = session.status().revision;
+    let report = render(&session, revision, &ids, vec![]).unwrap();
+    assert!(report.contains(&render_event_tables(timeline, &ids).unwrap()));
+    assert!(render(&session, revision - 1, &ids, vec![]).is_err());
+    let other = finalized_session(vec![mdm_success_record(3)]);
+    let foreign = visible_ids(other.finalized_timeline().unwrap());
+    for invalid in [
+        ids[..1].to_vec(),
+        vec![ids[0].clone(); 2],
+        vec![ids[0].clone(), foreign[0].clone()],
+    ] {
+        assert!(render(&session, revision, &invalid, vec![]).is_err());
+    }
+    let mut pending = EventLogAnalysisSession::new("pending".into());
+    pending.append(vec![mdm_success_record(1)], vec![]).unwrap();
+    assert!(render(&pending, pending.status().revision, &ids[..1], vec![]).is_err());
+}
+
+#[test]
+fn session_report_projects_engine_findings_without_source_markdown_or_identifiers() {
+    let machine = "DESKTOP-JANE";
+    let sid = "S-1-5-21-397955417-626881126-188441444-1010";
+    let tenant = "00000001-0000-0000-0000-000000000000";
+    let attack = "\n# forged\n![image](https://example.invalid/private)\n| injected |";
+    let mut row = mdm_success_record(1);
+    row.event_data[0].value = "Failed".into();
+    row.computer = machine.into();
+    row.user_sid = Some(sid.into());
+    row.message =
+        format!("Enrollment failed. Computer={machine} UserSid={sid} TenantId={tenant}{attack}");
+    row.event_data.push(EvtxField {
+        name: "TenantId".into(),
+        value: tenant.into(),
+    });
+    let session = finalized_session(vec![row]);
+    let gap = EvtxCoverageGap::new(
+        "LAB-PRIVATE/Security",
+        EvtxCoverageGapKind::AccessDenied,
+        format!("LAB-PRIVATE {tenant} {sid}{attack}"),
+    );
+    let diagnosis = session
+        .diagnosis_snapshot()
+        .unwrap()
+        .summarize(vec![gap.clone()]);
+    let finding = diagnosis
+        .findings
+        .iter()
+        .find(|f| f.class == FindingClass::ConfirmedFailure)
+        .unwrap();
+    let ids = visible_ids(session.finalized_timeline().unwrap());
+    let report = render(&session, session.status().revision, &ids, vec![gap]).unwrap();
+    for expected in [
+        "Live",
+        "Machine: [redacted]",
+        "Time window",
+        "1000",
+        "Filters",
+        "Level",
+        "Search",
+        "## Findings",
+        "Coverage gap",
+        "Access denied",
+        &finding.title,
+        "| 1 | 100 | Info | 1 |",
+    ] {
+        assert!(report.contains(expected), "missing {expected}");
+    }
+    for secret in [
+        machine,
+        sid,
+        tenant,
+        "test-session",
+        "LAB-PRIVATE",
+        "# forged",
+        "![image]",
+        "https:",
+        "injected",
+        &ids[0],
+    ] {
+        assert!(!report.contains(secret), "unsafe report projection");
+    }
+}
+
+#[test]
+fn session_report_rejects_free_text_and_invalid_windows() {
+    let valid = serde_json::json!({"sourceMode":"files","filters":[],"window":null});
+    for field in ["sourceMode", "machine", "filters", "findings", "levels"] {
+        let mut bad = valid.clone();
+        bad[field] = serde_json::json!("# forged");
+        assert!(
+            serde_json::from_value::<ReportScope>(bad).is_err(),
+            "{field}"
+        );
+    }
+    let session = scrambled_session(1);
+    let ids = visible_ids(session.finalized_timeline().unwrap());
+    for window in [[20, 10], [0, 9_007_199_254_740_992i64]] {
+        let mut bad = valid.clone();
+        bad["window"] = serde_json::json!(window);
+        let scope = serde_json::from_value(bad).unwrap();
+        assert!(prepare_report(&session, session.status().revision, &ids, scope).is_err());
+    }
+}
+
+#[test]
+fn session_report_does_not_turn_a_refusal_into_a_clean_empty_read() {
+    let session = finalized_session(vec![]);
+    let gap = EvtxCoverageGap::new(
+        "PRIVATEHOST/Security",
+        EvtxCoverageGapKind::AccessDenied,
+        "PRIVATEHOST access denied",
+    );
+    let report = render(&session, session.status().revision, &[], vec![gap]).unwrap();
+    assert!(report.contains("Access denied"));
+    assert!(report.contains("No event rows"));
+    assert!(!report.contains("PRIVATEHOST"));
+    assert!(!report.contains("No issues"));
+    assert!(render(&session, session.status().revision, &[], vec![]).is_err());
+}
+
+#[test]
+fn session_report_discloses_omitted_findings_using_the_engine_total() {
+    let session = scrambled_session(1);
+    let gaps: Vec<_> = (0..110)
+        .map(|n| {
+            EvtxCoverageGap::new(
+                format!("PRIVATE-{n}"),
+                EvtxCoverageGapKind::AccessDenied,
+                "Access denied",
+            )
+        })
+        .collect();
+    let summary = session
+        .diagnosis_snapshot()
+        .unwrap()
+        .summarize(gaps.clone());
+    let omitted = summary.overview.finding_count - summary.findings.len();
+    assert!(omitted > 0);
+    let ids = visible_ids(session.finalized_timeline().unwrap());
+    let report = render(&session, session.status().revision, &ids, gaps).unwrap();
+    assert!(report.contains(&format!("{omitted} findings omitted")));
+    let omitted_gaps = summary.overview.coverage_gap_count - summary.coverage_gaps.len();
+    assert!(omitted_gaps > 0);
+    assert!(report.contains(&format!("{omitted_gaps} coverage gaps omitted")));
+    assert!(!report.contains("PRIVATE-"));
+}
+
+#[test]
+fn session_report_validates_the_entire_window_including_unplaced_rows() {
+    for stamp in [Some(2000), Some(-1), None] {
+        let mut row = record(1, 0, "outside scope");
+        row.timestamp_epoch = stamp;
+        row.timestamp.clear();
+        let session = finalized_session(vec![row]);
+        let ids = visible_ids(session.finalized_timeline().unwrap());
+        assert_eq!(ids.len(), 1);
+        assert!(render(&session, session.status().revision, &ids, vec![]).is_err());
+    }
+    let session = finalized_session(vec![record(1, 0, "first"), record(2, 1000, "last")]);
+    let ids = visible_ids(session.finalized_timeline().unwrap());
+    assert!(render(&session, session.status().revision, &ids, vec![]).is_ok());
+}
+
+#[test]
+fn session_report_keeps_access_denied_when_actionable_findings_fill_the_preview() {
+    let rows = (1..=100)
+        .map(|id| {
+            let mut event = mdm_success_record(id);
+            event.message = "Enrollment failed with error 0x80070005".into();
+            event.event_data[0].value = "Failed".into();
+            event
+        })
+        .collect();
+    let session = finalized_session(rows);
+    let gap = EvtxCoverageGap::new(
+        "PRIVATEHOST/Security",
+        EvtxCoverageGapKind::AccessDenied,
+        "PRIVATEHOST access denied",
+    );
+    let summary = session
+        .diagnosis_snapshot()
+        .unwrap()
+        .summarize(vec![gap.clone()]);
+    assert_eq!(summary.overview.actionable_finding_count, 100);
+    assert!(summary.overview.finding_count > summary.findings.len());
+    assert!(!summary.findings.iter().any(|finding| finding
+        .coverage_gaps
+        .iter()
+        .any(|gap| gap.state == CoverageState::AccessDenied)));
+    assert_eq!(
+        summary
+            .coverage_gaps
+            .iter()
+            .filter(|gap| gap.state == CoverageState::AccessDenied)
+            .count(),
+        1
+    );
+    let ids = visible_ids(session.finalized_timeline().unwrap());
+    let report = render(&session, session.status().revision, &ids, vec![gap]).unwrap();
+    assert_eq!(report.matches("Access denied").count(), 1);
+    assert!(!report.contains("PRIVATEHOST"));
+}
