@@ -212,16 +212,19 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(source.map((row) => row.id)).toEqual(order);
   });
 
-  it("DSREG-004 shows fact groups including Policy Evidence, timeline, and flows", () => {
+  it("DSREG-004 keeps all fact groups in reference order alongside timeline and flows", () => {
     seedReady();
-    render(<DsregcmdWorkspace />);
-
-    expect(screen.getByText("Facts by Group")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Show not reported fields" }),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Policy Evidence")).toBeInTheDocument();
-    expect(screen.getByText("Join State")).toBeInTheDocument();
+    const { container } = render(<DsregcmdWorkspace />);
+    const facts = within(container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]')!);
+    expect(facts.getByRole("heading", { level: 2, name: "Facts" })).toBeVisible();
+    expect(facts.getByText("raw dsregcmd values, grouped · reference only")).toBeVisible();
+    expect(facts.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
+      "Join posture", "PRT & session", "Device authentication", "Management", "NGC / WHfB",
+      "Capture", "Diagnostics and Errors", "Pre-Join and Registration", "Windows Hello and NGC",
+      "Service Endpoints", "Operating System", "Proxy Configuration", "Enrollment Status",
+      "Enterprise Management Tasks", "Endpoint Connectivity", "SCP Configuration", "Source Details",
+    ]);
+    expect(facts.getByRole("button", { name: "Show not reported fields" })).toBeVisible();
     expect(screen.getByText("Operating System")).toBeInTheDocument();
     expect(screen.getByText("Proxy Configuration")).toBeInTheDocument();
     expect(screen.getByText("Enrollment Status")).toBeInTheDocument();
@@ -236,7 +239,8 @@ describe("DsregcmdWorkspace fixtures", () => {
     render(<DsregcmdWorkspace />);
     expect(screen.getByText(/No timeline-friendly timestamps/)).toBeVisible();
     for (const title of ["Join posture", "Device authentication"]) {
-      expect(screen.getByText(title).parentElement).toHaveAttribute("data-tone", "neutral");
+      const flows = within(document.querySelector<HTMLElement>('[data-dsregcmd-section="flows"]')!);
+      expect(flows.getByText(title).parentElement).toHaveAttribute("data-tone", "neutral");
     }
   });
 
@@ -247,7 +251,8 @@ describe("DsregcmdWorkspace fixtures", () => {
     result.facts.deviceDetails.deviceAuthStatus = status;
     useDsregcmdStore.getState().setResults("", result, sourceContext());
     render(<DsregcmdWorkspace />);
-    expect(screen.getByText("Device authentication").parentElement).toHaveAttribute("data-tone", tone);
+    const flows = within(document.querySelector<HTMLElement>('[data-dsregcmd-section="flows"]')!);
+    expect(flows.getByText("Device authentication").parentElement).toHaveAttribute("data-tone", tone);
   });
 
   it("follows sidebar order and keeps help collapsed after the export actions", () => {

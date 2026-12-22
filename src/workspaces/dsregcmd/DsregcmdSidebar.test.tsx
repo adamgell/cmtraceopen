@@ -222,11 +222,8 @@ describe("DsregcmdSidebar on this page", () => {
       Number(
         screen.getByRole("link", { name: /^Facts/ }).textContent?.replace(/\D/g, ""),
       );
-    // FactsTable renders each visible row as a two-column grid.
     const renderedRows = () =>
-      Array.from(
-        document.querySelectorAll<HTMLElement>('[data-dsregcmd-section="facts"] div'),
-      ).filter((element) => element.style.gridTemplateColumns.startsWith("170px")).length;
+      document.querySelectorAll('[data-dsregcmd-section="facts"] dt').length;
     const expectedRows = (show: boolean) => {
       const { factGroups } = renderHook(() => useDsregcmdDerived()).result.current;
       return factGroups.reduce(
@@ -239,7 +236,7 @@ describe("DsregcmdSidebar on this page", () => {
     expect(hidden).toBe(renderedRows());
     expect(hidden).toBe(expectedRows(false));
 
-    act(() => useDsregcmdStore.getState().setShowNotReported(true));
+    fireEvent.click(screen.getByRole("button", { name: "Show not reported fields" }));
     const shown = factsCount();
 
     expect(shown).toBe(renderedRows());

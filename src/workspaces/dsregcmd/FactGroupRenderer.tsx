@@ -1,5 +1,11 @@
-import { tokens } from "@fluentui/react-components";
+import { Button, tokens } from "@fluentui/react-components";
+import { Warning16Regular } from "@fluentui/react-icons";
+import { getLogListMetrics, LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
+import { getThemeById } from "../../lib/themes";
+import { useUiStore } from "../../stores/ui-store";
+import { rawKey } from "./DsregcmdRawInput";
 import type { FactGroup } from "./dsregcmd-formatters";
+import type { DsregcmdDiagnosticInsight } from "./types";
 
 /** The rows of a group the page shows; the navigation's Facts count uses the same rule. */
 export function getVisibleFactRows(group: FactGroup, showNotReported: boolean) {
@@ -8,104 +14,128 @@ export function getVisibleFactRows(group: FactGroup, showNotReported: boolean) {
     : group.rows.filter((row) => row.isNotReported !== true);
 }
 
-export function FactsTable({
-  group,
-  showNotReported,
+type Citation = "Warning" | "Error";
+
+function citedKeys(diagnostics: DsregcmdDiagnosticInsight[]) {
+  const keys = new Map<string, Citation>();
+  for (const { severity, evidence } of diagnostics) {
+    if (severity !== "Warning" && severity !== "Error") continue;
+    for (const line of evidence) {
+      const key = rawKey(line);
+      if (key && keys.get(key) !== "Error") keys.set(key, severity);
+    }
+  }
+  return keys;
+}
+
+export function FactsSection({
+  groups, diagnostics, showNotReported, setShowNotReported,
+}: {
+  groups: FactGroup[];
+  diagnostics: DsregcmdDiagnosticInsight[];
+  showNotReported: boolean;
+  setShowNotReported: (show: boolean) => void;
+}) {
+  const fontSize = useUiStore((s) => getLogListMetrics(s.logListFontSize).fontSize);
+  const citations = citedKeys(diagnostics);
+  return (
+    <section style={{ fontSize }}>
+      <div style={{
+        display: "flex", alignItems: "center", justifyContent: "space-between",
+        gap: 8, flexWrap: "wrap", marginBottom: 12,
+      }}>
+        <div>
+          <h2 style={{ margin: 0, fontSize, fontWeight: 600 }}>Facts</h2>
+          <div style={{ color: tokens.colorNeutralForeground3, fontSize: Math.max(9, fontSize - 2) }}>
+            raw dsregcmd values, grouped · reference only
+          </div>
+        </div>
+        <Button
+          appearance={showNotReported ? "primary" : "secondary"}
+          onClick={() => setShowNotReported(!showNotReported)}
+        >
+          {showNotReported ? "Hide not reported fields" : "Show not reported fields"}
+        </Button>
+      </div>
+      <div style={{
+        display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 350px), 1fr))",
+        gap: 12, alignItems: "start",
+      }}>
+        {groups.map((group) => (
+          <FactsTable key={group.id} group={group} citations={citations} showNotReported={showNotReported} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+const tones = {
+  neutral: { color: tokens.colorNeutralForeground1, backgroundColor: tokens.colorNeutralCardBackground },
+  good: { color: tokens.colorPaletteGreenForeground1, backgroundColor: tokens.colorPaletteGreenBackground1 },
+  warn: { color: tokens.colorPaletteMarigoldForeground2, backgroundColor: tokens.colorPaletteYellowBackground1 },
+  bad: { color: tokens.colorPaletteRedForeground1, backgroundColor: tokens.colorPaletteRedBackground1 },
+};
+
+function FactsTable({
+  group, citations, showNotReported,
 }: {
   group: FactGroup;
+  citations: ReadonlyMap<string, Citation>;
   showNotReported: boolean;
 }) {
+  const warning = useUiStore((s) => getThemeById(s.themeId).severityPalette.warning);
   const visibleRows = getVisibleFactRows(group, showNotReported);
   const hiddenCount = group.rows.length - visibleRows.length;
-
+  const border = `1px solid ${tokens.colorNeutralStroke2}`;
+  const caption = { color: tokens.colorNeutralForeground3, fontSize: "max(9px, 1em - 2px)" };
   return (
-    <div
-      style={{
-        border: `1px solid ${tokens.colorNeutralStroke2}`,
-        backgroundColor: tokens.colorNeutralCardBackground,
-        borderRadius: "8px",
-        overflow: "hidden",
-      }}
-    >
-      <div style={{ padding: "10px 12px", backgroundColor: tokens.colorNeutralBackground3 }}>
-        <div style={{ fontSize: "13px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}>
-          {group.title}
-        </div>
-        <div style={{ marginTop: "4px", fontSize: "11px", color: tokens.colorNeutralForeground3 }}>
-          {group.caption}
-        </div>
+    <section style={{
+      border, backgroundColor: tokens.colorNeutralCardBackground,
+      borderRadius: 6, overflow: "hidden", overflowWrap: "anywhere",
+    }}>
+      <div style={{ padding: "8px 12px", backgroundColor: tokens.colorNeutralBackground2, borderBottom: border }}>
+        <h3 style={{ margin: 0, fontSize: "max(10px, 1em - 1px)", fontWeight: 600 }}>{group.title}</h3>
+        <div style={caption}>{group.caption}</div>
       </div>
-      <div style={{ borderTop: `1px solid ${tokens.colorNeutralStroke2}` }} />
-      <div>
-        {visibleRows.length === 0 ? (
-          <div
-            style={{ padding: "10px 12px", fontSize: "12px", color: tokens.colorNeutralForeground3 }}
-          >
-            All fields in this group were not reported by dsregcmd for this
-            capture.
-          </div>
-        ) : (
-          visibleRows.map((row) => {
-            const tones = {
-              neutral: { value: tokens.colorNeutralForeground1, background: tokens.colorNeutralCardBackground },
-              good: { value: tokens.colorPaletteGreenForeground1, background: tokens.colorPaletteGreenBackground1 },
-              warn: { value: tokens.colorPaletteMarigoldForeground2, background: tokens.colorPaletteYellowBackground1 },
-              bad: { value: tokens.colorPaletteRedForeground1, background: tokens.colorPaletteRedBackground1 },
-            } as const;
-            const palette = tones[row.tone ?? "neutral"];
-
+      {visibleRows.length === 0 ? (
+        <div style={{ ...caption, padding: "8px 12px" }}>
+          All fields in this group were not reported by dsregcmd for this capture.
+        </div>
+      ) : (
+        <dl style={{ margin: 0, fontFamily: LOG_MONOSPACE_FONT_FAMILY, fontSize: "max(9px, 1em - 2px)" }}>
+          {visibleRows.map((row) => {
+            const citation = row.isNotReported && row.evidenceKey ? citations.get(row.evidenceKey) : undefined;
+            const colors = citation
+              ? { color: warning.text, backgroundColor: warning.background }
+              : row.isNotReported
+                ? { color: tokens.colorNeutralForeground3, backgroundColor: tokens.colorNeutralCardBackground }
+                : tones[row.tone ?? "neutral"];
             return (
-              <div
-                key={`${group.id}-${row.label}`}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "170px minmax(0, 1fr)",
-                  gap: "8px",
-                  padding: "8px 12px",
-                  borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
-                  alignItems: "start",
-                }}
-              >
-                <div
+              <div key={row.label} style={{
+                display: "grid", gridTemplateColumns: "minmax(0, 2fr) minmax(0, 3fr)",
+                gap: 8, padding: "6px 12px", borderBottom: `1px solid ${tokens.colorNeutralStroke3}`,
+              }}>
+                <dt style={{ color: tokens.colorNeutralForeground2 }}>{row.label}</dt>
+                <dd
+                  aria-description={citation ? `Cited as evidence (${citation})` : undefined}
                   style={{
-                    fontSize: "12px",
-                    fontWeight: 600,
-                    color: tokens.colorNeutralForeground3,
+                    ...colors, margin: 0, textAlign: "right", justifySelf: "end", maxWidth: "100%",
+                    fontWeight: 600, whiteSpace: "pre-wrap", borderRadius: 2,
                   }}
                 >
-                  {row.label}
-                </div>
-                <div
-                  style={{
-                    fontSize: "12px",
-                    color: palette.value,
-                    backgroundColor: palette.background,
-                    padding: "2px 6px",
-                    borderRadius: "2px",
-                    wordBreak: "break-word",
-                    whiteSpace: "pre-wrap",
-                  }}
-                >
+                  {citation && <Warning16Regular aria-hidden style={{ verticalAlign: "middle", marginRight: 4 }} />}
                   {row.value}
-                </div>
+                </dd>
               </div>
             );
-          })
-        )}
-        {!showNotReported && hiddenCount > 0 && (
-          <div
-            style={{
-              padding: "10px 12px",
-              borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
-              fontSize: "11px",
-              color: tokens.colorNeutralForeground3,
-            }}
-          >
-            {hiddenCount} not reported {hiddenCount === 1 ? "field" : "fields"}{" "}
-            hidden.
-          </div>
-        )}
-      </div>
-    </div>
+          })}
+        </dl>
+      )}
+      {hiddenCount > 0 && (
+        <div style={{ ...caption, padding: "8px 12px" }}>
+          {hiddenCount} not reported {hiddenCount === 1 ? "field" : "fields"} hidden.
+        </div>
+      )}
+    </section>
   );
 }
