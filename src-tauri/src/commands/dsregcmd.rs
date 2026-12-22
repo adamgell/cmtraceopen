@@ -1911,6 +1911,22 @@ mod tests {
         assert_eq!(result.derived.confirmed_enrollment_count, None);
         assert!(!missing(&result));
 
+        let guid = "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB";
+        let matching = DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: vec![guid.to_owned()],
+        };
+        let state = "\"EnrollmentState\"=dword:00000001\r\n";
+        let valid = format!("{prefix}{guid}]\r\n{state}");
+        let control = analyze_with_tasks(Some(valid.as_bytes()), false, Some(&matching));
+        assert_eq!(control.derived.mdm_enrolled, Some(true));
+        for header in ["Windows Registry Editor Version 5.00", "REGEDIT4"] {
+            let orphan = format!("{prefix}{guid}]\r\n{header}\r\n\r\n{state}");
+            let result = analyze_with_tasks(Some(orphan.as_bytes()), false, Some(&matching));
+            assert_eq!(result.derived.mdm_enrolled, None, "{header}");
+            assert_eq!(result.derived.confirmed_enrollment_count, None);
+            assert!(!missing(&result));
+        }
+
         for child in [
             "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB]",
             "[0123456789abcdef0123456789abcdef]",
