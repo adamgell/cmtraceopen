@@ -416,6 +416,26 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect([...result.current.itemsById.keys()].sort()).toEqual(["item-1", "item-2", "item-3", "item-4"]);
   });
 
+  it.each([false, true])("keeps the chain title, item and origin together for duplicate IDs (reversed: %s)", async (reversed) => {
+    const session = new FakeSession({ itemCount: 4, pairs: [[1, 3]] });
+    const first = itemAt(1);
+    if (first.origin.kind !== "event") throw new Error("expected event");
+    const failure: TimelineItem = {
+      ...first,
+      origin: { ...first.origin, processId: 17 },
+      severity: "error",
+      message: "failed",
+    };
+    session.items[1] = reversed ? failure : first;
+    session.items[2] = reversed ? first : failure;
+    const props = session.props({ needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.model?.chains[0]?.title).toBe("101 · failed");
+    expect(result.current.itemsById.get("item-1")).toEqual(failure);
+    expect(result.current.origins.get("item-1")).toEqual(failure.origin);
+  });
+
   it("looks up the endpoints across a large timeline", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200], [2_400, 7]] });
     const props = session.props({ needItems: true });

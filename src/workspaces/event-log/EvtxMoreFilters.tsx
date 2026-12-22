@@ -184,6 +184,7 @@ export function EvtxMoreFilters({ controlFontSize, visual }: EvtxMoreFiltersProp
     if (!filter) return;
     const { criteria } = filter;
     setBeforeLoadCriteria(criteria.beforeLoad);
+    setEventIdsDraft(criteria.beforeLoad.eventIds);
     setOnLoadCriteria(criteria.onLoad);
     setGroupBy(criteria.afterLoad.groupBy);
     markFilterUsed(id);

@@ -273,7 +273,100 @@ describe("Stop means stop", () => {
 });
 
 describe("a queued change that was not stopped", () => {
-  it("is replayed once against every channel a refetch attempted, even when all of them failed", async () => {
+  it.each(["load", "refresh"] as const)("keeps the replacement stream when a %s is superseded as loading starts", async (kind) => {
+    const release = deferred<void>();
+    invoke.mockImplementation(async (name: string, args: QueryArgs) => {
+      if (name !== "evtx_query_channels") return undefined;
+      await release.promise;
+      return finished(args);
+    });
+    seedLive(["System"]);
+    let replacement: Promise<void> | undefined;
+    const unsubscribe = useEvtxStore.subscribe((state, previous) => {
+      if (!state.isLoading || previous.isLoading) return;
+      unsubscribe();
+      replacement = state.queryChannels(["System"]);
+    });
+    try {
+      const state = useEvtxStore.getState();
+      await (kind === "load" ? state.queryChannels(["System"]) : state.refreshLoadedChannels());
+      expect(replacement).toBeDefined();
+      expect(queries()).toHaveLength(1);
+      release.resolve();
+      await replacement;
+      expect(useEvtxStore.getState().records).toMatchObject([{ channel: "System", eventRecordId: 1 }]);
+      expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["System"]));
+      expect(useEvtxStore.getState().isLoading).toBe(false);
+      expect(gapsText()).toBe("");
+    } finally {
+      unsubscribe();
+      release.resolve();
+    }
+  });
+
+  it.each(["reset", "beginSourceOpen", "tail reset"] as const)("does not reclaim a replay superseded by %s", async (action) => {
+    const release = deferred<void>();
+    invoke.mockImplementation(async (name: string, args: QueryArgs) => {
+      if (name !== "evtx_query_channels") return undefined;
+      await release.promise;
+      return finished(args);
+    });
+    seedLive(["System"], ["System", "Application"]);
+    const load = useEvtxStore.getState().queryChannels(["Application"]);
+    await vi.waitFor(() => expect(queries()).toHaveLength(1));
+    useEvtxStore.getState().setTimeWindow("7d");
+    let generation: number | undefined;
+    let finish: (() => void) | undefined;
+    let rowsCleared = false;
+    const unsubscribe = useEvtxStore.subscribe((state, previous) => {
+      if (!rowsCleared) {
+        if (!previous.loadedChannels.has("Application") || state.loadedChannels.size !== 0) return;
+        expect(previous.records).toHaveLength(1);
+        rowsCleared = true;
+        if (action === "tail reset") return;
+      } else {
+        expect(state.tailChannels).not.toBe(previous.tailChannels);
+        expect(state.loadGeneration).toBe(previous.loadGeneration);
+      }
+      unsubscribe();
+      expect(state).toMatchObject({ records: [], sourceMode: "live", isLoading: false });
+      if (action === "reset") state.reset();
+      else finish = state.beginSourceOpen().finish;
+      generation = useEvtxStore.getState().loadGeneration;
+    });
+    try {
+      release.resolve();
+      await load;
+      await settle();
+      expect(generation).toBeDefined();
+      expect(queries()).toHaveLength(1);
+      expect(useEvtxStore.getState()).toMatchObject({
+        loadGeneration: generation, sourceMode: action === "reset" ? null : "live",
+        isLoading: false, records: [], loadedChannels: new Set(),
+      });
+      if (action !== "reset") {
+        useEvtxStore.getState().setLoadError("expansion unavailable");
+        finish!();
+        finish = undefined;
+        await vi.waitFor(() => expect(queries()).toHaveLength(3));
+        await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+        const recovery = queries().slice(1);
+        expect(recovery.map((args) => args.channels[0]).sort()).toEqual(["Application", "System"]);
+        for (const args of recovery) {
+          expect(args.filter.time).toEqual({ kind: "last", milliseconds: WEEK_MS });
+        }
+        const state = useEvtxStore.getState();
+        expect(state.loadError).toBe("expansion unavailable");
+        expect(state.loadedChannels).toEqual(new Set(["Application", "System"]));
+        expect(state.records.map((row) => row.channel).sort()).toEqual(["Application", "System"]);
+      }
+    } finally {
+      unsubscribe();
+      finish?.();
+    }
+  });
+
+  it.each([false, true])("replays every failed refetch channel once with a failed opener during recovery: %s", async (interrupt) => {
     const release = deferred<void>();
     let calls = 0;
     invoke.mockImplementation(async (name: string, args: QueryArgs) => {
@@ -291,9 +384,30 @@ describe("a queued change that was not stopped", () => {
     useEvtxStore.getState().toggleFilterLevel("Information");
     await vi.waitFor(() => expect(queries()).toHaveLength(2));
     useEvtxStore.getState().setTimeWindow("7d");
-    release.resolve();
-    await vi.waitFor(() => expect(queries()).toHaveLength(4));
-    await settle();
+    let finish: (() => void) | undefined;
+    const unsubscribe = useEvtxStore.subscribe((state, previous) => {
+      if (!interrupt || state.isLoading || state.tailChannels === previous.tailChannels) return;
+      unsubscribe();
+      expect(state.records).toHaveLength(0);
+      expect(state.loadedChannels.size).toBe(0);
+      finish = state.beginSourceOpen().finish;
+    });
+    try {
+      release.resolve();
+      if (interrupt) {
+        await vi.waitFor(() => expect(finish).toBeDefined());
+        expect(queries()).toHaveLength(2);
+        useEvtxStore.getState().setLoadError("expansion unavailable");
+        finish!();
+        finish = undefined;
+      }
+      await vi.waitFor(() => expect(queries()).toHaveLength(4));
+      await settle();
+      if (interrupt) expect(useEvtxStore.getState().loadError).toBe("expansion unavailable");
+    } finally {
+      unsubscribe();
+      finish?.();
+    }
 
     // Exactly one replay, for both attempted channels, carrying the newer window.
     const replay = queries().slice(2);

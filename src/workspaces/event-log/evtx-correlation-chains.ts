@@ -515,7 +515,7 @@ function span(
  * higher severity, then the message, then the serialized origin. The id is equal by construction,
  * so the lexicographic tie-break runs over the remaining content.
  */
-function preferItem(a: TimelineItem, b: TimelineItem): TimelineItem {
+export function preferItem(a: TimelineItem, b: TimelineItem): TimelineItem {
   if (a.timestampMs !== b.timestampMs) {
     return a.timestampMs < b.timestampMs ? a : b;
   }

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   compileFieldQuery,
   countByLevel,
@@ -10,6 +10,8 @@ import {
   fieldQueryError,
   hasUsableTimestamp,
   isWithinTimeRange,
+  type EvtxEventIdSelector,
+  isEventRecord,
   isWithinTimeWindow,
   levelsAfterToggle,
   levelsFilteredAtSource,
@@ -46,6 +48,7 @@ const record = (overrides: Partial<EvtxRecord> = {}): EvtxRecord => ({
   computer: "DESKTOP",
   message: "Boot completed",
   eventData: [{ name: "User", value: "Ada" }],
+  insertionStrings: ["Ada"],
   rawXml: "<Event />",
   sourceLabel: "Application",
   ...overrides,
@@ -80,6 +83,12 @@ const visible = (
   });
 
 describe("Event ID selectors", () => {
+  it("requires an ID for singles and both endpoints for ranges", () => {
+    expectTypeOf<{ kind: "single" }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; high: number }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; low: number }>().not.toExtend<EvtxEventIdSelector>();
+  });
+
   it("returns no selectors for an empty filter", () => {
     expect(parseEventIdSelectors("   ")).toEqual({ selectors: [], invalid: false });
   });
@@ -166,6 +175,31 @@ describe("quick filter semantics", () => {
       visible(quick({ query: "Ada", scope: "allColumns" }))
     ).toHaveLength(1);
   });
+  it("does not search the presentation-only unavailable marker", () => {
+    expect(selectVisibleRecords({
+      ...NO_TRANSIENT,
+      records: [record({ insertionStrings: undefined })],
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "",
+      filterSearch: "",
+      quickFilter: quick({ query: "Unavailable", scope: "visibleColumns" }),
+      visibleColumns: ["string:3"],
+    })).toEqual([]);
+  });
+  it("discovers insertion-string candidates when visible columns are unset", () => {
+    const insertionOnly = record({ eventData: [] });
+    expect(selectVisibleRecords({
+      ...NO_TRANSIENT,
+      records: [insertionOnly],
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "",
+      filterSearch: "",
+      quickFilter: quick({ query: "Ada", scope: "visibleColumns" }),
+    })).toEqual([insertionOnly]);
+  });
+
   it("discovers all-column fields once for a visible-record pass", () => {
     const records = [
       record({ id: 1, eventRecordId: 1 }),
@@ -282,6 +316,21 @@ describe("event id range matching", () => {
     ).toHaveLength(4999);
   });
 });
+
+describe("isEventRecord", () => {
+  it("is false only for an archived text-log line", () => {
+    expect(isEventRecord(record({ originKind: "log" }))).toBe(false);
+    expect(isEventRecord(record({ originKind: "event" }))).toBe(true);
+    // A live or file record carries no origin; it is a Windows event.
+    expect(isEventRecord(record())).toBe(true);
+  });
+
+  it("does not read the event ID, which is 0 on a text-log line and may be 0 on an event", () => {
+    expect(isEventRecord(record({ originKind: "log", eventId: 4624 }))).toBe(false);
+    expect(isEventRecord(record({ originKind: "event", eventId: 0 }))).toBe(true);
+  });
+});
+
 describe("time-window boundaries", () => {
   it("includes the exact lower boundary and excludes older records", () => {
     const now = 10_000;
@@ -514,6 +563,32 @@ const fieldQuick = (query: string, overrides: Partial<EvtxQuickFilter> = {}) =>
   searched("", quick({ mode: "fieldQuery", query, ...overrides }));
 
 describe("field query terms", () => {
+  it("distinguishes Event ID zero from an archived text row without an Event ID", () => {
+    const event = record({ id: 1, originKind: "event", eventId: 0 });
+    const log = record({ id: 2, originKind: "log", eventId: 0, sourceLabel: "bundle.zip::App.log" });
+    const records = [event, log];
+    const search = (filterSearch: string, filterEventIds = "") => selectVisibleRecords({
+      ...NO_TRANSIENT,
+      records, selectedChannels: new Set(["Application"]), filterLevels: new Set(EVTX_LEVELS),
+      filterEventIds, filterSearch,
+    });
+    expect.soft(search("id:0")).toEqual([event]);
+    expect.soft(search("-id:0")).toEqual([log]);
+    expect.soft(search("", "0")).toEqual([event]);
+    expect.soft(visible(quick({ mode: "eventIds", query: "0" }), records)).toEqual([event]);
+    expect.soft(visible(quick({ mode: "fieldQuery", query: "id:0-1" }), records)).toEqual([event]);
+    expect.soft(visible(quick({ mode: "fieldQuery", query: "id:0", action: "hide" }), records)).toEqual([log]);
+    expect(search("source:App.log OR id:0")).toEqual(records);
+    const visibleZero = (action: "show" | "hide") => selectVisibleRecords({
+      ...NO_TRANSIENT,
+      records, selectedChannels: new Set(["Application"]), filterLevels: new Set(EVTX_LEVELS),
+      filterSearch: "", filterEventIds: "", visibleColumns: ["eventId"],
+      quickFilter: quick({ mode: "fieldQuery", query: "0", scope: "visibleColumns", action }),
+    });
+    expect.soft(visibleZero("show")).toEqual([event]);
+    expect.soft(visibleZero("hide")).toEqual([log]);
+  });
+
   it("id: matches single IDs and inclusive ranges exactly, as the Event IDs mode does", () => {
     expect(searched("id:76")).toEqual(["mdm"]);
     expect(searched("id:1098,76")).toEqual(["aad", "mdm"]);
@@ -914,7 +989,7 @@ describe("transient criteria in selectVisibleRecords", () => {
       expect(ids(selectVisibleRecords({ ...base(records), scopeRecords: new Set([records[1], records[3]]) }))).toEqual([
         2, 4,
       ]);
-      expect(selectVisibleRecords({ ...base(records), scopeRecords: new Set() })).toEqual([]);
+      expect(selectVisibleRecords({ ...base(records), scopeRecords: new Set<EvtxRecord>() })).toEqual([]);
     });
 
     it("changes nothing when it is null", () => {
