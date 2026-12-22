@@ -54,8 +54,6 @@ interface EvtxUnplacedListProps {
   onEscape: () => void;
 }
 
-const NO_LINES: ReadonlySet<number> = new Set();
-
 export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEscape }: EvtxUnplacedListProps) {
   const visuals = useEvtxVisualTokens();
   const { cardSecondary } = useRailTextColors();
@@ -68,17 +66,9 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
   const sourceOpenMode = useLogStore((s) => s.sourceOpenMode);
   const entries = useLogStore((s) => s.entries);
 
-  // The lines the list names in the open file: the Log Viewer's pass keeps only these, so a large
-  // tailed file does not build a set of every line, and the pass is memoized on what it reads.
-  const wanted = useMemo(() => {
-    if (openFilePath === null) return NO_LINES;
-    const lines = new Set<number>();
-    for (const row of view.rows) if (row.file === openFilePath && row.line !== null) lines.add(row.line);
-    return lines;
-  }, [view.rows, openFilePath]);
   const viewer = useMemo(
-    () => logViewerLines(openFilePath, sourceOpenMode, entries, wanted),
-    [openFilePath, sourceOpenMode, entries, wanted],
+    () => logViewerLines(openFilePath, sourceOpenMode, entries, view.rows),
+    [openFilePath, sourceOpenMode, entries, view.rows],
   );
 
   if (!view.present) return null;
@@ -90,7 +80,7 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
     // `updating` is the committed render's: a button drawn for stale data is disabled, and a disabled
     // button does not click.
     const state = useLogStore.getState();
-    const now = logViewerLines(state.openFilePath, state.sourceOpenMode, state.entries, new Set([row.line]));
+    const now = logViewerLines(state.openFilePath, state.sourceOpenMode, state.entries, [row]);
     const result = openAtLineAvailability(now, row.file, row.line, updating);
     if (!result.enabled) {
       onFail(`Not opened: ${result.reason ?? "the Log Viewer cannot show this line."}`);

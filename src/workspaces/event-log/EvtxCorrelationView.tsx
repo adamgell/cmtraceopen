@@ -550,12 +550,18 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // nothing, a copy that worked), or a failure of it (a table that was not filtered, a copy that
   // failed). It is shown under the plot and is never kept for another chain.
   const [actionMessage, setActionMessage] = useState<ActionMessage | null>(null);
+  const copyRequest = useRef(0);
+  useLayoutEffect(() => {
+    setActionMessage(null);
+    return () => {
+      copyRequest.current += 1;
+    };
+  }, [chain?.id, showPane, data.builtFor, data.updating]);
   const reply = useCallback((text: string) => setActionMessage({ kind: "reply", text }), []);
   const fail = useCallback((text: string) => setActionMessage({ kind: "failure", text }), []);
   useEffect(() => {
     setShowAllSequence(false);
     setShowAllWhy(false);
-    setActionMessage(null);
   }, [chain?.id, showPane]);
   // Keep the band only while the same chain retains a loaded position.
   useEffect(() => {
@@ -720,10 +726,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       scan,
       unplaced,
     });
+    const request = ++copyRequest.current;
     try {
       await writeText(text);
-      reply("Copied the chain as text.");
+      if (request === copyRequest.current) reply("Copied the chain as text.");
     } catch (error) {
+      if (request !== copyRequest.current) return;
       const message = error instanceof Error ? error.message : String(error);
       fail(`Copy failed: ${message}`);
     }

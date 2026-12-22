@@ -309,40 +309,23 @@ describe("Open in Log Viewer (R4)", () => {
     openFilePath: string | null,
     mode: SourceOpenMode = "single-file",
     loaded = entries,
-    wanted: ReadonlySet<number> | null = null,
+    wanted = loaded.map(({ filePath: file, lineNumber: line }) => ({ file, line })),
   ) => logViewerLines(openFilePath, mode, loaded, wanted);
-  /** Availability while the correlation data is current, unless a test says it is updating. */
   const check = (v: ReturnType<typeof viewer>, f: string, line: number, updating = false) =>
     openAtLineAvailability(v, f, line, updating);
 
-  it("is enabled only for a single file, open, holding that exact untimed line", () => {
+  it("names the exact untimed line in the open file", () => {
     expect(check(viewer(file), file, 7)).toEqual({
       enabled: true,
       reason: null,
-      name: "Open in Log Viewer: ccm1.log, near line 7",
+      name: "Open in Log Viewer: ccm1.log, line 7",
     });
   });
 
-  // One test per state of the log store's sourceOpenMode that is not "single-file". In each the open
-  // file is the line's file and holds the exact line, which is what the file and line rules alone
-  // would accept; the mode is what refuses.
-  it("is disabled in a merged view with every file shown", () => {
-    const result = check(viewer(file, "merged", bothFiles), file, 7);
-    expect(result.enabled).toBe(false);
-    expect(result.reason).toBe(
-      "The Log Viewer is showing a merged view of several files, which does not keep each file's lines in order.",
-    );
-  });
-
-  it("is disabled in a merged view with the other files hidden, though the line is loaded", () => {
-    // setFileVisibility leaves the entries holding only the open file, in timestamp order with the
-    // untimed lines last. Line 7 is loaded, and a click would select the first TIMED line numbered
-    // 7 or more, which is not line 7.
-    const hidden = viewer(file, "merged", entries);
-    expect(hidden.lines.has(7)).toBe(true);
-    const result = check(hidden, file, 7);
-    expect(result.enabled).toBe(false);
-    expect(result.reason).toContain("merged view");
+  it("uses the visible merged file and line even when another file is open", () => {
+    expect(check(viewer(other, "merged", bothFiles), file, 7).enabled).toBe(true);
+    expect(check(viewer(file, "merged", entries), file, 7).enabled).toBe(true);
+    expect(check(viewer(other, "merged", [entry(other, 7)]), file, 7).enabled).toBe(false);
   });
 
   it("is disabled in diff mode, where the diff is mounted instead of the list that consumes the target", () => {
@@ -353,13 +336,11 @@ describe("Open in Log Viewer (R4)", () => {
     );
   });
 
-  it("is disabled in an aggregate folder, with or without an open file", () => {
-    for (const open of [null, file]) {
-      const result = check(viewer(open, "aggregate-folder", bothFiles), file, 7);
-      expect(result.enabled, String(open)).toBe(false);
-      expect(result.reason).toBe(
-        "The Log Viewer is showing a folder of files, so it cannot open one line of one file there.",
-      );
+  it("matches the exact aggregate file with or without an open file", () => {
+    for (const open of [null, other]) {
+      const aggregate = viewer(open, "aggregate-folder", bothFiles);
+      expect(check(aggregate, file, 7).enabled).toBe(true);
+      expect(check(aggregate, other, 8).enabled).toBe(false);
     }
   });
 
@@ -379,38 +360,15 @@ describe("Open in Log Viewer (R4)", () => {
     entry(file, 3),
   ];
 
-  it("is disabled in single-file mode when the entries are out of line order, the untimed row last, though the line is loaded", () => {
-    const restored = viewer(file, "single-file", firewallOrder);
-    expect(restored.lines.has(3)).toBe(true);
-    expect(restored.inLineOrder).toBe(false);
-    const result = check(restored, file, 3);
-    expect(result.enabled).toBe(false);
-    expect(result.reason).toBe(
-      "The Log Viewer is not showing this file in its own line order, so it cannot open this line at its place.",
-    );
+  it("opens the exact untimed line in a reordered firewall snapshot", () => {
+    expect(check(viewer(file, "single-file", firewallOrder), file, 3).enabled).toBe(true);
   });
 
-  it("is enabled in single-file mode when several entries share a line number, as a parser may emit", () => {
-    // "Never decreases", not "strictly increases": equal numbers in a row do not move the find.
-    const repeated = [
-      entry(file, 1, 10),
-      entry(file, 2, 20),
-      entry(file, 2, 21),
-      entry(file, 3, 30),
-      entry(file, 7),
-      entry(file, 7),
-    ];
-    expect(viewer(file, "single-file", repeated).inLineOrder).toBe(true);
-    expect(check(viewer(file, "single-file", repeated), file, 7).enabled).toBe(true);
-  });
-
-  it("refuses the hidden-merged state on the order alone, whatever the mode says", () => {
-    expect(check(viewer(file, "single-file", firewallOrder), file, 3).enabled).toBe(false);
-  });
-
-  it("counts an empty list and one entry as in order", () => {
-    expect(viewer(file, "single-file", []).inLineOrder).toBe(true);
-    expect(viewer(file, "single-file", [entry(file, 9)]).inLineOrder).toBe(true);
+  it("refuses ambiguous active lines while allowing duplicates elsewhere", () => {
+    const repeated = [entry(file, 7), entry(file, 7), entry(file, 8)];
+    const v = viewer(file, "single-file", repeated);
+    expect(check(v, file, 7).reason).toMatch(/more than one active entry/i);
+    expect(check(v, file, 8).enabled).toBe(true);
   });
 
   // The list on show can be older than the entries (fv2): after a rotation or a reload of the same
@@ -419,8 +377,6 @@ describe("Open in Log Viewer (R4)", () => {
   it("is disabled when the loaded line n is timed now, as after a rotation, though everything else matches", () => {
     const rotated = [entry(file, 6, 60), entry(file, 7, 70), entry(file, 8, 80)];
     const v = viewer(file, "single-file", rotated);
-    expect(v.inLineOrder).toBe(true);
-    expect(v.lines.has(7)).toBe(true);
     const result = check(v, file, 7);
     expect(result.enabled).toBe(false);
     expect(result.reason).toBe(
@@ -446,15 +402,14 @@ describe("Open in Log Viewer (R4)", () => {
     );
   });
 
-  it("narrows its line sets to the lines the list names, and still judges order from every entry", () => {
-    const many = Array.from({ length: 500 }, (_, i) => entry(file, i + 1, i % 50 === 0 ? null : 1000 + i));
-    const narrow = viewer(file, "single-file", many, new Set([1, 51, 500]));
-    expect([...narrow.lines].sort((a, b) => a - b)).toEqual([1, 51, 500]);
-    expect([...narrow.untimed].sort((a, b) => a - b)).toEqual([1, 51]);
-    expect([...narrow.timed]).toEqual([500]);
-    expect(narrow.inLineOrder).toBe(true);
-    const decreasing = viewer(file, "single-file", [entry(file, 9), entry(file, 2)], new Set([9]));
-    expect(decreasing.inLineOrder).toBe(false);
+  it("indexes only the requested file and line pairs", () => {
+    const many = Array.from({ length: 500 }, (_, i) => entry(file, i + 1));
+    const narrow = viewer(file, "merged", [...many, entry(other, 51)], [{ file, line: 51 }]);
+    expect(narrow.lines.size).toBe(1);
+    expect(narrow.lines.get(file)?.size).toBe(1);
+    expect(check(narrow, file, 51).enabled).toBe(true);
+    expect(check(narrow, file, 52).enabled).toBe(false);
+    expect(check(narrow, other, 51).enabled).toBe(false);
   });
 
   it("is disabled, with its reason, when a single file is meant but none is open", () => {
@@ -473,8 +428,8 @@ describe("Open in Log Viewer (R4)", () => {
     const result = check(viewer(file), file, 99);
     expect(result.enabled).toBe(false);
     expect(result.reason).toBe("Line 99 is not among the lines the Log Viewer has loaded.");
-    expect(logViewerLines(other, "single-file", bothFiles).lines.has(7)).toBe(true);
-    expect(logViewerLines(other, "single-file", bothFiles).lines.has(8)).toBe(false);
+    expect(check(viewer(other, "single-file", bothFiles), other, 7).enabled).toBe(true);
+    expect(check(viewer(other, "single-file", bothFiles), other, 8).enabled).toBe(false);
   });
 
   it("is disabled when the open file's lines were not loaded", () => {
@@ -493,11 +448,11 @@ describe("Open in Log Viewer (R4)", () => {
     expect(check(viewer(file), file, 7, true).name.startsWith(`${OPEN_IN_LOG_VIEWER_LABEL}: `)).toBe(true);
   });
 
-  it("always names the button 'near line n', enabled or not", () => {
+  it("names the exact line whether enabled or disabled", () => {
     for (const mode of ["single-file", "merged", "diff", "aggregate-folder", null] as const) {
-      expect(check(viewer(file, mode), file, 7).name, String(mode)).toContain("near line 7");
+      expect(check(viewer(file, mode), file, 7).name).toBe("Open in Log Viewer: ccm1.log, line 7");
     }
-    expect(check(viewer(file), file, 7, true).name).toContain("near line 7");
+    expect(check(viewer(file), file, 7, true).name).toBe("Open in Log Viewer: ccm1.log, line 7");
   });
 });
 

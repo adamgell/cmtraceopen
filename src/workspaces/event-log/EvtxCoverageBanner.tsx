@@ -3,7 +3,7 @@ import { Button, tokens } from "@fluentui/react-components";
 import { useEvtxStore } from "./evtx-store";
 import { useUiStore } from "../../stores/ui-store";
 import { LOG_UI_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
-import { formatCoverageGap, isTailOmissionSummary, summarizeCoverageGaps } from "./evtx-coverage";
+import { coverageForDisplay, summarizeCoverageGaps } from "./evtx-coverage";
 const MAX_DISPLAYED_ARCHIVE_MEMBERS = 4_096;
 const MAX_DISPLAYED_COVERAGE_GAPS = 100;
 const TAIL_TOTALS_PAGE_SIZE = 100;
@@ -69,22 +69,10 @@ export function EvtxCoverageBanner() {
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const [collapsed, setCollapsed] = useState(false);
 
-  const { gaps, tailTotals, polling } = useMemo(() => {
-    const tailDetails = tailGaps.filter(
-      (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
-    );
-    return {
-      gaps: [...new Set([
-        ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-        ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-        ...legacyGaps,
-        ...tailDetails.map(formatCoverageGap),
-        ...structuredGaps.map(formatCoverageGap),
-      ])],
-      tailTotals: tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort(),
-      polling: [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))],
-    };
-  }, [legacyGaps, tailGaps, structuredGaps]);
+  const { gaps, tailTotals, polling, gapCount } = useMemo(
+    () => coverageForDisplay(legacyGaps, structuredGaps, tailGaps),
+    [legacyGaps, structuredGaps, tailGaps],
+  );
   const displayedGaps = useMemo(
     () => gaps.slice(0, MAX_DISPLAYED_COVERAGE_GAPS),
     [gaps],
@@ -115,7 +103,7 @@ export function EvtxCoverageBanner() {
     [displayedArchiveMembers, omittedArchiveMembers]
   );
   const { fontSize, rowLineHeight } = getLogListMetrics(logListFontSize);
-  const hasGaps = gaps.length + tailTotals.length > 0;
+  const hasGaps = gapCount > 0;
   const summary = hasGaps
     ? summarizeCoverageGaps([...gaps, ...tailTotals])
     : memberCount > 0
