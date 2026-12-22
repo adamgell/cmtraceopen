@@ -318,7 +318,10 @@ describe("the chain of the selected event", () => {
 
 describe("selectedRecordRowId", () => {
   const data = pair();
-  const only = (id: number) => recordFor(id);
+  const only = (id: number) => {
+    const record = recordFor(id);
+    return { ...record, timestampEpoch: data.itemsById.get(rid(id))?.timestampMs ?? record.timestampEpoch };
+  };
 
   it("is the row of the one entry that names the record", () => {
     expect(selectedRecordRowId(only(1), data)).toBe(data.model!.chains[0]!.id);
@@ -366,6 +369,32 @@ describe("selectedRecordRowId", () => {
     expect(selectedRecordRowId({ ...only(1), timestampEpoch: null }, loaded)).toBeNull();
   });
 
+  it("does not select a placed archive line for an untimed replacement outside the preview", () => {
+    const line = logItem(9, T0);
+    if (line.origin.kind !== "log") throw new Error("expected a log origin");
+    const snapshot = makeData({
+      items: [eventItem(1, T0), line],
+      edges: [synthetic("e1", rid(1), timelineOriginId(line.origin))],
+      unplacedList: { items: [], total: 1 },
+      updating: true,
+    });
+    const record = { ...recordFor(9), originKind: "log" as const, sourceLabel: line.origin.file, provider: "", computer: "", timestampEpoch: T0 };
+    expect(selectedRecordRowId(record, snapshot)).toBe(snapshot.model!.chains[0]!.id);
+    expect(selectedRecordRowId({ ...record, timestampEpoch: null }, snapshot)).toBeNull();
+  });
+
+  it("does not select a proven unplaced member for a timed replacement", () => {
+    const origin = eventItem(1, T0).origin;
+    const snapshot = pair({
+      items: [eventItem(2, T0 + 6_000)],
+      unplacedList: { items: [{ origin, reason: "missingTimestamp", message: null }], total: 1 },
+    });
+    const origins = new Map(snapshot.origins);
+    origins.set(timelineOriginId(origin), origin);
+    const loaded = { ...snapshot, origins };
+    expect(selectedRecordRowId({ ...only(1), timestampEpoch: null }, loaded)).toBe(loaded.model!.chains[0]!.id);
+    expect(selectedRecordRowId(only(1), loaded)).toBeNull();
+  });
   it("is null before the entries are read, even if some entries are at hand, and with no model", () => {
     expect(selectedRecordRowId(only(1), pair({ hasItems: false, stage: "edgesOnly" }))).toBeNull();
     expect(selectedRecordRowId(only(1), { ...pair(), hasItems: false })).toBeNull();

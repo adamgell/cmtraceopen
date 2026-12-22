@@ -492,6 +492,16 @@ describe("Show in table", () => {
     expect(within(card(1)).queryByRole("alert")).toBeNull();
   });
 
+  it("retires the previous filter failure when the displayed model starts updating", () => {
+    const first = pair();
+    const view = show(first);
+    fireEvent.click(filter());
+    expect(screen.getByTestId("rail-chains-action-alert")).toBeVisible();
+    view.update({ ...first, updating: true });
+    expect(filter()).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByTestId("rail-chains-action-alert")).toBeNull();
+  });
+
   it("does not say 'no loaded events' when the entries could not be looked for", () => {
     seedStore([recordFor(1), recordFor(2)]);
     show(makeData({ items: [], edges: fixtureEdges("exactPair"), hasItems: true }));
@@ -617,7 +627,7 @@ describe("the chain of the selected event", () => {
   });
 
   it("marks that card with the selection triplet, says so in its name, and no other", () => {
-    seedStore([recordFor(1), recordFor(2)]);
+    seedStore([{ ...recordFor(1), timestampEpoch: T0 }, recordFor(2)]);
     useEvtxStore.setState({ selectedRecordId: 1 });
     const data = pair();
     show(data);
@@ -631,7 +641,7 @@ describe("the chain of the selected event", () => {
   it("announces an archived text selection without calling the line an event", () => {
     const line = logItem(9, T0 + 3_000);
     if (line.origin.kind !== "log") throw new Error("expected a log origin");
-    seedStore([{ ...recordFor(9), originKind: "log", sourceLabel: line.origin.file, provider: "", computer: "" }]);
+    seedStore([{ ...recordFor(9), originKind: "log", sourceLabel: line.origin.file, provider: "", computer: "", timestampEpoch: line.timestampMs }]);
     useEvtxStore.setState({ selectedRecordId: 9 });
     show(makeData({
       items: [eventItem(1, T0), line],
@@ -641,9 +651,21 @@ describe("the chain of the selected event", () => {
     expect(card().getAttribute("aria-label")).toMatch(/, contains the selected entry$/);
   });
 
+  it("rechecks the selected entry when only its placement changes during a rebuild", () => {
+    seedStore([{ ...recordFor(1), timestampEpoch: T0 }]);
+    useEvtxStore.setState({ selectedRecordId: 1 });
+    const first = pair({ updating: true });
+    const view = show(first);
+    expect(card()).toHaveAttribute("aria-current", "true");
+    const itemsById = new Map(first.itemsById);
+    itemsById.set(rid(1), { ...itemsById.get(rid(1))!, timestampMs: T0 + 1 });
+    view.update({ ...first, itemsById });
+    expect(card()).not.toHaveAttribute("aria-current");
+    expect(card().getAttribute("aria-label")).not.toContain("contains the selected entry");
+  });
   it.each(getAllThemes())("keeps the selected EVT chip at 3:1 during a rebuild in $id", (theme) => {
     useUiStore.setState({ themeId: theme.id });
-    seedStore([recordFor(1), recordFor(2)]);
+    seedStore([{ ...recordFor(1), timestampEpoch: T0 }, recordFor(2)]);
     useEvtxStore.setState({ selectedRecordId: 1 });
     const { update } = show(pair());
 
@@ -679,7 +701,7 @@ describe("the chain of the selected event", () => {
   });
 
   it("marks none for a record no chain holds, and follows a selection that changes", () => {
-    seedStore([recordFor(1), recordFor(2), recordFor(9)]);
+    seedStore([recordFor(1), { ...recordFor(2), timestampEpoch: T0 + 6_000 }, recordFor(9)]);
     useEvtxStore.setState({ selectedRecordId: 9 });
     show(pair());
     expect(card()).not.toHaveAttribute("aria-current");

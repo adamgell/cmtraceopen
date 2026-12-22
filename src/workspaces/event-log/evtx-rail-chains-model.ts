@@ -50,6 +50,7 @@ import {
   unresolvedStepsNotice,
   whyStatement,
 } from "./evtx-correlation-copy";
+import { dockCenterMs } from "./evtx-correlation-dock-model";
 import { originsNaming } from "./evtx-correlation-origin-index";
 import {
   chainSequence,
@@ -58,6 +59,7 @@ import {
   entriesText,
   entryLabel,
   isPartialChain,
+  isProvenUnplaced,
   keyHeader,
   laneKeyOf,
   listedRows,
@@ -210,12 +212,20 @@ interface RailChainsInput {
  */
 export function selectedRecordRowId(
   record: EvtxRecord | null,
-  data: Pick<EvtxCorrelationData, "model" | "hasItems" | "origins">,
+  data: Pick<EvtxCorrelationData, "model" | "hasItems" | "origins" | "itemsById" | "unplaced">,
 ): string | null {
   if (record === null || data.model === null || !data.hasItems) return null;
   const naming = originsNaming(record, data.origins.values());
   if (naming.size !== 1) return null;
-  return strongestRowOf(data.model.rowsByMember, [...naming][0] as string)?.id ?? null;
+  const [id] = naming;
+  if (id === undefined) return null;
+  const item = data.itemsById.get(id);
+  if (record.timestampEpoch === null) {
+    if (item !== undefined || !isProvenUnplaced(id, data.unplaced)) return null;
+  } else if (item?.timestampMs !== dockCenterMs(record)) {
+    return null;
+  }
+  return strongestRowOf(data.model.rowsByMember, id)?.id ?? null;
 }
 
 function isLinking(strength: CorrelationChainStrength): boolean {

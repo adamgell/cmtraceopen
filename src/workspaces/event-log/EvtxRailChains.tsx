@@ -18,7 +18,7 @@
  *   when exactly one entry names the record.
  * - A tab left and come back to starts closed and at the top: nothing here is kept across a switch.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { Button, Link, tokens } from "@fluentui/react-components";
 import { ArrowRight12Regular } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -84,16 +84,16 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
     () => selectedRecordRowId(record, data),
     // The displayed snapshot includes placed and unplaced origins.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [record, data.model, data.hasItems, data.origins],
+    [record, data.model, data.hasItems, data.origins, data.itemsById, data.unplaced],
   );
   const model = useMemo(
     () => buildRailChains({ data, timeZoneMode, unreadSources, selectedRowId, nearby }),
     [data, timeZoneMode, unreadSources, selectedRowId, nearby],
   );
 
-  // Why Show in table did not filter the table, for the row it was pressed on. A new model drops it.
+  // Show in table failures belong only to the displayed session and model.
   const [failure, setFailure] = useState<{ id: string; text: string } | null>(null);
-  useEffect(() => setFailure(null), [data.model]);
+  useLayoutEffect(() => setFailure(null), [data.model, data.builtFor, data.updating]);
   const [nearbyOpen, setNearbyOpen] = useState(false);
 
   const showInTable = (row: RailCardRow) => {
