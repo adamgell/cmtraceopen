@@ -20,6 +20,12 @@ import {
   type EvtxColumnId,
 } from "./evtx-columns";
 import { compareEventTimes, eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
+import {
+  parseFieldQuery,
+  type EvtxFieldQuery,
+  type EvtxQueryError,
+  type EvtxQueryField,
+} from "./evtx-query-grammar";
 
 export type EvtxSortField = "time" | "eventId" | "level" | "provider" | "channel";
 export type EvtxSortDirection = "asc" | "desc";
@@ -125,14 +131,18 @@ export function sortRecords(
   });
 }
 
-/** The six quick-filter grammars supported by the event viewer. */
+/**
+ * The quick-filter grammars supported by the event viewer. `fieldQuery` is the field-scoped search
+ * grammar (`evtx-query-grammar.ts`), the same one the search box speaks.
+ */
 export type EvtxQuickFilterMode =
   | "oneString"
   | "multipleWords"
   | "multipleStrings"
   | "allWords"
   | "allStrings"
-  | "eventIds";
+  | "eventIds"
+  | "fieldQuery";
 
 /** Which rendered event columns a quick filter searches. */
 export type EvtxQuickFilterScope = "allColumns" | "visibleColumns";
@@ -147,6 +157,7 @@ export const EVTX_QUICK_FILTER_MODES: readonly EvtxQuickFilterMode[] = [
   "allWords",
   "allStrings",
   "eventIds",
+  "fieldQuery",
 ];
 export const EVTX_QUICK_FILTER_SCOPES: readonly EvtxQuickFilterScope[] = [
   "allColumns",
@@ -273,7 +284,9 @@ export function parseEventIdSelectors(raw: string): EvtxEventIdSelectorParseResu
   }
   return { selectors, invalid };
 }
-function eventIdMatchesSelectors(eventId: number, parsed: EvtxEventIdSelectorParseResult): boolean {
+function eventIdMatchesSelectors(record: EvtxFilterRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
+  if (record.originKind === "log") return false;
+  const { eventId } = record;
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"
       ? selector.id === eventId
@@ -294,6 +307,7 @@ export interface VisibleRecordsInput<T extends EvtxFilterRecord = EvtxRecord> {
   selectedChannels: Set<string>;
   filterLevels: Set<EvtxLevel>;
   filterEventIds: string;
+  /** The applied search, read as a field query (`compileFieldQuery`): the last text that parsed. */
   filterSearch: string;
   quickFilter?: EvtxQuickFilter;
   /** The ordered column ids currently shown by the grid. */
@@ -342,6 +356,192 @@ function searchableValues(
   return values.map((value) => normalizeText(value, caseSensitive)).filter(Boolean);
 }
 
+/** The fields whose term is a substring of one record property. */
+type EvtxQueryTextField = Exclude<EvtxQueryField, "id" | "level">;
+
+function queryFieldText(record: EvtxFilterRecord, field: EvtxQueryTextField): string {
+  switch (field) {
+    case "provider":
+      return record.provider;
+    case "channel":
+      return record.channel;
+    case "computer":
+      return record.computer ?? "";
+    case "source":
+      // The label the backend gives the record: an EVTX file's path, an archive member's
+      // "<archive>::<member>" label (text members too), or "Live" / "Remote: <machine>". For a
+      // text-log line that is the file it came from, the analysis session's origin.file, never
+      // the code file a CCM line names. The grid filters these records only; the text logs
+      // correlated from the Log workspace are not grid records.
+      return record.sourceLabel ?? "";
+  }
+}
+
+export function literalSearchPattern(value: string, caseSensitive: boolean, global = false): RegExp {
+  const literal = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(literal, `${global ? "g" : ""}${caseSensitive ? "" : "i"}`);
+}
+
+type EvtxCompiledTerm = { negated: boolean } & (
+  | { kind: "text"; pattern: RegExp }
+  | { kind: "id"; selectors: EvtxEventIdSelectorParseResult }
+  | { kind: "level"; levels: ReadonlySet<EvtxLevel> }
+  | { kind: "textField"; field: EvtxQueryTextField; pattern: RegExp }
+  | { kind: "data"; name: string; pattern: RegExp }
+);
+
+/** A field query ready to test records with: every clause must match, any one term in a clause. */
+export interface EvtxCompiledFieldQuery {
+  clauses: EvtxCompiledTerm[][];
+}
+
+export type EvtxFieldQueryResult =
+  | { ok: true; query: EvtxCompiledFieldQuery; parsed: EvtxFieldQuery }
+  | { ok: false; error: EvtxQueryError };
+
+/** Each level by name, case-insensitively, and "info", the label the filter row's toggle shows. */
+function levelForQueryName(name: string): EvtxLevel | undefined {
+  const lower = name.toLowerCase();
+  if (lower === "info") return "Information";
+  return EVTX_LEVELS.find((level) => level.toLowerCase() === lower);
+}
+
+/**
+ * Gives each term of a field query its meaning and checks its value.
+ *
+ * - `id:` reads its value with the Event ID grammar (`parseEventIdSelectors`): a comma list of IDs
+ *   and inclusive ranges, matched exactly, as the Event IDs quick-filter mode does.
+ * - `level:` takes a comma list of level names, mapped through `EVTX_LEVELS`.
+ * - `provider:`, `channel:`, `computer:`, `source:` (the record's source label) and
+ *   `data.<Name>:` (the record's EventData field of that name) match a case-insensitive
+ *   substring. `caseSensitive` does not apply to them, and neither does a quick filter's scope.
+ * - Free text is a substring too, case-sensitive only when `caseSensitive`; which values it
+ *   searches is the caller's (`matchesFieldQuery`).
+ *
+ * The first malformed term fails the whole query: an invalid query never filters on what is left.
+ */
+export function compileFieldQuery(text: string, caseSensitive: boolean): EvtxFieldQueryResult {
+  const parsed = parseFieldQuery(text);
+  if (!parsed.ok) return parsed;
+  const clauses: EvtxCompiledTerm[][] = [];
+  for (const clause of parsed.query.clauses) {
+    const compiled: EvtxCompiledTerm[] = [];
+    for (const term of clause) {
+      const { negated, value } = term;
+      if (term.kind === "text") {
+        compiled.push({ kind: "text", negated, pattern: literalSearchPattern(value, caseSensitive) });
+      } else if (term.kind === "data") {
+        compiled.push({
+          kind: "data",
+          negated,
+          name: term.name.toLowerCase(),
+          pattern: literalSearchPattern(value, false),
+        });
+      } else if (term.field === "id") {
+        const selectors = parseEventIdSelectors(value);
+        if (selectors.invalid || selectors.selectors.length === 0) {
+          return {
+            ok: false,
+            error: {
+              position: term.valuePosition,
+              message: `id: takes Event IDs and ranges from 0 to ${MAX_EVENT_ID}, as in id:4624,4625 or id:4624-4634, not "${value}".`,
+            },
+          };
+        }
+        compiled.push({ kind: "id", negated, selectors });
+      } else if (term.field === "level") {
+        const levels = new Set<EvtxLevel>();
+        let offset = 0;
+        for (const entry of value.split(",")) {
+          const name = entry.trim();
+          const entryPosition = term.valuePosition + offset + (entry.length - entry.trimStart().length);
+          offset += entry.length + 1;
+          if (!name) continue;
+          const level = levelForQueryName(name);
+          if (!level) {
+            return {
+              ok: false,
+              error: {
+                position: entryPosition,
+                message: `level: takes critical, error, warning, info, information or verbose, not "${name}".`,
+              },
+            };
+          }
+          levels.add(level);
+        }
+        if (levels.size === 0) {
+          return { ok: false, error: { position: term.position, message: "level: needs a value." } };
+        }
+        compiled.push({ kind: "level", negated, levels });
+      } else {
+        compiled.push({
+          kind: "textField",
+          negated,
+          field: term.field,
+          pattern: literalSearchPattern(value, false),
+        });
+      }
+    }
+    clauses.push(compiled);
+  }
+  return { ok: true, query: { clauses }, parsed: parsed.query };
+}
+
+/** The first problem in a field query for the operator to read, or null when there is none. */
+export function fieldQueryError(text: string): EvtxQueryError | null {
+  if (!text.trim()) return null;
+  const result = compileFieldQuery(text, false);
+  return result.ok ? null : result.error;
+}
+
+/**
+ * Whether a quick filter can be applied as edited: every mode but a field query that does not
+ * parse. The Event IDs mode keeps its own rule for an invalid list (`recordMatchesVisibleFilter`).
+ */
+export function quickFilterApplies(filter: EvtxQuickFilter): boolean {
+  return filter.mode !== "fieldQuery" || fieldQueryError(filter.query) === null;
+}
+
+function termMatches(
+  record: EvtxFilterRecord,
+  term: EvtxCompiledTerm,
+  matchesText: (pattern: RegExp) => boolean
+): boolean {
+  switch (term.kind) {
+    case "text":
+      return matchesText(term.pattern);
+    case "id":
+      return eventIdMatchesSelectors(record, term.selectors);
+    case "level":
+      return term.levels.has(record.level);
+    case "textField":
+      return term.pattern.test(queryFieldText(record, term.field));
+    case "data":
+      // A record without the field does not match, so a negated term keeps it.
+      return (record.eventData ?? []).some(
+        (field) => field.name?.toLowerCase() === term.name && term.pattern.test(field.value)
+      );
+  }
+}
+
+/** Tests a record against a compiled field query; `matchesText` decides what free text searches. */
+function matchesFieldQuery(
+  record: EvtxFilterRecord,
+  query: EvtxCompiledFieldQuery,
+  matchesText: (pattern: RegExp) => boolean
+): boolean {
+  return query.clauses.every((clause) =>
+    clause.some((term) => {
+      const matched = termMatches(record, term, matchesText);
+      return term.negated ? !matched : matched;
+    })
+  );
+}
+
+function searchBoxText(record: EvtxFilterRecord): (pattern: RegExp) => boolean {
+  return (pattern) => pattern.test(record.message ?? "") || pattern.test(record.provider);
+}
+
 /** True when a record's quick-filter grammar matches at least one searched value. */
 export function matchesQuickFilter(
   record: EvtxFilterRecord,
@@ -349,16 +549,36 @@ export function matchesQuickFilter(
   visibleColumns?: readonly EvtxColumnId[],
   timeZoneMode: EvtxTimeZoneMode = "local",
   parsedEventIdSelectors?: EvtxEventIdSelectorParseResult,
-  discoveredColumns?: readonly EvtxColumnId[]
+  discoveredColumns?: readonly EvtxColumnId[],
+  compiledFieldQuery?: EvtxFieldQueryResult
 ): boolean {
   const query = quickFilter.query.trim();
   if (!query) return false;
 
   if (quickFilter.mode === "eventIds") {
     return eventIdMatchesSelectors(
-      record.eventId,
+      record,
       parsedEventIdSelectors ?? parseEventIdSelectors(query)
     );
+  }
+
+  if (quickFilter.mode === "fieldQuery") {
+    const compiled = compiledFieldQuery ?? compileFieldQuery(query, quickFilter.caseSensitive);
+    if (!compiled.ok) return false;
+    // Free text searches what the other text modes search: the scoped columns, plus EventData
+    // for all columns. A field term names its field, so the scope does not apply to it.
+    let values: string[] | undefined;
+    return matchesFieldQuery(record, compiled.query, (pattern) => {
+      values ??= searchableValues(
+        record,
+        quickFilter.scope,
+        visibleColumns,
+        true, // Preserve the original text. The compiled pattern carries the Case setting.
+        timeZoneMode,
+        discoveredColumns
+      );
+      return values.some((value) => pattern.test(value));
+    });
   }
 
   const values = searchableValues(
@@ -414,6 +634,10 @@ export function recordMatchesVisibleFilter(
     eventIdSelectors?: EvtxEventIdSelectorParseResult;
     quickEventIdSelectors?: EvtxEventIdSelectorParseResult;
     quickFilterColumns?: readonly EvtxColumnId[];
+    /** `filterSearch` compiled once by selectVisibleRecords for the whole pass. */
+    searchQuery?: EvtxFieldQueryResult;
+    /** A `fieldQuery` quick filter compiled once by selectVisibleRecords for the whole pass. */
+    quickFieldQuery?: EvtxFieldQueryResult;
     timeWindow?: EvtxTimeWindow;
     timeZoneMode?: EvtxTimeZoneMode;
     nowEpoch?: number;
@@ -428,19 +652,19 @@ export function recordMatchesVisibleFilter(
   }
   if (!input.filterLevels.has(record.level)) return false;
   if (input.eventIdSelectors) {
-    if (!eventIdMatchesSelectors(record.eventId, input.eventIdSelectors)) return false;
+    if (!eventIdMatchesSelectors(record, input.eventIdSelectors)) return false;
   } else if (
     input.filterEventIds.trim() &&
-    !eventIdMatchesSelectors(record.eventId, parseEventIdSelectors(input.filterEventIds))
+    !eventIdMatchesSelectors(record, parseEventIdSelectors(input.filterEventIds))
   ) {
     return false;
   }
-  const search = input.filterSearch.trim().toLocaleLowerCase();
-  if (
-    search &&
-    !(record.message ?? "").toLocaleLowerCase().includes(search) &&
-    !record.provider.toLocaleLowerCase().includes(search)
-  ) {
+  const search =
+    input.searchQuery ??
+    (input.filterSearch.trim() ? compileFieldQuery(input.filterSearch, false) : undefined);
+  // A search that does not parse is not applied at all (spec 8.3), never in part. The store keeps
+  // the last search that parsed as `filterSearch`, so one only reaches here from outside the store.
+  if (search?.ok && !matchesFieldQuery(record, search.query, searchBoxText(record))) {
     return false;
   }
   const quickFilter = input.quickFilter;
@@ -454,13 +678,21 @@ export function recordMatchesVisibleFilter(
   ) {
     return quickFilter.action === "hide";
   }
+  const quickFieldQuery =
+    quickFilter.mode === "fieldQuery"
+      ? input.quickFieldQuery ?? compileFieldQuery(quickFilter.query, quickFilter.caseSensitive)
+      : undefined;
+  // A field query that does not parse is not applied, whether it would show or hide (spec 8.3).
+  // The Event IDs mode above keeps its own rule.
+  if (quickFieldQuery && !quickFieldQuery.ok) return true;
   const matched = matchesQuickFilter(
     record,
     quickFilter,
     input.visibleColumns,
     input.timeZoneMode,
     input.quickEventIdSelectors,
-    input.quickFilterColumns
+    input.quickFilterColumns,
+    quickFieldQuery
   );
   return quickFilter.action === "hide" ? !matched : matched;
 }
@@ -493,6 +725,13 @@ export function selectVisibleRecords<T extends EvtxFilterRecord>(input: VisibleR
         ? parseEventIdSelectors(input.quickFilter.query)
         : undefined,
     quickFilterColumns,
+    searchQuery: input.filterSearch.trim()
+      ? compileFieldQuery(input.filterSearch, false)
+      : undefined,
+    quickFieldQuery:
+      input.quickFilter?.mode === "fieldQuery" && input.quickFilter.query.trim()
+        ? compileFieldQuery(input.quickFilter.query, input.quickFilter.caseSensitive)
+        : undefined,
   };
   return input.records.filter((record) => recordMatchesVisibleFilter(record, predicateInput));
 }

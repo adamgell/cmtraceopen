@@ -25,7 +25,7 @@ import {
   type EvtxFixedColumnId,
 } from "./evtx-columns";
 import { assertParseResultShape, formatCoverageGap, mergeCoverageGaps, unmatchedReadErrors } from "./evtx-coverage";
-import { isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
+import { compileFieldQuery, isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
 import {
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
@@ -684,17 +684,10 @@ export function channelStartGap(
  * includes the message column. Then an event can drop out of the view on text it never had.
  */
 export function messageTextCriterionActive(visibility: ComparisonVisibility): boolean {
-  if (visibility.filterSearch.trim() !== "") return true;
-  const quick = visibility.quickFilter;
-  if (!quick || quick.query.trim() === "" || quick.mode === "eventIds") return false;
-  return (
-    quick.scope === "allColumns" ||
-    visibility.visibleColumns === undefined ||
-    visibility.visibleColumns.includes("message")
-  );
+  return comparisonProjection(visibility).fields.includes("message");
 }
 
-type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "eventId" | "level">;
+type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "eventId" | "level"> | "sourceLabel";
 
 export interface ComparisonProjection {
   fields: ComparisonField[];
@@ -702,13 +695,36 @@ export interface ComparisonProjection {
   insertionPositions?: number[];
   allMapped: boolean;
   eventData: boolean;
+  eventDataNames?: string[];
 }
 
 /** Count fields always travel. Add only the values the active search can inspect. */
 export function comparisonProjection(visibility: ComparisonVisibility): ComparisonProjection {
+  const fields = new Set<ComparisonField>();
+  const names = new Set<string>();
+  // Inspect every branch, including exclusions. Only free text uses the caller's search scope.
+  const collectFields = (text: string, caseSensitive: boolean): boolean => {
+    if (!text.trim()) return false;
+    const compiled = compileFieldQuery(text, caseSensitive);
+    if (!compiled.ok) return false;
+    let freeText = false;
+    for (const clause of compiled.query.clauses) {
+      for (const term of clause) {
+        if (term.kind === "text") freeText = true;
+        else if (term.kind === "data") names.add(term.name);
+        else if (term.kind === "textField") {
+          if (term.field === "computer") fields.add("computer");
+          if (term.field === "source") fields.add("sourceLabel");
+        }
+      }
+    }
+    return freeText;
+  };
+  if (collectFields(visibility.filterSearch, false)) fields.add("message");
   const quick = visibility.quickFilter;
-  const textQuick =
-    quick && quick.query.trim() !== "" && quick.mode !== "eventIds" ? quick : undefined;
+  const textQuick = quick && quick.query.trim() && quick.mode !== "eventIds" &&
+    (quick.mode !== "fieldQuery" || collectFields(quick.query, quick.caseSensitive))
+    ? quick : undefined;
   const allMapped =
     textQuick !== undefined &&
     (textQuick.scope === "allColumns" || visibility.visibleColumns === undefined);
@@ -717,10 +733,8 @@ export function comparisonProjection(visibility: ComparisonVisibility): Comparis
       ? availableColumns([], MAX_INSERTION_STRING_COLUMNS).map((column) => column.id)
       : visibility.visibleColumns ?? []
     : [];
-  const fields = new Set<ComparisonField>();
   const mappedProperties = new Set<string>();
   const insertionPositions = new Set<number>();
-  if (messageTextCriterionActive(visibility)) fields.add("message");
   for (const column of columns) {
     if (column === "provider" || column === "channel" || column === "eventId" || column === "level") {
       continue;
@@ -740,6 +754,7 @@ export function comparisonProjection(visibility: ComparisonVisibility): Comparis
     ...(insertionPositions.size > 0 ? { insertionPositions: [...insertionPositions] } : {}),
     allMapped,
     eventData: textQuick?.scope === "allColumns",
+    ...(names.size ? { eventDataNames: [...names] } : {}),
   };
 }
 

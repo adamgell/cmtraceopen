@@ -356,6 +356,47 @@ describe("routing comparison batches", () => {
     quickFilter: DEFAULT_QUICK_FILTER,
   };
 
+  it.each(["search", "quick"] as const)("projects named fields outside visible columns for %s", (mode) => {
+    const query = "source:Live computer:HOST -data.User:blocked";
+    const projection = comparisonProjection({
+      ...sharedVisibility,
+      filterSearch: mode === "search" ? query : "",
+      quickFilter: { ...DEFAULT_QUICK_FILTER, mode: "fieldQuery", scope: "visibleColumns", query: mode === "quick" ? query : "" },
+      visibleColumns: ["provider"],
+    });
+    expect([...projection.fields].sort()).toEqual(["computer", "sourceLabel"]);
+    expect(projection).toMatchObject({ eventDataNames: ["user"], eventData: false, allMapped: false });
+  });
+
+  it("keeps sparse rows missing a negated field and excludes matching named values", () => {
+    const core = { timestampEpoch: ANCHOR, provider: "P", channel: "System", level: "Error" as const, eventId: 42 };
+    const blocked = { ...core, eventData: [{ name: "User", value: "blocked" }] };
+    const other = { ...core, eventData: [{ name: "Other", value: "blocked" }] };
+    expect(selectVisibleRecords({ ...sharedVisibility, filterSearch: "-data.user:blocked", records: [core, blocked, other] }))
+      .toEqual([core, other]);
+  });
+
+  it("matches mixed all-column and named data without treating unnamed values as named", () => {
+    const visibility = {
+      ...sharedVisibility,
+      quickFilter: { ...DEFAULT_QUICK_FILTER, mode: "fieldQuery" as const, scope: "allColumns" as const, query: "-data.User:blocked needle" },
+    };
+    const core = { timestampEpoch: ANCHOR, provider: "P", channel: "System", level: "Error" as const, eventId: 42 };
+    const unnamed = { value: "blocked needle" };
+    const allowed = { ...core, eventData: [unnamed, { name: "User", value: "allowed" }] };
+    const blocked = { ...core, eventData: [unnamed, { name: "User", value: "blocked" }] };
+    expect(selectVisibleRecords({ ...visibility, records: [allowed, blocked] })).toEqual([allowed]);
+    expect(comparisonProjection(visibility)).toMatchObject({ eventData: true, eventDataNames: ["user"], allMapped: true });
+  });
+
+  it("keeps a negated header-only OR query on the count projection", () => {
+    expect(comparisonProjection({
+      ...sharedVisibility,
+      filterSearch: "-provider:Noise OR id:42",
+      quickFilter: { ...DEFAULT_QUICK_FILTER, mode: "fieldQuery", query: "channel:System OR level:error" },
+    })).toStrictEqual({ fields: [], mappedProperties: [], allMapped: false, eventData: false });
+  });
+
   it("projects only valid visible insertion positions once alongside fixed and mapped fields", () => {
     expect(comparisonProjection({
       ...sharedVisibility,
