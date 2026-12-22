@@ -349,10 +349,13 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // Context, Ownership and Status are ordinary metadata. A broken GUID
             // could hide an enrollment, so it cannot support an empty result.
             let segment = child.split('\\').next().unwrap_or_default();
-            // Ignore stray brackets only to detect damage. A repaired name must
-            // never be counted as an enrollment or matched to a task.
+            let hex = |ch: char| ch.is_ascii_hexdigit();
             if segment.contains(['{', '}'])
-                || (segment.len() == 32 && segment.bytes().all(|b| b.is_ascii_hexdigit()))
+                // Count digits only to detect damage in compact or hyphenated
+                // keys. Never use a repaired name as an enrollment identity.
+                || (segment.starts_with(hex)
+                    && segment.ends_with(hex)
+                    && segment.bytes().filter(u8::is_ascii_hexdigit).count() == 32)
                 || (segment.contains(['[', ']']) && {
                     let stripped = segment.replace(['[', ']'], "");
                     unbraced_guid(&stripped).is_some()

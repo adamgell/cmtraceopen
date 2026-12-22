@@ -329,6 +329,10 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAaA\u{FF0D}1111-2222-3333-bBbBbBbBbBbB",
+        "aAaA\u{200b}aAaA-1111-2222-3333-bBbBbBbBbBbB",
+        "aAaAaAaA-11G11-2222-3333-bBbBbBbBbBbB",
+        "aAaA\u{200b}aAaA111122223333bBbBbBbBbBbB",
+        "aAaAaAaA11G1122223333bBbBbBbBbBbB",
     ] {
         std::fs::write(&export, format!("{root}\r\n[{ENROLLMENTS}\\{child}]\r\n")).unwrap();
         let malformed = analyze(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#);
@@ -340,6 +344,16 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
             .iter()
             .any(|d| d.id == "enrollment-missing-on-joined"));
     }
+
+    let damaged = entry.replace(
+        "{11111111-2222-3333-4444-555555555555}",
+        "1111\u{200b}1111-2222-3333-4444-555555555555",
+    );
+    std::fs::write(&export, format!("{root}\r\n{damaged}")).unwrap();
+    let unknown = analyze(matching_tasks);
+    assert_eq!(unknown.derived.mdm_enrolled, None);
+    assert_eq!(unknown.derived.confirmed_enrollment_count, None);
+    assert!(unknown.enrollment_evidence.is_none());
 
     std::fs::write(export, format!("{root}\r\n{entry}")).unwrap();
     let matched = analyze(matching_tasks);
@@ -486,6 +500,12 @@ fn enrollment_export_rejects_malformed_guid_headers_without_losing_empty_root() 
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB".to_string(),
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB".to_string(),
         DEVICE_ID.replacen('-', "\u{FF0D}", 1),
+        DEVICE_ID.replacen("4a1f", "4a\u{200b}1f", 1),
+        DEVICE_ID.replacen("9b3d", "9bG3d", 1),
+        DEVICE_ID
+            .replace('-', "")
+            .replacen("4a1f", "4a\u{200b}1f", 1),
+        DEVICE_ID.replace('-', "").replacen("9b3d", "9bG3d", 1),
         "{1234}".to_string(),
     ] {
         let key = format!(r"[{ENROLLMENTS}\{child}]");
