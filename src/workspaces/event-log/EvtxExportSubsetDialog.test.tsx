@@ -180,17 +180,18 @@ describe("EvtxExportSubsetDialog", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("sends the chosen folder and the lossless record ids, then shows each file with its count", async () => {
+  it("sends each unique captured observation with its lossless record id, then shows each file with its count", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(SUCCESS);
     const onFinished = vi.fn();
-    renderDialog(
-      [
-        record({ channel: "System", eventRecordId: 10 }),
-        record({ channel: "System", eventRecordId: Number.MAX_SAFE_INTEGER, eventRecordIdText: "9007199254740991" }),
-        record({ channel: "Application", eventRecordId: 3 }),
-      ],
-      { onFinished },
-    );
+    const first = record({ eventRecordId: 10, provider: "Provider-A", eventId: 0 });
+    const second = record({
+      eventRecordId: Number.MAX_SAFE_INTEGER,
+      eventRecordIdText: "9007199254740991",
+      provider: "Provider-B",
+      eventId: 42,
+      timestamp: "2026-08-09T12:00:00.1234567Z",
+    });
+    renderDialog([first, { ...first }, second, LIVE_RECORDS[2]], { onFinished });
     await chooseFolder("C:\\out");
     await act(async () => {
       fireEvent.click(exportButton());
@@ -203,14 +204,17 @@ describe("EvtxExportSubsetDialog", () => {
         {
           kind: "channel",
           path: "Application",
-          recordGroups: [{ computer: "HOST", channel: "Application", recordIds: ["3"] }],
+          recordGroups: [{ computer: "HOST", channel: "Application", records: [
+            { recordId: "3", provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z" },
+          ] }],
         },
         {
           kind: "channel",
           path: "System",
-          recordGroups: [
-            { computer: "HOST", channel: "System", recordIds: ["10", "9007199254740991"] },
-          ],
+          recordGroups: [{ computer: "HOST", channel: "System", records: [
+            { recordId: "10", provider: "Provider-A", eventId: 0, timestamp: "2026-08-09T12:00:00Z" },
+            { recordId: "9007199254740991", provider: "Provider-B", eventId: 42, timestamp: "2026-08-09T12:00:00.1234567Z" },
+          ] }],
         },
       ],
     });
@@ -266,25 +270,34 @@ describe("EvtxExportSubsetDialog", () => {
     );
   });
 
-  it("keeps an unverified export warning in the view bar after dismissal", async () => {
-    vi.mocked(invoke).mockResolvedValueOnce({ ...SUCCESS, files: [] });
-    const onFinished = vi.fn();
-    const { onClose } = renderDialog(LIVE_RECORDS, { onFinished });
-    await chooseFolder();
-    fireEvent.click(exportButton());
-    const warning = "The EVTX export could not be verified. Check the destination folder for unredacted files before retrying.";
-    expect(await screen.findByRole("alert")).toHaveTextContent(warning);
-    expect(exportButton()).not.toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(button("Cancel"));
-    expect(onClose).toHaveBeenCalledOnce();
-    expect(onFinished).toHaveBeenCalledWith(warning);
-  });
+  it.each(["malformed response", "transport rejection", "worker rejection"])(
+    "keeps an unverified export warning in the view bar after dismissal for a %s",
+    async (failure) => {
+      if (failure === "malformed response") {
+        vi.mocked(invoke).mockResolvedValueOnce({ ...SUCCESS, files: [] });
+      } else {
+        vi.mocked(invoke).mockRejectedValueOnce(
+          failure === "transport rejection" ? new Error("IPC connection lost") : "Export worker stopped unexpectedly",
+        );
+      }
+      const onFinished = vi.fn();
+      const { onClose } = renderDialog(LIVE_RECORDS, { onFinished });
+      await chooseFolder();
+      fireEvent.click(exportButton());
+      const warning = "The EVTX export could not be verified. Check the destination folder for unredacted files before retrying.";
+      expect(await screen.findByRole("alert")).toHaveTextContent(warning);
+      expect(exportButton()).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(button("Cancel"));
+      expect(onClose).toHaveBeenCalledOnce();
+      expect(onFinished).toHaveBeenCalledWith(warning);
+    },
+  );
 
   it("shows a refused request as an alert and lets the operator choose another folder and retry", async () => {
     vi.mocked(invoke)
-      .mockRejectedValueOnce(
-        "These files already exist in C:\\out and are never overwritten: System-subset.evtx.",
-      )
+      .mockRejectedValueOnce({
+        refused: "These files already exist in C:\\out and are never overwritten: System-subset.evtx.",
+      })
       .mockResolvedValueOnce({
         folder: "D:\\elsewhere",
         files: SUCCESS.files.map((file) => ({
@@ -292,13 +305,16 @@ describe("EvtxExportSubsetDialog", () => {
           outputPath: "D:\\elsewhere\\" + file.fileName,
         })),
       });
-    renderDialog();
+    const onFinished = vi.fn();
+    renderDialog(LIVE_RECORDS, { onFinished });
     await chooseFolder("C:\\out");
     await act(async () => {
       fireEvent.click(exportButton());
     });
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("never overwritten: System-subset.evtx");
+    expect(alert).not.toHaveTextContent("could not be verified");
+    expect(onFinished).not.toHaveBeenCalled();
     // Back to a state where the export can be retried, with the dialog still open.
     expect(exportButton()).not.toHaveAttribute("aria-disabled", "true");
 
@@ -454,7 +470,7 @@ describe("EvtxExportSubsetDialog", () => {
       sources: [{
         kind: "channel",
         path: "Application",
-        recordGroups: [{ computer: "HOST", channel: "Application", recordIds: ["3"] }],
+        recordGroups: [{ computer: "HOST", channel: "Application", records: [{ recordId: "3", provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z" }] }],
       }],
     });
     await screen.findByRole("list", { name: "Exported files" });
@@ -479,8 +495,8 @@ describe("EvtxExportSubsetDialog", () => {
         {
           path: "ForwardedEvents",
           recordGroups: [
-            { computer: "HOST-A", channel: "System", recordIds: ["100"] },
-            { computer: "HOST-B", channel: "System", recordIds: ["100"] },
+            { computer: "HOST-A", channel: "System", records: [{ recordId: "100", provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z" }] },
+            { computer: "HOST-B", channel: "System", records: [{ recordId: "100", provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z" }] },
           ],
         },
       ],
@@ -504,8 +520,8 @@ describe("EvtxExportSubsetDialog", () => {
         {
           path: "ForwardedEvents",
           recordGroups: [
-            { computer: "HOST-A", channel: "System", recordIds: ["100"] },
-            { computer: "HOST-A", channel: "Security", recordIds: ["100"] },
+            { computer: "HOST-A", channel: "System", records: [{ recordId: "100", provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z" }] },
+            { computer: "HOST-A", channel: "Security", records: [{ recordId: "100", provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z" }] },
           ],
         },
       ],

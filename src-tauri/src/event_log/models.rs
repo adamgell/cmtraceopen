@@ -199,6 +199,9 @@ pub struct EvtxRecord {
     /// True when the parser supplied the display placeholder for an absent System/Computer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub computer_missing: bool,
+    /// True when the provider or EventID was unavailable before display defaults were applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_descriptor_missing: bool,
     pub message: String,
     #[serde(default)]
     pub event_data: Vec<EvtxField>,

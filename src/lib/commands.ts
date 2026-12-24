@@ -126,8 +126,16 @@ export interface EvtxSubsetRecordGroup {
   computer: string;
   /** The events' own `System/Channel`. */
   channel: string;
-  /** `EventRecordID`s as decimal strings, so a large one is never rounded in transit. */
-  recordIds: string[];
+  /** The captured events to verify after the export. */
+  records: EvtxSubsetRecord[];
+}
+
+export interface EvtxSubsetRecord {
+  /** Decimal System/EventRecordID, preserved without numeric conversion. */
+  recordId: string;
+  provider: string;
+  eventId: number;
+  timestamp: string;
 }
 
 /** One source log and the events to keep from it. */
@@ -411,6 +419,10 @@ async function invokeCommand(
     response = await invoke<unknown>(commandName, args);
   } catch (error) {
     if (commandName === "build_timeline_cmd" && isFirewallTimelineError(error)) throw error;
+    if (commandName === "evtx_export_subset" && typeof error === "object" && error !== null && isPlainDataObject(error)) {
+      const refused = readOwnStringData(error, "refused");
+      if (refused !== null) throw new EvtxSubsetRefusedError(refused);
+    }
     throw normalizeCommandInvokeError(commandName, error);
   }
 
@@ -489,6 +501,7 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
     (value.eventChannel === undefined ||
       isNullableCommandString(value.eventChannel)) &&
     (value.computerMissing === undefined || typeof value.computerMissing === "boolean") &&
+    (value.eventDescriptorMissing === undefined || typeof value.eventDescriptorMissing === "boolean") &&
     (value.activityId === undefined ||
       value.activityId === null ||
       typeof value.activityId === "string") &&
@@ -908,10 +921,11 @@ function decodeTimelineBundle(
   return value;
 }
 
-export class InvalidCommandResponseError extends Error {}
+/** The native export refused the request before any file could be written. */
+export class EvtxSubsetRefusedError extends Error {}
 
 function invalidCommandResponse(commandName: string): never {
-  throw new InvalidCommandResponseError(`Command '${commandName}' returned an invalid response.`);
+  throw new Error(`Command '${commandName}' returned an invalid response.`);
 }
 
 type CommandFieldValidator = (value: unknown) => boolean;
@@ -1636,8 +1650,8 @@ function decodeEventLogSubsetResult(
 
 function requestedSubsetCount(source: EvtxSubsetSourceRequest): number {
   const identities = new Set<string>();
-  for (const { computer, channel, recordIds } of source.recordGroups) {
-    for (const raw of recordIds) {
+  for (const { computer, channel, records } of source.recordGroups) {
+    for (const { recordId: raw } of records) {
       // Mirror the native best-effort count for failed sources without rounding large IDs.
       const id = parseU64Text(raw);
       if (id === null || id === 0n) continue;

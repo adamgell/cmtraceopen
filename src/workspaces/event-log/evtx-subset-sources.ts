@@ -11,6 +11,7 @@
  */
 import type {
   EvtxSubsetFileResult,
+  EvtxSubsetRecord,
   EvtxSubsetResult,
   EvtxSubsetSourceRequest,
 } from "../../lib/commands";
@@ -32,6 +33,7 @@ export type EvtxSubsetSkipReason =
   | "idTooLarge"
   | "noComputer"
   | "noSourceChannel"
+  | "noEventDescriptor"
   | "ambiguousIdentity";
 
 const plural = (count: number, one: string, many = `${one}s`) => (count === 1 ? one : many);
@@ -54,6 +56,8 @@ export function describeSkippedRecords({ reason, records }: EvtxSubsetSkipped): 
       return `${n} ${plural(records, "event")} without a source computer`;
     case "noSourceChannel":
       return `${n} ${plural(records, "event")} without a source channel`;
+    case "noEventDescriptor":
+      return `${n} ${plural(records, "event")} missing a provider, event ID or timestamp`;
     case "ambiguousIdentity":
       return `${n} ${plural(records, "event")} with an ambiguous identity (Windows cannot distinguish different events with the same computer, channel and EventRecordID in this source)`;
     case "idTooLarge":
@@ -71,6 +75,7 @@ const SKIP_REASON_ORDER: readonly EvtxSubsetSkipReason[] = [
   "idTooLarge",
   "noComputer",
   "noSourceChannel",
+  "noEventDescriptor",
   "ambiguousIdentity",
 ];
 
@@ -251,18 +256,26 @@ export function planEvtxSubsetSources(
   const sources: EvtxSubsetSourcePlan[] = [...groups.values()]
     .map(({ kind, path, byOrigin }) => {
       const recordGroups = [...byOrigin.values()].map(({ computer, channel, ids }) => {
-        const recordIds: string[] = [];
-        for (const [id, candidate] of ids) {
-          if (candidate.ambiguous) skip("ambiguousIdentity", candidate.count);
-          else recordIds.push(id);
+        const records: EvtxSubsetRecord[] = [];
+        for (const [recordId, candidate] of ids) {
+          if (candidate.ambiguous) {
+            skip("ambiguousIdentity", candidate.count);
+            continue;
+          }
+          const { provider, eventId, timestamp, eventDescriptorMissing } = candidate.first;
+          if (eventDescriptorMissing || !provider.trim() || !timestamp.trim()) {
+            skip("noEventDescriptor", candidate.count);
+            continue;
+          }
+          records.push({ recordId, provider, eventId, timestamp });
         }
-        return { computer, channel, recordIds };
-      }).filter(({ recordIds }) => recordIds.length > 0);
+        return { computer, channel, records };
+      }).filter(({ records }) => records.length > 0);
       return {
         kind,
         path,
         recordGroups,
-        recordCount: recordGroups.reduce((sum, group) => sum + group.recordIds.length, 0),
+        recordCount: recordGroups.reduce((sum, group) => sum + group.records.length, 0),
       };
     })
     .filter(({ recordCount }) => recordCount > 0)

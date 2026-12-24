@@ -31,8 +31,8 @@
 //!   missing, and events that are present but were not requested, are reported separately. A bare
 //!   count would hide a file that holds the wrong events. When the verification cannot run, the
 //!   difference is `None` (unknown), never zero.
-//! - An event is identified by that same triple everywhere: the planner groups by it, the query
-//!   names it and the read-back compares by it (`EventOrigin`).
+//! - The query selects by computer, source channel and EventRecordID. Read-back also checks the
+//!   captured provider, EventID and timestamp because a changed log can reuse those query keys.
 
 use serde::{Deserialize, Serialize};
 
@@ -44,24 +44,25 @@ pub enum EvtxSubsetSourceKind {
     File,
 }
 
-/// The events of one source that share a computer and a source channel.
-///
-/// `EventRecordID` is only unique per log on the machine that wrote it. A log that collects events
-/// (ForwardedEvents) can hold the same ID from two machines, and from two logs of one machine, so
-/// an event is identified by its computer, its source channel and its ID together. The same
-/// identity decides how the planner groups, what the query names and how the file is read back.
+/// One observed event. Keep the decimal record ID lossless across IPC.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvtxSubsetRecord {
+    pub record_id: String,
+    pub provider: String,
+    pub event_id: u32,
+    pub timestamp: String,
+}
+
+/// Query keys can repeat across computers and channels, and can be reused after a log changes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvtxSubsetRecordGroup {
-    /// Missing names deserialize so the planner can report a failure for just this source.
     #[serde(default)]
     pub computer: Option<String>,
-    /// The events' own `System/Channel`, which may differ from the collector being exported.
     #[serde(default)]
     pub channel: Option<String>,
-    /// `EventRecordID`s as decimal strings, so a value outside JavaScript's safe-integer range is
-    /// never rounded on its way here. The frontend sends the lossless text field.
-    pub record_ids: Vec<String>,
+    pub records: Vec<EvtxSubsetRecord>,
 }
 
 /// One source log and the events to keep from it.
@@ -125,16 +126,22 @@ pub struct EvtxSubsetResult {
 #[cfg(not(target_os = "windows"))]
 const UNSUPPORTED_MESSAGE: &str = "EVTX subset export is only available on Windows.";
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EvtxSubsetError {
+    Refused(String),
+    Unverified,
+}
+
 #[tauri::command]
 pub async fn evtx_export_subset(
     folder: String,
     sources: Vec<EvtxSubsetSource>,
-) -> Result<EvtxSubsetResult, String> {
-    // EvtExportLog is synchronous and can take a long time on a large log, so it must not run on
-    // the async runtime's worker threads.
+) -> Result<EvtxSubsetResult, EvtxSubsetError> {
     tokio::task::spawn_blocking(move || export_subset(&folder, &sources))
         .await
-        .map_err(|error| format!("Task join error: {error}"))?
+        .map_err(|_| EvtxSubsetError::Unverified)?
+        .map_err(EvtxSubsetError::Refused)
 }
 
 #[cfg(target_os = "windows")]
@@ -266,31 +273,52 @@ mod engine {
         }
     }
 
-    /// The events of one origin, as ranges: the unit a query is built from and the unit the
-    /// written file is compared against.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct EventObservation {
+        pub(super) provider: String,
+        pub(super) event_id: u32,
+        pub(super) timestamp: String,
+    }
+
+    impl EventObservation {
+        fn new(provider: &str, event_id: u32, timestamp: &str) -> Option<Self> {
+            use cmtraceopen_parser::timestamp::{parse_rfc3339_with_leap, utc_string_with_leap};
+
+            if provider.trim().is_empty() {
+                return None;
+            }
+            // The shared parser truncates excess digits. Never discard meaningful precision here.
+            if timestamp.split_once('.').is_some_and(|(_, tail)| {
+                tail.bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .skip(9)
+                    .any(|d| d != b'0')
+            }) {
+                return None;
+            }
+            // Windows SystemTime may omit its UTC suffix.
+            let (instant, leap) = parse_rfc3339_with_leap(timestamp)
+                .or_else(|_| parse_rfc3339_with_leap(&format!("{timestamp}Z")))
+                .ok()?;
+            Some(Self {
+                provider: provider.to_owned(),
+                event_id,
+                timestamp: utc_string_with_leap(instant, leap),
+            })
+        }
+    }
+
+    /// Ranges keep the query compact. Each ID retains its own observation for verification.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(super) struct EventGroup {
         pub(super) origin: EventOrigin,
         pub(super) ranges: Vec<RecordIdRange>,
+        pub(super) observations: BTreeMap<u64, EventObservation>,
     }
 
     impl EventGroup {
         fn distinct_records(&self) -> u64 {
             distinct_record_count(&self.ranges)
-        }
-
-        fn contains_id(&self, id: u64) -> bool {
-            self.ranges
-                .binary_search_by(|range| {
-                    if id < range.start {
-                        std::cmp::Ordering::Greater
-                    } else if id > range.end {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .is_ok()
         }
     }
 
@@ -827,15 +855,19 @@ mod engine {
         if source.record_groups.is_empty() {
             return Err(format!("{}: no events were given", source.path));
         }
-        let mut merged: Vec<(EventOrigin, Vec<u64>)> = Vec::new();
+        let mut merged: Vec<(EventOrigin, BTreeMap<u64, EventObservation>)> = Vec::new();
         let mut indices = BTreeMap::new();
         for group in &source.record_groups {
             let origin = EventOrigin {
                 computer: clean_name(&source.path, "computer", group.computer.as_deref())?,
                 channel: clean_name(&source.path, "channel", group.channel.as_deref())?,
             };
-            let ids = parse_record_ids(&source.path, &group.record_ids)?;
-            // A missing term would also select hidden events with the same record ID.
+            let texts: Vec<_> = group
+                .records
+                .iter()
+                .map(|record| record.record_id.clone())
+                .collect();
+            let ids = parse_record_ids(&source.path, &texts)?;
             if origin.computer.is_none() || origin.channel.is_none() {
                 return Err(format!(
                     "{}: some events carry no computer or channel name and cannot be told apart \
@@ -844,16 +876,37 @@ mod engine {
                 ));
             }
             let index = *indices.entry(origin.clone()).or_insert_with(|| {
-                merged.push((origin, Vec::new()));
+                merged.push((origin, BTreeMap::new()));
                 merged.len() - 1
             });
-            merged[index].1.extend(ids);
+            let observations = &mut merged[index].1;
+            for (id, record) in ids.into_iter().zip(&group.records) {
+                let observation =
+                    EventObservation::new(&record.provider, record.event_id, &record.timestamp)
+                        .ok_or_else(|| {
+                            format!(
+                                "{}: EventRecordID {id} lacks a usable provider or timestamp",
+                                source.path
+                            )
+                        })?;
+                if observations
+                    .get(&id)
+                    .is_some_and(|previous| previous != &observation)
+                {
+                    return Err(format!(
+                        "{}: conflicting observations for EventRecordID {id} in the same computer and channel",
+                        source.path
+                    ));
+                }
+                observations.insert(id, observation);
+            }
         }
         let groups: Vec<EventGroup> = merged
             .into_iter()
-            .map(|(origin, ids)| EventGroup {
+            .map(|(origin, observations)| EventGroup {
                 origin,
-                ranges: coalesce_record_ids(&ids),
+                ranges: coalesce_record_ids(&observations.keys().copied().collect::<Vec<_>>()),
+                observations,
             })
             .collect();
         let requested = groups.iter().map(EventGroup::distinct_records).sum();
@@ -870,7 +923,8 @@ mod engine {
     fn best_effort_requested(source: &EvtxSubsetSource) -> u64 {
         let mut seen: HashSet<(Option<&str>, Option<&str>, u64)> = HashSet::new();
         for group in &source.record_groups {
-            for text in &group.record_ids {
+            for record in &group.records {
+                let text = &record.record_id;
                 if text.bytes().all(|byte| byte.is_ascii_digit()) {
                     if let Ok(id) = text.parse::<u64>() {
                         if id > 0 {
@@ -973,6 +1027,7 @@ mod engine {
     pub(super) struct ReadBackRecord {
         pub(super) id: u64,
         pub(super) origin: EventOrigin,
+        pub(super) observation: EventObservation,
     }
 
     /// The part that needs the Event Log service. Windows implements it; tests fake it.
@@ -1013,6 +1068,11 @@ mod engine {
                 computer: system.computer,
                 channel: system.channel,
             },
+            observation: EventObservation::new(
+                system.provider.as_deref()?,
+                system.event_id?,
+                system.time_created.as_deref()?,
+            )?,
         })
     }
 
@@ -1064,10 +1124,10 @@ mod engine {
         /// How many of each requested group's events are missing, in the order of the groups, so a
         /// group that came back empty can be told from one that came back short.
         pub(super) missing_by_group: Vec<u64>,
+        observation_mismatch: bool,
     }
 
-    /// Compares what the file holds with what was asked for, event by event (computer, source
-    /// channel and ID).
+    /// Compare each returned event with its captured observation under the same query key.
     ///
     /// A count alone cannot tell a short file from one that also holds events nobody asked for, and
     /// a file whose count matches can still hold different events. Both directions are reported on
@@ -1084,20 +1144,19 @@ mod engine {
             .collect();
         let mut present: Vec<HashSet<u64>> = vec![HashSet::new(); expected.len()];
         let mut unrequested: Vec<(&EventOrigin, u64)> = Vec::new();
+        let mut observation_mismatch = false;
         for record in actual {
-            match by_origin
-                .get(&record.origin)
-                .copied()
-                .filter(|&index| expected[index].contains_id(record.id))
-            {
-                // A second copy of an event is an event nobody asked for, too.
-                Some(index) => {
-                    if !present[index].insert(record.id) {
-                        unrequested.push((&record.origin, record.id));
+            if let Some(&index) = by_origin.get(&record.origin) {
+                if let Some(wanted) = expected[index].observations.get(&record.id) {
+                    if wanted != &record.observation {
+                        observation_mismatch = true;
+                    } else if present[index].insert(record.id) {
+                        continue;
                     }
                 }
-                None => unrequested.push((&record.origin, record.id)),
             }
+            // Wrong observation, unrelated event or a duplicate of a requested event.
+            unrequested.push((&record.origin, record.id));
         }
 
         let mut missing_count = 0u64;
@@ -1135,6 +1194,7 @@ mod engine {
                 sample: unrequested_sample,
             },
             missing_by_group,
+            observation_mismatch,
         }
     }
 
@@ -1185,6 +1245,12 @@ mod engine {
             }
             EvtxSubsetSourceKind::File => "the file may have changed since it was loaded",
         };
+        if comparison.observation_mismatch {
+            return format!(
+                "{} requested {noun} not in the file ({listed}). A record with the same computer, channel and record ID had a different provider, EventID or timestamp. The source may have changed since it was loaded.",
+                missing.count
+            );
+        }
         let mut warning = if missing.count < export.requested {
             format!(
                 "{} requested {noun} not in the file ({listed}); {cause}",
@@ -1428,8 +1494,21 @@ mod tests {
     use super::engine::*;
     use super::*;
 
-    fn ids(values: &[u64]) -> Vec<String> {
-        values.iter().map(u64::to_string).collect()
+    fn test_record(id: &str) -> EvtxSubsetRecord {
+        EvtxSubsetRecord {
+            record_id: id.into(),
+            provider: "Provider".into(),
+            event_id: 4624,
+            timestamp: "2026-08-09T12:00:00Z".into(),
+        }
+    }
+
+    fn test_observation() -> EventObservation {
+        EventObservation {
+            provider: "Provider".into(),
+            event_id: 4624,
+            timestamp: "2026-08-09T12:00:00Z".into(),
+        }
     }
 
     fn range(start: u64, end: u64) -> RecordIdRange {
@@ -1619,6 +1698,7 @@ mod tests {
     fn one(ranges: Vec<RecordIdRange>) -> Vec<EventGroup> {
         vec![EventGroup {
             origin: EventOrigin::default(),
+            observations: Default::default(),
             ranges,
         }]
     }
@@ -1626,6 +1706,7 @@ mod tests {
     fn on(computer: &str, ranges: Vec<RecordIdRange>) -> EventGroup {
         EventGroup {
             origin: origin(Some(computer), None),
+            observations: Default::default(),
             ranges,
         }
     }
@@ -1633,6 +1714,7 @@ mod tests {
     fn in_log(computer: &str, channel: &str, ranges: Vec<RecordIdRange>) -> EventGroup {
         EventGroup {
             origin: origin(Some(computer), Some(channel)),
+            observations: Default::default(),
             ranges,
         }
     }
@@ -1900,6 +1982,7 @@ mod tests {
         let single = |computer: Option<&str>, channel: &str| EventGroup {
             origin: origin(computer, Some(channel)),
             ranges: vec![range(1, 1)],
+            observations: Default::default(),
         };
         // A collector may also hold an event with this ID from a different channel.
         assert_eq!(
@@ -2206,7 +2289,10 @@ mod tests {
         EvtxSubsetRecordGroup {
             computer: computer.map(str::to_string),
             channel: channel.map(str::to_string),
-            record_ids: ids(record_ids),
+            records: record_ids
+                .iter()
+                .map(|id| test_record(&id.to_string()))
+                .collect(),
         }
     }
 
@@ -2406,10 +2492,10 @@ mod tests {
         let missing = sources_dir.path().join("Unplugged.evtx");
         let mut bad_id = channel("BadId", &[1]);
         bad_id.record_groups[0]
-            .record_ids
-            .push("not a number".into());
+            .records
+            .push(test_record("not a number"));
         let mut zero_id = channel("ZeroId", &[1]);
-        zero_id.record_groups[0].record_ids.push("0".into());
+        zero_id.record_groups[0].records.push(test_record("0"));
         let fragmented = channel(
             "Fragmented",
             &(0..=MAX_RANGES_PER_SOURCE as u64)
@@ -2678,7 +2764,7 @@ mod tests {
     fn a_failed_source_still_counts_the_events_of_each_log() {
         let out = tempfile::tempdir().unwrap();
         let mut bad = group_of(Some("HOST-B"), None, &[]);
-        bad.record_ids.push("not a number".into());
+        bad.records.push(test_record("not a number"));
         let plan = plan_subset_export(
             &folder_str(&out),
             &[channel_with(
@@ -2715,14 +2801,21 @@ mod tests {
     #[test]
     fn a_group_deserializes_from_the_shape_the_frontend_sends() {
         let group: EvtxSubsetRecordGroup = serde_json::from_str(
-            r#"{"computer":"HOST-A","channel":"System","recordIds":["1","2"]}"#,
+            r#"{"computer":"HOST-A","channel":"System","records":[{"recordId":"1","provider":"Provider","eventId":4624,"timestamp":"2026-08-09T12:00:00Z"},{"recordId":"2","provider":"Provider","eventId":4624,"timestamp":"2026-08-09T12:00:00Z"}]}"#,
         )
         .unwrap();
         assert_eq!(group.computer.as_deref(), Some("HOST-A"));
         assert_eq!(group.channel.as_deref(), Some("System"));
-        assert_eq!(group.record_ids, vec!["1", "2"]);
+        assert_eq!(
+            group
+                .records
+                .iter()
+                .map(|record| record.record_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "2"]
+        );
         let named_nothing: EvtxSubsetRecordGroup =
-            serde_json::from_str(r#"{"computer":null,"channel":null,"recordIds":["3"]}"#).unwrap();
+            serde_json::from_str(r#"{"computer":null,"channel":null,"records":[{"recordId":"3","provider":"Provider","eventId":4624,"timestamp":"2026-08-09T12:00:00Z"}]}"#).unwrap();
         assert_eq!(
             (named_nothing.computer, named_nothing.channel),
             (None, None)
@@ -2812,6 +2905,7 @@ mod tests {
         ids.iter()
             .map(|&id| ReadBackRecord {
                 id,
+                observation: test_observation(),
                 origin: origin(Some(computer), Some(channel)),
             })
             .collect()
@@ -3485,6 +3579,142 @@ mod tests {
         );
     }
 
+    // Adapt the existing positive XML record-ID fixture to the channel() helper's origin.
+    const OBSERVED_XML: &str = r#"<Event><System><Provider Name="Provider"/>
+        <TimeCreated SystemTime="2026-08-09T12:00:00Z"/><EventID>4624</EventID>
+        <EventRecordID>4242</EventRecordID><Channel>System</Channel>
+        <Computer>HOST</Computer></System></Event>"#;
+
+    #[test]
+    fn subset_observation_compares_instants_without_losing_precision_or_leap_seconds() {
+        for (captured, actual, difference) in [
+            (
+                "2026-08-09T14:00:00.1234567+02:00",
+                "2026-08-09T12:00:00.123456700Z",
+                0,
+            ),
+            ("2026-08-09T12:00:00Z", "2026-08-09T12:00:00.000", 0),
+            (
+                "2026-08-09T12:00:00.123456700Z",
+                "2026-08-09T12:00:00.123456701Z",
+                1,
+            ),
+            (
+                "1970-01-01T00:59:60.120+01:00",
+                "1969-12-31T23:59:60.12Z",
+                0,
+            ),
+            ("1969-12-31T23:59:60.120Z", "1969-12-31T23:59:59.120Z", 1),
+        ] {
+            let mut source = channel("System", &[4242]);
+            source.record_groups[0].records[0].timestamp = captured.into();
+            let xml = OBSERVED_XML.replace("2026-08-09T12:00:00Z", actual);
+            let file = exported_file(&[source], Ok(vec![read_back_record(&xml).unwrap()]));
+            assert_eq!(
+                file.missing.unwrap().count,
+                difference,
+                "{captured} vs {actual}"
+            );
+            assert_eq!(
+                file.unrequested.unwrap().count,
+                difference,
+                "{captured} vs {actual}"
+            );
+            assert_eq!(file.warnings.is_empty(), difference == 0);
+        }
+    }
+
+    #[test]
+    fn subset_observation_requires_both_provider_and_event_id() {
+        for xml in [
+            OBSERVED_XML.replace("\"Provider\"", "\"Microsoft-Windows-Kernel-General\""),
+            OBSERVED_XML.replace("4624", "12"),
+        ] {
+            let actual = read_back_record(&xml).unwrap();
+            let file = exported_file(&[channel("System", &[4242])], Ok(vec![actual]));
+            assert_eq!(file.missing.unwrap().count, 1, "{xml}");
+            assert_eq!(file.unrequested.unwrap().count, 1, "{xml}");
+            assert!(!file.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn subset_observation_merges_equivalent_duplicates_and_refuses_conflicts() {
+        let first = group(Some("HOST"), &[4242]);
+        let mut second = first.clone();
+        second.records[0].timestamp = "2026-08-09T14:00:00+02:00".into();
+        let mut source = channel_with("System", vec![first, second]);
+        let file = exported_file(std::slice::from_ref(&source), found(&[4242]));
+        assert_eq!(file.requested_records, 1);
+        assert!(file.warnings.is_empty());
+        source.record_groups[1].records[0].event_id = 12;
+        let out = tempfile::tempdir().unwrap();
+        let plan = plan_for(&out, &[source]);
+        assert!(failure(&plan, 0).error.contains("conflicting observations"));
+        let backend = FakeBackend::default();
+        run_plan(&plan, &backend);
+        assert!(backend.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn subset_observation_keeps_missing_or_invalid_evidence_unverified() {
+        let zero = OBSERVED_XML.replace("4624", "0");
+        assert_eq!(read_back_record(&zero).unwrap().observation.event_id, 0);
+        for field in [
+            "<EventID>0</EventID>",
+            r#"<Provider Name="Provider"/>"#,
+            r#"<TimeCreated SystemTime="2026-08-09T12:00:00Z"/>"#,
+        ] {
+            assert!(
+                read_back_record(&zero.replace(field, "")).is_none(),
+                "{field}"
+            );
+        }
+        for invalid in ["", "not a time", "2026-08-09T12:00:00.0000000001Z"] {
+            let xml = OBSERVED_XML.replace("2026-08-09T12:00:00Z", invalid);
+            assert!(read_back_record(&xml).is_none(), "{invalid}");
+            let mut source = channel("System", &[4242]);
+            source.record_groups[0].records[0].timestamp = invalid.into();
+            let out = tempfile::tempdir().unwrap();
+            assert!(ready(&plan_for(&out, &[source])).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_reused_record_id_cannot_verify_a_replacement_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Security.evtx");
+        fs::write(&path, b"evtx").unwrap();
+        let source: EvtxSubsetSource = serde_json::from_value(serde_json::json!({
+            "kind": "file", "path": path,
+            "recordGroups": [{
+                "computer": "TESTHOST-01", "channel": "Security",
+                "records": [{
+                    "recordId": "4242", "eventId": 4624,
+                    "provider": "Microsoft-Windows-Security-Auditing",
+                    "timestamp": "2026-08-09T12:00:00.000000000Z"
+                }]
+            }]
+        }))
+        .unwrap();
+        let replacement = read_back_record(
+            r#"<Event><System>
+            <Provider Name="Microsoft-Windows-Kernel-General" />
+            <EventID>12</EventID>
+            <TimeCreated SystemTime="2026-08-09T12:00:01.000000000Z" />
+            <EventRecordID>4242</EventRecordID>
+            <Channel>Security</Channel><Computer>TESTHOST-01</Computer>
+        </System></Event>"#,
+        )
+        .unwrap();
+        let file = exported_file(&[source], Ok(vec![replacement]));
+        assert_eq!(file.requested_records, 1);
+        assert_eq!(file.exported_records, Some(1));
+        assert_eq!(file.missing.unwrap().count, 1);
+        assert_eq!(file.unrequested.unwrap().count, 1);
+        assert!(!file.warnings.is_empty());
+    }
+
     #[test]
     fn a_missing_origin_cannot_replace_a_named_origin_during_read_back() {
         for origin in [
@@ -3494,7 +3724,11 @@ mod tests {
         ] {
             let file = exported_file(
                 &[channel("System", &[5])],
-                Ok(vec![ReadBackRecord { id: 5, origin }]),
+                Ok(vec![ReadBackRecord {
+                    id: 5,
+                    origin,
+                    observation: test_observation(),
+                }]),
             );
             assert_eq!(file.missing.unwrap().count, 1);
             assert_eq!(file.unrequested.unwrap().count, 1);
@@ -3530,7 +3764,7 @@ mod tests {
     fn read_back_requires_a_positive_xml_record_id() {
         let read = |field: &str| {
             read_back_record(&format!(
-                "<Event><System><EventID>4624</EventID>{field}<Channel>Security</Channel>\
+                "<Event><System><Provider Name=\"Provider\"/><TimeCreated SystemTime=\"2026-08-09T12:00:00Z\"/><EventID>4624</EventID>{field}<Channel>Security</Channel>\
                  <Computer>HOST-A</Computer></System></Event>"
             ))
         };
@@ -3540,6 +3774,7 @@ mod tests {
             read("<EventRecordID>4242</EventRecordID>"),
             Some(ReadBackRecord {
                 id: 4242,
+                observation: test_observation(),
                 origin: origin(Some("HOST-A"), Some("Security")),
             })
         );
@@ -3560,7 +3795,10 @@ mod tests {
 
     #[test]
     fn the_comparison_itself_orders_and_samples_deterministically() {
-        let groups = [in_log("HOST", "System", vec![range(1, 3)])];
+        let groups = [EventGroup {
+            observations: (1..=3).map(|id| (id, test_observation())).collect(),
+            ..in_log("HOST", "System", vec![range(1, 3)])
+        }];
         let actual = found(&[9, 2, 7]).unwrap();
         let comparison = compare_read_back(&groups, &actual);
         assert_eq!(comparison.exported, 3);
@@ -3680,7 +3918,7 @@ mod tests {
 /// what is missing when it does not.
 #[cfg(all(test, target_os = "windows"))]
 mod windows_lab_tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -3722,6 +3960,7 @@ mod windows_lab_tests {
         computer: String,
         channel: String,
         ids: Vec<u64>,
+        records: BTreeMap<u64, ReadBackRecord>,
     }
 
     /// Exports the last week of System to `probe.evtx` in `dir`, and reads it back.
@@ -3747,32 +3986,47 @@ mod windows_lab_tests {
             .iter()
             .find_map(|record| record.origin.channel.clone())
             .expect("the System events must carry a Channel for this test");
-        let ids: BTreeSet<u64> = records
-            .iter()
+        let records: BTreeMap<u64, ReadBackRecord> = records
+            .into_iter()
             .filter(|record| {
                 record.origin.computer.as_deref() == Some(computer.as_str())
                     && record.origin.channel.as_deref() == Some(channel.as_str())
             })
-            .map(|record| record.id)
+            .map(|record| (record.id, record))
             .collect();
         assert!(
-            ids.len() >= NEEDED_EVENTS,
+            records.len() >= NEEDED_EVENTS,
             "this test needs {NEEDED_EVENTS} System events from the last week, found {}",
-            ids.len()
+            records.len()
         );
         Probe {
             file: target,
             computer,
             channel,
-            ids: ids.into_iter().collect(),
+            ids: records.keys().copied().collect(),
+            records,
         }
     }
 
-    fn group(computer: &str, channel: &str, ids: &[u64]) -> EvtxSubsetRecordGroup {
-        EvtxSubsetRecordGroup {
-            computer: Some(computer.to_string()),
-            channel: Some(channel.to_string()),
-            record_ids: ids.iter().map(u64::to_string).collect(),
+    fn requested_record(record: &ReadBackRecord) -> EvtxSubsetRecord {
+        EvtxSubsetRecord {
+            record_id: record.id.to_string(),
+            provider: record.observation.provider.clone(),
+            event_id: record.observation.event_id,
+            timestamp: record.observation.timestamp.clone(),
+        }
+    }
+
+    impl Probe {
+        fn group(&self, ids: &[u64]) -> EvtxSubsetRecordGroup {
+            EvtxSubsetRecordGroup {
+                computer: Some(self.computer.clone()),
+                channel: Some(self.channel.clone()),
+                records: ids
+                    .iter()
+                    .map(|id| requested_record(&self.records[id]))
+                    .collect(),
+            }
         }
     }
 
@@ -3884,7 +4138,7 @@ mod windows_lab_tests {
         let request = source(
             EvtxSubsetSourceKind::Channel,
             "System",
-            vec![group(&probe.computer, &probe.channel, &wanted)],
+            vec![probe.group(&wanted)],
         );
         let query = query_of(out.path(), &request);
         assert!(!query.structured);
@@ -3912,7 +4166,7 @@ mod windows_lab_tests {
         let request = source(
             EvtxSubsetSourceKind::File,
             &probe.file.to_string_lossy(),
-            vec![group(&probe.computer, &probe.channel, &wanted)],
+            vec![probe.group(&wanted)],
         );
         let query = query_of(out.path(), &request);
         assert!(!query.structured);
@@ -3933,11 +4187,7 @@ mod windows_lab_tests {
             let probe = probe(work.path());
             let wanted = alternate(&probe.ids, 25);
             let (kind, path) = from_kind(kind, &probe);
-            let request = source(
-                kind,
-                &path,
-                vec![group(&probe.computer, &probe.channel, &wanted)],
-            );
+            let request = source(kind, &path, vec![probe.group(&wanted)]);
             let query = query_of(out.path(), &request);
             assert!(query.structured, "{kind:?}: {}", query.text);
             assert!(query.text.contains("Computer="), "{kind:?}: {}", query.text);
@@ -3957,11 +4207,7 @@ mod windows_lab_tests {
                 let probe = probe(work.path());
                 let wanted = alternate(&probe.ids, count);
                 let (kind, path) = from_kind(kind, &probe);
-                let request = source(
-                    kind,
-                    &path,
-                    vec![group(&probe.computer, &probe.channel, &wanted)],
-                );
+                let request = source(kind, &path, vec![probe.group(&wanted)]);
                 let query = query_of(out.path(), &request);
                 assert_eq!(
                     query.structured, structured,
@@ -3992,8 +4238,11 @@ mod windows_lab_tests {
                     kind,
                     &path,
                     vec![
-                        group(&probe.computer, &probe.channel, &real),
-                        group(fake, &probe.channel, &other),
+                        probe.group(&real),
+                        EvtxSubsetRecordGroup {
+                            computer: Some(fake.to_string()),
+                            ..probe.group(&other)
+                        },
                     ],
                 );
                 let file = run_one_source(out.path(), request);
@@ -4046,11 +4295,7 @@ mod windows_lab_tests {
             &[source(
                 EvtxSubsetSourceKind::Channel,
                 "System",
-                vec![group(
-                    &probe.computer,
-                    &probe.channel,
-                    &short_range(&probe.ids),
-                )],
+                vec![probe.group(&short_range(&probe.ids))],
             )],
         )
         .unwrap_err();
@@ -4114,7 +4359,11 @@ mod windows_lab_tests {
         let request = source(
             EvtxSubsetSourceKind::Channel,
             "ForwardedEvents",
-            vec![group(&computer, &channel, &[chosen.id])],
+            vec![EvtxSubsetRecordGroup {
+                computer: Some(computer),
+                channel: Some(channel),
+                records: vec![requested_record(chosen)],
+            }],
         );
         let query = query_of(out.path(), &request);
         assert!(query.text.contains("Channel="), "{}", query.text);
@@ -4139,8 +4388,7 @@ mod windows_lab_tests {
             query.text
         );
         for record in &held {
-            assert_eq!(record.id, chosen.id, "{record:?}");
-            assert_eq!(record.origin, chosen.origin, "{record:?}");
+            assert_eq!(record, chosen);
         }
     }
 

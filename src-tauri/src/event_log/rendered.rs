@@ -102,6 +102,7 @@ pub fn record_from_parts(
     maps: &MapRegistry,
     rendered_message: Option<&str>,
 ) -> EvtxRecord {
+    let event_descriptor_missing = system.provider.is_none() || system.event_id.is_none();
     let RecordHeader {
         provider,
         event_id,
@@ -169,6 +170,7 @@ pub fn record_from_parts(
         channel: channel.to_string(),
         event_channel: system.channel,
         computer_missing,
+        event_descriptor_missing,
         event_id,
         level,
         computer,
@@ -344,6 +346,24 @@ mod tests {
             assert_eq!(record.computer, "Unknown");
             let json = serde_json::to_value(&record).unwrap();
             assert_eq!(json["computerMissing"].as_bool().unwrap_or(false), missing);
+        }
+    }
+
+    #[test]
+    fn missing_event_fields_are_distinct_from_literal_display_defaults_on_the_wire() {
+        for (provider, provider_missing) in [("<Provider Name='Unknown'/>", false), ("", true)] {
+            for (event_id, event_id_missing) in [("<EventID>0</EventID>", false), ("", true)] {
+                let xml = FORWARDED
+                    .replace("<Provider Name='Provider'/>", provider)
+                    .replace("<EventID>7</EventID>", event_id);
+                let wire = serde_json::to_value(record_for(&xml, "ForwardedEvents")).unwrap();
+                assert_eq!(wire["provider"], "Unknown");
+                assert_eq!(wire["eventId"], 0);
+                assert_eq!(
+                    wire["eventDescriptorMissing"].as_bool().unwrap_or(false),
+                    provider_missing || event_id_missing
+                );
+            }
         }
     }
 

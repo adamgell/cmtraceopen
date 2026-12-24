@@ -29,6 +29,10 @@ const record = (partial: Partial<EvtxRecord> = {}): EvtxRecord => ({
   ...partial,
 });
 
+const subsetRecord = (recordId: string) => ({
+  recordId, provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z",
+});
+
 describe("eventRecordIdText", () => {
   it("prefers the lossless text over the number", () => {
     expect(
@@ -69,13 +73,13 @@ describe("planEvtxSubsetSources", () => {
       {
         kind: "channel",
         path: "Application",
-        recordGroups: [{ computer: "HOST", channel: "Application", recordIds: ["2"] }],
+        recordGroups: [{ computer: "HOST", channel: "Application", records: ["2"].map(subsetRecord) }],
         recordCount: 1,
       },
       {
         kind: "channel",
         path: "System",
-        recordGroups: [{ computer: "HOST", channel: "System", recordIds: ["5", "6"] }],
+        recordGroups: [{ computer: "HOST", channel: "System", records: ["5", "6"].map(subsetRecord) }],
         recordCount: 2,
       },
     ]);
@@ -91,7 +95,7 @@ describe("planEvtxSubsetSources", () => {
       record({ sourceLabel, eventRecordId: 9, eventRecordIdText: " " }),
       record({ sourceLabel, eventRecordId: 2 ** 60, eventRecordIdText: "00042" }),
     ]);
-    expect(plan.sources[0].recordGroups).toEqual([{ computer: "HOST", channel: "System", recordIds: ["42"] }]);
+    expect(plan.sources[0].recordGroups).toEqual([{ computer: "HOST", channel: "System", records: ["42"].map(subsetRecord) }]);
     expect(plan.skipped).toEqual([{ reason: "noRecordId", records: 3 }]);
   });
 
@@ -106,7 +110,7 @@ describe("planEvtxSubsetSources", () => {
         kind: "file",
         path,
         recordGroups: [
-          { computer: "HOST", channel: "System", recordIds: ["10", "9007199254740991"] },
+          { computer: "HOST", channel: "System", records: ["10", "9007199254740991"].map(subsetRecord) },
         ],
         recordCount: 2,
       },
@@ -123,7 +127,7 @@ describe("planEvtxSubsetSources", () => {
     // The largest id the query can match exactly is still sent; the two above it are listed.
     expect(plan.sources).toHaveLength(1);
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "HOST", channel: "System", recordIds: ["5", "9007199254740991"] },
+      { computer: "HOST", channel: "System", records: ["5", "9007199254740991"].map(subsetRecord) },
     ]);
     expect(plan.skipped).toEqual([{ reason: "idTooLarge", records: 2 }]);
     expect(plan.skipped.map(describeSkippedRecords)).toEqual([
@@ -143,7 +147,7 @@ describe("planEvtxSubsetSources", () => {
     expect(plan.sources).toHaveLength(1);
     expect(plan.sources[0].path).toBe("System");
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "HOST", channel: "System", recordIds: ["5", "6"] },
+      { computer: "HOST", channel: "System", records: ["5", "6"].map(subsetRecord) },
     ]);
   });
 
@@ -156,8 +160,8 @@ describe("planEvtxSubsetSources", () => {
     ]);
     expect(plan.sources).toHaveLength(1);
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "HOST-A", channel: "System", recordIds: ["100"] },
-      { computer: "HOST-B", channel: "System", recordIds: ["100"] },
+      { computer: "HOST-A", channel: "System", records: ["100"].map(subsetRecord) },
+      { computer: "HOST-B", channel: "System", records: ["100"].map(subsetRecord) },
     ]);
     // Two distinct events, not one: the dialog must not offer "1 event" for them.
     expect(plan.sources[0].recordCount).toBe(2);
@@ -168,7 +172,7 @@ describe("planEvtxSubsetSources", () => {
     const row = { sourceLabel, computer: "Unknown", eventChannel: "System", eventRecordId: 100, eventRecordIdText: "100" };
     const plan = planEvtxSubsetSources([record(row), record({ ...row, computerMissing: true })]);
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "Unknown", channel: "System", recordIds: ["100"] },
+      { computer: "Unknown", channel: "System", records: ["100"].map(subsetRecord) },
     ]);
     expect(plan.skipped).toEqual([{ reason: "noComputer", records: 1 }]);
   });
@@ -188,7 +192,7 @@ describe("planEvtxSubsetSources", () => {
     ]);
     expect(plan.sources).toHaveLength(1);
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "HOST-A", channel: "System", recordIds: ["100"] },
+      { computer: "HOST-A", channel: "System", records: ["100"].map(subsetRecord) },
     ]);
     expect(plan.exportableRecords).toBe(1);
     expect(plan.skippedRecords).toBe(5);
@@ -208,8 +212,8 @@ describe("planEvtxSubsetSources", () => {
     expect(plan.sources).toHaveLength(1);
     expect(plan.sources[0].path).toBe("ForwardedEvents");
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "HOST-A", channel: "System", recordIds: ["100"] },
-      { computer: "HOST-A", channel: "Security", recordIds: ["100"] },
+      { computer: "HOST-A", channel: "System", records: ["100"].map(subsetRecord) },
+      { computer: "HOST-A", channel: "Security", records: ["100"].map(subsetRecord) },
     ]);
     // Two distinct events, not one: the dialog must not offer "1 event" for them.
     expect(plan.sources[0].recordCount).toBe(2);
@@ -221,9 +225,29 @@ describe("planEvtxSubsetSources", () => {
       record({ channel: "ForwardedEvents", eventChannel: "System", computer: "HOST-A", eventRecordId: 100 }),
     ]);
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "HOST-A", channel: "System", recordIds: ["100"] },
+      { computer: "HOST-A", channel: "System", records: ["100"].map(subsetRecord) },
     ]);
     expect(plan.exportableRecords).toBe(1);
+  });
+
+  it.each(["Live", "C:\\logs\\Forwarded.evtx"])("excludes missing descriptors but keeps a genuine zero EventID in %s", (sourceLabel) => {
+    const row = (id: number) => ({ sourceLabel, eventRecordId: id, eventRecordIdText: String(id) });
+    const missing = { eventDescriptorMissing: true };
+    const plan = planEvtxSubsetSources([
+      record({ ...row(1), provider: "Unknown", eventId: 0 }),
+      record({ ...row(2), ...missing, eventId: 0 }),
+      record({ ...row(3), ...missing, provider: "Unknown" }),
+      record({ ...row(4), timestamp: "  " }),
+      record({ ...row(5), provider: "" }),
+    ]);
+    expect(plan.skipped).toEqual([{ reason: "noEventDescriptor", records: 4 }]);
+    expect(plan.skipped.map(describeSkippedRecords)).toEqual([
+      "4 events missing a provider, event ID or timestamp",
+    ]);
+    expect(plan.exportableRecords).toBe(1);
+    expect(plan.sources[0].recordGroups[0].records).toEqual([
+      { ...subsetRecord("1"), provider: "Unknown", eventId: 0 },
+    ]);
   });
 
   it("counts each incomplete row once and creates no source for it", () => {
@@ -280,9 +304,9 @@ describe("planEvtxSubsetSources", () => {
     expect(plan.exportableRecords).toBe(3);
     expect(plan.sources).toHaveLength(1);
     expect(plan.sources[0].recordGroups).toEqual([
-      { computer: "HOST", channel: "System", recordIds: ["6"] },
-      { computer: "HOST-A", channel: "System", recordIds: ["5"] },
-      { computer: "HOST", channel: "Security", recordIds: ["5"] },
+      { computer: "HOST", channel: "System", records: ["6"].map(subsetRecord) },
+      { computer: "HOST-A", channel: "System", records: ["5"].map(subsetRecord) },
+      { computer: "HOST", channel: "Security", records: ["5"].map(subsetRecord) },
     ]);
   });
 
@@ -304,7 +328,7 @@ describe("planEvtxSubsetSources", () => {
     expect(plan.exportableRecords).toBe(1);
     expect(plan.sources).toEqual([{
       kind: "file", path: first.sourceLabel, recordCount: 1,
-      recordGroups: [{ computer: "HOST", channel: "System", recordIds: ["100"] }],
+      recordGroups: [{ computer: "HOST", channel: "System", records: ["100"].map(subsetRecord) }],
     }]);
   });
 

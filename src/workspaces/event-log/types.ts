@@ -16,6 +16,8 @@ export interface EvtxRecord {
   eventChannel?: string | null;
   /** True when the parser supplied the display placeholder for a missing System/Computer. */
   computerMissing?: boolean;
+  /** True when a missing provider or event ID was replaced for display. */
+  eventDescriptorMissing?: boolean;
   eventId: number;
   level: EvtxLevel;
   computer: string;

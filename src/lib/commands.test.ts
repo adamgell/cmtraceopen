@@ -1339,11 +1339,14 @@ describe("event-log manifest commands", () => {
     error: null,
     warnings: [],
   };
+  const subsetRecord = (recordId: string) => ({
+    recordId, provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z",
+  });
   const subsetSources = [
     {
       kind: "channel" as const,
       path: "System",
-      recordGroups: [{ computer: "HOST-A", channel: "System", recordIds: ["5", "6"] }],
+      recordGroups: [{ computer: "HOST-A", channel: "System", records: ["5", "6"].map(subsetRecord) }],
     },
   ];
 
@@ -1359,9 +1362,9 @@ describe("event-log manifest commands", () => {
   });
 
   it("counts distinct subset identities across repeated groups and forwarded origins", async () => {
-    const group = { computer: "HOST-A", channel: "System", recordIds: ["5"] };
+    const group = { computer: "HOST-A", channel: "System", records: ["5"].map(subsetRecord) };
     const sources = [{ ...subsetSources[0], recordGroups: [
-      group, { ...group, recordIds: ["5", "05"] },
+      group, { ...group, records: ["5", "05"].map(subsetRecord) },
       { ...group, computer: "HOST-B" }, { ...group, channel: "Security" },
     ] }];
     const folder = "C:\\out";
@@ -1450,9 +1453,7 @@ describe("event-log manifest commands", () => {
   });
 
   it("passes a refused request's message through to the caller", async () => {
-    invokeMock.mockRejectedValueOnce(
-      "These files already exist in C:\\out and are never overwritten: System-subset.evtx.",
-    );
+    invokeMock.mockRejectedValueOnce({ refused: "These files already exist in C:\\out and are never overwritten: System-subset.evtx." });
     await expect(exportEventLogSubset("C:\\out", subsetSources)).rejects.toThrow(
       "never overwritten: System-subset.evtx",
     );

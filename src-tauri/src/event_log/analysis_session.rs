@@ -1822,6 +1822,7 @@ mod tests {
             channel: "Application".to_string(),
             event_channel: None,
             computer_missing: false,
+            event_descriptor_missing: false,
             event_id: 100,
             level: EvtxLevel::Information,
             computer: "TESTHOST".to_string(),

@@ -44,7 +44,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useModalOwnership } from "../../hooks/use-modal-ownership";
 import {
   exportEventLogSubset,
-  InvalidCommandResponseError,
+  EvtxSubsetRefusedError,
   type EvtxSubsetFileResult,
   type EvtxSubsetResult,
 } from "../../lib/commands";
@@ -166,12 +166,12 @@ export function EvtxExportSubsetDialog({
       setPhase("done");
       onFinished?.(summarizeEvtxSubsetResult(response, plan.skippedRecords));
     } catch (exportError) {
-      if (exportError instanceof InvalidCommandResponseError) {
+      if (exportError instanceof EvtxSubsetRefusedError) {
+        setError(exportError.message);
+      } else {
         const warning = "The EVTX export could not be verified. Check the destination folder for unredacted files before retrying.";
         setError(warning);
         onFinished?.(warning);
-      } else {
-        setError(errorMessage(exportError));
       }
       setPhase("ready");
     } finally {

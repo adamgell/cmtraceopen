@@ -580,12 +580,12 @@ describe("EVTX subset menu entry", () => {
     vi.mocked(open).mockReset().mockResolvedValue("C:\\out");
     vi.mocked(invoke).mockReset().mockImplementation(async (_command, args) => {
       const { sources } = args as {
-        sources: Array<{ path: string; recordGroups: Array<{ recordIds: string[] }> }>;
+        sources: import("../../lib/commands").EvtxSubsetSourceRequest[];
       };
       return {
         folder: "C:\\out",
         files: sources.map((source) => {
-          const events = source.recordGroups.reduce((sum, group) => sum + group.recordIds.length, 0);
+          const events = source.recordGroups.reduce((sum, group) => sum + group.records.length, 0);
           return {
           kind: "channel",
           sourcePath: source.path,
@@ -642,7 +642,7 @@ describe("EVTX subset menu entry", () => {
     vi.mocked(open).mockReset().mockResolvedValue("C:\\out");
     vi.mocked(invoke)
       .mockReset()
-      .mockRejectedValue("These files already exist in C:\\out and are never overwritten: System-subset.evtx.");
+      .mockRejectedValue({ refused: "These files already exist in C:\\out and are never overwritten: System-subset.evtx." });
     render(<EvtxViewBar nowEpoch={0} />);
     await openExportMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: /EVTX subset/ }));
