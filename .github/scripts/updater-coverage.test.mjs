@@ -11,7 +11,11 @@ const assets = names.flatMap(name => [{name, state: "uploaded"}, {name: `${name}
 const signatures = new Map(names.map(name => [`${name}.sig`, `signature-${name}`]));
 const build = (sig = signatures, publishedManifest = null) => buildUpdaterManifest({version, tagName, repository, signatures: sig, publishedManifest, pubDate: '2026-10-10T00:00:00Z'}).manifest;
 
-test('all six artifacts and six signature assets are required', () => {
+test('all eight artifacts and eight signature assets are required', () => {
+  assert.equal(names.length, 8);
+  for (const suffix of ['x64', 'arm64']) {
+    assert.ok(signatures.has(`CMTrace-Open_${version}_${suffix}.msi.sig`));
+  }
   assert.deepEqual(missingUpdaterAssets({version, tagName, assets}), []);
   for (const asset of assets) assert.deepEqual(missingUpdaterAssets({version, tagName, assets: assets.filter(a => a !== asset)}), [asset.name]);
 });
@@ -109,7 +113,7 @@ test('publisher finds a draft on later release pages and uses its fixed ID snaps
   const {result,calls,uploaded,manifest}=publishFixture('draft');
   assert.equal(result.status,0,result.stderr); assert.ok(uploaded);
   assert.equal(manifest.pub_date,'2026-10-10T00:00:00Z');
-  assert.equal(Object.keys(manifest.platforms).length,8);
+  assert.equal(Object.keys(manifest.platforms).length,10);
   assert.ok(calls.some(c=>c.includes('--paginate') && c.includes('--slurp')));
   assert.equal(calls.filter(c=>c.some(a=>a.endsWith('/releases/42'))).length,1);
 });

@@ -1,6 +1,7 @@
 import { access, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { WINDOWS_UPDATE_NOTE } from "./updater-manifest.mjs";
 
 export const NIGHTLY_UPDATER_ENDPOINT =
   "https://github.com/adamgell/cmtraceopen/releases/download/nightly/latest.json";
@@ -288,8 +289,10 @@ export async function buildNightlyManifest({
   assertNightlyVersion(displayVersion);
 
   const assets = {
-    "windows-x86_64": `${assetPrefix}_x64-setup.exe`,
-    "windows-aarch64": `${assetPrefix}_arm64-setup.exe`,
+    "windows-x86_64": `${assetPrefix}_x64.msi`,
+    "windows-aarch64": `${assetPrefix}_arm64.msi`,
+    "windows-x86_64-nsis": `${assetPrefix}_x64-setup.exe`,
+    "windows-aarch64-nsis": `${assetPrefix}_arm64-setup.exe`,
     "darwin-aarch64": `${assetPrefix}_macOS-arm64.app.tar.gz`,
   };
 
@@ -298,7 +301,7 @@ export async function buildNightlyManifest({
     const artifactPath = await findFileByBasename(assetsDir, fileName);
     const signaturePath = `${artifactPath}.sig`;
     await access(artifactPath);
-    const signature = await readTrimmed(signaturePath);
+    const signature = requireValue(`Updater signature for ${fileName}`, await readTrimmed(signaturePath));
 
     platforms[target] = {
       signature,
@@ -311,6 +314,8 @@ export async function buildNightlyManifest({
     version: displayVersion,
     notes: [
       `CMTrace Open nightly ${buildId}`,
+      "",
+      WINDOWS_UPDATE_NOTE,
       "",
       `Workflow run: ${runUrl}`,
     ].join("\n"),

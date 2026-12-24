@@ -27,7 +27,7 @@ test('NSIS payload signing occurs during bundling after credential-free compilat
   const ordered = [compile, bundle, step('Save full edition binary'),
     step('Build lite edition (standalone EXE)'), step('Sign release EXEs'),
     step('Verify NSIS bundled application signature'),
-    step('Generate updater signature for NSIS installer')].map(block => steps.indexOf(block));
+    step('Generate updater signatures for Windows installers')].map(block => steps.indexOf(block));
   assert.deepEqual(ordered, [...ordered].sort((a, b) => a - b));
 });
 

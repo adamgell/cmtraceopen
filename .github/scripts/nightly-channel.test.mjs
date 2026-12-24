@@ -231,6 +231,8 @@ describe("nightly channel workflow helpers", () => {
     try {
       const assetPrefix = "CMTrace-Open_Nightly_20260514_42_abc123def456";
       const files = [
+        `${assetPrefix}_x64.msi`,
+        `${assetPrefix}_arm64.msi`,
         `${assetPrefix}_x64-setup.exe`,
         `${assetPrefix}_arm64-setup.exe`,
         `${assetPrefix}_macOS-arm64.app.tar.gz`,
@@ -244,28 +246,41 @@ describe("nightly channel workflow helpers", () => {
         await writeFile(path.join(artifactDir, `${file}.sig`), `${file}-signature\n`);
       }
 
-      const manifestPath = await buildNightlyManifest({
+      const runUrl = "https://github.com/adamgell/cmtraceopen/actions/runs/42";
+      const build = () => buildNightlyManifest({
         assetsDir,
         assetPrefix,
         repository: "adamgell/cmtraceopen",
         tagName: "nightly",
         displayVersion: "1.3.2-nightly.20260514.42.gabc123def456",
         buildId: "20260514.42.abc123def456",
-        runUrl: "https://github.com/adamgell/cmtraceopen/actions/runs/42",
+        runUrl,
         pubDate: new Date("2026-05-14T07:00:00.000Z"),
       });
 
-      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      const msi = `${assetPrefix}_arm64.msi`;
+      const signaturePath = path.join(windowsDir, `${msi}.sig`);
+      await writeFile(signaturePath, "  \r\n");
+      await assert.rejects(build(), /signature.*arm64\.msi/i);
+      await writeFile(signaturePath, `${msi}-signature\n`);
+      const manifest = JSON.parse(await readFile(await build(), "utf8"));
 
       assert.equal(manifest.version, "1.3.2-nightly.20260514.42.gabc123def456");
-      assert.equal(
-        manifest.platforms["windows-x86_64"].url,
-        `https://github.com/adamgell/cmtraceopen/releases/download/nightly/${assetPrefix}_x64-setup.exe`
-      );
-      assert.equal(
-        manifest.platforms["windows-aarch64"].signature,
-        `${assetPrefix}_arm64-setup.exe-signature`
-      );
+      const lines = manifest.notes.split("\n");
+      assert.equal(lines[0], "CMTrace Open nightly 20260514.42.abc123def456");
+      assert.deepEqual(lines.filter(line => line.startsWith("Workflow run:")), [`Workflow run: ${runUrl}`]);
+      assert.match(manifest.notes, /Windows.*portable.*Scoop.*MSI/i);
+      assert.match(manifest.notes, /skip this update.*standalone EXE.*update through Scoop/i);
+      for (const [arch, suffix] of [["x86_64", "x64"], ["aarch64", "arm64"]]) {
+        for (const [bundle, ext] of [["", ".msi"], ["-nsis", "-setup.exe"]]) {
+          const name = `${assetPrefix}_${suffix}${ext}`;
+          assert.deepEqual(manifest.platforms[`windows-${arch}${bundle}`], {
+            url: `https://github.com/adamgell/cmtraceopen/releases/download/nightly/${name}`,
+            signature: `${name}-signature`,
+            version: manifest.version,
+          });
+        }
+      }
       assert.equal(
         manifest.platforms["darwin-aarch64"].url,
         `https://github.com/adamgell/cmtraceopen/releases/download/nightly/${assetPrefix}_macOS-arm64.app.tar.gz`

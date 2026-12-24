@@ -45,16 +45,24 @@ test("resolves every updater target when all signatures are present", () => {
   assert.deepEqual(missing, []);
   assert.deepEqual(Object.keys(manifest.platforms).sort(), [...ALL_KEYS].sort());
   assert.equal(manifest.version, TAG_NAME);
-  assert.equal(manifest.notes, `CMTrace Open ${TAG_NAME}`);
+  assert.equal(manifest.notes.split("\n")[0], `CMTrace Open ${TAG_NAME}`);
+  assert.match(manifest.notes, /Windows.*portable.*Scoop.*MSI/i);
+  assert.match(manifest.notes, /skip this update.*standalone EXE.*update through Scoop/i);
 });
 
 test("points each target at its own artifact under the release tag", () => {
   const { manifest } = build({ signatures: signaturesFor(ALL_KEYS) });
 
-  assert.equal(
-    manifest.platforms["windows-aarch64"].url,
-    `https://github.com/${REPOSITORY}/releases/download/${TAG_NAME}/CMTrace-Open_${VERSION}_arm64-setup.exe`,
-  );
+  for (const [arch, suffix] of [["x86_64", "x64"], ["aarch64", "arm64"]]) {
+    const base = `https://github.com/${REPOSITORY}/releases/download/${TAG_NAME}/CMTrace-Open_${VERSION}_${suffix}`;
+    const key = `windows-${arch}`;
+    assert.deepEqual(manifest.platforms[key], {
+      url: `${base}.msi`, signature: `sig-for-${key}`, version: TAG_NAME,
+    });
+    assert.deepEqual(manifest.platforms[`${key}-nsis`], {
+      url: `${base}-setup.exe`, signature: `sig-for-${key}-nsis`, version: TAG_NAME,
+    });
+  }
   assert.equal(
     manifest.platforms["linux-x86_64-rpm"].url,
     `https://github.com/${REPOSITORY}/releases/download/${TAG_NAME}/CMTrace.Open-${VERSION}-1.x86_64.rpm`,
@@ -182,7 +190,9 @@ test("target list matches the keys the updater expects", () => {
       "linux-x86_64-deb",
       "linux-x86_64-rpm",
       "windows-aarch64",
+      "windows-aarch64-nsis",
       "windows-x86_64",
+      "windows-x86_64-nsis",
     ],
   );
 });

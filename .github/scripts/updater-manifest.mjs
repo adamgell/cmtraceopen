@@ -3,11 +3,16 @@ import path from "node:path";
 
 // Every Tauri updater target this project ships, and the release artifact each
 // one points at. `darwin-aarch64` and `darwin-aarch64-app` intentionally share
-// an artifact: Tauri reads the first and the `{os}-{arch}-{bundle}` form is the
-// newer alias for the same download. Same story for the two AppImage keys.
+// an artifact, as do the two AppImage keys. Tauri tries the bundle-specific
+// key before the generic platform key.
 export const UPDATER_TARGETS = [
-  { key: "windows-x86_64", artifact: (v) => `CMTrace-Open_${v}_x64-setup.exe` },
-  { key: "windows-aarch64", artifact: (v) => `CMTrace-Open_${v}_arm64-setup.exe` },
+  // NSIS embeds its bundle type in the installed executable.
+  // Master Packager ships the unmarked Full and Lite executables, which
+  // request the generic key, as do standalone copies of those executables.
+  { key: "windows-x86_64", artifact: (v) => `CMTrace-Open_${v}_x64.msi` },
+  { key: "windows-aarch64", artifact: (v) => `CMTrace-Open_${v}_arm64.msi` },
+  { key: "windows-x86_64-nsis", artifact: (v) => `CMTrace-Open_${v}_x64-setup.exe` },
+  { key: "windows-aarch64-nsis", artifact: (v) => `CMTrace-Open_${v}_arm64-setup.exe` },
   { key: "darwin-aarch64", artifact: (v) => `CMTrace.Open_${v}_aarch64.app.tar.gz` },
   { key: "darwin-aarch64-app", artifact: (v) => `CMTrace.Open_${v}_aarch64.app.tar.gz` },
   { key: "linux-x86_64", artifact: (v) => `CMTrace.Open_${v}_amd64.AppImage` },
@@ -17,6 +22,9 @@ export const UPDATER_TARGETS = [
 ];
 
 export const MANIFEST_FILENAME = "latest.json";
+export const WINDOWS_UPDATE_NOTE =
+  "On Windows, updating a portable or Scoop copy from the app runs the MSI installer. " +
+  "To stay portable, skip this update and download the standalone EXE for your edition or update through Scoop.";
 
 function assetUrl(repository, tagName, fileName) {
   return `https://github.com/${repository}/releases/download/${tagName}/${encodeURIComponent(fileName)}`;
@@ -55,7 +63,7 @@ export function buildUpdaterManifest({
   return {
     manifest: {
       version: tagName,
-      notes: `CMTrace Open ${tagName}`,
+      notes: `CMTrace Open ${tagName}\n\n${WINDOWS_UPDATE_NOTE}`,
       // Preserved so a later publisher does not restamp the release date.
       pub_date: publishedManifest?.version === tagName ? publishedManifest.pub_date ?? pubDate : pubDate,
       platforms,
