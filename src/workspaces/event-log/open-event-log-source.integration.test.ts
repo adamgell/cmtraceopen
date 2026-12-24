@@ -616,17 +616,20 @@ describe("source-open integration", () => {
 
     const settled = useEvtxStore.getState();
     expect(settled.isLoading).toBe(false);
-    expect(settled.coverageGaps).toContain("Application: not read (live channel unavailable)");
+    expect(settled.coverageGaps).toContain("Application: query failed (live channel unavailable)");
     expect(settled.loadError).toBe(folderError.message);
   });
 
   it.each([
-    "succeeds",
-    "fails before the active refetch settles",
-    "fails after the active refetch settles",
+    ["succeeds", false],
+    ["succeeds", true],
+    ["fails before the active refetch settles", false],
+    ["fails before the active refetch settles", true],
+    ["fails after the active refetch settles", false],
+    ["fails after the active refetch settles", true],
   ] as const)(
-    "handles a queued live refresh when folder expansion %s",
-    async (outcome) => {
+    "handles a queued live refresh when folder expansion %s (refetch rejected: %s)",
+    async (outcome, rejectRefetch) => {
       const expansionFailsFirst = outcome === "fails before the active refetch settles";
       const completeStream = listeners.get("evtx-record-stream-complete");
       if (!completeStream) throw new Error("Missing live query completion listener");
@@ -687,14 +690,30 @@ describe("source-open integration", () => {
         expect(useEvtxStore.getState().loadError).toBe(expansionError.message);
       }
 
-      finishLiveQuery(requestId);
-      refetchReply.resolve(liveResult);
-      await refetch;
+      if (rejectRefetch) {
+        const settlements: ReturnType<typeof useEvtxStore.getState>[] = [];
+        const unsubscribe = useEvtxStore.subscribe((state, previous) => {
+          if (previous.isLoading && !state.isLoading) settlements.push(state);
+        });
+        refetchReply.reject(new Error("live channel unavailable"));
+        await refetch.finally(unsubscribe);
+        expect(settlements).toHaveLength(1);
+        const [state] = settlements;
+        expect(state.records).toHaveLength(0);
+        expect(state.loadedChannels.size).toBe(0);
+        expect(state.coverageGaps).toContain("Application: query failed (live channel unavailable)");
+      } else {
+        finishLiveQuery(requestId);
+        refetchReply.resolve(liveResult);
+        await refetch;
+      }
       if (!expansionFailsFirst) {
         const stateWhileExpanding = useEvtxStore.getState();
         expect(invoke).toHaveBeenCalledTimes(1);
-        expect(stateWhileExpanding.channels).toEqual(liveResult.channels);
-        expect(stateWhileExpanding.loadedChannels).toEqual(new Set(["Application"]));
+        if (!rejectRefetch) {
+          expect(stateWhileExpanding.channels).toEqual(liveResult.channels);
+          expect(stateWhileExpanding.loadedChannels).toEqual(new Set(["Application"]));
+        }
 
         if (outcome === "succeeds") expansion.resolve(newerManifest);
         else expansion.reject(expansionError);
@@ -978,7 +997,7 @@ describe("source-open integration", () => {
     const settled = useEvtxStore.getState();
     expect(settled.loadedChannels).toEqual(new Set(outcome === "success" ? ["System"] : []));
     if (outcome === "failure") {
-      expect(settled.coverageGaps).toContain("System: not read (deferred refresh failed)");
+      expect(settled.coverageGaps).toContain("System: query failed (deferred refresh failed)");
     }
     expect(settled.records.some((event) => event.channel === "Application")).toBe(false);
     expect(settled.loadError).toBe(expansionError.message);

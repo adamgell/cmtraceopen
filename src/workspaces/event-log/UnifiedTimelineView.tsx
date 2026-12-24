@@ -199,7 +199,7 @@ export interface UnifiedTimelineViewProps {
  */
 export function UnifiedTimelineView({
   status = null,
-  initialPage = null,
+  initialPage: incomingPage = null,
   loadPage,
   pending = false,
 }: UnifiedTimelineViewProps) {
@@ -236,6 +236,14 @@ export function UnifiedTimelineView({
   const [requestRevision, setRequestRevision] = useState(0);
   const sessionId = status?.sessionId ?? null;
   const sessionRevision = status?.revision ?? null;
+  const initialPage =
+    sessionId !== null &&
+    sessionRevision !== null &&
+    incomingPage !== null &&
+    incomingPage.sessionId === sessionId &&
+    incomingPage.revision === sessionRevision
+      ? incomingPage
+      : null;
 
   useEffect(() => {
     pageSessionGenerationRef.current += 1;
@@ -246,13 +254,7 @@ export function UnifiedTimelineView({
       automaticRetryRef.current = null;
     }
     const next: TimelinePageCache = new Map();
-    if (
-      sessionId !== null &&
-      sessionRevision !== null &&
-      initialPage !== null &&
-      initialPage.sessionId === sessionId &&
-      initialPage.revision === sessionRevision
-    ) {
+    if (initialPage !== null) {
       next.set(
         initialPage.offset,
         timelinePageCacheSegment(
@@ -498,11 +500,6 @@ export function UnifiedTimelineView({
     [initialPage],
   );
 
-  const counts = {
-    logs: status?.logItems ?? 0,
-    events: status?.eventItems ?? 0,
-    unplaced: status?.totalUnplaced ?? 0,
-  };
   const correlationEdges = previewTimeline.edges;
   const coverageGaps = previewTimeline.coverageGaps;
   const totalCorrelationEdges = initialPage?.totalEdges ?? status?.totalEdges ?? 0;
@@ -553,8 +550,12 @@ export function UnifiedTimelineView({
           flexShrink: 0,
         }}
       >
-        <span>{counts.logs.toLocaleString()} log lines</span>
-        <span>{counts.events.toLocaleString()} events</span>
+        {status !== null && (
+          <>
+            <span>{status.logItems.toLocaleString()} log lines</span>
+            <span>{status.eventItems.toLocaleString()} events</span>
+          </>
+        )}
         {/* Only shown when something was actually dropped; a "0 unplaced" badge would read as
             reassurance and invite no attention. */}
         {dropped && (

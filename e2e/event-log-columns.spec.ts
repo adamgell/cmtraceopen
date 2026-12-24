@@ -107,12 +107,27 @@ test("string columns survive narrower records, hiding and layout restoration", a
   await testInfo.attach("string-column-and-short-record", { body: await page.screenshot(), contentType: "image/png" });
 
   // Exercise the actual visible-column quick filter against the enabled string.
-  await page.getByRole("combobox", { name: "Quick filter column scope", exact: true }).click();
-  await page.getByText("Visible columns", { exact: true }).click();
-  await page.getByRole("textbox", { name: "Quick filter query", exact: true }).fill("gamma");
+  const moreFilters = page.getByRole("button", { name: /^More filters · \d+$/ });
+  const dialog = page.getByRole("dialog", { name: "More filters", exact: true });
+  const scope = dialog.getByRole("combobox", { name: "Quick filter column scope", exact: true });
+  const query = dialog.getByRole("textbox", { name: "Quick filter query", exact: true });
+
+  async function setQuickQuery(value: string, chooseScope = false) {
+    await moreFilters.click();
+    if (chooseScope) {
+      await scope.click();
+      await dialog.getByRole("option", { name: "Visible columns", exact: true }).click();
+    }
+    await expect(scope).toHaveText("Visible columns");
+    await query.fill(value);
+    await query.press("Escape");
+    await expect(dialog).toBeHidden();
+  }
+
+  await setQuickQuery("gamma", true);
   await expect(page.getByRole("grid", { name: "Event log timeline - 1 records", exact: true })).toBeVisible();
   await expect(page.getByRole("gridcell", { name: "String 3: gamma", exact: true })).toBeVisible();
-  await page.getByRole("textbox", { name: "Quick filter query", exact: true }).fill("");
+  await setQuickQuery("");
 
   await loadRecords(page, [shortRecord]);
   await expect(cells).toHaveCount(1);
@@ -151,9 +166,9 @@ test("string columns survive narrower records, hiding and layout restoration", a
   await loadRecords(page, [{ ...shortRecord, insertionStrings: undefined }]);
   await expect(cells).toHaveText("Unavailable");
   await expect(cells).toHaveAttribute("title", "Insertion-string positions are unavailable for this record.");
-  await page.getByRole("textbox", { name: "Quick filter query", exact: true }).fill("Unavailable");
+  await setQuickQuery("Unavailable");
   await expect(cells).toHaveCount(0);
-  await page.getByRole("textbox", { name: "Quick filter query", exact: true }).fill("");
+  await setQuickQuery("");
   await loadRecords(page, [wideRecord, shortRecord]);
   await expect(page.getByRole("gridcell", { name: "String 3: gamma", exact: true })).toHaveText("gamma");
   await resetColumns();
