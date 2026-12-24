@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { tokens } from "@fluentui/react-components";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { requireValue } from "../../test-utils/require-value";
 
 // The store subscribes to backend events at module scope. Capturing the handlers lets a test
 // deliver a channel's batch and its terminal marker exactly as the backend would.
@@ -240,7 +241,7 @@ describe("EvtxGroupedTable: summary table (spec 8.8)", () => {
 
   it("styles an expanded group row with Background3 and 600 weight", () => {
     renderTable();
-    const row = () => [...groupRows()].find((r) => r.dataset.groupValue === "7036")!;
+    const row = () => requireValue([...groupRows()].find((r) => r.dataset.groupValue === "7036"));
     expect(styleOf(row()).fontWeight).toBe("400");
     fireEvent.click(disclosure(/^Event ID 7036/));
     expect(styleOf(row()).backgroundColor).toBe(tokens.colorNeutralBackground3);
@@ -275,7 +276,7 @@ describe("EvtxGroupedTable: summary table (spec 8.8)", () => {
 
   it("badges an item Linked only when a complete edge index names it", () => {
     const records = sampleRecords();
-    const linked = records.find((record) => record.eventId === 1000)!;
+    const linked = requireValue(records.find((record) => record.eventId === 1000));
     renderTable({ result: summaries(records), linkedRecordIds: new Set([linked.id]) });
     fireEvent.click(disclosure(/^Event ID 1000/));
     expect(screen.getAllByText("Linked")).toHaveLength(1);
@@ -298,29 +299,29 @@ describe("EvtxGroupedTable: keyboard", () => {
     expect(disclosure(/^Event ID 1000/)).toHaveAttribute("aria-expanded", "true");
     // Down from an expanded group reaches its events, then its Show all button, then the next group.
     const [newest, older] = [...itemRows()];
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowDown" });
     expect(document.activeElement).toBe(newest);
     expect(newest).toHaveAttribute("tabindex", "0");
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowDown" });
     expect(document.activeElement).toBe(older);
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowDown" });
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Show all 2 in table" }));
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowDown" });
     expect(document.activeElement).toBe(disclosure(/^Event ID 4625/));
     expect(disclosure(/^Event ID 4625/)).toHaveAttribute("tabindex", "0");
 
     // Left from an event or from Show all returns to its group, and Left again collapses it.
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowUp" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowUp" });
     expect(document.activeElement).toBe(older);
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowLeft" });
     expect(document.activeElement).toBe(disclosure(/^Event ID 1000/));
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowLeft" });
     expect(disclosure(/^Event ID 1000/)).toHaveAttribute("aria-expanded", "false");
 
-    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "End" });
     expect(document.activeElement).toBe(disclosure(/^Event ID 7036/));
-    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "Home" });
     expect(document.activeElement).toBe(disclosure(/^Event ID 1000/));
   });
 });
@@ -346,14 +347,14 @@ describe("EvtxGroupedTable: selecting an expanded event (spec 9)", () => {
   it("selects the focused event with Enter or Space, and leaves the buttons' own keys alone", () => {
     const { errors, onSelectRecord } = expandedErrors();
     disclosure(/^Event ID 1000/).focus();
-    fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "Enter" });
     // Enter on the disclosure button is the button's own: no record is selected.
     expect(onSelectRecord).not.toHaveBeenCalled();
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
-    fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowDown" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "Enter" });
     expect(onSelectRecord).toHaveBeenLastCalledWith(errors[0].id);
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
-    fireEvent.keyDown(document.activeElement!, { key: " " });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "ArrowDown" });
+    fireEvent.keyDown(requireValue(document.activeElement), { key: " " });
     expect(onSelectRecord).toHaveBeenLastCalledWith(errors[1].id);
     expect(onSelectRecord).toHaveBeenCalledTimes(2);
   });
@@ -362,17 +363,17 @@ describe("EvtxGroupedTable: selecting an expanded event (spec 9)", () => {
     const theme = getAllThemes()[0];
     const visual = buildEvtxVisualTokens(theme);
     const records = sampleRecords();
-    const selected = records.find((record) => record.eventId === 1000)!;
+    const selected = requireValue(records.find((record) => record.eventId === 1000));
     renderTable({ result: summaries(records), selectedRecordId: selected.id, theme });
     fireEvent.click(disclosure(/^Event ID 1000/));
     const rows = [...itemRows()];
-    const row = rows.find((r) => r.getAttribute("aria-selected") === "true")!;
+    const row = requireValue(rows.find((r) => r.getAttribute("aria-selected") === "true"));
     expect(rows.filter((r) => r.getAttribute("aria-selected") === "true")).toHaveLength(1);
     expect(within(row).getByTestId("evtx-grouped-item-message")).toHaveTextContent(selected.message);
     expect(row.style.backgroundColor).toBe(visual.selection.background);
     expect(row.style.color).toBe(visual.selection.foreground);
     expect(row.style.boxShadow).toBe(`inset 3px 0 0 ${visual.selection.border}`);
-    const other = rows.find((r) => r !== row)!;
+    const other = requireValue(rows.find((r) => r !== row));
     expect(other).toHaveAttribute("aria-selected", "false");
     expect(other.style.boxShadow).toBe("");
   });
@@ -426,7 +427,7 @@ describe("EvtxGroupedTable: virtualization", () => {
     expect(rendered).toBeGreaterThan(0);
     expect(rendered).toBeLessThanOrEqual(visible + 2 * GROUPED_OVERSCAN + 1);
 
-    const scroller = document.querySelector<HTMLElement>("[data-evtx-grouped-scroller]")!;
+    const scroller = requireValue(document.querySelector<HTMLElement>("[data-evtx-grouped-scroller]"));
     const sizer = scroller.firstElementChild as HTMLElement;
     expect(sizer.style.height).toBe(`${5000 * heights.group}px`);
 
@@ -443,7 +444,7 @@ describe("EvtxGroupedTable: virtualization", () => {
   it("keeps one tab stop in the DOM after the active control scrolls out of the rendered window", () => {
     const result = manyGroups(5000);
     renderTable({ result });
-    const scroller = document.querySelector<HTMLElement>("[data-evtx-grouped-scroller]")!;
+    const scroller = requireValue(document.querySelector<HTMLElement>("[data-evtx-grouped-scroller]"));
     act(() => {
       scroller.scrollTop = 5000 * groupedRowHeights(metrics13).group - 600;
       fireEvent.scroll(scroller);
@@ -470,15 +471,15 @@ describe("EvtxGroupedTable: text sizes follow logListFontSize", () => {
   it.each([13, 20])("sizes header, row and last-seen text from a %i px list font", (size) => {
     const f = getLogListMetrics(size).fontSize;
     renderTable({ fontSize: size });
-    const header = document.querySelector<HTMLElement>("[data-evtx-grouped-header]")!;
+    const header = requireValue(document.querySelector<HTMLElement>("[data-evtx-grouped-header]"));
     expect(header.style.fontSize).toBe(`${Math.max(10, f - 2)}px`);
     expect(header.style.fontWeight).toBe("600");
     const row = groupRows()[0];
     expect(row.style.fontSize).toBe(`${Math.max(10, f - 1)}px`);
     expect(row.style.height).toBe(`${groupedRowHeights(getLogListMetrics(size)).group}px`);
-    const lastSeen = row.querySelector<HTMLElement>("[data-evtx-grouped-last-seen]")!;
+    const lastSeen = requireValue(row.querySelector<HTMLElement>("[data-evtx-grouped-last-seen]"));
     expect(lastSeen.style.fontSize).toBe(`${Math.max(9, f - 3)}px`);
-    const message = row.querySelector<HTMLElement>("[data-evtx-grouped-message]")!;
+    const message = requireValue(row.querySelector<HTMLElement>("[data-evtx-grouped-message]"));
     expect(message.style.fontFamily).toBe(LOG_MONOSPACE_FONT_FAMILY);
   });
 });
@@ -548,7 +549,7 @@ describe.each(THEMES)("contrast in the %s theme", (_id, theme) => {
     const result = everyLevel();
     const linked = new Set(result.summaries.flatMap((summary) => summary.recent.map((r) => r.id)));
     // One expanded event is selected, so its text is measured on the selection background too.
-    const selected = result.summaries.find((summary) => summary.level === "Error")!.recent[0];
+    const selected = requireValue(result.summaries.find((summary) => summary.level === "Error")).recent[0];
     renderTable({
       result,
       theme,
@@ -1398,7 +1399,7 @@ describe("a selected channel whose load did not finish", () => {
     const state = useEvtxStore.getState();
     const visible = state.records.filter((record) => state.selectedChannels.has(record.channel));
     render(<EvtxGroupedView records={visible} nowEpoch={NOW} />);
-    const row = document.querySelector('[data-evtx-grouped-row="group"][data-group-value="Error"]')!;
+    const row = requireValue(document.querySelector('[data-evtx-grouped-row="group"][data-group-value="Error"]'));
     return row.querySelectorAll("[data-trend-zero]").length;
   }
 
@@ -1520,7 +1521,7 @@ describe("a selected channel whose load did not finish", () => {
     // A saved window is now displayed without a replacement read of System.
     useEvtxStore.setState({ timeWindow: "24h" });
     const zeros = errorZeros();
-    const row = document.querySelector('[data-evtx-grouped-row="group"][data-group-value="Error"]')!;
+    const row = requireValue(document.querySelector('[data-evtx-grouped-row="group"][data-group-value="Error"]'));
     const zeroAt = (bin: number) => row.querySelector(`[data-trend-zero][data-bin="${bin}"]`) !== null;
     expect(zeroAt(5)).toBe(window === "24h");
     expect(zeroAt(22)).toBe(window === "24h");
@@ -1592,7 +1593,7 @@ describe("a selected channel whose load did not finish", () => {
     });
     expect(visible.some((record) => record.channel === "TaskScheduler")).toBe(false);
     render(<EvtxGroupedView records={visible} nowEpoch={NOW} />);
-    const row = document.querySelector('[data-evtx-grouped-row="group"][data-group-value="Error"]')!;
+    const row = requireValue(document.querySelector('[data-evtx-grouped-row="group"][data-group-value="Error"]'));
     const zeros = [...row.querySelectorAll("[data-trend-zero]")].map((mark) => Number(mark.getAttribute("data-bin")));
     // Neither proven over the window nor taken as empty: read from 12:00 on.
     expect(zeros.length).toBeGreaterThan(0);

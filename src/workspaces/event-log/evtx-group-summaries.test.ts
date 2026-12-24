@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { requireValue } from "../../test-utils/require-value";
 import {
   buildGroupSummaries,
   classifyChannelReads,
@@ -255,6 +256,18 @@ describe("buildGroupSummaries: typical message and last seen", () => {
     expect(buildGroupSummaries(input({ records })).summaries[0].typicalMessage).toBe("newer");
   });
 
+  it.each([DAY_START + HOUR, null])(
+    "breaks a typical-message tie by ordinal text in either input order at %s",
+    (timestampEpoch) => {
+      const service = rec({ timestampEpoch });
+      const common = rec({ timestampEpoch, message: "common" });
+      for (const records of [[common, service], [service, common]]) {
+        const [group] = buildGroupSummaries(input({ records, timeWindow: "all" })).summaries;
+        expect(group.typicalMessage).toBe("The service entered the running state.");
+      }
+    },
+  );
+
   it("never picks an empty message over a real one, and is empty only when every message is", () => {
     const records = [rec({ message: "" }), rec({ message: "" }), rec({ message: "real" })];
     expect(buildGroupSummaries(input({ records })).summaries[0].typicalMessage).toBe("real");
@@ -442,7 +455,7 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
       rec({ eventId: 1001, channel: "Application", at: DAY_START + 23 * HOUR }),
     ];
     const result = buildGroupSummaries(input({ records, field: "level" }));
-    const errors = result.summaries.find((summary) => summary.value === "Error")!;
+    const errors = requireValue(result.summaries.find((summary) => summary.value === "Error"));
     // Any System Error before 12:00 belongs to this group, and System was not read there.
     for (const bin of [0, 1, 2, 4, 5, 6, 7, 8, 10, 11]) expect(errors.trend[bin], `bin ${bin}`).toBeNull();
     expect(errors.trend[3]).toBe(1);
@@ -455,15 +468,15 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
       rec({ eventId: 1000, channel: "Application", at: DAY_START + 5 * HOUR }),
     ];
     const records = [...capped(), ...application];
-    const inScope = buildGroupSummaries(input({ records })).summaries.find(
+    const inScope = requireValue(buildGroupSummaries(input({ records })).summaries.find(
       (summary) => summary.value === "1000",
-    )!;
+    ));
     expect(inScope.trend[4]).toBeNull();
     expect(inScope.trend[13]).toBe(0);
     // The same events with System not in the visible scope: Application alone decides.
-    const outOfScope = buildGroupSummaries(
+    const outOfScope = requireValue(buildGroupSummaries(
       input({ records, scopeChannels: ["Application"] }),
-    ).summaries.find((summary) => summary.value === "1000")!;
+    ).summaries.find((summary) => summary.value === "1000"));
     expect(outOfScope.trend[4]).toBeNull();
     expect(outOfScope.trend[6]).toBe(0);
   });
@@ -474,9 +487,9 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
       rec({ eventId: 1000, channel: "Application", at: DAY_START + 3 * HOUR }),
       rec({ eventId: 7036, channel: "System", at: DAY_START + 20 * HOUR }),
     ];
-    const application = buildGroupSummaries(
+    const application = requireValue(buildGroupSummaries(
       input({ records, readThrough: new Map([["Application", NOW]]) }),
-    ).summaries.find((summary) => summary.value === "1000")!;
+    ).summaries.find((summary) => summary.value === "1000"));
     expect(application.trend.filter((bin) => bin === null)).toHaveLength(GROUP_TREND_BINS - 1);
   });
 
@@ -487,9 +500,9 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
       rec({ eventId: 1001, channel: "Application", at: DAY_START + 1 * HOUR }),
     ];
     const applicationTrend = (overrides: InputOverrides) =>
-      buildGroupSummaries(
+      requireValue(buildGroupSummaries(
         input({ records, scopeChannels: ["Application", "Setup"], ...overrides }),
-      ).summaries.find((summary) => summary.value === "1000")!.trend;
+      ).summaries.find((summary) => summary.value === "1000")).trend;
     const bothRead = new Map([
       ["Application", NOW],
       ["Setup", NOW],
@@ -560,7 +573,7 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
       rec({ eventId: 1000, channel: "Application", at: DAY_START + 3 * HOUR }),
     ];
     const trendWith = (taskScheduler: ChannelReadRecord, loaded: EvtxRecord[] = []) =>
-      buildGroupSummaries(
+      requireValue(buildGroupSummaries(
         input({
           records: application,
           loadedRecords: [...application, ...loaded],
@@ -570,7 +583,7 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
             ["TaskScheduler", taskScheduler],
           ]),
         }),
-      ).summaries.find((summary) => summary.value === "1000")!.trend;
+      ).summaries.find((summary) => summary.value === "1000")).trend;
     const unknownButCounts = (trend: readonly (number | null)[]) =>
       trend.filter((bin) => bin === null).length === GROUP_TREND_BINS - 1;
 
@@ -647,13 +660,13 @@ describe("buildGroupSummaries: a live read ends where the load read, not at a re
   it("a tail started after the load: bins between the load and the first tail event stay unknown", () => {
     const records = [...loaded(), rec({ eventId: 7040, at: DAY_START + 11 * HOUR + 5 * 60 * 1000 })];
     const result = buildGroupSummaries(input({ records, readThrough: readAt9 }));
-    const service = result.summaries.find((summary) => summary.value === "7036")!;
+    const service = requireValue(result.summaries.find((summary) => summary.value === "7036"));
     expect(service.trend[2]).toBe(1);
     expect(service.trend[5]).toBe(0);
     // Bin 8 ends at 09:00, where the load read through.
     expect(service.trend[8]).toBe(1);
     expect(bins(service.trend, 9, 23).every((bin) => bin === null)).toBe(true);
-    const tail = result.summaries.find((summary) => summary.value === "7040")!;
+    const tail = requireValue(result.summaries.find((summary) => summary.value === "7040"));
     expect(tail.trend[11]).toBe(1);
     expect(tail.trend[10]).toBeNull();
     expect(tail.trend[12]).toBeNull();
@@ -666,9 +679,9 @@ describe("buildGroupSummaries: a live read ends where the load read, not at a re
       // Paused at 12:00, resumed at 14:00.
       rec({ eventId: 7040, at: DAY_START + 14.5 * HOUR }),
     ];
-    const tail = buildGroupSummaries(input({ records, readThrough: readAt9 })).summaries.find(
+    const tail = requireValue(buildGroupSummaries(input({ records, readThrough: readAt9 })).summaries.find(
       (summary) => summary.value === "7040",
-    )!;
+    ));
     expect(tail.trend[11]).toBe(1);
     expect(tail.trend[12]).toBeNull();
     expect(tail.trend[13]).toBeNull();
@@ -712,7 +725,7 @@ describe("buildGroupSummaries: a live read ends where the load read, not at a re
         ]),
       }),
     );
-    const application = result.summaries.find((summary) => summary.value === "1000")!;
+    const application = requireValue(result.summaries.find((summary) => summary.value === "1000"));
     expect(application.trend[8]).toBe(0);
     expect(bins(application.trend, 9, 23).every((bin) => bin === null)).toBe(true);
   });
@@ -761,9 +774,9 @@ describe("buildGroupSummaries: a file set is read file by file", () => {
       rec({ eventId: 1, channel: "System", at: DAY_START }),
       rec({ eventId: 1, channel: "System", at: DAY_START + 24 * HOUR }),
     ];
-    const application = buildGroupSummaries(
+    const application = requireValue(buildGroupSummaries(
       input({ records, timeWindow: "all", sourceMode: "files", scopeChannels: ["Application"] }),
-    ).summaries.find((summary) => summary.value === "2")!;
+    ).summaries.find((summary) => summary.value === "2"));
     expect(bins(application.trend, 0, 5).every((bin) => bin === null)).toBe(true);
     expect(application.trend[6]).toBe(1);
     expect(application.trend[7]).toBe(0);
@@ -787,7 +800,7 @@ describe("buildGroupSummaries: a file set is read file by file", () => {
     );
     // Ten days in 24 bins of ten hours. File a covers bins 0 and 1 whole; file b bins 22 and 23.
     expect(result.span).toEqual({ startMs: DAY_START, endMs: DAY_START + 10 * day });
-    const { trend } = result.summaries.find((summary) => summary.value === "7036")!;
+    const { trend } = requireValue(result.summaries.find((summary) => summary.value === "7036"));
     expect(trend[0]).toBe(1);
     expect(trend[1]).toBe(0);
     expect(trend[2]).toBe(1);
@@ -806,9 +819,9 @@ describe("buildGroupSummaries: a file set is read file by file", () => {
       rec({ eventId: 7040, sourceLabel: current, at: DAY_START + 18 * HOUR }),
       rec({ sourceLabel: current, at: DAY_START + 24 * HOUR }),
     ];
-    const { trend } = buildGroupSummaries(
+    const { trend } = requireValue(buildGroupSummaries(
       input({ records, timeWindow: "all", sourceMode: "files" }),
-    ).summaries.find((summary) => summary.value === "7036")!;
+    ).summaries.find((summary) => summary.value === "7036"));
     expect(trend[0]).toBe(1);
     expect(bins(trend, 1, 11).every((bin) => bin === 0)).toBe(true);
     expect(bins(trend, 12, 17).every((bin) => bin === null)).toBe(true);
@@ -823,9 +836,9 @@ describe("buildGroupSummaries: a file set is read file by file", () => {
       rec({ eventId: 7040, sourceLabel: "/b/System.evtx", at: DAY_START + 10 * HOUR }),
       rec({ sourceLabel: "/b/System.evtx", at: DAY_START + 24 * HOUR }),
     ];
-    const { trend } = buildGroupSummaries(
+    const { trend } = requireValue(buildGroupSummaries(
       input({ records, timeWindow: "all", sourceMode: "files" }),
-    ).summaries.find((summary) => summary.value === "7036")!;
+    ).summaries.find((summary) => summary.value === "7036"));
     expect(trend.filter((bin) => bin === null)).toHaveLength(0);
   });
 });
@@ -1098,7 +1111,7 @@ describe("buildGroupSummaries: a file set where one file failed to open", () => 
       tailCoverage: [],
       providerGapsMatter: false,
     });
-    return buildGroupSummaries(
+    return requireValue(buildGroupSummaries(
       input({
         records: systemRecords(),
         timeWindow: "all",
@@ -1106,7 +1119,7 @@ describe("buildGroupSummaries: a file set where one file failed to open", () => 
         channelReads,
         scopeChannels: ["System"],
       }),
-    ).summaries.find((summary) => summary.value === "7036")!.trend;
+    ).summaries.find((summary) => summary.value === "7036")).trend;
   };
 
   it("two System.evtx files where one failed: System's empty bins are unknown", () => {

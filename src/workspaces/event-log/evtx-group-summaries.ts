@@ -275,7 +275,7 @@ export interface EvtxGroupSummary {
   eventIds: readonly number[];
   /** Distinct providers, sorted. */
   providers: readonly string[];
-  /** The most frequent non-empty message, ties to the latest; empty when no event has one. */
+  /** Most frequent non-empty message, then latest, then first in ordinal order. Empty if none. */
   typicalMessage: string;
   lastSeenMs: number | null;
   /** `GROUP_TREND_BINS` bins over the shared span. */
@@ -496,7 +496,11 @@ function typicalMessage(records: readonly EvtxRecord[]): string {
   let bestCount = 0;
   let bestLatest = -Infinity;
   for (const [message, { count, latest }] of seen) {
-    if (count > bestCount || (count === bestCount && latest > bestLatest)) {
+    if (
+      count > bestCount ||
+      (count === bestCount && latest > bestLatest) ||
+      (count === bestCount && latest === bestLatest && message < best)
+    ) {
       best = message;
       bestCount = count;
       bestLatest = latest;
