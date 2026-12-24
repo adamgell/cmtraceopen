@@ -250,6 +250,18 @@ export function coverageNoteSubject(
   return { kind: "channel", source, channel: source };
 }
 
+function isLocalSubject(
+  subject: CoverageNoteSubject,
+): subject is Exclude<CoverageNoteSubject, { kind: "remote" }> {
+  if (subject.kind !== "file") return subject.kind === "channel";
+  const path = subject.source.replaceAll("\\", "/");
+  if (!path.startsWith("//")) return true;
+  const device = path.slice(2);
+  // Extended drives and local VSS snapshots also begin with two separators.
+  return /^[?.]\/[a-z]:\//i.test(device) ||
+    /^\?\/globalroot\/device\/harddiskvolumeshadowcopy\d+(?:\/|$)/i.test(device);
+}
+
 function noteSentence(subject: CoverageNoteSubject): string {
   switch (subject.kind) {
     case "channel":
@@ -308,7 +320,10 @@ function useCoverageNoteColors(): CoverageNoteColors {
 function useElevationOffer(needed: boolean): boolean {
   const [offer, setOffer] = useState(false);
   useEffect(() => {
-    if (!needed) return;
+    if (!needed) {
+      setOffer(false);
+      return;
+    }
     let cancelled = false;
     void readElevationState().then((state) => {
       if (!cancelled) setOffer(canOfferElevation(state));
@@ -403,10 +418,10 @@ function CoverageAnnouncer() {
  * The rail variant: one note per source not read, then the archive member provenance.
  *
  * Not a live region (the spec gives it none; the announcer speaks for every surface). The lock icon
- * is decorative; the sentence carries the state. A local channel or a file gets an Elevate action
- * named for it, and is hidden where elevation cannot help (already elevated, or not Windows); a
- * remote channel's note has no action, since elevating here does not change the remote
- * credentials. While the Insights panel is on screen it claims the gaps behind the notes it draws
+ * is decorative and the sentence carries the state. Local channels and local files get a named
+ * Elevate action when elevation is available. Remote channels and network shares keep their
+ * notes without an action because local elevation does not change remote credentials.
+ * While the Insights panel is on screen it claims the gaps behind the notes it draws
  * (not the "+N more" ones) and the provenance; the gap itself also stays in the coverage disclosure
  * once a summary covers it.
  */
@@ -449,13 +464,13 @@ function CoverageNotes({ visible }: { visible: boolean }) {
     return [...notes.values()];
   }, [sources, sourceMode, remoteMachine, tailGaps]);
   const canElevate = useElevationOffer(
-    subjects.some(({ subject }) => subject.kind !== "remote"),
+    subjects.some(({ subject }) => isLocalSubject(subject)),
   );
   const { messages: archiveMemberMessages, memberCount, omittedDetails } = useArchiveMemberMessages(archiveMembers);
   const fontSize = Math.max(10, getLogListMetrics(logListFontSize).fontSize - 2);
 
   const noted = useMemo(
-    () => subjects.filter(({ subject }) => subject.kind === "remote" || canElevate),
+    () => subjects.filter(({ subject }) => !isLocalSubject(subject) || canElevate),
     [subjects, canElevate],
   );
   const shown = useMemo(() => noted.slice(0, MAX_COVERAGE_NOTES), [noted]);
@@ -502,7 +517,7 @@ function CoverageNotes({ visible }: { visible: boolean }) {
               <span style={{ flex: 1, minWidth: 0, wordBreak: "break-word" }}>
                 {noteSentence(subject)}
               </span>
-              {subject.kind !== "remote" && (
+              {isLocalSubject(subject) && (
                 <ElevateAction subject={subject} color={colors.action} />
               )}
             </div>

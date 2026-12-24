@@ -605,6 +605,22 @@ describe("typed tail coverage", () => {
 });
 
 describe("diagnosis coverage gaps", () => {
+  it("keeps a CRLF-terminated remote refusal once alongside unrelated notices", () => {
+    const refusal = {
+      source: "LAB-A/Security",
+      remoteMachine: "LAB-A",
+      kind: "accessDenied" as const,
+      reason: "Zugriff verweigert (1314)\r\n",
+    };
+    expect(mergeDiagnosisCoverageGaps(
+      [refusal], [],
+      [formatCoverageGap(refusal), "Application: live batch 1 was not delivered"], [],
+    )).toEqual([
+      refusal,
+      { source: "Application", kind: "record", reason: "live batch 1 was not delivered" },
+    ]);
+  });
+
   it("does not infer a coverage kind from untyped reasons", () => {
     const refusal = { source: "Security", kind: "accessDenied" as const, reason: "Read refused" };
     expect(mergeDiagnosisCoverageGaps(

@@ -350,7 +350,7 @@ export function mergeDiagnosisCoverageGaps(
   }));
   const tailGaps = tailCoverageGaps.filter((gap) => gap.kind !== "tailPollingFallback");
   const formattedCoverageGaps = new Set(
-    [...coverageDetails, ...typedManifestGaps, ...tailGaps].map(formatCoverageGap)
+    [...coverageDetails, ...typedManifestGaps, ...tailGaps].map((gap) => formatCoverageGap(gap).trim())
   );
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))

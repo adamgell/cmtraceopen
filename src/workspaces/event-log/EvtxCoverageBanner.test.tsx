@@ -26,6 +26,7 @@ import { contrastRatio } from "../../lib/color-contrast";
 import { resetElevationCoordinatorForTests } from "../../lib/elevation";
 import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
+import { deferred } from "../../test-utils/deferred";
 import type { AppElevationState } from "../../types/elevation";
 import type { EventLogSourceManifest, EvtxCoverageGap } from "./types";
 
@@ -352,6 +353,28 @@ describe("a gap and the archive provenance appear in exactly one place", () => {
         { path: "bundle.zip::logs/Application.evtx", kind: "evtx", outcome: "parsed" },
       ],
     });
+  });
+
+  it("keeps a new local denial in the grid until a fresh elevation probe answers", async () => {
+    useEvtxStore.setState({ coverageDetails: [liveDenied("Security")], archiveMembers: [] });
+    renderBoth(true);
+    await settle();
+    expect(screen.getByRole("button", { name: "Elevate to read Security" })).toBeVisible();
+    expect(gridBanner()).toBeNull();
+
+    act(() => useEvtxStore.setState({ coverageDetails: [] }));
+    expect(notes()).toHaveLength(0);
+    const probe = deferred<AppElevationState>();
+    invoke.mockReturnValueOnce(probe.promise);
+    const gap = liveDenied("System", LIVE_REFUSAL_1314);
+    act(() => useEvtxStore.setState({ coverageDetails: [gap] }));
+    expect(elevationProbes()).toBe(2);
+    expect.soft(screen.queryByRole("button", { name: /Elevate/ })).toBeNull();
+    expect.soft(bannerLines()).toEqual([formatCoverageGap(gap)]);
+
+    await act(async () => { probe.resolve(ELEVATED); });
+    expect(notes()).toHaveLength(0);
+    expect(bannerLines()).toEqual([formatCoverageGap(gap)]);
   });
 
   it("discloses a remote denial ending in CRLF only once", async () => {
@@ -702,6 +725,57 @@ describe("EvtxCoverageBanner rail variant (coverage note)", () => {
     expect(screen.queryByText(/channel not read/)).toBeNull();
     const action = screen.getByRole("button", { name: "Elevate to read Security.evtx" });
     expect(action).toHaveAccessibleDescription(FILE_PATH);
+  });
+
+  it.each([
+    [String.raw`\\?\C:\Fixture\EventLogs\Security.evtx`, "Security.evtx"],
+    [String.raw`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\Windows\System32\winevt\Logs\Security.evtx`, "Security.evtx"],
+    ["//?/globalroot/device/harddiskvolumeshadowcopy12/Security.evtx", "Security.evtx"],
+    [String.raw`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy12`, "HarddiskVolumeShadowCopy12"],
+  ])("offers elevation for a local extended path %s", async (source, name) => {
+    answerElevation(OFFERABLE);
+    useEvtxStore.setState({ sourceMode: "files", coverageDetails: [{ ...FILE_GAP, source }] });
+    await renderRail();
+    expect(screen.getByRole("button", { name: `Elevate to read ${name}` }))
+      .toHaveAccessibleDescription(source);
+    expect(elevationProbes()).toBe(1);
+  });
+
+  const sharePaths = [
+    String.raw`\\server\share\Security.evtx`,
+    String.raw`\\?\UNC\server\share\Security.evtx`,
+    "//server/share/Security.evtx",
+  ];
+
+  it.each(sharePaths)("shows a share denial without probing elevation for %s", async (path) => {
+    answerElevation(OFFERABLE);
+    useEvtxStore.setState({
+      sourceMode: "files",
+      sourceManifest: {
+        entries: [],
+        coverage: [{ kind: "accessDenied", path, reason: FILE_REASON }],
+      },
+    });
+    await renderRail();
+    expect(screen.getByText("Security.evtx not read. Findings may be incomplete.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Elevate/ })).toBeNull();
+    expect(elevationProbes()).toBe(0);
+  });
+
+  it.each(sharePaths)("offers elevation only on the local note beside %s", async (source) => {
+    answerElevation(OFFERABLE);
+    useEvtxStore.setState({
+      sourceMode: "files",
+      coverageDetails: [{ ...FILE_GAP, source }, FILE_GAP],
+    });
+    await renderRail();
+    const [share, local] = notes();
+    expect(share).toHaveAttribute("data-coverage-note", source);
+    expect(within(share).queryByRole("button", { name: /Elevate/ })).toBeNull();
+    expect(local).toHaveAttribute("data-coverage-note", FILE_PATH);
+    expect(within(local).getByRole("button", { name: "Elevate to read Security.evtx" }))
+      .toHaveAccessibleDescription(FILE_PATH);
+    expect(elevationProbes()).toBe(1);
   });
 
   it("offers elevation for a local typed Live Tail refusal", async () => {
