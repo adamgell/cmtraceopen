@@ -316,7 +316,7 @@ Describe 'NSIS bundled payload signature evidence' {
         Mock Write-WindowsReleaseSignatureReceipt { }
         Mock Expand-NsisVerificationPayload {
             [void][IO.Directory]::CreateDirectory($extractionRoot)
-            [IO.File]::WriteAllText((Join-Path $extractionRoot 'cmtrace-open.exe'), 'installed payload')
+            [IO.File]::WriteAllText((Join-Path $extractionRoot 'cmtrace-open.exe'), 'installed payload __TAURI_BUNDLE_TYPE_VAR_NSS suffix')
         }
         Mock Get-WindowsReleaseContext { [ordered]@{ sourceCommit = 'a' * 40; runId = '1'; runAttempt = '1'; target = 'x86_64-pc-windows-msvc' } }
     }
@@ -331,6 +331,36 @@ Describe 'NSIS bundled payload signature evidence' {
         Mock Write-WindowsReleaseSignatureReceipt { throw 'Authenticode verification failed' }
         { Write-NsisPayloadReceipt -InstallerPath $installer -ExtractionRoot $extractionRoot -ReceiptRoot $receiptRoot -Target 'x86_64-pc-windows-msvc' } | Should -Throw '*Authenticode*'
         Test-Path (Join-Path $receiptRoot 'nsis-bundled-payload.json') | Should -BeFalse
+    }
+    It 'rejects a bundled application with a <case> marker' -ForEach @(
+        @{ case = 'missing'; stamp = 'installed payload' }
+        @{ case = 'standalone'; stamp = '__TAURI_BUNDLE_TYPE_VAR_UNK' }
+        @{ case = 'wrong case'; stamp = '__TAURI_BUNDLE_TYPE_VAR_nss' }
+        @{ case = 'conflicting'; stamp = '__TAURI_BUNDLE_TYPE_VAR_UNK __TAURI_BUNDLE_TYPE_VAR_NSS' }
+        @{ case = 'duplicate'; stamp = '__TAURI_BUNDLE_TYPE_VAR_NSS __TAURI_BUNDLE_TYPE_VAR_NSS' }
+    ) {
+        Mock Expand-NsisVerificationPayload {
+            [void][IO.Directory]::CreateDirectory($extractionRoot)
+            [IO.File]::WriteAllText((Join-Path $extractionRoot 'cmtrace-open.exe'), $stamp)
+        }
+        { Write-NsisPayloadReceipt -InstallerPath $installer -ExtractionRoot $extractionRoot -ReceiptRoot $receiptRoot -Target 'x86_64-pc-windows-msvc' } | Should -Throw '*marker*'
+        Test-Path (Join-Path $receiptRoot 'nsis-bundled-payload.json') | Should -BeFalse
+    }
+    It 'accepts the exact <_> marker surrounded by binary bytes' -ForEach @('UNK', 'NSS') {
+        $path = Join-Path $caseRoot 'payload.exe'
+        $bytes = [Text.Encoding]::Latin1.GetBytes("`0$([char]255)__TAURI_BUNDLE_TYPE_VAR_${_}`0$([char]254)")
+        [IO.File]::WriteAllBytes($path, $bytes)
+        Assert-WindowsUpdaterMarker -Path $path -Expected $_
+        [IO.File]::ReadAllBytes($path) | Should -Be $bytes
+    }
+    It 'rejects a staged MSI input with a <kind> marker' -ForEach @(
+        @{ kind = 'NSIS'; marker = '__TAURI_BUNDLE_TYPE_VAR_NSS' }
+        @{ kind = 'truncated'; marker = '__TAURI_BUNDLE_TYPE_VAR_UN' }
+        @{ kind = 'extra prefix'; marker = '__TAURI_BUNDLE_TYPE_VAR_UNK __TAURI_BUNDLE_TYPE_VAR_' }
+    ) {
+        $path = Join-Path $caseRoot 'cmtrace-open-lite.exe'
+        [IO.File]::WriteAllText($path, $marker)
+        { Assert-WindowsUpdaterMarker -Path $path -Expected UNK } | Should -Throw '*expected*UNK*marker*'
     }
     It 'does not extract over an existing directory' {
         [void][IO.Directory]::CreateDirectory($extractionRoot)
@@ -449,5 +479,45 @@ Describe 'ArtifactSigning package verification before import' {
             $Name.StartsWith((Join-Path $env:RUNNER_TEMP 'cmtrace-artifact-signing-')) -and
             $Name.EndsWith('ArtifactSigning.psd1') -and $RequiredVersion -eq '0.1.8' -and $Force -and $PassThru
         }
+    }
+}
+
+Describe 'Windows updater signing' {
+    BeforeEach {
+        $signer = Join-Path $PSScriptRoot 'sign-windows-updaters.ps1'
+        $oldNsis, $oldMsi = $env:NSIS_PATH, $env:MSI_PATH
+        $id = [guid]::NewGuid()
+        $env:NSIS_PATH = Join-Path $TestDrive "$id setup.exe"
+        $env:MSI_PATH = Join-Path $TestDrive "$id package.msi"
+        Set-Content -LiteralPath @($env:NSIS_PATH, $env:MSI_PATH) -Value 'installer'
+        $failFirst = $false
+        function npx {
+            ($args[0..2] -join ' ') | Should -Be 'tauri signer sign'
+            Set-Content -LiteralPath "$($args[3]).sig" -Value $args[3] -NoNewline
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value ([int]$failFirst)
+        }
+    }
+
+    AfterEach {
+        $env:NSIS_PATH = $oldNsis
+        $env:MSI_PATH = $oldMsi
+    }
+
+    It 'signs each staged installer separately' {
+        & $signer
+        foreach ($path in @($env:NSIS_PATH, $env:MSI_PATH)) {
+            Get-Content -LiteralPath "$path.sig" -Raw | Should -Be $path
+        }
+    }
+
+    It 'stops on signer failure even if a signature was written' {
+        $failFirst = $true
+        { & $signer } | Should -Throw '*Updater signing failed*'
+        "$env:MSI_PATH.sig" | Should -Not -Exist
+    }
+
+    It 'rejects signatures left over from an earlier build' {
+        Set-Content -LiteralPath "$env:MSI_PATH.sig" -Value 'stale'
+        { & $signer } | Should -Throw '*Unexpected existing signature*'
     }
 }
