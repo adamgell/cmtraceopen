@@ -1952,7 +1952,7 @@ struct ChunkObservation {
 /// evtx 0.16 first inspects the chunk headers to locate the oldest record. A header probe
 /// alone cannot establish whether the rest of a chunk is empty.
 #[derive(Debug, Default)]
-struct ChunkReadCoverage {
+pub(super) struct ChunkReadCoverage {
     stream_length: Option<u64>,
     chunks: BTreeMap<usize, ChunkObservation>,
     failures: Vec<ChunkIoFailure>,
@@ -2017,7 +2017,7 @@ impl ChunkReadCoverage {
         });
     }
 
-    fn gaps(&self, source: &str) -> Vec<EvtxCoverageGap> {
+    pub(super) fn gaps(&self, source: &str) -> Vec<EvtxCoverageGap> {
         let Some(length) = self.stream_length else {
             return vec![EvtxCoverageGap::new(
                 source,
@@ -2103,14 +2103,14 @@ impl ChunkReadCoverage {
     }
 }
 
-struct ObservedEvtxReader<R> {
+pub(super) struct ObservedEvtxReader<R> {
     inner: R,
     position: u64,
     coverage: Arc<Mutex<ChunkReadCoverage>>,
 }
 
 impl<R> ObservedEvtxReader<R> {
-    fn new(inner: R) -> (Self, Arc<Mutex<ChunkReadCoverage>>) {
+    pub(super) fn new(inner: R) -> (Self, Arc<Mutex<ChunkReadCoverage>>) {
         let coverage = Arc::new(Mutex::new(ChunkReadCoverage::default()));
         (
             Self {
@@ -2602,7 +2602,7 @@ pub(crate) fn describe_event(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Cursor, Error, Read, Seek, SeekFrom, Write};
     use std::sync::Arc;
 
@@ -2655,7 +2655,10 @@ mod tests {
         }
     }
 
-    fn minimal_evtx(chunks: impl IntoIterator<Item = Vec<u8>>, partial: &[u8]) -> Vec<u8> {
+    pub(in crate::event_log) fn minimal_evtx(
+        chunks: impl IntoIterator<Item = Vec<u8>>,
+        partial: &[u8],
+    ) -> Vec<u8> {
         let chunks: Vec<_> = chunks.into_iter().collect();
         let mut bytes = vec![0u8; EVTX_FILE_HEADER_BYTES];
         bytes[..8].copy_from_slice(b"ElfFile\0");
@@ -2672,7 +2675,7 @@ mod tests {
         bytes
     }
 
-    fn empty_evtx_chunk() -> Vec<u8> {
+    pub(in crate::event_log) fn empty_evtx_chunk() -> Vec<u8> {
         let mut chunk = vec![0u8; EVTX_CHUNK_BYTES];
         chunk[..8].copy_from_slice(b"ElfChnk\0");
         chunk[40..44].copy_from_slice(&128u32.to_le_bytes());

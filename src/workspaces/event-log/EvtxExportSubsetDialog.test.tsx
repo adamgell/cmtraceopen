@@ -9,6 +9,7 @@ import { tokens } from "@fluentui/react-components";
 import { useUiStore } from "../../stores/ui-store";
 import { EVTX_SUBSET_UNREDACTED_NOTICE, EvtxExportSubsetDialog } from "./EvtxExportSubsetDialog";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
+import { planEvtxSubsetSources } from "./evtx-subset-sources";
 import type { EvtxRecord } from "./types";
 
 const record = (partial: Partial<EvtxRecord> = {}): EvtxRecord => ({
@@ -84,7 +85,7 @@ function renderDialog(
 ) {
   const onClose = props.onClose ?? vi.fn();
   render(
-    <EvtxExportSubsetDialog records={records} onClose={onClose} onFinished={props.onFinished} />,
+    <EvtxExportSubsetDialog plan={planEvtxSubsetSources(records)} onClose={onClose} onFinished={props.onFinished} />,
   );
   return { onClose };
 }
@@ -567,7 +568,7 @@ describe("EvtxExportSubsetDialog colors", () => {
       expect(failures, failures.join("; ")).toEqual([]);
 
       // And the dialog really draws its warning with the token measured above.
-      render(<EvtxExportSubsetDialog records={LIVE_RECORDS} onClose={() => undefined} />);
+      render(<EvtxExportSubsetDialog plan={planEvtxSubsetSources(LIVE_RECORDS)} onClose={() => undefined} />);
       const notice = (await screen.findByRole("note")) as HTMLElement;
       expect(cssColorToHex(notice.style.color)).toBe(visual.levels.Warning.textColor.toLowerCase());
     },

@@ -15,6 +15,7 @@ import type {
   EvtxSubsetSourceRequest,
 } from "../../lib/commands";
 import type { EvtxRecord } from "./types";
+import { sameEventContent } from "./evtx-record-identity";
 
 /** `source_label` the live path stamps on every record read from a local channel. */
 const LIVE_SOURCE_LABEL = "Live";
@@ -30,7 +31,8 @@ export type EvtxSubsetSkipReason =
   | "noRecordId"
   | "idTooLarge"
   | "noComputer"
-  | "noSourceChannel";
+  | "noSourceChannel"
+  | "ambiguousIdentity";
 
 const plural = (count: number, one: string, many = `${one}s`) => (count === 1 ? one : many);
 
@@ -52,6 +54,8 @@ export function describeSkippedRecords({ reason, records }: EvtxSubsetSkipped): 
       return `${n} ${plural(records, "event")} without a source computer`;
     case "noSourceChannel":
       return `${n} ${plural(records, "event")} without a source channel`;
+    case "ambiguousIdentity":
+      return `${n} ${plural(records, "event")} with an ambiguous identity (Windows cannot distinguish different events with the same computer, channel and EventRecordID in this source)`;
     case "idTooLarge":
       return `${n} ${plural(records, "event")} with an EventRecordID above ${MAX_EXACT_RECORD_ID} (too large for the query to match exactly)`;
   }
@@ -67,6 +71,7 @@ const SKIP_REASON_ORDER: readonly EvtxSubsetSkipReason[] = [
   "idTooLarge",
   "noComputer",
   "noSourceChannel",
+  "ambiguousIdentity",
 ];
 
 export interface EvtxSubsetSourcePlan extends EvtxSubsetSourceRequest {
@@ -181,51 +186,78 @@ function classify(record: EvtxRecord): Classification {
   };
 }
 
-export function planEvtxSubsetSources(records: readonly EvtxRecord[]): EvtxSubsetPlan {
-  // Sources are keyed case-insensitively: Windows treats channel names and paths that way, and the
-  // backend refuses a request that lists one source twice. Machines and source channels are kept
-  // exactly as logged, because the query compares them exactly.
-  const groups = new Map<
-    string,
-    {
-      kind: EvtxSubsetSourceRequest["kind"];
-      path: string;
-      byOrigin: Map<
-        string,
-        { computer: string; channel: string; ids: Set<string> }
-      >;
-    }
-  >();
+export function planEvtxSubsetSources(
+  records: readonly EvtxRecord[],
+  loaded: readonly EvtxRecord[] = records,
+): EvtxSubsetPlan {
+  type Candidate = { first: EvtxRecord; count: number; ambiguous: boolean };
+  type Origin = { computer: string; channel: string; ids: Map<string, Candidate> };
+  const groups = new Map<string, {
+    kind: EvtxSubsetSourceRequest["kind"];
+    path: string;
+    byOrigin: Map<string, Origin>;
+  }>();
   const skippedByReason = new Map<EvtxSubsetSkipReason, number>();
+  function skip(reason: EvtxSubsetSkipReason, count: number) {
+    skippedByReason.set(reason, (skippedByReason.get(reason) ?? 0) + count);
+  }
 
-  for (const record of records) {
+  function observe(record: EvtxRecord, visible: boolean) {
     const outcome = classify(record);
     if (outcome.kind === "skip") {
-      skippedByReason.set(outcome.reason, (skippedByReason.get(outcome.reason) ?? 0) + 1);
-      continue;
+      if (visible) skip(outcome.reason, 1);
+      return;
     }
     const key = `${outcome.source}\u0000${outcome.path.toLowerCase()}`;
     let group = groups.get(key);
     if (!group) {
+      if (!visible) return;
       group = { kind: outcome.source, path: outcome.path, byOrigin: new Map() };
       groups.set(key, group);
     }
     const origin = originKey(outcome.computer, outcome.channel);
     let events = group.byOrigin.get(origin);
     if (!events) {
-      events = { computer: outcome.computer, channel: outcome.channel, ids: new Set() };
+      if (!visible) return;
+      events = { computer: outcome.computer, channel: outcome.channel, ids: new Map() };
       group.byOrigin.set(origin, events);
     }
-    events.ids.add(outcome.id);
+    const candidate = events.ids.get(outcome.id);
+    if (!candidate) {
+      if (visible) events.ids.set(outcome.id, { first: record, count: 1, ambiguous: false });
+      return;
+    }
+    if (visible) candidate.count++;
+    const first = candidate.first;
+    if (candidate.ambiguous || first === record) return;
+    // Only the physical source is case-insensitive. Origin fields matched exactly above.
+    const comparable = outcome.source === "file" && record.sourceLabel !== first.sourceLabel
+      ? { ...record, sourceLabel: first.sourceLabel }
+      : outcome.source === "channel" && record.channel !== first.channel
+        ? { ...record, channel: first.channel }
+        : record;
+    candidate.ambiguous = !sameEventContent(first, comparable);
+  }
+
+  for (const record of records) observe(record, true);
+  // The sorted visible rows are a subset of this same loaded snapshot.
+  if (groups.size && loaded.length > records.length) {
+    const visible = new Set(records);
+    for (const record of loaded) {
+      if (!visible.has(record)) observe(record, false);
+    }
   }
 
   const sources: EvtxSubsetSourcePlan[] = [...groups.values()]
     .map(({ kind, path, byOrigin }) => {
-      const recordGroups = [...byOrigin.values()].map(({ computer, channel, ids }) => ({
-        computer,
-        channel,
-        recordIds: [...ids],
-      }));
+      const recordGroups = [...byOrigin.values()].map(({ computer, channel, ids }) => {
+        const recordIds: string[] = [];
+        for (const [id, candidate] of ids) {
+          if (candidate.ambiguous) skip("ambiguousIdentity", candidate.count);
+          else recordIds.push(id);
+        }
+        return { computer, channel, recordIds };
+      }).filter(({ recordIds }) => recordIds.length > 0);
       return {
         kind,
         path,
@@ -233,6 +265,7 @@ export function planEvtxSubsetSources(records: readonly EvtxRecord[]): EvtxSubse
         recordCount: recordGroups.reduce((sum, group) => sum + group.recordIds.length, 0),
       };
     })
+    .filter(({ recordCount }) => recordCount > 0)
     .sort(
       (a, b) =>
         a.kind.localeCompare(b.kind) ||
@@ -283,7 +316,7 @@ export function summarizeEvtxSubsetResult(result: EvtxSubsetResult, notIncluded 
   const suffix = notes.map((note) => `; ${note}`).join("");
 
   if (exported.length === 0) {
-    return `Nothing was exported: ${total} EVTX subset ${plural(total, "file")} failed${suffix}.`;
+    return `${total} EVTX subset ${plural(total, "file")} failed${suffix}. Files may remain in the destination folder.`;
   }
   // What was found in the files that were read back is a count. What a file that could not be read
   // back was asked for is only a request, so the two are never added into one figure.

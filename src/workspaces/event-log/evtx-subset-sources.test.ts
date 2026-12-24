@@ -264,6 +264,50 @@ describe("planEvtxSubsetSources", () => {
     ]);
   });
 
+  it("excludes every visible row sharing an ambiguous query key and keeps other origins and IDs", () => {
+    const first = record({ eventRecordId: 5 });
+    const plan = planEvtxSubsetSources([
+      first,
+      { ...first, id: 2 },
+      { ...first, id: 3, eventId: 2 },
+      record({ eventRecordId: 6 }),
+      { ...first, computer: "HOST-A" },
+      { ...first, eventChannel: "Security" },
+    ]);
+    expect(plan.skipped).toEqual([{ reason: "ambiguousIdentity", records: 3 }]);
+    expect(plan.skippedRecords).toBe(3);
+    expect(plan.skipped.map(describeSkippedRecords)[0]).toMatch(/cannot distinguish|ambiguous/i);
+    expect(plan.exportableRecords).toBe(3);
+    expect(plan.sources).toHaveLength(1);
+    expect(plan.sources[0].recordGroups).toEqual([
+      { computer: "HOST", channel: "System", recordIds: ["6"] },
+      { computer: "HOST-A", channel: "System", recordIds: ["5"] },
+      { computer: "HOST", channel: "Security", recordIds: ["5"] },
+    ]);
+  });
+
+  it("counts only the visible row when a hidden file event shares its XML query key", () => {
+    const visible = record({ sourceLabel: "C:\\logs\\Forwarded.evtx", eventRecordId: 7, eventRecordIdText: "100" });
+    const hidden = { ...visible, id: 2, sourceLabel: visible.sourceLabel.toUpperCase(), eventRecordId: 8, eventRecordIdText: "00100", eventId: 2 };
+    const plan = planEvtxSubsetSources([visible], [hidden, visible, record({ eventRecordId: 6 })]);
+    expect(plan).toEqual({
+      sources: [], exportableRecords: 0, skippedRecords: 1,
+      skipped: [{ reason: "ambiguousIdentity", records: 1 }],
+    });
+  });
+
+  it("requests an exact file copy once despite path casing and local row IDs", () => {
+    const first = record({ sourceLabel: "C:\\logs\\Forwarded.evtx", eventRecordIdText: "100" });
+    const copy = { ...first, id: 2, sourceLabel: first.sourceLabel.toUpperCase() };
+    const plan = planEvtxSubsetSources([first, copy], [first, copy]);
+    expect(plan.skipped).toEqual([]);
+    expect(plan.exportableRecords).toBe(1);
+    expect(plan.sources).toEqual([{
+      kind: "file", path: first.sourceLabel, recordCount: 1,
+      recordGroups: [{ computer: "HOST", channel: "System", recordIds: ["100"] }],
+    }]);
+  });
+
   it("returns an empty plan for no records", () => {
     expect(planEvtxSubsetSources([])).toEqual({
       sources: [],
@@ -380,13 +424,13 @@ describe("summarizeEvtxSubsetResult", () => {
     ).toBe("Exported 2 of 3 EVTX subset files (3 events; 1 file not verified, 5 requested); 1 failed.");
   });
 
-  it("names failures, and the all-failed case exports nothing", () => {
+  it("names failures and warns that files may remain when every export failed", () => {
     const failed = file({ status: "failed", ...unverified, error: "denied" });
     expect(summarizeEvtxSubsetResult({ folder: "f", files: [file(), failed] })).toBe(
       "Exported 1 of 2 EVTX subset files (3 events); 1 failed.",
     );
     expect(summarizeEvtxSubsetResult({ folder: "f", files: [failed] })).toBe(
-      "Nothing was exported: 1 EVTX subset file failed.",
+      "1 EVTX subset file failed. Files may remain in the destination folder.",
     );
   });
 
@@ -423,7 +467,7 @@ describe("summarizeEvtxSubsetResult", () => {
       "Exported 1 of 2 EVTX subset files (2 events); 1 failed; 4 not included; 1 file differs from the request.",
     );
     expect(summarizeEvtxSubsetResult({ folder: "f", files: [failed] }, 4)).toBe(
-      "Nothing was exported: 1 EVTX subset file failed; 4 not included.",
+      "1 EVTX subset file failed; 4 not included. Files may remain in the destination folder.",
     );
   });
 });

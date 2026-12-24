@@ -1020,7 +1020,10 @@ mod engine {
     /// `System/Channel`. An unreadable record makes the answer unknown rather than short, so it is
     /// an error, not a smaller list.
     pub(super) fn read_back_evtx(path: &Path) -> Result<Vec<ReadBackRecord>, String> {
-        let mut parser = evtx::EvtxParser::from_path(path)
+        let file = fs::File::open(path)
+            .map_err(|error| format!("cannot open the exported file: {error}"))?;
+        let (reader, coverage) = super::super::parser::ObservedEvtxReader::new(file);
+        let mut parser = evtx::EvtxParser::from_read_seek(reader)
             .map_err(|error| format!("cannot open the exported file: {error}"))?;
         let mut records = Vec::new();
         let mut unreadable = 0u64;
@@ -1039,6 +1042,13 @@ mod engine {
                 "{unreadable} records in the exported file could not be read back ({} could)",
                 records.len()
             ));
+        }
+        let gaps = coverage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .gaps(&path.to_string_lossy());
+        if let Some(gap) = gaps.first() {
+            return Err(format!("incomplete exported file: {}", gap.reason));
         }
         Ok(records)
     }
@@ -3580,6 +3590,29 @@ mod tests {
         assert!(win32_hint(1).is_none());
         assert!(win32_already_exists(80) && win32_already_exists(183));
         assert!(!win32_already_exists(5));
+    }
+
+    use super::super::parser::tests::{empty_evtx_chunk, minimal_evtx};
+
+    #[test]
+    fn a_partial_final_chunk_makes_export_read_back_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.evtx");
+        fs::write(&path, minimal_evtx([empty_evtx_chunk()], &[0; 7])).unwrap();
+        assert!(read_back_evtx(&path).is_err());
+    }
+
+    #[test]
+    fn only_trailing_zero_chunks_are_padding_during_export_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("padding.evtx");
+        let chunk = empty_evtx_chunk();
+        let zero = vec![0; chunk.len()];
+        fs::write(&path, minimal_evtx([chunk.clone(), zero.clone()], &[])).unwrap();
+        assert!(read_back_evtx(&path).unwrap().is_empty());
+
+        fs::write(&path, minimal_evtx([chunk, zero, empty_evtx_chunk()], &[])).unwrap();
+        assert!(read_back_evtx(&path).is_err());
     }
 
     #[test]

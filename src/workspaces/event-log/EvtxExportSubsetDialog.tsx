@@ -12,9 +12,7 @@
  * puts the unredacted warning next to the one button that starts the export, and starts with
  * focus on Cancel so that Enter or Space on opening can never export by accident.
  *
- * Mounted only while the operator wants it: the view bar renders it with a snapshot of the
- * records at the moment of the click, so what is exported is what the list showed then, and each
- * open starts from a clean state.
+ * The view bar captures the export plan when the operator opens the dialog.
  */
 import {
   useEffect,
@@ -58,11 +56,10 @@ import { useUiStore } from "../../stores/ui-store";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import {
   describeSkippedRecords,
-  planEvtxSubsetSources,
+  type EvtxSubsetPlan,
   summarizeEvtxSubsetResult,
   type EvtxSubsetSkipped,
 } from "./evtx-subset-sources";
-import type { EvtxRecord } from "./types";
 
 /** The wording is the spec's (8.17) and is asserted by the dialog's test. */
 export const EVTX_SUBSET_UNREDACTED_NOTICE =
@@ -80,8 +77,8 @@ const VISUALLY_HIDDEN: CSSProperties = {
 };
 
 interface EvtxExportSubsetDialogProps {
-  /** The records the list showed when the dialog was opened. */
-  records: readonly EvtxRecord[];
+  /** The plan captured from the loaded and visible records when export was selected. */
+  plan: EvtxSubsetPlan;
   onClose: () => void;
   /** Called once with a one-line summary when an export finishes, for the view bar's status line. */
   onFinished?: (summary: string) => void;
@@ -94,7 +91,7 @@ function errorMessage(error: unknown): string {
 }
 
 export function EvtxExportSubsetDialog({
-  records,
+  plan,
   onClose,
   onFinished,
 }: EvtxExportSubsetDialogProps): ReactElement {
@@ -104,7 +101,6 @@ export function EvtxExportSubsetDialog({
   const visualTokens = useEvtxVisualTokens();
   const smallFontSize = `${Math.max(10, metrics.fontSize - 1)}px`;
 
-  const plan = useMemo(() => planEvtxSubsetSources(records), [records]);
   // Fluent labels the surface by its title only, so the gate's wording is wired as its description:
   // a screen-reader user hears the warning when the dialog opens, before reaching any button.
   const noticeId = useId();

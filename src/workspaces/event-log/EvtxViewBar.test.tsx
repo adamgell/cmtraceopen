@@ -529,6 +529,23 @@ describe("EVTX subset menu entry", () => {
     ]);
   });
 
+  it("excludes a visible event when a filtered warning shares its Windows query key", async () => {
+    const [error, warning, application] = useEvtxStore.getState().records;
+    useEvtxStore.setState({
+      records: [error, { ...warning, eventRecordId: error.eventRecordId }, application],
+      filterLevels: new Set(["Error"]),
+    });
+    render(<EvtxViewBar nowEpoch={0} />);
+    await openExportMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /EVTX subset/ }));
+    const dialog = within(await screen.findByRole("alertdialog"));
+    const sources = within(dialog.getByRole("list", { name: "Sources" }));
+    expect(sources.getAllByRole("listitem").map((item) => item.textContent)).toEqual(["Application1 event"]);
+    expect(dialog.getByText(/^1 event with an ambiguous identity/)).toBeInTheDocument();
+    act(() => useEvtxStore.setState({ records: [error, application] }));
+    expect(dialog.getByText(/^1 event with an ambiguous identity/)).toBeInTheDocument();
+  });
+
   it("reports Nothing to export instead of opening an empty dialog", async () => {
     useEvtxStore.setState({ records: [] });
     render(<EvtxViewBar nowEpoch={0} />);

@@ -57,6 +57,7 @@ import {
   type EvtxColumnId,
 } from "./evtx-columns";
 import { EvtxExportSubsetDialog } from "./EvtxExportSubsetDialog";
+import { planEvtxSubsetSources, type EvtxSubsetPlan } from "./evtx-subset-sources";
 import { useEvtxActiveTextColor } from "./evtx-active-state";
 import { LAYOUT_TAB_STATES, twoToneFocusInside } from "./evtx-bar-states";
 import { EVTX_EXPORT_FORMATS } from "./evtx-export";
@@ -295,27 +296,27 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
   const exportPendingRef = useRef(false);
 
   // EVTX subset (spec 8.17). Windows only, and not for a remote source until remote export is
-  // verified. The dialog is mounted with a snapshot of the records, so what it exports is what the
-  // list showed when it was opened.
+  // verified. Capture the plan once so filtering or tail updates cannot change the selection.
   const currentPlatform = useUiStore((s) => s.currentPlatform);
   const remoteMachine = useEvtxStore((s) => s.remoteMachine);
   const subsetSupported = currentPlatform === "windows";
   const subsetBlockedByRemote = remoteMachine !== null;
-  const [subsetRecords, setSubsetRecords] = useState<readonly EvtxRecord[] | null>(null);
+  const [subsetPlan, setSubsetPlan] = useState<EvtxSubsetPlan | null>(null);
   const openSubsetDialog = () => {
     // Same rule as the other exports: a new attempt supersedes an old failure line, and an empty
     // list is announced every time it is chosen.
     setExportError(null);
-    const visible = visibleRecordsInListOrder(useEvtxStore.getState(), nowEpoch);
+    const state = useEvtxStore.getState();
+    const visible = visibleRecordsInListOrder(state, nowEpoch);
     if (visible.length === 0) {
       setExportState("Nothing to export");
       announce("Nothing to export");
       return;
     }
-    setSubsetRecords(visible);
+    setSubsetPlan(planEvtxSubsetSources(visible, state.records));
   };
   const closeSubsetDialog = () => {
-    setSubsetRecords(null);
+    setSubsetPlan(null);
     // The menu item that opened the dialog is gone, so focus would otherwise fall to the page.
     requestAnimationFrame(() => exportTriggerRef.current?.focus());
   };
@@ -783,9 +784,9 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
           />
         </div>
       )}
-      {subsetRecords !== null && (
+      {subsetPlan !== null && (
         <EvtxExportSubsetDialog
-          records={subsetRecords}
+          plan={subsetPlan}
           onClose={closeSubsetDialog}
           // The dialog announces its own start and result, and shows a refused request or a failed
           // file beside the controls so the operator can fix it and retry. Only the one-line
