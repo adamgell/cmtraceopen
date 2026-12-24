@@ -2105,6 +2105,34 @@ describe("EventLogWorkspace fixtures", () => {
     expect(useEvtxLayoutStore.getState().panels.insights).toBe(false);
   });
 
+  it("defers a Details selection until Table is visible and scrolls to it only once", () => {
+    seedFixtureEvents();
+    const [first] = useEvtxStore.getState().records;
+    const second = { ...first, id: first.id + 1, eventRecordId: first.eventRecordId + 1 };
+    useEvtxStore.setState({ records: [first, second] });
+    virtualizerState.visibleCount = 1;
+    render(<EventLogWorkspace />);
+    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
+    const table = requireSelector('[data-evtx-view="table"]');
+    const switchTo = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
+    switchTo("Grouped");
+    expect(table).not.toBeVisible();
+    virtualizerState.scrollToIndex.mockClear();
+
+    const detail = screen.getByRole("region", { name: "Event log details" });
+    fireEvent.click(within(detail).getByRole("button", { name: /\bnext\b/i }));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(second.id);
+    expect.soft(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
+    virtualizerState.scrollToIndex.mockClear();
+
+    switchTo("Table");
+    expect(table).toBeVisible();
+    expect(virtualizerState.scrollToIndex).toHaveBeenCalledExactlyOnceWith(1, { align: "auto" });
+    switchTo("Grouped");
+    switchTo("Table");
+    expect(virtualizerState.scrollToIndex).toHaveBeenCalledTimes(1);
+  });
+
   it("scrolls an externally selected row into view again after selection was cleared", () => {
     seedFixtureEvents();
     const [only] = useEvtxStore.getState().records;

@@ -14,6 +14,7 @@ import {
   toggleEvtxBookmark,
   toggleEvtxTag,
 } from "./evtx-marker-adapter";
+import { useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
 import {
   selectVisibleRecords,
@@ -71,6 +72,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   const timeWindow = useEvtxStore((s) => s.timeWindow);
   const toggleGroup = useEvtxStore((s) => s.toggleGroup);
   const columnConfig = useEvtxStore((s) => s.columnConfig);
+  const isTableActive = useEvtxLayoutStore((s) => s.activeView === "table");
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
   const markersByFile = useMarkerStore((s) => s.markersByFile);
@@ -270,11 +272,13 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
       lastScrolledRowKeyRef.current = null;
       return;
     }
+    // Table stays mounted in other views. Defer the scroll until its viewport is visible.
+    if (!isTableActive) return;
     const key = uiRowKeys[selectedRowIndex];
     if (lastScrolledRowKeyRef.current === key) return;
     lastScrolledRowKeyRef.current = key;
     virtualizer.scrollToIndex(selectedRowIndex, { align: "auto" });
-  }, [rowIndexByRecordId, selectedRecordId, uiRowKeys, virtualizer]);
+  }, [isTableActive, rowIndexByRecordId, selectedRecordId, uiRowKeys, virtualizer]);
 
   const virtualRows = virtualizer.getVirtualItems();
 
