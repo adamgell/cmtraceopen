@@ -1386,9 +1386,12 @@ describe("EvtxTimelineRow field-query marks (spec 8.3, #833)", () => {
       (mark) => mark.textContent,
     );
   const cell = (label: string) =>
-    screen
-      .getAllByRole("gridcell")
-      .find((candidate) => candidate.getAttribute("aria-label")?.startsWith(`${label}:`))!;
+    requireElement(
+      screen
+        .queryAllByRole("gridcell")
+        .find((candidate) => candidate.getAttribute("aria-label")?.startsWith(`${label}:`)),
+      `the ${label} grid cell`,
+    );
 
   it("marks a provider: value in the Provider cell only, not in the Channel cell or the message", () => {
     const { container } = renderRow({
