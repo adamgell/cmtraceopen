@@ -6,10 +6,9 @@
  * period that cannot be defined, a capture that does not reach it, a channel that could not be
  * read and an event that cannot be placed in time are each reported as such.
  *
- * Records are aggregated and dropped. Only counters and the distinct (provider, event id) keys are
- * kept, so a comparison over a busy channel costs memory in proportion to the number of distinct
- * events and not the number of events. Nothing here touches the store's `records`, so nothing a
- * comparison reads can reach the grid, the diagnosis or the analysis session.
+ * Aggregation keeps counters and distinct (provider, event id) keys. Overlapping files also need
+ * temporary identities to detect repeated events. No records or XML are published in a comparison.
+ * Nothing here changes the store's records, the grid, the diagnosis or the analysis session.
  *
  * This module does no I/O and imports neither Tauri nor the store. The store owns the query
  * transport and routes streamed batches here by request ID.
@@ -46,7 +45,8 @@ export interface PriorWindow {
   lengthMs: number;
   /**
    * The instant the current window was measured from, and where the current period ends. The
-   * current period is `[anchorEpoch - lengthMs, anchorEpoch]`. For a live source it is the earliest
+   * current period is `currentPeriodOf(prior)`, `[anchorEpoch - lengthMs, anchorEpoch]`. For a live
+   * source it is the earliest
    * instant a compared channel's current read was issued, not the workspace clock, so it does not
    * equal `nowEpoch`; a consumer must count its current side over this period
    * (`countCurrentPeriod`) and not over a window measured from `nowEpoch`, or the two sides stop
@@ -142,6 +142,19 @@ function hasUsableTimestamp(epoch: number | null): epoch is number {
   return epoch !== null && Number.isFinite(epoch);
 }
 
+/**
+ * The current period a comparison measured: the window ending at its anchor, `[anchorEpoch -
+ * lengthMs, anchorEpoch]`, inclusive. The one definition of it, so the current side is counted
+ * over it (`countCurrentPeriod`) and anything that says which period was compared reads the same
+ * bounds. The previous period ends one millisecond before it starts.
+ */
+export function currentPeriodOf(prior: Pick<PriorWindow, "anchorEpoch" | "lengthMs">): {
+  fromMs: number;
+  toMs: number;
+} {
+  return { fromMs: prior.anchorEpoch - prior.lengthMs, toMs: prior.anchorEpoch };
+}
+
 /** The key under which a (provider, event id) pair is stored in `ComparisonCounts.distinctEvents`. */
 export function eventIdentityKey(provider: string, eventId: number): string {
   return `${provider}\u0000${eventId}`;
@@ -160,7 +173,7 @@ export type ComparisonVisibility = Pick<
 >;
 
 // A caller can pass a wider store object. Only the frozen periods decide which timestamps count.
-function selectComparisonRecords(records: readonly EvtxFilterRecord[], visibility: ComparisonVisibility) {
+function selectComparisonRecords<T extends EvtxFilterRecord>(records: readonly T[], visibility: ComparisonVisibility) {
   return selectVisibleRecords({
     records,
     selectedChannels: visibility.selectedChannels,
@@ -333,10 +346,7 @@ export function countCurrentPeriod(
   visibility: ComparisonVisibility
 ): CurrentPeriodTally {
   const { prior } = basis;
-  const aggregator = createAggregator(
-    { fromMs: prior.anchorEpoch - prior.lengthMs, toMs: prior.anchorEpoch },
-    visibility
-  );
+  const aggregator = createAggregator(currentPeriodOf(prior), visibility);
   const tailRows = records.filter((candidate) => isTailAppended(candidate));
   aggregator.add(records.filter((candidate) => !isTailAppended(candidate)));
   const tally = aggregator.finish();
@@ -379,6 +389,8 @@ export interface ComparisonResult {
   gaps: string[];
   /** Context the reader should see that is not a shortfall, such as whose clock cut the periods. */
   notes: string[];
+  /** The live comparison began with watched channels or retained rows from their tails. */
+  hasTailForComparedChannels: boolean;
   unplacedRecords: number;
   /**
    * Queried channels that could not be read. Absent from `counts.channels`, never counted as 0. A
@@ -415,10 +427,12 @@ export type ComparisonOutcome =
 
 const FILES_NOT_COVERED = "The loaded files do not cover the previous period.";
 
-/** One loaded capture: the entries of one channel from one source, and the span they cover. */
+/** Entries for one source, channel and computer, with their observed time span. */
 export interface FilesCapture {
   source: string;
   channel: string;
+  /** Present only when multiple computers share the source and channel. */
+  computerLabel?: string;
   earliestMs: number;
   latestMs: number;
   /**
@@ -429,8 +443,42 @@ export interface FilesCapture {
   holdsEvents: boolean;
 }
 
+interface RotationGap {
+  channel: string;
+  source: string;
+  computerLabel?: string;
+  fromMs: number;
+  toMs: number;
+}
+
+// A path can include a ZIP container and member directories. Only its final
+// component can identify a numbered rotation or a Windows automatic archive.
+function rotationSource(source: string): string {
+  const start = Math.max(source.lastIndexOf("/"), source.lastIndexOf("\\"), source.lastIndexOf(":")) + 1;
+  const parent = source.slice(0, start);
+  const file = source.slice(start);
+  const numbered = /^(.+\.evtx)\.\d+$/i.exec(file);
+  if (numbered) return parent + numbered[1];
+
+  const archive = /^Archive-(.+)-(\d{4}-\d{2}-\d{2})-(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?(\.evtx)$/i.exec(file);
+  if (!archive) return source;
+  const [, stem, date, hour, minute, second, millis = "000", extension] = archive;
+  const stamp = `${date}T${hour}:${minute}:${second}.${millis}Z`;
+  const epoch = Date.parse(stamp);
+  // Date.parse can normalize impossible calendar dates into the next month.
+  if (!Number.isFinite(epoch) || new Date(epoch).toISOString() !== stamp) return source;
+  return parent + stem + extension;
+}
+
+interface CaptureCoverage {
+  captures: FilesCapture[];
+  spans: FilesCapture[];
+  holes: RotationGap[];
+  overlaps: Map<string, { fromMs: number; toMs: number }>;
+}
+
 export type FilesCoverage =
-  | { covered: true; captures: FilesCapture[] }
+  | ({ covered: true } & CaptureCoverage)
   | {
       covered: false;
       reason: "noTimedRecords" | "priorPeriodNotSpanned";
@@ -446,12 +494,9 @@ export type FilesCoverage =
  * absence of events. That holds only while the load itself reported no hole, such as a damaged
  * chunk or an exhausted record budget; `compareLoadedFiles` carries those as gaps.
  *
- * Event logs roll over per channel, and two files can share a channel name, so the test is made per
- * (source, channel) over the selected channels. Pooled, one deep capture would vouch for a shallow
- * one. Records without a usable timestamp are excluded from the span and cannot prove anything.
- *
- * The spans are returned so the caller can also ask whether each capture reaches the anchor, which
- * is where the current period ends.
+ * Check each computer and channel independently. A rotation family can jointly bracket
+ * the period. Keep the original captures for file-specific load errors and mark every
+ * uncovered interval between the observed spans.
  */
 export function checkFilesCoverage(
   records: readonly EvtxRecord[],
@@ -459,24 +504,56 @@ export function checkFilesCoverage(
   prior: PriorWindow
 ): FilesCoverage {
   const captures = new Map<string, FilesCapture>();
+  const families = new Map<string, FilesCapture[]>();
+  const hostsBySource = new Map<string, Map<string, FilesCapture[]>>();
   for (const candidate of records) {
     if (!selectedChannels.has(candidate.channel)) continue;
-    const key = `${candidate.sourceLabel}\u0000${candidate.channel}`;
+    const { sourceLabel: source, channel } = candidate;
+    const holdsEvents = isEventRecord(candidate);
+    const computer = holdsEvents ? candidate.computer.trim().toLowerCase() : "";
+    const key = JSON.stringify([source, channel, computer, holdsEvents]);
     let capture = captures.get(key);
     if (!capture) {
       capture = {
-        source: candidate.sourceLabel,
-        channel: candidate.channel,
+        source,
+        channel,
+        holdsEvents,
         earliestMs: Number.POSITIVE_INFINITY,
         latestMs: Number.NEGATIVE_INFINITY,
-        holdsEvents: false,
       };
       captures.set(key, capture);
+      const rotation = rotationSource(source);
+      if (holdsEvents) {
+        const labelKey = JSON.stringify([rotation, channel]);
+        let hosts = hostsBySource.get(labelKey);
+        if (!hosts) {
+          hosts = new Map();
+          hostsBySource.set(labelKey, hosts);
+        }
+        const parts = hosts.get(computer);
+        if (parts) parts.push(capture);
+        else hosts.set(computer, [capture]);
+      }
+      const channelIdentity = channel.trim().toLowerCase();
+      const family = computer && computer !== "unknown" && channelIdentity && channelIdentity !== "unknown"
+        ? JSON.stringify([rotation, channel, computer, holdsEvents])
+        : key;
+      const members = families.get(family);
+      if (members) members.push(capture);
+      else families.set(family, [capture]);
     }
-    if (isEventRecord(candidate)) capture.holdsEvents = true;
     if (!hasUsableTimestamp(candidate.timestampEpoch)) continue;
     capture.earliestMs = Math.min(capture.earliestMs, candidate.timestampEpoch);
     capture.latestMs = Math.max(capture.latestMs, candidate.timestampEpoch);
+  }
+
+  // A forwarded log can be complete for one computer but short for another.
+  for (const hosts of hostsBySource.values()) {
+    if (hosts.size < 2) continue;
+    for (const [computer, parts] of hosts) {
+      const label = computer === "unknown" ? "unknown computer" : computer || "unnamed computer";
+      for (const part of parts) part.computerLabel = label;
+    }
   }
 
   if (captures.size === 0) {
@@ -490,10 +567,41 @@ export function checkFilesCoverage(
   // in the way and its advice is judged against all of them.
   const unspanned: FilesCapture[] = [];
   const untimed: FilesCapture[] = [];
-  for (const capture of captures.values()) {
-    if (capture.earliestMs === Number.POSITIVE_INFINITY) untimed.push(capture);
-    else if (capture.earliestMs > prior.fromMs || capture.latestMs < prior.toMs) {
-      unspanned.push(capture);
+  const spans: FilesCapture[] = [];
+  const holes: RotationGap[] = [];
+  const overlaps: CaptureCoverage["overlaps"] = new Map();
+  for (const [family, members] of families) {
+    const timed = members.filter((part) => {
+      if (Number.isFinite(part.earliestMs)) return true;
+      untimed.push(part);
+      return false;
+    });
+    if (!timed.length) continue;
+    timed.sort((a, b) => a.earliestMs - b.earliestMs || byCharacterCode(a.source, b.source));
+    const span = { ...timed[0] };
+    for (const next of timed.slice(1)) {
+      const start = Math.max(prior.fromMs, next.earliestMs);
+      const end = Math.min(prior.anchorEpoch, span.latestMs, next.latestMs);
+      if (start <= end) {
+        const bounds = overlaps.get(family);
+        if (bounds) bounds.toMs = Math.max(bounds.toMs, end);
+        else overlaps.set(family, { fromMs: start, toMs: end });
+      }
+      const fromMs = Math.max(prior.fromMs, span.latestMs + 1);
+      const toMs = Math.min(prior.anchorEpoch, next.earliestMs - 1);
+      if (fromMs <= toMs) {
+        holes.push({ channel: span.channel, source: next.source, computerLabel: next.computerLabel, fromMs, toMs });
+      }
+      if (next.latestMs > span.latestMs) {
+        span.latestMs = next.latestMs;
+        span.source = next.source;
+      }
+    }
+    const touchesPrior = timed.some((part) => part.earliestMs <= prior.toMs && part.latestMs >= prior.fromMs);
+    if (span.earliestMs > prior.fromMs || span.latestMs < prior.toMs || !touchesPrior) {
+      for (const part of timed) unspanned.push(part);
+    } else {
+      spans.push(span);
     }
   }
   if (unspanned.length > 0 || untimed.length > 0) {
@@ -505,12 +613,12 @@ export function checkFilesCoverage(
       detail: refusalDetail(unspanned, untimed, [...captures.values()]),
     };
   }
-  return { covered: true, captures: [...captures.values()] };
+  return { covered: true, captures: [...captures.values()], spans, holes, overlaps };
 }
 
-/** A capture as a refusal names it: its file and channel, or just its name for a text log. */
-function captureName(capture: Pick<FilesCapture, "source" | "channel">): string {
-  return capture.source === capture.channel ? capture.source : `${capture.source} (${capture.channel})`;
+function captureName(capture: Pick<FilesCapture, "source" | "channel" | "computerLabel">): string {
+  const name = capture.source === capture.channel ? capture.source : `${capture.source} (${capture.channel})`;
+  return capture.computerLabel ? `${name} on ${capture.computerLabel}` : name;
 }
 
 /** What a capture holds, for the lines that count it: events, or the lines of a text log. */
@@ -623,16 +731,44 @@ function isoOrUnknown(epochMs: number): string {
 /** The most gap lines one cause may add; the rest are counted, not listed. */
 const MAX_LISTED_GAPS = 5;
 
-export function limitGapLines(lines: readonly string[]): string[] {
+export function limitGapLines(lines: readonly string[], noun = ""): string[] {
   if (lines.length <= MAX_LISTED_GAPS) return [...lines];
-  return [
-    ...lines.slice(0, MAX_LISTED_GAPS),
-    `and ${lines.length - MAX_LISTED_GAPS} more not shown.`,
-  ];
+  const omitted = lines.length - MAX_LISTED_GAPS;
+  const label = noun ? ` ${noun}${omitted === 1 ? "" : "s"}` : "";
+  return [...lines.slice(0, MAX_LISTED_GAPS), `and ${omitted} more${label} not shown.`];
 }
 
 /** Ignore brief uncertainty in when a read ran. Always report a known missing interval. */
 const MAX_UNREPORTED_START_BAND_SHARE = 0.01;
+
+/** The start band, in milliseconds, that is a documented tolerance for a window of this length. */
+function startBandTolerance(lengthMs: number): number {
+  return lengthMs * MAX_UNREPORTED_START_BAND_SHARE;
+}
+
+/**
+ * Whether a comparison no longer describes the period a figure beside it is measured over.
+ *
+ * `snapshotEpoch` is the instant that figure's window is measured from: the Charts tiles count
+ * from the workspace's `nowEpoch`, while the comparison's current period ends at `anchorEpoch`, the
+ * earliest instant a compared channel's read was issued. The tiles and the comparison describe the
+ * same period only while those two instants are within the tolerance this module already treats as
+ * silent for the start of a channel's current period (`channelStartGap`), the same one definition
+ * of how far apart two windows over the same data may sit before the difference is worth saying.
+ * Past it the comparison is stale: its delta is about a period the tiles no longer show.
+ *
+ * Either direction counts, and an instant that is not a usable date cannot be shown to be near the
+ * anchor, so it is stale too.
+ */
+export function isComparisonStale(
+  prior: Pick<PriorWindow, "anchorEpoch" | "lengthMs">,
+  snapshotEpoch: number
+): boolean {
+  return (
+    !Number.isFinite(snapshotEpoch) ||
+    Math.abs(snapshotEpoch - prior.anchorEpoch) > startBandTolerance(prior.lengthMs)
+  );
+}
 
 /**
  * When a channel's current-period read was issued, and when its invoke resolved. The service
@@ -660,7 +796,7 @@ export function channelStartGap(
   anchorEpoch: number,
   lengthMs: number
 ): StartGap | null {
-  const tolerance = lengthMs * MAX_UNREPORTED_START_BAND_SHARE;
+  const tolerance = startBandTolerance(lengthMs);
   const least = read.issuedEpoch - anchorEpoch;
   const most = Math.max(read.repliedEpoch - anchorEpoch, least);
   if (least <= 0 && most <= tolerance) return null;
@@ -748,6 +884,56 @@ function gapAffectsCounts(kind: EvtxCoverageGap["kind"], visibility: ComparisonV
   return kind !== "provider" || messageTextCriterionActive(visibility);
 }
 
+/**
+ * The previous period of loaded files, or why the files cannot speak for it.
+ *
+ * The first two steps of `compareLoadedFiles`, shared with whatever decides whether a comparison
+ * can be offered at all (a disabled control), so the answer to "can it be compared" and the
+ * answer the comparison then gives cannot differ. Pure, and cheap: one pass over the records, with
+ * nothing counted.
+ */
+export type FilesPriorResult =
+  | ({ status: "available"; prior: PriorWindow } & CaptureCoverage)
+  | { status: "unavailable"; reason: ComparisonUnavailableReason; detail: string };
+
+export function resolveFilesPrior(
+  records: readonly EvtxRecord[],
+  selectedChannels: ReadonlySet<string>,
+  window: EvtxTimeWindow,
+  anchorEpoch: number
+): FilesPriorResult {
+  const windowResult = computePriorWindow(window, anchorEpoch);
+  if (windowResult.status === "unavailable") return windowResult;
+  const coverage = checkFilesCoverage(records, selectedChannels, windowResult.prior);
+  if (!coverage.covered) {
+    return { status: "unavailable", reason: coverage.reason, detail: coverage.detail };
+  }
+  const { captures, spans, holes, overlaps } = coverage;
+  return { status: "available", prior: windowResult.prior, captures, spans, holes, overlaps };
+}
+
+/**
+ * The instant files are measured from: the latest usable timestamp among all the loaded records.
+ *
+ * A saved export is a snapshot, so "Last 24 h" means the last 24 hours it holds rather than the
+ * last 24 hours before this computer's clock, by which a capture older than a day would show
+ * nothing. It reads every loaded record whatever the channel selection, so choosing channels never
+ * moves the window. With no record that can be placed in time there is no capture end to measure
+ * from, and the clock is used. The one place this is defined, for the grid and the comparison alike.
+ */
+export function filesWindowAnchor(
+  records: readonly Pick<EvtxRecord, "timestampEpoch">[],
+  clockEpoch: number
+): number {
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const candidate of records) {
+    if (hasUsableTimestamp(candidate.timestampEpoch) && candidate.timestampEpoch > latest) {
+      latest = candidate.timestampEpoch;
+    }
+  }
+  return latest === Number.NEGATIVE_INFINITY ? clockEpoch : latest;
+}
+
 export interface FilesComparisonInput {
   records: readonly EvtxRecord[];
   window: EvtxTimeWindow;
@@ -756,8 +942,39 @@ export interface FilesComparisonInput {
   visibility: ComparisonVisibility;
   /** Structured gaps the load recorded (damaged chunks and records, XML, record budget). */
   coverageDetails: readonly EvtxCoverageGap[];
+  /** Display messages can include warnings with no structured counterpart. */
+  coverageGaps?: readonly string[];
   /** Sources the manifest could not read or truncated. */
   sourceCoverage: readonly EventLogSourceCoverage[];
+}
+
+// Only overlapping rotations need temporary event identities. XML stays a separate
+// map key so it is never serialized into a second string or published in a gap.
+function copiedRotationChannels(input: FilesComparisonInput, coverage: CaptureCoverage): Set<string> {
+  const copied = new Set<string>();
+  if (!coverage.overlaps.size) return copied;
+  const rotations = new Map(coverage.captures.map(({ source }) => [source, rotationSource(source)]));
+  const seen = new Map<string, Map<string, string>>();
+  for (const row of selectComparisonRecords(input.records, input.visibility)) {
+    if (!isEventRecord(row) || !isPlaced(row) || copied.has(row.channel)) continue;
+    const family = JSON.stringify([rotations.get(row.sourceLabel), row.channel, row.computer.trim().toLowerCase(), true]);
+    const bounds = coverage.overlaps.get(family);
+    if (!bounds || row.timestampEpoch < bounds.fromMs || row.timestampEpoch > bounds.toMs) continue;
+    if (!Number.isInteger(row.eventRecordId) || row.eventRecordId <= 0 || !row.rawXml.trim()) continue;
+    const identity = JSON.stringify([
+      family, row.provider, row.eventId, row.eventRecordId, row.eventRecordIdText ?? String(row.eventRecordId),
+      row.timestampEpoch, row.timestamp,
+    ]);
+    let sources = seen.get(identity);
+    if (!sources) {
+      sources = new Map();
+      seen.set(identity, sources);
+    }
+    const source = sources.get(row.rawXml);
+    if (source !== undefined && source !== row.sourceLabel) copied.add(row.channel);
+    else sources.set(row.rawXml, row.sourceLabel);
+  }
+  return copied;
 }
 
 /**
@@ -774,27 +991,40 @@ export interface FilesComparisonInput {
  * publishing anything.
  */
 export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutcome {
-  const windowResult = computePriorWindow(input.window, input.anchorEpoch);
-  if (windowResult.status === "unavailable") return windowResult;
-  const { prior } = windowResult;
-
-  const coverage = checkFilesCoverage(input.records, input.visibility.selectedChannels, prior);
-  if (!coverage.covered) {
-    return { status: "unavailable", reason: coverage.reason, detail: coverage.detail };
-  }
+  const resolved = resolveFilesPrior(
+    input.records,
+    input.visibility.selectedChannels,
+    input.window,
+    input.anchorEpoch
+  );
+  if (resolved.status === "unavailable") return resolved;
+  const { prior, captures, spans, holes } = resolved;
 
   const aggregator = createAggregator(prior, input.visibility);
   aggregator.add(input.records);
   const tally = aggregator.finish();
 
-  const gaps: string[] = [];
-  const shortCaptures = coverage.captures
+  const gaps = limitGapLines(
+    holes.map((hole) =>
+      `${captureName(hole)} has a rotation gap from ${isoOrUnknown(hole.fromMs)} through ${isoOrUnknown(hole.toMs)}.`
+    ).sort(byCharacterCode),
+    "rotation gap"
+  );
+  const copied = copiedRotationChannels(input, resolved);
+  gaps.push(...limitGapLines(
+    [...copied].sort(byCharacterCode).map((channel) =>
+      `${channel} has duplicate events in overlapping EVTX files. Counts may include multiple copies.`
+    ),
+    "channel with duplicate events"
+  ));
+  const shortCaptures = spans
     .filter((capture) => capture.latestMs < prior.anchorEpoch)
     .sort(
       (a, b) =>
         a.latestMs - b.latestMs ||
         byCharacterCode(a.source, b.source) ||
-        byCharacterCode(a.channel, b.channel)
+        byCharacterCode(a.channel, b.channel) ||
+        byCharacterCode(a.computerLabel ?? "", b.computerLabel ?? "")
     );
   gaps.push(
     ...limitGapLines(
@@ -818,9 +1048,13 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     }
   }
   const carried = new Map<string, string>();
+  const unmatched = new Set(unmatchedReadErrors({
+    errorMessages: input.coverageGaps ?? [],
+    coverageGaps: input.coverageDetails,
+  }));
   let hasUnscopedEventLoss = false;
   for (const gap of input.coverageDetails) {
-    if (!gapAffectsCounts(gap.kind, input.visibility)) continue;
+    if (gap.kind === "empty" || !gapAffectsCounts(gap.kind, input.visibility)) continue;
     const mayOmitEvents =
       gap.kind === "file" ||
       gap.kind === "unsupported" ||
@@ -836,8 +1070,12 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
     }
     carried.set(formatCoverageGap(gap), gap.source);
   }
-  for (const entry of input.sourceCoverage) carried.set(`${entry.path}: ${entry.reason}`, entry.path);
-  gaps.push(...limitGapLines([...carried.keys()].sort(byCharacterCode)));
+  for (const entry of input.sourceCoverage) {
+    const message = `${entry.path}: ${entry.reason}`;
+    unmatched.delete(message);
+    if (entry.kind !== "empty") carried.set(message, entry.path);
+  }
+  gaps.push(...limitGapLines([...carried.keys(), ...unmatched].sort(byCharacterCode)));
 
   if (tally.unplacedRecords > 0) gaps.push(unplacedGap(tally.unplacedRecords, "files"));
 
@@ -845,29 +1083,34 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
   // or if the missing events could belong to any compared channel.
   const counted = new Map(tally.counts.channels);
   const gapSources = new Set(carried.values());
-  const captureSources = new Set(coverage.captures.map((capture) => capture.source));
+  const captureSources = new Set(captures.map((capture) => capture.source));
   const hasUnscopedGap =
-    hasUnscopedEventLoss || [...gapSources].some((source) => !captureSources.has(source));
+    unmatched.size > 0 || hasUnscopedEventLoss || [...gapSources].some((source) => !captureSources.has(source));
   const channelsWithAHole = new Set(
-    coverage.captures
+    captures
       .filter((capture) => gapSources.has(capture.source))
       .map((capture) => capture.channel)
   );
   const comparedChannels = [
     ...new Set(
-      coverage.captures.filter((capture) => capture.holdsEvents).map((capture) => capture.channel)
+      captures.filter((capture) => capture.holdsEvents).map((capture) => capture.channel)
     ),
   ];
   // A capture that stops before the anchor leaves the end of the current period unread too.
   const shortChannels = new Set(shortCaptures.map((capture) => capture.channel));
+  for (const hole of holes) {
+    if (hole.fromMs <= prior.toMs) channelsWithAHole.add(hole.channel);
+    else shortChannels.add(hole.channel);
+  }
   const channelsWithGaps = comparedChannels.filter(
     (channel) =>
       hasUnscopedGap ||
+      copied.has(channel) ||
       channelsWithAHole.has(channel) ||
       shortChannels.has(channel) ||
       tally.unplacedChannels.has(channel)
   );
-  for (const capture of coverage.captures) {
+  for (const capture of captures) {
     if (
       capture.holdsEvents &&
       !counted.has(capture.channel) &&
@@ -889,6 +1132,7 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
       counts: { ...tally.counts, channels: counted },
       gaps,
       notes: [],
+      hasTailForComparedChannels: false,
       unplacedRecords: tally.unplacedRecords,
       unreadChannels: [],
       comparedChannels,
@@ -1009,6 +1253,7 @@ export interface LiveComparisonInput {
   remote: boolean;
   /** Context for the reader that is not a shortfall, such as events deliberately left out. */
   notes: readonly string[];
+  hasTailForComparedChannels: boolean;
   /** The channels to read, each queried under the session's request ID. */
   channels: readonly string[];
   visibility: ComparisonVisibility;
@@ -1059,6 +1304,7 @@ interface ActiveSession {
   requestId: string;
   prior: PriorWindow;
   notes: string[];
+  hasTailForComparedChannels: boolean;
   currentPeriodGaps: string[][];
   currentPeriodHoleChannels: Set<string>;
   /** Whether provider-description gaps can change a count, fixed when the comparison starts. */
@@ -1217,6 +1463,7 @@ function finishIfSettled(session: ActiveSession): void {
             counts: { ...tally.counts, channels: counted },
             gaps,
             notes: session.notes,
+            hasTailForComparedChannels: session.hasTailForComparedChannels,
             unplacedRecords: tally.unplacedRecords,
             unreadChannels,
             comparedChannels: session.channels,
@@ -1308,6 +1555,7 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
       ...(input.remote ? ["Periods are computed on this computer's clock"] : []),
       ...input.notes,
     ],
+    hasTailForComparedChannels: input.hasTailForComparedChannels,
     currentPeriodGaps: input.currentPeriodGaps.map((cause) => [...cause]),
     currentPeriodHoleChannels: new Set(input.currentPeriodHoleChannels),
     providerGapsMatter: messageTextCriterionActive(input.visibility),

@@ -144,10 +144,17 @@ function onShow(
 ): ComparisonPresentation {
   const { result } = outcome;
   const { timeZoneMode, snapshotEpoch } = input;
-  if (isComparisonStale(result.prior, snapshotEpoch)) {
+  const stale = isComparisonStale(result.prior, snapshotEpoch);
+  const notes = [...result.notes];
+  if ((stale || outcome.status === "partial") && result.hasTailForComparedChannels) {
+    notes.push(LIVE_TAIL_EXCLUSION_NOTICE);
+  }
+  if (stale) {
     return {
       ...NOTHING,
       phase: "stale",
+      reasons: result.gaps,
+      notes,
       status: staleStatus(result.prior, snapshotEpoch, timeZoneMode),
       // A live read keeps its anchor until the channels are read again, so comparing again alone
       // would describe the same period; the read comes first.
@@ -171,14 +178,11 @@ function onShow(
           ? "Partial. No change is shown, because the counts for these periods are not complete:"
           : "Partial. No change is shown.",
       reasons: result.gaps,
-      notes: result.hasTailForComparedChannels
-        ? [...result.notes, LIVE_TAIL_EXCLUSION_NOTICE]
-        : result.notes,
+      notes,
       canClear: true,
     };
   }
   const current = input.countCurrent();
-  const notes = [...result.notes];
   if (current.tailExcluded > 0) {
     notes.push(
       `Left out of the current period: ${plural(current.tailExcluded, "event", "events")} appended by the live tail.`,
@@ -197,6 +201,13 @@ function onShow(
       notes,
       canClear: true,
     };
+  }
+  if (snapshotEpoch !== result.prior.anchorEpoch) {
+    const errors = plural(current.errors, "error", "errors");
+    const ids = plural(current.distinctIds.size, "distinct event ID", "distinct event IDs");
+    notes.push(
+      `The tiles use a different snapshot. Changes use ${errors} and ${ids} from the comparison's current period.`,
+    );
   }
   return {
     ...NOTHING,

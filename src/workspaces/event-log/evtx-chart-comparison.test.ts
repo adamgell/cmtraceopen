@@ -13,6 +13,7 @@ import {
   type ComparisonState,
   type PriorWindow,
 } from "./evtx-comparison";
+import { buildEvtxChartData } from "./evtx-chart-data";
 import { DEFAULT_QUICK_FILTER } from "./evtx-filter";
 import type { EvtxLevel, EvtxRecord } from "./types";
 
@@ -388,6 +389,43 @@ describe("out of date", () => {
       );
       expect(view.phase).toBe("complete");
     }
+  });
+
+  it("keeps the coverage gaps and notes of a stale comparison without recounting", () => {
+    const outcome = filesOutcome([record({ timestampEpoch: null })]);
+    if (outcome.status !== "partial") throw new Error("expected partial");
+    const notes = ["Periods are computed on this computer's clock"];
+    const countCurrent = vi.fn(() => TALLY);
+    const view = buildComparisonPresentation(input({
+      state: settledState({ status: "partial", result: { ...outcome.result, notes } }),
+      snapshotEpoch: ANCHOR + 3 * HOUR,
+      countCurrent,
+    }));
+    expect(view).toMatchObject({ phase: "stale", reasons: outcome.result.gaps, notes, deltas: null });
+    expect(countCurrent).not.toHaveBeenCalled();
+  });
+
+  it("explains the comparison counts when the tiles use a different snapshot within tolerance", () => {
+    const countCurrent = vi.fn(() => TALLY);
+    const view = buildComparisonPresentation(input({
+      state: settledState(fresh), snapshotEpoch: ANCHOR + length / 100, countCurrent,
+    }));
+    const { kpis } = buildEvtxChartData({
+      records: [record({ timestampEpoch: ANCHOR, level: "Error", provider: "A", eventId: 1 })],
+      chains: null, hideRules: [], channelOrder: ["System"], timeZoneMode: "utc",
+      loadedChannelCount: 1, textLogCount: 0, comparison: view.deltas,
+    });
+    expect(kpis.find((tile) => tile.id === "errors")).toMatchObject({
+      value: 1, sublabel: "\u25b2 3\u00d7 vs prior 24 h",
+    });
+    expect(kpis.find((tile) => tile.id === "distinctIds")).toMatchObject({
+      value: 1, sublabel: "1 new vs prior 24 h",
+    });
+    expect(countCurrent).toHaveBeenCalledTimes(1);
+    expect(view.notes).toEqual([
+      "The tiles use a different snapshot. Changes use 6 errors and 2 distinct event IDs from the comparison's current period.",
+    ]);
+    expect(buildComparisonPresentation(input({ state: settledState(fresh) })).notes).toEqual([]);
   });
 
   it("withholds the delta, says what each side covers, and offers a re-compare", () => {

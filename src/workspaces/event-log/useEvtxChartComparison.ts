@@ -107,7 +107,6 @@ export function useEvtxChartComparison(
         pendingRefresh.current !== request ||
         generation === null || current.loadGeneration !== generation ||
         current.isLoading || isEventLogSourceClearing(current) ||
-        current.coverageDetails.some((gap) => gap.kind === "cancelled") ||
         comparisonInputsChanged(current, before) ||
         idle.phase !== "idle" || getComparisonState() !== idle
       ) return;

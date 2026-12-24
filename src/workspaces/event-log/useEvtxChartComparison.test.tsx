@@ -427,6 +427,39 @@ describe("useEvtxChartComparison", () => {
       useComparisonStore.setState({ state: { phase: "settled", outcome: liveOutcome() } });
     }
 
+    it.each([false, true])("distinguishes a retained cancellation from a stopped refresh (stopped=%s)", async (stopped) => {
+      const retained = { source: "Security", kind: "cancelled", reason: "operator stopped the load" };
+      const refresh = vi.fn(useEvtxStore.getInitialState().refreshLoadedChannels);
+      setFiles(coveringRecords(), {
+        sourceMode: "live",
+        loadedChannels: new Set(["System"]),
+        selectedChannels: new Set(["System", "Security"]),
+        coverageDetails: [retained],
+        refreshLoadedChannels: refresh,
+      });
+      useComparisonStore.setState({ state: { phase: "settled", outcome: liveOutcome() } });
+      invoke.mockImplementation(async (command: string, args: { requestId: string }) => {
+        if (command !== "evtx_query_channels") return undefined;
+        return {
+          records: [], channels: [{ name: "System", eventCount: 0, sourceType: "live" }],
+          totalRecords: 0, parseErrors: 0, errorMessages: [],
+          coverageGaps: stopped ? [{ ...retained, source: "System" }] : [],
+          undeliveredTerminals: [{ channel: "System", requestId: args.requestId, sequenceCount: 0, totalRecords: 0 }],
+        };
+      });
+      compareSpy.mockResolvedValue(undefined);
+      const { result } = renderHook(() => useEvtxChartComparison(true, ANCHOR + 3 * HOUR));
+      await act(async () => {
+        result.current?.onRecompare();
+        expect(refresh).toHaveBeenCalledTimes(1);
+        const generation = await refresh.mock.results[0].value;
+        expect(generation).toBe(stopped ? null : useEvtxStore.getState().loadGeneration);
+      });
+      expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ channels: ["System"] }));
+      expect(useEvtxStore.getState().coverageDetails).toContainEqual(retained);
+      expect(compareSpy).toHaveBeenCalledTimes(stopped ? 0 : 1);
+    });
+
     it("reloads the loaded channels first, then compares from the clock, and says it will", async () => {
       staleLive();
       const order: string[] = [];
@@ -487,7 +520,7 @@ describe("useEvtxChartComparison", () => {
           const generation = useEvtxStore.getState().loadGeneration + 1;
           useEvtxStore.setState({ loadGeneration: generation });
           await pending.promise;
-          return takeover === "late stop" ? null : generation;
+          return takeover === "stop" || takeover === "late stop" ? null : generation;
         });
         useEvtxStore.setState({ refreshLoadedChannels: refresh });
         compareSpy.mockResolvedValue(undefined);
