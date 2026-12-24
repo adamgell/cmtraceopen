@@ -27,7 +27,7 @@
  */
 import type { Locator } from "@playwright/test";
 import { compareEventTimes } from "../../src/workspaces/event-log/evtx-time";
-import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
+import { captureElementScreenshot, captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
   EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
@@ -470,5 +470,41 @@ test.describe("event-logs screenshots", () => {
     if (!clip) throw new Error("The event grid has no visible bounds.");
     await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
     await captureScreenshot(page, "event-logs-table-states.png", { ready: grid, clip });
+  });
+
+  test("event-logs chart labels align with the cells at narrow width", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.getByRole("tab", { name: "Charts" }).click();
+    const view = page.getByTestId("evtx-charts-view");
+    const heat = view.getByRole("figure", { name: /^Activity by hour/ });
+    await expect(heat.getByRole("table")).toBeVisible();
+    await expect.poll(() => view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    const cell = await heat.locator("[data-cell]").first().boundingBox();
+    const label = await heat.getByText("00", { exact: true }).boundingBox();
+    expect(cell).not.toBeNull();
+    expect(label).not.toBeNull();
+    expect(Math.abs(cell!.x - label!.x)).toBeLessThanOrEqual(1);
+  });
+
+  test("event-logs charts view", async ({ page }) => {
+    await page.getByRole("tab", { name: "Charts" }).click();
+    await expect(page.getByRole("figure", { name: /^Events by channel/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    // Chart data is throttled; wait for the settled KPI grid and all four figures.
+    await expect(page.getByRole("figure")).toHaveCount(4);
+    await expect(page.getByTestId("kpi-value-events")).not.toHaveText("0");
+    const view = page.getByTestId("evtx-charts-view");
+    await captureScreenshot(page, "event-logs-charts.png", { ready: view });
+    // The element scrolls inside the shell; grow it to its content so one capture shows everything.
+    await view.evaluate((el) => {
+      el.style.overflow = "visible";
+      for (let parent = el.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        parent.style.overflow = "visible";
+        parent.style.height = "auto";
+        parent.style.maxHeight = "none";
+      }
+    });
+    await captureElementScreenshot(page, "event-logs-charts-view.png", view);
   });
 });

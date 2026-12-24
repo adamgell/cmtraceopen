@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { lazy } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -452,7 +452,8 @@ describe("EventLogWorkspace Charts view wiring", () => {
   it("shows a loading state, not 'no events', while a load runs with records present", async () => {
     useEvtxStore.setState({ isLoading: true });
     render(<EventLogWorkspace />);
-    await screen.findByText("Loading events...", {}, { timeout: 10_000 });
+    const charts = within(screen.getByRole("tabpanel", { name: "Charts" }));
+    await charts.findByText("Loading events...", {}, { timeout: 10_000 });
     expect(screen.queryByText(/No events to chart/)).toBeNull();
   });
 
@@ -460,7 +461,8 @@ describe("EventLogWorkspace Charts view wiring", () => {
     useEvtxStore.setState({ isLoading: true });
     render(<EventLogWorkspace />);
     // Real timers until the lazy chunk has loaded; fake timers only for the flip.
-    await screen.findByText("Loading events...", {}, { timeout: 10_000 });
+    const charts = within(screen.getByRole("tabpanel", { name: "Charts" }));
+    await charts.findByText("Loading events...", {}, { timeout: 10_000 });
     vi.useFakeTimers();
     try {
       // The visible rows come back in the same store update that ends the load.
@@ -468,17 +470,17 @@ describe("EventLogWorkspace Charts view wiring", () => {
         useEvtxStore.setState({ isLoading: false });
       });
       expect(screen.queryByText(/No events to chart/)).toBeNull();
-      expect(screen.getByText("Loading events...")).toBeInTheDocument();
+      expect(charts.getByText("Loading events...")).toBeInTheDocument();
       act(() => {
         vi.advanceTimersByTime(CHART_DATA_THROTTLE_MS - 1);
       });
       expect(screen.queryByText(/No events to chart/)).toBeNull();
-      expect(screen.getByText("Loading events...")).toBeInTheDocument();
+      expect(charts.getByText("Loading events...")).toBeInTheDocument();
       act(() => {
         vi.advanceTimersByTime(1);
       });
       expect(screen.queryByText(/No events to chart/)).toBeNull();
-      expect(screen.queryByText("Loading events...")).toBeNull();
+      expect(charts.queryByText("Loading events...")).toBeNull();
       expect(screen.getByTestId("kpi-value-events")).toHaveTextContent("1");
     } finally {
       vi.useRealTimers();

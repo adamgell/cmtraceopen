@@ -258,6 +258,25 @@ describe("EventLogWorkspace status summary", () => {
       expect(visibleSummary()?.events).toMatchObject({ visible: 4, loaded: 4 });
     });
 
+    it("acknowledges partial events in Charts after a stopped live read", async () => {
+      useEvtxLayoutStore.getState().setActiveView("charts");
+      useEvtxStore.setState({
+        sourceMode: "live",
+        channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+        records: [record("Warning")],
+        loadedChannels: new Set(),
+        coverageGaps: ["Application: operator stopped the load after 1 event was fetched (the channel may hold more)"],
+      });
+      render(<EventLogWorkspace />);
+
+      expect(visibleSummary()).toBeNull();
+      const status = await screen.findByText(/Event counts are unknown/i);
+      expect(status).toHaveAttribute("role", "status");
+      expect(status).toHaveTextContent(/partial results/i);
+      expect(status).not.toHaveTextContent(/No Windows event data is available/i);
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
+    });
+
     it("publishes nothing for a live load in which no channel completed", async () => {
       useEvtxLayoutStore.getState().setActiveView("charts");
       // Every core-channel query was refused: the source stays "live" with no loaded channel,

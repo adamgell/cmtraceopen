@@ -708,7 +708,9 @@ export function EventLogWorkspace() {
         ? "Loading events..."
         : readState === "textLogsOnly"
           ? "No Windows events were read. Only text logs were loaded."
-          : "Event counts are unknown. No Windows event data is available."}
+          : sourceMode === "live" && records.length > 0
+            ? "Event counts are unknown. The read was incomplete. View partial results in Table."
+            : "Event counts are unknown. No Windows event data is available."}
     </div>
   ) : (
     <EvtxChartsView
