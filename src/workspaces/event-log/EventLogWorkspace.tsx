@@ -15,7 +15,7 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { cancelActiveLoad, useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -23,6 +23,7 @@ import type { LogEntry } from "../../types/log";
 import { SourcePicker } from "./SourcePicker";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxFilterBar } from "./EvtxFilterBar";
+import { EvtxFilterChips } from "./EvtxFilterChips";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { EventDiagnosisPanel } from "./EventDiagnosisPanel";
 import { EvtxTimeline } from "./EvtxTimeline";
@@ -43,7 +44,6 @@ import {
   type EvtxRailTabId,
   type EvtxViewId,
 } from "./evtx-layout-store";
-import { filesWindowAnchor } from "./evtx-comparison";
 import { selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
@@ -51,7 +51,6 @@ import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
-import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -256,11 +255,8 @@ export function EventLogWorkspace() {
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
-  const nowEpoch = useMemo(
-    () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
-    [sourceMode, records, timeWindow],
-  );
+  // Inspecting the current records does not move their time-window boundary.
+  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
   const visibleRecords = useMemo(
     () =>
       isLoading
@@ -606,6 +602,20 @@ export function EventLogWorkspace() {
     [analysisStatus],
   );
 
+  // The full-screen spinner is for a source's first load only: until a load has completed for the
+  // current source. A later refresh (a live level or Event ID change empties the records and
+  // reloads the loaded channels) keeps the view bar, filter row, chip row, channel pane and rail
+  // mounted, so the control that was just used keeps its focus, an open popover stays open, and the
+  // filter row shows its own busy state. That holds when the first load found nothing, which is
+  // when the operator is most likely to widen a filter. The store records which source a completed
+  // load belonged to, in the same tick the load ends, so a replayed change that starts reading
+  // straight away cannot be rendered before it is known that the first load finished.
+  const remoteMachine = useEvtxStore((s) => s.remoteMachine);
+  const sourcePaths = useEvtxStore((s) => s.sourcePaths);
+  const completedSourceKey = useEvtxStore((s) => s.completedSourceKey);
+  const sourceKey = sourceKeyOf({ sourceMode, remoteMachine, sourcePaths });
+  const firstLoadDone = sourceKey !== null && completedSourceKey === sourceKey;
+
   const hasData =
     scopedLogEntries.length > 0 ||
     (sourceMode !== null &&
@@ -692,7 +702,6 @@ export function EventLogWorkspace() {
     return orderChannelNames(names.filter((name) => !textLogs.has(name)));
   }, [activeView, channels, records, archiveMembers]);
   const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
-  const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
   const chartsViewChains = useMemo(() => {
     if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
         analysisStatus === null || initialTimelinePage === null ||
@@ -705,7 +714,20 @@ export function EventLogWorkspace() {
       findings: [],
     });
   }, [activeView, isLoading, logStoreLoading, timelinePending, timelineError, analysisStatus, initialTimelinePage]);
-  const renderChartsView = () => (
+  const renderChartsView = () => readState !== "events" ? (
+    <div
+      role="status"
+      style={{ padding: 24, fontSize: chartMetrics.fontSize, color: tokens.colorNeutralForeground3 }}
+    >
+      {isLoading
+        ? "Loading events..."
+        : readState === "textLogsOnly"
+          ? "No Windows events were read. Only text logs were loaded."
+          : sourceMode === "live" && records.length > 0
+            ? "Event counts are unknown. The read was incomplete. View partial results in Table."
+            : "Event counts are unknown. No Windows event data is available."}
+    </div>
+  ) : (
     <EvtxChartsView
       key={loadGeneration}
       records={visibleRecords}
@@ -717,7 +739,6 @@ export function EventLogWorkspace() {
       textLogCount={textLogSourceCount}
       loading={isLoading}
       windowLabel={chartWindowLabel(timeWindow)}
-      comparison={chartComparison}
       metrics={chartMetrics}
       visualTokens={visualTokens}
     />
@@ -748,7 +769,7 @@ export function EventLogWorkspace() {
     </div>
   );
 
-  if (isLoading && records.length === 0) {
+  if (isLoading && records.length === 0 && !firstLoadDone) {
     return (
       <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
         {loadErrorAlert}
@@ -797,6 +818,7 @@ export function EventLogWorkspace() {
       {isLoading && <ProgressBar style={{ width: "100%", flexShrink: 0 }} />}
       <EvtxViewBar nowEpoch={nowEpoch} />
       <EvtxFilterBar nowEpoch={nowEpoch} />
+      <EvtxFilterChips visibleCount={visibleRecords.length} loadedCount={records.length} />
       <EvtxCoverageBanner />
       <EventDiagnosisPanel summary={diagnosis} />
 

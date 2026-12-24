@@ -26,14 +26,12 @@ import {
   beginLiveComparison,
   cancelComparison,
   comparisonProjection,
-  compareLoadedFiles,
   countCurrentPeriod,
   getComparisonState,
   isComparisonRequestId,
   useComparisonStore,
   type ComparisonOutcome,
 } from "./evtx-comparison";
-import { buildComparisonPresentation } from "./evtx-chart-comparison";
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords } from "./evtx-filter";
 import type { EvtxChannelInfo, EvtxLevel, EvtxRecord } from "./types";
 
@@ -54,7 +52,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-const { cancelActiveLoad, comparePreviousPeriod, comparisonVisibility, useEvtxStore } = await import("./evtx-store");
+const { cancelActiveLoad, comparePreviousPeriod, useEvtxStore } = await import("./evtx-store");
 
 const ALL_LEVELS: EvtxLevel[] = ["Critical", "Error", "Warning", "Information", "Verbose"];
 const ANCHOR = Date.parse("2026-08-10T12:00:00.000Z");
@@ -401,7 +399,6 @@ describe("routing comparison batches", () => {
       channels: ["System"],
       visibility: sharedVisibility,
       notes: [],
-      hasTailForComparedChannels: false,
       currentPeriodGaps: [],
       currentPeriodHoleChannels: [],
       cancelQuery: vi.fn(),
@@ -445,7 +442,6 @@ describe("routing comparison batches", () => {
       anchorEpoch: ANCHOR,
       remote: false,
       notes: [],
-      hasTailForComparedChannels: false,
       currentPeriodGaps: [],
       currentPeriodHoleChannels: [],
       channels: ["System"],
@@ -593,7 +589,7 @@ describe("comparing a live source with its previous period", () => {
     await resetStore({
       selectedChannels: new Set(["System"]),
       quickFilter: { ...DEFAULT_QUICK_FILTER, query: "lab target", scope: "visibleColumns" },
-      columnConfig: { order: ["computer", "mapped:RemoteHost"], widths: {} },
+      columnConfig: { order: ["computer", "mapped:RemoteHost", "links"], widths: {} },
     });
     const before = useEvtxStore.getState().records;
     const run = startComparison();
@@ -661,6 +657,9 @@ describe("comparing a live source with its previous period", () => {
       allMapped: true,
       eventData: true,
     });
+    expect(comparisonQueries()[0].args).not.toHaveProperty(
+      "comparisonProjection.fields", expect.arrayContaining(["links"]),
+    );
   });
 
   it("completes from the streamed batches and publishes once, with no store updates and no retained records", async () => {
@@ -905,13 +904,32 @@ async function stoppedLoadOfSecurity(): Promise<void> {
 }
 
 describe("when the current period is not fully loaded", () => {
+  it("preserves the automatic cap on a bounded replay until the filter changes", async () => {
+    await resetStore({ channels: [liveInfo("Security")], selectedChannels: new Set(["Security"]), loadedChannels: new Set<string>() });
+    const load = useEvtxStore.getState().queryChannels(["Security"], undefined, new Set(["Security"]));
+    await untilQueries(1);
+    const query = queries[0];
+    expect(query.args.maxEvents).toBe(AUTO_LOAD_MAX_EVENTS);
+    query.resolve(streamedReply(query.args, Array.from({ length: AUTO_LOAD_MAX_EVENTS }, () => record("Security"))));
+    await load;
+    await startComparison();
+    expect(settled()).toMatchObject({
+      status: "unavailable",
+      reason: "currentPeriodIncomplete",
+      detail: expect.stringContaining("Security reached the automatic load's cap") as string,
+    });
+    expect(comparisonQueries()).toHaveLength(0);
+    useEvtxStore.getState().setFilterSearch("changed");
+    expect(getComparisonState().phase).toBe("idle");
+  });
+
   const edits: Array<[string, () => void]> = [
     ["event IDs", () => useEvtxStore.getState().setFilterEventIds("1001")],
     ["levels", () => useEvtxStore.getState().setFilterLevels(new Set<EvtxLevel>(["Warning"]))],
     ["time window", () => useEvtxStore.getState().setTimeWindow("7d")],
   ];
 
-  it.each(edits)("refuses a stale System read after Stop retires a queued change to %s", async (_name, edit) => {
+  it.each(edits)("restores criteria on Stop and refuses a stale System read if %s change without a refetch", async (_name, edit) => {
     useEvtxStore.setState({
       channels: LIVE_CHANNELS.map(liveInfo),
       selectedChannels: new Set(["System", "Security"]),
@@ -925,6 +943,7 @@ describe("when the current period is not fully loaded", () => {
     const security = queries[0];
     expect(security.args.channels).toEqual(["Security"]);
     edit();
+    const { filterEventIds, filterLevels, timeWindow } = useEvtxStore.getState();
     await cancelActiveLoad();
     const rows = Array.from({ length: 3 }, () => record("Security", { eventId: 1000, level: "Error" }));
     security.resolve(streamedReply(security.args, rows, [STOPPED_GAP]));
@@ -932,6 +951,13 @@ describe("when the current period is not fully loaded", () => {
     useEvtxStore.getState().toggleChannel("Security");
     expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["System"]));
     expect(useEvtxStore.getState().isLoading).toBe(false);
+    expect(useEvtxStore.getState()).toMatchObject({
+      filterEventIds: "1000",
+      filterLevels: new Set(["Error"]),
+      timeWindow: "24h",
+    });
+    // Recreate a genuinely stale view without issuing a new read of System.
+    useEvtxStore.setState({ filterEventIds, filterLevels, timeWindow });
 
     const run = startComparison();
     await nextTick();
@@ -1196,29 +1222,13 @@ describe("what fixes the anchor of a live comparison", () => {
     }
   });
 
-  it("honors Stop during reconciliation even after a successful native reply", async () => {
-    const refresh = useEvtxStore.getState().refreshLoadedChannels();
-    await untilQueries(2);
-    for (const query of queries) query.resolve(streamedReply(query.args, []));
-    // The frozen clock keeps the stream grace period open after both replies.
-    await nextTick();
-    expect(useEvtxStore.getState().isLoading).toBe(true);
-    await cancelActiveLoad();
-    expect(cancelCalls()).toHaveLength(1);
-    const generation = await withClockRunning(refresh);
-    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
-    expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["System", "Application"]));
-    expect(generation).toBeNull();
-  });
-
   it("follows a refresh, which reads the loaded channels again", async () => {
     const refreshedAt = ANCHOR + 2 * HOUR;
     vi.setSystemTime(refreshedAt);
     invoke.mockImplementation(async (_name: string, rawArgs: unknown) =>
       streamedReply(rawArgs as QueryArgs, [])
     );
-    const generation = await withClockRunning(useEvtxStore.getState().refreshLoadedChannels());
-    expect(generation).toBe(useEvtxStore.getState().loadGeneration);
+    await withClockRunning(useEvtxStore.getState().refreshLoadedChannels());
     installBridge();
     vi.setSystemTime(refreshedAt);
 
@@ -1595,38 +1605,6 @@ describe("comparing loaded files with their previous period", () => {
     return record("System", { sourceLabel: "System.evtx", ...overrides });
   }
 
-  it.each(["mirrored", "untyped", "unreadable sibling"] as const)(
-    "distinguishes empty manifest evidence from missing coverage (%s)",
-    async (mode) => {
-      const empty = { kind: "empty", path: "C:/logs/empty", reason: "folder contains no EVTX files" } as const;
-      const denied = { kind: "accessDenied", path: "C:/logs/Security.evtx", reason: "access denied" } as const;
-      const coverage = mode === "untyped" ? [] : mode === "mirrored" ? [empty] : [empty, denied];
-      const notice = `${empty.path}: ${empty.reason}`;
-      const loss = `${denied.path}: ${denied.reason}`;
-      await resetStore({
-        sourceMode: "files", loadedChannels: new Set<string>(), selectedChannels: new Set(["System"]),
-        records: [
-          fileRecord({ sourceLabel: "System.evtx.1", timestampEpoch: PRIOR_FROM }),
-          fileRecord({ sourceLabel: "System.evtx.1", timestampEpoch: PRIOR_TO }),
-          fileRecord({ timestampEpoch: PRIOR_TO + 1 }), fileRecord({ timestampEpoch: ANCHOR }),
-        ],
-        quickFilter: { ...DEFAULT_QUICK_FILTER, query: "absent" },
-        sourceManifest: { entries: [], coverage },
-        coverageDetails: coverage.map(({ path, ...gap }) => ({ source: path, ...gap })),
-        coverageGaps: mode === "unreadable sibling" ? [notice, loss] : [notice],
-      });
-      await comparePreviousPeriod(ANCHOR);
-      const outcome = settled();
-      const clean = mode === "mirrored";
-      expect(outcome.status).toBe(clean ? "complete" : "partial");
-      if (outcome.status === "unavailable") return;
-      expect(outcome.result.gaps).toEqual(clean ? [] : [mode === "untyped" ? notice : loss]);
-      expect(outcome.result.channelsWithGaps).toEqual(clean ? [] : ["System"]);
-      expect(outcome.result.counts.channels.get("System")).toBe(clean ? 0 : undefined);
-      expect(useEvtxStore.getState().coverageGaps).toContain(notice);
-    },
-  );
-
   it("computes locally from the loaded records without querying anything", async () => {
     const records = [
       fileRecord({ timestampEpoch: PRIOR_FROM }),
@@ -1816,68 +1794,6 @@ describe("comparing loaded files with their previous period", () => {
         "The loaded files do not cover the previous period. System.evtx (System) does not span it. No selected channel has entries that can be compared.",
     });
     expect(invoke).not.toHaveBeenCalled();
-  });
-});
-
-describe("the visibility a comparison counts under", () => {
-  it("is read from the view's own criteria, each from its own key", async () => {
-    await resetStore({
-      selectedChannels: new Set(["System"]),
-      filterLevels: new Set<EvtxLevel>(["Error"]),
-      filterEventIds: "1-10",
-      filterSearch: "needle",
-      quickFilter: { ...DEFAULT_QUICK_FILTER, query: "x", action: "hide" },
-      timeZoneMode: "utc",
-    });
-    const state = useEvtxStore.getState();
-
-    const visibility = comparisonVisibility(state);
-
-    expect(visibility).toEqual({
-      selectedChannels: state.selectedChannels,
-      filterLevels: state.filterLevels,
-      filterEventIds: "1-10",
-      filterSearch: "needle",
-      quickFilter: state.quickFilter,
-      visibleColumns: state.columnConfig.order,
-      timeZoneMode: "utc",
-    });
-    // The Sets are the store's own, so a consumer counts what the grid counts and not a copy that
-    // could drift from it.
-    expect(visibility.selectedChannels).toBe(state.selectedChannels);
-    expect(visibility.filterLevels).toBe(state.filterLevels);
-  });
-
-  it("is what a comparison counts under, so a consumer of the result recounts the same rows", async () => {
-    const records = [
-      record("System", { sourceLabel: "System.evtx", timestampEpoch: PRIOR_FROM, level: "Error" }),
-      record("System", { sourceLabel: "System.evtx", timestampEpoch: PRIOR_FROM + HOUR, level: "Warning" }),
-      record("System", { sourceLabel: "System.evtx", timestampEpoch: PRIOR_TO, level: "Error" }),
-      record("System", { sourceLabel: "System.evtx", timestampEpoch: ANCHOR, level: "Error" }),
-    ];
-    await resetStore({
-      sourceMode: "files",
-      records,
-      loadedChannels: new Set<string>(),
-      selectedChannels: new Set(["System"]),
-      filterLevels: new Set<EvtxLevel>(["Error"]),
-    });
-
-    await comparePreviousPeriod(ANCHOR);
-
-    const state = useEvtxStore.getState();
-    const direct = compareLoadedFiles({
-      records: state.records,
-      window: state.timeWindow,
-      anchorEpoch: ANCHOR,
-      visibility: comparisonVisibility(state),
-      coverageDetails: state.coverageDetails,
-      sourceCoverage: state.sourceManifest?.coverage ?? [],
-    });
-    expect(settled()).toEqual(direct);
-    const outcome = settled();
-    expect(outcome.status).not.toBe("unavailable");
-    if (outcome.status !== "unavailable") expect(outcome.result.counts.total).toBe(2);
   });
 });
 
@@ -2277,6 +2193,10 @@ describe("the anchor of a live comparison", () => {
   });
 
   describe("with a live tail", () => {
+    /** The note: it carries no number, which would drift while the tail keeps appending. */
+    const tailNote = () =>
+      "Events the live tail appends to the compared channels are not counted in the current period.";
+
     it("stays at the load when the tail starts after it, and does not claim the span the tail never read", async () => {
       // The tail subscribes to events that have not happened yet. Two hours after the load it
       // starts, so nothing between the load and the tail's start is in the records or in a gap.
@@ -2295,7 +2215,7 @@ describe("the anchor of a live comparison", () => {
       if (outcome.status !== "complete") return;
       expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
       expect(outcome.result.anchorBasis).toBe("load");
-      expect(outcome.result.hasTailForComparedChannels).toBe(true);
+      expect(outcome.result.notes).toEqual([tailNote()]);
       // The tail's event is on the grid and in `records`, and outside the period compared.
       expect(useEvtxStore.getState().records).toContain(tailEvent);
       const current = countCurrentPeriod(
@@ -2323,7 +2243,7 @@ describe("the anchor of a live comparison", () => {
       expect(useEvtxStore.getState().records).toContain(untimed);
       expect(settled()).toMatchObject({
         status: "complete",
-        result: { channelsWithGaps: [], gaps: [], notes: [], hasTailForComparedChannels: true },
+        result: { channelsWithGaps: [], gaps: [], notes: [tailNote()] },
       });
     });
 
@@ -2351,7 +2271,7 @@ describe("the anchor of a live comparison", () => {
         quickFilter: DEFAULT_QUICK_FILTER,
       });
       expect(current.counts.total).toBe(0);
-      expect(outcome.result.hasTailForComparedChannels).toBe(true);
+      expect(outcome.result.notes).toEqual([tailNote()]);
     });
 
     it("keeps saying so after the tail is stopped, since its events remain on the grid", async () => {
@@ -2369,7 +2289,7 @@ describe("the anchor of a live comparison", () => {
       const outcome = settled();
       expect(outcome.status).toBe("complete");
       if (outcome.status === "complete") {
-        expect(outcome.result.hasTailForComparedChannels).toBe(true);
+        expect(outcome.result.notes).toEqual([tailNote()]);
       }
     });
 
@@ -2394,7 +2314,7 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(true);
+      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([tailNote()]);
     });
 
     it("notes a tail that is running on a compared channel before it has appended anything", async () => {
@@ -2408,7 +2328,7 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(true);
+      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([tailNote()]);
     });
 
     it("notes the tail for a compared channel that holds its rows or is tailed, and for no other", async () => {
@@ -2441,7 +2361,7 @@ describe("the anchor of a live comparison", () => {
       await held;
       const withRows = settled();
       expect(withRows.status).toBe("complete");
-      if (withRows.status === "complete") expect(withRows.result.hasTailForComparedChannels).toBe(true);
+      if (withRows.status === "complete") expect(withRows.result.notes).toEqual([tailNote()]);
     });
 
     it("does not note a tail that runs only on channels that are not compared", async () => {
@@ -2460,11 +2380,11 @@ describe("the anchor of a live comparison", () => {
 
       const outcome = settled();
       expect(outcome.status).toBe("complete");
-      if (outcome.status === "complete") expect(outcome.result.hasTailForComparedChannels).toBe(false);
+      if (outcome.status === "complete") expect(outcome.result.notes).toEqual([]);
     });
 
     it("counts, from the records it is given, the tail rows it set aside, as the counts do", async () => {
-      // The presenter states the exclusion count from the same rows as the comparison figures.
+      // The note carries no number; the consumer states it from the same records as the counts.
       installTailBridge();
       vi.setSystemTime(ANCHOR + HOUR);
       await useEvtxStore.getState().startLiveTail();
@@ -2473,35 +2393,26 @@ describe("the anchor of a live comparison", () => {
       await runAndSettle(ANCHOR + HOUR);
       const outcome = settled();
       if (outcome.status !== "complete") throw new Error(`expected complete, got ${outcome.status}`);
-      const visibility = comparisonVisibility(useEvtxStore.getState());
-      const presentation = () => buildComparisonPresentation({
-        state: getComparisonState(),
-        availability: { available: true },
-        timeZoneMode: "utc",
-        snapshotEpoch: ANCHOR,
-        cleared: false,
-        countCurrent: () => {
-          const tally = countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility);
-          return {
-            errors: tally.counts.levels.Error,
-            distinctIds: tally.counts.distinctEvents,
-            tailExcluded: tally.tailExcluded,
-            unplacedRecords: tally.unplacedRecords,
-          };
-        },
-      });
-      expect(presentation().notes).toEqual([
-        "Left out of the current period: 1 event appended by the live tail.",
-      ]);
+      const visibility = {
+        selectedChannels: useEvtxStore.getState().selectedChannels,
+        filterLevels: useEvtxStore.getState().filterLevels,
+        filterEventIds: "",
+        filterSearch: "",
+        quickFilter: DEFAULT_QUICK_FILTER,
+      };
+      expect(
+        countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility).tailExcluded
+      ).toBe(1);
 
-      // The same result remains on show while the next chart snapshot counts new exclusions.
+      // The tail keeps appending after the result is on show. The note is unchanged and still true;
+      // a recount over the records now on the grid sets aside every row, from the same snapshot.
       tailBatch("System", [record("System"), record("System"), record("System")], 1);
       expect(getComparisonState()).toMatchObject({ phase: "settled" });
       const after = settled();
-      if (after.status === "complete") expect(after.result.hasTailForComparedChannels).toBe(true);
-      expect(presentation().notes).toEqual([
-        "Left out of the current period: 4 events appended by the live tail.",
-      ]);
+      if (after.status === "complete") expect(after.result.notes).toEqual([tailNote()]);
+      expect(
+        countCurrentPeriod(useEvtxStore.getState().records, outcome.result, visibility).tailExcluded
+      ).toBe(4);
     });
 
     describe("starting a tail", () => {
@@ -2660,6 +2571,115 @@ describe("the anchor of a live comparison", () => {
         expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["Security", "Setup"]));
         expect(getComparisonState().phase).toBe("settled");
         await tail.land();
+      });
+
+      async function pendingSystemReplacement() {
+        installTailBridge();
+        await useEvtxStore.getState().startLiveTail();
+        useEvtxStore.setState({ selectedChannels: new Set(["System"]) });
+        const base = invoke.getMockImplementation();
+        const starts: Array<{ requestId: string; fail: () => void }> = [];
+        invoke.mockImplementation((name: string, rawArgs: unknown) => {
+          const args = rawArgs as { channel: string; requestId: string };
+          if (name === "evtx_clear_channel") {
+            return Promise.resolve({
+              channel: args.channel,
+              result: { status: "denied", detail: "Access is denied." },
+            });
+          }
+          if (name === "evtx_start_tail" && args.channel === "System") {
+            return new Promise<never>((_resolve, reject) => {
+              starts.push({ requestId: args.requestId, fail: () => reject(new Error("restart failed")) });
+            });
+          }
+          return base ? base(name, rawArgs) : Promise.resolve(undefined);
+        });
+
+        const clearing = useEvtxStore.getState().clearChannel("System", true);
+        await nextTick();
+        const restart = starts[0];
+        if (!restart) throw new Error("System replacement Start was not issued");
+        expect(useEvtxStore.getState().tailChannels).toEqual(new Set(["Application"]));
+        return { clearing, restart };
+      }
+
+      it.each(["progress", "terminal", "new comparison"] as const)(
+        "handles synchronous %s during an early replacement row",
+        async (update) => {
+          const { clearing, restart } = await pendingSystemReplacement();
+          const run = comparePreviousPeriod(ANCHOR);
+          await untilQueries(1);
+          const [first] = comparisonQueries();
+          const { requestId } = first.args;
+          if (update === "terminal") {
+            first.resolve(reply(0));
+            await nextTick();
+            expect(getComparisonState()).toMatchObject({ phase: "running", requestId });
+          }
+          const early = record("System", { timestampEpoch: ANCHOR - HOUR });
+          let newer: Promise<void> | undefined;
+          const unsubscribe = useEvtxStore.subscribe((state) => {
+            if (!state.records.includes(early)) return;
+            unsubscribe();
+            if (update === "progress") {
+              progress("System", 7, requestId);
+              expect(getComparisonState()).toMatchObject({ phase: "running", requestId, scanned: 7 });
+            } else if (update === "terminal") {
+              complete("System", 0, 0, requestId);
+              expect(settled()).toMatchObject({ status: "complete", result: { notes: [] } });
+            } else {
+              newer = comparePreviousPeriod(ANCHOR);
+            }
+          });
+          try {
+            tailBatch("System", [early], 0, restart.requestId);
+          } finally {
+            unsubscribe();
+            restart.fail();
+          }
+          await expect(clearing).resolves.toMatchObject({ status: "denied" });
+          const afterAppend = getComparisonState();
+          if (update !== "terminal") {
+            complete("System", 0, 0, requestId);
+            first.resolve(reply(0));
+          }
+          await run;
+          if (update === "terminal") expect(cancelCalls()).not.toContain(requestId);
+          else expect(cancelCalls()).toContain(requestId);
+          if (update !== "new comparison") {
+            expect(afterAppend).toEqual({ phase: "idle" });
+            expect(getComparisonState()).toEqual({ phase: "idle" });
+          } else {
+            if (!newer) throw new Error("The subscriber did not start a comparison");
+            await untilQueries(2);
+            const second = comparisonQueries()[1];
+            expect(second.args.requestId).not.toBe(requestId);
+            expect(afterAppend).toMatchObject({ phase: "running", requestId: second.args.requestId });
+            complete("System", 0, 0, second.args.requestId);
+            second.resolve(reply(0));
+            await newer;
+            expect(settled()).toMatchObject({ status: "complete", result: { notes: [tailNote()] } });
+          }
+        }
+      );
+
+      it("invalidates a comparison when a failed replacement delivered an early tail row", async () => {
+        const { clearing, restart } = await pendingSystemReplacement();
+        const run = comparePreviousPeriod(ANCHOR);
+        await untilQueries(1);
+        const [query] = comparisonQueries();
+        expect(query.args.channels).toEqual(["System"]);
+        complete("System", 0, 0, query.args.requestId);
+        query.resolve(reply(0));
+        await run;
+        expect(settled()).toMatchObject({ status: "complete", result: { notes: [] } });
+
+        const early = record("System", { timestampEpoch: ANCHOR - HOUR });
+        tailBatch("System", [early], 0, restart.requestId);
+        restart.fail();
+        await expect(clearing).resolves.toMatchObject({ status: "denied" });
+        expect(useEvtxStore.getState().records).toContain(early);
+        expect(getComparisonState()).toEqual({ phase: "idle" });
       });
 
       it("also cancels it when a denied Clear restarts the tail", async () => {

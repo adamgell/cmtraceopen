@@ -31,7 +31,6 @@ it("cancels a running comparison when denied Clear restores only its channel und
     anchorEpoch: Date.parse("2026-08-10T12:00:00.000Z"),
     remote: false,
     notes: [],
-    hasTailForComparedChannels: false,
     channels: ["System"],
     visibility: useEvtxStore.getState(),
     currentPeriodGaps: [],
