@@ -246,6 +246,7 @@ describe("nightly channel workflow helpers", () => {
         await writeFile(path.join(artifactDir, `${file}.sig`), `${file}-signature\n`);
       }
 
+      const runUrl = "https://github.com/adamgell/cmtraceopen/actions/runs/42";
       const build = () => buildNightlyManifest({
         assetsDir,
         assetPrefix,
@@ -253,7 +254,7 @@ describe("nightly channel workflow helpers", () => {
         tagName: "nightly",
         displayVersion: "1.3.2-nightly.20260514.42.gabc123def456",
         buildId: "20260514.42.abc123def456",
-        runUrl: "https://github.com/adamgell/cmtraceopen/actions/runs/42",
+        runUrl,
         pubDate: new Date("2026-05-14T07:00:00.000Z"),
       });
 
@@ -265,8 +266,9 @@ describe("nightly channel workflow helpers", () => {
       const manifest = JSON.parse(await readFile(await build(), "utf8"));
 
       assert.equal(manifest.version, "1.3.2-nightly.20260514.42.gabc123def456");
-      assert.equal(manifest.notes.split("\n")[0], "CMTrace Open nightly 20260514.42.abc123def456");
-      assert.ok(manifest.notes.includes("https://github.com/adamgell/cmtraceopen/actions/runs/42"));
+      const lines = manifest.notes.split("\n");
+      assert.equal(lines[0], "CMTrace Open nightly 20260514.42.abc123def456");
+      assert.deepEqual(lines.filter(line => line.startsWith("Workflow run:")), [`Workflow run: ${runUrl}`]);
       assert.match(manifest.notes, /Windows.*portable.*Scoop.*MSI/i);
       assert.match(manifest.notes, /skip this update.*standalone EXE.*update through Scoop/i);
       for (const [arch, suffix] of [["x86_64", "x64"], ["aarch64", "arm64"]]) {
