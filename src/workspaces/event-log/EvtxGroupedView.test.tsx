@@ -38,6 +38,7 @@ import {
   type ChannelReadRecord,
 } from "./evtx-store";
 import { selectVisibleRecords } from "./evtx-filter";
+import { stubGroupedViewport } from "./evtx-test-dom";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { EvtxLevel, EvtxRecord } from "./types";
@@ -157,31 +158,10 @@ function renderTable({
   );
 }
 
-/** jsdom does no layout: give the scroller a viewport so the real virtualizer can size it. */
 let restoreLayout: (() => void) | null = null;
-function stubScrollerHeight(height: number) {
-  const proto = HTMLElement.prototype;
-  const originalHeight = Object.getOwnPropertyDescriptor(proto, "offsetHeight");
-  const originalWidth = Object.getOwnPropertyDescriptor(proto, "offsetWidth");
-  Object.defineProperty(proto, "offsetHeight", {
-    configurable: true,
-    get(this: HTMLElement) {
-      return this.dataset.evtxGroupedScroller !== undefined ? height : 0;
-    },
-  });
-  Object.defineProperty(proto, "offsetWidth", {
-    configurable: true,
-    get(this: HTMLElement) {
-      return this.dataset.evtxGroupedScroller !== undefined ? 1200 : 0;
-    },
-  });
-  restoreLayout = () => {
-    if (originalHeight) Object.defineProperty(proto, "offsetHeight", originalHeight);
-    if (originalWidth) Object.defineProperty(proto, "offsetWidth", originalWidth);
-  };
-}
-
-beforeEach(() => stubScrollerHeight(600));
+beforeEach(() => {
+  restoreLayout = stubGroupedViewport(600);
+});
 
 afterEach(() => {
   cleanup();

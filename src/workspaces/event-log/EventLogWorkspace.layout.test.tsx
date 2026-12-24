@@ -32,7 +32,7 @@ vi.mock("./UnifiedTimelineView", () => ({
 import { useLogStore } from "../../stores/log-store";
 import { EventLogWorkspace, EvtxViewHost, type EvtxViewEntry } from "./EventLogWorkspace";
 import { EvtxViewBar } from "./EvtxViewBar";
-import { requireElement, stubLayout } from "./evtx-test-dom";
+import { requireElement, stubGroupedViewport, stubLayout } from "./evtx-test-dom";
 import {
   EVTX_LAYOUT_STORAGE_KEY,
   sanitizeLayout,
@@ -303,16 +303,7 @@ describe("EventLogWorkspace three-column shell", () => {
 
   it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", () => {
     // jsdom does no layout; the virtualized list needs a viewport height to render rows.
-    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
-    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
-      configurable: true,
-      get(this: HTMLElement) {
-        return this.dataset.evtxGroupedScroller !== undefined ? 400 : 0;
-      },
-    });
-    onTestFinished(() => {
-      if (original) Object.defineProperty(HTMLElement.prototype, "offsetHeight", original);
-    });
+    onTestFinished(stubGroupedViewport(400));
     render(<EventLogWorkspace />);
     fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
     const panel = screen.getByRole("tabpanel");
