@@ -346,7 +346,8 @@ describe("a queued change that was not stopped", () => {
       });
       if (action !== "reset") {
         useEvtxStore.getState().setLoadError("expansion unavailable");
-        finish!();
+        if (!finish) throw new Error("Expected beginSourceOpen to provide a finish callback");
+        finish();
         finish = undefined;
         await vi.waitFor(() => expect(queries()).toHaveLength(3));
         await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
@@ -398,7 +399,8 @@ describe("a queued change that was not stopped", () => {
         await vi.waitFor(() => expect(finish).toBeDefined());
         expect(queries()).toHaveLength(2);
         useEvtxStore.getState().setLoadError("expansion unavailable");
-        finish!();
+        if (!finish) throw new Error("Expected beginSourceOpen to provide a finish callback");
+        finish();
         finish = undefined;
       }
       await vi.waitFor(() => expect(queries()).toHaveLength(4));
@@ -1035,7 +1037,12 @@ describe("an explicit Load's replay also reads the channels that hold partial re
     expect(
       useEvtxStore.getState().coverageDetails.filter((detail) => detail.source === "Security"),
     ).toEqual([
-      { source: "Security", kind: "record", reason: "not read (the service refused the read)" },
+      {
+        source: "Security",
+        unreadChannel: "Security",
+        kind: "record",
+        reason: "not read (the service refused the read)",
+      },
     ]);
   });
 });

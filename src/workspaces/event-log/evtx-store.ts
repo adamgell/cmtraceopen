@@ -335,7 +335,12 @@ function liveCoverageSource(machine: string | null | undefined, channel: string)
 }
 
 function liveQueryFailure(machine: string | null, channel: string, message: string): EvtxCoverageGap {
-  return { ...liveCoverageSource(machine, channel), kind: "record", reason: `not read (${message})` };
+  return {
+    ...liveCoverageSource(machine, channel),
+    unreadChannel: channel,
+    kind: "record",
+    reason: `not read (${message})`,
+  };
 }
 
 type TailCoverageOwner = {
@@ -2371,7 +2376,20 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const remoteMachine = state.remoteMachine;
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
-    // Only a committed full refresh replaces the rows and retires their coverage.
+    // A refusal remains evidence until that exact channel is retried.
+    // Use the actual refresh request, which can include partial reads.
+    const unreadChannels = new Set(current.selectedChannels);
+    for (const channel of loaded) unreadChannels.delete(channel);
+    const unreadSources = new Set(
+      [...unreadChannels].map((channel) => liveCoverageSource(remoteMachine, channel).source)
+    );
+    const retainedGaps = current.coverageDetails.filter((gap) =>
+      (gap.kind === "accessDenied" || gap.unreadChannel !== undefined) &&
+      (gap.remoteMachine ?? null) === remoteMachine &&
+      unreadSources.has(gap.source) &&
+      (gap.unreadChannel === undefined ||
+        gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source)
+    );
     retiringTailCoverage.clear();
     set({
       records: [],
@@ -2381,8 +2399,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadGeneration: generation,
       isLoading: true,
       loadError: mode === preserveSourceOpenError ? state.loadError : null,
-      coverageGaps: [],
-      coverageDetails: [],
+      coverageGaps: retainedGaps.map(formatCoverageGap),
+      coverageDetails: retainedGaps,
       tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
       archiveMembers: [],
     });
