@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { appendEventLogAnalysisChunk } from "../../lib/commands";
+import {
+  buildEventLogAnalysisSession,
+  EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT,
+  EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
+} from "./event-analysis-session";
 import {
   buildSameIdSeries,
   correlationBreakdown,
@@ -13,6 +18,15 @@ import {
   summarizeRecords,
 } from "./evtx-insights-data";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
+
+vi.mock("../../lib/commands", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/commands")>(),
+  createEventLogAnalysisSession: async () => ({ sessionId: "analysis-session" }),
+  appendEventLogAnalysisChunk: vi.fn(),
+  finalizeEventLogAnalysisSession: vi.fn(),
+  queryEventLogAnalysisTimeline: vi.fn(),
+  diagnoseEventLogAnalysisSession: vi.fn(),
+}));
 
 function record(id: number, overrides: Partial<EvtxRecord> = {}): EvtxRecord {
   return {
@@ -276,19 +290,27 @@ describe("findingForRecord", () => {
     const live = findingWith(evidence({ machine: HOST, source: `Remote: ${HOST}` }));
     expect(findingForRecord([live], remote, [remote])).toBe(live);
   });
-  it("matches when the provider and channel were digest-bounded in transit", () => {
+  it("matches oversized projected identities while keeping source digests case-sensitive", async () => {
     const longProvider = `Microsoft-Windows-${"Very".repeat(80)}-Provider`;
-    const longChannel = `${longProvider}/Admin`;
-    const rec = record(1, { provider: longProvider, channel: longChannel });
-    const bound = (value: string) =>
-      boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-    const finding = findingWith(
-      evidence({ provider: bound(longProvider), channel: bound(longChannel) }),
-    );
-    expect(findingForRecord([finding], rec, [rec])).toBe(finding);
-    // Another record whose long provider differs does not match, though the prefix is shared.
-    const other = record(1, { provider: `${longProvider}-b`, channel: longChannel });
-    expect(findingForRecord([finding], other, [other])).toBeNull();
+    const rec = record(1, {
+      provider: longProvider,
+      channel: `${longProvider}/Admin`,
+      computer: "Lab-PC-07".repeat(40),
+      sourceLabel: `bundle/${"x".repeat(300)}/System.evtx`,
+      rawXml: "x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT),
+    });
+    await buildEventLogAnalysisSession({ records: [rec], entries: [], coverageGaps: [] });
+    const input = vi.mocked(appendEventLogAnalysisChunk).mock.calls[0]?.[1]?.[0];
+    if (!input) throw new Error("Expected a projected event record");
+    expect(input.originalSerializedBytes).toBeGreaterThan(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT);
+    const { provider, channel, computer, sourceLabel } = input.record;
+    expect(sourceLabel).toBe(boundUtf8WithDigest(rec.sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT));
+    const finding = findingWith(evidence({ provider, channel, machine: computer, source: sourceLabel }));
+    const otherSource = { ...rec, id: 2, sourceLabel: rec.sourceLabel.replace("System", "system") };
+    expect(findingForRecord([finding], rec, [rec, otherSource])).toBe(finding);
+    expect(findingForRecord([finding], otherSource, [otherSource])).toBeNull();
+    const otherProvider = { ...rec, provider: `${longProvider}-b` };
+    expect(findingForRecord([finding], otherProvider, [otherProvider])).toBeNull();
   });
   it("rejects a different raw machine or source around a token", () => {
     const wrong = findingWith(evidence({ machine: "PC-2" }));
