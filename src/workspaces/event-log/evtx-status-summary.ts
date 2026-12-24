@@ -102,9 +102,6 @@ export function readStateFor(input: {
  * an archived text log to that log's source label, so a text log would count as a channel; a
  * rotated archive repeats one channel once per file; and a file with no records would count as
  * a channel that contributed nothing. Text-log records (`originKind` "log") are not channels.
- *
- * Phase 14 (#846) exports a helper with this name and rule from `evtx-chart-data.ts`. Whichever of
- * #846 and #847 merges second imports the other's and deletes its own copy.
  */
 export function loadedChannelCountFor(input: {
   sourceMode: "files" | "live" | null;
@@ -123,9 +120,6 @@ export function loadedChannelCountFor(input: {
  * Distinct text-log sources: the file paths of the log-store entries the workspace correlates
  * (already scoped by `scopeLogEntries`) plus the source labels of archived text-log records,
  * de-duplicated across both. This counts sources, not lines.
- *
- * Phase 14 (#846) exports a helper with this name and rule from `evtx-chart-data.ts`. Whichever of
- * #846 and #847 merges second imports the other's and deletes its own copy.
  */
 export function countTextLogSources(
   entries: readonly { filePath: string }[],

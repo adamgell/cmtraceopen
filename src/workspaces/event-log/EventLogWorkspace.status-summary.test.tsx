@@ -258,7 +258,27 @@ describe("EventLogWorkspace status summary", () => {
       expect(visibleSummary()?.events).toMatchObject({ visible: 4, loaded: 4 });
     });
 
-    it("publishes nothing for a live load in which no channel completed", () => {
+    it("acknowledges partial events in Charts after a stopped live read", async () => {
+      useEvtxLayoutStore.getState().setActiveView("charts");
+      useEvtxStore.setState({
+        sourceMode: "live",
+        channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+        records: [record("Warning")],
+        loadedChannels: new Set(),
+        coverageGaps: ["Application: operator stopped the load after 1 event was fetched (the channel may hold more)"],
+      });
+      render(<EventLogWorkspace />);
+
+      expect(visibleSummary()).toBeNull();
+      const status = await screen.findByText(/Event counts are unknown/i);
+      expect(status).toHaveAttribute("role", "status");
+      expect(status).toHaveTextContent(/partial results/i);
+      expect(status).not.toHaveTextContent(/No Windows event data is available/i);
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
+    });
+
+    it("publishes nothing for a live load in which no channel completed", async () => {
+      useEvtxLayoutStore.getState().setActiveView("charts");
       // Every core-channel query was refused: the source stays "live" with no loaded channel,
       // and the error and warning counts are unknown, not zero.
       useEvtxStore.setState({
@@ -270,12 +290,17 @@ describe("EventLogWorkspace status summary", () => {
       render(<EventLogWorkspace />);
 
       expect(visibleSummary()).toBeNull();
+      expect(await screen.findByText(/Event counts are unknown/i)).toHaveAttribute("role", "status");
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
 
       act(() => useEvtxStore.setState({ loadedChannels: new Set(["Application"]) }));
       expect(visibleSummary()?.events).toMatchObject({ visible: 0, loaded: 0, channels: 1 });
+      expect(await screen.findByText(/No events to chart/)).toBeVisible();
+      expect(screen.queryByText(/Event counts are unknown/i)).toBeNull();
     });
 
-    it("publishes nothing for a files load that produced no records", () => {
+    it("publishes nothing for a files load that produced no records", async () => {
+      useEvtxLayoutStore.getState().setActiveView("charts");
       // A folder of corrupt files: only per-file errors came back.
       useEvtxStore.setState({
         sourceMode: "files",
@@ -285,6 +310,8 @@ describe("EventLogWorkspace status summary", () => {
       render(<EventLogWorkspace />);
 
       expect(visibleSummary()).toBeNull();
+      expect(await screen.findByText(/Event counts are unknown/i)).toHaveAttribute("role", "status");
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
     });
 
     it("publishes only the text-log count for a files source with no event record", () => {
@@ -300,7 +327,8 @@ describe("EventLogWorkspace status summary", () => {
       });
     });
 
-    it("withholds the event counts for an archive whose evtx files failed beside a readable text log", () => {
+    it("withholds the event counts for an archive whose evtx files failed beside a readable text log", async () => {
+      useEvtxLayoutStore.getState().setActiveView("charts");
       useEvtxStore.setState({
         records: [archivedTextLog("C:\\Evidence\\AgentExecutor.log")],
         selectedChannels: new Set(["C:\\Evidence\\AgentExecutor.log"]),
@@ -318,9 +346,14 @@ describe("EventLogWorkspace status summary", () => {
 
       expect(visibleSummary()).toMatchObject({ textLogs: 1, events: null });
       expect(screen.getByTestId("status-bar-left").textContent).toBe("Files · 1 text log");
+      expect(await screen.findByText(/No Windows events were read/i)).toBeVisible();
+      for (const id of ["events", "errors", "warnings", "critical"]) {
+        expect(screen.queryByTestId(`kpi-value-${id}`)).toBeNull();
+      }
     });
 
-    it("publishes the event counts as soon as one event record is read beside the text logs", () => {
+    it("publishes the event counts as soon as one event record is read beside the text logs", async () => {
+      useEvtxLayoutStore.getState().setActiveView("charts");
       loadFiles([
         archivedTextLog("C:\\Evidence\\ime.log"),
         { ...record("Error", { channel: "System" }) },
@@ -331,6 +364,10 @@ describe("EventLogWorkspace status summary", () => {
         textLogs: 1,
         events: { visible: 2, loaded: 2, channels: 1, errors: 1 },
       });
+      expect(await screen.findByTestId("kpi-value-events")).toHaveTextContent(/^2$/);
+      expect(screen.getByTestId("kpi-value-errors")).toHaveTextContent(/^1$/);
+      act(() => useEvtxStore.setState({ filterSearch: "no such message" }));
+      expect(await screen.findByText(/No events to chart/)).toBeVisible();
     });
   });
 
