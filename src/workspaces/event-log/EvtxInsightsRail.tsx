@@ -135,17 +135,16 @@ export function EvtxInsightsRail({
     [logListFontSize],
   );
 
-  // After a restart the tab can be Details with nothing selected (the selection is not saved).
-  // Open on Insights then, so the diagnosis is the first thing seen. Once the rail is running a
-  // user may still open an empty Details tab.
-  const startedRef = useRef(false);
+  // A refresh can remount the rail before the selected event arrives in a later batch.
+  const isLoading = useEvtxStore((s) => s.isLoading);
+  const checkSavedDetails = useRef(railTab === "details" && selectedRecordId === null);
   useEffect(() => {
-    if (startedRef.current) return;
-    startedRef.current = true;
-    if (railTab === "details" && useEvtxStore.getState().selectedRecordId === null) {
-      setRailTab("insights");
-    }
-  }, [railTab, setRailTab]);
+    if (!checkSavedDetails.current) return;
+    const emptyDetails = railTab === "details" && selectedRecordId === null;
+    if (emptyDetails && isLoading) return;
+    checkSavedDetails.current = false;
+    if (emptyDetails) setRailTab("insights");
+  }, [isLoading, railTab, selectedRecordId, setRailTab]);
 
   const activeTab: EvtxRailTabId = RAIL_TABS.includes(railTab) ? railTab : "insights";
 
@@ -234,7 +233,10 @@ export function EvtxInsightsRail({
         size="small"
         aria-label="Rail tabs"
         selectedValue={activeTab}
-        onTabSelect={(_, data) => setRailTab(data.value as EvtxRailTabId)}
+        onTabSelect={(_, data) => {
+          checkSavedDetails.current = false;
+          setRailTab(data.value as EvtxRailTabId);
+        }}
         style={{
           paddingLeft: "6px",
           borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,

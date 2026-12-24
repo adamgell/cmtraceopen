@@ -320,9 +320,7 @@ function legacyCoverageGap(value: string, fallbackSource: string): EvtxCoverageG
   const reason = separator > 0 ? message.slice(separator + 2) : message;
   return {
     source: source || fallbackSource,
-    kind: /^source manifest (?:aggregate )?(?:record budget of \d+ records(?: and byte budget of \d+ bytes)?|byte budget of \d+ bytes) (?:was|were) exhausted\b/.test(reason)
-      ? "limitReached"
-      : "record",
+    kind: "record",
     reason,
   };
 }
@@ -435,6 +433,19 @@ export function mergeCoverageGaps(
   incoming: readonly string[]
 ): string[] {
   return [...new Set([...existing, ...incoming])];
+}
+
+/** Remove display copies before applying any criterion-specific exclusions to typed gaps. */
+export function unmatchedReadErrors(reply: {
+  errorMessages: readonly string[];
+  coverageGaps: readonly EvtxCoverageGap[];
+}): string[] {
+  const unmatched = new Set(reply.errorMessages);
+  for (const gap of reply.coverageGaps) {
+    if (unmatched.size === 0) break;
+    unmatched.delete(formatCoverageGap(gap));
+  }
+  return [...unmatched];
 }
 
 /** Wording for the legacy string banner summary. */

@@ -323,6 +323,48 @@ describe("EvtxInsightsRail", () => {
       expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     });
 
+    const firstBatch = [{ ...RECORD, id: 2, eventRecordId: 102, eventId: 1001 }];
+
+    function mountLoadingRail() {
+      useEvtxStore.setState({ sourceMode: "live", isLoading: true, records: firstBatch, selectedRecordId: null });
+      return render(<EvtxInsightsRail summary={null} records={firstBatch} pending />);
+    }
+
+    it("keeps Details when Application arrives before the selected System event on refresh", () => {
+      const selected = { ...RECORD, channel: "System" };
+      useEvtxStore.setState({ sourceMode: "live", records: [selected], selectedRecordId: selected.id });
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      const initial = render(<EvtxInsightsRail summary={SUMMARY} records={[selected]} />);
+      expect(tab("Event 1000")).toHaveAttribute("aria-selected", "true");
+      initial.unmount();
+      const { rerender } = mountLoadingRail();
+      expect.soft(tab("Details")).toHaveAttribute("aria-selected", "true");
+      const records = [...firstBatch, { ...selected, id: 3 }];
+      act(() => useEvtxStore.setState({ records, selectedRecordId: 3, isLoading: false }));
+      rerender(<EvtxInsightsRail summary={SUMMARY} records={records} />);
+      expect(tab("Event 1000")).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("region", { name: "Event log details" })).toBeVisible();
+    });
+
+    it("normalizes saved Details only when loading finishes without a selection", () => {
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      mountLoadingRail();
+      expect(tab("Details")).toHaveAttribute("aria-selected", "true");
+      act(() => useEvtxStore.setState({ isLoading: false }));
+      expect(tab("Insights")).toHaveAttribute("aria-selected", "true");
+      expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    });
+
+    it("respects an explicit return to empty Details during loading", () => {
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      mountLoadingRail();
+      fireEvent.click(tab("Insights"));
+      fireEvent.click(tab("Details"));
+      act(() => useEvtxStore.setState({ isLoading: false }));
+      expect(tab("Details")).toHaveAttribute("aria-selected", "true");
+      expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+    });
+
     it("restores the Insights scroll offset after the rail is hidden and shown again", () => {
       render(<EvtxInsightsRail summary={withGap} records={[RECORD]} />);
       const panel = document.getElementById(evtxRailPanelId("insights")) as HTMLElement;

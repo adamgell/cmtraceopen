@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -192,7 +192,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -368,6 +368,9 @@ jobs:
           FULL_EXE_PATH: ${{ steps.stage_artifacts.outputs.full_exe_path }}
           LITE_EXE_PATH: ${{ steps.stage_artifacts.outputs.lite_exe_path }}
         run: |
+          . ./scripts/verify-nsis-payload.ps1
+          Assert-WindowsUpdaterMarker -Path $env:FULL_EXE_PATH -Expected UNK
+          Assert-WindowsUpdaterMarker -Path $env:LITE_EXE_PATH -Expected UNK
           mpdev build src-tauri\installer\package.signed.json `
             --working-dir "${{ github.workspace }}" `
             --properties `
@@ -411,20 +414,14 @@ jobs:
           subject-path: |
             ${{ steps.verify_msi.outputs.msi_path }}
 
-      # ── Generate updater signature for NSIS installer ──
-      - name: Generate updater signature for NSIS installer
+      - name: Generate updater signatures for Windows installers
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NSIS_PATH: ${{ steps.stage_artifacts.outputs.nsis_path }}
-        run: |
-          npx tauri signer sign "$env:NSIS_PATH"
-          $sigPath = "$env:NSIS_PATH.sig"
-          if (-not (Test-Path $sigPath)) {
-            throw "Updater signature file was not generated at $sigPath"
-          }
-          Write-Host "Generated updater signature: $sigPath"
+          MSI_PATH: ${{ steps.verify_msi.outputs.msi_path }}
+        run: ./scripts/sign-windows-updaters.ps1
 
       - name: Verify signed bytes before artifact upload
         shell: pwsh
@@ -466,6 +463,7 @@ jobs:
             ${{ steps.stage_artifacts.outputs.full_exe_path }}
             ${{ steps.stage_artifacts.outputs.lite_exe_path }}
             ${{ steps.verify_msi.outputs.msi_path }}
+            ${{ steps.verify_msi.outputs.msi_path }}.sig
             ${{ steps.stage_artifacts.outputs.nsis_path }}
             ${{ steps.stage_artifacts.outputs.nsis_path }}.sig
           if-no-files-found: error
@@ -484,11 +482,8 @@ jobs:
             -ReceiptPaths @("release-verification/exes.json", "release-verification/msi.json") `
             -Paths @($env:FULL_EXE_PATH, $env:LITE_EXE_PATH, $env:NSIS_PATH, $env:MSI_PATH) `
             -Target "${{ matrix.rust_target }}"
-          # The NSIS updater signature ships as a release asset so the manifest
-          # publisher can rebuild the Windows entries from the release itself
-          # rather than from this run's workflow artifacts. macOS and Linux
-          # signatures are already published this way by tauri-action.
-          gh release upload $env:TAG_NAME $env:FULL_EXE_PATH $env:LITE_EXE_PATH $env:MSI_PATH $env:NSIS_PATH "$($env:NSIS_PATH).sig" --clobber
+          # Publish the updater signatures alongside the final signed installers.
+          gh release upload $env:TAG_NAME $env:FULL_EXE_PATH $env:LITE_EXE_PATH $env:MSI_PATH $env:NSIS_PATH "$($env:MSI_PATH).sig" "$($env:NSIS_PATH).sig" --clobber
 
   publish-updater-manifest:
     name: Publish updater manifest

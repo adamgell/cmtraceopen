@@ -5,7 +5,7 @@
  * showed six with no control at all. The model is kept pure so ordering and validation are
  * testable without a React or Tauri runtime.
  */
-import type { EvtxRecord } from "./types";
+import type { EvtxFilterRecord } from "./types";
 import { formatEventTime, type EvtxTimeZoneMode } from "./evtx-time";
 
 /**
@@ -24,7 +24,8 @@ export type EvtxFixedColumnId =
   | "processId"
   | "threadId"
   | "keywords"
-  | "message";
+  | "message"
+  | "links";
 
 /**
  * A column produced by an event map, such as `PayloadData1` or `RemoteHost`.
@@ -35,9 +36,45 @@ export type EvtxFixedColumnId =
  */
 export type EvtxMappedColumnId = `mapped:${string}`;
 
-export type EvtxColumnId = EvtxFixedColumnId | EvtxMappedColumnId;
+/**
+ * A column carrying one of the event's insertion strings, by position.
+ *
+ * FullEventLogView exposes these as `String 1..N`: the values an event carried, whatever the
+ * provider named them, so a record set with no map can still be read as a table. Positional rather
+ * than named on purpose -- a named column needs a map, and the events a map does not cover are
+ * exactly the ones an operator needs to see the values for.
+ */
+export type EvtxStringColumnId = `string:${number}`;
+
+export type EvtxColumnId =
+  | EvtxFixedColumnId
+  | EvtxMappedColumnId
+  | EvtxStringColumnId;
 
 const MAPPED_PREFIX = "mapped:";
+const STRING_PREFIX = "string:";
+
+/** How many insertion-string columns are ever offered. */
+export const MAX_INSERTION_STRING_COLUMNS = 10;
+
+/** The column id carrying the event's `position`th insertion string, counting from one. */
+export function stringColumnId(position: number): EvtxStringColumnId {
+  return `${STRING_PREFIX}${position}`;
+}
+
+/** The position behind a column id, or null when the column is not an insertion string. */
+export function stringColumnPosition(id: string): number | null {
+  if (!id.startsWith(STRING_PREFIX)) return null;
+  const position = Number(id.slice(STRING_PREFIX.length));
+  if (!Number.isInteger(position)) return null;
+  if (position < 1 || position > MAX_INSERTION_STRING_COLUMNS) return null;
+  // Only the spelling this module writes names a column. `Number()` is happy with
+  // `1.5`, `1e0` and `" 2"`, and a persisted configuration carrying one of those
+  // would reach the renderer as a fractional position or inflate the count of
+  // columns a stored layout retains.
+  if (stringColumnId(position) !== id) return null;
+  return position;
+}
 
 /** The column id carrying an event map's `property`. */
 export function mappedColumnId(property: string): EvtxMappedColumnId {
@@ -57,7 +94,7 @@ export function mappedColumnProperty(id: string): string | null {
  * with columns that are empty for the log in front of the operator.
  */
 export function discoverMappedProperties(
-  records: readonly EvtxRecord[]
+  records: readonly Pick<EvtxFilterRecord, "mapped">[]
 ): string[] {
   const seen = new Set<string>();
   for (const record of records) {
@@ -79,45 +116,117 @@ function mappedColumnSpec(id: EvtxMappedColumnId): EvtxColumnSpec {
 }
 
 /**
- * Every column offerable for the loaded records: the fixed ones, then whatever the maps produced.
+ * How many insertion strings the loaded records have values for, capped.
+ *
+ * A record set where one event carries twelve values and the rest carry two would otherwise offer
+ * ten columns that are empty for almost every row.
+ */
+export function discoverInsertionStrings(
+  records: readonly Pick<EvtxFilterRecord, "insertionStrings">[]
+): number {
+  let widest = 0;
+  for (const record of records) {
+    widest = Math.max(widest, record.insertionStrings?.length ?? 0);
+  }
+  return Math.min(widest, MAX_INSERTION_STRING_COLUMNS);
+}
+
+/**
+ * The highest insertion-string position a stored configuration still refers to.
+ *
+ * A configuration outlives the records it was arranged against. An operator who
+ * shows `String 3` and then opens a file carrying two values must still find that
+ * column in the chooser: dropping it from the offer list means hiding it once
+ * loses it for good, with no way back.
+ */
+export function retainedInsertionStrings(config: EvtxColumnConfig): number {
+  let highest = 0;
+  const consider = (id: string) => {
+    const position = stringColumnPosition(id);
+    if (position !== null && position > highest) highest = position;
+  };
+  for (const id of config.order) consider(id);
+  for (const id of Object.keys(config.widths)) consider(id);
+  return highest;
+}
+
+/** A renderable spec for an insertion-string column, derived from its id alone. */
+function stringColumnSpec(id: EvtxStringColumnId): EvtxColumnSpec {
+  return {
+    id,
+    label: `String ${stringColumnPosition(id) ?? 1}`,
+    defaultWidth: 140,
+    defaultVisible: false,
+  };
+}
+
+/**
+ * Every column offerable for the loaded records: the fixed ones, then whatever the maps produced,
+ * then the insertion strings the records turned out to carry.
  */
 export function availableColumns(
-  mappedProperties: readonly string[]
+  mappedProperties: readonly string[],
+  insertionStrings = 0
 ): EvtxColumnSpec[] {
+  const count = Math.max(
+    0,
+    Math.min(Math.trunc(insertionStrings), MAX_INSERTION_STRING_COLUMNS)
+  );
   return [
     ...EVTX_COLUMNS,
     ...mappedProperties.map((property) => mappedColumnSpec(mappedColumnId(property))),
+    ...Array.from({ length: Number.isFinite(count) ? count : 0 }, (_, index) =>
+      stringColumnSpec(stringColumnId(index + 1))
+    ),
   ];
 }
 
 export interface EvtxColumnSpec {
   id: EvtxColumnId;
   label: string;
+  /**
+   * The table header's text when `label` does not fit the column's default width. `label` stays
+   * the name used by the chooser and by each cell's accessible name.
+   */
+  headerLabel?: string;
   /** Default width in pixels, or null for the column that absorbs remaining space. */
   defaultWidth: number | null;
   /** Shown when no configuration has been saved. */
   defaultVisible: boolean;
 }
 
-/** Every column, in the order a fresh install presents them. */
+/**
+ * Every column, in the order a fresh install presents them.
+ *
+ * Default widths are the mockup widths scaled by 13/12 and rounded (spec 8.7). They apply only
+ * where a configuration carries no width override, so a saved width is never replaced.
+ */
 export const EVTX_COLUMNS: EvtxColumnSpec[] = [
-  { id: "level", label: "Level", defaultWidth: 40, defaultVisible: true },
-  { id: "timestamp", label: "Event Time", defaultWidth: 165, defaultVisible: true },
-  { id: "eventId", label: "Event ID", defaultWidth: 50, defaultVisible: true },
+  { id: "level", label: "Level", defaultWidth: 32, defaultVisible: true },
+  { id: "timestamp", label: "Event Time", defaultWidth: 154, defaultVisible: true },
+  // "Event ID" in 600 weight is wider than the 52 px column and ellipsized in the header.
+  { id: "eventId", label: "Event ID", headerLabel: "ID", defaultWidth: 52, defaultVisible: true },
   { id: "recordId", label: "Record ID", defaultWidth: 70, defaultVisible: false },
-  { id: "channel", label: "Channel", defaultWidth: 140, defaultVisible: true },
-  { id: "provider", label: "Provider", defaultWidth: 160, defaultVisible: true },
+  { id: "channel", label: "Channel", defaultWidth: 120, defaultVisible: true },
+  { id: "provider", label: "Provider", defaultWidth: 162, defaultVisible: true },
   { id: "computer", label: "Computer", defaultWidth: 120, defaultVisible: false },
   { id: "task", label: "Task", defaultWidth: 60, defaultVisible: false },
   { id: "opcode", label: "Opcode", defaultWidth: 60, defaultVisible: false },
   { id: "processId", label: "PID", defaultWidth: 60, defaultVisible: false },
   { id: "threadId", label: "TID", defaultWidth: 60, defaultVisible: false },
   { id: "keywords", label: "Keywords", defaultWidth: 140, defaultVisible: false },
-  // Last and unbounded: the description absorbs whatever width remains.
+  // Unbounded: the description absorbs whatever width remains.
   { id: "message", label: "Description", defaultWidth: null, defaultVisible: true },
+  // After the description, at the right edge (spec 8.7). It holds a count of correlation edges,
+  // not a field of the event, so it has no text value (see `fixedColumnValue`).
+  { id: "links", label: "Links", defaultWidth: 44, defaultVisible: true },
 ];
 
 const COLUMN_IDS = new Set<string>(EVTX_COLUMNS.map((column) => column.id));
+
+export function isFixedColumnId(candidate: string): candidate is EvtxFixedColumnId {
+  return COLUMN_IDS.has(candidate);
+}
 
 /**
  * Fixed columns keyed by id.
@@ -138,7 +247,8 @@ const FIXED_COLUMNS_BY_ID = new Map<string, EvtxColumnSpec>(
  * empty, exactly as an event that the map did not match already does.
  */
 function isKnownColumnId(candidate: string): boolean {
-  if (COLUMN_IDS.has(candidate)) return true;
+  if (isFixedColumnId(candidate)) return true;
+  if (stringColumnPosition(candidate) !== null) return true;
   const property = mappedColumnProperty(candidate);
   return property !== null && property.length > 0;
 }
@@ -204,8 +314,12 @@ export function visibleColumns(config: EvtxColumnConfig): EvtxColumnSpec[] {
     .map((id) => {
       const fixed = FIXED_COLUMNS_BY_ID.get(id);
       if (fixed) return fixed;
-      // Synthesized from the id, so rendering a map column needs no knowledge of which maps are
-      // loaded. That keeps the row renderer independent of load order.
+      // Synthesized from the id, so rendering a map or insertion-string column needs no knowledge
+      // of which maps are loaded or how wide the records were. That keeps the row renderer
+      // independent of load order.
+      if (stringColumnPosition(id) !== null) {
+        return stringColumnSpec(id as EvtxStringColumnId);
+      }
       return mappedColumnProperty(id) ? mappedColumnSpec(id as EvtxMappedColumnId) : undefined;
     })
     .filter((column): column is EvtxColumnSpec => column !== undefined);
@@ -237,7 +351,13 @@ export function toggleColumn(config: EvtxColumnConfig, id: EvtxColumnId): EvtxCo
   if (config.order.includes(id)) {
     const order = config.order.filter((existing) => existing !== id);
     // Refuse to hide the last column; an empty list has no affordance to recover from.
-    return order.length > 0 ? { ...config, order } : config;
+    if (order.length === 0) return config;
+    // Retain even the default width: after a narrower file loads, this may be the
+    // last reference that keeps an insertion-string column in the chooser.
+    const widths = stringColumnPosition(id) !== null
+      ? { ...config.widths, [id]: config.widths[id] ?? stringColumnSpec(id as EvtxStringColumnId).defaultWidth }
+      : config.widths;
+    return { ...config, order, widths };
   }
   return { ...config, order: [...config.order, id] };
 }
@@ -250,10 +370,17 @@ export function toggleColumn(config: EvtxColumnConfig, id: EvtxColumnId): EvtxCo
  * event carried two different clocks depending on where it was read.
  */
 export function columnValue(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   id: EvtxColumnId,
   timeZone: EvtxTimeZoneMode = "local"
 ): string {
+  const stringPosition = stringColumnPosition(id);
+  if (stringPosition !== null) {
+    // Positional: the value the event carried at that place, whatever the provider named it. A
+    // record with fewer values renders empty rather than shifting later ones up, so column N means
+    // the same thing on every row.
+    return record.insertionStrings?.[stringPosition - 1] ?? "";
+  }
   const mappedProperty = mappedColumnProperty(id);
   if (mappedProperty !== null) {
     const column = record.mapped?.find((entry) => entry.property === mappedProperty);
@@ -272,7 +399,7 @@ export function columnValue(
  * newly added column nobody wrote a case for.
  */
 function fixedColumnValue(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   id: EvtxFixedColumnId,
   timeZone: EvtxTimeZoneMode
 ): string {
@@ -281,19 +408,19 @@ function fixedColumnValue(
       return record.level;
     case "timestamp":
       if (record.timestampEpoch === null) {
-        return record.originKind === "log" ? record.timestamp : "";
+        return record.originKind === "log" ? record.timestamp ?? "" : "";
       }
       return formatEventTime(record.timestampEpoch, timeZone, record.timestamp);
     case "eventId":
       return String(record.eventId);
     case "recordId":
-      return record.eventRecordIdText ?? String(record.eventRecordId);
+      return record.eventRecordIdText ?? (record.eventRecordId == null ? "" : String(record.eventRecordId));
     case "channel":
       return record.channel;
     case "provider":
       return record.provider;
     case "computer":
-      return record.computer;
+      return record.computer ?? "";
     // Absent values render empty rather than as 0, matching the record model: the provider wrote
     // nothing, and 0 would be a value it never claimed.
     case "task":
@@ -307,6 +434,11 @@ function fixedColumnValue(
     case "keywords":
       return record.keywords ?? "";
     case "message":
-      return record.message;
+      return record.message ?? "";
+    // Not a field of the event: the count comes from the correlation edges, which the record does
+    // not carry. Empty rather than "0", so quick-filter search never matches a value nothing
+    // established, and an unknown count is never read as none.
+    case "links":
+      return "";
   }
 }
