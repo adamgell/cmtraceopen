@@ -28,7 +28,7 @@ import type {
   EvtxTailBatch,
   EvtxTailStatus,
 } from "./types";
-import { AUTOMATIC_READ_CAP, EVTX_TIME_WINDOW_MS } from "./types";
+import { EVTX_TIME_WINDOW_MS } from "./types";
 import {
   clearEventLogChannel,
   isEventLogTailBatch,
@@ -1394,6 +1394,7 @@ loadGeneration: number;
   setFilterLevels: (levels: Set<EvtxLevel>) => void;
   toggleFilterLevel: (level: EvtxLevel) => void;
   setFilterEventIds: (eventIds: string) => void;
+  showLoadedEventId: (eventId: number) => void;
   setBeforeLoadCriteria: (criteria: EvtxBeforeLoadCriteria) => void;
   setFilterSearch: (search: string) => void;
   setQuickFilter: (filter: EvtxQuickFilter) => void;
@@ -3037,6 +3038,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     set({ filterEventIds: eventIds });
     refreshBeforeLoad();
   },
+  // Show all narrows the loaded rows. A capped refresh could discard events counted in the group.
+  showLoadedEventId: (eventId) =>
+    set({ filterEventIds: String(eventId), collapsedGroups: new Set<string>() }),
   setBeforeLoadCriteria: (criteria) => {
     set({
       filterLevels: new Set(criteria.levels),
@@ -3542,17 +3546,7 @@ function reconcileStreamedResult(
     // The reconciled rows prove the bound was reached even if the reply undercounted them.
     // Only usable reads publish this stamp. A stopped or short stream still needs Load.
     read.limit = "automaticCap";
-    const cap: EvtxCoverageGap = {
-      ...source,
-      kind: "limitReached",
-      reason: `newest ${AUTO_LOAD_MAX_EVENTS} events shown (the channel may hold more)`,
-      [AUTOMATIC_READ_CAP]: true,
-    };
-    const display = formatCoverageGap(cap);
-    if (read.unmatchedErrors.some((message) => message.trim() === display)) {
-      checked.coverageGaps.push({ ...source, kind: "record", reason: cap.reason });
-    }
-    checked.coverageGaps.push(cap);
+    addReadLimit(`newest ${AUTO_LOAD_MAX_EVENTS} events shown (the channel may hold more)`);
   }
   return {
     checked,

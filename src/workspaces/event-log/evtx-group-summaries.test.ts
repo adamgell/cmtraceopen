@@ -386,7 +386,6 @@ describe("buildGroupSummaries: the 24-bin trend", () => {
 
 describe("buildGroupSummaries: a trend never draws an unread span as zero (soul.md)", () => {
   it("leaves bins before a channel's oldest kept event unknown, and later empty bins zero", () => {
-    // Whether the load stopped at its bound or read whole, System proves 12:00 onward only.
     const records = [
       rec({ eventId: 7036, at: DAY_START + 12 * HOUR + 1 }),
       rec({ eventId: 7036, at: DAY_START + 20 * HOUR }),
@@ -441,15 +440,15 @@ describe("buildGroupSummaries: a trend never draws an unread span as zero (soul.
 });
 
 describe("buildGroupSummaries: every channel in the visible scope must be read", () => {
-  /** System capped: its kept events run from 12:00 to 23:50 and are all Information. */
-  const capped = () =>
+  /** System starts late. Its events run from 12:00 to 23:50 and are all Information. */
+  const lateStart = () =>
     Array.from({ length: 24 }, (_, i) =>
       rec({ eventId: 7036, channel: "System", at: DAY_START + 12 * HOUR + i * 29 * 60 * 1000 }),
     );
 
-  it("Group by Level: a capped System leaves the Error group's early bins unknown", () => {
+  it("Group by Level: a late start in System leaves the Error group's early bins unknown", () => {
     const records = [
-      ...capped(),
+      ...lateStart(),
       rec({ eventId: 1000, level: "Error", channel: "Application", at: DAY_START + 3 * HOUR }),
       rec({ eventId: 1000, level: "Error", channel: "Application", at: DAY_START + 9 * HOUR }),
       rec({ eventId: 1001, channel: "Application", at: DAY_START + 23 * HOUR }),
@@ -463,11 +462,11 @@ describe("buildGroupSummaries: every channel in the visible scope must be read",
     expect(bins(errors.trend, 12, 23).every((bin) => bin === 0)).toBe(true);
   });
 
-  it("Event ID 1000 seen only in Application: a capped selected System still leaves its early bins unknown", () => {
+  it("Event ID 1000 seen only in Application: a late start in selected System still leaves its early bins unknown", () => {
     const application = [
       rec({ eventId: 1000, channel: "Application", at: DAY_START + 5 * HOUR }),
     ];
-    const records = [...capped(), ...application];
+    const records = [...lateStart(), ...application];
     const inScope = requireValue(buildGroupSummaries(input({ records })).summaries.find(
       (summary) => summary.value === "1000",
     ));
@@ -1008,6 +1007,18 @@ describe("classifyChannelReads", () => {
     expect(read.kind("Security")).toBe("incomplete");
   });
 
+  it("an automatic cap leaves every empty bin unknown even after the oldest kept event", () => {
+    const gap = { source: "System", kind: "limitReached", reason: CAP } as const;
+    const channelReads = classifyChannelReads({ ...base, coverageDetails: [gap], legacyCoverage: [formatCoverageGap(gap)] });
+    const records = [rec({ at: DAY_START + 3 * HOUR }), rec({ at: DAY_START + 12 * HOUR })];
+    const { trend } = requireValue(buildGroupSummaries(input({ records, channelReads })).summaries[0]);
+    expect(trend[3]).toBe(1);
+    expect(trend[12]).toBe(1);
+    expect(trend.filter((bin) => bin === null)).toHaveLength(GROUP_TREND_BINS - 2);
+    expect(channelReads.kind("Security")).toBe("complete");
+    expect(channelReads.unattributedLoss).toBe(false);
+  });
+
   it("keeps a missing batch incomplete independently of the automatic cap", () => {
     const read = classifyChannelReads({
       ...base,
@@ -1042,48 +1053,37 @@ describe("classifyChannelReads", () => {
       expect(read.unattributedLoss).toBe(true);
     });
 
-    it("but a failed file is charged to the channel its name names, case-insensitively", () => {
-      const read = classifyChannelReads({
-        ...base,
-        manifestCoverage: [{ kind: "accessDenied", path: "D:/pc02/system.EVTX", reason: "denied" }],
-      });
-      expect(read.unattributedLoss).toBe(false);
-      expect(read.kind("System")).toBe("incomplete");
-      expect(read.kind("Application")).toBe("complete");
-    });
-
-    it("reads Event Viewer's %4 in a file name back as the channel's /", () => {
+    it.each(["D:/pc02/system.EVTX", "C:/logs/Microsoft-Windows-AAD%4Operational.evtx"])("does not infer ownership from %s", (path) => {
       const read = classifyChannelReads({
         ...base,
         channels: [...base.channels, live("Microsoft-Windows-AAD/Operational")],
-        coverageDetails: [
-          { source: "C:/logs/Microsoft-Windows-AAD%4Operational.evtx", kind: "file", reason: "unreadable" },
-        ],
+        manifestCoverage: [{ kind: "accessDenied", path, reason: "denied" }],
       });
-      expect(read.kind("Microsoft-Windows-AAD/Operational")).toBe("incomplete");
+      expect(read.unattributedLoss).toBe(true);
     });
 
-    it("attributes aggregate exhaustion to the named skipped files without invalidating other channels", () => {
+    it("keeps the unmatched TaskScheduler export unattributed during aggregate exhaustion", () => {
       const reason = "source manifest aggregate byte budget of 536870912 bytes was exhausted; later records/files were omitted";
       const read = classifyChannelReads({
         ...base,
+        channels: [...base.channels, { name: "System", eventCount: 1, sourceType: { file: { path: "/cases/PC02/System.evtx" } } }],
         coverageDetails: [
           { source: "/cases/PC02/Microsoft-Windows-TaskScheduler%4Operational.evtx", kind: "limit", reason },
           { source: "/cases/PC02/System.evtx", kind: "limit", reason },
         ],
       });
-      expect(read.unattributedLoss).toBe(false);
+      expect(read.unattributedLoss).toBe(true);
       expect(read.kind("System")).toBe("incomplete");
       expect(read.kind("Security")).toBe("complete");
     });
 
-    it("treats a failed file whose name is no channel (export1.evtx) as outside the scope", () => {
+    it("keeps an unclaimed export unattributed", () => {
       const read = classifyChannelReads({
         ...base,
         manifestCoverage: [{ kind: "accessDenied", path: "C:/logs/export1.evtx", reason: "denied" }],
         legacyCoverage: ["C:/logs/export1.evtx: denied"],
       });
-      expect(read.unattributedLoss).toBe(false);
+      expect(read.unattributedLoss).toBe(true);
       for (const channel of base.channels) expect(read.kind(channel.name)).toBe("complete");
     });
   });
@@ -1101,7 +1101,7 @@ describe("buildGroupSummaries: a file set where one file failed to open", () => 
     rec({ sourceLabel: "C:/pc01/System.evtx", at: DAY_START + 3 * HOUR }),
     rec({ eventId: 1, sourceLabel: "C:/pc01/System.evtx", at: DAY_START + 24 * HOUR }),
   ];
-  const trendFor = (failedPath: string, extraChannels: { name: string; eventCount: number; sourceType: "live" }[] = []) => {
+  const trendFor = (failedPath: string, extraChannels: ReturnType<typeof opened>[] = []) => {
     const channelReads = classifyChannelReads({
       remoteMachine: null,
       channels: [opened("System", "C:/pc01/System.evtx"), ...extraChannels],
@@ -1128,15 +1128,48 @@ describe("buildGroupSummaries: a file set where one file failed to open", () => 
     expect(trend.filter((bin) => bin === null)).toHaveLength(GROUP_TREND_BINS - 1);
   });
 
-  it("a failed Security.evtx with Security outside the scope leaves the other trends unchanged", () => {
-    const security = { name: "Security", eventCount: 0, sourceType: "live" as const };
-    const trend = trendFor("C:/pc01/Security.evtx", [security]);
-    expect(trend[3]).toBe(1);
-    expect(trend.filter((bin) => bin === 0)).toHaveLength(GROUP_TREND_BINS - 1);
+  it("only an explicit Security file owner confines the loss to Security", () => {
+    const path = "C:/pc01/Security.evtx";
+    const unknown = trendFor(path, [opened("Security", "C:/pc02/Security.evtx")]);
+    expect(unknown[3]).toBe(1);
+    expect(unknown.filter((bin) => bin === null)).toHaveLength(GROUP_TREND_BINS - 1);
+    const known = trendFor(path, [opened("Security", path)]);
+    expect(known[3]).toBe(1);
+    expect(known.filter((bin) => bin === 0)).toHaveLength(GROUP_TREND_BINS - 1);
   });
 
-  it("a failed export1.evtx is treated as outside the scope", () => {
+  it("a failed export1.evtx could contain System events", () => {
     const trend = trendFor("C:/pc02/export1.evtx");
-    expect(trend.filter((bin) => bin === 0)).toHaveLength(GROUP_TREND_BINS - 1);
+    expect(trend[3]).toBe(1);
+    expect(trend.filter((bin) => bin === null)).toHaveLength(GROUP_TREND_BINS - 1);
   });
+});
+
+it("uses 100 ns ticks for last seen, tied messages and the eight newest events", () => {
+  const service = "The service entered the running state.";
+  const timestampEpoch = Date.UTC(2026, 9, 6, 1);
+  const records = [7036, 7035].flatMap((eventId, group) =>
+    Array.from({ length: 9 }, (_, i): EvtxRecord => {
+      const id = 9 * group + i + 1;
+      const tick = group ? 8 : 9 - i;
+      const offset = group ? i === 0 : i > 0;
+      return {
+        id, eventRecordId: id, eventId, timestampEpoch,
+        timestamp: `2026-10-06T0${offset ? 2 : 1}:00:00.000000${tick}${offset ? "+01:00" : "Z"}`,
+        message: i === 0 ? "common" : i === 1 ? service : "",
+        provider: "Service Control Manager", channel: "System", level: "Information",
+        computer: "PC01", eventData: [], rawXml: "<Event />", sourceLabel: "System.evtx",
+      };
+    }),
+  );
+  const { summaries } = buildGroupSummaries({
+    records, loadedRecords: records, field: "eventId", timeZoneMode: "utc",
+    timeWindow: "all", nowMs: timestampEpoch, sourceMode: "files",
+    channelReads: { kind: () => "complete", unattributedLoss: false },
+    scopeChannels: ["System"], loadReads: new Map(),
+  });
+  expect(summaries.map(s => [s.value, s.typicalMessage])).toEqual([
+    ["7036", "common"], ["7035", service],
+  ]);
+  expect(requireValue(summaries[0]).recent.map(r => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 });

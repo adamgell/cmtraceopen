@@ -8,7 +8,6 @@
  * re-queried.
  */
 
-import { AUTOMATIC_READ_CAP } from "./types";
 import type {
   EvtxArchiveMember,
   EvtxCoverageGap,
@@ -233,7 +232,6 @@ function coverageGapKey(gap: EvtxCoverageGap): string {
     gap.remoteMachine,
     gap.kind,
     gap.reason,
-    gap[AUTOMATIC_READ_CAP],
     gap.unreadChannel,
     gap.coalescedCount,
     gap.tailWatchGeneration,

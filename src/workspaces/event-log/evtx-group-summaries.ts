@@ -22,9 +22,8 @@
 import { formatCoverageGap } from "./evtx-coverage";
 import type { ChannelReadRecord } from "./evtx-store";
 import { buildGroupedRows, type EvtxGroupField } from "./evtx-filter";
-import type { EvtxTimeZoneMode } from "./evtx-time";
+import { compareEventTimes, subMillisecondTicks, type EvtxTimeZoneMode } from "./evtx-time";
 import {
-  AUTOMATIC_READ_CAP,
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
   type EvtxChannelInfo,
@@ -80,9 +79,7 @@ function placedMs(record: EvtxRecord): number | null {
 
 /**
  * Whether a gap says a channel lost events.
- * - `complete`: no gap says an event of the channel is missing between its oldest and newest
- *   kept events. Nothing before its oldest kept event is claimed either way (see
- *   `channelReadSpans`), so a load that kept the newest events only is complete too.
+ * - `complete`: no evidence of loss inside the observed read span.
  * - `incomplete`: a gap says events are missing, at times nothing records.
  */
 export type ChannelReadKind = "complete" | "incomplete";
@@ -125,25 +122,6 @@ function parseGapString(text: string): SourcedReason {
   };
 }
 
-/** A single event log file: an `.evtx`, a rotated `.evtx.N`, or such a member of an archive. */
-const EVENT_LOG_FILE = /\.evtx(?:\.\d+)?$/i;
-
-/**
- * The channel a single event log file's name names: its basename (an archive member's name after
- * "::") without `.evtx` or `.evtx.N`, with Event Viewer's `%4` read back as `/`. Null when the
- * source is not a single event log file.
- */
-function fileStemChannel(source: string): string | null {
-  if (!EVENT_LOG_FILE.test(source)) return null;
-  const member = source.lastIndexOf("::");
-  const cut = Math.max(
-    source.lastIndexOf("/"),
-    source.lastIndexOf("\\"),
-    member === -1 ? -1 : member + 1,
-  );
-  return source.slice(cut + 1).replace(EVENT_LOG_FILE, "").replace(/%4/g, "/");
-}
-
 /** The coverage the store holds, read per channel. */
 export interface ChannelReads {
   kind: (channel: string) => ChannelReadKind;
@@ -158,20 +136,12 @@ export interface ChannelReads {
 /**
  * Reads the store's coverage into a per-channel answer. A gap belongs to a channel when its source
  * is the channel's name, "machine/channel" for a remote query, or the path of a file the channel
- * was read from. A loss on a single event log file no channel claims (one that never opened) is
- * charged to the channel its file name names (`fileStemChannel`); a loss on any other source no
- * channel claims sets `unattributedLoss`.
- *
- * A loss wins over the bound whatever order the gaps come in: the store writes a loss line before
- * the bound's note, and structured gaps are read before strings.
+ * was read from. A filename alone cannot identify the events in an unread export.
+ * A capped query reads in reverse write order. Delayed events can have any TimeCreated,
+ * so even intervals after the oldest retained event may be missing records.
  */
 export function classifyChannelReads(input: ChannelReadInput): ChannelReads {
   const channelNames = new Set(input.channels.map((channel) => channel.name));
-  const channelsByLowerName = new Map<string, string[]>();
-  for (const name of channelNames) {
-    const key = name.toLowerCase();
-    channelsByLowerName.set(key, [...(channelsByLowerName.get(key) ?? []), name]);
-  }
   const channelsBySource = new Map<string, Set<string>>();
   for (const channel of input.channels) {
     if (typeof channel.sourceType === "object" && "file" in channel.sourceType) {
@@ -201,7 +171,7 @@ export function classifyChannelReads(input: ChannelReadInput): ChannelReads {
   // nothing new, and read without its kind it would turn a gap that loses no event into a loss.
   const twins = new Set(structured.map(formatCoverageGap));
   const gaps: SourcedReason[] = [
-    ...structured.filter((gap) => gap.kind !== "limitReached" || !gap[AUTOMATIC_READ_CAP]),
+    ...structured,
     ...input.legacyCoverage
       .filter((text) => !twins.has(text.trim()))
       .map(parseGapString),
@@ -227,23 +197,7 @@ export function classifyChannelReads(input: ChannelReadInput): ChannelReads {
       continue;
     }
     const owners = ownersOf(gap.source);
-    if (owners.size === 0) {
-      const stem = fileStemChannel(gap.source);
-      if (stem === null) {
-        unattributedLoss = true;
-        continue;
-      }
-      // A single event log file no channel claims never opened. It is charged to the channel its
-      // name names, matched case-insensitively: a second System.evtx that failed beside one that
-      // opened leaves System's span unknown, while a failed Security.evtx with Security outside
-      // the visible scope changes no trend. Residual risk: a failed file whose name is not its
-      // channel (export1.evtx holding System events) is treated as outside the scope. The
-      // channel pane and the coverage banner still disclose it.
-      for (const channel of channelsByLowerName.get(stem.toLowerCase()) ?? []) {
-        incomplete.add(channel);
-      }
-      continue;
-    }
+    if (owners.size === 0) unattributedLoss = true;
     for (const channel of owners) incomplete.add(channel);
   }
   return {
@@ -370,9 +324,8 @@ function union(intervals: Iterable<Interval>): Interval[] {
  *   overwritten by newer ones, which a time-only query would have returned. With an Event ID or
  *   level filter the newer events need not match, so a filtered empty read proves nothing.
  *   Residuals: a log an administrator cleared also returns nothing, the app's own Clear included
- *   (its event 104 lands in System), and no coverage gap reports a clear. Write order against
- *   TimeCreated (ForwardedEvents, clock changes) moves only the oldest-placed edge. Remote clock
- *   skew moves both edges (see the stamps in `evtx-store.ts`).
+ *   (its event 104 lands in System), and no coverage gap reports a clear. Remote clock skew
+ *   moves both edges (see the stamps in `evtx-store.ts`).
  * - A channel with no record (a cancelled or failed load, a channel never loaded) proves
  *   nothing, even when some of its records are on screen.
  *
@@ -479,28 +432,31 @@ function bucketsFor(input: GroupSummariesInput): Bucket[] {
   return buckets;
 }
 
+function compareNewest(a: EvtxRecord, b: EvtxRecord): number {
+  const at = placedMs(a);
+  const bt = placedMs(b);
+  if (at !== bt || at === null) return compareEventTimes(bt, at);
+  return subMillisecondTicks(b.timestamp) - subMillisecondTicks(a.timestamp);
+}
+
 function typicalMessage(records: readonly EvtxRecord[]): string {
-  const seen = new Map<string, { count: number; latest: number }>();
+  const seen = new Map<string, { count: number; latest: EvtxRecord }>();
   for (const record of records) {
     const message = record.message.trim();
     if (message === "") continue;
-    const at = placedMs(record) ?? -Infinity;
     const entry = seen.get(message);
-    if (entry === undefined) seen.set(message, { count: 1, latest: at });
+    if (entry === undefined) seen.set(message, { count: 1, latest: record });
     else {
       entry.count += 1;
-      if (at > entry.latest) entry.latest = at;
+      if (compareNewest(record, entry.latest) < 0) entry.latest = record;
     }
   }
   let best = "";
   let bestCount = 0;
-  let bestLatest = -Infinity;
+  let bestLatest: EvtxRecord | undefined;
   for (const [message, { count, latest }] of seen) {
-    if (
-      count > bestCount ||
-      (count === bestCount && latest > bestLatest) ||
-      (count === bestCount && latest === bestLatest && message < best)
-    ) {
+    const order = count === bestCount && bestLatest ? compareNewest(latest, bestLatest) : 0;
+    if (count > bestCount || (count === bestCount && (order < 0 || (order === 0 && message < best)))) {
       best = message;
       bestCount = count;
       bestLatest = latest;
@@ -510,14 +466,7 @@ function typicalMessage(records: readonly EvtxRecord[]): string {
 }
 
 function newestFirst(a: EvtxRecord, b: EvtxRecord): number {
-  const at = placedMs(a);
-  const bt = placedMs(b);
-  if (at !== bt) {
-    if (at === null) return 1;
-    if (bt === null) return -1;
-    return bt - at;
-  }
-  return b.id - a.id;
+  return compareNewest(a, b) || b.id - a.id;
 }
 
 /** Which bins of a group's trend were read: the scope's, narrowed by any channel outside it. */
@@ -643,7 +592,7 @@ export function buildGroupSummaries(source: GroupSummariesInput): GroupSummaries
     (a, b) =>
       LEVEL_RANK[a.level] - LEVEL_RANK[b.level] ||
       b.count - a.count ||
-      (b.lastSeenMs ?? -Infinity) - (a.lastSeenMs ?? -Infinity) ||
+      compareNewest(a.recent[0], b.recent[0]) ||
       compareValues(input.field, a.value, b.value),
   );
   return { field: input.field, span, summaries };

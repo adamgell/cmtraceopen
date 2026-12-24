@@ -124,11 +124,7 @@ export interface ProviderMessageCoverage {
   errorCode: number;
 }
 
-/** Only the frontend's reconciled automatic read can establish this bound. */
-export const AUTOMATIC_READ_CAP = Symbol("automaticReadCap");
-
 export interface EvtxCoverageGap {
-  [AUTOMATIC_READ_CAP]?: true;
   source: string;
   kind: EvtxCoverageGapKind;
   reason: string;

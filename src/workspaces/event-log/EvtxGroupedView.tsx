@@ -113,15 +113,19 @@ type GroupedRow =
     }
   | { kind: "more"; summary: EvtxGroupSummary };
 
-function rowKey(row: GroupedRow): string {
-  switch (row.kind) {
-    case "group":
-      return `group:${row.summary.key}`;
-    case "item":
-      return `item:${row.summary.key}:${row.record.id}`;
-    case "more":
-      return `more:${row.summary.key}`;
-  }
+// Live sorting renumbers records in place. Keep each expanded row keyed to its object.
+function createRowKey() {
+  const keys = new WeakMap<EvtxRecord, number>();
+  let next = 0;
+  return (row: GroupedRow): string => {
+    if (row.kind !== "item") return `${row.kind}:${row.summary.key}`;
+    let key = keys.get(row.record);
+    if (key === undefined) {
+      key = next++;
+      keys.set(row.record, key);
+    }
+    return `item:${key}`;
+  };
 }
 
 /** The height a row is drawn at; the container's padding and closing border sit on its ends. */
@@ -428,7 +432,8 @@ export function EvtxGroupedTable({
     }
     return list;
   }, [summaries, expanded, showAllAvailable]);
-  const rowKeys = useMemo(() => rows.map(rowKey), [rows]);
+  const [rowKey] = useState(createRowKey);
+  const rowKeys = useMemo(() => rows.map(rowKey), [rows, rowKey]);
   const indexByKey = useMemo(
     () => new Map(rowKeys.map((key, index) => [key, index] as const)),
     [rowKeys],
@@ -986,7 +991,7 @@ export function EvtxGroupedView({ records, nowEpoch }: EvtxGroupedViewProps) {
     () => groupedLoadReads(stamps, filterEventIds, filterLevels),
     [stamps, filterEventIds, filterLevels],
   );
-  const setFilterEventIds = useEvtxStore((s) => s.setFilterEventIds);
+  const showLoadedEventId = useEvtxStore((s) => s.showLoadedEventId);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
   const setActiveView = useEvtxLayoutStore((s) => s.setActiveView);
@@ -1043,10 +1048,10 @@ export function EvtxGroupedView({ records, nowEpoch }: EvtxGroupedViewProps) {
   const result = useMemo(() => buildGroupSummaries(settled), [settled]);
   const showAll = useCallback(
     (eventId: number) => {
-      setFilterEventIds(String(eventId));
+      showLoadedEventId(eventId);
       setActiveView("table");
     },
-    [setFilterEventIds, setActiveView],
+    [showLoadedEventId, setActiveView],
   );
 
   const status = (text: string) => (

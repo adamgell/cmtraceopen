@@ -359,6 +359,30 @@ describe("EvtxGroupedTable: selecting an expanded event (spec 9)", () => {
     expect(onSelectRecord).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps focus on the same event when a live batch reuses its ID", () => {
+    const [older, target, newer] = sampleRecords();
+    const onSelectRecord = vi.fn();
+    const table = (records: EvtxRecord[]) => (
+      <EvtxGroupedTable result={summaries(records)} windowLabel="24 h" timeZoneMode="utc"
+        metrics={metrics13} theme={getAllThemes()[0]} onSelectRecord={onSelectRecord} />
+    );
+    target.id = 0;
+    const { rerender } = render(table([target]));
+    const group = disclosure(/^Event ID 7036/);
+    fireEvent.click(group);
+    fireEvent.keyDown(group, { key: "ArrowDown" });
+    expect(itemRows()[0]).toHaveFocus();
+
+    // Live reconciliation sorts chronologically and renumbers the same objects in place.
+    const batch = [older, target, newer];
+    batch.forEach((record, index) => { record.id = index; });
+    rerender(table(batch));
+    expect.soft(itemRows()[1]).toHaveFocus();
+    expect.soft(itemRows()[1]).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(requireValue(document.activeElement), { key: "Enter" });
+    expect(onSelectRecord.mock.calls).toEqual([[target.id]]);
+  });
+
   it("marks the selected event with the selection triplet and aria-selected", () => {
     const theme = getAllThemes()[0];
     const visual = buildEvtxVisualTokens(theme);
@@ -833,31 +857,64 @@ describe("a channel the store loaded only up to its bound", () => {
     useEvtxStore.getState().reset();
   });
 
+  it("Show all keeps every loaded match visible without a capped refresh", async () => {
+    liveSecurity(true);
+    useEvtxLayoutStore.setState({ activeView: "grouped" });
+    const matches = securityEvents(2501);
+    const other = rec({ channel: "Security", eventId: 4625 });
+    const hidden = rec({ channel: "Security", eventId: 4624, level: "Warning" });
+    useEvtxStore.setState({
+      records: [...matches, other, hidden],
+      filterLevels: new Set(["Information"]),
+      groupBy: ["eventId", "level"],
+      collapsedGroups: new Set(["/eventId=4624", "/eventId=4624/level=Information"]),
+    });
+    const visible = () => selectVisibleRecords({ ...useEvtxStore.getState(), nowEpoch: NOW });
+    replyWith(matches.slice(-BOUND));
+    render(<EvtxGroupedView records={visible()} nowEpoch={NOW} />);
+    fireEvent.click(disclosure(/^Event ID 4624/));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: `Show all ${matches.length.toLocaleString()} in table` }));
+    });
+    const state = useEvtxStore.getState();
+    expect.soft(invoke).not.toHaveBeenCalled();
+    expect.soft(state.collapsedGroups.size).toBe(0);
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(state.filterEventIds).toBe("4624");
+    expect(visible()).toHaveLength(matches.length);
+    expect(new Set(visible())).toEqual(new Set(matches));
+
+    vi.mocked(invoke).mockClear();
+    replyWith([hidden]);
+    await act(async () => state.toggleFilterLevel("Warning"));
+    expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.anything());
+    expect(visible().some(r => r.level === "Warning")).toBe(true);
+  });
+
   it.each([BOUND - 1, BOUND])("keeps a native loss with identical cap wording unknown at %i rows", async (count) => {
     replyWith(securityEvents(count), 0, "newest 2000 events shown (the channel may hold more)");
     liveSecurity(true);
     await useEvtxStore.getState().refreshLoadedChannels();
     const state = useEvtxStore.getState();
     expect(state.records).toHaveLength(count);
-    expect(state.coverageDetails).toHaveLength(count === BOUND ? 2 : 1);
+    expect(state.coverageDetails).toMatchObject([{ source: "Security", kind: "limitReached" }]);
     render(<EvtxGroupedView records={state.records} nowEpoch={NOW} />);
     expect(screen.getByText(/^24 h trend: 6 of 24 intervals had events, busiest \d+; 18 intervals not read$/)).toBeInTheDocument();
     expect(document.querySelector('[data-trend-zero][data-bin="20"]')).toBeNull();
   });
 
-  it("treats a channel that came back at the bound as read from its oldest kept event only", async () => {
+  it("keeps every empty bin unknown at the automatic read bound", async () => {
     await loadSecurity(securityEvents(BOUND));
     const state = useEvtxStore.getState();
     expect(state.records).toHaveLength(BOUND);
     expect(state.coverageGaps.some((gap) => gap.startsWith("Security: "))).toBe(true);
 
     render(<EvtxGroupedView records={state.records} nowEpoch={NOW} />);
-    // The oldest kept event is in bin 17: bins 0 to 16 were not read, and bin 20, after it, was
-    // read and is empty.
+    // A delayed event can be written after another event with a later TimeCreated.
     expect(
-      screen.getByText(/^24 h trend: 6 of 24 intervals had events, busiest \d+; 17 intervals not read$/),
+      screen.getByText(/^24 h trend: 6 of 24 intervals had events, busiest \d+; 18 intervals not read$/),
     ).toBeInTheDocument();
-    expect(document.querySelector('[data-trend-zero][data-bin="20"]')).not.toBeNull();
+    expect(document.querySelector('[data-trend-zero][data-bin="20"]')).toBeNull();
   });
 
   it("reads a channel that came back under the bound from its oldest kept event too: its log may have wrapped", async () => {
