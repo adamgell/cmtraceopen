@@ -694,7 +694,7 @@ export function messageTextCriterionActive(visibility: ComparisonVisibility): bo
   );
 }
 
-type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "eventId" | "level">;
+type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "eventId" | "level" | "links">;
 
 export interface ComparisonProjection {
   fields: ComparisonField[];
@@ -732,7 +732,7 @@ export function comparisonProjection(visibility: ComparisonVisibility): Comparis
     }
     const property = mappedColumnProperty(column);
     if (property !== null) mappedProperties.add(property);
-    else if (isFixedColumnId(column)) fields.add(column);
+    else if (isFixedColumnId(column) && column !== "links") fields.add(column);
   }
   return {
     fields: [...fields],
