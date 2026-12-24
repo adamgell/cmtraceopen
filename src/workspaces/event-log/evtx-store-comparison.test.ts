@@ -904,13 +904,32 @@ async function stoppedLoadOfSecurity(): Promise<void> {
 }
 
 describe("when the current period is not fully loaded", () => {
+  it("preserves the automatic cap on a bounded replay until the filter changes", async () => {
+    await resetStore({ channels: [liveInfo("Security")], selectedChannels: new Set(["Security"]), loadedChannels: new Set<string>() });
+    const load = useEvtxStore.getState().queryChannels(["Security"], undefined, new Set(["Security"]));
+    await untilQueries(1);
+    const query = queries[0];
+    expect(query.args.maxEvents).toBe(AUTO_LOAD_MAX_EVENTS);
+    query.resolve(streamedReply(query.args, Array.from({ length: AUTO_LOAD_MAX_EVENTS }, () => record("Security"))));
+    await load;
+    await startComparison();
+    expect(settled()).toMatchObject({
+      status: "unavailable",
+      reason: "currentPeriodIncomplete",
+      detail: expect.stringContaining("Security reached the automatic load's cap") as string,
+    });
+    expect(comparisonQueries()).toHaveLength(0);
+    useEvtxStore.getState().setFilterSearch("changed");
+    expect(getComparisonState().phase).toBe("idle");
+  });
+
   const edits: Array<[string, () => void]> = [
     ["event IDs", () => useEvtxStore.getState().setFilterEventIds("1001")],
     ["levels", () => useEvtxStore.getState().setFilterLevels(new Set<EvtxLevel>(["Warning"]))],
     ["time window", () => useEvtxStore.getState().setTimeWindow("7d")],
   ];
 
-  it.each(edits)("refuses a stale System read after Stop retires a queued change to %s", async (_name, edit) => {
+  it.each(edits)("restores criteria on Stop and refuses a stale System read if %s change without a refetch", async (_name, edit) => {
     useEvtxStore.setState({
       channels: LIVE_CHANNELS.map(liveInfo),
       selectedChannels: new Set(["System", "Security"]),
@@ -924,6 +943,7 @@ describe("when the current period is not fully loaded", () => {
     const security = queries[0];
     expect(security.args.channels).toEqual(["Security"]);
     edit();
+    const { filterEventIds, filterLevels, timeWindow } = useEvtxStore.getState();
     await cancelActiveLoad();
     const rows = Array.from({ length: 3 }, () => record("Security", { eventId: 1000, level: "Error" }));
     security.resolve(streamedReply(security.args, rows, [STOPPED_GAP]));
@@ -931,6 +951,13 @@ describe("when the current period is not fully loaded", () => {
     useEvtxStore.getState().toggleChannel("Security");
     expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["System"]));
     expect(useEvtxStore.getState().isLoading).toBe(false);
+    expect(useEvtxStore.getState()).toMatchObject({
+      filterEventIds: "1000",
+      filterLevels: new Set(["Error"]),
+      timeWindow: "24h",
+    });
+    // Recreate a genuinely stale view without issuing a new read of System.
+    useEvtxStore.setState({ filterEventIds, filterLevels, timeWindow });
 
     const run = startComparison();
     await nextTick();
