@@ -69,6 +69,28 @@ describe("Windows MSI signing", () => {
     ["codesign.yml", "CMTrace-Open_${{ env.VERSION }}", "Verify signed MSI"],
     ["cmtrace-nightly-signed.yml", "${{ env.ASSET_PREFIX }}", "Verify MSI output and signature"],
   ]) {
+    it(`${workflow} checks updater markers before packaging`, async () => {
+      const source = await readFile(path.join(repoRoot, ".github/workflows", workflow), "utf8");
+      const steps = source.replaceAll("\r\n", "\n").split(/^      - /m);
+      const signed = steps.findIndex(s => /^name: Sign (release|nightly) EXEs\n/.test(s));
+      const build = steps.findIndex(s => s.startsWith("name: Build MSI with mpdev\n"));
+      assert.ok(signed > 0 && signed < build);
+      const pack = steps[build].split("mpdev build ")[0];
+      assert.ok(pack.includes(". ./scripts/verify-nsis-payload.ps1"));
+      for (const edition of ["FULL", "LITE"]) {
+        assert.ok(pack.includes(edition + "_EXE_PATH: ${{ steps.stage_artifacts.outputs." + edition.toLowerCase() + "_exe_path }}"));
+        assert.ok(pack.includes(`Assert-WindowsUpdaterMarker -Path $env:${edition}_EXE_PATH -Expected UNK`));
+      }
+      const payload = steps.slice(signed + 1, build).find(s => s.includes("./scripts/verify-nsis-payload.ps1"));
+      assert.ok(payload?.includes("NSIS_PATH: ${{ steps.stage_artifacts.outputs.nsis_path }}"));
+      if (workflow === "codesign.yml") {
+        assert.ok(payload.includes("Write-NsisPayloadReceipt -InstallerPath $env:NSIS_PATH"));
+      } else {
+        assert.ok(payload.includes("Get-VerifiedNsisPayload -InstallerPath $env:NSIS_PATH"));
+        assert.ok(payload.includes("cmtrace-open-nightly.exe"));
+      }
+    });
+
     it(`${workflow} signs the exact MSI after packaging and before verification`, async () => {
       const source = await readFile(path.join(repoRoot, ".github/workflows", workflow), "utf8");
       const steps = source.replaceAll("\r\n", "\n").split(/^      - /m);

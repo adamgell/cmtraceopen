@@ -204,6 +204,17 @@ jobs:
             }
           }
 
+      - name: Verify nightly NSIS updater marker
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          NSIS_PATH: ${{ steps.stage_artifacts.outputs.nsis_path }}
+        run: |
+          . ./scripts/verify-nsis-payload.ps1
+          $null = Get-VerifiedNsisPayload -InstallerPath $env:NSIS_PATH `
+            -ExtractionRoot "$env:RUNNER_TEMP/nsis-payload-${{ matrix.artifact_suffix }}" `
+            -LogPath "$env:RUNNER_TEMP/nsis-extraction.log" -PayloadName 'cmtrace-open-nightly.exe'
+
       - name: Attest signed EXEs
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -276,6 +287,9 @@ jobs:
             }
           }
 
+          . ./scripts/verify-nsis-payload.ps1
+          Assert-WindowsUpdaterMarker -Path $env:FULL_EXE_PATH -Expected UNK
+          Assert-WindowsUpdaterMarker -Path $env:LITE_EXE_PATH -Expected UNK
           mpdev build src-tauri\installer\package.signed.json `
             --working-dir "${{ github.workspace }}" `
             --properties `

@@ -368,6 +368,9 @@ jobs:
           FULL_EXE_PATH: ${{ steps.stage_artifacts.outputs.full_exe_path }}
           LITE_EXE_PATH: ${{ steps.stage_artifacts.outputs.lite_exe_path }}
         run: |
+          . ./scripts/verify-nsis-payload.ps1
+          Assert-WindowsUpdaterMarker -Path $env:FULL_EXE_PATH -Expected UNK
+          Assert-WindowsUpdaterMarker -Path $env:LITE_EXE_PATH -Expected UNK
           mpdev build src-tauri\installer\package.signed.json `
             --working-dir "${{ github.workspace }}" `
             --properties `
