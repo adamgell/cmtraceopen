@@ -1003,6 +1003,28 @@ describe("EventLogWorkspace fixtures", () => {
     useEvtxStore.getState().reset();
   });
 
+  it("announces a failed remote enumeration once while the source picker is visible", async () => {
+    const machine = "lab-host";
+    const reason = "remote source access denied";
+    const line = `${machine}: ${reason}`;
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "evtx_enumerate_remote_channels") throw { kind: "accessDenied", reason };
+      return undefined;
+    });
+    render(<EventLogWorkspace />);
+    const announcer = requireSelector("[data-coverage-announcer]");
+    await act(async () => { await useEvtxStore.getState().enumerateRemoteChannels(machine); });
+
+    expect(useEvtxStore.getState().sourceMode).toBeNull();
+    expect(screen.getByRole("button", { name: "Open .evtx files..." })).toBeVisible();
+    expect(screen.getByText(line, { selector: "li" })).toBeVisible();
+    const announcements = Array.from(document.querySelectorAll('[aria-live="polite"], [role="status"]'))
+      .filter((region) => region.textContent?.includes(line));
+    expect(announcements).toHaveLength(1);
+    expect(announcements[0]).toBe(announcer);
+    expect(announcer.textContent).toBe(line);
+  });
+
   it.each([false, true])("keeps archive inventory separate from unread coverage (refused=%s)", async (refused) => {
     const sha256 = "a".repeat(64);
     const source = "bundle.zip::logs/link.bin";

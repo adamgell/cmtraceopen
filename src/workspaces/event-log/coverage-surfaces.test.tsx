@@ -409,14 +409,15 @@ describe("every current load gap is visible on exactly one rendered surface", ()
     const [first, ...rest] = row.steps;
     const { rerender } = render(<Surfaces {...first} />);
     await settle();
+    const { finalGaps } = row;
     for (const step of rest) {
-      if (row.finalGaps) act(() => useEvtxStore.setState(storeGaps(row.finalGaps!)));
+      if (finalGaps) act(() => useEvtxStore.setState(storeGaps(finalGaps)));
       rerender(<Surfaces {...step} />);
       await settle();
     }
     expandCoverageDisclosures();
 
-    const current = row.finalGaps ?? row.gaps;
+    const current = finalGaps ?? row.gaps;
     const shown = row.steps[row.steps.length - 1];
     const placements = Object.fromEntries(
       current.map((gap) => {

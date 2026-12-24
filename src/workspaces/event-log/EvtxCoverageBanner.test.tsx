@@ -1069,8 +1069,11 @@ describe("coverage note contrast on colorNeutralBackground4", () => {
   );
 
   it("keeps the designed tokens wherever they pass and falls back to black or white only where they miss", () => {
-    const byId = (id: string) =>
-      pickCoverageNoteColors(getAllThemes().find((theme) => theme.id === id)!);
+    const byId = (id: string) => {
+      const theme = getAllThemes().find((candidate) => candidate.id === id);
+      if (!theme) throw new Error(`Expected theme "${id}" to be registered`);
+      return pickCoverageNoteColors(theme);
+    };
     // Measured on Background4. Foreground2: solarized-dark 4.36 (white instead: 11.66).
     // colorBrandForegroundLink: nord 4.12 (white instead: 7.38), dracula 4.35 (white: 9.15).
     expect(byId("solarized-dark")).toEqual({

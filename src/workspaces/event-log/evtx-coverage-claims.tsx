@@ -41,8 +41,8 @@ interface ClaimsRegistry {
   snapshot(): CoverageClaims;
 }
 
-function isEmpty(claim: CoverageClaim | null): boolean {
-  return claim === null || (claim.keys.size === 0 && !claim.archiveProvenance);
+function isEmpty(claim: CoverageClaim): boolean {
+  return claim.keys.size === 0 && !claim.archiveProvenance;
 }
 
 function sameClaim(a: CoverageClaim, b: CoverageClaim): boolean {
@@ -58,13 +58,13 @@ function createRegistry(): ClaimsRegistry {
   return {
     set(owner, claim) {
       const previous = claims.get(owner);
-      if (isEmpty(claim)) {
+      if (claim === null || isEmpty(claim)) {
         if (previous === undefined) return;
         claims.delete(owner);
       } else {
         // Callers build a new claim every render; only a change of content is news.
-        if (previous !== undefined && sameClaim(previous, claim!)) return;
-        claims.set(owner, claim!);
+        if (previous !== undefined && sameClaim(previous, claim)) return;
+        claims.set(owner, claim);
       }
       const keys = new Set<string>();
       let archiveProvenance = false;
