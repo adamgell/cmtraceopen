@@ -20,7 +20,7 @@ import {
   isEvtxMarkerAddressable,
   type EvtxHighlightTerms,
 } from "./evtx-marker-adapter";
-import { literalSearchPattern, type EvtxQuickFilter } from "./evtx-filter";
+import { isEventRecord, literalSearchPattern, type EvtxQuickFilter } from "./evtx-filter";
 import {
   columnValue,
   columnWidth,
@@ -616,7 +616,7 @@ export const EvtxTimelineRow = memo(
                   display,
                   highlightTerms.text,
                   quickFilter?.caseSensitive ?? false,
-                  highlightTerms.columns[column.id] ?? [],
+                  column.id === "channel" && !isEventRecord(record) ? [] : highlightTerms.columns[column.id] ?? [],
                   markStyle
                 )
               : display;

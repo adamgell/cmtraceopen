@@ -1434,6 +1434,20 @@ describe("EvtxTimelineRow field-query marks (spec 8.3, #833)", () => {
     expect(marks(cell("Description"))).toEqual([]);
   });
 
+  it.each([
+    { query: "source:evidence.zip OR channel:AppIntent.log", expected: [] },
+    { query: "logs source:evidence.zip OR channel:AppIntent.log", expected: ["logs"] },
+  ])("keeps channel marks off an archive line admitted by source: $query", ({ query, expected }) => {
+    const label = "evidence.zip::logs/AppIntent.log";
+    renderRow({
+      record: { ...record(), originKind: "log", eventId: 0, channel: label, sourceLabel: label },
+      quickFilter: fieldFilter(query),
+      quickFilterMatch: true,
+    });
+    expect(cell("Channel")).toHaveTextContent(label);
+    expect(marks(cell("Channel"))).toEqual(expected);
+  });
+
   it("marks a real zero in an archived description without showing or marking an Event ID", () => {
     const columnConfig = { order: ["level" as const, "eventId" as const, "message" as const], widths: {} };
     renderRow({

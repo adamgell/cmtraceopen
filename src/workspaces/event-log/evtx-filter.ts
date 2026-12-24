@@ -364,7 +364,7 @@ function queryFieldText(record: EvtxFilterRecord, field: EvtxQueryTextField): st
     case "provider":
       return record.provider;
     case "channel":
-      return record.channel;
+      return isEventRecord(record) ? record.channel : "";
     case "computer":
       return record.computer ?? "";
     case "source":
@@ -518,7 +518,7 @@ function termMatches(
       return term.pattern.test(queryFieldText(record, term.field));
     case "data":
       // A record without the field does not match, so a negated term keeps it.
-      return (record.eventData ?? []).some(
+      return isEventRecord(record) && (record.eventData ?? []).some(
         (field) => field.name?.toLowerCase() === term.name && term.pattern.test(field.value)
       );
   }
@@ -783,7 +783,7 @@ function groupValue(
     case "channel":
       return record.channel || "(no channel)";
     case "eventId":
-      return String(record.eventId);
+      return isEventRecord(record) ? String(record.eventId) : "(no Event ID)";
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.
