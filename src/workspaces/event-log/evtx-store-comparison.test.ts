@@ -589,7 +589,7 @@ describe("comparing a live source with its previous period", () => {
     await resetStore({
       selectedChannels: new Set(["System"]),
       quickFilter: { ...DEFAULT_QUICK_FILTER, query: "lab target", scope: "visibleColumns" },
-      columnConfig: { order: ["computer", "mapped:RemoteHost"], widths: {} },
+      columnConfig: { order: ["computer", "mapped:RemoteHost", "links"], widths: {} },
     });
     const before = useEvtxStore.getState().records;
     const run = startComparison();
@@ -657,6 +657,9 @@ describe("comparing a live source with its previous period", () => {
       allMapped: true,
       eventData: true,
     });
+    expect(comparisonQueries()[0].args).not.toHaveProperty(
+      "comparisonProjection.fields", expect.arrayContaining(["links"]),
+    );
   });
 
   it("completes from the streamed batches and publishes once, with no store updates and no retained records", async () => {
