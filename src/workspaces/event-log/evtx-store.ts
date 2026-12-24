@@ -337,9 +337,8 @@ function liveCoverageSource(machine: string | null | undefined, channel: string)
 function liveQueryFailure(machine: string | null, channel: string, message: string): EvtxCoverageGap {
   return {
     ...liveCoverageSource(machine, channel),
-    unreadChannel: channel,
     kind: "record",
-    reason: `not read (${message})`,
+    reason: `query failed (${message})`,
   };
 }
 
@@ -2376,15 +2375,19 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const remoteMachine = state.remoteMachine;
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
-    // Keep refusals and cancellations until that exact selected channel is retried.
+    // Keep read gaps until that exact selected channel is retried, including failures
+    // reported by another channel's watch. Tail delivery and stop have their own lifecycle.
     // Use the actual refresh request, which can include partial reads.
     const unreadChannels = new Set(current.selectedChannels);
     for (const channel of loaded) unreadChannels.delete(channel);
     const unreadSources = new Set(
       [...unreadChannels].map((channel) => liveCoverageSource(remoteMachine, channel).source)
     );
-    const retainedGaps = current.coverageDetails.filter((gap) =>
-      (gap.kind === "accessDenied" || gap.kind === "cancelled" || gap.unreadChannel !== undefined) &&
+    const retainedGaps = mergeStructuredCoverageGaps(
+      current.coverageDetails,
+      current.tailCoverageGaps,
+    ).filter((gap) =>
+      !gap.kind.startsWith("tail") &&
       (gap.remoteMachine ?? null) === remoteMachine &&
       unreadSources.has(gap.source) &&
       (gap.unreadChannel === undefined ||

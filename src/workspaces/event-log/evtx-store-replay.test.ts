@@ -1032,16 +1032,15 @@ describe("an explicit Load's replay also reads the channels that hold partial re
     await settle();
 
     // Only the latest failure should remain in both the banner and the structured details.
-    expect(gapsText()).toContain("Security: not read");
+    expect(gapsText()).toContain("Security: query failed");
     expect(gapsText()).not.toContain("operator stopped the load");
     expect(
       useEvtxStore.getState().coverageDetails.filter((detail) => detail.source === "Security"),
     ).toEqual([
       {
         source: "Security",
-        unreadChannel: "Security",
         kind: "record",
-        reason: "not read (the service refused the read)",
+        reason: "query failed (the service refused the read)",
       },
     ]);
   });
