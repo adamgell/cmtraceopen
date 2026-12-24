@@ -576,7 +576,7 @@ describe("EVTX subset menu entry", () => {
     expect(document.querySelector("[data-evtx-export-error]")).toBeNull();
   });
 
-  it("reports a finished subset as visible status without touching the polite announcement region", async () => {
+  it.each([true, false])("reports a finished subset after Close (System verified %s)", async (systemVerified) => {
     vi.mocked(open).mockReset().mockResolvedValue("C:\\out");
     vi.mocked(invoke).mockReset().mockImplementation(async (_command, args) => {
       const { sources } = args as {
@@ -586,19 +586,20 @@ describe("EVTX subset menu entry", () => {
         folder: "C:\\out",
         files: sources.map((source) => {
           const events = source.recordGroups.reduce((sum, group) => sum + group.records.length, 0);
+          const verified = source.path !== "System" || systemVerified;
           return {
-          kind: "channel",
-          sourcePath: source.path,
-          fileName: `${source.path}-subset.evtx`,
-          outputPath: `C:\\out\\${source.path}-subset.evtx`,
-          requestedRecords: events,
-          status: "exported",
-          exportedRecords: events,
-          missing: { count: 0, sample: [] },
-          unrequested: { count: 0, sample: [] },
-          messagesArchived: true,
-          error: null,
-          warnings: [],
+            kind: "channel",
+            sourcePath: source.path,
+            fileName: `${source.path}-subset.evtx`,
+            outputPath: `C:\\out\\${source.path}-subset.evtx`,
+            requestedRecords: events,
+            status: "exported",
+            exportedRecords: verified ? events : null,
+            missing: verified ? { count: 0, sample: [] } : null,
+            unrequested: verified ? { count: 0, sample: [] } : null,
+            messagesArchived: true,
+            error: null,
+            warnings: verified ? [] : ["which events the file holds could not be verified"],
           };
         }),
       };
@@ -611,31 +612,40 @@ describe("EVTX subset menu entry", () => {
 
     await openExportMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: /EVTX subset/ }));
-    await screen.findByRole("alertdialog");
+    const dialog = within(await screen.findByRole("alertdialog"));
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Choose folder\u2026" }));
+      fireEvent.click(dialog.getByRole("button", { name: "Choose folder\u2026" }));
     });
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Export unredacted" })).not.toHaveAttribute(
+      expect(dialog.getByRole("button", { name: "Export unredacted" })).not.toHaveAttribute(
         "aria-disabled",
         "true",
       ),
     );
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Export unredacted" }));
+      fireEvent.click(dialog.getByRole("button", { name: "Export unredacted" }));
     });
-    await screen.findByRole("list", { name: "Exported files" });
-    await waitFor(() =>
-      expect(document.querySelector("[data-evtx-export-status]")).toHaveTextContent(
-        "Exported 2 EVTX subset files (3 events).",
-      ),
-    );
+    await dialog.findByRole("list", { name: "Exported files" });
+    const summary = systemVerified
+      ? "Exported 2 EVTX subset files (3 events)."
+      : "Exported 2 EVTX subset files (1 event; 1 file not verified, 2 requested).";
+    expect(requireSelector("[data-evtx-export-status]")).toHaveTextContent(summary);
+    fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     observer.disconnect();
-    // The dialog announces its own start and result; the bar's region stays quiet, so it still
-    // carries only the other exports' start and final result.
     expect(heard).toEqual([]);
-    // A subset that works never uses the failure line under the bar.
     expect(document.querySelector("[data-evtx-export-error]")).toBeNull();
+
+    const files = await screen.findByRole("list", { name: "Exported files" });
+    expect(files).toBeVisible();
+    expect(files).toHaveTextContent("Application-subset.evtx: 1 event");
+    expect(files).toHaveTextContent(
+      systemVerified ? "System-subset.evtx: 2 events" : "System-subset.evtx: 2 requested, count not verified",
+    );
+    if (!systemVerified) expect(files).not.toHaveTextContent("System-subset.evtx: 2 events");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss export summary" }));
+    await waitFor(() => expect(files).not.toBeInTheDocument());
+    expect(requireSelector("[data-evtx-export-status]")).toHaveTextContent(summary);
   });
 
   it("shows a refused subset request in the dialog, where it can be retried, not under the bar", async () => {

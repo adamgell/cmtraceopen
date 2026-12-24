@@ -2,11 +2,9 @@
  * "EVTX subset..." (spec 8.17): copies the events on screen into new `.evtx` files, one per
  * source log, with `EvtExportLog`.
  *
- * Deviation from spec 8.17, to be confirmed by the maintainer: it asks for "a summary toast" that
- * lists the files and the record count for each. The app has no toast host, so the list is the
- * dialog's done view and the one-line outcome stays in the view bar's status line after the dialog
- * is closed. Two readings of the same section are made in the backend: `{source-label}` is the
- * file stem for an `.evtx` source, and names that collide are numbered `{label}-N-subset.evtx`.
+ * The dialog announces the result. On dismissal the view bar shows a summary toast with just
+ * the file names and outcomes. The backend uses the file stem for an `.evtx` source and numbers
+ * names that collide as `{label}-N-subset.evtx`.
  *
  * The files are raw copies, so the shared redaction module cannot apply. The dialog therefore
  * puts the unredacted warning next to the one button that starts the export, and starts with
@@ -80,7 +78,7 @@ const VISUALLY_HIDDEN: CSSProperties = {
 interface EvtxExportSubsetDialogProps {
   /** The plan captured from the loaded and visible records when export was selected. */
   plan: EvtxSubsetPlan;
-  onClose: () => void;
+  onClose: (fileSummaries?: string[]) => void;
   /** Called once with a one-line summary when an export finishes, for the view bar's status line. */
   onFinished?: (summary: string) => void;
 }
@@ -127,6 +125,9 @@ export function EvtxExportSubsetDialog({
   }, [phase]);
 
   const exporting = phase === "exporting";
+  const close = () => onClose(result?.files.map((file) =>
+    file.status === "failed" ? `${file.fileName} Failed` : `${file.fileName}: ${recordCountText(file)}`,
+  ));
   const announcement =
     phase === "done" && result
       ? summarizeEvtxSubsetResult(result, plan.skippedRecords)
@@ -191,7 +192,7 @@ export function EvtxExportSubsetDialog({
       // button are handled below so that nothing can close the dialog while files are written.
       modalType="alert"
       onOpenChange={(_, data) => {
-        if (!data.open && !exporting) onClose();
+        if (!data.open && !exporting) close();
       }}
     >
       <DialogSurface
@@ -352,7 +353,7 @@ export function EvtxExportSubsetDialog({
           </DialogContent>
           <DialogActions>
             {phase === "done" ? (
-              <Button ref={closeRef} appearance="primary" onClick={onClose}>
+              <Button ref={closeRef} appearance="primary" onClick={close}>
                 Close
               </Button>
             ) : (

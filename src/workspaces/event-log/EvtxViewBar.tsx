@@ -8,6 +8,7 @@
  */
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -27,12 +28,18 @@ import {
   Popover,
   PopoverSurface,
   PopoverTrigger,
+  Toast,
+  ToastBody,
+  Toaster,
+  ToastTitle,
+  ToastTrigger,
   ToggleButton,
   Tooltip,
   makeStyles,
   mergeClasses,
   shorthands,
   tokens,
+  useToastController,
 } from "@fluentui/react-components";
 import {
   ArrowDown16Regular,
@@ -302,10 +309,15 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
   const subsetSupported = currentPlatform === "windows";
   const subsetBlockedByRemote = remoteMachine !== null;
   const [subsetPlan, setSubsetPlan] = useState<EvtxSubsetPlan | null>(null);
-  const openSubsetDialog = () => {
-    // Same rule as the other exports: a new attempt supersedes an old failure line, and an empty
-    // list is announced every time it is chosen.
+  const subsetToasterId = useId();
+  const { dispatchToast, dismissAllToasts } = useToastController(subsetToasterId);
+  const clearExportFeedback = () => {
+    dismissAllToasts();
+    setExportState(null);
     setExportError(null);
+  };
+  const openSubsetDialog = () => {
+    clearExportFeedback();
     const state = useEvtxStore.getState();
     const visible = visibleRecordsInListOrder(state, nowEpoch);
     if (visible.length === 0) {
@@ -315,8 +327,37 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
     }
     setSubsetPlan(planEvtxSubsetSources(visible, state.records));
   };
-  const closeSubsetDialog = () => {
+  const closeSubsetDialog = (fileSummaries?: string[]) => {
     setSubsetPlan(null);
+    if (fileSummaries?.length) {
+      dispatchToast(
+        <Toast>
+          <ToastTitle action={
+            <ToastTrigger disableButtonEnhancement>
+              <Button
+                appearance="subtle"
+                size="small"
+                icon={<Dismiss12Regular />}
+                aria-label="Dismiss export summary"
+                onClick={() => exportTriggerRef.current?.focus()}
+              />
+            </ToastTrigger>
+          }>
+            EVTX subset export
+          </ToastTitle>
+          <ToastBody>
+            <ul
+              aria-label="Exported files"
+              tabIndex={0}
+              style={{ margin: 0, paddingLeft: "18px", maxHeight: "40vh", overflowY: "auto", overflowWrap: "anywhere" }}
+            >
+              {fileSummaries.map((line) => <li key={line}>{line}</li>)}
+            </ul>
+          </ToastBody>
+        </Toast>,
+        { timeout: -1, position: "bottom-end" },
+      );
+    }
     // The menu item that opened the dialog is gone, so focus would otherwise fall to the page.
     requestAnimationFrame(() => exportTriggerRef.current?.focus());
   };
@@ -331,8 +372,7 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
   // differ from the view.
   const exportVisible = async (format: (typeof EVTX_EXPORT_FORMATS)[number]) => {
     if (exportPendingRef.current) return;
-    // A new attempt supersedes an old failure line, including attempts that end early.
-    setExportError(null);
+    clearExportFeedback();
     const state = useEvtxStore.getState();
     const exportRecords = visibleRecordsInListOrder(state, nowEpoch);
     if (exportRecords.length === 0) {
@@ -784,14 +824,12 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
           />
         </div>
       )}
+      {/* The dialog already announces the outcome. Keep the toast and report export region quiet. */}
+      <Toaster toasterId={subsetToasterId} announce={() => undefined} />
       {subsetPlan !== null && (
         <EvtxExportSubsetDialog
           plan={subsetPlan}
           onClose={closeSubsetDialog}
-          // The dialog announces its own start and result, and shows a refused request or a failed
-          // file beside the controls so the operator can fix it and retry. Only the one-line
-          // outcome comes back here, as visible status; the polite region below is not touched, so
-          // it still carries the start and the final result of the other exports only.
           onFinished={setExportState}
         />
       )}
