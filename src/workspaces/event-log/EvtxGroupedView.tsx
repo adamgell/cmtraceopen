@@ -958,10 +958,11 @@ export interface EvtxGroupedViewProps {
   records: EvtxRecord[];
   /** The workspace clock snapshot: a finite time window ends here. */
   nowEpoch: number;
+  linkedRecordIds?: ReadonlySet<number>;
 }
 
 /** The Grouped view, wired to the Event Logs stores. */
-export function EvtxGroupedView({ records, nowEpoch }: EvtxGroupedViewProps) {
+export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds }: EvtxGroupedViewProps) {
   const loadedRecords = useEvtxStore((s) => s.records);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const groupBy = useEvtxStore((s) => s.groupBy);
@@ -1082,6 +1083,7 @@ export function EvtxGroupedView({ records, nowEpoch }: EvtxGroupedViewProps) {
       metrics={metrics}
       theme={theme}
       onShowAll={showAll}
+      linkedRecordIds={settled.records === records ? linkedRecordIds : undefined}
       selectedRecordId={selectedRecordId}
       onSelectRecord={setSelectedRecordId}
     />

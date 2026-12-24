@@ -364,7 +364,7 @@ function channelReadSpans(
       return byFile === undefined ? null : union(byFile.values());
     }
     const read = input.loadReads.get(channel);
-    if (read === undefined) return null;
+    if (read === undefined || read.capped) return null;
     if (read.returnedCount === 0) {
       if (read.serverFiltered || read.emptyReadStart === undefined) return null;
       const startMs = read.emptyReadStart === "all" ? span.startMs : read.emptyReadStart;

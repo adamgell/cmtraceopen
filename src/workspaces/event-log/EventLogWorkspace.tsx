@@ -29,6 +29,7 @@ import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import { EvtxDetailPane } from "./EvtxDetailPane";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { EvtxGroupedView } from "./EvtxGroupedView";
+import { groupedLinkedRecordIds } from "./evtx-group-links";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
@@ -357,10 +358,13 @@ export function EventLogWorkspace() {
 
   const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
-  const [analysisStatus, setAnalysisStatus] =
-    useState<EventLogAnalysisSessionStatus | null>(null);
-  const [initialTimelinePage, setInitialTimelinePage] =
-    useState<EventLogAnalysisTimelinePage | null>(null);
+  const [analysis, setAnalysis] = useState<{
+    snapshot: EventLogAnalysisSnapshot;
+    status: EventLogAnalysisSessionStatus;
+    page: EventLogAnalysisTimelinePage;
+  } | null>(null);
+  const analysisStatus = analysis?.status ?? null;
+  const initialTimelinePage = analysis?.page ?? null;
   const [timelinePending, setTimelinePending] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
   const analysisPumpRef = useRef<EventLogAnalysisPump>({
@@ -373,6 +377,28 @@ export function EventLogWorkspace() {
   });
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
+  const groupedAnalysis = activeView === "grouped" && !isLoading && !logStoreLoading && analysis &&
+    analysis.snapshot.records === analysisRecords &&
+    analysis.snapshot.entries === scopedLogEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
+    ? analysis : null;
+  const [links, setLinks] = useState<{
+    status: EventLogAnalysisSessionStatus;
+    ids: ReadonlySet<number>;
+  }>();
+  useEffect(() => {
+    if (!groupedAnalysis || links?.status === groupedAnalysis.status) return;
+    const { snapshot, status, page } = groupedAnalysis;
+    let cancelled = false;
+    void groupedLinkedRecordIds(snapshot.records, status, page, () => cancelled)
+      .then((ids) => {
+        if (!cancelled && ids) setLinks({ status, ids });
+      })
+      .catch(() => {
+        // A failed continuation leaves the link index unknown. Never publish a prefix.
+      });
+    return () => { cancelled = true; };
+  }, [groupedAnalysis, links?.status]);
+  const linkedRecordIds = links?.status === groupedAnalysis?.status ? links?.ids : undefined;
   const panels = useEvtxLayoutStore((s) => s.panels);
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
@@ -468,8 +494,8 @@ export function EventLogWorkspace() {
 
     setDiagnosis(null);
     setDiagnosisError(null);
-    setAnalysisStatus(null);
-    setInitialTimelinePage(null);
+    setAnalysis(null);
+    setLinks(undefined);
     setTimelineError(null);
     // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
     // ones through evtx-status-summary once it has built the chain model; until the new session
@@ -539,8 +565,7 @@ export function EventLogWorkspace() {
             sessionId: result.status.sessionId,
             revision: result.status.revision,
           });
-          setAnalysisStatus(result.status);
-          setInitialTimelinePage(result.initialPage);
+          setAnalysis({ snapshot, status: result.status, page: result.initialPage });
           setDiagnosis(result.diagnosis);
           setTimelinePending(false);
         })
@@ -674,7 +699,7 @@ export function EventLogWorkspace() {
     table: { keepAlive: true, render: renderTableView },
     grouped: {
       keepAlive: false,
-      render: () => <EvtxGroupedView records={visibleRecords} nowEpoch={nowEpoch} />,
+      render: () => <EvtxGroupedView records={visibleRecords} nowEpoch={nowEpoch} linkedRecordIds={linkedRecordIds} />,
     },
     timeline: { keepAlive: false, render: () => <ViewPlaceholder view="timeline" /> },
     charts: { keepAlive: false, render: () => <ViewPlaceholder view="charts" /> },

@@ -853,6 +853,7 @@ describe("a channel the store loaded only up to its bound", () => {
   });
 
   afterEach(() => {
+    cleanup();
     vi.mocked(invoke).mockReset();
     useEvtxStore.getState().reset();
   });
@@ -995,6 +996,26 @@ describe("a channel the store loaded only up to its bound", () => {
       await useEvtxStore.getState().queryChannels(["Security"]);
       expect(useEvtxStore.getState().loadedChannels.has("Security")).toBe(true);
       expectStampedAtSend();
+    });
+
+    it.each([
+      { maxEvents: 100, count: 100, unread: 18 },
+      { maxEvents: BOUND, count: BOUND, unread: 18 },
+      { maxEvents: BOUND, count: BOUND - 1, unread: 17 },
+      { maxEvents: undefined, count: BOUND, unread: 17 },
+    ])("manual trend with $count events and limit $maxEvents has $unread unread bins", async ({ maxEvents, count, unread }) => {
+      vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+      vi.setSystemTime(NOW);
+      liveSecurity(false);
+      replyWith(securityEvents(count));
+      await useEvtxStore.getState().queryChannels(["Security"], maxEvents);
+      expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({ maxEvents: maxEvents ?? null }));
+      const { records } = useEvtxStore.getState();
+      expect(records).toHaveLength(count);
+      render(<EvtxGroupedView records={records} nowEpoch={NOW} />);
+      // Bin 20 falls between returned events, but an omitted older write can have a time inside it.
+      expect.soft(document.querySelector('[data-trend-zero][data-bin="20"]') === null).toBe(unread === 18);
+      expect(screen.getByText(/^24 h trend: 6 of 24 intervals had events/)).toHaveTextContent(`${unread} intervals not read`);
     });
 
     it("records what the load returned: its count and its oldest placed time", async () => {

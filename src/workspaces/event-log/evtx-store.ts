@@ -1243,6 +1243,8 @@ export interface ChannelReadRecord {
   oldestPlacedMs: number | null;
   /** How many records this load returned for the channel. */
   returnedCount: number;
+  /** The query reached its event limit in reverse write order, so no empty interval is proven. */
+  capped?: boolean;
   /**
    * True when the query asked for less than every event in its time window: an Event ID list or a
    * level restriction went to the service, or an invalid Event ID filter asked for no events.
@@ -1298,6 +1300,7 @@ function channelReadRecord(
     readThrough: read.issuedEpoch,
     oldestPlacedMs,
     returnedCount,
+    ...(read.limit === "bounded" || read.limit === "automaticCap" ? { capped: true } : {}),
     ...(emptyReadStart !== undefined ? { emptyReadStart } : {}),
     serverFiltered,
     ...(serverFiltered && read.limit !== "zero" ? { filter: read.filter } : {}),
