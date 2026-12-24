@@ -699,7 +699,14 @@ export function EventLogWorkspace() {
       findings: [],
     });
   }, [activeView, isLoading, logStoreLoading, timelinePending, timelineError, analysisStatus, initialTimelinePage]);
-  const renderChartsView = () => (
+  const renderChartsView = () => readState === "textLogsOnly" ? (
+    <div
+      role="status"
+      style={{ padding: 24, fontSize: chartMetrics.fontSize, color: tokens.colorNeutralForeground3 }}
+    >
+      {isLoading ? "Loading events..." : "No Windows events were read. Only text logs were loaded."}
+    </div>
+  ) : (
     <EvtxChartsView
       key={loadGeneration}
       records={visibleRecords}
