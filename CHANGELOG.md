@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Insertion-string columns (#664)**: Show native insertion values as optional String 1–10 columns. Empty insertion positions and shorter records remain blank; records without positional data show “Unavailable”. Arranged columns remain available to hide and re-enable after loading narrower records or restoring a column configuration.
+
 ### Fixed
 
 - **Event Log finding evidence (#954)**. When a diagnosis shows only the first four evidence references, each finding now reports how many more were omitted.
@@ -16,6 +20,8 @@ All notable changes to this project will be documented in this file.
 - **Verified Windows rollover history**: When a merged tab can verify that the old file was renamed, it keeps the preceding generation and any complete rows read from its archive. A buffered final line is included when the archive reaches a readable end. The replacement starts at line one. If a merged log misses a batch or replayed rows disagree with the displayed history, the tab shows **Partial coverage**. Live updates for that source pause across watcher restarts until a complete replacement arrives. Merging a log after truncation uses its current rows. Opening a log from macOS diagnostics stops the previous merged view from overwriting it.
 
 - **Untimestamped lines in merged tabs**: Lines with no timestamp of their own, such as stack-trace frames in timestamped text logs, now stay under the record above them in the same file instead of collecting at the end of the merged timeline. Their Date/Time column stays empty. Files with no timestamps at all are still placed after every timestamped entry, and correlated-entry lookup accounts for the new ordering.
+
+- **Device Inventory log rotation** The parser no longer mistakes lone stack frames, key rotations, update rollouts, filenames or unrelated configuration errors after a successful rotation for log rotation failures. Live tail displays generic ISO timestamped logs line by line. Actual rotation failures stay together with their exception stacks in one Error entry.
 
 ### Security
 

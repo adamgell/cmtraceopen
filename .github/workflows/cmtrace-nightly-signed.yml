@@ -94,7 +94,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -204,6 +204,17 @@ jobs:
             }
           }
 
+      - name: Verify nightly NSIS updater marker
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          NSIS_PATH: ${{ steps.stage_artifacts.outputs.nsis_path }}
+        run: |
+          . ./scripts/verify-nsis-payload.ps1
+          $null = Get-VerifiedNsisPayload -InstallerPath $env:NSIS_PATH `
+            -ExtractionRoot "$env:RUNNER_TEMP/nsis-payload-${{ matrix.artifact_suffix }}" `
+            -LogPath "$env:RUNNER_TEMP/nsis-extraction.log" -PayloadName 'cmtrace-open-nightly.exe'
+
       - name: Attest signed EXEs
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -276,6 +287,9 @@ jobs:
             }
           }
 
+          . ./scripts/verify-nsis-payload.ps1
+          Assert-WindowsUpdaterMarker -Path $env:FULL_EXE_PATH -Expected UNK
+          Assert-WindowsUpdaterMarker -Path $env:LITE_EXE_PATH -Expected UNK
           mpdev build src-tauri\installer\package.signed.json `
             --working-dir "${{ github.workspace }}" `
             --properties `
@@ -442,18 +456,14 @@ jobs:
           subject-path: |
             ${{ steps.verify_msi.outputs.msi_path }}
 
-      - name: Generate updater signature for NSIS installer
+      - name: Generate updater signatures for Windows installers
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NSIS_PATH: ${{ steps.stage_artifacts.outputs.nsis_path }}
-        run: |
-          npx tauri signer sign "$env:NSIS_PATH"
-          $sigPath = "$env:NSIS_PATH.sig"
-          if (-not (Test-Path $sigPath)) {
-            throw "Updater signature file was not generated at $sigPath"
-          }
+          MSI_PATH: ${{ steps.verify_msi.outputs.msi_path }}
+        run: ./scripts/sign-windows-updaters.ps1
 
       - name: Upload signed Windows nightly artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -465,6 +475,7 @@ jobs:
             ${{ steps.stage_artifacts.outputs.nsis_path }}
             ${{ steps.stage_artifacts.outputs.nsis_path }}.sig
             ${{ steps.verify_msi.outputs.msi_path }}
+            ${{ steps.verify_msi.outputs.msi_path }}.sig
           if-no-files-found: error
           retention-days: 14
 
@@ -520,7 +531,7 @@ jobs:
           echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -538,7 +549,7 @@ jobs:
         run: node .github/scripts/nightly-channel.mjs apply
 
       - name: Build signed and notarized macOS app
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

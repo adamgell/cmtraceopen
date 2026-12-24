@@ -1,11 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 #[cfg(feature = "event-log")]
-use std::sync::atomic::AtomicBool;
-/// Named only by [`EventLogQueryCancel::in_flight`], which carries the same
-/// predicate.
-#[cfg(all(feature = "event-log", any(target_os = "windows", test)))]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(feature = "esp-diagnostics", feature = "event-log"))]
 use std::sync::Arc;
@@ -49,22 +45,17 @@ pub struct OpenFile {
 /// Cancellation state for one logical live-channel load.
 ///
 /// The frontend issues one `evtx_query_channels` invoke per channel, all carrying the same
-/// request id. Every per-channel read must share one flag so a stop reaches all of them, and the
-/// entry must stay registered until the last of them settles, so a stop cannot orphan workers by
-/// landing between two settles.
+/// request id. Every per-channel read shares one flag. A registered comparison keeps that flag
+/// before the first read and between reads, including periods with no native work in flight.
 #[cfg(feature = "event-log")]
+#[derive(Default)]
 pub(crate) struct EventLogQueryCancel {
     pub flag: AtomicBool,
+    /// Native (window, webview) labels for a registered group. Ordinary reads have no owner.
+    pub owner: Option<(String, String)>,
+    /// The caller has registered a group of reads that may still be issued.
+    pub registered: AtomicBool,
     /// How many per-channel reads still hold this entry.
-    ///
-    /// Only the registering path counts: `acquire_query_cancel` and
-    /// `release_query_cancel` live behind the same predicate, because only the
-    /// Windows query path ever inserts an entry (every other platform answers
-    /// `evtx_query_channels` with "only available on Windows" and so has nothing
-    /// to hold an entry open). Gated with them rather than feature-gated alone,
-    /// which left the field unread — and the `dead_code` lint fatal — on every
-    /// non-Windows build.
-    #[cfg(any(target_os = "windows", test))]
     pub in_flight: AtomicUsize,
 }
 
@@ -89,10 +80,67 @@ pub(crate) struct TailSessionSlot {
     pub(crate) active: Option<(TailSessionLease, TailSession)>,
 }
 
+// Keep successful path orders only while an earlier read could still replace their owner.
+#[derive(Default)]
+struct LogReads {
+    next: u64,
+    active: BTreeSet<u64>,
+    latest: HashMap<PathBuf, u64>,
+}
+
+pub(crate) struct LogRead<'a> {
+    reads: &'a Mutex<LogReads>,
+    order: u64,
+}
+
+impl LogRead<'_> {
+    // The caller holds open_files across the order check and the owner change.
+    pub(crate) fn record_open_file(
+        &self,
+        files: &mut HashMap<PathBuf, OpenFile>,
+        opened: OpenFile,
+    ) {
+        {
+            let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+            if reads
+                .latest
+                .get(&opened.path)
+                .is_some_and(|&n| n > self.order)
+            {
+                return;
+            }
+            if reads.active.first().is_some_and(|&n| n < self.order) {
+                reads.latest.insert(opened.path.clone(), self.order);
+            }
+        }
+        if opened.firewall.is_some() {
+            files.insert(opened.path.clone(), opened);
+        } else {
+            files.remove(&opened.path);
+        }
+    }
+}
+
+impl Drop for LogRead<'_> {
+    fn drop(&mut self) {
+        let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = reads.active.first() == Some(&self.order);
+        reads.active.remove(&self.order);
+        if oldest {
+            if let Some(&first) = reads.active.first() {
+                reads.latest.retain(|_, order| *order > first);
+            } else {
+                *reads = LogReads::default();
+            }
+        }
+    }
+}
+
 /// Application-wide managed state.
 pub struct AppState {
     /// Stateful firewall sources. Ordinary parse seeds travel with their results.
     pub open_files: Mutex<HashMap<PathBuf, OpenFile>>,
+    log_reads: Mutex<LogReads>,
     /// Workers and watcher epoch watermarks keyed by file path.
     pub(crate) tail_sessions: Mutex<HashMap<PathBuf, TailSessionSlot>>,
     tail_watch_epoch: AtomicU64,
@@ -143,12 +191,8 @@ pub struct AppState {
     /// Backend-owned, bounded-transport GUI export sessions keyed by opaque session id.
     #[cfg(feature = "event-log")]
     pub(crate) event_log_export_sessions: Arc<Mutex<EventLogExportSessionRegistry>>,
-    /// Cancellation flags for in-flight live channel queries, keyed by request id.
-    ///
-    /// A query registers its flag before the read starts and removes it when the read settles, so
-    /// the registry holds at most one entry per in-flight request. Held behind an `Arc` like the
-    /// session registries so a command can take a cheap handle into a blocking task and still
-    /// clean its entry up afterwards.
+    /// One shared cancellation flag per request while its caller is registered or reads remain
+    /// in flight. A webview reload or window destruction retires the departing caller's groups.
     #[cfg(feature = "event-log")]
     pub(crate) event_log_query_cancels: Arc<Mutex<HashMap<String, Arc<EventLogQueryCancel>>>>,
 }
@@ -167,6 +211,17 @@ impl AppState {
         (1..=self.tail_watch_epoch.load(Ordering::Relaxed)).contains(&epoch)
     }
 
+    pub(crate) fn begin_log_read(&self) -> LogRead<'_> {
+        let mut reads = self.log_reads.lock().unwrap_or_else(|e| e.into_inner());
+        let order = reads.next;
+        reads.next += 1;
+        reads.active.insert(order);
+        LogRead {
+            reads: &self.log_reads,
+            order,
+        }
+    }
+
     pub fn new(initial_file_paths: Vec<String>) -> Self {
         Self::with_initial_launch(initial_file_paths, None, None)
     }
@@ -178,6 +233,7 @@ impl AppState {
     ) -> Self {
         Self {
             open_files: Mutex::new(HashMap::new()),
+            log_reads: Mutex::default(),
             tail_sessions: Mutex::new(HashMap::new()),
             tail_watch_epoch: AtomicU64::new(0),
             initial_file_paths: Mutex::new(Some(initial_file_paths)),

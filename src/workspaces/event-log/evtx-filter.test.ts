@@ -1,13 +1,19 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
+  countByLevel,
+  EVTX_LEVELS,
+  type EvtxEventIdSelector,
+  isEventRecord,
   isWithinTimeWindow,
+  levelsAfterToggle,
+  levelsFilteredAtSource,
   parseEventIdSelectors,
   selectVisibleRecords,
   sortRecords,
   type EvtxQuickFilter,
 } from "./evtx-filter";
 import * as evtxColumns from "./evtx-columns";
-import type { EvtxRecord } from "./types";
+import type { EvtxLevel, EvtxRecord } from "./types";
 
 const record = (overrides: Partial<EvtxRecord> = {}): EvtxRecord => ({
   id: 1,
@@ -21,6 +27,7 @@ const record = (overrides: Partial<EvtxRecord> = {}): EvtxRecord => ({
   computer: "DESKTOP",
   message: "Boot completed",
   eventData: [{ name: "User", value: "Ada" }],
+  insertionStrings: ["Ada"],
   rawXml: "<Event />",
   sourceLabel: "Application",
   ...overrides,
@@ -43,7 +50,7 @@ const visible = (
   selectVisibleRecords({
     records,
     selectedChannels: new Set(["Application"]),
-    filterLevels: new Set(["Critical", "Error", "Warning", "Information", "Verbose"]),
+    filterLevels: new Set(EVTX_LEVELS),
     filterEventIds: "",
     filterSearch: "",
     quickFilter,
@@ -51,6 +58,12 @@ const visible = (
   });
 
 describe("Event ID selectors", () => {
+  it("requires an ID for singles and both endpoints for ranges", () => {
+    expectTypeOf<{ kind: "single" }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; high: number }>().not.toExtend<EvtxEventIdSelector>();
+    expectTypeOf<{ kind: "range"; low: number }>().not.toExtend<EvtxEventIdSelector>();
+  });
+
   it("returns no selectors for an empty filter", () => {
     expect(parseEventIdSelectors("   ")).toEqual({ selectors: [], invalid: false });
   });
@@ -137,6 +150,29 @@ describe("quick filter semantics", () => {
       visible(quick({ query: "Ada", scope: "allColumns" }))
     ).toHaveLength(1);
   });
+  it("does not search the presentation-only unavailable marker", () => {
+    expect(selectVisibleRecords({
+      records: [record({ insertionStrings: undefined })],
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "",
+      filterSearch: "",
+      quickFilter: quick({ query: "Unavailable", scope: "visibleColumns" }),
+      visibleColumns: ["string:3"],
+    })).toEqual([]);
+  });
+  it("discovers insertion-string candidates when visible columns are unset", () => {
+    const insertionOnly = record({ eventData: [] });
+    expect(selectVisibleRecords({
+      records: [insertionOnly],
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "",
+      filterSearch: "",
+      quickFilter: quick({ query: "Ada", scope: "visibleColumns" }),
+    })).toEqual([insertionOnly]);
+  });
+
   it("discovers all-column fields once for a visible-record pass", () => {
     const records = [
       record({ id: 1, eventRecordId: 1 }),
@@ -249,6 +285,21 @@ describe("event id range matching", () => {
     ).toHaveLength(4999);
   });
 });
+
+describe("isEventRecord", () => {
+  it("is false only for an archived text-log line", () => {
+    expect(isEventRecord(record({ originKind: "log" }))).toBe(false);
+    expect(isEventRecord(record({ originKind: "event" }))).toBe(true);
+    // A live or file record carries no origin; it is a Windows event.
+    expect(isEventRecord(record())).toBe(true);
+  });
+
+  it("does not read the event ID, which is 0 on a text-log line and may be 0 on an event", () => {
+    expect(isEventRecord(record({ originKind: "log", eventId: 4624 }))).toBe(false);
+    expect(isEventRecord(record({ originKind: "event", eventId: 0 }))).toBe(true);
+  });
+});
+
 describe("time-window boundaries", () => {
   it("includes the exact lower boundary and excludes older records", () => {
     const now = 10_000;
@@ -287,5 +338,89 @@ describe("sortRecords", () => {
     ];
     expect(sortRecords(records, "time", "asc").map((record) => record.eventId)).toEqual([1, 2]);
     expect(sortRecords(records, "time", "desc").map((record) => record.eventId)).toEqual([2, 1]);
+  });
+});
+
+describe("countByLevel", () => {
+  it("counts every level in one pass and reports a level with no records as zero", () => {
+    const records = [
+      record({ level: "Error" }),
+      record({ level: "Error" }),
+      record({ level: "Warning" }),
+      record({ level: "Information" }),
+      record({ level: "Information" }),
+      record({ level: "Information" }),
+    ];
+
+    expect(countByLevel(records)).toEqual({
+      Critical: 0,
+      Error: 2,
+      Warning: 1,
+      Information: 3,
+      Verbose: 0,
+    });
+  });
+
+  it("counts the records it is given and nothing else: channel and level filters do not apply", () => {
+    // The level toggles show what is loaded, so a record in a deselected channel still counts.
+    const records = [
+      record({ level: "Critical", channel: "Security" }),
+      record({ level: "Critical", channel: "Application" }),
+    ];
+
+    expect(countByLevel(records).Critical).toBe(2);
+  });
+
+  it("returns all zeros for no records", () => {
+    expect(countByLevel([])).toEqual({
+      Critical: 0,
+      Error: 0,
+      Warning: 0,
+      Information: 0,
+      Verbose: 0,
+    });
+  });
+
+  it("has a key for every level the filter bar lists, in severity order", () => {
+    expect(EVTX_LEVELS).toEqual(["Critical", "Error", "Warning", "Information", "Verbose"]);
+    expect(Object.keys(countByLevel([]))).toEqual([...EVTX_LEVELS]);
+  });
+});
+
+describe("levelsFilteredAtSource", () => {
+  const set = (...levels: EvtxLevel[]) => new Set<EvtxLevel>(levels);
+
+  it("is false when every level is selected, because no level predicate is sent", () => {
+    expect(levelsFilteredAtSource(set(...EVTX_LEVELS))).toBe(false);
+  });
+
+  it("is false while Information is selected, because Information is an unbounded raw-level domain kept local", () => {
+    expect(levelsFilteredAtSource(set("Critical", "Information"))).toBe(false);
+    expect(levelsFilteredAtSource(set("Information"))).toBe(false);
+  });
+
+  it("is true for a strict subset without Information", () => {
+    expect(levelsFilteredAtSource(set("Critical", "Error"))).toBe(true);
+    expect(levelsFilteredAtSource(set("Verbose"))).toBe(true);
+  });
+
+  it("is false for an empty selection, which the store never sends", () => {
+    expect(levelsFilteredAtSource(set())).toBe(false);
+  });
+});
+
+describe("levelsAfterToggle", () => {
+  const set = (...levels: EvtxLevel[]) => new Set<EvtxLevel>(levels);
+
+  it("flips one level without touching the others or the input", () => {
+    const before = set(...EVTX_LEVELS);
+    const after = levelsAfterToggle(before, "Verbose");
+    expect([...after]).toEqual(["Critical", "Error", "Warning", "Information"]);
+    expect(before.has("Verbose")).toBe(true);
+    expect(levelsAfterToggle(after, "Verbose").has("Verbose")).toBe(true);
+  });
+
+  it("selects every level again when the last one is toggled off", () => {
+    expect([...levelsAfterToggle(set("Error"), "Error")].sort()).toEqual([...EVTX_LEVELS].sort());
   });
 });
