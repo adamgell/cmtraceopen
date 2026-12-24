@@ -335,7 +335,11 @@ function liveCoverageSource(machine: string | null | undefined, channel: string)
 }
 
 function liveQueryFailure(machine: string | null, channel: string, message: string): EvtxCoverageGap {
-  return { ...liveCoverageSource(machine, channel), kind: "record", reason: `not read (${message})` };
+  return {
+    ...liveCoverageSource(machine, channel),
+    kind: "record",
+    reason: `query failed (${message})`,
+  };
 }
 
 type TailCoverageOwner = {
@@ -465,7 +469,7 @@ function isRetainedTailCoverage(gap: EvtxCoverageGap): boolean {
 }
 
 // A refused reread permits retry while earlier rows and their evidence remain visible.
-function retainedTailChannels(state: Pick<EvtxState, "loadedChannels" | "records">): Set<string> {
+export function retainedTailChannels(state: Pick<EvtxState, "loadedChannels" | "records">): Set<string> {
   const channels = new Set(state.loadedChannels);
   for (const record of state.records) channels.add(record.channel);
   return channels;
@@ -814,14 +818,17 @@ function isLatestTailStop(outcome: TailStopOutcome): boolean {
 const requestNamespace = crypto.randomUUID();
 let requestGeneration = 0;
 let activeRequestId = "initial";
-let waitingForClearRequestId: string | null = null;
+let waitingForClear: { requestId: string; criteria: FilterSnapshot } | null = null;
+let activeReadCriteria: FilterSnapshot | null = null;
 let activeLiveQueryRequestId: string | null = null;
 let liveQueryStop: Promise<boolean> | null = null;
 let refreshRequested = false;
+let refreshAttempts: readonly string[] = [];
 let sourceOpenErrorGeneration: number | null = null;
 
 function discardQueuedRefresh(): void {
   refreshRequested = false;
+  refreshAttempts = [];
   sourceOpenErrorGeneration = null;
 }
 
@@ -977,7 +984,8 @@ function beginRequest(
   activeTailModes.clear();
   const requestId = `event-log-${requestNamespace}-${++requestGeneration}`;
   activeRequestId = requestId;
-  waitingForClearRequestId = null;
+  activeReadCriteria = null;
+  waitingForClear = null;
   activeLiveQueryRequestId = null;
   liveQueryStop = null;
   // Drop the visible tail identity before any asynchronous stale-stop completion can observe it.
@@ -1219,6 +1227,30 @@ function buildServerFilter(
   }
   return filter;
 }
+/**
+ * One string per distinct refetch request: the filter the service is sent and how many events the
+ * refetch asks for.
+ *
+ * A refetch empties the records and reloads every loaded channel, so the setters below refetch only
+ * when this key changes. While Information is selected the level predicate is never sent, so a
+ * toggle changes nothing the service sees and the criterion is just a local filter. The request has
+ * a second part that the filter does not carry: an invalid Event ID list is dropped from the filter,
+ * yet the refetch sends maxEvents 0 for it and reads nothing. So an invalid list is keyed apart from
+ * no list; otherwise clearing one would look like no change and leave an empty read on screen.
+ * Exported so the filter row can say which toggles reload. Levels are sorted: the same set in
+ * another insertion order is the same request.
+ */
+export function serverFilterKey(
+  timeWindow: EvtxTimeWindow,
+  filterEventIds: string,
+  filterLevels: Set<EvtxLevel>
+): string {
+  const filter = buildServerFilter(timeWindow, filterEventIds, filterLevels);
+  return JSON.stringify({
+    filter: { ...filter, levels: filter.levels && [...filter.levels].sort() },
+    readsNothing: hasInvalidEventIdFilter(filterEventIds),
+  });
+}
 function hasInvalidEventIdFilter(raw: string): boolean {
   const trimmed = raw.trim();
   return trimmed.length > 0 && parseEventIdSelectors(trimmed).invalid;
@@ -1230,82 +1262,6 @@ type FilterSnapshot = {
   filterEventIds: string;
   filterLevels: Set<EvtxLevel>;
 };
-
-/**
- * What one load read for one channel, recorded at its commit. The Grouped view's trend derives a
- * live channel's read span from this alone, never from the records on screen, which local filters,
- * tail appends and unreadable or skewed timestamps all change.
- */
-export interface ChannelReadRecord {
-  /** `Date.now()` taken just before the channel's query was sent. */
-  readThrough: number;
-  /** The oldest placed TimeCreated among the records this load returned, or null if none had one. */
-  oldestPlacedMs: number | null;
-  /** How many records this load returned for the channel. */
-  returnedCount: number;
-  /** The query reached its event limit in reverse write order, so no empty interval is proven. */
-  capped?: boolean;
-  /**
-   * True when the query asked for less than every event in its time window: an Event ID list or a
-   * level restriction went to the service, or an invalid Event ID filter asked for no events.
-   */
-  serverFiltered: boolean;
-  /** Earliest proven instant for an empty time-only query. Only an unbounded query reads all time. */
-  emptyReadStart?: number | "all";
-  /** Predicate actually sent for a filtered read. A zero-limit read proves no span. */
-  filter?: ServerFilter;
-}
-
-/** True when a load with these criteria asks the service for less than its whole time window. */
-function readIsServerFiltered(snapshot: FilterSnapshot): boolean {
-  if (hasInvalidEventIdFilter(snapshot.filterEventIds)) return true;
-  const filter = buildServerFilter(
-    snapshot.timeWindow,
-    snapshot.filterEventIds,
-    snapshot.filterLevels
-  );
-  return filter.eventIds !== undefined || filter.levels !== undefined;
-}
-
-/** Only this channel's returned rows or an unambiguous reply count establish its read span. */
-function channelReadRecord(
-  channel: string,
-  read: LoadedChannelRead,
-  records: readonly EvtxRecord[],
-  replyChannels: readonly EvtxChannelInfo[],
-  serverFiltered: boolean
-): ChannelReadRecord | undefined {
-  const matching = replyChannels.filter((entry) => entry.name === channel);
-  const count = matching.length === 1 ? matching[0].eventCount : undefined;
-  const replyCount = typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
-  let oldestPlacedMs: number | null = null;
-  let returned = 0;
-  for (const record of records) {
-    if (record.channel !== channel) continue;
-    returned += 1;
-    const at = record.timestampEpoch;
-    if (at !== null && Number.isFinite(at) && (oldestPlacedMs === null || at < oldestPlacedMs)) {
-      oldestPlacedMs = at;
-    }
-  }
-  if (returned === 0 && replyCount === undefined) return undefined;
-  const returnedCount = replyCount === undefined ? returned : Math.max(replyCount, returned);
-  let emptyReadStart: ChannelReadRecord["emptyReadStart"];
-  if (returnedCount === 0 && !serverFiltered && read.limit === null) {
-    const time = read.filter.time;
-    if (time === undefined) emptyReadStart = "all";
-    else if (time.kind === "last") emptyReadStart = read.repliedEpoch - time.milliseconds;
-  }
-  return {
-    readThrough: read.issuedEpoch,
-    oldestPlacedMs,
-    returnedCount,
-    ...(read.limit === "bounded" || read.limit === "automaticCap" ? { capped: true } : {}),
-    ...(emptyReadStart !== undefined ? { emptyReadStart } : {}),
-    serverFiltered,
-    ...(serverFiltered && read.limit !== "zero" ? { filter: read.filter } : {}),
-  };
-}
 
 function snapshotFilterInputs(
   timeWindow: EvtxTimeWindow,
@@ -1319,12 +1275,56 @@ function snapshotFilterInputs(
   };
 }
 
+function snapshotReadCriteria(requestId: string): FilterSnapshot {
+  const { timeWindow, filterEventIds, filterLevels } = useEvtxStore.getState();
+  const criteria = snapshotFilterInputs(timeWindow, filterEventIds, filterLevels);
+  if (isCurrentRequest(requestId)) activeReadCriteria = criteria;
+  return criteria;
+}
+
+function rememberClearWait(requestId: string): void {
+  const { timeWindow, filterEventIds, filterLevels } = useEvtxStore.getState();
+  waitingForClear = { requestId, criteria: snapshotFilterInputs(timeWindow, filterEventIds, filterLevels) };
+}
+
+// Publish restored criteria in the same update that ends the read. A fresh edit
+// after Stop can still have its own replay pending when the old reply arrives.
+function settledCriteria(read: FilterSnapshot, canReplay: boolean): Partial<FilterSnapshot> {
+  if (!canReplay) discardQueuedRefresh();
+  if (refreshRequested) return {};
+  const { timeWindow, filterEventIds, filterLevels } = useEvtxStore.getState();
+  return serverFilterKey(timeWindow, filterEventIds, filterLevels) ===
+    serverFilterKey(read.timeWindow, read.filterEventIds, read.filterLevels) ? {} : read;
+}
+
 export interface EventLogSourceOpenOperation {
   loadGeneration: number;
   finish: () => void;
 }
 
+/**
+ * Which source the workspace is showing: its mode, machine and paths, or null for no source (a
+ * reset, or a file parse that has not finished). The store records it when a load completes
+ * (`completedSourceKey`) and the workspace compares it with the current one, so both compute it here.
+ */
+export function sourceKeyOf(source: {
+  sourceMode: EvtxSourceMode;
+  remoteMachine: string | null;
+  sourcePaths: readonly string[];
+}): string | null {
+  return source.sourceMode === null
+    ? null
+    : [source.sourceMode, source.remoteMachine ?? "", ...source.sourcePaths].join("\u0000");
+}
+
 interface EvtxState {
+  /**
+   * The source (`sourceKeyOf`) whose load last completed, set as a load ends and cleared with the
+   * source. The workspace shows its full-screen spinner only for a source whose first load has not
+   * completed, so a refetch that starts in the same tick as the end of the first load cannot bring
+   * the spinner back.
+   */
+  completedSourceKey: string | null;
   records: EvtxRecord[];
   channels: EvtxChannelInfo[];
   sourceMode: EvtxSourceMode;
@@ -1340,13 +1340,6 @@ interface EvtxState {
   sourceManifest: EventLogSourceManifest | null;
   selectedChannels: Set<string>;
   loadedChannels: Set<string>;
-  /**
-   * Per loaded live channel, what its current load read (`ChannelReadRecord`), recorded in the same
-   * `set()` that commits the load. Live-tail appends never touch it. Reset with `loadedChannels`,
-   * and dropped for a channel that is reloaded or cleared. Phase 17a (#849, PR #951) keeps a
-   * per-channel issued/replied record; whichever lane lands second unifies the two.
-   */
-  channelReadThrough: ReadonlyMap<string, ChannelReadRecord>;
   /**
    * Structured parser locations behind `coverageGaps`. The legacy strings remain for live
    * streaming diagnostics, while file recovery gaps retain chunk/record identity here.
@@ -1382,7 +1375,11 @@ loadGeneration: number;
   enumerateChannels: () => Promise<void>;
   enumerateLocalChannels: () => Promise<void>;
   enumerateRemoteChannels: (machine: string) => Promise<void>;
-  queryChannels: (channels: string[], maxEvents?: number) => Promise<void>;
+  queryChannels: (
+    channels: string[],
+    maxEvents?: number,
+    boundedChannels?: ReadonlySet<string>
+  ) => Promise<void>;
   loadSelectedChannels: () => Promise<void>;
   refreshLoadedChannels: () => Promise<void>;
   startLiveTail: () => Promise<EvtxTailStatus[]>;
@@ -1397,7 +1394,6 @@ loadGeneration: number;
   setFilterLevels: (levels: Set<EvtxLevel>) => void;
   toggleFilterLevel: (level: EvtxLevel) => void;
   setFilterEventIds: (eventIds: string) => void;
-  showLoadedEventId: (eventId: number) => void;
   setBeforeLoadCriteria: (criteria: EvtxBeforeLoadCriteria) => void;
   setFilterSearch: (search: string) => void;
   setQuickFilter: (filter: EvtxQuickFilter) => void;
@@ -1463,6 +1459,22 @@ function coverageDetailBelongsToChannel(
     return matchesLiveCoverageSource(detail, liveCoverageSource(remoteMachine, channel));
   }
   return coverageBelongsToChannel(detail.source, channel, null);
+}
+
+// A selected channel can have a read failure reported by another channel's watch.
+// Keep that evidence until the request actually retries the affected channel.
+function selectedUnreadGaps(state: EvtxState, retried: readonly string[]): EvtxCoverageGap[] {
+  const { remoteMachine } = state;
+  const unread = new Set(state.selectedChannels);
+  for (const channel of retried) unread.delete(channel);
+  const sources = new Set([...unread].map((channel) => liveCoverageSource(remoteMachine, channel).source));
+  return mergeStructuredCoverageGaps(state.coverageDetails, state.tailCoverageGaps).filter((gap) =>
+    !gap.kind.startsWith("tail") &&
+    (gap.remoteMachine ?? null) === remoteMachine &&
+    sources.has(gap.source) &&
+    (gap.unreadChannel === undefined ||
+      gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source)
+  );
 }
 
 function mergeSourceCoverage(
@@ -1545,17 +1557,13 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   };
 
   const discardSourceOpenRefresh = () => {
-    const generation = get().loadGeneration;
-    if (
-      pendingSourceOpenGeneration !== generation &&
-      sourceOpenErrorGeneration !== generation
-    ) return;
     pendingSourceOpenGeneration = null;
     discardQueuedRefresh();
   };
 
-  const refreshBeforeLoad = (): void => {
+  const refreshBeforeLoad = (attempted?: readonly string[]): void => {
     refreshRequested = true;
+    if (attempted) refreshAttempts = attempted;
     if (refreshScheduled) return;
     refreshScheduled = true;
     queueMicrotask(() => {
@@ -1570,11 +1578,30 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       ) return;
 
       const preserveError = sourceOpenErrorGeneration !== null;
+      const attempted = refreshAttempts;
       discardQueuedRefresh();
-      if (state.sourceMode === "live" && state.loadedChannels.size > 0) {
-        void store.refreshLoadedChannels(preserveError ? preserveSourceOpenError : undefined);
+      if (state.sourceMode !== "live") return;
+      const holders = retainedTailChannels(state);
+      for (const channel of attempted) holders.add(channel);
+      if (holders.size > 0) {
+        void store.refreshLoadedChannels(preserveError ? preserveSourceOpenError : undefined, [...holders]);
       }
     });
+  };
+
+  const deferRefreshForSourceOpen = (generation: number, attempted?: readonly string[]): void => {
+    // Expansion may have failed and finished before the subscriber returned.
+    if (pendingSourceOpenGeneration !== generation) sourceOpenErrorGeneration = generation;
+    refreshBeforeLoad(attempted);
+  };
+
+  const currentServerFilterKey = () => {
+    const { timeWindow, filterEventIds, filterLevels } = get();
+    return serverFilterKey(timeWindow, filterEventIds, filterLevels);
+  };
+  // Refetches only when the setter changed the request the service would receive.
+  const refreshIfServerFilterChanged = (before: string) => {
+    if (currentServerFilterKey() !== before) refreshBeforeLoad();
   };
 
   const store = ({
@@ -1583,6 +1610,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   clearingMachines: new Map<string | null, Promise<void>>(),
   deferredClearError: null,
   channels: [],
+  completedSourceKey: null,
   sourceMode: null,
   sourcePaths: [],
   isLoading: false,
@@ -1596,7 +1624,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   sourceManifest: null,
   selectedChannels: new Set<string>(),
   loadedChannels: new Set<string>(),
-  channelReadThrough: new Map<string, ChannelReadRecord>(),
   filterLevels: new Set<EvtxLevel>(ALL_LEVELS),
   filterEventIds: "",
   filterSearch: "",
@@ -1646,7 +1673,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       sourcePaths: [],
       remoteMachine: null,
       loadedChannels: new Set<string>(),
-      channelReadThrough: new Map<string, ChannelReadRecord>(),
       selectedRecordId: null,
       coverageGaps: [],
       coverageDetails: [],
@@ -1708,7 +1734,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       sourcePaths: manifest.entries.map((entry) => entry.path),
       remoteMachine: null,
       loadedChannels: new Set<string>(),
-      channelReadThrough: new Map<string, ChannelReadRecord>(),
       selectedRecordId: null,
       coverageGaps: [],
       coverageDetails: [],
@@ -1775,7 +1800,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       // A pending Clear can reach this source through a different remote name.
       const clears = get().clearingMachines;
       const pendingClear = clears.size > 0 ? Promise.all(clears.values()) : undefined;
-      if (pendingClear) waitingForClearRequestId = requestId;
+      if (pendingClear) rememberClearWait(requestId);
       captureSelectedRecord(get().records, get().selectedRecordId);
       invalidateAllStreamedRecords(requestId);
       set({
@@ -1788,16 +1813,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         timeWindow:
           get().sourceMode === null && get().timeWindow === "all" ? "24h" : get().timeWindow,
       });
-      const filterSnapshot = snapshotFilterInputs(
-        get().timeWindow,
-        get().filterEventIds,
-        get().filterLevels
-      );
-      const serverFiltered = readIsServerFiltered(filterSnapshot);
+      const filterSnapshot = snapshotReadCriteria(requestId);
       try {
         if (pendingClear) {
           await pendingClear;
-          if (waitingForClearRequestId === requestId) waitingForClearRequestId = null;
+          if (waitingForClear?.requestId === requestId) waitingForClear = null;
           if (!isCurrentRequest(requestId) || get().loadGeneration !== generation) return;
         }
         const channels = remoteMachine
@@ -1838,7 +1858,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           archiveMembers: [],
           selectedChannels: selectedNames,
           loadedChannels: new Set<string>(),
-          channelReadThrough: new Map<string, ChannelReadRecord>(),
           records: [],
           selectedRecordId: null,
         });
@@ -1874,13 +1893,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             reconciliation.missingSequences.length > 0 || reconciliation.recordShortfall,
             checked.coverageGaps.some((gap) => gap.kind === "cancelled")
           );
-          const readThrough = new Map(state.channelReadThrough);
-          readThrough.delete(ch);
           if (channelHasUsableData && read !== null) {
             newLoaded.add(ch);
             channelReadEpochs.set(ch, read);
-            const stamp = channelReadRecord(ch, read, records, result.channels, serverFiltered);
-            if (stamp !== undefined) readThrough.set(ch, stamp);
           } else {
             newLoaded.delete(ch);
           }
@@ -1889,7 +1904,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ...merged,
             channels: newChannels,
             loadedChannels: newLoaded,
-            channelReadThrough: readThrough,
             // Channels load one at a time and each may report its own gaps, so they accumulate
             // rather than replace. Deduplicated because re-querying a channel would otherwise
             // repeat the same line.
@@ -1970,13 +1984,16 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
               !cancelled);
         activeLiveQueryRequestId = null;
         set({
+          ...settledCriteria(filterSnapshot, !remoteQueryFailed),
           sourceMode: remoteQueryFailed ? null : "live",
           isLoading: false,
           loadingChannel: null,
           loadingProgress: null,
           loadError: finalState.loadError ?? loadError,
         });
-        if (refreshRequested) refreshBeforeLoad();
+        if (isCurrentRequest(requestId) && refreshRequested) {
+          refreshBeforeLoad(availableCore);
+        }
       } catch (error) {
         if (!isCurrentRequest(requestId)) return;
         if (activeLiveQueryRequestId !== requestId && get().loadGeneration !== generation) return;
@@ -1999,6 +2016,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           ? [{ source: remoteMachine, remoteMachine, kind, reason: message }]
           : [];
         set((state) => ({
+          ...settledCriteria(filterSnapshot, false),
           isLoading: false,
           loadError: state.loadError ?? message,
           coverageGaps: mergeCoverageGaps(state.coverageGaps, remoteGaps.map(formatCoverageGap)),
@@ -2030,7 +2048,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       archiveMembers: [],
       selectedChannels: new Set<string>(),
       loadedChannels: new Set<string>(),
-      channelReadThrough: new Map<string, ChannelReadRecord>(),
       selectedRecordId: null,
     });
     if (get().loadGeneration !== generation || !isCurrentRequest(requestId)) return;
@@ -2054,7 +2071,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       archiveMembers: [],
       selectedChannels: new Set<string>(),
       loadedChannels: new Set<string>(),
-      channelReadThrough: new Map<string, ChannelReadRecord>(),
       selectedRecordId: null,
       isLoading: false,
       loadError: null,
@@ -2079,7 +2095,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       archiveMembers: [],
       selectedChannels: new Set<string>(),
       loadedChannels: new Set<string>(),
-      channelReadThrough: new Map<string, ChannelReadRecord>(),
       selectedRecordId: null,
       loadError: null,
     });
@@ -2087,19 +2102,19 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     await get().enumerateChannels();
   },
 
-  queryChannels: async (channels, maxEvents) => {
+  queryChannels: async (channels, maxEvents, boundedChannels) => {
     const generation = get().loadGeneration + 1;
-    const requestId = beginRequest("liveQuery");
+    const requestId = beginRequest(
+      "liveQuery",
+      boundedChannels === undefined ? undefined : (opened) => deferRefreshForSourceOpen(opened, channels)
+    );
     if (requestId === null) return;
     const remoteMachine = get().remoteMachine;
     const clears = get().clearingMachines;
     const pendingClear = clears.size > 0 ? Promise.all(clears.values()) : undefined;
-    if (pendingClear) waitingForClearRequestId = requestId;
+    if (pendingClear) rememberClearWait(requestId);
     captureSelectedRecord(get().records, get().selectedRecordId);
-    set((state) => ({
-      channelReadThrough: new Map(
-        [...state.channelReadThrough].filter(([channel]) => !channels.includes(channel))
-      ),
+    set({
       isLoading: true,
       loadError: null,
       sourceManifest: null,
@@ -2109,23 +2124,17 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       tailMode: null,
       tailRequestId: null,
       tailChannels: new Set<string>(),
-    }));
-    if (!isCurrentRequest(requestId)) return;
+    });
     if (pendingClear) {
       await pendingClear;
-      if (waitingForClearRequestId === requestId) waitingForClearRequestId = null;
-      if (!isCurrentRequest(requestId)) return;
+      if (waitingForClear?.requestId === requestId) waitingForClear = null;
     }
+    if (!isCurrentRequest(requestId)) return;
     // Streamed rows may appear before this query commits. Keep the previous
     // watch's delivery history for channels that already have retained rows.
     const channelsWithPriorRows = new Set<string>();
     for (const { channel } of get().records) channelsWithPriorRows.add(channel);
-    const filterSnapshot = snapshotFilterInputs(
-      get().timeWindow,
-      get().filterEventIds,
-      get().filterLevels
-    );
-    const serverFiltered = readIsServerFiltered(filterSnapshot);
+    const filterSnapshot = snapshotReadCriteria(requestId);
     // One request per channel rather than one request for all of them. The backend collects a
     // whole request's records into a single vector before replying, so asking for forty channels
     // at once held every event of every channel in memory twice, once per channel and once in the
@@ -2148,7 +2157,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             requestId,
             remoteMachine,
             ch,
-            hasInvalidEventIdFilter(filterSnapshot.filterEventIds) ? 0 : maxEvents ?? null,
+            hasInvalidEventIdFilter(filterSnapshot.filterEventIds)
+              ? 0
+              : boundedChannels?.has(ch) ? AUTO_LOAD_MAX_EVENTS : maxEvents ?? null,
             buildServerFilter(
               filterSnapshot.timeWindow,
               filterSnapshot.filterEventIds,
@@ -2173,7 +2184,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const processedChannels = new Set<string>();
     const channelUsability = new Map<string, boolean>();
     const channelReads = new Map<string, LoadedChannelRead>();
-    const readRecords = new Map<string, ChannelReadRecord>();
     const reportedGaps: string[] = [];
     const reportedDetails: EvtxCoverageGap[] = [];
     for (const { channel, result, error, read } of results) {
@@ -2192,7 +2202,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         await waitForStreamReconciliation(channel, requestId);
         if (!isCurrentRequest(requestId)) return;
         const reconciliation = reconcileStreamedResult(
-          channel, requestId, result, liveCoverageSource(remoteMachine, channel), read, "manual"
+          channel,
+          requestId,
+          result,
+          liveCoverageSource(remoteMachine, channel),
+          read,
+          boundedChannels?.has(channel) ? "automatic" : "manual"
         );
         if (!isCurrentRequest(requestId)) return;
         const { checked, records } = reconciliation;
@@ -2212,11 +2227,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           checked.coverageGaps.some((gap) => gap.kind === "cancelled")
         );
         channelUsability.set(channel, channelHasUsableData);
-        if (channelHasUsableData && read !== null) {
-          channelReads.set(channel, read);
-          const stamp = channelReadRecord(channel, read, records, result.channels, serverFiltered);
-          if (stamp !== undefined) readRecords.set(channel, stamp);
-        }
+        if (channelHasUsableData && read !== null) channelReads.set(channel, read);
         acknowledgeStreamedRecords(channel, requestId);
       } catch (processingError) {
         if (!isCurrentRequest(requestId)) return;
@@ -2261,17 +2272,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         recordsToMerge
       );
       const loadedChannels = new Set(state.loadedChannels);
-      const channelReadThrough = new Map(state.channelReadThrough);
       for (const [channel, usable] of channelUsability) {
-        const readRecord = readRecords.get(channel);
         if (usable) loadedChannels.add(channel);
         else loadedChannels.delete(channel);
-        if (usable && readRecord !== undefined) channelReadThrough.set(channel, readRecord);
-        else channelReadThrough.delete(channel);
       }
       return {
         ...merged,
-        channelReadThrough,
         channels: state.channels.map((channel) => ({
           ...channel,
           eventCount: eventCounts.get(channel.name) ?? channel.eventCount,
@@ -2297,41 +2303,55 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           reportedDetails
         ),
         tailCoverageGaps: state.tailCoverageGaps.filter(keepTailCoverage),
+        ...settledCriteria(filterSnapshot, state.sourceMode === "live"),
         isLoading: false,
         loadError: state.loadError ?? loadError,
       };
     });
     if (!isCurrentRequest(requestId)) return;
     if (refreshRequested && get().loadGeneration !== generation) {
-      refreshBeforeLoad();
+      refreshBeforeLoad(channels);
       return;
     }
     if (refreshRequested && get().sourceMode === "live") {
       discardQueuedRefresh();
-      const refreshChannels = [...new Set([...channels, ...get().loadedChannels])];
-      set((s) => ({
-        records: s.records.filter((record) => !refreshChannels.includes(record.channel)),
-        loadedChannels: new Set(
-          [...s.loadedChannels].filter((channel) => !refreshChannels.includes(channel))
-        ),
-        channelReadThrough: new Map(
-          [...s.channelReadThrough].filter(([channel]) => !refreshChannels.includes(channel))
-        ),
+      const state = get();
+      const replay = new Set([...channels, ...state.loadedChannels]);
+      const bounded = new Set(boundedChannels);
+      // A partial channel can still have visible records after a stopped read.
+      // Keep its bound on later replays even after it becomes loaded.
+      for (const { channel } of state.records) {
+        if (!replay.has(channel)) {
+          replay.add(channel);
+          bounded.add(channel);
+        }
+      }
+      const refreshChannels = [...replay];
+      const retainedGaps = selectedUnreadGaps(state, refreshChannels);
+      set({
+        records: [],
+        loadedChannels: new Set<string>(),
         sourceManifest: null,
-        coverageGaps: s.coverageGaps.filter(
-          (gap) =>
-            !refreshChannels.some((channel) =>
-              coverageBelongsToChannel(gap, channel, s.remoteMachine)
-            )
+        coverageGaps: mergeCoverageGaps(
+          state.coverageGaps.filter((gap) => !refreshChannels.some((channel) =>
+            coverageBelongsToChannel(gap, channel, state.remoteMachine)
+          )),
+          retainedGaps.map(formatCoverageGap)
         ),
-        coverageDetails: s.coverageDetails.filter(
-          (detail) =>
-            !refreshChannels.some((channel) =>
-              coverageDetailBelongsToChannel(detail, channel, s.remoteMachine)
-            )
+        coverageDetails: mergeStructuredCoverageGaps(
+          state.coverageDetails.filter((detail) => !refreshChannels.some((channel) =>
+            coverageDetailBelongsToChannel(detail, channel, state.remoteMachine)
+          )),
+          retainedGaps
         ),
-      }));
-      void get().queryChannels(refreshChannels, maxEvents);
+        tailCoverageGaps: state.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
+      });
+      if (!isCurrentRequest(requestId)) return;
+      if (get().loadGeneration !== generation) {
+        deferRefreshForSourceOpen(get().loadGeneration, refreshChannels);
+        return;
+      }
+      void get().queryChannels(refreshChannels, maxEvents, bounded);
     } else {
       discardQueuedRefresh();
     }
@@ -2345,22 +2365,19 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (unloaded.length === 0) return;
     await get().queryChannels(unloaded);
   },
-  refreshLoadedChannels: async (mode?: typeof preserveSourceOpenError): Promise<void> => {
+  refreshLoadedChannels: async (
+    mode?: typeof preserveSourceOpenError,
+    channels?: string[]
+  ): Promise<void> => {
     const state = get();
     if (pendingSourceOpenGeneration === state.loadGeneration) {
       refreshBeforeLoad();
       return;
     }
     if (state.sourceMode === "live" && isEventLogSourceClearing(state)) return;
-    const loaded = [...state.loadedChannels];
+    const loaded = channels ?? [...state.loadedChannels];
     if (loaded.length === 0) return;
-    const requestId = beginRequest("liveQuery", (generation) => {
-      if (pendingSourceOpenGeneration !== generation) {
-        // Expansion failed and finished before the subscriber returned.
-        sourceOpenErrorGeneration = generation;
-      }
-      refreshBeforeLoad();
-    });
+    const requestId = beginRequest("liveQuery", (opened) => deferRefreshForSourceOpen(opened, loaded));
     if (requestId === null) return;
     const current = get();
     // A subscriber can start Clear while beginRequest publishes the tail reset.
@@ -2374,28 +2391,23 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const remoteMachine = state.remoteMachine;
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
-    // Only a committed full refresh replaces the rows and retires their coverage.
+    const retainedGaps = selectedUnreadGaps(current, loaded);
     retiringTailCoverage.clear();
     set({
       records: [],
       loadedChannels: new Set<string>(),
-      channelReadThrough: new Map<string, ChannelReadRecord>(),
       selectedRecordId: null,
       sourceManifest: null,
       loadGeneration: generation,
       isLoading: true,
       loadError: mode === preserveSourceOpenError ? state.loadError : null,
-      coverageGaps: [],
-      coverageDetails: [],
+      coverageGaps: retainedGaps.map(formatCoverageGap),
+      coverageDetails: retainedGaps,
       tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
       archiveMembers: [],
     });
-    const filterSnapshot = snapshotFilterInputs(
-      get().timeWindow,
-      get().filterEventIds,
-      get().filterLevels
-    );
-    const serverFiltered = readIsServerFiltered(filterSnapshot);
+    if (!isCurrentRequest(requestId)) return;
+    const filterSnapshot = snapshotReadCriteria(requestId);
     for (const channel of loaded) resetStreamedRecords([channel], requestId);
     // Refresh invokes the streaming command directly, so drain its batch before merging the
     // command reply (which intentionally carries only records not emitted in batches). Channel
@@ -2434,7 +2446,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const eventCounts = new Map<string, number>();
     const channelUsability = new Map<string, boolean>();
     const channelReads = new Map<string, LoadedChannelRead>();
-    const channelReadThrough = new Map<string, ChannelReadRecord>();
     const reportedGaps: string[] = [];
     const reportedDetails: EvtxCoverageGap[] = [];
     let loadError: string | null = null;
@@ -2484,11 +2495,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
           checked.coverageGaps.some((gap) => gap.kind === "cancelled")
         );
         channelUsability.set(channel, usable);
-        if (usable && read !== null) {
-          channelReads.set(channel, read);
-          const stamp = channelReadRecord(channel, read, records, result.channels, serverFiltered);
-          if (stamp !== undefined) channelReadThrough.set(channel, stamp);
-        }
+        if (usable && read !== null) channelReads.set(channel, read);
         acknowledgeStreamedRecords(channel, requestId);
       } catch (processingError) {
         if (!isCurrentRequest(requestId)) return;
@@ -2534,12 +2541,12 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         eventCount: eventCounts.get(channel.name) ?? channel.eventCount,
       })),
       loadedChannels,
-      channelReadThrough,
       coverageGaps: nextCoverageGaps,
       coverageDetails: mergeStructuredCoverageGaps(
         finalState.coverageDetails,
         reportedDetails
       ),
+      ...settledCriteria(filterSnapshot, !remoteRefreshFailed && finalState.sourceMode === "live"),
       sourceMode: remoteRefreshFailed ? null : finalState.sourceMode,
       isLoading: false,
       // A newer source open can report an error while the live refresh is settling.
@@ -2547,7 +2554,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadingChannel: null,
       loadingProgress: null,
     });
-    if (isCurrentRequest(requestId) && refreshRequested) refreshBeforeLoad();
+    if (isCurrentRequest(requestId) && refreshRequested) {
+      refreshBeforeLoad(loaded);
+    }
   },
   startLiveTail: async () => {
     const state = get();
@@ -2860,9 +2869,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         set((current) => ({
           records,
           loadedChannels: new Set([...current.loadedChannels].filter((name) => name !== channel)),
-          channelReadThrough: new Map(
-            [...current.channelReadThrough].filter(([name]) => name !== channel)
-          ),
           tailStartFailed: current.tailStartFailed && [...current.loadedChannels].some((name) => name !== channel),
           channels: current.channels.map((info) =>
             info.name === channel ? { ...info, eventCount: 0 } : info
@@ -3023,8 +3029,9 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
 
   setFilterLevels: (levels) => {
+    const before = currentServerFilterKey();
     set({ filterLevels: levels });
-    refreshBeforeLoad();
+    refreshIfServerFilterChanged(before);
   },
 
   toggleFilterLevel: (level) => {
@@ -3033,18 +3040,18 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (next.has(level)) next.delete(level);
     else next.add(level);
     if (next.size === 0) ALL_LEVELS.forEach((known) => next.add(known));
+    const before = currentServerFilterKey();
     set({ filterLevels: next });
-    refreshBeforeLoad();
+    refreshIfServerFilterChanged(before);
   },
 
   setFilterEventIds: (eventIds) => {
+    const before = currentServerFilterKey();
     set({ filterEventIds: eventIds });
-    refreshBeforeLoad();
+    refreshIfServerFilterChanged(before);
   },
-  // Show all narrows the loaded rows. A capped refresh could discard events counted in the group.
-  showLoadedEventId: (eventId) =>
-    set({ filterEventIds: String(eventId), collapsedGroups: new Set<string>() }),
   setBeforeLoadCriteria: (criteria) => {
+    const before = currentServerFilterKey();
     set({
       filterLevels: new Set(criteria.levels),
       filterEventIds: criteria.eventIds,
@@ -3053,13 +3060,14 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         ? { selectedChannels: new Set(criteria.selectedChannels) }
         : {}),
     });
-    refreshBeforeLoad();
+    refreshIfServerFilterChanged(before);
   },
   setFilterSearch: (search) => set({ filterSearch: search }),
   setQuickFilter: (filter) => set({ quickFilter: { ...filter } }),
   setTimeWindow: (window) => {
+    const before = currentServerFilterKey();
     set({ timeWindow: window });
-    refreshBeforeLoad();
+    refreshIfServerFilterChanged(before);
   },
   // Changing the grouping invalidates every collapse key, so the old set is discarded rather than
   // left to collapse unrelated groups that happen to share a key.
@@ -3101,7 +3109,6 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadError: null,
       selectedChannels: new Set<string>(),
       loadedChannels: new Set<string>(),
-      channelReadThrough: new Map<string, ChannelReadRecord>(),
       loadingChannel: null,
       loadingProgress: null,
       loadGeneration,
@@ -3133,6 +3140,22 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
 }) satisfies EvtxState;
   return store;
+});
+
+// Records which source's load just completed, in the same tick as the end of that load. The store
+// notifies this listener synchronously from inside the `set` that clears `isLoading`, so a read that
+// starts right after (a replayed change) cannot be rendered before the key is recorded, and the
+// workspace's first-load gate sees every load end whichever of the load sites finished it. The key
+// is cleared with the source.
+useEvtxStore.subscribe((state, previous) => {
+  const key = sourceKeyOf(state);
+  if (key === null) {
+    if (state.completedSourceKey !== null) useEvtxStore.setState({ completedSourceKey: null });
+    return;
+  }
+  if (previous.isLoading && !state.isLoading && state.completedSourceKey !== key) {
+    useEvtxStore.setState({ completedSourceKey: key });
+  }
 });
 
 // Listen for progress events from the Rust backend
@@ -3760,22 +3783,28 @@ export function resetStreamedRecords(channels: string[], requestId: string): voi
  */
 export async function cancelActiveLoad(): Promise<void> {
   if (!useEvtxStore.getState().isLoading) return;
-  if (waitingForClearRequestId === activeRequestId) {
-    discardQueuedRefresh();
+  if (waitingForClear?.requestId === activeRequestId) {
+    const restored = settledCriteria(waitingForClear.criteria, false);
     automaticLoad = null;
-    if (beginRequest() === null) return;
-    useEvtxStore.setState({ isLoading: false, loadingChannel: null, loadingProgress: null });
+    const liveQuery = activeLiveQueryRequestId === activeRequestId;
+    if (beginRequest(liveQuery ? "liveQuery" : undefined) === null) return;
+    activeLiveQueryRequestId = null;
+    useEvtxStore.setState({ ...restored, isLoading: false, loadingChannel: null, loadingProgress: null });
     return;
   }
   const stop = (liveQueryStop ??= requestLiveQueryStop(activeRequestId));
   const stopped = await stop;
   if (liveQueryStop !== stop) return;
-  if (!stopped) {
-    liveQueryStop = null;
-    return;
+  if (!stopped) liveQueryStop = null;
+  if (!useEvtxStore.getState().isLoading) return;
+  // Retire the queued criteria before a fresh edit can inherit them, even if
+  // the stopped read has not delivered its final reply yet.
+  if (activeReadCriteria && refreshRequested) {
+    const restored = settledCriteria(activeReadCriteria, false);
+    if (restored.timeWindow !== undefined) useEvtxStore.setState(restored);
+  } else {
+    discardQueuedRefresh();
   }
-  // Each Stop retires queued edits, even when it shares an earlier acknowledgement.
-  if (useEvtxStore.getState().isLoading) discardQueuedRefresh();
 }
 
 async function requestLiveQueryStop(requestId: string): Promise<boolean> {
@@ -3796,28 +3825,13 @@ function readCoversCriteria(
   anchorEpoch: number,
   lengthMs: number
 ): boolean {
-  const { time } = read.filter;
+  const { time, levels, eventIds } = read.filter;
   if (read.limit !== null || time?.kind === "between") return false;
   if (time && time.milliseconds !== lengthMs) {
     if (time.milliseconds < lengthMs || read.repliedEpoch - time.milliseconds > anchorEpoch - lengthMs) {
       return false;
     }
   }
-  return serverPredicateCovers(read.filter, requested);
-}
-
-export function groupedLoadReads(
-  reads: ReadonlyMap<string, ChannelReadRecord>,
-  filterEventIds: string,
-  filterLevels: Set<EvtxLevel>
-): ReadonlyMap<string, ChannelReadRecord> {
-  const requested = buildServerFilter("all", filterEventIds, filterLevels);
-  return new Map([...reads].filter(([, read]) =>
-    !read.serverFiltered || (read.filter !== undefined && serverPredicateCovers(read.filter, requested))
-  ));
-}
-
-function serverPredicateCovers({ levels, eventIds }: ServerFilter, requested: ServerFilter): boolean {
   if (levels && !requested.levels?.every((level) => levels.includes(level))) return false;
   if (!eventIds) return true;
   if (!requested.eventIds) return false;
