@@ -888,8 +888,22 @@ describe("a channel the store loaded only up to its bound", () => {
     vi.mocked(invoke).mockClear();
     replyWith([hidden]);
     await act(async () => state.toggleFilterLevel("Warning"));
-    expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.anything());
-    expect(visible().some(r => r.level === "Warning")).toBe(true);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(visible()).toHaveLength(matches.length + 1);
+    expect(visible()).toContain(hidden);
+
+    // Removing Information makes the Warning predicate eligible for server filtering.
+    await act(async () => state.toggleFilterLevel("Information"));
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "evtx_query_channels")).toHaveLength(1);
+    expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.objectContaining({
+      channels: ["Security"], maxEvents: BOUND,
+      filter: expect.objectContaining({ eventIds: [{ kind: "single", id: 4624 }], levels: [3] }),
+    }));
+    await act(async () => {
+      await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+    });
+    expect(useEvtxStore.getState().records).toHaveLength(1);
+    expect(visible().map(r => r.eventRecordId)).toEqual([hidden.eventRecordId]);
   });
 
   it.each([BOUND - 1, BOUND])("keeps a native loss with identical cap wording unknown at %i rows", async (count) => {
