@@ -94,7 +94,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -232,12 +232,6 @@ jobs:
         env:
           FULL_EXE_PATH: ${{ steps.stage_artifacts.outputs.full_exe_path }}
           LITE_EXE_PATH: ${{ steps.stage_artifacts.outputs.lite_exe_path }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          SIGNING_ENDPOINT: ${{ secrets.SIGNING_ENDPOINT }}
-          SIGNING_ACCOUNT_NAME: ${{ secrets.SIGNING_ACCOUNT_NAME }}
-          SIGNING_PROFILE_NAME: ${{ secrets.SIGNING_PROFILE_NAME }}
         run: |
           node .github/scripts/nightly-channel.mjs apply
 
@@ -293,6 +287,20 @@ jobs:
               "$.version=$env:MSI_VERSION" `
               "$.outputFileName=$($env:ASSET_PREFIX)_${{ matrix.artifact_suffix }}" `
               "$.platform=${{ matrix.artifact_suffix }}"
+
+      - name: Sign nightly MSI
+        uses: azure/trusted-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.SIGNING_PROFILE_NAME }}
+          files: ${{ github.workspace }}\release-artifacts\${{ env.ASSET_PREFIX }}_${{ matrix.artifact_suffix }}.msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Verify MSI output and signature
         id: verify_msi
@@ -512,7 +520,7 @@ jobs:
           echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -530,7 +538,7 @@ jobs:
         run: node .github/scripts/nightly-channel.mjs apply
 
       - name: Build signed and notarized macOS app
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

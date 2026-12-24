@@ -2,13 +2,13 @@
 # Cargo.toml); the single Cargo.lock lives at the workspace root.
 [package]
 name = "cmtrace-open"
-version = "1.6.3"
+version = "1.6.4"
 default-run = "cmtrace-open"
 description = "Free, open-source CMTrace replacement: Windows log viewer with ConfigMgr/SCCM, Intune, and Autopilot ESP diagnostics, DSRegCmd triage, and real-time tailing."
 authors = ["Adam Gell"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.94"
 repository = "https://github.com/adamgell/cmtraceopen"
 homepage = "https://cmtraceopen.com"
 readme = "README.md"
@@ -142,8 +142,7 @@ windows = { version = "=0.62.2", features = [
 # a windows-core trait bound that does not match, breaking graph_api. Aligning
 # the whole windows family to the 0.100 line is a deliberate migration.
 windows-future = "=0.3.2"
-# ureq 3.3 uses Cargo's 2024 edition and requires Rust 1.85, which the old
-# 1.77.2 floor barred. The floor is now 1.89; this pin is kept for now.
+# ureq 3.3 uses the 2024 edition and requires Rust 1.85, within the desktop floor.
 ureq = "=3.3.0"
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]

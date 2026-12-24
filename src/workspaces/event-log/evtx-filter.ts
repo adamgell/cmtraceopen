@@ -7,6 +7,7 @@
  */
 import {
   EVTX_TIME_WINDOW_MS,
+  type EvtxFilterRecord,
   type EvtxLevel,
   type EvtxRecord,
   type EvtxTimeWindow,
@@ -14,10 +15,11 @@ import {
 import {
   availableColumns,
   columnValue,
+  discoverInsertionStrings,
   discoverMappedProperties,
   type EvtxColumnId,
 } from "./evtx-columns";
-import { eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
+import { compareEventTimes, eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
 
 export type EvtxSortField = "time" | "eventId" | "level" | "provider" | "channel";
 export type EvtxSortDirection = "asc" | "desc";
@@ -42,7 +44,7 @@ export function sortRecords(
     let comparison = 0;
     switch (field) {
       case "time":
-        comparison = a.timestampEpoch - b.timestampEpoch;
+        comparison = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
         break;
       case "eventId":
         comparison = a.eventId - b.eventId;
@@ -136,23 +138,33 @@ export const DEFAULT_QUICK_FILTER: EvtxQuickFilter = {
   caseSensitive: false,
   highlight: true,
 };
+/**
+ * Whether a record is a Windows event, as opposed to a line of an archived text log.
+ *
+ * A text-log line is shaped like a record (archive.rs `text_entry_to_record`) but has no event ID
+ * (it carries 0), names its component as the provider and its source label as the channel, so
+ * anything keyed by event identity or by channel must set it aside. Levels and totals follow the
+ * visible rows and do count it. The origin decides, never the event ID: an event may carry ID 0.
+ * Every consumer asks here, so the rule has one definition.
+ */
+export function isEventRecord(record: Pick<EvtxRecord, "originKind">): boolean {
+  return record.originKind !== "log";
+}
+
 /** Tests the same inclusive lower boundary used by the server's `timediff <=` XPath predicate. */
 export function isWithinTimeWindow(
-  timestampEpoch: number,
+  timestampEpoch: number | null,
   window: EvtxTimeWindow,
   nowEpoch = Date.now()
 ): boolean {
   if (window === "all") return true;
-  return timestampEpoch >= nowEpoch - EVTX_TIME_WINDOW_MS[window];
+  return timestampEpoch !== null && timestampEpoch >= nowEpoch - EVTX_TIME_WINDOW_MS[window];
 }
 
 /** One parsed Event ID or inclusive range from the filter grammar. */
-export interface EvtxEventIdSelector {
-  kind: "single" | "range";
-  id?: number;
-  low?: number;
-  high?: number;
-}
+export type EvtxEventIdSelector =
+  | { kind: "single"; id: number }
+  | { kind: "range"; low: number; high: number };
 
 export interface EvtxEventIdSelectorParseResult {
   selectors: EvtxEventIdSelector[];
@@ -203,7 +215,7 @@ function eventIdMatchesSelectors(eventId: number, parsed: EvtxEventIdSelectorPar
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"
       ? selector.id === eventId
-      : eventId >= (selector.low ?? 0) && eventId <= (selector.high ?? 0)
+      : eventId >= selector.low && eventId <= selector.high
   );
 }
 
@@ -215,8 +227,8 @@ function eventIdMatchesSelectors(eventId: number, parsed: EvtxEventIdSelectorPar
  */
 const MAX_EVENT_ID = 0xffffffff;
 /** The subset of store state that decides which records are on screen. */
-export interface VisibleRecordsInput {
-  records: EvtxRecord[];
+export interface VisibleRecordsInput<T extends EvtxFilterRecord = EvtxRecord> {
+  records: readonly T[];
   selectedChannels: Set<string>;
   filterLevels: Set<EvtxLevel>;
   filterEventIds: string;
@@ -246,7 +258,7 @@ function queryParts(query: string, separator: RegExp, caseSensitive: boolean): s
 }
 
 function searchableValues(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   scope: EvtxQuickFilterScope,
   visibleColumns: readonly EvtxColumnId[] | undefined,
   caseSensitive: boolean,
@@ -257,15 +269,20 @@ function searchableValues(
     scope === "visibleColumns" && visibleColumns
       ? visibleColumns
       : discoveredColumns ??
-        availableColumns(discoverMappedProperties([record])).map((column) => column.id);
+        availableColumns(
+          discoverMappedProperties([record]),
+          discoverInsertionStrings([record])
+        ).map((column) => column.id);
   const values = columns.map((id) => columnValue(record, id, timeZoneMode));
-  if (scope === "allColumns") values.push(...record.eventData.map((field) => field.value));
+  if (scope === "allColumns") {
+    for (const field of record.eventData ?? []) values.push(field.value);
+  }
   return values.map((value) => normalizeText(value, caseSensitive)).filter(Boolean);
 }
 
 /** True when a record's quick-filter grammar matches at least one searched value. */
 export function matchesQuickFilter(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   quickFilter: EvtxQuickFilter,
   visibleColumns?: readonly EvtxColumnId[],
   timeZoneMode: EvtxTimeZoneMode = "local",
@@ -325,7 +342,7 @@ export function matchesQuickFilter(
 
 /** A record's final visibility after all filter stages have been evaluated. */
 export function recordMatchesVisibleFilter(
-  record: EvtxRecord,
+  record: EvtxFilterRecord,
   input: Pick<
     VisibleRecordsInput,
     "filterEventIds" | "filterSearch" | "filterLevels" | "selectedChannels"
@@ -359,7 +376,7 @@ export function recordMatchesVisibleFilter(
   const search = input.filterSearch.trim().toLocaleLowerCase();
   if (
     search &&
-    !record.message.toLocaleLowerCase().includes(search) &&
+    !(record.message ?? "").toLocaleLowerCase().includes(search) &&
     !record.provider.toLocaleLowerCase().includes(search)
   ) {
     return false;
@@ -393,12 +410,15 @@ export function recordMatchesVisibleFilter(
  * the export site would let the two drift, and an export that quietly differs from the view is
  * worse than no export at all.
  */
-export function selectVisibleRecords(input: VisibleRecordsInput): EvtxRecord[] {
+export function selectVisibleRecords<T extends EvtxFilterRecord>(input: VisibleRecordsInput<T>): T[] {
   const quickFilterColumns =
     input.quickFilter?.query.trim() &&
     input.quickFilter.mode !== "eventIds" &&
     (input.quickFilter.scope === "allColumns" || input.visibleColumns === undefined)
-      ? availableColumns(discoverMappedProperties(input.records)).map((column) => column.id)
+      ? availableColumns(
+          discoverMappedProperties(input.records),
+          discoverInsertionStrings(input.records)
+        ).map((column) => column.id)
       : undefined;
   const predicateInput = {
     ...input,
@@ -466,7 +486,9 @@ function groupValue(
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.
-      return eventDateKey(record.timestampEpoch, timeZone);
+      return record.timestampEpoch === null
+        ? "(no absolute date)"
+        : eventDateKey(record.timestampEpoch, timeZone);
   }
 }
 

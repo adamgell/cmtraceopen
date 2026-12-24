@@ -32,8 +32,7 @@ fn normalize(path: &Path) -> PathBuf {
   let mut dest = PathBuf::new();
   for component in path.components() {
     match component {
-      Component::Prefix(_) => {}
-      Component::RootDir => dest.push("/"),
+      Component::Prefix(_) | Component::RootDir => dest.push(component),
       Component::CurDir => {}
       Component::ParentDir => dest.push(".."),
       Component::Normal(string) => dest.push(string),
@@ -99,6 +98,7 @@ impl<'a> ResourcePaths<'a> {
         allow_walk,
         current_dest: None,
         current_iter: None,
+        rerun_if_changed: Vec::new(),
       },
     }
   }
@@ -111,6 +111,7 @@ impl<'a> ResourcePaths<'a> {
         allow_walk,
         current_dest: None,
         current_iter: None,
+        rerun_if_changed: Vec::new(),
       },
     }
   }
@@ -136,6 +137,10 @@ pub struct ResourcePathsIter<'a> {
   /// The iter for the current pattern. The cycle goes like this:
   /// [`ResourcePaths::next`] -> [`Self::next`] -> [`Self::pattern_iter::next`] -> [`Self::current_iter::next`]
   current_iter: Option<ResourcePathsInnerIter>,
+  /// Paths that were walked or globbed while iterating. Build scripts
+  /// should emit a `rerun-if-changed` for each so that adding or removing a
+  /// file inside a resource directory re-triggers the resource copy.
+  rerun_if_changed: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -168,21 +173,25 @@ impl Iterator for ResourcePathsInnerIter {
 }
 
 impl ResourcePathsIter<'_> {
-  fn next_current_iter(&mut self) -> Option<crate::Result<Resource>> {
-    let current_iter = self.current_iter.as_mut().unwrap();
-    let entry = current_iter.next()?;
+  /// Paths that were walked or globbed while iterating.
+  ///
+  /// A build script should emit a `cargo:rerun-if-changed` for each of these
+  /// after iterating, so that adding or removing a file inside a resource
+  /// directory re-runs the script and copies the new files. Only meaningful
+  /// once iteration has produced the entries (i.e. after the iterator is
+  /// exhausted).
+  pub fn rerun_if_changed(&self) -> &[PathBuf] {
+    &self.rerun_if_changed
+  }
 
-    Some(match entry {
-      Ok(entry) => {
-        // Skip directories
-        if entry.is_dir() {
-          self.next_current_iter()?
-        } else {
-          self.resource_from_path(normalize(&entry))
-        }
+  fn next_current_iter(&mut self) -> Option<crate::Result<Resource>> {
+    loop {
+      match self.current_iter.as_mut()?.next()? {
+        Ok(entry) if entry.is_dir() => continue,
+        Ok(entry) => return Some(self.resource_from_path(normalize(&entry))),
+        Err(error) => return Some(Err(error)),
       }
-      Err(error) => Err(error),
-    })
+    }
   }
 
   fn resource_from_path(&self, path: PathBuf) -> crate::Result<Resource> {
@@ -234,49 +243,71 @@ impl ResourcePathsIter<'_> {
   }
 
   fn next_pattern(&mut self) -> Option<crate::Result<Resource>> {
-    self.current_dest = None;
-    self.current_iter = None;
+    loop {
+      self.current_dest = None;
+      self.current_iter = None;
 
-    let pattern = match &mut self.pattern_iter {
-      PatternIter::Slice(iter) => iter.next()?,
-      PatternIter::Map(iter) => {
-        let (pattern, dest) = iter.next()?;
-        self.current_dest = Some(resource_relpath(Path::new(dest)));
-        pattern
-      }
-    };
-
-    if pattern.contains('*') {
-      self.current_iter = match glob::glob(pattern) {
-        Ok(glob) => Some(ResourcePathsInnerIter::Glob { iter: glob }),
-        Err(error) => return Some(Err(error.into())),
+      let pattern = match &mut self.pattern_iter {
+        PatternIter::Slice(iter) => iter.next()?,
+        PatternIter::Map(iter) => {
+          let (pattern, dest) = iter.next()?;
+          self.current_dest = Some(resource_relpath(Path::new(dest)));
+          pattern
+        }
       };
-      match self.next_current_iter() {
-        Some(r) => Some(r),
-        None => {
-          self.current_iter = None;
-          Some(Err(crate::Error::GlobPathNotFound(pattern.clone())))
+
+      return if pattern.contains('*')
+        || (pattern.contains(['?', '[']) && !Path::new(pattern).exists())
+      {
+        // Watch the fixed directory prefix of the glob (everything before the
+        // first wildcard component) so new files matching the glob are noticed.
+        let mut base = PathBuf::new();
+        for component in Path::new(pattern).components() {
+          if component.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
+            break;
+          }
+          base.push(component);
         }
-      }
-    } else {
-      let path = normalize(Path::new(pattern));
-      if path.is_dir() {
-        if !self.allow_walk {
-          return Some(Err(crate::Error::NotAllowedToWalkDir(path)));
+        if base.as_os_str().is_empty() {
+          base.push(".");
         }
-        self.current_iter = Some(ResourcePathsInnerIter::Walk {
-          iter: WalkDir::new(&path).into_iter(),
-          current_pattern: if matches!(self.pattern_iter, PatternIter::Map(_)) {
-            Some(path)
-          } else {
-            None
-          },
-        });
-        // If the directory is empty, skip and continue to the next pattern
-        self.next_current_iter().or_else(|| self.next_pattern())
+        self.rerun_if_changed.push(base);
+
+        self.current_iter = match glob::glob(pattern) {
+          Ok(glob) => Some(ResourcePathsInnerIter::Glob { iter: glob }),
+          Err(error) => return Some(Err(error.into())),
+        };
+        match self.next_current_iter() {
+          Some(r) => Some(r),
+          None => {
+            self.current_iter = None;
+            Some(Err(crate::Error::GlobPathNotFound(pattern.clone())))
+          }
+        }
       } else {
-        Some(self.resource_from_path(path))
-      }
+        let path = normalize(Path::new(pattern));
+        self.rerun_if_changed.push(path.clone());
+        if path.is_dir() {
+          if !self.allow_walk {
+            return Some(Err(crate::Error::NotAllowedToWalkDir(path)));
+          }
+          self.current_iter = Some(ResourcePathsInnerIter::Walk {
+            iter: WalkDir::new(&path).into_iter(),
+            current_pattern: if matches!(self.pattern_iter, PatternIter::Map(_)) {
+              Some(path)
+            } else {
+              None
+            },
+          });
+          // If the directory is empty, skip and continue to the next pattern
+          match self.next_current_iter() {
+            Some(resource) => Some(resource),
+            None => continue,
+          }
+        } else {
+          Some(self.resource_from_path(path))
+        }
+      };
     }
   }
 }
@@ -455,6 +486,37 @@ mod tests {
 
   #[test]
   #[serial_test::serial(resources)]
+  fn resource_paths_iter_rerun_if_changed() {
+    setup_test_dirs();
+
+    let dir = std::env::current_dir().unwrap().join("src-tauri");
+    let _ = std::env::set_current_dir(dir);
+
+    let patterns = [
+      "../src/script.js".into(),
+      "../src/assets".into(),
+      "../src/textures/**/*".into(),
+      "*.toml".into(),
+    ];
+    let mut resources = ResourcePaths::new(&patterns, true).iter();
+
+    for resource in resources.by_ref() {
+      resource.unwrap();
+    }
+
+    assert_eq!(
+      resources.rerun_if_changed(),
+      &[
+        normalize(Path::new("../src/script.js")),
+        normalize(Path::new("../src/assets")),
+        normalize(Path::new("../src/textures")),
+        PathBuf::from("."),
+      ]
+    );
+  }
+
+  #[test]
+  #[serial_test::serial(resources)]
   fn resource_paths_iter_slice_no_walk() {
     setup_test_dirs();
 
@@ -594,6 +656,47 @@ mod tests {
 
   #[test]
   #[serial_test::serial(resources)]
+  fn resource_paths_iter_map_absolute_paths() {
+    setup_test_dirs();
+
+    // on Windows, these paths start with a drive letter
+    let dir = std::env::current_dir().unwrap();
+    let pattern = |path: &str| dir.join(path).to_string_lossy().into_owned();
+
+    let resources = ResourcePaths::from_map(
+      &HashMap::from([
+        (pattern("src/script.js"), "main.js".to_string()),
+        (pattern("src/sounds"), "voices".to_string()),
+        (pattern("src/textures/*"), "textures".to_string()),
+      ]),
+      true,
+    )
+    .iter()
+    .collect::<crate::Result<Vec<_>>>()
+    .unwrap();
+
+    let expected = [
+      ("src/script.js", "main.js"),
+      ("src/sounds/lang/es.wav", "voices/lang/es.wav"),
+      ("src/sounds/lang/fr.wav", "voices/lang/fr.wav"),
+      ("src/textures/water.tex", "textures/water.tex"),
+      ("src/textures/fire.tex", "textures/fire.tex"),
+    ]
+    .map(|(path, target)| Resource {
+      path: dir.join(path),
+      target: Path::new(target).components().collect(),
+    });
+
+    assert_eq!(resources.len(), expected.len());
+    for resource in expected {
+      if !resources.contains(&resource) {
+        panic!("{resource:?} was expected but not found in {resources:?}");
+      }
+    }
+  }
+
+  #[test]
+  #[serial_test::serial(resources)]
   fn resource_paths_errors() {
     setup_test_dirs();
 
@@ -621,9 +724,11 @@ mod tests {
     assert!(resources.iter().all(|r| r.is_err()));
 
     // hashmap order is not guaranteed so we check the error variant exists and how many
-    assert!(resources
-      .iter()
-      .any(|r| matches!(r, Err(crate::Error::ResourcePathNotFound(_)))));
+    assert!(
+      resources
+        .iter()
+        .any(|r| matches!(r, Err(crate::Error::ResourcePathNotFound(_))))
+    );
     assert_eq!(
       resources
         .iter()
@@ -631,9 +736,11 @@ mod tests {
         .count(),
       2
     );
-    assert!(resources
-      .iter()
-      .any(|r| matches!(r, Err(crate::Error::NotAllowedToWalkDir(_)))));
+    assert!(
+      resources
+        .iter()
+        .any(|r| matches!(r, Err(crate::Error::NotAllowedToWalkDir(_))))
+    );
     assert_eq!(
       resources
         .iter()
@@ -641,9 +748,11 @@ mod tests {
         .count(),
       1
     );
-    assert!(resources
-      .iter()
-      .any(|r| matches!(r, Err(crate::Error::GlobPathNotFound(_)))));
+    assert!(
+      resources
+        .iter()
+        .any(|r| matches!(r, Err(crate::Error::GlobPathNotFound(_))))
+    );
     assert_eq!(
       resources
         .iter()
@@ -653,3 +762,7 @@ mod tests {
     );
   }
 }
+
+#[cfg(test)]
+#[path = "tests/resources.rs"]
+mod review_regressions;

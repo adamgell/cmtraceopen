@@ -236,7 +236,24 @@ pub struct DsregcmdDerived {
     pub phase_summary: String,
     pub capture_confidence: DsregcmdCaptureConfidence,
     pub capture_confidence_reason: String,
+    /// Registry-confirmed enrollment:
+    /// - Some(true) when at least one enrollment is confirmed by its
+    ///   reconciled registry state and matching EnterpriseMgmt task GUID.
+    /// - `Some(false)` only when the Enrollments export has no enrollments
+    ///   and a successful EnterpriseMgmt query lists no tasks.
+    /// - `None` when either collection is missing, an enrollment exists that
+    ///   no task confirms, or a listed task conflicts with an empty registry.
+    ///
+    /// URL presence never sets it; see `mdm_urls_present`.
     pub mdm_enrolled: Option<bool>,
+    /// Distinct enrollments corroborated in the capture. None means the
+    /// registry or scheduled-task evidence was not collected.
+    pub confirmed_enrollment_count: Option<u32>,
+    /// Whether the dsregcmd capture shows an `MdmUrl` or `MdmComplianceUrl`.
+    /// `Some(true)` or `None`: `None` when the capture does not show the fields
+    /// or shows them empty, `-` or `n/a`. URL presence does not prove
+    /// enrollment; see `mdm_enrolled`.
+    pub mdm_urls_present: Option<bool>,
     pub missing_mdm: Option<bool>,
     pub compliance_url_present: Option<bool>,
     pub missing_compliance_url: Option<bool>,
@@ -310,6 +327,10 @@ pub struct DsregcmdEnrollmentEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DsregcmdEnrollmentEvidence {
+    /// Enrollment registry keys: distinct GUID keys under the Enrollments root,
+    /// whatever their values or state. It errs high on purpose and feeds only
+    /// the negative MDM verdict. Positive claims require corroborating task
+    /// evidence.
     pub enrollment_count: u32,
     #[serde(default)]
     pub enrollments: Vec<DsregcmdEnrollmentEntry>,
@@ -344,11 +365,93 @@ pub struct DsregcmdActiveEvidence {
     pub scp_query: Option<DsregcmdScpQueryResult>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+#[serde(into = "ScheduledTaskArtifact")]
 pub struct DsregcmdScheduledTaskEvidence {
-    #[serde(default)]
     pub enterprise_mgmt_guids: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for DsregcmdScheduledTaskEvidence {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{value::MapAccessDeserializer, Error, MapAccess, Visitor};
+
+        struct TaskEvidenceVisitor;
+
+        impl<'de> Visitor<'de> for TaskEvidenceVisitor {
+            type Value = DsregcmdScheduledTaskEvidence;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a scheduled task evidence object")
+            }
+
+            // Derived struct decoding alone also accepts positional arrays.
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                ScheduledTaskArtifact::deserialize(MapAccessDeserializer::new(map))?
+                    .try_into()
+                    .map_err(M::Error::custom)
+            }
+        }
+
+        deserializer
+            .deserialize_map(TaskEvidenceVisitor)
+            .map_err(|_| D::Error::custom("invalid scheduled task evidence"))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduledTaskArtifact {
+    enterprise_mgmt_guids: Vec<String>,
+    #[serde(default, deserialize_with = "explicit_query_status")]
+    query_succeeded: Option<bool>,
+}
+
+// Only an omitted flag can default to None. An explicit null is malformed.
+fn explicit_query_status<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
+impl From<DsregcmdScheduledTaskEvidence> for ScheduledTaskArtifact {
+    fn from(evidence: DsregcmdScheduledTaskEvidence) -> Self {
+        Self {
+            enterprise_mgmt_guids: evidence.enterprise_mgmt_guids,
+            query_succeeded: Some(true),
+        }
+    }
+}
+
+impl TryFrom<ScheduledTaskArtifact> for DsregcmdScheduledTaskEvidence {
+    type Error = &'static str;
+
+    fn try_from(artifact: ScheduledTaskArtifact) -> Result<Self, Self::Error> {
+        if artifact.query_succeeded == Some(false)
+            || (artifact.query_succeeded.is_none() && artifact.enterprise_mgmt_guids.is_empty())
+        {
+            return Err("scheduled task query did not establish a result");
+        }
+        Self {
+            enterprise_mgmt_guids: artifact.enterprise_mgmt_guids,
+        }
+        .validated()
+        .ok_or("no valid scheduled task GUIDs")
+    }
+}
+
+impl DsregcmdScheduledTaskEvidence {
+    pub(super) fn validated(mut self) -> Option<Self> {
+        // Only an originally empty query can prove that no tasks were present.
+        if self.enterprise_mgmt_guids.is_empty() {
+            return Some(self);
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.enterprise_mgmt_guids.retain(|guid| {
+            super::extended::enrollment_guid_key(guid).is_some_and(|key| seen.insert(key))
+        });
+        (!self.enterprise_mgmt_guids.is_empty()).then_some(self)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -370,8 +473,19 @@ pub struct DsregcmdAnalysisResult {
     pub active_evidence: Option<DsregcmdActiveEvidence>,
     #[serde(default)]
     pub scheduled_task_evidence: Option<DsregcmdScheduledTaskEvidence>,
+    /// Zero-based registry row indices for each task whose GUID must be hidden.
+    /// An empty inner list means the task did not match any registry entry.
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub(super) masked_task_matches: Vec<Vec<usize>>,
     #[serde(default)]
     pub event_log_analysis: Option<EventLogAnalysis>,
+}
+
+impl DsregcmdAnalysisResult {
+    /// Zero-based registry row indices for each masked task in capture order.
+    pub fn masked_task_matches(&self) -> &[Vec<usize>] {
+        &self.masked_task_matches
+    }
 }
 
 /// Evidence a native collector read from a `dsregcmd` capture bundle.
@@ -417,7 +531,8 @@ impl DsregcmdBundleEvidence {
         result.proxy_evidence = proxy_evidence;
         result.enrollment_evidence = enrollment_evidence;
         result.active_evidence = active_evidence;
-        result.scheduled_task_evidence = scheduled_task_evidence;
+        result.scheduled_task_evidence =
+            scheduled_task_evidence.and_then(DsregcmdScheduledTaskEvidence::validated);
         result.event_log_analysis = event_log_analysis;
     }
 }

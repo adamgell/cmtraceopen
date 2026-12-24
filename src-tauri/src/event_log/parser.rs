@@ -79,6 +79,9 @@ pub enum SourceCoverage {
     Unsupported { path: String, reason: String },
     AccessDenied { path: String, reason: String },
     Missing { path: String, reason: String },
+    UnmatchedWildcard { path: String, reason: String },
+    WildcardUnsupported { path: String, reason: String },
+    WildcardAccessDenied { path: String, reason: String },
     Empty { path: String, reason: String },
     InvalidPattern { path: String, reason: String },
     LimitReached { path: String, reason: String },
@@ -160,21 +163,8 @@ pub fn build_source_manifest_for_selections(
             vec![PathBuf::from(source)]
         };
 
-        if is_wildcard
-            && paths.is_empty()
-            && !manifest.coverage[coverage_start..].iter().any(|coverage| {
-                matches!(
-                    coverage,
-                    SourceCoverage::Unsupported { .. }
-                        | SourceCoverage::AccessDenied { .. }
-                        | SourceCoverage::Missing { .. }
-                        | SourceCoverage::Empty { .. }
-                        | SourceCoverage::InvalidPattern { .. }
-                        | SourceCoverage::LimitReached { .. }
-                )
-            })
-        {
-            manifest.coverage.push(SourceCoverage::Missing {
+        if is_wildcard && paths.is_empty() && manifest.coverage.len() == coverage_start {
+            manifest.coverage.push(SourceCoverage::UnmatchedWildcard {
                 path: source.clone(),
                 reason: "wildcard did not match any filesystem path".to_string(),
             });
@@ -265,6 +255,9 @@ fn coverage_kind(coverage: &SourceCoverage) -> u8 {
         SourceCoverage::Empty { .. } => 3,
         SourceCoverage::InvalidPattern { .. } => 3,
         SourceCoverage::LimitReached { .. } => 4,
+        SourceCoverage::UnmatchedWildcard { .. } => 5,
+        SourceCoverage::WildcardUnsupported { .. } => 6,
+        SourceCoverage::WildcardAccessDenied { .. } => 7,
     }
 }
 
@@ -274,6 +267,9 @@ fn coverage_reason(coverage: &SourceCoverage) -> &str {
         | SourceCoverage::AccessDenied { reason, .. }
         | SourceCoverage::Empty { reason, .. }
         | SourceCoverage::Missing { reason, .. }
+        | SourceCoverage::UnmatchedWildcard { reason, .. }
+        | SourceCoverage::WildcardUnsupported { reason, .. }
+        | SourceCoverage::WildcardAccessDenied { reason, .. }
         | SourceCoverage::InvalidPattern { reason, .. }
         | SourceCoverage::LimitReached { reason, .. } => reason,
     }
@@ -1040,6 +1036,9 @@ fn gated_source(
         return None;
     }
 
+    // An existing literal file can have brackets in its name.
+    let wildcard = is_directory.is_none() && is_wildcard_source(path);
+
     #[cfg(not(target_os = "windows"))]
     {
         let reason = if matches!(kind, EventLogSourceKind::Archive) {
@@ -1047,9 +1046,12 @@ fn gated_source(
         } else {
             "VSS event-log sources are only available on Windows"
         };
-        Some(SourceCoverage::Unsupported {
-            path: path.to_string(),
-            reason: reason.to_string(),
+        let path = path.to_string();
+        let reason = reason.to_string();
+        Some(if wildcard {
+            SourceCoverage::WildcardUnsupported { path, reason }
+        } else {
+            SourceCoverage::Unsupported { path, reason }
         })
     }
 
@@ -1061,9 +1063,12 @@ fn gated_source(
             } else {
                 "VSS event-log sources require an elevated process"
             };
-            Some(SourceCoverage::AccessDenied {
-                path: path.to_string(),
-                reason: reason.to_string(),
+            let path = path.to_string();
+            let reason = reason.to_string();
+            Some(if wildcard {
+                SourceCoverage::WildcardAccessDenied { path, reason }
+            } else {
+                SourceCoverage::AccessDenied { path, reason }
             })
         } else {
             None
@@ -1362,6 +1367,9 @@ fn coverage_path(coverage: &SourceCoverage) -> &str {
         SourceCoverage::Unsupported { path, .. }
         | SourceCoverage::AccessDenied { path, .. }
         | SourceCoverage::Missing { path, .. }
+        | SourceCoverage::UnmatchedWildcard { path, .. }
+        | SourceCoverage::WildcardUnsupported { path, .. }
+        | SourceCoverage::WildcardAccessDenied { path, .. }
         | SourceCoverage::Empty { path, .. }
         | SourceCoverage::InvalidPattern { path, .. }
         | SourceCoverage::LimitReached { path, .. } => path,
@@ -1376,6 +1384,15 @@ fn coverage_gap_from_source_coverage(coverage: &SourceCoverage) -> EvtxCoverageG
             (path, EvtxCoverageGapKind::AccessDenied, reason)
         }
         SourceCoverage::Missing { path, reason } => (path, EvtxCoverageGapKind::Missing, reason),
+        SourceCoverage::UnmatchedWildcard { path, reason } => {
+            (path, EvtxCoverageGapKind::UnmatchedWildcard, reason)
+        }
+        SourceCoverage::WildcardUnsupported { path, reason } => {
+            (path, EvtxCoverageGapKind::WildcardUnsupported, reason)
+        }
+        SourceCoverage::WildcardAccessDenied { path, reason } => {
+            (path, EvtxCoverageGapKind::WildcardAccessDenied, reason)
+        }
         SourceCoverage::Empty { path, reason } => (path, EvtxCoverageGapKind::Empty, reason),
         SourceCoverage::InvalidPattern { path, reason } => {
             (path, EvtxCoverageGapKind::InvalidPattern, reason)
@@ -1432,7 +1449,7 @@ fn source_record_budget_gap(source: &str) -> EvtxCoverageGap {
         EvtxCoverageGapKind::Limit,
         format!(
             "source manifest record budget of {MAX_SOURCE_RECORDS} records was exhausted; \
-             later records/files were omitted"
+             remaining records in this source were omitted"
         ),
     )
 }
@@ -1455,6 +1472,23 @@ fn aggregate_budget_gap_reason(total_source_records: usize, total_source_bytes: 
              later records/files were omitted"
         ),
         (false, false) => unreachable!("aggregate budget gap requires an exhausted budget"),
+    }
+}
+
+fn report_skipped_sources(
+    skipped: &[EventLogSource],
+    total_records: usize,
+    required_bytes: u64,
+    parse_errors: &mut u32,
+    coverage_gaps: &mut Vec<EvtxCoverageGap>,
+    error_messages: &mut Vec<String>,
+) {
+    let reason = aggregate_budget_gap_reason(total_records, required_bytes);
+    for source in skipped {
+        let gap = EvtxCoverageGap::new(&source.path, EvtxCoverageGapKind::Limit, reason.clone());
+        *parse_errors = (*parse_errors).saturating_add(1);
+        error_messages.push(format_coverage_gap(&gap));
+        coverage_gaps.push(gap);
     }
 }
 
@@ -1614,24 +1648,19 @@ where
         let is_directory = source_metadata
             .as_ref()
             .is_some_and(|metadata| metadata.is_dir());
-        if total_source_bytes.saturating_add(source_bytes) > MAX_SOURCE_BYTES {
-            parse_errors = parse_errors.saturating_add(1);
-            error_messages.push(format!(
-                "{}: source manifest byte budget of {} bytes was exhausted; later files were not parsed",
-                source.path, MAX_SOURCE_BYTES
-            ));
-            coverage_gaps.push(EvtxCoverageGap::new(
-                &source.path,
-                EvtxCoverageGapKind::Limit,
-                format!(
-                    "source manifest byte budget of {} bytes was exhausted; \
-                     later records/files were omitted",
-                    MAX_SOURCE_BYTES
-                ),
-            ));
+        let required_bytes = total_source_bytes.saturating_add(source_bytes);
+        if required_bytes > MAX_SOURCE_BYTES {
+            report_skipped_sources(
+                &manifest.entries[source_index..],
+                total_source_records,
+                required_bytes,
+                &mut parse_errors,
+                &mut coverage_gaps,
+                &mut error_messages,
+            );
             break;
         }
-        total_source_bytes = total_source_bytes.saturating_add(source_bytes);
+        total_source_bytes = required_bytes;
         if is_archive_container_source(source, is_directory) {
             let mut emit_error = None;
             let archive = super::archive::parse_archive_batches(
@@ -1682,7 +1711,7 @@ where
                     );
                     parse_errors = parse_errors.saturating_add(1);
                     error_messages.push(format_coverage_gap(&gap));
-                    coverage_gaps.push(gap);
+                    coverage_gaps.push(*gap);
                 }
             }
         } else {
@@ -1706,7 +1735,7 @@ where
                     );
                     parse_errors = parse_errors.saturating_add(1);
                     error_messages.push(format_coverage_gap(&gap));
-                    coverage_gaps.push(gap);
+                    coverage_gaps.push(*gap);
                 }
             }
         }
@@ -1714,18 +1743,14 @@ where
             && (total_source_records >= MAX_SOURCE_RECORDS
                 || total_source_bytes >= MAX_SOURCE_BYTES)
         {
-            parse_errors = parse_errors.saturating_add(1);
-            error_messages.push(format!(
-                "{}: source manifest aggregate budget was exhausted; later files were not parsed",
-                source.path
-            ));
-            if !(record_budget_gap_added && total_source_records >= MAX_SOURCE_RECORDS) {
-                coverage_gaps.push(EvtxCoverageGap::new(
-                    &source.path,
-                    EvtxCoverageGapKind::Limit,
-                    aggregate_budget_gap_reason(total_source_records, total_source_bytes),
-                ));
-            }
+            report_skipped_sources(
+                &manifest.entries[source_index + 1..],
+                total_source_records,
+                total_source_bytes,
+                &mut parse_errors,
+                &mut coverage_gaps,
+                &mut error_messages,
+            );
             break;
         }
     }
@@ -1736,21 +1761,11 @@ where
         }
         archive_members.push(EvtxArchiveMember {
             path: format!("<archive member metadata: {omitted_archive_members} omitted>"),
+            omitted_count: Some(omitted_archive_members),
             kind: EvtxArchiveMemberKind::Binary,
             sha256: None,
             outcome: EvtxArchiveMemberOutcome::Limit,
         });
-        let gap = EvtxCoverageGap::new(
-            "<archive metadata>",
-            EvtxCoverageGapKind::Limit,
-            format!(
-                "archive member metadata limit of {MAX_ARCHIVE_MEMBER_METADATA} rows omitted \
-                 {omitted_archive_members} member outcomes"
-            ),
-        );
-        parse_errors = parse_errors.saturating_add(1);
-        error_messages.push(format_coverage_gap(&gap));
-        coverage_gaps.push(gap);
     }
     bound_result_coverage(&mut coverage_gaps, &mut error_messages);
 
@@ -1789,11 +1804,10 @@ where
         let remaining = MAX_SOURCE_RECORDS.saturating_sub(*total_source_records);
         records.truncate(remaining);
         *parse_errors = (*parse_errors).saturating_add(1);
-        error_messages.push(format!(
-            "{source_path}: source manifest record budget of {MAX_SOURCE_RECORDS} records was exhausted; later files were not parsed"
-        ));
+        let gap = source_record_budget_gap(source_path);
+        error_messages.push(format_coverage_gap(&gap));
         if !*record_budget_gap_added {
-            coverage_gaps.push(source_record_budget_gap(source_path));
+            coverage_gaps.push(gap);
             *record_budget_gap_added = true;
         }
     }
@@ -2213,7 +2227,7 @@ fn parse_single_file(
     path: &Path,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, EvtxCoverageGap> {
+) -> Result<ParsedFile, Box<EvtxCoverageGap>> {
     let source_path = path.to_string_lossy().into_owned();
     let file = fs::File::open(path).map_err(|error| {
         EvtxCoverageGap::new(
@@ -2237,7 +2251,7 @@ pub(crate) fn parse_evtx_buffer(
     source_label: &str,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, EvtxCoverageGap> {
+) -> Result<ParsedFile, Box<EvtxCoverageGap>> {
     parse_evtx_reader(
         std::io::Cursor::new(bytes),
         source_label,
@@ -2255,7 +2269,7 @@ fn parse_evtx_reader<R: Read + Seek>(
     parser_error_context: &str,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, EvtxCoverageGap> {
+) -> Result<ParsedFile, Box<EvtxCoverageGap>> {
     let (reader, coverage) = ObservedEvtxReader::new(reader);
     let parser = EvtxParser::from_read_seek(reader).map_err(|error| {
         EvtxCoverageGap::new(
@@ -2279,7 +2293,7 @@ fn parse_evtx_parser<T>(
     source_label: &str,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, EvtxCoverageGap>
+) -> Result<ParsedFile, Box<EvtxCoverageGap>>
 where
     T: std::io::Read + std::io::Seek,
 {
@@ -2430,6 +2444,7 @@ where
             computer,
             message,
             event_data: fields,
+            insertion_strings: Some(insertions),
             raw_xml,
             source_label: source_label.clone(),
             origin_kind: super::models::EvtxOriginKind::Event,
@@ -2463,11 +2478,8 @@ where
         if let Some(event_record_id) = records.last().map(|record| record.event_record_id) {
             gap.set_event_record_id(event_record_id);
         }
+        messages.push(format_coverage_gap(&gap));
         coverage_gaps.push(gap);
-        messages.push(format!(
-            "{}: stopped at {} events, the most this reader loads from one file. The file holds more.",
-            source_label, MAX_ENTRIES_PER_FILE
-        ));
     }
     if parse_errors > 0 {
         messages.push(format!(
@@ -2686,6 +2698,15 @@ mod tests {
     #[test]
     fn source_prefixed_message_does_not_duplicate_member_source() {
         let source = "bundle.zip::logs/app.log";
+        let member = "bundle.zip::logs/Application.evtx";
+        let mut gap = EvtxCoverageGap::new(
+            member,
+            EvtxCoverageGapKind::Limit,
+            format!("reader stopped at {MAX_ENTRIES_PER_FILE} events; the source may contain more"),
+        );
+        gap.set_event_record_id(123456);
+        let message = format_coverage_gap(&gap);
+        assert_eq!(source_prefixed_message(member, message.clone()), message);
 
         assert_eq!(
             source_prefixed_message(source, format!("{source}: text member is empty")),
@@ -2937,11 +2958,13 @@ mod tests {
             .find(|gap| gap.kind == EvtxCoverageGapKind::Limit)
             .expect("record budget gap");
         assert_eq!(gap.source, source);
+        assert_eq!(records.len(), 1);
+        assert_eq!(total_source_records, MAX_SOURCE_RECORDS);
         assert!(gap.reason.contains("record budget"));
-        assert!(gap.reason.contains("later records/files"));
-        assert_eq!(error_messages.len(), 2);
-        assert!(error_messages[0].contains("record budget"));
-        assert!(error_messages[1].contains("record budget"));
+        assert!(gap.reason.contains("remaining records in this source"));
+        assert!(!gap.reason.contains("files"), "{}", gap.reason);
+        let expected = format_coverage_gap(gap);
+        assert_eq!(error_messages, [expected.clone(), expected]);
     }
 
     #[test]
@@ -2984,7 +3007,7 @@ mod tests {
             event_record_id: 1,
             event_record_id_text: Some("1".to_string()),
             timestamp: "2026-01-01T00:00:00Z".to_string(),
-            timestamp_epoch: 0,
+            timestamp_epoch: None,
             provider: "test".to_string(),
             channel: "test".to_string(),
             event_id: 1,
@@ -2992,6 +3015,7 @@ mod tests {
             computer: "test".to_string(),
             message: "test".to_string(),
             event_data: Vec::new(),
+            insertion_strings: None,
             raw_xml: String::new(),
             source_label: String::new(),
             origin_kind: crate::event_log::models::EvtxOriginKind::Event,
@@ -3029,86 +3053,70 @@ mod tests {
     }
     #[test]
     fn byte_budget_before_a_source_has_a_structured_limit_gap() {
-        let first = std::env::temp_dir().join(format!(
-            "cmtrace-event-budget-before-first-{}.evtx",
-            std::process::id()
-        ));
-        let later = std::env::temp_dir().join(format!(
-            "cmtrace-event-budget-before-later-{}.evtx",
-            std::process::id()
-        ));
-        std::fs::write(&first, b"").expect("write first source");
-        std::fs::File::create(&later)
-            .and_then(|file| file.set_len(MAX_SOURCE_BYTES + 1))
-            .expect("create oversized later source");
-        let (maps, providers) = empty_state();
-        let result = parse_evtx_manifest(
-            &EventLogSourceManifest {
-                entries: vec![budget_test_source(&first), budget_test_source(&later)],
-                coverage: Vec::new(),
-            },
-            &maps,
-            &providers,
-        )
-        .expect("budget exhaustion is a parse result");
-
-        let later_path = later.to_string_lossy().into_owned();
-        let gap = result
-            .coverage_gaps
-            .iter()
-            .find(|gap| gap.source == later_path.as_str() && gap.kind == EvtxCoverageGapKind::Limit)
-            .expect("byte budget gap before later source");
-        assert!(gap.reason.contains("byte budget"));
-        assert!(gap.reason.contains("later records/files"));
-        assert!(result
-            .error_messages
-            .iter()
-            .any(|message| message.contains("byte budget") && message.contains(&later_path)));
-
-        std::fs::remove_file(first).expect("remove first source");
-        std::fs::remove_file(later).expect("remove later source");
+        assert_byte_budget_skips_remaining_sources([0, MAX_SOURCE_BYTES + 1, 0]);
     }
 
     #[test]
     fn byte_budget_after_a_source_has_a_structured_limit_gap() {
-        let first = std::env::temp_dir().join(format!(
-            "cmtrace-event-budget-after-first-{}.evtx",
-            std::process::id()
-        ));
-        let later = std::env::temp_dir().join(format!(
-            "cmtrace-event-budget-after-later-{}.evtx",
-            std::process::id()
-        ));
-        std::fs::File::create(&first)
-            .and_then(|file| file.set_len(MAX_SOURCE_BYTES))
-            .expect("create first source at byte budget");
-        std::fs::write(&later, b"").expect("write later source");
-        let (maps, providers) = empty_state();
-        let result = parse_evtx_manifest(
-            &EventLogSourceManifest {
-                entries: vec![budget_test_source(&first), budget_test_source(&later)],
-                coverage: Vec::new(),
-            },
-            &maps,
-            &providers,
-        )
-        .expect("budget exhaustion is a parse result");
+        assert_byte_budget_skips_remaining_sources([MAX_SOURCE_BYTES, 0, 0]);
+    }
 
-        let first_path = first.to_string_lossy().into_owned();
-        let gap = result
+    fn assert_byte_budget_skips_remaining_sources(sizes: [u64; 3]) {
+        let root = tempfile::tempdir().unwrap();
+        let entries = sizes
+            .into_iter()
+            .enumerate()
+            .map(|(index, size)| {
+                let path = root.path().join(format!("{index}.evtx"));
+                std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+                budget_test_source(&path)
+            })
+            .collect();
+        let manifest = EventLogSourceManifest {
+            entries,
+            coverage: Vec::new(),
+        };
+        let (maps, providers) = empty_state();
+        let result = parse_evtx_manifest(&manifest, &maps, &providers).unwrap();
+        let limits: Vec<_> = result
             .coverage_gaps
             .iter()
-            .find(|gap| gap.source == first_path.as_str() && gap.kind == EvtxCoverageGapKind::Limit)
-            .expect("byte budget gap after first source");
-        assert!(gap.reason.contains("byte budget"));
-        assert!(gap.reason.contains("later records/files"));
-        assert!(result
-            .error_messages
-            .iter()
-            .any(|message| message.contains("aggregate budget") && message.contains(&first_path)));
+            .filter(|gap| gap.kind == EvtxCoverageGapKind::Limit)
+            .collect();
+        assert_eq!(limits.len(), 2);
+        for (gap, source) in limits.iter().zip(&manifest.entries[1..]) {
+            assert_eq!(gap.source, source.path);
+            assert!(gap.reason.contains("byte budget"));
+            assert!(result.error_messages.contains(&format_coverage_gap(gap)));
+        }
+        assert!(!result.error_messages.iter().any(|message| {
+            message.starts_with(&manifest.entries[0].path) && message.contains("budget")
+        }));
+    }
 
-        std::fs::remove_file(first).expect("remove first source");
-        std::fs::remove_file(later).expect("remove later source");
+    #[test]
+    fn aggregate_record_budget_reports_each_skipped_source() {
+        let skipped = ["b.evtx", "c.evtx"].map(|path| budget_test_source(Path::new(path)));
+        let mut errors = 0;
+        let mut gaps = Vec::new();
+        let mut messages = Vec::new();
+        report_skipped_sources(
+            &skipped,
+            MAX_SOURCE_RECORDS,
+            0,
+            &mut errors,
+            &mut gaps,
+            &mut messages,
+        );
+        assert_eq!(errors, 2);
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(messages.len(), 2);
+        for ((gap, message), source) in gaps.iter().zip(&messages).zip(&skipped) {
+            assert_eq!(gap.source, source.path);
+            assert_eq!(gap.kind, EvtxCoverageGapKind::Limit);
+            assert!(gap.reason.contains("record budget"));
+            assert_eq!(message, &format_coverage_gap(gap));
+        }
     }
 
     #[test]
@@ -4018,7 +4026,7 @@ mod tests {
         assert!(manifest.entries.is_empty());
         assert!(manifest.coverage.iter().any(|coverage| matches!(
             coverage,
-            SourceCoverage::Missing { path, .. } if path == &pattern
+            SourceCoverage::UnmatchedWildcard { path, .. } if path == &pattern
         )));
         std::fs::remove_dir_all(root).expect("remove archive wildcard root");
     }
@@ -4599,7 +4607,7 @@ mod tests {
         assert_eq!(system.process_id, Some(4));
         assert_eq!(
             parse_timestamp_to_epoch_ms(system.time_created.as_deref().unwrap_or_default()),
-            1_786_276_800_000
+            Some(1_786_276_800_000)
         );
     }
     #[test]

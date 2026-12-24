@@ -125,6 +125,7 @@ function FindingRow({ finding }: { finding: DiagnosisFinding }) {
       {finding.evidence.length > 0 && (
         <Text size={200}>Evidence: {evidenceText(finding.evidence)}</Text>
       )}
+      <OmittedRows count={finding.evidenceOmitted} singular="evidence reference" />
       {finding.recommendedChecks.length > 0 && (
         <Text size={200}>Next: {finding.recommendedChecks.join("; ")}</Text>
       )}
@@ -260,10 +261,7 @@ export function EventDiagnosisPanel({ summary }: EventDiagnosisPanelProps) {
     summary.coverageGaps,
     summary.overview.coverageGapCount,
   );
-  const correlations = capSection(
-    summary.correlations,
-    summary.overview.correlationCount,
-  );
+  const correlations = summary.correlations.slice(0, DETAIL_RENDER_CAP);
   const events = capSection(
     summary.events.filter((event) => event.errorTokens.length > 0),
     summary.overview.errorTokenEventCount,
@@ -343,16 +341,15 @@ export function EventDiagnosisPanel({ summary }: EventDiagnosisPanelProps) {
           ))}
           <OmittedRows count={coverageGaps.omitted} singular="coverage gap" />
 
-          {correlations.items.length > 0 && (
+          {correlations.length > 0 && (
             <Text weight="semibold">Correlations</Text>
           )}
-          {correlations.items.map((edge, index) => (
+          {correlations.map((edge, index) => (
             <CorrelationRow
               key={`${edge.left}-${edge.right ?? "none"}-${index}`}
               edge={edge}
             />
           ))}
-          <OmittedRows count={correlations.omitted} singular="correlation" />
 
           {events.items.length > 0 && (
             <Text weight="semibold">Error-token event details</Text>

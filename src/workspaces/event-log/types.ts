@@ -4,7 +4,8 @@ export interface EvtxRecord {
   /** Lossless decimal EventRecordID emitted alongside the legacy numeric field. */
   eventRecordIdText?: string | null;
   timestamp: string;
-  timestampEpoch: number;
+  /** Null when the source cannot establish an absolute instant. Zero is a valid instant. */
+  timestampEpoch: number | null;
   provider: string;
   channel: string;
   eventId: number;
@@ -12,6 +13,8 @@ export interface EvtxRecord {
   computer: string;
   message: string;
   eventData: EvtxField[];
+  /** Native positional values, including empty slots; absent/null means unavailable. */
+  insertionStrings?: string[] | null;
   rawXml: string;
   sourceLabel: string;
   /** Distinguishes archived text records from Windows event records. */
@@ -54,6 +57,17 @@ export interface EvtxField {
   value: string;
 }
 
+/** Fields used by the shared visibility predicate and its searchable columns. */
+export type EvtxFilterRecord = Pick<
+  EvtxRecord,
+  "timestampEpoch" | "provider" | "channel" | "eventId" | "level" | "originKind"
+> &
+  Partial<Pick<
+    EvtxRecord,
+    "timestamp" | "eventRecordId" | "eventRecordIdText" | "computer" | "message" |
+    "task" | "opcode" | "processId" | "threadId" | "keywords" | "mapped" | "insertionStrings"
+  >> & { eventData?: readonly Pick<EvtxField, "value">[] };
+
 export type EvtxLevel = "Critical" | "Error" | "Warning" | "Information" | "Verbose";
 
 /**
@@ -82,8 +96,17 @@ export type EvtxCoverageGapKind =
   | "unsupported"
   | "accessDenied"
   | "missing"
+  | "unmatchedWildcard"
+  | "wildcardUnsupported"
+  | "wildcardAccessDenied"
   | "invalidPattern"
   | "limitReached"
+  | "tailDelivery"
+  | "tailReceiptMissing"
+  | "tailStart"
+  | "tailStop"
+  | "tailPollingFallback"
+  | "tailDiagnosticsCoalesced"
   | "empty"
   | "file"
   | "chunk"
@@ -105,6 +128,20 @@ export interface EvtxCoverageGap {
   source: string;
   kind: EvtxCoverageGapKind;
   reason: string;
+  /** Remote machine proved by the owning live request, only for that request's source. */
+  remoteMachine?: string;
+  /** Exact requested channel whose native scan could not read it. */
+  unreadChannel?: string;
+  /** Positive canonical decimal u128, present only on a coalesced tail diagnostic. */
+  coalescedCount?: string;
+  /** Watch lifetime, assigned by the frontend after checking ownership. */
+  tailWatchGeneration?: number;
+  /** Tail delivery sequence or first missing receipt. */
+  tailSequence?: number;
+  /** Last missing sequence, inclusive, on a multi-batch range. */
+  tailLastSequence?: number;
+  /** Records excluded when a batch arrived after the frontend retired the watch. */
+  tailExcludedRecords?: number;
   chunkId?: number;
   eventRecordId?: number;
   /** Exact decimal u64 identity when the JSON number is outside JavaScript's safe range. */
@@ -113,9 +150,10 @@ export interface EvtxCoverageGap {
   providerMessage?: ProviderMessageCoverage;
 }
 
-export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary";
+export type EvtxArchiveMemberKind = "evtx" | "text" | "registry" | "binary" | "directory";
 export type EvtxArchiveMemberOutcome =
   | "parsed"
+  | "inventoryOnly"
   | "unsupported"
   | "malformed"
   | "duplicate"
@@ -125,6 +163,7 @@ export interface EvtxArchiveMember {
   kind: EvtxArchiveMemberKind;
   sha256?: string;
   outcome: EvtxArchiveMemberOutcome;
+  omittedCount?: number;
 }
 export interface EvtxParseResult {
   records: EvtxRecord[];
@@ -154,6 +193,9 @@ export type EventLogSourceCoverage =
   | { kind: "accessDenied"; path: string; reason: string }
   | { kind: "missing"; path: string; reason: string }
   | { kind: "empty"; path: string; reason: string }
+  | { kind: "unmatchedWildcard"; path: string; reason: string }
+  | { kind: "wildcardUnsupported"; path: string; reason: string }
+  | { kind: "wildcardAccessDenied"; path: string; reason: string }
   | { kind: "invalidPattern"; path: string; reason: string }
   | { kind: "limitReached"; path: string; reason: string };
 
@@ -169,7 +211,7 @@ export interface EvtxTailStatus {
   mode: EvtxLiveMode;
   active: boolean;
   nextSequence: number;
-  coverageGaps: string[];
+  coverageGaps: EvtxCoverageGap[];
 }
 
 export interface EvtxTailBatch {
@@ -178,7 +220,7 @@ export interface EvtxTailBatch {
   sequence: number;
   mode: EvtxLiveMode;
   records: EvtxRecord[];
-  coverageGaps: string[];
+  coverageGaps: EvtxCoverageGap[];
 }
 
 export type EvtxClearResult =
@@ -211,17 +253,31 @@ export const EVTX_TIME_WINDOW_LABELS: Record<EvtxTimeWindow, string> = {
 };
 
 /**
+ * The time span of a query, mirroring `cmtraceopen_parser::event_query::TimeWindow`.
+ *
+ * Rust tags the enum with `kind` and camel-cases the variant names, so the wire shape is
+ * `{"kind":"last","milliseconds":n}` or `{"kind":"between","from":"...","to":"..."}`. `from` and
+ * `to` are ISO 8601 UTC strings such as `2026-08-09T00:00:00.000Z`, and both bounds are inclusive.
+ * A `null` or absent bound leaves that end of the range open, and a `between` with neither bound
+ * compiles to no time predicate at all, which reads the whole channel. Always send both when a
+ * bounded period is meant.
+ */
+export type EventQueryTimeWindow =
+  | { kind: "last"; milliseconds: number }
+  | { kind: "between"; from?: string | null; to?: string | null };
+
+/**
  * The subset of the backend's query filter this workspace currently sends.
  *
  * Deliberately not the whole contract. `cmtraceopen_parser::event_query::EventQueryFilter` also
- * carries `eventIds`, `eventIdMode`, `providerMode` and `keywords`, and its `TimeWindow` has a
- * `between` variant as well as `last`. The Rust struct is `#[serde(default)]`, so omitting them
- * deserializes to defaults and this works; what is absent is UI for them, not backend support.
+ * carries `eventIds`, `eventIdMode`, `providerMode` and `keywords`. The Rust struct is
+ * `#[serde(default)]`, so omitting them deserializes to defaults and this works; what is absent is
+ * UI for them, not backend support.
  *
  * Named as a subset so nobody reads a missing field here as a capability the backend lacks.
  */
 export interface EventQueryFilterSubset {
-  time?: { kind: "last"; milliseconds: number };
+  time?: EventQueryTimeWindow;
   levels?: number[];
   providers?: string[];
 }
@@ -304,6 +360,7 @@ export interface DiagnosisFinding {
   title: string;
   summary: string;
   evidence: DiagnosisEvidence[];
+  evidenceOmitted: number;
   coverageGaps: DiagnosisCoverageGap[];
   recommendedChecks: string[];
 }

@@ -28,6 +28,34 @@ use super::{parse_timestamp_to_epoch_ms, sanitize_control_chars};
 /// rather than as an event that did not name its source.
 const UNKNOWN: &str = "Unknown";
 
+pub(super) struct RecordHeader {
+    pub provider: String,
+    pub event_id: u32,
+    pub level: EvtxLevel,
+    pub timestamp: String,
+    pub timestamp_epoch: Option<i64>,
+}
+
+pub(super) fn take_record_header(system: &mut SystemFields) -> RecordHeader {
+    // The extracted name already gives the manifest provider precedence over the
+    // classic source name. Apply the same missing-field defaults to all live rows.
+    let provider = system
+        .provider
+        .take()
+        .unwrap_or_else(|| UNKNOWN.to_string());
+    let event_id = system.event_id.unwrap_or(0);
+    let level = EvtxLevel::from_level_value(system.level.unwrap_or(0));
+    let timestamp = system.time_created.take().unwrap_or_default();
+    let timestamp_epoch = parse_timestamp_to_epoch_ms(&timestamp);
+    RecordHeader {
+        provider,
+        event_id,
+        level,
+        timestamp,
+        timestamp_epoch,
+    }
+}
+
 /// Builds a record from one rendered event.
 ///
 /// Returns `None` when the XML will not parse. The caller counts those rather than pushing a record
@@ -67,34 +95,27 @@ pub fn parse_xml_to_record(
 /// and record construction.
 pub fn record_from_parts(
     parsed: &EventNode,
-    system: SystemFields,
+    mut system: SystemFields,
     event_fields: EventFields,
     xml: &str,
     channel: &str,
     maps: &MapRegistry,
     rendered_message: Option<&str>,
 ) -> EvtxRecord {
-    // `Provider` carries `Name` for a manifest provider and `EventSourceName` for a classic one.
-    // Some carry both, and then `Name` is the identity. `extract_system_fields` already encodes
-    // that; the live path used to search the raw text for `Name=`, which also matches the tail of
-    // `EventSourceName=`.
-    let provider = system.provider.unwrap_or_else(|| UNKNOWN.to_string());
-    let event_id = system.event_id.unwrap_or(0);
-    // Defaulted to the same value the file path uses, so one event cannot show two severities
-    // depending on how it was opened. `EvtxLevel` maps every unrecognised value to Information, so
-    // this is Information in practice; it is written as 0 to keep the two paths textually identical
-    // if that mapping ever gains a distinct "unspecified" variant.
-    let level = EvtxLevel::from_level_value(system.level.unwrap_or(0));
+    let RecordHeader {
+        provider,
+        event_id,
+        level,
+        timestamp,
+        timestamp_epoch,
+    } = take_record_header(&mut system);
     let computer = system.computer.unwrap_or_else(|| UNKNOWN.to_string());
-    let timestamp = system.time_created.unwrap_or_default();
-    let timestamp_epoch = parse_timestamp_to_epoch_ms(&timestamp);
     let event_record_id = system.event_record_id.unwrap_or(0);
 
-    // The live path renders its message with `EvtFormatMessage`, which does its own substitution
-    // inside the service, so the positional insertion list has no consumer here.
+    // Preserve positions independently of the display fields, which omit empty values.
     let EventFields {
         fields: mut event_data,
-        insertions: _,
+        insertions,
     } = event_fields;
     let identity = extract_event_identity(&event_data);
     // Derived conflict markers are useful in the detail surface, but they are not event data and
@@ -150,6 +171,7 @@ pub fn record_from_parts(
         computer,
         message,
         event_data,
+        insertion_strings: Some(insertions),
         raw_xml: xml.to_string(),
         source_label: "Live".to_string(),
         origin_kind: super::models::EvtxOriginKind::Event,
@@ -175,15 +197,7 @@ pub fn build_event_data_summary(fields: &[EvtxField]) -> String {
         .iter()
         .take(5)
         .map(|f| {
-            let val = if f.value.chars().count() > 80 {
-                // Sliced by character rather than by byte. A value whose 78th byte lands inside a
-                // multi-byte character panics on a byte slice, and event fields carry paths and
-                // user names that are routinely not ASCII.
-                let head: String = f.value.chars().take(77).collect();
-                format!("{head}...")
-            } else {
-                f.value.clone()
-            };
+            let val = cmtraceopen_parser::diagnosis::event_data_summary_value(&f.value);
             format!("{}: {val}", f.name)
         })
         .collect::<Vec<_>>()
@@ -228,6 +242,62 @@ mod tests {
     <Data Name='TargetUserName'>adam</Data>
   </EventData>
 </Event>"#;
+
+    #[test]
+    fn insertion_strings_preserve_empty_positions_on_the_wire() {
+        let record = record_for(
+            "<Event><EventData><Data>alpha</Data><Data></Data><Data>gamma</Data></EventData></Event>",
+            "Application",
+        );
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            wire["insertionStrings"],
+            serde_json::json!(["alpha", "", "gamma"])
+        );
+        assert_eq!(
+            record.event_data.len(),
+            2,
+            "display fields omit empty values"
+        );
+        let empty = record_for("<Event><System/></Event>", "Application");
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["insertionStrings"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn insertion_strings_availability_round_trips_and_rejects_malformed_values() {
+        let base = serde_json::to_value(record_for("<Event/>", "Application")).unwrap();
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!(["", "alpha", ""]),
+        ] {
+            let mut wire = base.clone();
+            wire["insertionStrings"] = value.clone();
+            let record: EvtxRecord = serde_json::from_value(wire).unwrap();
+            let encoded = serde_json::to_value(record).unwrap();
+            if value.is_null() {
+                assert!(encoded.get("insertionStrings").is_none());
+            } else {
+                assert_eq!(encoded["insertionStrings"], value);
+            }
+        }
+        let mut omitted = base.clone();
+        omitted.as_object_mut().unwrap().remove("insertionStrings");
+        let record: EvtxRecord = serde_json::from_value(omitted).unwrap();
+        assert!(record.insertion_strings.is_none());
+        for value in [
+            serde_json::json!(42),
+            serde_json::json!("alpha"),
+            serde_json::json!(["alpha", 3]),
+        ] {
+            let mut wire = base.clone();
+            wire["insertionStrings"] = value;
+            assert!(serde_json::from_value::<EvtxRecord>(wire).is_err());
+        }
+    }
 
     #[test]
     fn a_manifest_provider_is_read_from_name() {
@@ -284,6 +354,10 @@ mod tests {
 </Event>"#;
         let record = record_for(xml, "Application");
         assert!(!record.message.contains("IdentityConflict"));
+        assert_eq!(
+            record.insertion_strings,
+            Some(vec!["activity-a".into(), "activity-b".into()])
+        );
 
         assert_eq!(record.activity_id, None);
         assert_eq!(

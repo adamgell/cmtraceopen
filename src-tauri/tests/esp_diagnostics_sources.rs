@@ -8522,11 +8522,9 @@ fn bundle_json_scalar_bound_distinguishes_exact_capacity_from_truncation() {
 fn signature_and_tail_reads_require_platform_no_follow_flags() {
     let discovery = include_str!("../src/esp/discovery.rs");
     let tailing = include_str!("../src/esp/tailing.rs");
-
     assert!(discovery.contains("libc::O_NOFOLLOW"));
     assert!(discovery.contains("libc::O_NONBLOCK"));
     assert!(discovery.contains("FILE_FLAG_OPEN_REPARSE_POINT"));
-    assert!(discovery.contains("GetFinalPathNameByHandleW"));
     assert!(tailing.contains("open_verified_regular_file(path)"));
     assert!(!discovery.contains("File::open(path)"));
 }

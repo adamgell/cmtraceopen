@@ -115,6 +115,21 @@ test("verify accepts only packages for the expected version", (t) => {
   assert.match(result.stdout, /Verified 2 current-version bundle packages/);
 });
 
+test("verify excludes only Tauri's staged AppImage tools", (t) => {
+  const { bundleRoot, root } = createBundleWorkspace(t);
+  const tools = join(bundleRoot, "appimage", "tools");
+  for (const name of ["linuxdeploy-07333c6-x86_64.AppImage", "linuxdeploy-plugin-appimage.AppImage"]) {
+    writeFixture(join(tools, name));
+  }
+  assert.notEqual(run("verify", bundleRoot, root).status, 0);
+  writeFixture(join(bundleRoot, "appimage", "CMTrace Open_1.4.0_amd64.AppImage"));
+  const result = run("verify", bundleRoot, root);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Verified 1 current-version bundle packages/);
+  writeFixture(join(tools, "unexpected.AppImage"));
+  assert.notEqual(run("verify", bundleRoot, root).status, 0);
+});
+
 test("verify rejects stale versioned packages beside the current build", (t) => {
   const { bundleRoot, root } = createBundleWorkspace(t);
   writeFixture(join(bundleRoot, "msi", "CMTrace Open_1.4.0_x64_en-US.msi"));
