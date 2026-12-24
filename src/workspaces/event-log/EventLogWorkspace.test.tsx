@@ -1,9 +1,6 @@
-import { Profiler } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const LEVEL_BADGE_PRESENT_OFFSET = 9;
-const LEVEL_BADGE_ABSENT_OFFSET = 5;
 const virtualizerState = vi.hoisted(() => ({
   measured: [] as HTMLElement[],
   measuredSizes: new Map<number, number>(),
@@ -18,14 +15,9 @@ const virtualizerState = vi.hoisted(() => ({
   visibleCount: null as number | null,
   scrollToIndex: vi.fn(),
   recalculate: () => undefined,
-  measureElementSize: (element: HTMLElement) => {
-    const hasLevelBadge = element.querySelector("[data-evtx-level-badge]") !== null;
-    return element.getAttribute("role") === "row" &&
-      !element.hasAttribute("data-evtx-marker-key")
-      ? Number.parseFloat(element.style.height)
-      : Number.parseFloat(element.style.lineHeight) +
-          (hasLevelBadge ? LEVEL_BADGE_PRESENT_OFFSET : LEVEL_BADGE_ABSENT_OFFSET);
-  },
+  // Every row, record or group, carries its border-box height (spec D1), so a measured row is the
+  // height it declares.
+  measureElementSize: (element: HTMLElement) => Number.parseFloat(element.style.height),
   resizeItem: (index: number, size: number) => {
     virtualizerState.resizeItemCalls += 1;
     virtualizerState.resizedSizes.set(index, size);
@@ -84,12 +76,13 @@ function configureInvoke() {
   });
 }
 
-// Captured so a test can stream record batches the way the backend does.
-const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
+const stream = vi.hoisted(() => ({
+  complete: undefined as ((event: { payload: unknown }) => void) | undefined,
+}));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
-    listeners.set(name, handler);
-    return Promise.resolve(() => undefined);
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    if (name === "evtx-record-stream-complete") stream.complete = handler;
+    return () => undefined;
   }),
 }));
 vi.mock("@tanstack/react-virtual", () => ({
@@ -159,10 +152,10 @@ import {
   MIN_LOG_DETAILS_FONT_SIZE,
   MIN_LOG_LIST_FONT_SIZE,
 } from "../../lib/log-accessibility";
+import { useMarkerStore } from "../../stores/marker-store";
 import { useUiStore } from "../../stores/ui-store";
 import { deferred } from "../../test-utils/deferred";
-import { EVTX_LEVELS } from "./evtx-filter";
-import { sourceKeyOf, useEvtxStore } from "./evtx-store";
+import { useEvtxStore } from "./evtx-store";
 import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
 import { EventLogWorkspace } from "./EventLogWorkspace";
 import { ChannelPicker } from "./ChannelPicker";
@@ -171,6 +164,7 @@ import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { requireSelector } from "./evtx-test-dom";
 import { EvtxTimeline } from "./EvtxTimeline";
+import { evtxRowMinWidth } from "./EvtxTimelineRow";
 import { SourcePicker } from "./SourcePicker";
 import {
   MAX_EXPORT_CHUNK_BYTES,
@@ -257,28 +251,66 @@ describe("event-viewer shared font metrics", () => {
     cleanup();
   });
 
-  it("uses valid grid ownership for flat and grouped rows with interactive marker controls", () => {
+  it("keeps table swatches in channel pane order through filtering and excludes archived text", () => {
+    seedEventLog();
+    const service = "Fabrikam/Operational";
+    const text = "bundle.zip::logs/app.log";
+    const names = [service, text, RECORD.channel];
+    useEvtxStore.setState({
+      channels: names.map((name) => ({
+        name,
+        eventCount: 1,
+        sourceType: { file: { path: "sample.evtx" } },
+      })),
+      records: [
+        { ...RECORD, id: 2, channel: service },
+        { ...RECORD, id: 3, channel: text, sourceLabel: text, originKind: "log" },
+        RECORD,
+      ],
+      loadedChannels: new Set(names),
+      selectedChannels: new Set([service, text]),
+      selectedRecordId: null,
+      groupBy: [],
+    });
+    render(<><ChannelPicker /><EvtxTimeline /></>);
+    fireEvent.change(screen.getByPlaceholderText("Filter channels..."), {
+      target: { value: "Fabrikam" },
+    });
+    const checkbox = screen.getByRole("checkbox", { name: `Select ${service}` });
+    const paneColor = (checkbox.nextElementSibling as HTMLElement).style.backgroundColor;
+    expect(paneColor).not.toBe("");
+    const swatch = (channel: string) => screen
+      .getByRole("gridcell", { name: `Channel: ${channel}` })
+      .querySelector<HTMLElement>("[data-evtx-channel-swatch]");
+    expect(swatch(text)).toBeNull();
+    expect(swatch(service)?.style.backgroundColor).toBe(paneColor);
+  });
+
+  it("uses valid grid ownership for flat and grouped rows", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: ["level"] });
-    const columnCount = visibleColumns(defaultColumnConfig()).length + 1;
+    // One cell per column: the row carries no marker cell (spec 8.7).
+    const columnCount = visibleColumns(defaultColumnConfig()).length;
 
     const grouped = render(<EvtxTimeline />);
     const treegrid = grouped.getByRole("treegrid", {
       name: "Event log timeline - 1 records",
     });
-    expect(treegrid).toHaveAttribute("aria-rowcount", "2");
+    expect(treegrid).toHaveAttribute("aria-rowcount", "3");
     expect(treegrid).toHaveAttribute("aria-colcount", String(columnCount));
 
-    const [groupRow, recordRow] = grouped.getAllByRole("row");
+    const [headerRow, groupRow, recordRow] = within(treegrid).getAllByRole("row");
+    expect(headerRow).toHaveAttribute("aria-rowindex", "1");
+    expect(within(headerRow).getByRole("columnheader", { name: "Event Time" })).toBeVisible();
     const [groupCell] = within(groupRow).getAllByRole("gridcell");
     const recordCells = within(recordRow).getAllByRole("gridcell");
-    expect(groupRow).toHaveAttribute("aria-rowindex", "1");
+    expect(groupRow).toHaveAttribute("aria-rowindex", "2");
     expect(groupRow).toHaveAttribute("aria-level", "1");
     expect(groupRow).toHaveAttribute("aria-expanded", "true");
     expect(groupRow.firstElementChild).toBe(groupCell);
     expect(groupCell).toHaveAttribute("aria-colindex", "1");
     expect(groupCell).toHaveAttribute("aria-colspan", String(columnCount));
-    expect(recordRow).toHaveAttribute("aria-rowindex", "2");
+    expect(recordRow).toHaveAttribute("aria-rowindex", "3");
     expect(recordRow).toHaveAttribute("aria-level", "2");
     expect(recordRow).toHaveAttribute("aria-selected", "true");
     expect(recordCells).toHaveLength(columnCount);
@@ -286,14 +318,13 @@ describe("event-viewer shared font metrics", () => {
       expect(cell).toHaveAttribute("aria-colindex", String(index + 1));
     });
     expect(recordRow.firstElementChild).toBe(recordCells[0]);
-    expect(recordCells[0]).toContainElement(grouped.getByRole("button", { name: "Tag event" }));
-    expect(recordCells[0]).toContainElement(
-      grouped.getByRole("button", { name: "Bookmark event" }),
-    );
+    expect(recordCells[0]).toHaveAccessibleName(/^Level:/);
+    // Tagging and bookmarking are the `t` and `b` keys on the row and the Details pane's buttons.
+    expect(within(recordRow).queryAllByRole("button")).toHaveLength(0);
 
     fireEvent.click(groupRow);
     expect(groupRow).toHaveAttribute("aria-expanded", "false");
-    expect(treegrid).toHaveAttribute("aria-rowcount", "1");
+    expect(treegrid).toHaveAttribute("aria-rowcount", "2");
     grouped.unmount();
 
     useEvtxStore.setState({ groupBy: [], selectedRecordId: RECORD.id });
@@ -301,11 +332,13 @@ describe("event-viewer shared font metrics", () => {
     const grid = flat.getByRole("grid", {
       name: "Event log timeline - 1 records",
     });
-    const flatRow = flat.getByRole("row");
+    const [flatHeader, flatRow] = within(grid).getAllByRole("row");
     const flatCells = within(flatRow).getAllByRole("gridcell");
-    expect(grid).toHaveAttribute("aria-rowcount", "1");
+    expect(grid).toHaveAttribute("aria-rowcount", "2");
     expect(grid).toHaveAttribute("aria-colcount", String(columnCount));
-    expect(flatRow).toHaveAttribute("aria-rowindex", "1");
+    expect(flatHeader).toHaveAttribute("aria-rowindex", "1");
+    expect(within(flatHeader).getByRole("columnheader", { name: "Event Time" })).toBeVisible();
+    expect(flatRow).toHaveAttribute("aria-rowindex", "2");
     expect(flatRow).toHaveAttribute("aria-selected", "true");
     expect(flatRow).not.toHaveAttribute("aria-level");
     expect(flatCells).toHaveLength(columnCount);
@@ -332,6 +365,65 @@ describe("event-viewer shared font metrics", () => {
     expect(useEvtxStore.getState().selectedRecordId).toBe(next.id);
     expect(second).toHaveFocus();
     expect(new Set(virtualizerState.items.map((item) => item.key)).size).toBe(3);
+  });
+
+  it("keeps tagging and bookmarking reachable by key and from the Details pane, with no button on the row", () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: [] });
+    useMarkerStore.setState({ markersByFile: new Map() });
+
+    try {
+      const view = render(
+        <>
+          <EvtxTimeline />
+          <EvtxDetailPane />
+        </>
+      );
+      const row = recordGridRows(view.container)[0];
+      expect(within(row).queryAllByRole("button")).toHaveLength(0);
+      expect(row).not.toHaveAttribute("data-marker-category");
+
+      // The Details pane's button is the pointer route.
+      fireEvent.click(screen.getByRole("button", { name: "Tag event" }));
+      expect(screen.getByRole("button", { name: "Remove event tag" })).toHaveAttribute(
+        "aria-pressed",
+        "true"
+      );
+      // The row shows the marker in its left slot and in its description, with no button.
+      expect(row).toHaveAttribute("data-marker-category");
+      expect(row.style.borderLeft).toMatch(/^4px solid /);
+      expect(row).toHaveAttribute("aria-description", expect.stringContaining("Tagged"));
+
+      // The b key on the focused row is the keyboard route; it replaces the tag with a bookmark.
+      fireEvent.keyDown(row, { key: "b" });
+      expect(screen.getByRole("button", { name: "Remove bookmark" })).toHaveAttribute(
+        "aria-pressed",
+        "true"
+      );
+      expect(row).toHaveAttribute("data-marker-category", "bookmark");
+      fireEvent.keyDown(row, { key: "t" });
+      expect(screen.getByRole("button", { name: "Remove event tag" })).toBeInTheDocument();
+      expect(within(row).queryAllByRole("button")).toHaveLength(0);
+    } finally {
+      useMarkerStore.setState({ markersByFile: new Map() });
+    }
+  });
+
+  it("gives group header rows the record rows' minimum width, so the band spans every column", () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: ["level"] });
+    const minWidth = `${evtxRowMinWidth(
+      defaultColumnConfig(),
+      visibleColumns(defaultColumnConfig())
+    )}px`;
+
+    const view = render(<EvtxTimeline />);
+    const [groupRow, recordRow] = within(view.getByRole("rowgroup")).getAllByRole("row");
+    expect(groupRow).toHaveAttribute("aria-expanded");
+    expect(groupRow.style.minWidth).toBe(minWidth);
+    expect(recordRow.style.minWidth).toBe(minWidth);
+    expect(minWidth).toBe("772px");
+    view.unmount();
   });
 
   it("names channel-folder disclosure and selection controls", () => {
@@ -378,7 +470,7 @@ describe("event-viewer shared font metrics", () => {
     expect(providerDisclosure).toHaveAttribute("aria-expanded", "true");
   });
 
-  it("keeps row, virtualizer, pickers, filter, and detail metrics aligned at persisted limits", async () => {
+  it("keeps row, virtualizer, pickers, filter, and detail metrics aligned at persisted limits", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: ["level"] });
 
@@ -406,34 +498,28 @@ describe("event-viewer shared font metrics", () => {
     channel.unmount();
 
     const filter = render(<EvtxFilterBar nowEpoch={Date.now()} />);
-    // Spec 7.1: level toggles are f - 2, the other filter controls f - 1.
     expect(screen.getByRole("button", { name: "Toggle Critical events" }).style.fontSize).toBe(
-      `${Math.max(10, smallList.fontSize - 2)}px`
-    );
-    expect(screen.getByRole("textbox", { name: "Search events" }).style.fontSize).toBe(
       `${Math.max(11, smallList.fontSize - 1)}px`
     );
-    fireEvent.click(screen.getByRole("button", { name: /^More filters/ }));
-    const smallPopover = within(await screen.findByRole("dialog", { name: "More filters" }));
-    expect(smallPopover.getByPlaceholderText("Event IDs (comma sep.)").style.fontSize).toBe(
+    expect(screen.getByPlaceholderText("Event IDs (comma sep.)").style.fontSize).toBe(
       `${Math.max(11, smallList.fontSize - 1)}px`
     );
-    expect(smallPopover.getAllByRole("combobox")[0].style.fontSize).toBe(
+    expect(screen.getAllByRole("combobox")[0].style.fontSize).toBe(
       `${Math.max(11, smallList.fontSize - 1)}px`
     );
     filter.unmount();
     const timeline = render(<EvtxTimeline />);
-    const [groupRow, recordRow] = screen.getAllByRole("row");
+    const [groupRow, recordRow] = within(timeline.getByRole("rowgroup")).getAllByRole("row");
     expect(recordRow.style.fontSize).toBe(`${smallList.fontSize}px`);
     expect(recordRow.style.lineHeight).toBe(`${smallList.rowLineHeight}px`);
     expect(virtualizerState.measured).toContain(recordRow);
     expect(virtualizerState.items[1]).toMatchObject({
       index: 1,
-      size: smallList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET,
+      size: smallList.rowHeight,
       start: smallList.rowHeight,
     });
     expect(virtualizerState.totalSize).toBe(
-      smallList.rowHeight + smallList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET
+      smallList.rowHeight * 2
     );
     expect(groupRow.style.boxSizing).toBe("border-box");
     expect(groupRow.style.height).toBe(`${smallList.rowHeight}px`);
@@ -475,17 +561,12 @@ describe("event-viewer shared font metrics", () => {
 
     const filterLarge = render(<EvtxFilterBar nowEpoch={Date.now()} />);
     expect(screen.getByRole("button", { name: "Toggle Critical events" }).style.fontSize).toBe(
-      `${Math.max(10, largeList.fontSize - 2)}px`
-    );
-    expect(screen.getByRole("textbox", { name: "Search events" }).style.fontSize).toBe(
       `${Math.max(11, largeList.fontSize - 1)}px`
     );
-    fireEvent.click(screen.getByRole("button", { name: /^More filters/ }));
-    const largePopover = within(await screen.findByRole("dialog", { name: "More filters" }));
-    expect(largePopover.getByPlaceholderText("Event IDs (comma sep.)").style.fontSize).toBe(
+    expect(screen.getByPlaceholderText("Event IDs (comma sep.)").style.fontSize).toBe(
       `${Math.max(11, largeList.fontSize - 1)}px`
     );
-    expect(largePopover.getAllByRole("combobox")[0].style.fontSize).toBe(
+    expect(screen.getAllByRole("combobox")[0].style.fontSize).toBe(
       `${Math.max(11, largeList.fontSize - 1)}px`
     );
     filterLarge.unmount();
@@ -495,17 +576,16 @@ describe("event-viewer shared font metrics", () => {
     virtualizerState.measured.length = 0;
     virtualizerState.items.length = 0;
     const timelineLarge = render(<EvtxTimeline />);
-    const [, recordRowLarge] = screen.getAllByRole("row");
+    const [groupRowLarge, recordRowLarge] = within(timelineLarge.getByRole("rowgroup")).getAllByRole("row");
     expect(recordRowLarge.style.lineHeight).toBe(`${largeList.rowLineHeight}px`);
     expect(virtualizerState.measured).toContain(recordRowLarge);
     expect(virtualizerState.items[1]).toMatchObject({
       index: 1,
-      size: largeList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET,
+      size: largeList.rowHeight,
       start: largeList.rowHeight,
     });
-    const groupRowLarge = screen.getAllByRole("row")[0];
     expect(virtualizerState.totalSize).toBe(
-      largeList.rowHeight + largeList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET
+      largeList.rowHeight * 2
     );
     groupRowLarge.focus();
     fireEvent.keyDown(groupRowLarge, { key: "ArrowDown" });
@@ -552,7 +632,7 @@ describe("event-viewer shared font metrics", () => {
     const initialMeasureCalls = virtualizerState.measureCalls;
     const smallList = getLogListMetrics(MIN_LOG_LIST_FONT_SIZE);
     expect(virtualizerState.initialItems[1].size).toBe(
-      smallList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET
+      smallList.rowHeight
     );
 
     expect(channelInput.style.fontSize).toBe(`${MIN_LOG_LIST_FONT_SIZE}px`);
@@ -573,17 +653,17 @@ describe("event-viewer shared font metrics", () => {
     expect(channelInput.style.fontSize).toBe(`${MAX_LOG_LIST_FONT_SIZE}px`);
     expect(channelRow.style.height).toBe(`${largeList.rowHeight}px`);
     expect(filter.getByRole("button", { name: "Toggle Critical events" })).toBe(filterButton);
-    expect(filterButton.style.fontSize).toBe(`${MAX_LOG_LIST_FONT_SIZE - 2}px`);
+    expect(filterButton.style.fontSize).toBe(`${MAX_LOG_LIST_FONT_SIZE - 1}px`);
     expect(recordGridRows(timeline.container)[0]).toBe(recordRow);
     expect(recordRow.style.fontSize).toBe(`${MAX_LOG_LIST_FONT_SIZE}px`);
     expect(recordRow.style.lineHeight).toBe(`${largeList.rowLineHeight}px`);
     expect(virtualizerState.resizedSizes.get(0)).toBe(largeList.rowHeight);
     expect(virtualizerState.resizedSizes.get(1)).toBe(
-      largeList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET
+      largeList.rowHeight
     );
     expect(virtualizerState.items[1].start).toBe(largeList.rowHeight);
     expect(virtualizerState.totalSize).toBe(
-      largeList.rowHeight + largeList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET
+      largeList.rowHeight * 2
     );
   });
   it("updates connected rows while estimating offscreen rows after a font change", () => {
@@ -612,14 +692,81 @@ describe("event-viewer shared font metrics", () => {
     expect(virtualizerState.resizedSizes.get(0)).toBe(largeList.rowHeight);
 
     expect(virtualizerState.resizedSizes.get(1)).toBe(
-      largeList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET
+      largeList.rowHeight
     );
     expect(virtualizerState.resizedSizes.has(2)).toBe(false);
     expect(virtualizerState.items).toHaveLength(2);
     expect(virtualizerState.totalSize).toBe(
-      largeList.rowHeight +
-        (largeList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET) * 2,
+      largeList.rowHeight * 3,
     );
+  });
+  it("retains the column header when no loaded records match", async () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: [], sortField: "time", sortDirection: "desc" });
+
+    const timeline = render(<EvtxTimeline />);
+    expect(within(timeline.getByRole("grid")).getAllByRole("row")).toHaveLength(2);
+
+    await act(async () => {
+      useEvtxStore.setState({ filterSearch: "no such event in the seeded log" });
+    });
+
+    expect(timeline.getByText("No records match the current filters.")).toBeVisible();
+    const grid = timeline.getByRole("grid");
+    expect(grid).toHaveAttribute("aria-rowcount", "1");
+    const header = within(grid).getByRole("row");
+    expect(header).toHaveAttribute("aria-rowindex", "1");
+    expect(within(header).getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+  });
+
+  it("mounts the column header as the first grid row, sized from the same metrics", () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: [], sortField: "time", sortDirection: "desc" });
+    setListFontSize(MIN_LOG_LIST_FONT_SIZE);
+
+    const timeline = render(<EvtxTimeline />);
+    const grid = timeline.getByRole("grid");
+    const [header] = within(grid).getAllByRole("row");
+    const timeHeader = within(header).getByRole("columnheader", { name: "Event Time" });
+    expect(header).toHaveAttribute("aria-rowindex", "1");
+    expect(grid).toHaveAttribute("aria-rowcount", "2");
+    expect(within(grid).getAllByRole("row")).toHaveLength(2);
+    expect(timeHeader).toHaveAttribute("aria-sort", "descending");
+    expect(header.style.height).toBe(
+      `${getLogListMetrics(MIN_LOG_LIST_FONT_SIZE).headerLineHeight + 2}px`
+    );
+
+    setListFontSize(MAX_LOG_LIST_FONT_SIZE);
+    expect(header.style.height).toBe(
+      `${getLogListMetrics(MAX_LOG_LIST_FONT_SIZE).headerLineHeight + 2}px`
+    );
+
+    act(() => {
+      useEvtxStore.setState({ sortDirection: "asc" });
+    });
+    expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
+    timeline.unmount();
+  });
+  it("keeps the header over its columns when the grid scrolls sideways", () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: [] });
+
+    const timeline = render(<EvtxTimeline />);
+    const header = timeline.container.querySelector<HTMLElement>("[data-evtx-table-header]")!;
+    const scroller = timeline.getByRole("rowgroup");
+    expect(header.style.getPropertyValue("--evtx-header-offset")).toBe("");
+
+    scroller.scrollLeft = 120;
+    fireEvent.scroll(scroller);
+    expect(header.style.getPropertyValue("--evtx-header-offset")).toBe("-120px");
+
+    scroller.scrollLeft = 0;
+    fireEvent.scroll(scroller);
+    expect(header.style.getPropertyValue("--evtx-header-offset")).toBe("0px");
+    timeline.unmount();
   });
   it("keeps a 100,000-record view addressable with a bounded DOM window", () => {
     seedEventLog();
@@ -652,10 +799,11 @@ describe("event-viewer shared font metrics", () => {
     });
     const rows = recordGridRows(timeline.container);
 
-    expect(grid).toHaveAttribute("aria-rowcount", "100000");
+    expect(grid).toHaveAttribute("aria-rowcount", "100001");
     expect(rows).toHaveLength(20);
     expect(virtualizerState.items).toHaveLength(20);
     expect(rows[0]).toHaveAttribute("data-index", "0");
+    expect(rows[0]).toHaveAttribute("aria-rowindex", "2");
 
     fireEvent.keyDown(rows[0], { key: "End" });
 
@@ -688,7 +836,7 @@ describe("event-viewer shared font metrics", () => {
     setListFontSize(MAX_LOG_LIST_FONT_SIZE);
     const largeList = getLogListMetrics(MAX_LOG_LIST_FONT_SIZE);
     expect(virtualizerState.resizedSizes.get(1)).toBe(
-      largeList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET
+      largeList.rowHeight
     );
     expect(virtualizerState.resizedSizes.get(0)).toBe(largeList.rowHeight);
     timeline.unmount();
@@ -703,7 +851,7 @@ describe("event-viewer shared font metrics", () => {
     setListFontSize(MIN_LOG_LIST_FONT_SIZE);
 
     const timeline = render(<EvtxTimeline />);
-    expect(timeline.getAllByRole("row")).toHaveLength(2);
+    expect(within(timeline.getByRole("rowgroup")).getAllByRole("row")).toHaveLength(2);
     expect(virtualizerState.measuredSizes.has(1)).toBe(true);
     const initialCacheResetCalls = virtualizerState.cacheResetCalls;
 
@@ -716,7 +864,7 @@ describe("event-viewer shared font metrics", () => {
     expect(virtualizerState.resizedSizes.has(1)).toBe(false);
     expect(virtualizerState.items).toHaveLength(1);
     expect(virtualizerState.totalSize).toBe(
-      (largeList.rowLineHeight + LEVEL_BADGE_PRESENT_OFFSET) * 2
+      largeList.rowHeight * 2
     );
     timeline.unmount();
   });
@@ -733,7 +881,7 @@ describe("event-viewer shared font metrics", () => {
     setListFontSize(MIN_LOG_LIST_FONT_SIZE);
 
     const timeline = render(<EvtxTimeline />);
-    const row = timeline.getByRole("row");
+    const row = within(timeline.getByRole("rowgroup")).getByRole("row");
     Object.defineProperty(row, "getBoundingClientRect", {
       configurable: true,
       value: () => ({ height: 5 }),
@@ -744,7 +892,7 @@ describe("event-viewer shared font metrics", () => {
     expect(virtualizerState.resizedSizes.get(0)).toBe(5);
     expect(virtualizerState.totalSize).toBe(5);
   });
-  it("uses the smaller record cache when the level column is hidden", () => {
+  it("sizes a record row from the metrics whether or not the level column is shown", () => {
     seedEventLog();
     useEvtxStore.setState((state) => ({
       columnConfig: {
@@ -758,7 +906,7 @@ describe("event-viewer shared font metrics", () => {
     const timeline = render(<EvtxTimeline />);
     expect(recordGridRows(timeline.container)).toHaveLength(1);
     expect(virtualizerState.initialItems[1].size).toBe(
-      getLogListMetrics(MIN_LOG_LIST_FONT_SIZE).rowLineHeight + LEVEL_BADGE_ABSENT_OFFSET
+      getLogListMetrics(MIN_LOG_LIST_FONT_SIZE).rowHeight
     );
 
     setListFontSize(MAX_LOG_LIST_FONT_SIZE);
@@ -766,10 +914,10 @@ describe("event-viewer shared font metrics", () => {
 
     expect(virtualizerState.resizedSizes.get(0)).toBe(largeList.rowHeight);
     expect(virtualizerState.resizedSizes.get(1)).toBe(
-      largeList.rowLineHeight + LEVEL_BADGE_ABSENT_OFFSET
+      largeList.rowHeight
     );
     expect(virtualizerState.totalSize).toBe(
-      largeList.rowHeight + largeList.rowLineHeight + LEVEL_BADGE_ABSENT_OFFSET
+      largeList.rowHeight * 2
     );
   });
 });
@@ -805,8 +953,6 @@ function seedFixtureEvents() {
       },
     ],
     sourceMode: "live",
-    // A live source whose first load has completed (the store records this as a load ends).
-    completedSourceKey: sourceKeyOf({ sourceMode: "live", remoteMachine: null, sourcePaths: [] }),
     isLoading: false,
     loadError: null,
     coverageGaps: [],
@@ -816,7 +962,13 @@ function seedFixtureEvents() {
       "Microsoft-Windows-AAD/Operational",
     ]),
     loadedChannels: new Set(["Application"]),
-    filterLevels: new Set(EVTX_LEVELS),
+    filterLevels: new Set([
+      "Critical",
+      "Error",
+      "Warning",
+      "Information",
+      "Verbose",
+    ]),
     filterEventIds: "",
     filterSearch: "",
     timeWindow: "all",
@@ -945,8 +1097,8 @@ describe("EventLogWorkspace fixtures", () => {
     expect(select).not.toBeInTheDocument();
     const duringRefresh = clearAlerts().length;
     const query = invoke.mock.calls.find(([name]) => name === "evtx_query_channels");
-    const complete = listeners.get("evtx-record-stream-complete");
-    if (!query || !complete) throw new Error("Missing live query or stream listener");
+    if (!query || !stream.complete) throw new Error("Missing live query or stream listener");
+    const complete = stream.complete;
     await act(async () => {
       complete({ payload: { requestId: query[1].requestId, channel: channel.name, sequenceCount: 0, totalRecords: 0 } });
       refresh.resolve({ records: [], channels: [channel], totalRecords: 0, parseErrors: 0, errorMessages: [] });
@@ -1037,7 +1189,7 @@ describe("EventLogWorkspace fixtures", () => {
     expect(invoke).toHaveBeenCalledWith("evtx_cancel_channel_query", { requestId });
     expect(useEvtxStore.getState().isLoading).toBe(true);
 
-    const complete = listeners.get("evtx-record-stream-complete");
+    const complete = stream.complete;
     if (!complete) throw new Error("Missing live query completion listener");
     await act(async () => {
       complete({
@@ -1282,7 +1434,7 @@ describe("EventLogWorkspace fixtures", () => {
   ] as const)(
     "keeps the relative time snapshot when %s changes",
     async (presentation) => {
-      const complete = listeners.get("evtx-record-stream-complete");
+      const complete = stream.complete;
       if (!complete) throw new Error("Missing event stream completion listener");
       vi.useFakeTimers();
       const snapshotTime = Date.parse("2026-08-18T13:00:00.000Z");
@@ -1308,9 +1460,6 @@ describe("EventLogWorkspace fixtures", () => {
         expect(recordGridRows(document.body)).toHaveLength(1);
 
         vi.setSystemTime(laterTime);
-        if (presentation === "display time zone" || presentation === "quick filter") {
-          fireEvent.click(screen.getByRole("button", { name: /^More filters/ }));
-        }
         switch (presentation) {
           case "column order":
             act(() => useEvtxStore.getState().moveColumnBy("level", 1));
@@ -1394,367 +1543,7 @@ describe("EventLogWorkspace fixtures", () => {
     expect(errorToggle).toHaveAttribute("aria-pressed", "false");
   });
 
-  // A live re-query empties the records (refreshLoadedChannels). The full-screen spinner belongs to
-  // a source's first load only: every later refresh keeps the view bar, the filter row, the chip
-  // row, the channel pane and the rail mounted, so the toggle that was just pressed keeps its focus
-  // and an open popover stays open.
-  describe("a live re-query", () => {
-    const pendingQuery = () =>
-      invoke.mockImplementation(async (command: string) => {
-        if (command === "evtx_query_channels") return new Promise(() => undefined);
-        if (command === "load_markers") return null;
-        return undefined;
-      });
-
-    it("keeps the filter row mounted, and focus on the pressed toggle", async () => {
-      pendingQuery();
-      seedFixtureEvents();
-      render(<EventLogWorkspace />);
-      // Toggling Information changes what the service is asked for, so this one re-queries.
-      const information = screen.getByRole("button", { name: "Toggle Information events" });
-      information.focus();
-      expect(information).toHaveFocus();
-
-      fireEvent.click(information);
-
-      await waitFor(() =>
-        expect(invoke).toHaveBeenCalledWith("evtx_query_channels", expect.anything()),
-      );
-      expect(useEvtxStore.getState().isLoading).toBe(true);
-      expect(useEvtxStore.getState().records).toEqual([]);
-      expect(screen.queryByText("Loading event logs...")).toBeNull();
-      expect(screen.getByRole("button", { name: "Toggle Information events" })).toBe(information);
-      expect(information).toHaveFocus();
-      expect(screen.getByRole("group", { name: "Level" })).toHaveAttribute("aria-busy", "true");
-      expect(document.querySelector("[data-evtx-region='view-bar']")).not.toBeNull();
-      expect(document.querySelector("[data-evtx-region='channels']")).not.toBeNull();
-    });
-
-    it("shows the row's busy state once the first batch streams in", async () => {
-      pendingQuery();
-      seedFixtureEvents();
-      render(<EventLogWorkspace />);
-      fireEvent.click(screen.getByRole("button", { name: "Toggle Information events" }));
-      await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(true));
-
-      // A batch lands while the query is still running.
-      act(() => useEvtxStore.setState({ records: [fixtureRecord()] }));
-
-      expect(screen.getByRole("group", { name: "Level" })).toHaveAttribute("aria-busy", "true");
-      expect(screen.getByRole("progressbar", { name: "Reloading events" })).toBeInTheDocument();
-      // Counts are unknown, not the batch's partial totals.
-      expect(screen.getByRole("button", { name: "Toggle Error events" })).toHaveAccessibleDescription(
-        /count not available/i,
-      );
-      expect(document.querySelector("[data-evtx-filter-count]")).toBeNull();
-    });
-
-    it("does not re-query for a toggle that leaves the server filter alone", async () => {
-      pendingQuery();
-      seedFixtureEvents();
-      render(<EventLogWorkspace />);
-      const verbose = screen.getByRole("button", { name: "Toggle Verbose events" });
-      verbose.focus();
-      fireEvent.click(verbose);
-      await act(async () => {
-        await Promise.resolve();
-      });
-      expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
-      expect(useEvtxStore.getState().isLoading).toBe(false);
-      expect(verbose).toHaveAttribute("aria-pressed", "false");
-      expect(verbose).toHaveFocus();
-    });
-
-    it("keeps More filters open while Event IDs are typed, and sends one query when they are committed", async () => {
-      pendingQuery();
-      seedFixtureEvents();
-      render(<EventLogWorkspace />);
-      fireEvent.click(screen.getByRole("button", { name: /^More filters/ }));
-      const dialog = await screen.findByRole("dialog", { name: "More filters" });
-      const eventIds = within(dialog).getByRole("textbox", { name: "Event IDs" });
-      eventIds.focus();
-
-      for (const typed of ["4", "46", "462", "4624"]) {
-        fireEvent.change(eventIds, { target: { value: typed } });
-      }
-      await act(async () => {
-        await Promise.resolve();
-      });
-      // Nothing is sent per keystroke.
-      expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
-      expect(useEvtxStore.getState().filterEventIds).toBe("");
-
-      fireEvent.keyDown(eventIds, { key: "Enter" });
-      await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(true));
-
-      const calls = invoke.mock.calls.filter(([name]) => name === "evtx_query_channels");
-      expect(calls).toHaveLength(1);
-      expect(calls[0][1].filter.eventIds).toEqual([{ kind: "single", id: 4624 }]);
-      expect(useEvtxStore.getState().filterEventIds).toBe("4624");
-      // The popover and the field survived the re-query.
-      expect(screen.getByRole("dialog", { name: "More filters" })).toBeInTheDocument();
-      expect(screen.getByRole("textbox", { name: "Event IDs" })).toBe(eventIds);
-      expect(eventIds).toHaveFocus();
-    });
-
-    function renderWithSpinnerProbe() {
-      let watched: HTMLElement | null = null;
-      let seen = false;
-      const { container } = render(
-        <Profiler id="event-log-workspace" onRender={() => {
-          if (watched?.textContent?.includes("Loading event logs...")) seen = true;
-        }}>
-          <EventLogWorkspace />
-        </Profiler>,
-      );
-      return {
-        start: () => {
-          seen = false;
-          watched = container;
-        },
-        finish: () => {
-          watched = null;
-          return seen;
-        },
-      };
-    }
-
-    it("detects a spinner committed and removed before the next microtask", async () => {
-      const probe = renderWithSpinnerProbe();
-      probe.start();
-      act(() => useEvtxStore.setState({
-        sourceMode: "live", records: [], isLoading: true,
-        channels: [{ name: "Application", eventCount: 0, sourceType: "live" }],
-      }));
-      expect(screen.getByText("Loading event logs...")).toBeVisible();
-      act(() => useEvtxStore.setState({ isLoading: false }));
-      expect(screen.queryByText("Loading event logs...")).toBeNull();
-      await Promise.resolve();
-      expect(probe.finish()).toBe(true);
-    });
-
-    it("never brings the full-screen spinner back when a change made during the first live load is replayed", async () => {
-      // A real first load: Application streams in and finishes while System is still reading, the
-      // operator widens the window from the enabled Time window, and the load then ends. The replay
-      // starts in the same tick the load ends, and the rows must stay mounted through it.
-      const release = deferred<void>();
-      let released = false;
-      const streamed = (args: { requestId: string; channels: string[] }) => {
-        const channel = args.channels[0];
-        listeners.get("evtx-record-batch")?.({
-          payload: {
-            requestId: args.requestId,
-            channel,
-            sequence: 0,
-            records: [{ ...RECORD, id: 1, eventRecordId: 1, channel }],
-          },
-        });
-        listeners.get("evtx-record-stream-complete")?.({
-          payload: { requestId: args.requestId, channel, sequenceCount: 1, totalRecords: 1 },
-        });
-        return {
-          records: [],
-          channels: [{ name: channel, eventCount: 1, sourceType: "live" as const }],
-          totalRecords: 1,
-          parseErrors: 0,
-          errorMessages: [],
-        };
-      };
-      invoke.mockImplementation(async (command: string, args: { requestId: string; channels: string[] }) => {
-        if (command === "load_markers") return null;
-        if (command === "evtx_enumerate_channels") {
-          return ["Application", "System"].map((name) => ({
-            name,
-            eventCount: 1,
-            sourceType: "live" as const,
-            enabledState: "enabled" as const,
-          }));
-        }
-        if (command !== "evtx_query_channels") return undefined;
-        const reply = streamed(args);
-        if (args.channels[0] === "System" && !released) await release.promise;
-        return reply;
-      });
-
-      const probe = renderWithSpinnerProbe();
-      act(() => {
-        void useEvtxStore.getState().enumerateChannels();
-      });
-      // Application's records have landed, so the rows are mounted while System is still reading.
-      const group = await screen.findByRole("group", { name: "Level" });
-      expect(useEvtxStore.getState().isLoading).toBe(true);
-
-      probe.start();
-
-      fireEvent.click(screen.getByRole("combobox", { name: "Time window" }));
-      fireEvent.click(await screen.findByRole("option", { name: "Last 7 days" }));
-      expect(useEvtxStore.getState().timeWindow).toBe("7d");
-
-      released = true;
-      release.resolve();
-      await waitFor(() =>
-        expect(invoke.mock.calls.filter(([name]) => name === "evtx_query_channels")).toHaveLength(4),
-      );
-      await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
-      expect(probe.finish()).toBe(false);
-      expect(screen.getByRole("group", { name: "Level" })).toBe(group);
-    });
-
-    it("still shows the full-screen spinner on a source's first load", () => {
-      useEvtxStore.setState({
-        sourceMode: "live",
-        records: [],
-        channels: [{ name: "Application", eventCount: 0, sourceType: "live" }],
-        isLoading: true,
-      });
-      render(<EventLogWorkspace />);
-      expect(screen.getByText("Loading event logs...")).toBeInTheDocument();
-      expect(screen.queryByRole("group", { name: "Level" })).toBeNull();
-    });
-
-    it("keeps the rows mounted for a refetch after a first load that found nothing", async () => {
-      pendingQuery();
-      useEvtxStore.setState({
-        sourceMode: "live",
-        records: [],
-        channels: [{ name: "Application", eventCount: 0, sourceType: "live" }],
-        selectedChannels: new Set(["Application"]),
-        loadedChannels: new Set<string>(),
-        isLoading: true,
-      });
-      render(<EventLogWorkspace />);
-      expect(screen.getByText("Loading event logs...")).toBeInTheDocument();
-
-      // The first load completes: the channel is loaded and holds nothing in the window.
-      act(() => useEvtxStore.setState({ isLoading: false, loadedChannels: new Set(["Application"]) }));
-      const information = screen.getByRole("button", { name: "Toggle Information events" });
-      information.focus();
-
-      // The operator corrects the filter that found nothing: the refetch must not swap the view out.
-      fireEvent.click(information);
-      await waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(true));
-      expect(screen.queryByText("Loading event logs...")).toBeNull();
-      expect(screen.getByRole("button", { name: "Toggle Information events" })).toBe(information);
-      expect(information).toHaveFocus();
-    });
-
-    it("shows the first-load spinner when the source changes in one batch with isLoading", () => {
-      seedFixtureEvents();
-      render(<EventLogWorkspace />);
-      expect(screen.getByRole("group", { name: "Level" })).toBeInTheDocument();
-
-      // What a file parse does to the store at its start: no source and loading, in one set().
-      act(() =>
-        useEvtxStore.setState({
-          sourceMode: null,
-          records: [],
-          channels: [],
-          loadedChannels: new Set<string>(),
-          isLoading: true,
-        }),
-      );
-      expect(screen.getByText("Loading event logs...")).toBeInTheDocument();
-      expect(screen.queryByRole("group", { name: "Level" })).toBeNull();
-    });
-
-    it("goes through the transition the store really makes for a machine change: no source, then a first load", () => {
-      seedFixtureEvents();
-      render(<EventLogWorkspace />);
-      expect(screen.getByRole("group", { name: "Level" })).toBeInTheDocument();
-
-      // enumerateRemoteChannels first clears the source (nothing loading), then enumerateChannels
-      // starts the remote load. Two store updates, not one.
-      act(() =>
-        useEvtxStore.setState({
-          remoteMachine: null,
-          channels: [],
-          records: [],
-          sourceMode: null,
-          selectedChannels: new Set<string>(),
-          loadedChannels: new Set<string>(),
-          isLoading: false,
-        }),
-      );
-      expect(screen.queryByRole("group", { name: "Level" })).toBeNull();
-      expect(screen.queryByText("Loading event logs...")).toBeNull();
-
-      act(() =>
-        useEvtxStore.setState({
-          remoteMachine: "SRV01",
-          sourceMode: "live",
-          channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
-          isLoading: true,
-        }),
-      );
-      expect(screen.getByText("Loading event logs...")).toBeInTheDocument();
-      expect(screen.queryByRole("group", { name: "Level" })).toBeNull();
-
-      act(() => useEvtxStore.setState({ isLoading: false, loadedChannels: new Set(["Application"]) }));
-      expect(screen.getByRole("group", { name: "Level" })).toBeInTheDocument();
-    });
-
-    it("pins the source key: a machine change in one batch with isLoading is a new source", () => {
-      seedFixtureEvents();
-      render(<EventLogWorkspace />);
-      expect(screen.getByRole("group", { name: "Level" })).toBeInTheDocument();
-
-      act(() =>
-        useEvtxStore.setState({
-          remoteMachine: "SRV01",
-          records: [],
-          loadedChannels: new Set<string>(),
-          isLoading: true,
-        }),
-      );
-      expect(screen.getByText("Loading event logs...")).toBeInTheDocument();
-
-      act(() => useEvtxStore.setState({ isLoading: false, loadedChannels: new Set(["Application"]) }));
-      expect(screen.getByRole("group", { name: "Level" })).toBeInTheDocument();
-      // And the next refetch for this machine keeps it mounted.
-      act(() => useEvtxStore.setState({ isLoading: true, records: [], loadedChannels: new Set<string>() }));
-      expect(screen.queryByText("Loading event logs...")).toBeNull();
-      expect(screen.getByRole("group", { name: "Level" })).toHaveAttribute("aria-busy", "true");
-    });
-
-    it("goes back to the first-load spinner once the source is reset", async () => {
-      seedFixtureEvents();
-      render(<EventLogWorkspace />);
-      expect(screen.getByRole("group", { name: "Level" })).toBeInTheDocument();
-
-      act(() => useEvtxStore.getState().reset());
-      act(() =>
-        useEvtxStore.setState({
-          sourceMode: "live",
-          channels: [{ name: "Application", eventCount: 0, sourceType: "live" }],
-          isLoading: true,
-        }),
-      );
-
-      expect(screen.getByText("Loading event logs...")).toBeInTheDocument();
-      expect(screen.queryByRole("group", { name: "Level" })).toBeNull();
-    });
-  });
-
-  it("mounts the chip row under the filter row with the workspace's visible and loaded counts", () => {
-    seedFixtureEvents();
-    useEvtxStore.setState({ filterSearch: "no event says this" });
-    render(<EventLogWorkspace />);
-
-    const filterRow = document.querySelector("[data-evtx-region='filter-row']");
-    const chipRow = document.querySelector("[data-evtx-region='chip-row']");
-    if (!filterRow) throw new Error("Missing filter-row region");
-    if (!chipRow) throw new Error("Missing chip-row region");
-    expect(screen.getByRole("button", { name: "Remove Search: no event says this" })).toBeInTheDocument();
-    // Directly after the filter row, above the body.
-    expect(filterRow.nextElementSibling).toBe(chipRow);
-    // The search removes the only loaded event from view: 0 shown of 1 loaded, not a bare 0.
-    expect(chipRow.querySelector("[data-evtx-filter-count]")?.textContent).toBe("Showing 0 of 1");
-
-    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
-    expect(document.querySelector("[data-evtx-region='chip-row']")).toBeNull();
-  });
-
-  it("identifies invalid ordinary and quick Event ID filters", async () => {
+  it("identifies invalid ordinary and quick Event ID filters", () => {
     seedFixtureEvents();
     useEvtxStore.setState((state) => ({
       filterEventIds: "1000,broken",
@@ -1765,9 +1554,6 @@ describe("EventLogWorkspace fixtures", () => {
       },
     }));
     render(<EvtxFilterBar nowEpoch={Date.now()} />);
-    // Event IDs and the quick filter live in the More filters popover, one open away.
-    fireEvent.click(screen.getByRole("button", { name: /^More filters/ }));
-    await screen.findByRole("dialog", { name: "More filters" });
 
     const eventIds = screen.getByRole("textbox", { name: "Event IDs" });
     expect(eventIds).toHaveAttribute("aria-invalid", "true");
@@ -1789,11 +1575,41 @@ describe("EventLogWorkspace fixtures", () => {
     expect(screen.queryByRole("alert", { name: "Invalid quick Event IDs" })).toBeNull();
   });
 
-  it("names the sort-direction action that the button will perform", async () => {
+  it("keeps Event Time and visible row order synchronized across midnight", () => {
+    seedFixtureEvents();
+    const earlier = fixtureRecord();
+    const timestamp = "2026-01-16T00:05:00.000Z";
+    const later = {
+      ...earlier, id: 1, eventRecordId: 43, timestamp,
+      timestampEpoch: Date.parse(timestamp), message: "After midnight",
+    };
+    useEvtxStore.setState({ records: [later, earlier] });
+    render(<><EvtxFilterBar nowEpoch={Date.now()} /><EvtxTimeline /></>);
+    const grid = screen.getByRole("grid");
+    const header = within(grid).getByRole("columnheader", { name: "Event Time" });
+    const button = screen.getByRole("button", { name: "Change sort direction to descending" });
+    const assertOrder = (direction: string, first: string, second: string) => {
+      expect(header).toHaveAttribute("aria-sort", direction);
+      const rows = recordGridRows(grid);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toHaveTextContent(first);
+      expect(rows[1]).toHaveTextContent(second);
+    };
+    assertOrder("ascending", earlier.message, later.message);
+    expect(button).toBeInstanceOf(HTMLButtonElement);
+    button.focus();
+    expect(button).toHaveFocus();
+    fireEvent.click(button, { detail: 0 });
+    expect(button).toHaveAccessibleName("Change sort direction to ascending");
+    assertOrder("descending", later.message, earlier.message);
+    expect(button).toHaveFocus();
+    fireEvent.click(button, { detail: 0 });
+    assertOrder("ascending", earlier.message, later.message);
+  });
+
+  it("names the sort-direction action that the button will perform", () => {
     seedFixtureEvents();
     render(<EvtxFilterBar nowEpoch={Date.now()} />);
-    fireEvent.click(screen.getByRole("button", { name: /^More filters/ }));
-    await screen.findByRole("dialog", { name: "More filters" });
 
     const changeToDescending = screen.getByTitle(
       "Change sort direction to descending",
