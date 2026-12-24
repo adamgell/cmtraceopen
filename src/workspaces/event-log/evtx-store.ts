@@ -2376,7 +2376,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const remoteMachine = state.remoteMachine;
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
-    // A refusal remains evidence until that exact channel is retried.
+    // Keep refusals and cancellations until that exact selected channel is retried.
     // Use the actual refresh request, which can include partial reads.
     const unreadChannels = new Set(current.selectedChannels);
     for (const channel of loaded) unreadChannels.delete(channel);
@@ -2384,7 +2384,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       [...unreadChannels].map((channel) => liveCoverageSource(remoteMachine, channel).source)
     );
     const retainedGaps = current.coverageDetails.filter((gap) =>
-      (gap.kind === "accessDenied" || gap.unreadChannel !== undefined) &&
+      (gap.kind === "accessDenied" || gap.kind === "cancelled" || gap.unreadChannel !== undefined) &&
       (gap.remoteMachine ?? null) === remoteMachine &&
       unreadSources.has(gap.source) &&
       (gap.unreadChannel === undefined ||

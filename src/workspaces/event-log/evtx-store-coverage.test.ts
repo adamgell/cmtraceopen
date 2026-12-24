@@ -341,16 +341,18 @@ describe("coverage gaps through the store", () => {
     expect(coverageDetails.filter((gap) => gap.kind === "tailDiagnosticsCoalesced")).toEqual([]);
   });
 
-  it.each(["denied", "rejected"])("retains a %s channel across a settled filter refresh until a clean retry", async (kind) => {
-    const denied = { source: "Security", kind: "accessDenied", reason: "Access is denied (5)" };
+  it.each(["denied", "rejected", "cancelled"])("retains a %s channel across a settled filter refresh until a clean retry", async (kind) => {
+    const gap = kind === "cancelled"
+      ? { source: "Security", kind: "cancelled", reason: "operator stopped the load before this channel was read" }
+      : { source: "Security", kind: "accessDenied", reason: "Access is denied (5)" };
     useEvtxStore.setState({
       sourceMode: "live",
       selectedChannels: new Set(["System", "Security"]),
       filterEventIds: "",
     });
     invoke.mockResolvedValueOnce(result("System", []));
-    if (kind === "denied") {
-      invoke.mockResolvedValueOnce({ ...result("Security", []), coverageGaps: [denied] });
+    if (kind !== "rejected") {
+      invoke.mockResolvedValueOnce({ ...result("Security", []), coverageGaps: [gap] });
     } else {
       invoke.mockRejectedValueOnce(new Error("access denied"));
     }
@@ -358,7 +360,7 @@ describe("coverage gaps through the store", () => {
     const initial = useEvtxStore.getState();
     expect([...initial.loadedChannels]).toEqual(["System"]);
     expect(initial.coverageDetails).toContainEqual(expect.objectContaining(
-      kind === "denied" ? denied : { source: "Security", kind: "record", reason: "not read (access denied)" }
+      kind === "rejected" ? { source: "Security", kind: "record", reason: "not read (access denied)" } : gap
     ));
     expect(initial.coverageGaps).toHaveLength(1);
 
@@ -369,6 +371,10 @@ describe("coverage gaps through the store", () => {
       expect(invoke).toHaveBeenCalled();
       expect(useEvtxStore.getState().isLoading).toBe(false);
     });
+    const queriedChannels = () => invoke.mock.calls
+      .filter(([name]) => name === "evtx_query_channels")
+      .flatMap(([, args]) => args.channels);
+    expect(queriedChannels()).toEqual(["System"]);
     const refreshed = useEvtxStore.getState();
     expect(refreshed.coverageDetails).toEqual(initial.coverageDetails);
     expect(refreshed.coverageGaps).toEqual(initial.coverageGaps);
@@ -376,6 +382,7 @@ describe("coverage gaps through the store", () => {
 
     invoke.mockResolvedValueOnce(result("Security", []));
     await useEvtxStore.getState().loadSelectedChannels();
+    expect(queriedChannels()).toEqual(["System", "Security"]);
     expect(useEvtxStore.getState().coverageDetails).toEqual([]);
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
     useEvtxStore.setState({ filterEventIds: "" });
@@ -391,6 +398,8 @@ describe("coverage gaps through the store", () => {
       { source: "Security", kind: "accessDenied" as const, reason: "local" },
       { ...remote, source: "lab-host/System", unreadChannel: "System" },
       { ...remote, source: "lab-host/Other", unreadChannel: "Other" },
+      { source: "Security", kind: "cancelled" as const, reason: "operator stopped the load before this channel was read" },
+      { source: "lab-host/Other", remoteMachine: "lab-host", kind: "cancelled" as const, reason: "operator stopped the load before this channel was read" },
     ];
     useEvtxStore.setState({
       sourceMode: "live",
