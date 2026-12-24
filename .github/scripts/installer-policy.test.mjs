@@ -76,6 +76,21 @@ describe("Windows MSI signing", () => {
       const check = steps.findIndex((s) => s.startsWith(`name: ${verify}\n`));
       const attest = steps.findIndex((s) => s.startsWith("name: Attest MSI\n"));
       assert.ok(build > 0 && build < check && check < attest);
+      const updater = steps.findIndex(s => s.includes("scripts/sign-windows-updaters.ps1"));
+      const upload = steps.findIndex(s => s.includes("uses: actions/upload-artifact@") && s.includes("outputs.nsis_path"));
+      assert.ok(attest < updater && updater < upload);
+      const sign = steps[updater];
+      assert.ok(sign.includes("MSI_PATH: ${{ steps.verify_msi.outputs.msi_path }}"));
+      assert.ok(sign.includes("NSIS_PATH: ${{ steps.stage_artifacts.outputs.nsis_path }}"));
+      for (const output of ["steps.stage_artifacts.outputs.nsis_path", "steps.verify_msi.outputs.msi_path"]) {
+        assert.ok(steps[upload].includes("${{ " + output + " }}.sig"));
+      }
+      if (workflow === "codesign.yml") {
+        const publish = steps.find(s => s.includes("gh release upload "));
+        for (const kind of ["MSI", "NSIS"]) {
+          assert.ok(publish.includes('"$($env:' + kind + '_PATH).sig"'));
+        }
+      }
       assert.doesNotMatch(steps[build], /secrets\.|AZURE_|SIGNING_/);
       const signer = steps.slice(0, build).find((s) => /^name: Sign (release|nightly) EXEs\n/.test(s));
       const pin = signer.match(/^ +uses: (azure\/trusted-signing-action@[a-f0-9]{40})\b/m)?.[1];

@@ -451,3 +451,43 @@ Describe 'ArtifactSigning package verification before import' {
         }
     }
 }
+
+Describe 'Windows updater signing' {
+    BeforeEach {
+        $signer = Join-Path $PSScriptRoot 'sign-windows-updaters.ps1'
+        $oldNsis, $oldMsi = $env:NSIS_PATH, $env:MSI_PATH
+        $id = [guid]::NewGuid()
+        $env:NSIS_PATH = Join-Path $TestDrive "$id setup.exe"
+        $env:MSI_PATH = Join-Path $TestDrive "$id package.msi"
+        Set-Content -LiteralPath @($env:NSIS_PATH, $env:MSI_PATH) -Value 'installer'
+        $failFirst = $false
+        function npx {
+            ($args[0..2] -join ' ') | Should -Be 'tauri signer sign'
+            Set-Content -LiteralPath "$($args[3]).sig" -Value $args[3] -NoNewline
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value ([int]$failFirst)
+        }
+    }
+
+    AfterEach {
+        $env:NSIS_PATH = $oldNsis
+        $env:MSI_PATH = $oldMsi
+    }
+
+    It 'signs each staged installer separately' {
+        & $signer
+        foreach ($path in @($env:NSIS_PATH, $env:MSI_PATH)) {
+            Get-Content -LiteralPath "$path.sig" -Raw | Should -Be $path
+        }
+    }
+
+    It 'stops on signer failure even if a signature was written' {
+        $failFirst = $true
+        { & $signer } | Should -Throw '*Updater signing failed*'
+        "$env:MSI_PATH.sig" | Should -Not -Exist
+    }
+
+    It 'rejects signatures left over from an earlier build' {
+        Set-Content -LiteralPath "$env:MSI_PATH.sig" -Value 'stale'
+        { & $signer } | Should -Throw '*Unexpected existing signature*'
+    }
+}

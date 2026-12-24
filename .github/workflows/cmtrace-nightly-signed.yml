@@ -442,18 +442,14 @@ jobs:
           subject-path: |
             ${{ steps.verify_msi.outputs.msi_path }}
 
-      - name: Generate updater signature for NSIS installer
+      - name: Generate updater signatures for Windows installers
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NSIS_PATH: ${{ steps.stage_artifacts.outputs.nsis_path }}
-        run: |
-          npx tauri signer sign "$env:NSIS_PATH"
-          $sigPath = "$env:NSIS_PATH.sig"
-          if (-not (Test-Path $sigPath)) {
-            throw "Updater signature file was not generated at $sigPath"
-          }
+          MSI_PATH: ${{ steps.verify_msi.outputs.msi_path }}
+        run: ./scripts/sign-windows-updaters.ps1
 
       - name: Upload signed Windows nightly artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -465,6 +461,7 @@ jobs:
             ${{ steps.stage_artifacts.outputs.nsis_path }}
             ${{ steps.stage_artifacts.outputs.nsis_path }}.sig
             ${{ steps.verify_msi.outputs.msi_path }}
+            ${{ steps.verify_msi.outputs.msi_path }}.sig
           if-no-files-found: error
           retention-days: 14
 
