@@ -441,7 +441,7 @@ describe("summarizeEvtxSubsetResult", () => {
     );
     expect(summarizeEvtxSubsetResult(result, 0)).toBe("Exported 1 EVTX subset file (600 events).");
     expect(summarizeEvtxSubsetResult(result)).toBe("Exported 1 EVTX subset file (600 events).");
-    expect(summarizeEvtxSubsetResult(result, 1234)).toContain("; 1,234 not included.");
+    expect(summarizeEvtxSubsetResult(result, 1234)).toContain(`; ${(1234).toLocaleString()} not included.`);
   });
 
   it("says how many files were found to differ from the request", () => {

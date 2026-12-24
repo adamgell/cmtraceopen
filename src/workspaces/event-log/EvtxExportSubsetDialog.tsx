@@ -44,6 +44,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useModalOwnership } from "../../hooks/use-modal-ownership";
 import {
   exportEventLogSubset,
+  InvalidCommandResponseError,
   type EvtxSubsetFileResult,
   type EvtxSubsetResult,
 } from "../../lib/commands";
@@ -165,9 +166,13 @@ export function EvtxExportSubsetDialog({
       setPhase("done");
       onFinished?.(summarizeEvtxSubsetResult(response, plan.skippedRecords));
     } catch (exportError) {
-      // Nothing was exported when the whole request is refused (an existing file, a bad folder),
-      // so the operator can fix the cause here and try again.
-      setError(errorMessage(exportError));
+      if (exportError instanceof InvalidCommandResponseError) {
+        const warning = "The EVTX export could not be verified. Check the destination folder for unredacted files before retrying.";
+        setError(warning);
+        onFinished?.(warning);
+      } else {
+        setError(errorMessage(exportError));
+      }
       setPhase("ready");
     } finally {
       startedRef.current = false;

@@ -266,6 +266,20 @@ describe("EvtxExportSubsetDialog", () => {
     );
   });
 
+  it("keeps an unverified export warning in the view bar after dismissal", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...SUCCESS, files: [] });
+    const onFinished = vi.fn();
+    const { onClose } = renderDialog(LIVE_RECORDS, { onFinished });
+    await chooseFolder();
+    fireEvent.click(exportButton());
+    const warning = "The EVTX export could not be verified. Check the destination folder for unredacted files before retrying.";
+    expect(await screen.findByRole("alert")).toHaveTextContent(warning);
+    expect(exportButton()).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(button("Cancel"));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onFinished).toHaveBeenCalledWith(warning);
+  });
+
   it("shows a refused request as an alert and lets the operator choose another folder and retry", async () => {
     vi.mocked(invoke)
       .mockRejectedValueOnce(
