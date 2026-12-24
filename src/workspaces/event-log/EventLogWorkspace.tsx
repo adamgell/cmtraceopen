@@ -699,12 +699,16 @@ export function EventLogWorkspace() {
       findings: [],
     });
   }, [activeView, isLoading, logStoreLoading, timelinePending, timelineError, analysisStatus, initialTimelinePage]);
-  const renderChartsView = () => readState === "textLogsOnly" ? (
+  const renderChartsView = () => readState !== "events" ? (
     <div
       role="status"
       style={{ padding: 24, fontSize: chartMetrics.fontSize, color: tokens.colorNeutralForeground3 }}
     >
-      {isLoading ? "Loading events..." : "No Windows events were read. Only text logs were loaded."}
+      {isLoading
+        ? "Loading events..."
+        : readState === "textLogsOnly"
+          ? "No Windows events were read. Only text logs were loaded."
+          : "Event counts are unknown. No Windows event data is available."}
     </div>
   ) : (
     <EvtxChartsView

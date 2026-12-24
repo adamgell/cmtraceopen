@@ -258,7 +258,8 @@ describe("EventLogWorkspace status summary", () => {
       expect(visibleSummary()?.events).toMatchObject({ visible: 4, loaded: 4 });
     });
 
-    it("publishes nothing for a live load in which no channel completed", () => {
+    it("publishes nothing for a live load in which no channel completed", async () => {
+      useEvtxLayoutStore.getState().setActiveView("charts");
       // Every core-channel query was refused: the source stays "live" with no loaded channel,
       // and the error and warning counts are unknown, not zero.
       useEvtxStore.setState({
@@ -270,12 +271,17 @@ describe("EventLogWorkspace status summary", () => {
       render(<EventLogWorkspace />);
 
       expect(visibleSummary()).toBeNull();
+      expect(await screen.findByText(/Event counts are unknown/i)).toHaveAttribute("role", "status");
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
 
       act(() => useEvtxStore.setState({ loadedChannels: new Set(["Application"]) }));
       expect(visibleSummary()?.events).toMatchObject({ visible: 0, loaded: 0, channels: 1 });
+      expect(await screen.findByText(/No events to chart/)).toBeVisible();
+      expect(screen.queryByText(/Event counts are unknown/i)).toBeNull();
     });
 
-    it("publishes nothing for a files load that produced no records", () => {
+    it("publishes nothing for a files load that produced no records", async () => {
+      useEvtxLayoutStore.getState().setActiveView("charts");
       // A folder of corrupt files: only per-file errors came back.
       useEvtxStore.setState({
         sourceMode: "files",
@@ -285,6 +291,8 @@ describe("EventLogWorkspace status summary", () => {
       render(<EventLogWorkspace />);
 
       expect(visibleSummary()).toBeNull();
+      expect(await screen.findByText(/Event counts are unknown/i)).toHaveAttribute("role", "status");
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
     });
 
     it("publishes only the text-log count for a files source with no event record", () => {
