@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "6f6ab1207bb3923c2721fbc67d2fdb1c8deb0c7a"
+    "sha1": "e8a798648533627cda58889c09ec970a47e56dc8"
   },
   "path_in_vcs": "crates/tauri-utils"
 }

@@ -34,9 +34,9 @@ propagates as a setup error instead of reporting successful delivery. Private
 bus identity, ownership and isolation checks in the test harness remain strict.
 No network listeners, alternate IPC backend or security-policy changes are added.
 
-The desktop compiler floor rises from Rust 1.88 to 1.89 for zbus 6. The normal
-compiler remains pinned at 1.98.1; CI verifies the new floor on Linux and
-Windows. Parser metadata and its separate compiler contract remain unchanged.
+The desktop and owned plugin require Rust 1.94. Development uses Rust 1.98.1.
+CI checks the workspace on Rust 1.94 and the parser separately on Rust 1.88
+on both Linux and Windows.
 No Tauri update is necessary for this port. Windows/macOS supported versions
 and the Ubuntu 22.04/24.04 package acceptance baselines remain unchanged.
 

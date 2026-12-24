@@ -23,8 +23,8 @@ const PINNED_REF = {
 
 /**
  * The ref used by steps that pass an explicit `toolchain:` input. Version refs
- * remove that input, so the MSRV job — which asks for 1.89 — has to keep using
- * an input-accepting ref.
+ * remove that input, so the MSRV job needs an input-accepting ref for both
+ * the desktop and parser floors.
  */
 const INPUT_ACCEPTING_REF = {
   sha: "29eef336d9b2848a0b548edc03f92a220660cdb8",
@@ -36,8 +36,11 @@ const USES = /uses:\s*dtolnay\/rust-toolchain@([0-9a-f]{40})\s*(?:#\s*(.*))?$/;
 function toolchainSteps(contents) {
   const lines = contents.split("\n");
   const steps = [];
+  let job = null;
 
   lines.forEach((line, index) => {
+    const jobHeader = /^  ([\w-]+):\s*$/.exec(line);
+    if (jobHeader) job = jobHeader[1];
     const match = USES.exec(line.trim());
     if (!match) {
       return;
@@ -48,7 +51,8 @@ function toolchainSteps(contents) {
     const lookahead = lines.slice(index + 1, index + 4).join("\n");
     const inputMatch = /^\s+toolchain:\s*"?([^"\n]+?)"?\s*$/m.exec(lookahead);
     steps.push({
-      name: /^\s*- name: (.+)$/.exec(lines[index - 1] ?? "")?.[1] ?? null,
+      job,
+      name: /^\s*- name: (.+)$/.exec(lines[index - 1]?.trimEnd() ?? "")?.[1] ?? null,
       sha: match[1],
       comment: (match[2] ?? "").trim(),
       hasInput: inputMatch !== null,
@@ -91,8 +95,38 @@ test("every workflow installs the pinned toolchain, or asks for its own", () => 
  * from 1.92.0 while every local `cargo fmt` ran the pinned 1.98.1: the ref was
  * right for a step with an input, so nothing objected to the version.
  */
-const MSRV_INPUT = "1.89";
+const MSRV_INPUT = "1.94";
 const PARSER_MSRV_INPUT = "1.88";
+
+for (const [path, expected] of [
+  ["src-tauri/Cargo.toml", MSRV_INPUT],
+  ["crates/tauri-plugin-single-instance/Cargo.toml", MSRV_INPUT],
+  ["crates/cmtraceopen-parser/Cargo.toml", PARSER_MSRV_INPUT],
+]) {
+  test(`${path} declares Rust ${expected}`, () => {
+    const manifest = readFileSync(join(repoRoot, path), "utf8");
+    assert.equal(manifest.match(/^rust-version\s*=\s*"([^"]+)"/m)?.[1], expected);
+  });
+}
+
+test("CI installs both floors and checks the parser separately", () => {
+  const workflow = readFileSync(join(workflowDir, "cmtrace-ci.yml"), "utf8").replaceAll("\r\n", "\n");
+  const job = workflow.match(/^  msrv:\n[\s\S]*?(?=^  [\w-]+:)/m)?.[0];
+  assert.ok(job, "the MSRV job must exist");
+  assert.deepEqual(
+    toolchainSteps(job).map(({ name, inputVersion }) => [name, inputVersion]),
+    [
+      [`Setup parser Rust ${PARSER_MSRV_INPUT}`, PARSER_MSRV_INPUT],
+      [`Setup Rust ${MSRV_INPUT}`, MSRV_INPUT],
+    ],
+  );
+  const lines = job.split("\n").map((line) => line.trim());
+  assert.ok(lines.includes(`name: Rust MSRV (${MSRV_INPUT} / \${{ matrix.os }})`));
+  assert.ok(lines.includes(`restore-keys: \${{ runner.os }}-cargo-msrv-${MSRV_INPUT}-`));
+  const parserCheck = lines.indexOf("- name: Parser Rust MSRV check");
+  assert.ok(parserCheck >= 0 && parserCheck < lines.indexOf("- name: Rust MSRV check"));
+  assert.equal(lines[parserCheck + 1], `run: cargo +${PARSER_MSRV_INPUT} check -p cmtraceopen-parser --all-features --locked`);
+});
 
 /**
  * The workflow filenames the guards scan.
@@ -130,11 +164,11 @@ function inputOffenders(workflow, contents) {
     if (step.inputVersion === null) {
       continue;
     }
-    if (
-      step.inputVersion !== PINNED_REF.version &&
-      step.inputVersion !== MSRV_INPUT &&
-      !(step.inputVersion === PARSER_MSRV_INPUT && workflow === "cmtrace-ci.yml" && step.name === "Setup parser Rust 1.88")
-    ) {
+    const isFloor = workflow === "cmtrace-ci.yml" && step.job === "msrv" && (
+      (step.name === `Setup Rust ${MSRV_INPUT}` && step.inputVersion === MSRV_INPUT) ||
+      (step.name === `Setup parser Rust ${PARSER_MSRV_INPUT}` && step.inputVersion === PARSER_MSRV_INPUT)
+    );
+    if (step.inputVersion !== PINNED_REF.version && !isFloor) {
       offenders.push(
         `${workflow}:${step.line} asks for ${step.inputVersion}, expected ${PINNED_REF.version} or the MSRV floors ${MSRV_INPUT}/${PARSER_MSRV_INPUT}`,
       );
@@ -308,10 +342,10 @@ test("the drift policy accepts the pin and the floor, and rejects anything else"
     [],
     "the repository pin is accepted",
   );
-  assert.deepEqual(
-    inputOffenders("fixture.yml", step(MSRV_INPUT)),
-    [],
-    "the MSRV floor is accepted",
+  assert.equal(
+    inputOffenders("fixture.yml", step(MSRV_INPUT)).length,
+    1,
+    "the desktop floor is rejected for a generic workflow step",
   );
   assert.equal(
     inputOffenders("fixture.yml", step(PARSER_MSRV_INPUT)).length,
@@ -345,17 +379,25 @@ test("the ref guard rejects a comment that names the wrong channel", () => {
   );
 });
 
-test("the parser floor is rejected for desktop and unrelated workflow steps", () => {
-  const fixture = name => [
-    `      - name: ${name}`,
-    `        uses: dtolnay/rust-toolchain@${INPUT_ACCEPTING_REF.sha} # stable`,
-    "        with:",
-    `          toolchain: "${PARSER_MSRV_INPUT}"`,
-  ].join("\n");
-  assert.equal(inputOffenders("cmtrace-ci.yml", fixture("Setup Rust")).length, 1);
-  assert.equal(inputOffenders("other.yml", fixture("Setup parser Rust 1.88")).length, 1);
-  assert.deepEqual(inputOffenders("cmtrace-ci.yml", fixture("Setup parser Rust 1.88")), []);
-});
+for (const [name, version] of [
+  [`Setup Rust ${MSRV_INPUT}`, MSRV_INPUT],
+  [`Setup parser Rust ${PARSER_MSRV_INPUT}`, PARSER_MSRV_INPUT],
+]) {
+  test(`${name} is restricted to the CI MSRV job`, () => {
+    const fixture = (job, label) => [
+      `  ${job}:`,
+      "    steps:",
+      `      - name: ${label}`,
+      `        uses: dtolnay/rust-toolchain@${INPUT_ACCEPTING_REF.sha} # stable`,
+      "        with:",
+      `          toolchain: "${version}"`,
+    ].join("\n");
+    assert.deepEqual(inputOffenders("cmtrace-ci.yml", fixture("msrv", name)), []);
+    assert.equal(inputOffenders("cmtrace-ci.yml", fixture("msrv", "Setup Rust")).length, 1);
+    assert.equal(inputOffenders("cmtrace-ci.yml", fixture("frontend", name)).length, 1);
+    assert.equal(inputOffenders("other.yml", fixture("msrv", name)).length, 1);
+  });
+}
 
 test("Windows signature CI runs both fixed signing suites with exact Pester", () => {
   const workflow = readFileSync(join(workflowDir, "cmtrace-ci.yml"), "utf8");
