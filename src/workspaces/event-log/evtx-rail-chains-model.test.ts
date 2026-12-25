@@ -328,6 +328,10 @@ describe("selectedRecordRowId", () => {
     expect(selectedRecordRowId(only(2), data)).toBe(data.model!.chains[0]!.id);
   });
 
+  it("selects no row when the unplaced preview leaves the origin lookup incomplete", () => {
+    expect(selectedRecordRowId(only(1), { ...data, origins: null })).toBeNull();
+  });
+
   it("is the STRONGEST row the entry is in", () => {
     // Entry 2 is in an exact pair (1, 2) and in an ambiguous group (2, 3, 4).
     const edges = [synthetic("e1", rid(1), rid(2)), ...fixtureEdges("group3", 1)];

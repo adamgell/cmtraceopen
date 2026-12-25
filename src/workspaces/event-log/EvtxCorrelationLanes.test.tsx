@@ -381,7 +381,7 @@ describe("connectors (acceptance 3 and 4)", () => {
     const window = { startMs, endMs: startMs + 1_000 };
     const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(400);
     try {
-      draw(buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW, window }));
+      draw(buildChainPlot({ chain, itemsById: mapOf(items), ...COMPLETE_VIEW, window }));
     } finally {
       measured.mockRestore();
     }
