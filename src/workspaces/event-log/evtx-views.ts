@@ -40,9 +40,10 @@ export const SAVED_VIEW_SCHEMA = 1;
 /** Custom views kept. The strip lays every card out, so an unbounded library is unusable. */
 export const MAX_CUSTOM_VIEWS = 32;
 export const MAX_VIEW_NAME_LENGTH = 60;
-/** One view's JSON. Bounds a query or a channel list without truncating either. */
+const utf8 = new TextEncoder();
+/** Single-view limit in UTF-8 bytes. Reject oversize data without truncating a query. */
 export const MAX_VIEW_JSON_LENGTH = 65_536;
-/** An import file's text, checked before it is parsed. */
+/** Maximum UTF-8 bytes in a file before parsing. */
 export const MAX_VIEW_FILE_LENGTH = 1_048_576;
 
 export interface EvtxViewLayout {
@@ -342,7 +343,7 @@ export function sanitizeViewBody(input: unknown): EvtxViewBody | null {
   if (!layout.ok) return null;
 
   const body: EvtxViewBody = { name, criteria, layout: layout.layout };
-  return JSON.stringify(body).length > MAX_VIEW_JSON_LENGTH ? null : body;
+  return utf8.encode(JSON.stringify(body)).byteLength > MAX_VIEW_JSON_LENGTH ? null : body;
 }
 
 function prepareViewAddition(body: EvtxViewBody | null, views: readonly EvtxStoredView[]): EvtxViewBody | null {
@@ -410,7 +411,9 @@ export type EvtxViewImportResult =
  * than this build's is refused, never converted.
  */
 export function parseViewExport(text: string): EvtxViewImportResult {
-  if (text.length > MAX_VIEW_FILE_LENGTH) return { ok: false, reason: "too-large" };
+  if (text.length > MAX_VIEW_FILE_LENGTH || utf8.encode(text).byteLength > MAX_VIEW_FILE_LENGTH) {
+    return { ok: false, reason: "too-large" };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -487,7 +490,7 @@ export function mergeViews(
 // ---------------------------------------------------------------------------------------------
 
 function sortedLevels(levels: readonly EvtxLevel[]): EvtxLevel[] {
-  return [...levels].sort((a, b) => EVTX_LEVEL_RANK[a] - EVTX_LEVEL_RANK[b]);
+  return [...new Set(levels)].sort((a, b) => EVTX_LEVEL_RANK[a] - EVTX_LEVEL_RANK[b]);
 }
 
 function quickFilterKey(filter: EvtxQuickFilter): unknown[] {

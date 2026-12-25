@@ -352,14 +352,16 @@ export function EvtxViewStrip() {
 
   // Picks a file, reads it as strictly as the library reads anything, and says what it did. The
   // dialog guards against a second pick while one is open.
-  const importFromFile = async (): Promise<EvtxViewImportOutcome> => {
+  const importFromFile = async (signal: AbortSignal): Promise<EvtxViewImportOutcome> => {
     try {
       const chosen = await open({
         multiple: false,
         filters: [{ name: "CMTrace Open view", extensions: ["json"] }],
       });
-      if (typeof chosen !== "string") return { kind: "cancelled" };
-      const parsed = parseViewExport(await readTextFile(chosen));
+      if (signal.aborted || typeof chosen !== "string") return { kind: "cancelled" };
+      const text = await readTextFile(chosen);
+      if (signal.aborted) return { kind: "cancelled" };
+      const parsed = parseViewExport(text);
       if (!parsed.ok) return { kind: "failed", message: viewImportFailureMessage(parsed.reason) };
       const merged = useEvtxViewStore.getState().importViews(parsed.views);
       const summary = viewImportSummary({ ...merged, skipped: merged.skipped + parsed.skipped });

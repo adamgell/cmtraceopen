@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { assert, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { EVTX_LEVELS, fieldQueryError, selectVisibleRecords } from "./evtx-filter";
 import { sanitizeCriteria, SAVED_FILTER_SCHEMA, type EvtxFilterCriteria } from "./evtx-saved-filters";
 import {
@@ -11,6 +11,7 @@ import {
   listViews,
   MAX_CUSTOM_VIEWS,
   MAX_VIEW_FILE_LENGTH,
+  MAX_VIEW_JSON_LENGTH,
   MAX_VIEW_NAME_LENGTH,
   mergeViews,
   missingViewChannels,
@@ -91,11 +92,50 @@ function body(partial: Partial<EvtxViewBody> = {}): EvtxViewBody {
 }
 
 /** A view body as JSON text a file or a hand edit would hold, ready to corrupt one field of. */
-function plain(view: EvtxViewBody = body()): Record<string, any> {
+function plain(view: EvtxViewBody = body()): EvtxViewBody {
   return JSON.parse(JSON.stringify(view));
 }
 
+const REMOVE = Symbol("remove field");
+
+/** Mutate a real fixture key, so a typo cannot turn a rejection test into a different case. */
+function changeField(input: unknown, path: string, value: unknown): void {
+  let holder = input;
+  const keys = path.split(".");
+  for (const [index, key] of keys.entries()) {
+    if (!holder || typeof holder !== "object" || !Object.prototype.hasOwnProperty.call(holder, key)) {
+      throw new Error(`Missing view fixture field: ${path}`);
+    }
+    if (index === keys.length - 1) {
+      if (value === REMOVE) Reflect.deleteProperty(holder, key);
+      else Reflect.set(holder, key, value);
+    } else {
+      holder = Reflect.get(holder, key);
+    }
+  }
+}
+
 describe("the schema and the limits", () => {
+  it("counts UTF-8 bytes for individual and stored views", () => {
+    const view = body();
+    view.criteria.onLoad.search = "界";
+    const bytes = new TextEncoder().encode(JSON.stringify(view)).byteLength;
+    view.criteria.onLoad.search += "x".repeat(MAX_VIEW_JSON_LENGTH - bytes);
+    expect(sanitizeViewBody(view)).not.toBeNull();
+    view.criteria.onLoad.search += "x";
+    expect.soft(sanitizeViewBody(view) === null).toBe(true);
+    const result = sanitizeStoredViews([view, body({ name: "Other" })], makeId);
+    expect(result.views.map((entry) => entry.name)).toEqual(["Other"]);
+    expect(result.skipped).toBe(1);
+  });
+
+  it("counts UTF-8 bytes before parsing a view file", () => {
+    const json = buildViewExport([body({ name: "界" })]);
+    const bytes = new TextEncoder().encode(json).byteLength;
+    const atLimit = json + " ".repeat(MAX_VIEW_FILE_LENGTH - bytes);
+    expect(parseViewExport(atLimit).ok).toBe(true);
+    expect(parseViewExport(atLimit + " ")).toEqual({ ok: false, reason: "too-large" });
+  });
   it("starts at schema 1 and leaves the saved-filter schema at 2", () => {
     expect(SAVED_VIEW_SCHEMA).toBe(1);
     expect(SAVED_FILTER_SCHEMA).toBe(2);
@@ -106,7 +146,9 @@ describe("the schema and the limits", () => {
     expectTypeOf<keyof EvtxViewBody>().toEqualTypeOf<"name" | "criteria" | "layout">();
     expectTypeOf<keyof EvtxStoredView>().toEqualTypeOf<"id" | "name" | "criteria" | "layout">();
     expectTypeOf<keyof EvtxFilterCriteria>().toEqualTypeOf<"beforeLoad" | "onLoad" | "afterLoad">();
-    expect(Object.keys(sanitizeViewBody(plain())!)).toEqual(["name", "criteria", "layout"]);
+    const view = sanitizeViewBody(plain());
+    assert.isNotNull(view);
+    expect(Object.keys(view)).toEqual(["name", "criteria", "layout"]);
   });
 });
 
@@ -393,7 +435,8 @@ describe("listing and naming views", () => {
     });
 
     it.each(lookAlikes)("takes the built-in's name when it is %s", (_label, spoof) => {
-      const stored = cleanViewName(spoof)!;
+      const stored = cleanViewName(spoof);
+      assert.isNotNull(stored);
       expect(viewNameTaken(stored, [])).toBe(true);
       // From a file: it is added under a suffix, never posing as the built-in.
       const merged = mergeViews([], [{ ...body(), name: stored }], makeId);
@@ -468,7 +511,7 @@ describe("sanitizeViewBody", () => {
   it("reads a layout of null as none, and skips a view that does not write one", () => {
     expect(sanitizeViewBody(plain(body({ layout: null })))?.layout).toBeNull();
     const input = plain();
-    delete input.layout;
+    changeField(input, "layout", REMOVE);
     expect(sanitizeViewBody(input)).toBeNull();
   });
 
@@ -501,6 +544,7 @@ describe("sanitizeViewBody", () => {
       Object.assign(input.criteria.onLoad, transients);
       Object.assign(input.criteria.onLoad.quickFilter, transients);
       Object.assign(input.criteria.afterLoad, transients);
+      assert.isNotNull(input.layout);
       Object.assign(input.layout, transients);
       Object.assign(input.layout.panels, transients);
       return input;
@@ -540,10 +584,11 @@ describe("sanitizeViewBody", () => {
   });
 
   it("copies nothing it was not told to: no id, no builtIn, no lastUsed, no extra key", () => {
-    const input: Record<string, any> = { ...plain(), id: "builtin:enrollment-triage", builtIn: true, lastUsed: 5, extra: { a: 1 } };
-    input.criteria.extra = true;
-    input.criteria.beforeLoad.extra = true;
-    const read = sanitizeViewBody(input)!;
+    const input = { ...plain(), id: "builtin:enrollment-triage", builtIn: true, lastUsed: 5, extra: { a: 1 } };
+    Object.assign(input.criteria, { extra: true });
+    Object.assign(input.criteria.beforeLoad, { extra: true });
+    const read = sanitizeViewBody(input);
+    assert.isNotNull(read);
     expect(Object.keys(read)).toEqual(["name", "criteria", "layout"]);
     expect(Object.keys(read.criteria)).toEqual(["beforeLoad", "onLoad", "afterLoad"]);
     expect(Object.keys(read.criteria.beforeLoad)).toEqual(["levels", "eventIds", "timeWindow", "selectedChannels"]);
@@ -572,53 +617,53 @@ describe("sanitizeViewBody", () => {
       expect(baseline()).not.toBeNull();
     });
 
-    const corruptions: Array<[string, (v: Record<string, any>) => void]> = [
-      ["no name", (v) => delete v.name],
-      ["a numeric name", (v) => (v.name = 5)],
-      ["an empty name", (v) => (v.name = "")],
-      ["a blank name", (v) => (v.name = "   ")],
-      ["a name that is only invisible characters", (v) => (v.name = `${ch(0x200b)}${ch(0x61c)}`)],
-      ["an over-long name", (v) => (v.name = "n".repeat(MAX_VIEW_NAME_LENGTH + 1))],
-      ["no criteria", (v) => delete v.criteria],
-      ["criteria that is an array", (v) => (v.criteria = [])],
-      ["criteria that is a string", (v) => (v.criteria = "x")],
-      ["beforeLoad that is a string", (v) => (v.criteria.beforeLoad = "x")],
-      ["onLoad that is an array", (v) => (v.criteria.onLoad = [])],
-      ["afterLoad that is a number", (v) => (v.criteria.afterLoad = 5)],
-      ["an unknown level", (v) => v.criteria.beforeLoad.levels.push("Foo")],
-      ["only unknown levels (which would widen to every level)", (v) => (v.criteria.beforeLoad.levels = ["Foo"])],
-      ["no levels at all", (v) => (v.criteria.beforeLoad.levels = [])],
-      ["levels that is a string", (v) => (v.criteria.beforeLoad.levels = "Error")],
-      ["a numeric level", (v) => (v.criteria.beforeLoad.levels = [1])],
-      ["an unknown time window", (v) => (v.criteria.beforeLoad.timeWindow = "2d")],
-      ["a numeric time window", (v) => (v.criteria.beforeLoad.timeWindow = 24)],
-      ["Event IDs that do not parse", (v) => (v.criteria.beforeLoad.eventIds = "4624,abc")],
-      ["a numeric Event ID list", (v) => (v.criteria.beforeLoad.eventIds = 5)],
-      ["an Event ID above the limit", (v) => (v.criteria.beforeLoad.eventIds = "99999999999")],
-      ["a channel list that is a string", (v) => (v.criteria.beforeLoad.selectedChannels = "System")],
-      ["a channel that is not a string", (v) => v.criteria.beforeLoad.selectedChannels.push(7)],
-      ["a numeric search", (v) => (v.criteria.onLoad.search = 5)],
-      ["an unknown quick-filter mode (the 5b hazard)", (v) => (v.criteria.onLoad.quickFilter.mode = "futureMode")],
-      ["an unknown quick-filter scope", (v) => (v.criteria.onLoad.quickFilter.scope = "someColumns")],
-      ["an unknown quick-filter action", (v) => (v.criteria.onLoad.quickFilter.action = "mute")],
-      ["a numeric quick-filter case flag", (v) => (v.criteria.onLoad.quickFilter.caseSensitive = 1)],
-      ["a string quick-filter highlight flag", (v) => (v.criteria.onLoad.quickFilter.highlight = "yes")],
-      ["a numeric quick-filter query", (v) => (v.criteria.onLoad.quickFilter.query = 5)],
-      ["a quick filter that is a string", (v) => (v.criteria.onLoad.quickFilter = "x")],
-      ["an unknown grouping", (v) => v.criteria.afterLoad.groupBy.push("nope")],
-      ["a grouping that is a string", (v) => (v.criteria.afterLoad.groupBy = "level")],
-      ["a layout that is a string", (v) => (v.layout = "table")],
-      ["an unknown layout view", (v) => (v.layout.activeView = "sankey")],
-      ["no layout view", (v) => delete v.layout.activeView],
-      ["no panels", (v) => delete v.layout.panels],
-      ["a panel that is missing", (v) => delete v.layout.panels.insights],
-      ["a panel that is not a boolean", (v) => (v.layout.panels.channels = "yes")],
-      ["more than one view's worth of JSON", (v) => (v.criteria.onLoad.search = "q".repeat(70_000))],
+    const corruptions: Array<[string, string, unknown]> = [
+      ["no name", "name", REMOVE],
+      ["a numeric name", "name", 5],
+      ["an empty name", "name", ""],
+      ["a blank name", "name", "   "],
+      ["a name that is only invisible characters", "name", `${ch(0x200b)}${ch(0x61c)}`],
+      ["an over-long name", "name", "n".repeat(MAX_VIEW_NAME_LENGTH + 1)],
+      ["no criteria", "criteria", REMOVE],
+      ["criteria that is an array", "criteria", []],
+      ["criteria that is a string", "criteria", "x"],
+      ["beforeLoad that is a string", "criteria.beforeLoad", "x"],
+      ["onLoad that is an array", "criteria.onLoad", []],
+      ["afterLoad that is a number", "criteria.afterLoad", 5],
+      ["an unknown level", "criteria.beforeLoad.levels", [...body().criteria.beforeLoad.levels, "Foo"]],
+      ["only unknown levels (which would widen to every level)", "criteria.beforeLoad.levels", ["Foo"]],
+      ["no levels at all", "criteria.beforeLoad.levels", []],
+      ["levels that is a string", "criteria.beforeLoad.levels", "Error"],
+      ["a numeric level", "criteria.beforeLoad.levels", [1]],
+      ["an unknown time window", "criteria.beforeLoad.timeWindow", "2d"],
+      ["a numeric time window", "criteria.beforeLoad.timeWindow", 24],
+      ["Event IDs that do not parse", "criteria.beforeLoad.eventIds", "4624,abc"],
+      ["a numeric Event ID list", "criteria.beforeLoad.eventIds", 5],
+      ["an Event ID above the limit", "criteria.beforeLoad.eventIds", "99999999999"],
+      ["a channel list that is a string", "criteria.beforeLoad.selectedChannels", "System"],
+      ["a channel that is not a string", "criteria.beforeLoad.selectedChannels", [...(body().criteria.beforeLoad.selectedChannels ?? []), 7]],
+      ["a numeric search", "criteria.onLoad.search", 5],
+      ["an unknown quick-filter mode (the 5b hazard)", "criteria.onLoad.quickFilter.mode", "futureMode"],
+      ["an unknown quick-filter scope", "criteria.onLoad.quickFilter.scope", "someColumns"],
+      ["an unknown quick-filter action", "criteria.onLoad.quickFilter.action", "mute"],
+      ["a numeric quick-filter case flag", "criteria.onLoad.quickFilter.caseSensitive", 1],
+      ["a string quick-filter highlight flag", "criteria.onLoad.quickFilter.highlight", "yes"],
+      ["a numeric quick-filter query", "criteria.onLoad.quickFilter.query", 5],
+      ["a quick filter that is a string", "criteria.onLoad.quickFilter", "x"],
+      ["an unknown grouping", "criteria.afterLoad.groupBy", [...body().criteria.afterLoad.groupBy, "nope"]],
+      ["a grouping that is a string", "criteria.afterLoad.groupBy", "level"],
+      ["a layout that is a string", "layout", "table"],
+      ["an unknown layout view", "layout.activeView", "sankey"],
+      ["no layout view", "layout.activeView", REMOVE],
+      ["no panels", "layout.panels", REMOVE],
+      ["a panel that is missing", "layout.panels.insights", REMOVE],
+      ["a panel that is not a boolean", "layout.panels.channels", "yes"],
+      ["more than one view's worth of JSON", "criteria.onLoad.search", "q".repeat(70_000)],
     ];
 
-    it.each(corruptions)("skips a view with %s", (_label, corrupt) => {
+    it.each(corruptions)("skips a view with %s", (_label, path, value) => {
       const input = plain();
-      corrupt(input);
+      changeField(input, path, value);
       expect(sanitizeViewBody(input)).toBeNull();
     });
 
@@ -644,9 +689,7 @@ describe("sanitizeViewBody", () => {
 
     it.each(requiredKeys.map((path) => [path.join("."), path] as const))("skips a view that does not write %s", (_label, path) => {
       const input = plain();
-      let holder: Record<string, any> = input;
-      for (const key of path.slice(0, -1)) holder = holder[key];
-      delete holder[path[path.length - 1]];
+      changeField(input, path.join("."), REMOVE);
       expect(sanitizeViewBody(input)).toBeNull();
     });
 
@@ -666,6 +709,7 @@ describe("sanitizeViewBody", () => {
   describe("the layout", () => {
     it("turns off a panel this build cannot show, as the layout store does, and still reads the view", () => {
       const input = plain();
+      assert.isNotNull(input.layout);
       input.layout.panels = { channels: true, insights: true, dock: true };
       expect(sanitizeViewBody(input)?.layout?.panels).toEqual({ channels: true, insights: true, dock: false });
     });
@@ -927,6 +971,17 @@ describe("viewMatchesCriteria", () => {
 
   it("matches the criteria it was made from", () => {
     expect(viewMatchesCriteria(view, current())).toBe(true);
+  });
+
+  it("treats duplicate imported levels as one selection", () => {
+    const imported = body();
+    imported.criteria.beforeLoad.levels.push("Error");
+    const parsed = parseViewExport(JSON.stringify({ schema: SAVED_VIEW_SCHEMA, views: [imported] }));
+    if (!parsed.ok || !parsed.views[0]) throw new Error("Expected a readable imported view");
+    expect(viewMatchesCriteria(parsed.views[0], current())).toBe(true);
+    const different = current();
+    different.beforeLoad.levels = ["Error"];
+    expect(viewMatchesCriteria(parsed.views[0], different)).toBe(false);
   });
 
   it("reads levels and channels as sets", () => {

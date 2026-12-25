@@ -4,7 +4,7 @@
  *
  * The strip owns the library; these hold only what is typed and say why a request was refused.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Button,
   Checkbox,
@@ -97,7 +97,7 @@ interface EvtxViewNameDialogProps {
    * imported, stays open and says why when it failed, and stays open when the picker was cancelled.
    * Left out where importing makes no sense.
    */
-  onImport?: () => Promise<EvtxViewImportOutcome>;
+  onImport?: (signal: AbortSignal) => Promise<EvtxViewImportOutcome>;
 }
 
 /**
@@ -121,19 +121,24 @@ export function EvtxViewNameDialog({
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
+  const pendingImport = useRef<AbortController | null>(null);
 
-  // Each opening starts from the form's start, with the cursor in the name. Focus is set after the
-  // dialog has taken it for itself, which it does when it mounts.
-  useEffect(() => {
+  // A file picker or read can finish after this opening closes.
+  useLayoutEffect(() => {
     if (!open) return;
     setName(initialName);
     setIncludeLayout(true);
     setError(null);
+    setImporting(false);
     const timer = setTimeout(() => {
       nameRef.current?.focus();
       nameRef.current?.select();
     }, 0);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      pendingImport.current?.abort();
+      pendingImport.current = null;
+    };
   }, [open, initialName]);
 
   const save = () => {
@@ -142,14 +147,20 @@ export function EvtxViewNameDialog({
     else setError(viewFailureMessage(failure));
   };
   const importViews = async () => {
-    if (!onImport) return;
+    if (!onImport || pendingImport.current) return;
+    const request = new AbortController();
+    pendingImport.current = request;
     setImporting(true);
     try {
-      const outcome = await onImport();
+      const outcome = await onImport(request.signal);
+      if (request.signal.aborted) return;
       if (outcome.kind === "imported") onClose();
       else if (outcome.kind === "failed") setError(outcome.message);
     } finally {
-      setImporting(false);
+      if (!request.signal.aborted) {
+        pendingImport.current = null;
+        setImporting(false);
+      }
     }
   };
 

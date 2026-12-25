@@ -81,7 +81,8 @@ describe("the view library", () => {
     it("never writes a built-in, or the word builtIn, to storage", () => {
       state().create("One", CRITERIA, LAYOUT);
       state().duplicate(EVTX_BUILT_IN_VIEWS[0]);
-      const text = localStorage.getItem(EVTX_VIEWS_STORAGE_KEY)!;
+      const text = localStorage.getItem(EVTX_VIEWS_STORAGE_KEY);
+      if (text === null) throw new Error("Expected saved views in storage");
       expect(text).not.toMatch(/builtIn|builtin:/);
       expect(stored().state.views.map((v: { name: string }) => v.name)).toEqual(["One", "Enrollment triage copy"]);
     });
@@ -90,7 +91,8 @@ describe("the view library", () => {
       state().create("One", CRITERIA, LAYOUT);
       state().create("Two", OTHER_CRITERIA, null);
       const before = JSON.stringify(state().views);
-      const written = localStorage.getItem(EVTX_VIEWS_STORAGE_KEY)!;
+      const written = localStorage.getItem(EVTX_VIEWS_STORAGE_KEY);
+      if (written === null) throw new Error("Expected both views to be persisted");
       // Setting state writes it too, so put back what the two views wrote.
       useEvtxViewStore.setState({ views: [] });
       localStorage.setItem(EVTX_VIEWS_STORAGE_KEY, written);

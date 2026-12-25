@@ -1243,6 +1243,45 @@ describe("EvtxViewStrip Import views...", () => {
     expect(useEvtxViewStore.getState().views).toHaveLength(MAX_CUSTOM_VIEWS);
   });
 
+  const cancelPendingRead = async () => {
+    const read = deferred<string>();
+    const dialog = await importFile(read.promise);
+    await waitFor(() => expect(readTextFile).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    return read;
+  };
+
+  it("ignores a cancelled read that succeeds during Rename", async () => {
+    const mine = makeView("Mine");
+    const read = await cancelPendingRead();
+    fireEvent.contextMenu(card("Mine"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Rename..." }));
+    const rename = await screen.findByRole("dialog", { name: "Rename view" });
+    await act(async () => { read.resolve(buildViewExport([bodyOf("Stale")])); });
+    expect.soft(screen.queryByRole("dialog", { name: "Rename view" })).toBe(rename);
+    expect.soft(useEvtxViewStore.getState().views).toEqual([mine]);
+    expect(importNotice()).toBeNull();
+  });
+
+  it("ignores a cancelled read that rejects during a new import", async () => {
+    const read = await cancelPendingRead();
+    fireEvent.click(card("New view"));
+    const dialog = screen.getByRole("dialog", { name: "New view" });
+    const button = within(dialog).getByRole("button", { name: "Import views..." });
+    expect.soft(button).toBeEnabled();
+    const next = deferred<string>();
+    vi.mocked(readTextFile).mockReturnValueOnce(next.promise);
+    await act(async () => { fireEvent.click(button); });
+    expect.soft(readTextFile).toHaveBeenCalledTimes(2);
+    await act(async () => { read.reject(new Error("Old read failed")); });
+    expect.soft(within(dialog).queryByRole("alert")).toBeNull();
+    expect.soft(button).toBeDisabled();
+    await act(async () => { next.resolve(buildViewExport([bodyOf("Current")])); });
+    expect(useEvtxViewStore.getState().views.map((view) => view.name)).toEqual(["Current"]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("does not open a second picker while one is open", async () => {
     const picking = deferred<string | null>();
     vi.mocked(open).mockReturnValue(picking.promise);
