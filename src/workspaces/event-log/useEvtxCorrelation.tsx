@@ -657,6 +657,19 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     setRetryNonce((nonce) => nonce + 1);
   }, []);
 
+  // Keep the latest loaded count with the model while a replacement scan runs.
+  const displayed = run.detail ?? run.counts;
+  if (
+    displayed &&
+    displayed.builtFor === key &&
+    displayed.scope &&
+    scope &&
+    displayed.scope.loadedCount !== scope.loadedCount
+  ) {
+    const updated = { ...displayed, scope };
+    setRun(run.detail ? { ...run, detail: updated } : { ...run, counts: updated });
+  }
+
   return useMemo<EvtxCorrelationData>(() => {
     const primary = run.detail ?? run.counts;
     return {

@@ -709,6 +709,35 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(full.result.current.scope).toEqual(scope(4));
     });
 
+    it("retains the latest scope of the displayed model during a replacement scan", async () => {
+      const first = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1 });
+      const props = first.props({ needItems: true, scope: scope(10) });
+      const { result, rerender } = renderHook(
+        (p: UseEvtxCorrelationOptions) => useEvtxCorrelation(p),
+        { initialProps: props },
+      );
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      const model = result.current.model;
+      const updated = { ...scope(10), loadedCount: 11 };
+      rerender({ ...props, scope: updated });
+      expect(result.current.scope).toEqual(updated);
+      expect(result.current.model).toBe(model);
+
+      const next = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 2 });
+      next.originGate = gate();
+      rerender(next.props({ needItems: true, scope: scope(3) }));
+      await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
+      expect(result.current.model).toBe(model);
+      expect(result.current.scope).toEqual(updated);
+
+      act(() => next.originGate?.open());
+      await waitFor(() => {
+        expect(result.current.stage).toBe("ready");
+        expect(result.current.model).not.toBe(model);
+        expect(result.current.scope).toEqual(scope(3));
+      });
+    });
+
     it("is null before any session, and when the caller did not know it", async () => {
       expect(renderHook(() => useEvtxCorrelation(NONE)).result.current.scope).toBeNull();
       const session = new FakeSession({ itemCount: 50, pairs: [[1, 2]] });

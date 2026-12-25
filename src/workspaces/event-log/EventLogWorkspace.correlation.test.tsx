@@ -274,6 +274,39 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(total).toBe(3);
   });
 
+  it("updates correlation scope without rebuilding when a hidden live event arrives", async () => {
+    useEvtxStore.setState({
+      records: [recordFor(1), recordFor(2)],
+      sourceMode: "live",
+      filterLevels: new Set(["Information"]),
+    });
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(lastHookCall().status).not.toBeNull());
+    fireEvent.click(tab("Correlation"));
+    await within(await screen.findByTestId("correlation-view")).findByRole("figure", { name: /^Lane plot for / });
+    expect(screen.queryByTestId("correlation-notices")).not.toBeInTheDocument();
+    const { status, initialPage } = lastHookCall();
+    const builds = mocks.buildAnalysis.mock.calls.length;
+
+    act(() => useEvtxStore.setState({ records: [...useEvtxStore.getState().records, hiddenRecord(3)] }));
+
+    expect(await screen.findByTestId("correlation-notices")).toHaveTextContent(
+      "Links and strengths are computed over the 2 events visible.",
+    );
+    expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 3 });
+    expect(lastRailScope()).toBe(lastHookCall().scope);
+    expect(lastHookCall().status).toBe(status);
+    expect(lastHookCall().initialPage).toBe(initialPage);
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(builds);
+
+    mocks.buildAnalysis.mockReturnValueOnce(new Promise(() => undefined));
+    act(() => useEvtxStore.setState({ filterLevels: new Set(["Information", "Verbose"]) }));
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(builds + 1));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
+      "Links and strengths are computed over the 2 events visible.",
+    );
+  });
+
   it("counts the hidden event as loaded, so the session is narrowed (visible < loaded)", async () => {
     await buildPendingWithAHiddenAppend();
     expect(lastHookCall().scope).toEqual(SESSION_SCOPE);
