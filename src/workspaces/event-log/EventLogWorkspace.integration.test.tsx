@@ -30,10 +30,7 @@ vi.mock("./EvtxViewBar", () => ({ EvtxViewBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({ EvtxTimeline: () => null }));
 vi.mock("./EvtxInsightsRail", () => ({
-  EvtxInsightsRail: (props: unknown) => {
-    mocks.rail(props);
-    return null;
-  },
+  EvtxInsightsRail: (props: unknown) => mocks.rail(props) ?? null,
 }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 
@@ -229,6 +226,72 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
       expect(mocks.buildAnalysis.mock.calls[1][0].entries).toEqual(active);
       expect(lastRailProps().scopeLogCount).toBe(active.length);
+    });
+
+    it("keeps the source query scoped when clearing the transient time range", async () => {
+      const { EvtxInsightsRail } = await vi.importActual<typeof import("./EvtxInsightsRail")>("./EvtxInsightsRail");
+      mocks.rail.mockImplementation((props) => <EvtxInsightsRail {...props} />);
+      mocks.buildAnalysis.mockImplementation(async ({ entries }: { entries: LogEntry[] }) => {
+        const result = analysisResult(`logs-${entries.length}`, 0);
+        return {
+          ...result,
+          status: { ...result.status, logItems: entries.length, totalItems: entries.length },
+          initialPage: { ...result.initialPage, logItems: entries.length, totalItems: entries.length },
+          diagnosis: {
+            findings: [], evidence: [], coverageGaps: [], correlations: [], events: [],
+            overview: {
+              outcome: "noFindings", headline: "No findings", findingCount: 0, actionableFindingCount: 0,
+              coverageGapCount: 0, evidenceCount: 0, correlationCount: 0, errorTokenEventCount: 0,
+            },
+          },
+        };
+      });
+      seed([RECORD]);
+      const retiredSource = { path: "C:/logs/AppIntent.log", identity: "old" };
+      const start = { ...logEntry(1), retiredSource, timestamp: 1000 };
+      const end = { ...logEntry(2), retiredSource, timestamp: 2000 };
+      const untimed = { ...logEntry(3), retiredSource, timestamp: null, mergeTimestamp: 1500 };
+      useLogStore.setState({
+        activeSource: { kind: "file", path: LOG_A },
+        sourceOpenMode: "single-file",
+        entries: [
+          start, end, untimed, logEntry(4), { ...logEntry(5), timestamp: null },
+          { ...textLog(LOG_B, 6), retiredSource, timestamp: 1500 },
+          { ...textLog(LOG_B, 7), retiredSource, timestamp: null },
+        ],
+      });
+      useEvtxStore.getState().setFilterSearch("source:AppIntent.log");
+      useEvtxStore.getState().setTimeRange({ startMs: 1000, endMs: 2000 });
+      const view = render(<EventLogWorkspace />);
+      const panel = () => view.getByLabelText("Operational diagnosis");
+      await waitFor(() => expect(panel()).toHaveTextContent("Scoped to 0 visible events, 1 open log entry"));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(expect.objectContaining({ records: [], entries: [start] }));
+      expect(view.getByText("1 open log entry without a timestamp is hidden by this range.")).toBeVisible();
+      expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
+
+      fireEvent.click(view.getByRole("button", { name: /^Remove Time: brushed/ }));
+      expect(useEvtxStore.getState().filterSearch).toBe("source:AppIntent.log");
+      expect(view.queryByText(/open log entr.*without a timestamp/)).toBeNull();
+      await waitFor(() => expect(panel()).toHaveTextContent("Scoped to 0 visible events, 3 open log entries"));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(expect.objectContaining({ records: [], entries: [start, end, untimed] }));
+      expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
+
+      const { setFilterSearch, setQuickFilter, quickFilter } = useEvtxStore.getState();
+      act(() => { setFilterSearch("id:777"); });
+      await waitFor(() => expect(panel()).toHaveTextContent("Scoped to 0 visible events, 5 open log entries"));
+      expect(panel()).toHaveTextContent("Text logs are not scoped.");
+      // All entries match, but the source restriction still applies to the diagnosis.
+      act(() => { setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "hide", query: "source:Other.log" }); });
+      await waitFor(() => expect(panel()).not.toHaveTextContent("Text logs are not scoped."));
+      expect(panel()).toHaveTextContent("Scoped to 0 visible events, 5 open log entries");
+      const builds = mocks.buildAnalysis.mock.calls.length;
+      act(() => { setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "show", query: "source:.log" }); });
+      act(() => { setQuickFilter({ ...quickFilter, mode: "fieldQuery", query: "source:" }); });
+      expect(useEvtxStore.getState().quickFilter.query).toBe("source:.log");
+      expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
+      expect(mocks.buildAnalysis).toHaveBeenCalledTimes(builds);
+      act(() => { setQuickFilter(quickFilter); });
+      await waitFor(() => expect(panel()).toHaveTextContent("Text logs are not scoped."));
     });
 
     it("keeps the Time chip usable when a log-only source has no matching lines", async () => {
@@ -485,6 +548,64 @@ describe("EventLogWorkspace text-log wiring", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+  });
+
+  it("updates analysis source membership with unchanged events and preserves acquisition gaps", async () => {
+    vi.useFakeTimers();
+    seed([RECORD]);
+    const app = textLog("C:/logs/AppIntent.log", 1);
+    const other = textLog("C:/logs/Other.log", 2);
+    const gap = { source: "Security", kind: "accessDenied" as const, reason: "Access is denied (5)" };
+    useLogStore.setState({ entries: [app, other], sourceOpenMode: "merged" });
+    useEvtxStore.setState({ coverageDetails: [gap] });
+    const { setFilterSearch, setQuickFilter, quickFilter } = useEvtxStore.getState();
+    const check = async (entries: LogEntry[], records: EvtxRecord[] = [RECORD]) => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect.soft(mocks.buildAnalysis).toHaveBeenLastCalledWith(
+        expect.objectContaining({ entries, records, coverageGaps: [gap] }),
+      );
+    };
+    setFilterSearch("id:42");
+    const view = render(<EventLogWorkspace />);
+    await check([app, other]);
+    const applied = "id:42 OR source:APPINTENT.log";
+    act(() => setFilterSearch(applied));
+    await check([app]);
+    act(() => setFilterSearch("source:Other.log level:"));
+    await check([app]);
+    fireEvent.click(view.getByRole("button", { name: `Remove Search: ${applied}` }));
+    await check([app, other]);
+    act(() => setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "hide", query: "source:AppIntent.log" }));
+    await check([other]);
+    act(() => setQuickFilter({ ...quickFilter, mode: "fieldQuery", query: "source:" }));
+    await check([other]);
+    act(() => {
+      setQuickFilter(quickFilter);
+      setFilterSearch("source:AppIntent.log");
+    });
+    await check([app], []);
+    act(() => setFilterSearch("source:no-such-log"));
+    await check([], []);
+    act(() => setFilterSearch('source:no-such-log OR "line 2"'));
+    await check([other], []);
+    act(() => setFilterSearch("source:AppIntent.log id:42"));
+    await check([], []);
+    act(() => setFilterSearch("source:.log -source:Other.log"));
+    await check([app], []);
+  });
+
+  it.each(["single-file", "aggregate-folder"] as const)("applies analysis source labels after %s scope", async (mode) => {
+    seed([RECORD]);
+    const retired = { ...textLog(LOG_A, 1), retiredSource: { path: "C:/logs/AppIntent.log", identity: "old" } };
+    useLogStore.setState({
+      sourceOpenMode: mode,
+      activeSource: mode === "single-file" ? { kind: "file", path: LOG_A } : { kind: "folder", path: "C:/logs" },
+      entries: [retired, textLog(LOG_A, 2), textLog("C:/other/AppIntent.log", 3)],
+    });
+    useEvtxStore.getState().setFilterSearch("source:AppIntent.log");
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+    expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual([retired]);
   });
 
   it("builds a new session with the entries of a text log opened after mount", async () => {

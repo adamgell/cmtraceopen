@@ -43,6 +43,8 @@ interface EvtxInsightsRailProps {
   records: readonly EvtxRecord[];
   /** Open log entries included separately in the analysis session. */
   scopeLogCount?: number;
+  /** A source field query applies to the open logs, even if every line matches. */
+  sourceScoped?: boolean;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
@@ -102,6 +104,7 @@ export function EvtxInsightsRail({
   summary,
   records,
   scopeLogCount = 0,
+  sourceScoped = false,
   pending = false,
   error = null,
 }: EvtxInsightsRailProps) {
@@ -144,8 +147,7 @@ export function EvtxInsightsRail({
     scopeCount: number | null;
     scopeTextCount: number;
     scopeLogCount: number;
-    loadedCount: number;
-    timeScoped: boolean;
+    loadedCount: number | undefined;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     const { sourceMode, loadedChannels, timeRange } = useEvtxStore.getState();
@@ -172,8 +174,7 @@ export function EvtxInsightsRail({
       scopeCount: eventsRead ? events : null,
       scopeTextCount,
       scopeLogCount,
-      loadedCount,
-      timeScoped: timeRange !== null,
+      loadedCount: timeRange !== null || sourceScoped ? undefined : loadedCount,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
@@ -297,7 +298,7 @@ export function EvtxInsightsRail({
           scopeCount={shown?.scopeCount ?? null}
           scopeTextCount={shown?.scopeTextCount ?? 0}
           scopeLogCount={shown?.scopeLogCount ?? 0}
-          loadedCount={shown?.timeScoped ? undefined : shown?.loadedCount}
+          loadedCount={shown?.loadedCount}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           activeEventId={activeEventId}

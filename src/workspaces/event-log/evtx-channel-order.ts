@@ -135,6 +135,16 @@ export function orderChannelNames(names: readonly string[]): string[] {
   return [...ordered];
 }
 
+/** Unopened sources have no table records and must never shift a listed channel’s color. */
+export function channelColorIndices(
+  listed: readonly string[],
+  unopened: readonly string[] = [],
+): Map<string, number> {
+  const names = orderChannelNames(listed);
+  if (unopened.length > 0) names.push(...orderChannelNames(unopened));
+  return new Map(names.map((name, position) => [name, position] as const));
+}
+
 /**
  * True for the file name an EVTX archive member carries: `.evtx`, or a rotation `.evtx.N`
  * (`is_evtx_name` in archive.rs, which looks at the part after the last "/").

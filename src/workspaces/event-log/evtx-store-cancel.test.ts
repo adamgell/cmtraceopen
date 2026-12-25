@@ -135,6 +135,35 @@ describe("cancelling an in-flight channel load", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("keeps a selected sibling refusal when stopping a Load waiting for Clear", async () => {
+    const pending = deferred<{ channel: string; result: { status: "cleared" } }>();
+    const refusal = { source: "Setup", kind: "accessDenied" as const, reason: "Polling read was refused" };
+    useEvtxStore.setState({
+      sourceMode: "live", loadedChannels: new Set(["Application", "Security"]),
+      selectedChannels: new Set(["Application", "Security", "Setup", "System"]),
+      tailCoverageGaps: [refusal],
+    });
+    invoke.mockImplementation((name: string) => name === "evtx_clear_channel" ? pending.promise : undefined);
+    const gaps = () => {
+      const { coverageDetails, tailCoverageGaps } = useEvtxStore.getState();
+      return [...coverageDetails, ...tailCoverageGaps];
+    };
+    const clear = useEvtxStore.getState().clearChannel("Application", true);
+    const load = useEvtxStore.getState().queryChannels(["System"]);
+    const waiting = gaps();
+    await cancelActiveLoad();
+    const stopped = gaps();
+    pending.resolve({ channel: "Application", result: { status: "cleared" } });
+    await expect(clear).resolves.toEqual({ status: "cleared" });
+    await load;
+    const settled = gaps();
+    useEvtxStore.setState({ tailCoverageGaps: [] });
+    expect(invoke).not.toHaveBeenCalledWith("evtx_query_channels", expect.anything());
+    expect(waiting).toEqual([refusal]);
+    expect.soft(stopped).toEqual([refusal]);
+    expect(settled).toEqual([refusal]);
+  });
+
   it("stops a Load waiting for Clear before any query starts", async () => {
     const pendingClear = deferred<{ channel: string; result: { status: "cleared" } }>();
     useEvtxStore.setState({ sourceMode: "live", loadedChannels: new Set(["Application", "Security"]) });
