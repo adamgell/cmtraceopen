@@ -47,9 +47,8 @@ import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS, scopeFailureText } from "
 import viewSource from "./EvtxCorrelationView.tsx?raw";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { originLookup } from "./evtx-correlation-origin-index";
-import { useEvtxCorrelationStore } from "./evtx-correlation-store";
+import { openCorrelationView, openUnplacedList, useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
-import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { pickRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import { allGroupKeys } from "./evtx-filter";
