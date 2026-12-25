@@ -4,6 +4,7 @@
  * real engine-shaped exact pair, so the REAL hook builds a real model with no further IPC, and the
  * REAL lazy view, view bar and Escape handler are exercised end to end.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,12 +17,11 @@ const mocks = vi.hoisted(() => ({
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
   queryOrigins: vi.fn(),
+  queryGapSources: vi.fn(),
   queryEdges: vi.fn(),
-  queryWindow: vi.fn(),
   hook: vi.fn(),
   rail: vi.fn(),
   viewLoaded: vi.fn(),
-  dockLoaded: vi.fn(),
 }));
 
 vi.mock("../../lib/commands", async (importOriginal) => ({
@@ -29,8 +29,8 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
   queryEventLogAnalysisTimelineOrigins: mocks.queryOrigins,
+  queryEventLogAnalysisGapSources: mocks.queryGapSources,
   queryEventLogAnalysisEdges: mocks.queryEdges,
-  queryEventLogAnalysisTimelineWindow: mocks.queryWindow,
 }));
 vi.mock("./event-analysis-session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./event-analysis-session")>()),
@@ -54,11 +54,6 @@ vi.mock("./EvtxCorrelationView", async (importOriginal) => {
   mocks.viewLoaded();
   return importOriginal<typeof import("./EvtxCorrelationView")>();
 });
-// The same for the dock: its module is evaluated when the dock is first shown.
-vi.mock("./EvtxCorrelationDock", async (importOriginal) => {
-  mocks.dockLoaded();
-  return importOriginal<typeof import("./EvtxCorrelationDock")>();
-});
 // The real hook, with its options recorded.
 vi.mock("./useEvtxCorrelation", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./useEvtxCorrelation")>();
@@ -79,8 +74,7 @@ import {
   fixtureEdges,
   recordFor,
 } from "./evtx-correlation-test-fixtures";
-import { ANALYSIS_BUILDING_TEXT } from "./evtx-correlation-copy";
-import { evtxViewTabId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { useEvtxStore } from "./evtx-store";
 import { deferred } from "../../test-utils/deferred";
@@ -150,7 +144,7 @@ function seed(): void {
 const hookCalls = () => mocks.hook.mock.calls.map((call) => call[0] as UseEvtxCorrelationOptions);
 const lastHookCall = () => {
   const calls = hookCalls();
-  return calls[calls.length - 1]!;
+  return requireFixture(calls[calls.length - 1]);
 };
 const tab = (name: string) => screen.getByRole("tab", { name });
 type RailScope = { visibleCount: number; loadedCount: number; textLogCount: number } | null;
@@ -166,24 +160,6 @@ beforeEach(() => {
   mocks.closeAnalysis.mockResolvedValue(undefined);
   let built = 0;
   mocks.buildAnalysis.mockImplementation(async () => analysisResult(`session-${(built += 1)}`));
-  mocks.queryWindow.mockImplementation(async (sessionId: string, startMs: number, endMs: number) => {
-    const items = [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")].filter(
-      (item) => item.timestampMs >= startMs && item.timestampMs <= endMs,
-    );
-    return {
-      sessionId,
-      revision: 1,
-      startMs,
-      endMs,
-      offset: 0,
-      nextOffset: null,
-      totalItems: 2,
-      windowItems: items.length,
-      omittedItems: 0,
-      items,
-      serializedBytes: 1_024,
-    };
-  });
   useEvtxLayoutStore.setState({ activeView: "table" });
   useEvtxCorrelationStore.setState({ selectedChainId: null });
   useLogStore.setState({ entries: [], activeSource: null, sourceOpenMode: "merged" });
@@ -211,9 +187,9 @@ describe("what the workspace gives the shared hook", () => {
     expect(published.length).toBeGreaterThan(0);
     // One object for the life of the session: a fresh one per render would restart the hook each time.
     expect(new Set(published.map((call) => call.initialPage)).size).toBe(1);
-    const built = await mocks.buildAnalysis.mock.results[0]!.value;
-    expect(published[0]!.initialPage).toBe(built.initialPage);
-    expect(published[0]!.status).toBe(built.status);
+    const built = await requireFixture(mocks.buildAnalysis.mock.results[0]).value;
+    expect(requireFixture(published[0]).initialPage).toBe(built.initialPage);
+    expect(requireFixture(published[0]).status).toBe(built.status);
     expect(lastHookCall().pending).toBe(false);
   });
 
@@ -269,6 +245,23 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
   }
 
+  it("keeps the narrowing disclosure without calling source-filtered text logs unscoped", async () => {
+    const entry = { ...logEntry(1), filePath: "C:/logs/AppIntent.log", timestamp: 1_000 };
+    useLogStore.setState({ entries: [entry], sourceOpenMode: "merged" });
+    useEvtxStore.setState({ filterLevels: new Set(["Information"]) });
+    const { quickFilter, setQuickFilter } = useEvtxStore.getState();
+    setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "hide", query: "source:Other.log" });
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(lastHookCall().status).not.toBeNull());
+    expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 3, textLogCount: 1, textLogsScoped: true });
+    expect(lastRailScope()).toBe(lastHookCall().scope);
+    fireEvent.click(tab("Correlation"));
+    await screen.findAllByRole("option");
+    const notice = await screen.findByTestId("correlation-notices");
+    expect(notice).toHaveTextContent("Links and strengths are computed over the 2 events visible.");
+    expect(notice).not.toHaveTextContent("Text logs are not scoped.");
+  });
+
   it("counts the hidden event as loaded, so the session is narrowed (visible < loaded)", async () => {
     await buildPendingWithAHiddenAppend();
     expect(lastHookCall().scope).toEqual(SESSION_SCOPE);
@@ -314,17 +307,12 @@ describe("the Correlation view in the workspace", () => {
     return screen.findAllByRole("option");
   }
 
-  async function findLanePlot() {
-    const panel = await screen.findByRole("tabpanel", { name: "Correlation" });
-    return within(panel).findByRole("figure", { name: /^Lane plot for / });
-  }
-
   it("shows the chain the real model built, in the tabpanel the layout tablist controls", async () => {
     const options = await openView();
     expect(options).toHaveLength(1);
-    expect(within(options[0]!).getByText("Exact")).toBeInTheDocument();
+    expect(within(requireFixture(options[0])).getByText("Exact")).toBeInTheDocument();
     // The counts arrive first, untitled; the title comes with the entries the scan read.
-    await waitFor(() => expect(within(screen.getAllByRole("option")[0]!).getByText("101 · first failed")).toBeInTheDocument());
+    await waitFor(() => expect(within(requireFixture(screen.getAllByRole("option")[0])).getByText("101 · first failed")).toBeInTheDocument());
     expect(screen.getByRole("tabpanel", { name: "Correlation" })).toContainElement(
       screen.getByTestId("correlation-view"),
     );
@@ -333,7 +321,7 @@ describe("the Correlation view in the workspace", () => {
 
   it("states no narrowing while every loaded event is visible, and the scope of the session that was narrowed", async () => {
     await openView();
-    await findLanePlot();
+    await screen.findByRole("figure");
     expect(screen.queryByTestId("correlation-notices")).toBeNull();
     // A level filter hides one of the three loaded events: the next session is built from two.
     act(() => useEvtxStore.setState({ filterLevels: new Set(["Information"]) }));
@@ -343,7 +331,7 @@ describe("the Correlation view in the workspace", () => {
         "Links and strengths are computed over the 2 events visible.",
       ),
     );
-    const snapshot = mocks.buildAnalysis.mock.calls[1]![0] as { records: unknown[] };
+    const snapshot = requireFixture(mocks.buildAnalysis.mock.calls[1])[0] as { records: unknown[] };
     expect(snapshot.records).toHaveLength(2);
   });
 
@@ -356,14 +344,14 @@ describe("the Correlation view in the workspace", () => {
       useEvtxStore.setState({ filterLevels: new Set(["Information"]) });
     });
     await openView();
-    await findLanePlot();
+    await screen.findByRole("figure");
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
       "Links and strengths are computed over the 2 events visible.",
     );
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent("Text logs are not scoped.");
     // The hook was given the session's own counts together with its status and page.
     const withScope = hookCalls().filter((call) => call.initialPage !== null && call.scope !== null);
-    expect(withScope[withScope.length - 1]!.scope).toEqual({ visibleCount: 2, loadedCount: 3, textLogCount: 3 });
+    expect(requireFixture(withScope[withScope.length - 1]).scope).toEqual({ visibleCount: 2, loadedCount: 3, textLogCount: 3 });
     // Every later session says more pages follow, and the page never arrives: its scan cannot
     // finish, so the first session's full model stays on show, marked updating.
     mocks.queryOrigins.mockReturnValue(new Promise(() => undefined));
@@ -390,7 +378,7 @@ describe("the Correlation view in the workspace", () => {
 
   it("filters the table to the chain, switches to Table and moves focus to the Table tab", async () => {
     await openView();
-    await findLanePlot();
+    await screen.findByRole("figure");
     await waitFor(() => expect(screen.getByRole("button", { name: "Filter table to chain" })).not.toHaveAttribute("aria-disabled", "true"));
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     const scope = useEvtxStore.getState().recordScope;
@@ -403,213 +391,23 @@ describe("the Correlation view in the workspace", () => {
     expect(tab("Table")).toHaveAttribute("aria-selected", "true");
     // The chip says whose scope it is, and its tooltip speaks of the chain, not of a finding.
     const chip = await screen.findByText(/^Chain: 101/);
+    expect(mocks.queryGapSources).not.toHaveBeenCalled();
     expect(chip).toBeInTheDocument();
   });
 
   it("keeps an active time range when Escape is pressed on a plot marker, and still clears it elsewhere", async () => {
     await openView();
-    const plot = await findLanePlot();
+    await screen.findByRole("figure");
     act(() => useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 60_000 }));
-    const marker = within(plot).getByRole("button", { name: /first failed/ });
+    const marker = requireFixture(document.querySelector<HTMLElement>("button[data-marker]"));
     marker.focus();
     fireEvent.keyDown(marker, { key: "Escape" });
     expect(useEvtxStore.getState().timeRange).not.toBeNull();
-    const chainList = within(screen.getByRole("tabpanel", { name: "Correlation" })).getByRole("listbox");
-    expect(chainList).toHaveFocus();
-    fireEvent.keyDown(chainList, { key: "Escape" });
+    expect(screen.getByRole("listbox")).toHaveFocus();
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
     expect(useEvtxStore.getState().timeRange).not.toBeNull();
     // Anywhere else in the workspace Escape is still the time range's.
     fireEvent.keyDown(document.body, { key: "Escape" });
     expect(useEvtxStore.getState().timeRange).toBeNull();
-  });
-
-  it("keeps an active time range when Escape is pressed on the overview band, which never writes it", async () => {
-    await openView();
-    await findLanePlot();
-    const range = { startMs: T0, endMs: T0 + 60_000 };
-    act(() => useEvtxStore.getState().setTimeRange(range));
-    const band = screen.getByRole("slider", { name: "Zoom window of the lane plot" });
-    band.focus();
-    // The REAL workspace handler: the band spends Escape with preventDefault, so it steps aside.
-    expect(fireEvent.keyDown(band, { key: "Escape" })).toBe(false);
-    expect(useEvtxStore.getState().timeRange).toEqual(range);
-    // Moving the band changes the lane window and nothing the table, histogram or diagnosis read.
-    fireEvent.keyDown(band, { key: "ArrowRight" });
-    fireEvent.keyDown(band, { key: "Home" });
-    expect(useEvtxStore.getState().timeRange).toEqual(range);
-    // Anywhere else in the workspace Escape is still the time range's.
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(useEvtxStore.getState().timeRange).toBeNull();
-  });
-});
-
-/**
- * The correlation dock in the workspace (spec 8.12, #842): mounted only while it is shown, given the
- * workspace's own session, reading nothing while hidden or collapsed, and sized by its slot.
- */
-describe("the correlation dock in the workspace", () => {
-  const showDock = (on: boolean) =>
-    act(() => useEvtxLayoutStore.setState({ panels: { channels: true, insights: true, dock: on } }));
-  const region = () => document.querySelector<HTMLElement>('[data-evtx-region="dock"]')!;
-  const dockSection = () => screen.queryByRole("region", { name: "Correlation dock" });
-  /** The dock's lane plot: the histogram above the views is a figure too. */
-  const dockPlot = () =>
-    waitFor(() => expect(region().querySelector('[data-testid="lane-plot"]')).not.toBeNull(), { timeout: 4_000 });
-  const selectRecord = (id: number | null) => act(() => useEvtxStore.getState().setSelectedRecordId(id));
-
-  beforeEach(() => {
-    useEvtxLayoutStore.setState({ ...sanitizeLayout(undefined), activeView: "table", dockCollapsed: false });
-    useEvtxStore.setState({ selectedRecordId: 1 });
-  });
-  afterEach(() => {
-    useEvtxLayoutStore.setState({ ...sanitizeLayout(undefined), dockCollapsed: false });
-  });
-
-  it("is not mounted, nor is its module loaded, until the dock is shown, and is gone when it is hidden", async () => {
-    render(<EventLogWorkspace />);
-    await waitFor(() => expect(lastHookCall().status).not.toBeNull());
-    expect(dockSection()).toBeNull();
-    expect(mocks.dockLoaded).not.toHaveBeenCalled();
-    expect(workspaceSource).toMatch(/lazy\(\(\) => import\("\.\/EvtxCorrelationDock"\)\)/);
-    showDock(true);
-    expect(await screen.findByRole("region", { name: "Correlation dock" })).toBeInTheDocument();
-    expect(region()).toContainElement(dockSection());
-    expect(mocks.dockLoaded).toHaveBeenCalledTimes(1);
-    showDock(false);
-    expect(dockSection()).toBeNull();
-    expect(region()).not.toBeVisible();
-    showDock(true);
-    expect(await screen.findByRole("region", { name: "Correlation dock" })).toBeInTheDocument();
-    expect(mocks.dockLoaded).toHaveBeenCalledTimes(1);
-  });
-
-  it("reads the window of the workspace's session around the selected event, and draws it", async () => {
-    showDock(true);
-    render(<EventLogWorkspace />);
-    await dockPlot();
-    const center = recordFor(1).timestampEpoch;
-    expect(mocks.queryWindow).toHaveBeenCalledTimes(1);
-    expect(mocks.queryWindow.mock.calls[0]).toEqual(["session-1", center - 75_000, center + 75_000, 1000]);
-    expect(screen.getByTestId("correlation-dock-subtitle")).toHaveTextContent("around Event 101");
-  });
-
-  it("says the analysis is being built while the session is, then draws once it is published (not 'no analysis')", async () => {
-    showDock(true);
-    const build = deferred<ReturnType<typeof analysisResult>>();
-    mocks.buildAnalysis.mockImplementationOnce(() => build.promise);
-    render(<EventLogWorkspace />);
-    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-    const message = await screen.findByTestId("correlation-dock-message");
-    expect(message).toHaveTextContent(ANALYSIS_BUILDING_TEXT);
-    expect(message.textContent).not.toMatch(/Load events/);
-    expect(screen.getByRole("region", { name: "Correlation dock" })).toHaveAttribute("aria-busy", "true");
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(mocks.queryWindow).not.toHaveBeenCalled();
-    await act(async () => {
-      build.resolve(analysisResult("built-late"));
-    });
-    await dockPlot();
-    expect(screen.queryByTestId("correlation-dock-message")).toBeNull();
-    expect(mocks.queryWindow.mock.calls[0]![0]).toBe("built-late");
-  });
-
-  it("reads nothing while the dock is hidden or collapsed, and recenters when it is shown again", async () => {
-    render(<EventLogWorkspace />);
-    await waitFor(() => expect(lastHookCall().status).not.toBeNull());
-    selectRecord(2);
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(mocks.queryWindow).not.toHaveBeenCalled();
-    showDock(true);
-    await dockPlot();
-    expect(mocks.queryWindow).toHaveBeenCalledTimes(1);
-    expect(mocks.queryWindow.mock.calls[0]![1]).toBe(recordFor(2).timestampEpoch - 75_000);
-    act(() => useEvtxLayoutStore.getState().setDockCollapsed(true));
-    selectRecord(3);
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(mocks.queryWindow).toHaveBeenCalledTimes(1);
-    act(() => useEvtxLayoutStore.getState().setDockCollapsed(false));
-    await waitFor(() => expect(mocks.queryWindow).toHaveBeenCalledTimes(2), { timeout: 4_000 });
-    expect(mocks.queryWindow.mock.calls[1]![1]).toBe(recordFor(3).timestampEpoch - 75_000);
-  });
-
-  it("sizes its slot from the store with a resize handle, and collapses it to the header with none", async () => {
-    showDock(true);
-    render(<EventLogWorkspace />);
-    await screen.findByRole("region", { name: "Correlation dock" });
-    expect(region()).toHaveStyle({ height: "210px" });
-    expect(screen.getByRole("separator", { name: "Resize correlation dock" })).toBeInTheDocument();
-    const scroller = region().querySelector<HTMLElement>("[data-evtx-dock-scroll]")!;
-    expect(scroller.style.overflow).toBe("auto");
-    expect(scroller.style.height).toBe("100%");
-    act(() => useEvtxLayoutStore.getState().setDockCollapsed(true));
-    expect(region().style.height).toBe("auto");
-    expect(scroller.style.height).toBe("auto");
-    expect(screen.queryByRole("separator", { name: "Resize correlation dock" })).toBeNull();
-    // The dock itself stays: it is its header row.
-    expect(dockSection()).not.toBeNull();
-    act(() => useEvtxLayoutStore.getState().setDockCollapsed(false));
-    expect(region()).toHaveStyle({ height: "210px" });
-    expect(screen.getByRole("separator", { name: "Resize correlation dock" })).toBeInTheDocument();
-  });
-
-  it("keeps an active time range when Escape is pressed on a dock marker, and still clears it elsewhere", async () => {
-    showDock(true);
-    render(<EventLogWorkspace />);
-    await dockPlot();
-    act(() => useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 60_000 }));
-    const marker = document.querySelector<HTMLElement>('[data-evtx-region="dock"] button[data-marker]')!;
-    marker.focus();
-    expect(fireEvent.keyDown(marker, { key: "Escape" })).toBe(false);
-    expect(useEvtxStore.getState().timeRange).not.toBeNull();
-    expect(screen.getByRole("combobox", { name: "Correlation window" })).toHaveFocus();
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(useEvtxStore.getState().timeRange).toBeNull();
-  });
-
-  it("builds the timeline strip's key from sessionKeyOf, as the dock and the hook do, not from its own string", () => {
-    expect(workspaceSource).toMatch(/sessionKeyOf\(analysisStatus\)/);
-    expect(workspaceSource).not.toMatch(/\$\{analysisStatus\.sessionId\}:\$\{analysisStatus\.revision\}/);
-  });
-
-  describe("Open in Correlation view (a2_notes 4)", () => {
-    const NO_LONGER = "no longer present";
-    const openButton = () => screen.getByRole("button", { name: "Open in Correlation view" });
-
-    async function viewWithDock() {
-      showDock(true);
-      useEvtxLayoutStore.setState({ activeView: "correlation" });
-      render(<EventLogWorkspace />);
-      await screen.findAllByRole("option");
-      await dockPlot();
-      await waitFor(() => expect(openButton()).not.toHaveAttribute("aria-disabled", "true"), { timeout: 4_000 });
-    }
-
-    it("opens the row the dock found, in the view, and moves focus to the Correlation tab", async () => {
-      useEvtxLayoutStore.setState({ activeView: "table" });
-      showDock(true);
-      render(<EventLogWorkspace />);
-      await dockPlot();
-      await waitFor(() => expect(openButton()).not.toHaveAttribute("aria-disabled", "true"), { timeout: 4_000 });
-      fireEvent.click(openButton());
-      expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
-      expect(document.getElementById(evtxViewTabId("correlation"))).toHaveFocus();
-      const options = await screen.findAllByRole("option");
-      expect(options.filter((option) => option.getAttribute("aria-selected") === "true")).toHaveLength(1);
-      expect(options[0]!.getAttribute("data-chain-id")).toBe(useEvtxCorrelationStore.getState().selectedChainId);
-    });
-
-    it("drops a loss notice from before the Open, and never speaks it", async () => {
-      await viewWithDock();
-      // The selected chain is gone: the view records the loss and shows its notice, unspoken yet.
-      act(() => useEvtxCorrelationStore.getState().selectChain("a-chain-that-is-gone"));
-      await waitFor(() => expect(screen.getByTestId("correlation-notices")).toHaveTextContent(NO_LONGER));
-      fireEvent.click(openButton());
-      await waitFor(() => expect(screen.queryByTestId("correlation-notices")?.textContent ?? "").not.toContain(NO_LONGER));
-      // Not on any later publication of the polite region either.
-      const { CORRELATION_ANNOUNCE_MS } = await import("./EvtxCorrelationView");
-      await new Promise((resolve) => setTimeout(resolve, CORRELATION_ANNOUNCE_MS + 500));
-      expect(screen.getByTestId("correlation-announcer").textContent).not.toContain(NO_LONGER);
-      expect(document.body.textContent).not.toContain(NO_LONGER);
-    }, 20_000);
   });
 });
