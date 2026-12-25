@@ -5,10 +5,12 @@ import { afterEach, expect, it, vi } from "vitest";
 vi.mock("../../fixtures/event-log-data", () => {
   const input = JSON.parse(readFileSync("e2e/fixtures/event-log-engine-input.json", "utf8"));
   const replies = JSON.parse(readFileSync("e2e/fixtures/event-log-engine-replies.json", "utf8"));
+  const hash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  if (hash !== replies.provenance.inputSha256) throw new Error("Stale full event-log capture");
   return {
     buildParseResult: () => input,
-    loadEngineReplies: () => replies,
-    engineInputSha256: () => createHash("sha256").update(JSON.stringify(input)).digest("hex"),
+    loadEngineReplays: () => ({ [hash]: { records: input.records, replies } }),
+    engineInputSha256: () => hash,
     buildSourceSelections: () => [],
     buildSourceManifest: () => ({}),
   };
@@ -32,9 +34,11 @@ it("withholds the recorded analysis when the final chunk never arrives", async (
   const ipc: Record<string, (args: unknown) => unknown> = {};
   vi.stubGlobal("__e2e_ipc_overrides__", ipc);
   await import("../event-logs.spec");
-  const { buildParseResult, loadEngineReplies } = await import("../../fixtures/event-log-data");
-  const { records } = buildParseResult();
-  const replies = loadEngineReplies();
+  const { buildParseResult, engineInputSha256, loadEngineReplays } = await import("../../fixtures/event-log-data");
+  const parsed = buildParseResult();
+  const full = loadEngineReplays(parsed)[engineInputSha256(parsed)];
+  if (!full) throw new Error("Missing full event-log capture");
+  const { records, replies } = full;
   const installed = new Error("replay installed");
   const page = {
     addInitScript(init: (input: unknown) => void, input: unknown) {
