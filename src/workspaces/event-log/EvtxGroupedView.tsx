@@ -938,8 +938,13 @@ export function EvtxGroupedTable({
  * that started the wait. Changes during the wait do not restart it, so a live tail that never goes
  * quiet still updates the view every `ms` instead of starving it.
  */
-function useSettledValue<T>(value: T, ms: number, generation: number | null): T {
-  const [settled, setSettled] = useState({ value, generation });
+function useSettledValue<T>(
+  value: T,
+  ms: number,
+  generation: number | null,
+  loadedChannels: ReadonlySet<string>,
+): T {
+  const [settled, setSettled] = useState(() => ({ value, generation, loadedChannels }));
   const latest = useRef(value);
   useEffect(() => {
     latest.current = value;
@@ -947,12 +952,13 @@ function useSettledValue<T>(value: T, ms: number, generation: number | null): T 
   const pending = !Object.is(settled.value, value);
   useEffect(() => {
     if (!pending) return undefined;
-    const timer = setTimeout(() => setSettled({ value: latest.current, generation }), ms);
+    const timer = setTimeout(() => setSettled({ value: latest.current, generation, loadedChannels }), ms);
     return () => clearTimeout(timer);
-  }, [pending, settled, ms, generation]);
-  // A new load can reuse the same path and row IDs. Never offer actions on the old rows.
-  if (settled.generation !== generation) {
-    setSettled({ value, generation });
+  }, [pending, settled, ms, generation, loadedChannels]);
+  // Reloading a file or clearing a channel can free row IDs for reuse. A clear replaces
+  // loadedChannels without starting a new load. Retire the old actions in either case.
+  if (settled.generation !== generation || settled.loadedChannels !== loadedChannels) {
+    setSettled({ value, generation, loadedChannels });
     return value;
   }
   return settled.value;
@@ -1051,7 +1057,8 @@ export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds }: EvtxGrou
     ],
   );
   const loadGeneration = useEvtxStore((s) => s.loadGeneration);
-  const settled = useSettledValue(input, GROUPED_DEBOUNCE_MS, isLoading ? null : loadGeneration);
+  const loadedChannels = useEvtxStore((s) => s.loadedChannels);
+  const settled = useSettledValue(input, GROUPED_DEBOUNCE_MS, isLoading ? null : loadGeneration, loadedChannels);
   const result = useMemo(() => buildGroupSummaries(settled), [settled]);
   const showAll = useCallback(
     (eventId: number) => {

@@ -858,6 +858,48 @@ describe("a channel the store loaded only up to its bound", () => {
     useEvtxStore.getState().reset();
   });
 
+  it("drops cleared Grouped rows before a tail append reuses their IDs", async () => {
+    vi.useFakeTimers();
+    try {
+      const kept = rec({ id: 0, sourceLabel: "Live" });
+      const removed = rec({ id: 1, sourceLabel: "Live", channel: "Application", eventId: 1000, at: NOW - HOUR });
+      useEvtxStore.setState({
+        sourceMode: "live", timeWindow: "all", records: [kept, removed],
+        channels: ["System", "Application"].map((name) => ({ name, eventCount: 1, sourceType: "live" as const })),
+        loadedChannels: new Set(["System", "Application"]),
+        selectedChannels: new Set(["System", "Application"]),
+      });
+      function LiveGrouped() {
+        const records = useEvtxStore((state) => state.records);
+        return <EvtxGroupedView records={records} nowEpoch={NOW} />;
+      }
+      render(<LiveGrouped />);
+      fireEvent.click(disclosure(/^Event ID 1000,/));
+      const previous = screen.getByTestId("evtx-grouped-item-message");
+      expect(screen.getByRole("button", { name: "Show all 1 in table" })).toBeVisible();
+
+      vi.mocked(invoke).mockResolvedValueOnce({ channel: "Application", result: { status: "cleared" } });
+      await act(async () => {
+        expect((await useEvtxStore.getState().clearChannel("Application", true)).status).toBe("cleared");
+      });
+      expect(useEvtxStore.getState().records).toEqual([kept]);
+      expect.soft(previous).not.toBeInTheDocument();
+      expect.soft(screen.queryByRole("button", { name: /^Show all / })).toBeNull();
+      expect(disclosure(/^Event ID 7036,/)).toBeVisible();
+
+      const appended = rec({ id: removed.id, sourceLabel: "Live", eventId: 4625, at: NOW });
+      act(() => useEvtxStore.setState({ records: [kept, appended] }));
+      fireEvent.click(previous);
+      expect.soft(useEvtxStore.getState().selectedRecordId).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Event ID 4625,/ })).toBeNull();
+      act(() => vi.advanceTimersByTime(GROUPED_DEBOUNCE_MS));
+      expect(disclosure(/^Event ID 4625,/)).toBeVisible();
+      expect(screen.queryByRole("button", { name: /^Event ID 1000,/ })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("Show all keeps every loaded match visible without a capped refresh", async () => {
     liveSecurity(true);
     useEvtxLayoutStore.setState({ activeView: "grouped" });
