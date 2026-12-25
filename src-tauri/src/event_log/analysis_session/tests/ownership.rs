@@ -46,25 +46,56 @@ fn unplaced_preview_bounds_both_messages_without_losing_navigation() {
 }
 
 #[test]
-fn unplaced_preview_shares_the_byte_budget_and_counts_omitted_rows() {
+fn unplaced_preview_shares_the_byte_budget_and_counts_omitted_messages() {
     let mut records = correlated_records(200);
-    let message = "ordinary informational event".repeat(320);
+    let message = "ordinary\tinformational\tevent\t".repeat(320);
     for id in 201..=280 {
         let mut event = record(id, 0, &message);
         event.timestamp.clear();
         event.timestamp_epoch = None;
         records.push(event);
     }
-    let page = finalized_session(records).page(0, 1).unwrap();
-    assert!(page.total_edges > 0);
+    let session = finalized_session(records);
+    let timeline = session.finalized_timeline().unwrap();
+    let page = session.page(0, 1).unwrap();
     assert_eq!(page.total_unplaced, 80);
-    assert!((1..80).contains(&page.unplaced_preview.len()));
+    assert_eq!(page.unplaced_preview.len(), 80);
+    assert!(!page.edges_preview.is_empty());
+    assert!(!page.coverage_gaps_preview.is_empty());
+    assert_eq!(
+        page.edges_preview,
+        timeline.edges[..timeline
+            .edges
+            .len()
+            .min(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)]
+    );
+    assert_eq!(
+        page.coverage_gaps_preview,
+        timeline.coverage_gaps[..timeline
+            .coverage_gaps
+            .len()
+            .min(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)]
+    );
+    let mut omitted_messages = 0;
+    for (row, original) in page.unplaced_preview.iter().zip(&timeline.unplaced) {
+        assert_eq!(row.origin, original.origin);
+        assert_eq!(row.reason, original.reason);
+        assert!(!original.message_projected);
+        if row.message_projected {
+            omitted_messages += 1;
+            assert!(row.message.contains("omitted"));
+        } else {
+            assert_eq!(row.message, original.message);
+            assert!(row.message.contains('\t'));
+        }
+    }
+    assert!((1..80).contains(&omitted_messages));
     let previews = (
         &page.unplaced_preview,
         &page.edges_preview,
         &page.coverage_gaps_preview,
     );
-    assert!(serialized_len(&previews).unwrap() <= 512 * 1024);
+    assert!(serialized_len(&previews).unwrap() <= MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES);
 }
 
 #[test]

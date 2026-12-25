@@ -52,6 +52,7 @@ export interface UnplacedRow {
   context: string;
   /** The engine's bounded preview, shown only in the pane. */
   message: string;
+  messageProjected: boolean;
   /** `originDetail`, for a tooltip. */
   detail: string;
   /** `line 7` for a log line, `record 88456` (or `no record ID`) for an event. Never a time. */
@@ -85,6 +86,7 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
     label: originLabel(origin),
     context: originContext(origin),
     message: item.message,
+    messageProjected: item.messageProjected === true,
     detail: originDetail(origin),
   };
   if (isEventOrigin(origin)) {
@@ -169,6 +171,18 @@ export function unplacedHeader(view: UnplacedView): string {
   return view.total === 1
     ? "1 item carries no timestamp. Placing it would invent an order the evidence does not support."
     : `${count(view.total)} items carry no timestamp. ${NO_ORDER}`;
+}
+
+/** Count visible messages only. Unlisted rows have their own omission notice. */
+export function unplacedMessageNotice(
+  rows: readonly Pick<UnplacedItem, "message" | "messageProjected">[],
+): string | null {
+  const shown = rows.filter((row) => row.message.length > 0);
+  const projected = shown.filter((row) => row.messageProjected).length;
+  if (projected === 0) return null;
+  if (shown.length === 1) return "The displayed message is a placeholder.";
+  const noun = projected === 1 ? "is a placeholder" : "are placeholders";
+  return `${count(projected)} of ${count(shown.length)} displayed messages ${noun}.`;
 }
 
 /** The line after the rows when the cap or the engine's preview left some out, or null when none. */

@@ -948,6 +948,17 @@ describe("the header when a count is not known", () => {
   });
 
   describe("unplaced entries", () => {
+    it.each([true, false])("counts placeholder messages when placed items exist = %s", (placed) => {
+      const unplaced = [
+        { ...timeline.unplaced[0], message: "Message omitted", messageProjected: true },
+        { ...timeline.unplaced[0], message: "Plain text" },
+      ];
+      render(<UnifiedTimelineView {...timelineSessionProps({
+        ...timeline, items: placed ? timeline.items : [], unplaced,
+      })} />);
+      expect(screen.getByText("1 of 2 displayed messages is a placeholder.")).toBeInTheDocument();
+    });
+
     it("says the number is unknown in the header and under the list when the page's total is not a count", () => {
       render(<UnifiedTimelineView {...sessionWith({ totalUnplaced: Number.NaN }, { totalUnplaced: 1 })} />);
       expect(screen.getByText("The number of timeline items that could not be placed is not known")).toBeInTheDocument();

@@ -20,6 +20,7 @@ import {
   type UnifiedTimeline,
 } from "./unified-timeline";
 import { timelineStripLayout } from "./evtx-timeline-strip";
+import { unplacedMessageNotice } from "./evtx-unplaced";
 
 /**
  * Evidence rows listed under one correlation edge. A display cap of this view: an edge's evidence is
@@ -146,6 +147,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
     0,
     EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,
   );
+  const messageNotice = unplacedMessageNotice(unplacedPreview);
   const unplacedOmittedCount =
     unplacedCount === null ? 0 : unplacedCount - unplacedPreview.length;
   const correlationPreview = correlationEdges.slice(0, EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT);
@@ -466,6 +468,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                   </div>
                 ))}
               </div>
+              {messageNotice && <div style={{ fontSize: `${smallFontSize}px` }}>{messageNotice}</div>}
               {unplacedCount === null && unplacedPreview.length > 0 && (
                 <div style={{ marginTop: "12px", fontSize: `${smallFontSize}px` }}>
                   Showing the first {unplacedPreview.length.toLocaleString()} unplaced entries; the number
@@ -645,6 +648,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                   {unplaced.message && <div style={unplacedMessageStyle}>{unplaced.message}</div>}
                 </div>
               ))}
+              {messageNotice && <div style={{ fontSize: `${smallFontSize}px` }}>{messageNotice}</div>}
               {unplacedCount === null && (
                 <div style={{ padding: "4px 0" }}>
                   Showing the first {unplacedPreview.length.toLocaleString()} unplaced entries; the

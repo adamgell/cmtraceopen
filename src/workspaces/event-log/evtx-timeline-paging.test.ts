@@ -18,12 +18,14 @@ describe("the engine's preview limit", () => {
     const engine = /const MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS: usize = (\d+);/.exec(analysisSessionSource);
     expect(engine).not.toBeNull();
     expect(EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT).toBe(Number(engine?.[1]));
-    // bounded_preview applies it to all three previews, so one number is right for all three.
-    const previews = [...analysisSessionSource.matchAll(/bounded_preview\(timeline\.(\w+)\.iter\(\)/g)].map(
+    // Unplaced rows reserve origin space first. Edges and gaps share the generic helper.
+    const source = withoutComments(analysisSessionSource).replace(/\s+/g, "");
+    expect(source).toContain("timeline.unplaced.iter().take(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)");
+    const previews = [...source.matchAll(/bounded_preview\(timeline\.(\w+)\.iter\(\)/g)].map(
       (match) => match[1],
     );
-    expect(previews).toEqual(["unplaced", "edges", "coverage_gaps"]);
-    expect(analysisSessionSource).toMatch(/\.take\(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS\)/);
+    expect(previews).toEqual(["edges", "coverage_gaps"]);
+    expect(source).toContain("rows.into_iter().take(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)");
   });
 
   it("is imported by the unified timeline for its three previews, which keep no number of their own", () => {

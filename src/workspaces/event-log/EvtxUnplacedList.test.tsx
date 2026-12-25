@@ -151,10 +151,14 @@ describe("what it shows", () => {
     expect(within(rows[0]).getByText(items[0].message)).toBeInTheDocument();
     expect(within(rows[1]).getByText(items[1].message)).toBeInTheDocument();
     expect(rows[1]).toHaveTextContent("record 88001");
+    expect(screen.getByText("1 of 2 displayed messages is a placeholder.")).toBeInTheDocument();
     expect(screen.getByTestId("unplaced-omitted")).toHaveTextContent("3 omitted");
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(onReply).toHaveBeenCalled());
     for (const item of items) expect(writeText).not.toHaveBeenCalledWith(expect.stringContaining(item.message));
+    expect(writeText).toHaveBeenCalledWith(
+      unplacedCopyText(describeUnplaced({ items: [logItem(7), eventItem(1)], total: 5 })),
+    );
     expect(openButtons()).toHaveLength(1);
     fireEvent.click(within(rows[0]).getByRole("button", { name: /^Open in Log Viewer: / }));
     expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 7, entries });

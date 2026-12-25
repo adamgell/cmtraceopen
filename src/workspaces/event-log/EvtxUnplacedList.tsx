@@ -34,6 +34,7 @@ import {
   unplacedCopyText,
   unplacedHeader,
   unplacedOmittedNotice,
+  unplacedMessageNotice,
   type UnplacedListInput,
   type UnplacedRow,
 } from "./evtx-unplaced";
@@ -116,6 +117,7 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
   };
 
   const omitted = unplacedOmittedNotice(view);
+  const messageNotice = unplacedMessageNotice(view.rows);
   const buttonFont = { fontSize: `${sizes.lane}px` };
   return (
     <section
@@ -215,6 +217,11 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
           );
         })}
       </ul>
+      {messageNotice && (
+        <div style={{ fontSize: `${sizes.lane}px`, color: tokens.colorNeutralForeground2 }}>
+          {messageNotice}
+        </div>
+      )}
       {omitted !== null && (
         <div data-testid="unplaced-omitted" style={{ fontSize: `${sizes.lane}px`, color: tokens.colorNeutralForeground2 }}>
           {omitted}
