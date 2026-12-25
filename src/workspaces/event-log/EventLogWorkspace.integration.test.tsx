@@ -859,6 +859,9 @@ describe("EventLogWorkspace text-log wiring", () => {
       expect.soft(mocks.buildAnalysis).toHaveBeenLastCalledWith(
         expect.objectContaining({ entries, records, coverageGaps: [gap] }),
       );
+      expect.soft(mocks.rail).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scope: expect.objectContaining({ textLogCount: entries.length }) }),
+      );
     };
     setFilterSearch("id:42");
     const view = render(<EventLogWorkspace />);

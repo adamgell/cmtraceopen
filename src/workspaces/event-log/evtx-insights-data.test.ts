@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { appendEventLogAnalysisChunk } from "../../lib/commands";
+import {
+  buildEventLogAnalysisSession,
+  EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT,
+  EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
+} from "./event-analysis-session";
 import { countByLevel, countScopeReferences, EVTX_LEVELS } from "./evtx-filter";
 import { displayReference } from "./evtx-engine-compaction-test-fixtures";
 import {
@@ -22,6 +27,15 @@ import {
   summaryIsBounded,
 } from "./evtx-insights-data";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
+
+vi.mock("../../lib/commands", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/commands")>(),
+  createEventLogAnalysisSession: async () => ({ sessionId: "analysis-session" }),
+  appendEventLogAnalysisChunk: vi.fn(),
+  finalizeEventLogAnalysisSession: vi.fn(),
+  queryEventLogAnalysisTimeline: vi.fn(),
+  diagnoseEventLogAnalysisSession: vi.fn(),
+}));
 
 function record(id: number, overrides: Partial<EvtxRecord> = {}): EvtxRecord {
   return {
@@ -208,6 +222,26 @@ describe("redactedValueMatches", () => {
     expect(redactedValueMatches(evidence, "bundle\\PC\\System.evtx.bak")).toBe(false);
   });
 
+  it("matches repeated source tokens without a chain of backtracking wildcards", () => {
+    const source = `bundle/${HOST.repeat(4)}/System.evtx`;
+    const guarded = new Proxy(RegExp, {
+      construct(target, args) {
+        if (String(args[0]).split(".+").length > 2) throw new Error("Repeated greedy wildcards");
+        return Reflect.construct(target, args);
+      },
+    });
+    vi.stubGlobal("RegExp", guarded);
+    try {
+      expect(redactedValueMatches(source, "bundle/abcd/System.evtx")).toBe(true);
+      expect(redactedValueMatches(source, "bundle/abc/System.evtx")).toBe(false);
+      expect(redactedValueMatches(source, "bundle/abcdef/Other.evtx")).toBe(false);
+      expect(redactedValueMatches(`A${HOST}B${HOST}C`, "A/B/B/C")).toBe(true);
+      expect(redactedValueMatches(`A${HOST}B${HOST}C`, "A/BC")).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   describe("digest-bounded identity fields (the real boundUtf8WithDigest)", () => {
     const long = `Microsoft-Windows-${"Very".repeat(80)}-Provider`;
     const bounded = boundUtf8WithDigest(long, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
@@ -365,6 +399,28 @@ describe("findingForRecord", () => {
       expect(findingForRecord([finding], other, [other])).toBeNull();
     }
   });
+  it("matches oversized projected identities while keeping source digests case-sensitive", async () => {
+    const longProvider = `Microsoft-Windows-${"Very".repeat(80)}-Provider`;
+    const rec = record(1, {
+      provider: longProvider,
+      channel: `${longProvider}/Admin`,
+      computer: "Lab-PC-07".repeat(40),
+      sourceLabel: `bundle/${"x".repeat(300)}/System.evtx`,
+      rawXml: "x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT),
+    });
+    await buildEventLogAnalysisSession({ records: [rec], entries: [], coverageGaps: [] });
+    const input = vi.mocked(appendEventLogAnalysisChunk).mock.calls[0]?.[1]?.[0];
+    if (!input) throw new Error("Expected a projected event record");
+    expect(input.originalSerializedBytes).toBeGreaterThan(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT);
+    const { provider, channel, computer, sourceLabel } = input.record;
+    expect(sourceLabel).toBe(boundUtf8WithDigest(rec.sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT));
+    const finding = findingWith(evidence({ provider, channel, machine: computer, source: sourceLabel }));
+    const otherSource = { ...rec, id: 2, sourceLabel: rec.sourceLabel.replace("System", "system") };
+    expect(findingForRecord([finding], rec, [rec, otherSource])).toBe(finding);
+    expect(findingForRecord([finding], otherSource, [otherSource])).toBeNull();
+    const otherProvider = { ...rec, provider: `${longProvider}-b` };
+    expect(findingForRecord([finding], otherProvider, [otherProvider])).toBeNull();
+  });
   it("rejects a different raw machine or source around a token", () => {
     const wrong = findingWith(evidence({ machine: "PC-2" }));
     expect(findingForRecord([wrong], selected, loaded)).toBeNull();
@@ -373,6 +429,15 @@ describe("findingForRecord", () => {
     const raw = findingWith(evidence({ machine: "PC-1", source: "a.evtx" }));
     expect(findingForRecord([raw], selected, loaded)).toBe(raw);
   });
+  it("withholds a finding when repeated source tokens match two archive labels", () => {
+    const a = record(1, { sourceLabel: "bundle/a/a/System.evtx" });
+    const b = record(2, { eventRecordId: 1001, sourceLabel: "bundle/b/b/System.evtx" });
+    const finding = findingWith(evidence({ source: `bundle/${HOST}/${HOST}/System.evtx` }));
+    expect(findingForRecord([finding], a, [a])).toBe(finding);
+    expect(findingForRecord([finding], a, [a, b])).toBeNull();
+    expect(findingForRecord([finding], b, [b, a])).toBeNull();
+  });
+
   it("shows no match when two loaded records from different machines share every matched field", () => {
     const first = record(1, { computer: "LAB-PC-07", sourceLabel: "bundle\\LAB-PC-07\\System.evtx" });
     const twin = record(2, { computer: "LAB-PC-08", sourceLabel: "bundle\\LAB-PC-08\\System.evtx", eventRecordId: 1001 });
