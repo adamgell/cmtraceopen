@@ -422,8 +422,8 @@ export function EventLogWorkspace() {
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
   const archiveMembers = useEvtxStore((s) => s.archiveMembers);
   const confirmedEmptyFile = useMemo(
-    () => sourceMode === "files" && records.length === 0 && hasConfirmedEmptyEventFile(channels, coverageDetails),
-    [sourceMode, records, channels, coverageDetails],
+    () => sourceMode === "files" && readState !== "events" && hasConfirmedEmptyEventFile(channels, coverageDetails),
+    [sourceMode, readState, channels, coverageDetails],
   );
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
@@ -828,8 +828,8 @@ export function EventLogWorkspace() {
         untimedLogCount={logStoreLoading ? 0 : untimedLogCount}
       />
       {/* Spec 5.1 order: chip row, histogram, body. It charts the context, not the brushed set. */}
-      {(isLoading || readState !== "nothing" || confirmedEmptyFile) && (
-        <EvtxHistogram records={isLoading ? NO_EVENTS : contextRecords} loading={isLoading} />
+      {(isLoading || readState === "events" || confirmedEmptyFile) && (
+        <EvtxHistogram records={isLoading || confirmedEmptyFile ? NO_EVENTS : contextRecords} loading={isLoading} />
       )}
       <EvtxCoverageBanner />
 

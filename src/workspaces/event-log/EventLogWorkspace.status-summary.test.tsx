@@ -321,11 +321,29 @@ describe("EventLogWorkspace status summary", () => {
       loadFiles([archivedTextLog("C:\\Evidence\\ime.log")]);
       render(<EventLogWorkspace />);
 
+      expect(document.querySelector('[data-evtx-region="histogram"]')).toBeNull();
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
       expect(visibleSummary()).toEqual({
         generation: useEvtxStore.getState().loadGeneration,
         textLogs: 1,
         events: null,
       });
+    });
+
+    it("keeps a confirmed empty EVTX beside a readable archived text log", () => {
+      const event = "bundle.zip::System.evtx";
+      const text = "bundle.zip::logs/app.log";
+      loadFiles([archivedTextLog(text)]);
+      useEvtxStore.setState({
+        channels: [
+          { name: event, eventCount: 0, sourceType: { file: { path: event } } },
+          { name: text, eventCount: 1, sourceType: { file: { path: text } } },
+        ],
+        selectedChannels: new Set([event, text]),
+        coverageDetails: [{ source: event, kind: "empty", reason: "source produced no readable records" }],
+      });
+      render(<EventLogWorkspace />);
+      expect(document.querySelector('[data-evtx-region="histogram"]')).toHaveTextContent("No events to chart.");
     });
 
     it("withholds the event counts for an archive whose evtx files failed beside a readable text log", async () => {
@@ -348,6 +366,7 @@ describe("EventLogWorkspace status summary", () => {
       expect(visibleSummary()).toMatchObject({ textLogs: 1, events: null });
       expect(screen.getByTestId("status-bar-left").textContent).toBe("Files · 1 text log");
       expect(await screen.findByText(/No Windows events were read/i)).toBeVisible();
+      expect(document.querySelector('[data-evtx-region="histogram"]')).toBeNull();
       for (const id of ["events", "errors", "warnings", "critical"]) {
         expect(screen.queryByTestId(`kpi-value-${id}`)).toBeNull();
       }
