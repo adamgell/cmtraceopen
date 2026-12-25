@@ -3,6 +3,7 @@
  * the parser crate's own reducer) drives the shapes; synthetic edges cover what the engine cannot
  * yet produce (a log-line member, a mixed Exact and Candidate chain, an edge with no evidence).
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { describe, expect, it, vi } from "vitest";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
@@ -46,7 +47,6 @@ import {
   isProvenUnplaced,
   listedRows,
   partitionUnplaced,
-  sessionSpeaksForAbsence,
 } from "./evtx-correlation-view-model";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { TIME_RANGE_SEPARATOR } from "./evtx-time";
@@ -180,15 +180,15 @@ describe("defaultLaneWindow (spec 8.11: padded 25% on each side, at least 10 s)"
   it("is 10 s wide and centred on a span that is shorter or a single instant", () => {
     expect(defaultLaneWindow(100_000, 102_000)).toEqual({ startMs: 96_000, endMs: 106_000 });
     expect(defaultLaneWindow(50_000, 50_000)).toEqual({ startMs: 45_000, endMs: 55_000 });
-    const window = defaultLaneWindow(0, 1)!;
+    const window = requireFixture(defaultLaneWindow(0, 1));
     expect(window.endMs - window.startMs).toBe(CORRELATION_MIN_WINDOW_MS);
   });
 
   it("stops padding to the minimum exactly where 25% each side reaches 10 s", () => {
     // A 6.667 s span padded to 10 s: just over is padded 25% a side, just under takes the minimum.
-    const wide = defaultLaneWindow(0, 7_000)!;
+    const wide = requireFixture(defaultLaneWindow(0, 7_000));
     expect(wide.endMs - wide.startMs).toBe(10_500);
-    const narrow = defaultLaneWindow(0, 6_000)!;
+    const narrow = requireFixture(defaultLaneWindow(0, 6_000));
     expect(narrow.endMs - narrow.startMs).toBe(10_000);
   });
 
@@ -337,7 +337,7 @@ describe("lanes", () => {
       logItem("C:\\Logs\\a.log", 2, 0, "two.cpp").origin,
     ];
     expect(describeLanes(oneFileTwoSources)).toHaveLength(1);
-    expect(laneKeyOf(oneFileTwoSources[0]!)).toBe(laneKeyOf(oneFileTwoSources[1]!));
+    expect(laneKeyOf(requireFixture(oneFileTwoSources[0]))).toBe(laneKeyOf(requireFixture(oneFileTwoSources[1])));
   });
 
   it("keys an event lane by source and channel", () => {
@@ -437,19 +437,26 @@ describe("evidenceForEdge", () => {
   ];
 
   it("takes the rows of the edge's two endpoints for a key the edge carries", () => {
-    const rows = evidenceForEdge({ evidence, left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] });
+    const rows = evidenceForEdge(
+      { evidence },
+      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
+    );
     expect(rows).toEqual([evidence[0], evidence[1]]);
   });
 
   it("reads the related-activity alias as the activity id, as the engine does", () => {
-    const rows = evidenceForEdge({
-      evidence: [evidence[1]!], left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }],
-    });
+    const rows = evidenceForEdge(
+      { evidence: [requireFixture(evidence[1])] },
+      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
+    );
     expect(rows).toHaveLength(1);
   });
 
   it("leaves out another edge's row on a shared endpoint, a third entry's row, and a different key kind with the same value", () => {
-    const rows = evidenceForEdge({ evidence, left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] });
+    const rows = evidenceForEdge(
+      { evidence },
+      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
+    );
     expect(rows).not.toContain(evidence[2]); // b's sessionId=y belongs to the edge b-c
     expect(rows).not.toContain(evidence[4]); // z is no endpoint
     expect(rows).not.toContain(evidence[5]); // sessionId=x is not the activityId key
@@ -457,7 +464,7 @@ describe("evidenceForEdge", () => {
 
   it("is empty for an edge with no second endpoint", () => {
     expect(
-      evidenceForEdge({ evidence, left: "a", right: null, keys: [{ kind: "activityId", value: "x" }] }),
+      evidenceForEdge({ evidence }, { left: "a", right: null, keys: [{ kind: "activityId", value: "x" }] }),
     ).toEqual([]);
   });
 });
@@ -472,7 +479,7 @@ describe("buildChainPlot", () => {
     expect(plot.members.map((m) => m.id)).toEqual([rid(1), rid(2)]);
     expect(plot.lanes).toHaveLength(1);
     expect(plot.connectors).toHaveLength(1);
-    const connector = plot.connectors[0]!;
+    const connector = requireFixture(plot.connectors[0]);
     expect(connector).toMatchObject({ left: rid(1), right: rid(2), strength: "exact" });
     expect(connector.evidence.map((row) => row.originId).sort()).toEqual([rid(1), rid(2)]);
     expect(plot.undrawnEdges).toEqual([]);
@@ -501,7 +508,7 @@ describe("buildChainPlot", () => {
     expect(chain.strength).toBe("candidate");
     const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items) });
     expect(plot.connectors.map((c) => c.strength)).toEqual(["candidate"]);
-    expect(plot.connectors[0]!.evidence.length).toBeGreaterThan(0);
+    expect(requireFixture(plot.connectors[0]).evidence.length).toBeGreaterThan(0);
   });
 
   it("never draws a connector for an ambiguous group, whatever its edges say", () => {
@@ -581,10 +588,10 @@ describe("buildChainPlot", () => {
     const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items), window });
     const [before, after] = plot.members;
     expect(before).toMatchObject({ id: rid(1) });
-    expect(before!.placement).toEqual({ x: 0, pinned: "before", outsideMs: 3_000 });
-    expect(before!.pinLabel).toBe("76 · 3 s earlier");
-    expect(after!.placement).toEqual({ x: 1, pinned: "after", outsideMs: 10_000 });
-    expect(after!.pinLabel).toBe("72 · 10 s later");
+    expect(requireFixture(before).placement).toEqual({ x: 0, pinned: "before", outsideMs: 3_000 });
+    expect(requireFixture(before).pinLabel).toBe("76 · 3 s earlier");
+    expect(requireFixture(after).placement).toEqual({ x: 1, pinned: "after", outsideMs: 10_000 });
+    expect(requireFixture(after).pinLabel).toBe("72 · 10 s later");
     // A pinned member is still a member and still joined: nothing is dropped for being outside.
     expect(plot.connectors).toHaveLength(1);
   });
@@ -676,7 +683,7 @@ describe("buildChainPlot", () => {
     });
 
     it("never draws a member twice, and never marks one as not linked", () => {
-      const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [items[0]!, stray] });
+      const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [requireFixture(items[0]), stray] });
       expect(plot.nearby.map((m) => m.id)).toEqual([rid(9)]);
     });
 
@@ -786,12 +793,12 @@ describe("buildChainPlot", () => {
         });
 
         it("withdraws it for a member with no loaded item, which is never drawn", () => {
-          const partial = chainOf(fixtureEdges("exactPair"), [items[0]!]);
+          const partial = chainOf(fixtureEdges("exactPair"), [requireFixture(items[0])]);
           expect(partial.unresolvedMemberIds).toEqual([rid(2)]);
           const plot = buildChainPlot({
             ...VIEW,
             chain: partial,
-            itemsById: mapOf([items[0]!]),
+            itemsById: mapOf([requireFixture(items[0])]),
             nearby: [stray],
             gaps: classifyCoverageGaps([aliasConflict(rid(2))], 1),
           });
@@ -1030,7 +1037,7 @@ describe("buildChainPlot", () => {
     const second = logItem("C:\\Logs\\AppDiscovery.log", 4, T0 + 2_000, "ccmutillib.cpp");
     const items = [first, second];
     const ids = items.map((item) => timelineOriginId(item.origin));
-    const chain = chainOf([synthetic("e1", ids[0]!, ids[1]!, "exact")], items);
+    const chain = chainOf([synthetic("e1", requireFixture(ids[0]), requireFixture(ids[1]), "exact")], items);
     const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items) });
     // Two files, one shared source: two lanes.
     expect(plot.lanes.map((lane) => lane.label)).toEqual(["AppDiscovery.log", "AppEnforce.log"]);
@@ -1127,7 +1134,9 @@ describe("chainSequence", () => {
     const chain = chainOf(fixtureEdges("exactPair"), items);
     const sequence = chainSequence(chain, mapOf(items));
     expect(sequence.entries.map((e) => e.highestSeverity)).toEqual([true, false]);
-    expect(chain.title).toContain(String(items[0]!.origin.kind === "event" ? items[0]!.origin.eventId : ""));
+    const { origin } = requireFixture(items[0]);
+    if (origin.kind !== "event") throw new Error("Expected the first fixture to be a Windows event");
+    expect(chain.title).toContain(String(origin.eventId));
   });
 
   it("flags members that share a timestamp, because time does not order them", () => {
@@ -1284,11 +1293,11 @@ describe("memberLinkSummary", () => {
   it("counts distinct exact and candidate partners and ignores edges that are not links", () => {
     const summary = memberLinkSummary({
       edges: [
-        { left: "a", right: "b", strength: "exact", keys: [], evidence: [] },
-        { left: "a", right: "c", strength: "candidate", keys: [], evidence: [] },
-        { left: "a", right: "d", strength: "ambiguous", keys: [], evidence: [] },
-        { left: "b", right: "a", strength: "exact", keys: [], evidence: [] },
-        { left: "e", right: null, strength: "exact", keys: [], evidence: [] },
+        { left: "a", right: "b", strength: "exact", keys: [] },
+        { left: "a", right: "c", strength: "candidate", keys: [] },
+        { left: "a", right: "d", strength: "ambiguous", keys: [] },
+        { left: "b", right: "a", strength: "exact", keys: [] },
+        { left: "e", right: null, strength: "exact", keys: [] },
       ],
     });
     expect(summary.get("a")).toEqual({ exact: 1, candidate: 1 });
@@ -1296,72 +1305,5 @@ describe("memberLinkSummary", () => {
     expect(summary.get("c")).toEqual({ exact: 0, candidate: 1 });
     expect(summary.has("d")).toBe(false);
     expect(summary.has("e")).toBe(false);
-  });
-});
-
-/**
- * "The session can speak for an absent link" is one predicate (#843): the plot's "Not linked" label
- * reads it, and so does the Details context list when it decides whether a missing link icon needs
- * a caveat. Each of the four conditions is pinned alone.
- */
-describe("sessionSpeaksForAbsence", () => {
-  const clear = classifyCoverageGaps([], 0);
-  const speaks = {
-    edgeInputComplete: true,
-    narrowed: false,
-    gaps: clear,
-    memberIds: [rid(1), rid(2)],
-  };
-
-  it("holds when every edge is loaded, nothing is narrowed, no gap clears completeness and none names a member", () => {
-    expect(sessionSpeaksForAbsence(speaks)).toBe(true);
-    expect(sessionSpeaksForAbsence({ ...speaks, memberIds: [] })).toBe(true);
-  });
-
-  it("does not hold when an edge was not loaded", () => {
-    expect(sessionSpeaksForAbsence({ ...speaks, edgeInputComplete: false })).toBe(false);
-  });
-
-  it("does not hold for a narrowed view", () => {
-    expect(sessionSpeaksForAbsence({ ...speaks, narrowed: true })).toBe(false);
-  });
-
-  it("does not hold when a limit or truncation gap exists", () => {
-    const limit = classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1);
-    expect(limit.global).toBe(true);
-    expect(sessionSpeaksForAbsence({ ...speaks, gaps: limit })).toBe(false);
-  });
-
-  it("does not hold when the preview does not show every gap, or the gap count is not known", () => {
-    expect(sessionSpeaksForAbsence({ ...speaks, gaps: classifyCoverageGaps([], 3) })).toBe(false);
-    expect(sessionSpeaksForAbsence({ ...speaks, gaps: classifyCoverageGaps([], null) })).toBe(false);
-  });
-
-  it("does not hold when a gap names any member, placed or not, for every member's key may be lost", () => {
-    const named = classifyCoverageGaps([{ source: rid(2), reason: "x" }], 1);
-    expect(sessionSpeaksForAbsence({ ...speaks, gaps: named })).toBe(false);
-    // A gap that names an origin that is not a member does not bear on the members.
-    const other = classifyCoverageGaps([{ source: rid(70), reason: "x" }], 1);
-    expect(sessionSpeaksForAbsence({ ...speaks, gaps: other })).toBe(true);
-  });
-
-  it("takes the members from any iterable", () => {
-    const named = classifyCoverageGaps([{ source: rid(2), reason: "x" }], 1);
-    expect(sessionSpeaksForAbsence({ ...speaks, gaps: named, memberIds: new Set([rid(2)]) })).toBe(false);
-    expect(sessionSpeaksForAbsence({ ...speaks, gaps: named, memberIds: new Set([rid(1)]) })).toBe(true);
-  });
-
-  it("is the rule the plot's 'Not linked' label follows", () => {
-    const T0 = Date.UTC(2026, 9, 6, 10, 20, 0);
-    const items = [eventItem(1, T0), eventItem(2, T0 + 6_000)];
-    const chain = chainOf(fixtureEdges("exactPair"), items);
-    const labelWith = (view: Partial<typeof VIEW>) =>
-      buildChainPlot({ ...VIEW, ...view, chain, itemsById: mapOf(items), nearby: [eventItem(9, T0 + 3_000)] })
-        .nearby[0]?.linkLabel;
-    expect(labelWith({})).toBe(NOT_LINKED_LABEL);
-    expect(labelWith({ edgeInputComplete: false })).toBe(NO_LOADED_LINK_LABEL);
-    expect(labelWith({ narrowed: true })).toBe(NO_LOADED_LINK_LABEL);
-    expect(labelWith({ gaps: classifyCoverageGaps([{ source: "correlation", reason: "x" }], 1) })).toBe(NO_LOADED_LINK_LABEL);
-    expect(labelWith({ gaps: classifyCoverageGaps([{ source: rid(2), reason: "x" }], 1) })).toBe(NO_LOADED_LINK_LABEL);
   });
 });

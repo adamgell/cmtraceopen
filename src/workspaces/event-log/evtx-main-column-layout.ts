@@ -24,38 +24,24 @@
  */
 import { MAX_LOG_LIST_FONT_SIZE, getLogListMetrics } from "../../lib/log-accessibility";
 import { correlationSizes } from "./evtx-correlation-sizes";
-import type { EvtxColumnId } from "./evtx-columns";
 import type { EvtxViewId } from "./evtx-layout-store";
 import { UNIFIED_TIMELINE_STRIP_HEIGHT_PX } from "./evtx-timeline-strip";
 
 /** The grid rows the Table view keeps, whatever else is open. */
-const TABLE_GRID_FLOOR_ROWS = 5;
+export const TABLE_GRID_FLOOR_ROWS = 5;
 
 /** The shortest the unified timeline strip is ever drawn, in px. */
-const TIMELINE_STRIP_MIN_HEIGHT_PX = 240;
+export const TIMELINE_STRIP_MIN_HEIGHT_PX = 240;
 
 /** The tallest the strip is drawn, as a share of the window: it never takes more than half. */
-const TIMELINE_STRIP_MAX_WINDOW_RATIO = 0.5;
+export const TIMELINE_STRIP_MAX_WINDOW_RATIO = 0.5;
 
 /**
  * One list row as the lists measure it (`getLogListMetrics(...).rowHeight + 2`, the unit the
  * unified timeline strip's own floor is counted in).
  */
-function listRowPx(rowHeight: number): number {
+export function listRowPx(rowHeight: number): number {
   return rowHeight + 2;
-}
-
-/** What a record row of the grid is taller than a list row while the Level column is shown. */
-const GRID_LEVEL_BADGE_EXTRA_PX = 4;
-
-/**
- * One record row of the Table grid: a list row, and 4 px more while the Level column (its badge) is
- * shown. The grid sizes its virtualized rows with this (EvtxTimeline.tsx) and the floor below counts
- * its rows with it, so five rows of the floor are five rows of the grid, whichever columns it shows
- * and whatever the font.
- */
-export function gridRecordRowPx(rowHeight: number, columnOrder: readonly EvtxColumnId[]): number {
-  return listRowPx(rowHeight) + (columnOrder.includes("level") ? GRID_LEVEL_BADGE_EXTRA_PX : 0);
 }
 
 /**
@@ -69,14 +55,15 @@ export function timelineStripHeightPx(windowHeight: number): number {
   );
 }
 
-/** The least height the Table grid keeps: `TABLE_GRID_FLOOR_ROWS` of its own rows (`gridRecordRowPx`). */
-export function tableGridFloorPx(gridRowPx: number): number {
-  return TABLE_GRID_FLOOR_ROWS * gridRowPx;
+/** Reserve the fixed header and five record rows at the active font size. */
+export function tableGridFloorPx(logListFontSize: number): number {
+  const { headerLineHeight, rowHeight } = getLogListMetrics(logListFontSize);
+  return headerLineHeight + 2 + TABLE_GRID_FLOOR_ROWS * rowHeight;
 }
 
-/** The least height the Table view keeps: the strip, then the grid's floor. */
-function tableViewMinHeightPx(gridRowPx: number, windowHeight: number): number {
-  return timelineStripHeightPx(windowHeight) + tableGridFloorPx(gridRowPx);
+/** The Table keeps its timeline strip above the grid. */
+export function tableViewMinHeightPx(logListFontSize: number, windowHeight: number): number {
+  return timelineStripHeightPx(windowHeight) + tableGridFloorPx(logListFontSize);
 }
 
 /**
@@ -93,10 +80,10 @@ function listHeaderPx(logListFontSize: number): number {
 }
 
 /** The chain rows the Correlation view keeps in sight, whatever else is open. */
-const CORRELATION_LIST_FLOOR_ROWS = 3;
+export const CORRELATION_LIST_FLOOR_ROWS = 3;
 
 /** The rows a placeholder view keeps in sight: the generic minimum of a view. */
-const GENERIC_VIEW_FLOOR_ROWS = 3;
+export const GENERIC_VIEW_FLOOR_ROWS = 3;
 
 /**
  * The least height the Correlation view keeps, its minimum usable height: the chain list's header
@@ -105,7 +92,7 @@ const GENERIC_VIEW_FLOOR_ROWS = 3;
  * on both sides, three lines (the badge, the title at f - 1 and the span) 3 px apart, and its 1 px
  * border.
  */
-function correlationViewMinHeightPx(logListFontSize: number): number {
+export function correlationViewMinHeightPx(logListFontSize: number): number {
   const sizes = correlationSizes(logListFontSize);
   const chainRow = 8 * 2 + 3 * 2 + 1 + 3 * lineHeightPx(sizes.f - 1);
   const list = listHeaderPx(logListFontSize) + CORRELATION_LIST_FLOOR_ROWS * chainRow;
@@ -118,7 +105,7 @@ function correlationViewMinHeightPx(logListFontSize: number): number {
  * The generic minimum of a view that has no layout of its own to size from (the placeholder views):
  * a list header and `GENERIC_VIEW_FLOOR_ROWS` list rows.
  */
-function genericViewMinHeightPx(logListFontSize: number): number {
+export function genericViewMinHeightPx(logListFontSize: number): number {
   return (
     listHeaderPx(logListFontSize) +
     GENERIC_VIEW_FLOOR_ROWS * listRowPx(getLogListMetrics(logListFontSize).rowHeight)
@@ -128,13 +115,12 @@ function genericViewMinHeightPx(logListFontSize: number): number {
 /** The least height the active view keeps, for any view: the one place a view's floor is decided. */
 export function viewMinHeightPx(input: {
   view: EvtxViewId;
-  gridRowPx: number;
   windowHeight: number;
   logListFontSize: number;
 }): number {
   switch (input.view) {
     case "table":
-      return tableViewMinHeightPx(input.gridRowPx, input.windowHeight);
+      return tableViewMinHeightPx(input.logListFontSize, input.windowHeight);
     case "correlation":
       return correlationViewMinHeightPx(input.logListFontSize);
     default:
@@ -165,7 +151,7 @@ export const DOCK_MIN_HEIGHT_PX =
   DOCK_AXIS_CHROME_PX +
   correlationSizes(MAX_LOG_LIST_FONT_SIZE).tick;
 
-interface DockHandleBounds {
+export interface DockHandleBounds {
   /** The rendered height, kept inside the range. */
   value: number;
   min: number;
