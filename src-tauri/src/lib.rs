@@ -499,6 +499,8 @@ pub fn run() {
             #[cfg(feature = "event-log")]
             event_log::export_session::evtx_close_export_session,
             #[cfg(feature = "event-log")]
+            event_log::export_subset::evtx_export_subset,
+            #[cfg(feature = "event-log")]
             event_log::commands::evtx_load_event_maps,
             #[cfg(feature = "event-log")]
             event_log::commands::evtx_loaded_map_count,
@@ -526,6 +528,8 @@ pub fn run() {
             event_log::analysis_session::evtx_query_analysis_timeline_window,
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_query_analysis_timeline_origins,
+            #[cfg(feature = "event-log")]
+            event_log::analysis_session::evtx_query_analysis_gap_sources,
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_query_analysis_edges,
             #[cfg(feature = "event-log")]

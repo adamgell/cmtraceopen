@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { tokens } from "@fluentui/react-components";
+import { tokens, useMergedRefs } from "@fluentui/react-components";
 import {
   LOG_UI_FONT_FAMILY,
   getLogListMetrics,
@@ -14,8 +14,8 @@ import {
   toggleEvtxBookmark,
   toggleEvtxTag,
 } from "./evtx-marker-adapter";
-import { useEvtxStore } from "./evtx-store";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { useEvtxStore } from "./evtx-store";
 import {
   selectVisibleRecords,
   buildGroupedRows,
@@ -24,8 +24,8 @@ import {
 } from "./evtx-filter";
 import type { EvtxRecord } from "./types";
 import { visibleColumns } from "./evtx-columns";
-import { gridRecordRowPx } from "./evtx-main-column-layout";
-import { EvtxTimelineRow } from "./EvtxTimelineRow";
+import { channelColorIndices, textLogChannelNames } from "./evtx-channel-order";
+import { evtxRowMinWidth, EvtxTimelineHeader, EvtxTimelineRow } from "./EvtxTimelineRow";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { sortForGrid } from "./evtx-row-order";
 
@@ -40,7 +40,10 @@ function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
     return `${key}:occurrence:${occurrence}`;
   });
 }
-export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
+export function EvtxTimeline({
+  nowEpoch,
+  bodyRef,
+}: { nowEpoch?: number; bodyRef?: React.Ref<HTMLDivElement> } = {}) {
   const [liveNowEpoch, setLiveNowEpoch] = useState(() => Date.now());
   useEffect(() => {
     if (nowEpoch !== undefined) return;
@@ -49,6 +52,16 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     return () => window.clearInterval(timer);
   }, [nowEpoch]);
   const records = useEvtxStore((s) => s.records);
+  const channels = useEvtxStore((s) => s.channels);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
+  // Live batches contain only events. Their arrival does not change the channel order.
+  const fileRecords = useEvtxStore((s) => s.sourceMode) === "live" ? null : records;
+  const channelIndices = useMemo(() => {
+    const names = channels.map((channel) => channel.name);
+    if (fileRecords === null) return channelColorIndices(names);
+    const textLogs = textLogChannelNames(fileRecords, { channels: names, archiveMembers });
+    return channelColorIndices(names.filter((name) => !textLogs.has(name)));
+  }, [channels, fileRecords, archiveMembers]);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
   const filterLevels = useEvtxStore((s) => s.filterLevels);
   const filterEventIds = useEvtxStore((s) => s.filterEventIds);
@@ -64,7 +77,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   const recordScope = useEvtxStore((s) => s.recordScope);
   const toggleGroup = useEvtxStore((s) => s.toggleGroup);
   const columnConfig = useEvtxStore((s) => s.columnConfig);
-  const tableActive = useEvtxLayoutStore((s) => s.activeView === "table");
+  const isTableActive = useEvtxLayoutStore((s) => s.activeView === "table");
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
   const markersByFile = useMarkerStore((s) => s.markersByFile);
@@ -75,9 +88,6 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     () => getLogListMetrics(logListFontSize),
     [logListFontSize]
   );
-  // The Table's floor counts five of these rows (evtx-main-column-layout.ts), so it is one function.
-  const rowEstimate = gridRecordRowPx(metrics.rowHeight, columnConfig.order);
-
 
   const filteredRecords = useMemo(
     () =>
@@ -115,7 +125,10 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     return sortForGrid(filteredRecords, sortField, sortDirection);
   }, [filteredRecords, sortField, sortDirection]);
 
+  const hasMatches = sortedRecords.length > 0;
   const parentRef = useRef<HTMLDivElement>(null);
+  const scrollerRef = useMergedRefs(parentRef, bodyRef);
+  const headerRef = useRef<HTMLDivElement>(null);
   const rowElementsRef = useRef(new Set<HTMLElement>());
   const previousUiRowKeysRef = useRef<readonly string[]>([]);
 
@@ -187,17 +200,19 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   }, []);
 
 
-  // A collapsed group hides its records only in Table. Filters apply in every view.
+  // A collapsed Table group can contain a selection made in Grouped or Correlation.
+  // Clear only when the record is filtered out or no longer loaded.
   useEffect(() => {
     if (selectedRecordId === null || rowIndexByRecordId.has(selectedRecordId)) return;
-    if (!tableActive && filteredRecords.some((record) => record.id === selectedRecordId)) return;
-    setSelectedRecordId(null);
-  }, [tableActive, filteredRecords, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
+    if (!filteredRecords.some((record) => record.id === selectedRecordId)) {
+      setSelectedRecordId(null);
+    }
+  }, [filteredRecords, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: (index) =>
-      rows[index]?.kind === "group" ? metrics.rowHeight : rowEstimate,
+    // Every row, record or group, is `getLogListMetrics(...).rowHeight` tall (spec D1).
+    estimateSize: () => metrics.rowHeight,
     getItemKey: (index) => uiRowKeys[index] ?? "row:empty",
     overscan: 10,
   });
@@ -236,7 +251,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     for (const element of rowElementsRef.current) {
       if (element.isConnected) measureConnectedRow(element);
     }
-  }, [metrics.rowHeight, rowEstimate, measureConnectedRow, virtualizer.measure]);
+  }, [metrics.rowHeight, measureConnectedRow, virtualizer.measure]);
 
   // Row filtering and the rolling time-window clock may create a new rows array without changing
   // any rendered identity or dimension. Preserve TanStack's keyed cache in that case. When rows
@@ -264,11 +279,13 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
       lastScrolledRowKeyRef.current = null;
       return;
     }
+    // Table stays mounted in other views. Defer the scroll until its viewport is visible.
+    if (!isTableActive) return;
     const key = uiRowKeys[selectedRowIndex];
     if (lastScrolledRowKeyRef.current === key) return;
     lastScrolledRowKeyRef.current = key;
     virtualizer.scrollToIndex(selectedRowIndex, { align: "auto" });
-  }, [rowIndexByRecordId, selectedRecordId, uiRowKeys, virtualizer]);
+  }, [isTableActive, rowIndexByRecordId, selectedRecordId, uiRowKeys, virtualizer]);
 
   const virtualRows = virtualizer.getVirtualItems();
 
@@ -362,43 +379,38 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     );
   }
 
-  if (sortedRecords.length === 0) {
-    return (
-      <div
-        style={{
-          padding: "20px",
-          fontSize: `${fontSize}px`,
-          fontFamily: LOG_UI_FONT_FAMILY,
-        }}
-      >
-        No records match the current filters.
-      </div>
-    );
-  }
-
-  return (
+  const scroller = (
     <div
-      ref={parentRef}
-      // Rows contain real marker buttons. A grid permits those controls inside a gridcell while a
-      // treegrid also carries the grouped rows' hierarchy and disclosure state.
-      role={groupBy.length > 0 ? "treegrid" : "grid"}
-      tabIndex={-1}
-      onKeyDown={handleKeyDown}
-      aria-label={`Event log timeline - ${sortedRecords.length} records`}
-      aria-rowcount={rows.length}
-      aria-colcount={columns.length + 1}
+      ref={scrollerRef}
+      role="rowgroup"
+      tabIndex={hasMatches ? undefined : 0}
+      // Classic scrollbars can give a clipped header a smaller scroll range than the body.
+      // Offset its cells directly so they follow the body's full horizontal range.
+      onScroll={(event) => {
+        headerRef.current?.style.setProperty(
+          "--evtx-header-offset",
+          `${-event.currentTarget.scrollLeft}px`
+        );
+      }}
       style={{
-        overflowY: "auto",
-        height: "100%",
+        // Keep the same horizontal scroll range when the last row disappears, even with
+        // classic scrollbars. A reserved gutter alone can still shrink that range.
+        overflowY: "scroll",
+        scrollbarGutter: "stable",
+        flex: "1 1 auto",
+        minHeight: 0,
         padding: "0",
         fontFamily: LOG_UI_FONT_FAMILY,
-        outline: "none",
+        outline: hasMatches ? "none" : undefined,
+        outlineOffset: -2,
       }}
     >
       <div
         style={{
           height: `${virtualizer.getTotalSize()}px`,
           width: "100%",
+          // Keep the full horizontal scroll range even when no rows are rendered.
+          minWidth: evtxRowMinWidth(columnConfig, columns),
           position: "relative",
         }}
       >
@@ -422,7 +434,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                   ref={measureRow}
                   data-index={virtualRow.index}
                   role="row"
-                  aria-rowindex={virtualRow.index + 1}
+                  aria-rowindex={virtualRow.index + 2}
                   aria-level={row.depth + 1}
                   // Focusable and activated by keyboard. It was reachable only by pointer, so a
                   // keyboard user could not expand or collapse a group at all.
@@ -445,6 +457,9 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                     // it, so positioning a header absolutely applied that offset a second time and
                     // took it out of flow, letting the rows beneath slide up into its place.
                     width: "100%",
+                    // As wide as the record rows, so the band spans every column when the grid
+                    // is narrower than they are and scrolls sideways.
+                    minWidth: `${evtxRowMinWidth(columnConfig, columns)}px`,
                     display: "flex",
                     alignItems: "center",
                     paddingLeft: `${8 + row.depth * 16}px`,
@@ -462,7 +477,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                   <div
                     role="gridcell"
                     aria-colindex={1}
-                    aria-colspan={columns.length + 1}
+                    aria-colspan={columns.length}
                     style={{
                       display: "flex",
                       alignItems: "center",
@@ -489,12 +504,13 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                 key={uiRowKeys[virtualRow.index] ?? virtualRow.key}
                 ref={measureRow}
                 record={record}
+                channelIndex={record.originKind === "log" ? undefined : channelIndices.get(record.channel)}
                 dataIndex={virtualRow.index}
                 isSelected={selectedRecordId === record.id}
                 fontSize={fontSize}
-                smallFontSize={smallFontSize}
                 monoFontSize={monoFontSize}
                 lineHeight={lineHeight}
+                rowHeight={metrics.rowHeight}
                 columnConfig={columnConfig}
                 columns={columns}
                 timeZoneMode={timeZoneMode}
@@ -513,6 +529,53 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
           })}
         </div>
       </div>
+    </div>
+  );
+
+  return (
+    <div style={{ height: "100%", position: "relative" }}>
+      <div
+        // One tab stop roves across the data rows. The fixed header and the
+        // scrolling rows are part of the same grid for assistive technology.
+        role={groupBy.length > 0 ? "treegrid" : "grid"}
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
+        aria-label={`Event log timeline - ${sortedRecords.length} records`}
+        aria-rowcount={rows.length + 1}
+        aria-colcount={columns.length}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100%",
+          fontFamily: LOG_UI_FONT_FAMILY,
+        }}
+      >
+        <EvtxTimelineHeader
+          ref={headerRef}
+          columns={columns}
+          columnConfig={columnConfig}
+          fontSize={fontSize}
+          headerLineHeight={metrics.headerLineHeight}
+          sortField={sortField}
+          sortDirection={sortDirection}
+        />
+        {scroller}
+      </div>
+      {!hasMatches && (
+        <div
+          style={{
+            position: "absolute",
+            top: metrics.headerLineHeight + 2,
+            insetInline: 0,
+            pointerEvents: "none",
+            padding: "20px",
+            fontSize: `${fontSize}px`,
+            fontFamily: LOG_UI_FONT_FAMILY,
+          }}
+        >
+          No records match the current filters.
+        </div>
+      )}
     </div>
   );
 }

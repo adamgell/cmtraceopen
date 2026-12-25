@@ -1,3 +1,4 @@
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -87,7 +88,7 @@ function seed(records: EvtxRecord[], overrides: Record<string, unknown> = {}) {
   useLogStore.setState({ entries: [], activeSource: null, sourceOpenMode: "merged" });
 }
 
-const histogramRegion = () => document.querySelector<HTMLElement>('[data-evtx-region="histogram"]')!;
+const histogramRegion = () => requireFixture(document.querySelector<HTMLElement>('[data-evtx-region="histogram"]'));
 const tableText = () => within(histogramRegion()).getByRole("table").textContent;
 const slider = () => within(histogramRegion()).getByRole("slider", { name: "Time range" });
 const readout = () => document.querySelector("[data-evtx-filter-count]")?.textContent ?? null;
@@ -96,7 +97,7 @@ const placed = () =>
   within(histogramRegion())
     .getAllByRole("row")
     .slice(1)
-    .reduce((sum, row) => sum + Number(within(row).getAllByRole("cell").pop()!.textContent), 0);
+    .reduce((sum, row) => sum + Number(requireFixture(within(row).getAllByRole("cell").pop()).textContent), 0);
 
 /** Lets the histogram's 75 ms throttle publish whatever it was last given. */
 const flushThrottle = () =>
@@ -124,14 +125,53 @@ describe("the histogram in the workspace", () => {
     vi.useRealTimers();
   });
 
+  it.each([
+    ["empty.evtx", "empty.evtx", "empty", true],
+    ["Application.evtx.1", "Application.evtx.1", "empty", true],
+    ["Application.evtx~", "Application.evtx~", "empty", true],
+    ["empty.evtx", "empty.evtx", "record", false],
+    ["empty.evtx", "other.evtx", "empty", false],
+    ["empty.evtx", "empty.evtx", null, false],
+    ["bundle.zip::logs/app.log", "bundle.zip::logs/app.log", "empty", false],
+  ] as const)("checks empty-file evidence for %s with source %s and gap %s", (path, source, kind, show) => {
+    seed([], {
+      sourcePaths: [path.split("::")[0]],
+      channels: [{ name: path, eventCount: 0, sourceType: { file: { path } } }],
+      selectedChannels: new Set([path]),
+      loadedChannels: new Set(),
+      archiveMembers: path.includes("::") ? [{ path, kind: "text", outcome: "parsed" }] : [],
+      coverageDetails: kind ? [{ source, kind, reason: "source produced no readable records" }] : [],
+    });
+    render(<EventLogWorkspace />);
+    const chart = document.querySelector('[data-evtx-region="histogram"]');
+    if (show) expect(chart).toHaveTextContent("No events to chart.");
+    else expect(chart).toBeNull();
+  });
+
+  it("rejects empty-file evidence when the reader also found a truncated chunk", () => {
+    const path = "dirty.evtx";
+    seed([], {
+      sourcePaths: [path],
+      channels: [{ name: path, eventCount: 0, sourceType: { file: { path } } }],
+      selectedChannels: new Set([path]),
+      loadedChannels: new Set(),
+      coverageDetails: [
+        { source: path, kind: "empty", reason: "source produced no readable records" },
+        { source: path, kind: "chunk", chunkId: 0, reason: "truncated" },
+      ],
+    });
+    render(<EventLogWorkspace />);
+    expect(document.querySelector('[data-evtx-region="histogram"]')).toBeNull();
+  });
+
   it("sits under the chip row and above the body, with no panel toggle of its own", () => {
     const records = [record(1, T0 - 3 * HOUR), record(2, T0 - 2 * HOUR), record(3, T0 - HOUR)];
     seed(records);
     // After the seed: one setState that changes the source and sets a criterion clears the criterion.
     useEvtxStore.setState({ timeRange: { startMs: T0 - 3 * HOUR, endMs: T0 - 2 * HOUR } });
     render(<EventLogWorkspace />);
-    const chips = document.querySelector('[data-evtx-region="chip-row"]')!;
-    const main = document.querySelector('[data-evtx-region="main"]')!;
+    const chips = requireFixture(document.querySelector('[data-evtx-region="chip-row"]'));
+    const main = requireFixture(document.querySelector('[data-evtx-region="main"]'));
     expect(chips.compareDocumentPosition(histogramRegion()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(histogramRegion().compareDocumentPosition(main) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(histogramRegion().parentElement).toBe(chips.parentElement);
@@ -278,8 +318,8 @@ describe("a transient criterion never moves the clock", () => {
       vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
     });
 
-  function mountRelative() {
-    seed(records(), { timeWindow: "24h" });
+  function mountRelative(sourceMode: "live" | "files" = "live") {
+    seed(records(), { sourceMode, timeWindow: "24h" });
     render(<EventLogWorkspace />);
     settle();
     return { clock: seen.filterBar, table: tableText(), shown: readout() };
@@ -342,7 +382,22 @@ describe("a transient criterion never moves the clock", () => {
     expect(readout()).toBe(before.shown);
   });
 
-  it("does move the clock when the loaded records refresh, so the check above is not vacuous", () => {
+  it("anchors a file window to the newest event even when the same records reload later", () => {
+    const before = mountRelative("files");
+    expect(before.clock).toBe(T0 - 10 * MINUTE);
+    expect(seen.timeline).toBe(before.clock);
+    vi.setSystemTime(T0 + 45 * MINUTE);
+    act(() => {
+      useEvtxStore.setState((state) => ({ records: [...state.records] }));
+    });
+    settle();
+    expect(seen.filterBar).toBe(before.clock);
+    expect(seen.timeline).toBe(before.clock);
+    expect(tableText()).toBe(before.table);
+    expect(placed()).toBe(3);
+  });
+
+  it("moves the live clock when the loaded records refresh", () => {
     const before = mountRelative();
     vi.setSystemTime(T0 + 45 * MINUTE);
     act(() => {

@@ -154,6 +154,7 @@ export async function loadCorrelationWindow(
   let calls = 0;
   let retainedBytes = 0;
   const probes: { totalItems?: number } = {};
+  let lastComplete: LoadedCorrelationWindow | undefined;
   for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
     const window = await readCorrelationWindow({
       ...input, halfWidthMs, maxCalls: maxCalls - calls, byteBudget: byteBudget - retainedBytes,
@@ -161,8 +162,20 @@ export async function loadCorrelationWindow(
     calls += window.calls;
     retainedBytes += window.retainedBytes;
     const result = { ...window, calls, retainedBytes };
-    // A partial prefix can omit a closer item or a tie. A wider prefix cannot prove more.
+    // A capped prefix can split a tie or omit rows even after passing the center.
+    if (lastComplete && !window.complete &&
+        (window.stoppedBy === "budget" || window.stoppedBy === "callLimit")) {
+      let covered = 0;
+      for (const item of window.items) {
+        if (item.timestampMs > lastComplete.endMs) break;
+        if (item.timestampMs >= lastComplete.startMs) covered += 1;
+      }
+      if (covered < lastComplete.items.length) {
+        return { ...lastComplete, calls, retainedBytes, stoppedBy: window.stoppedBy };
+      }
+    }
     if (!window.complete || halfWidthMs === input.halfWidthMs || widening.hasEnough(window)) return result;
+    if (window.items.length > 0) lastComplete = window;
     if (byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) return { ...result, stoppedBy: "budget" };
     if (calls >= maxCalls) return { ...result, stoppedBy: "callLimit" };
   }

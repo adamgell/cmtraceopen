@@ -414,6 +414,48 @@ describe("EvtxInsightsRail", () => {
       expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     });
 
+    const firstBatch = [{ ...RECORD, id: 2, eventRecordId: 102, eventId: 1001 }];
+
+    function mountLoadingRail() {
+      useEvtxStore.setState({ sourceMode: "live", isLoading: true, records: firstBatch, selectedRecordId: null });
+      return render(<EvtxInsightsRail summary={null} records={firstBatch} pending />);
+    }
+
+    it("keeps Details when Application arrives before the selected System event on refresh", () => {
+      const selected = { ...RECORD, channel: "System" };
+      useEvtxStore.setState({ sourceMode: "live", records: [selected], selectedRecordId: selected.id });
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      const initial = render(<EvtxInsightsRail summary={SUMMARY} records={[selected]} />);
+      expect(tab("Event 1000")).toHaveAttribute("aria-selected", "true");
+      initial.unmount();
+      const { rerender } = mountLoadingRail();
+      expect.soft(tab("Details")).toHaveAttribute("aria-selected", "true");
+      const records = [...firstBatch, { ...selected, id: 3 }];
+      act(() => useEvtxStore.setState({ records, selectedRecordId: 3, isLoading: false }));
+      rerender(<EvtxInsightsRail summary={SUMMARY} records={records} />);
+      expect(tab("Event 1000")).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("region", { name: "Event log details" })).toBeVisible();
+    });
+
+    it("normalizes saved Details only when loading finishes without a selection", () => {
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      mountLoadingRail();
+      expect(tab("Details")).toHaveAttribute("aria-selected", "true");
+      act(() => useEvtxStore.setState({ isLoading: false }));
+      expect(tab("Insights")).toHaveAttribute("aria-selected", "true");
+      expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    });
+
+    it("respects an explicit return to empty Details during loading", () => {
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      mountLoadingRail();
+      fireEvent.click(tab("Insights"));
+      fireEvent.click(tab("Details"));
+      act(() => useEvtxStore.setState({ isLoading: false }));
+      expect(tab("Details")).toHaveAttribute("aria-selected", "true");
+      expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+    });
+
     it("restores the Insights scroll offset after the rail is hidden and shown again", () => {
       render(<EvtxInsightsRail summary={withGap} records={[RECORD]} />);
       const panel = document.getElementById(evtxRailPanelId("insights")) as HTMLElement;
@@ -457,6 +499,38 @@ describe("EvtxInsightsRail", () => {
       expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent(
         "Scoped to 3 visible events",
       );
+    });
+
+    it("keeps partial refresh counts out of the previous diagnosis", () => {
+      vi.useFakeTimers();
+      try {
+        useEvtxStore.setState({ sourceMode: "live" });
+        const { rerender } = render(
+          <EvtxInsightsRail summary={SUMMARY} records={[RECORD]}
+            scope={{ visibleCount: 1, loadedCount: 1, textLogCount: 0 }} />,
+        );
+        const partial = [...firstBatch, { ...RECORD, id: 3, eventRecordId: 103, eventId: 1001 }];
+        act(() => useEvtxStore.setState({ isLoading: true, records: partial }));
+        for (const records of [partial, []]) {
+          rerender(<EvtxInsightsRail summary={null} records={records} pending />);
+          act(() => void vi.advanceTimersByTime(75));
+          expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent("Scoped to 1 visible event");
+          expect.soft(screen.getByRole("region", { name: "Level mix" })).toHaveTextContent("Error 1");
+          expect.soft(screen.getByRole("region", { name: "Top event IDs" })).not.toHaveTextContent("1001");
+        }
+        const complete = [...partial, RECORD];
+        act(() => useEvtxStore.setState({ isLoading: false, records: complete }));
+        rerender(
+          <EvtxInsightsRail summary={{ ...SUMMARY }} records={complete}
+            scope={{ visibleCount: 3, loadedCount: 3, textLogCount: 0 }} />,
+        );
+        act(() => void vi.advanceTimersByTime(75));
+        expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent("Scoped to 3 visible events");
+        expect(screen.getByRole("region", { name: "Level mix" })).toHaveTextContent("Error 3");
+        expect(screen.getByRole("region", { name: "Top event IDs" })).toHaveTextContent("1001");
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("suppresses the Details callout while a rebuild is pending", () => {
@@ -576,11 +650,13 @@ describe("EvtxInsightsRail", () => {
     ] as const)("uses the current visible rows for %s before the cards update", (name, expectedId) => {
       vi.useFakeTimers();
       try {
+        const start = RECORD.timestampEpoch;
+        if (start === null) throw new Error("Expected a timestamp for the navigation fixture");
         const records = Array.from({ length: 5 }, (_, id) => ({
           ...RECORD,
           id,
           eventRecordId: RECORD.eventRecordId + id,
-          timestampEpoch: RECORD.timestampEpoch! + id * 1000,
+          timestampEpoch: start + id * 1000,
         }));
         useEvtxStore.setState({ records, selectedRecordId: 2, timeWindow: "all" });
         useEvtxLayoutStore.setState({ railTab: "details" });
@@ -927,7 +1003,7 @@ describe("EvtxInsightsRail filter actions", () => {
         <EvtxInsightsRail
           summary={SUMMARY}
           records={[loaded[1]]}
-          scope={{ ...scopeOf(1, 4, 1), textLogsTimeScoped: true }}
+          scope={{ ...scopeOf(1, 4, 1), textLogsScoped: true }}
         />,
       );
       expect(panelText()).toHaveTextContent("Scoped to 1 visible event");
@@ -950,7 +1026,7 @@ describe("EvtxInsightsRail filter actions", () => {
       rerender(<EvtxInsightsRail summary={null} records={narrowed} pending />);
       expect(panelText()).toHaveTextContent("Text logs are not scoped.");
       const brushed = { ...SUMMARY };
-      rerender(<EvtxInsightsRail summary={brushed} records={narrowed} scope={{ ...scopeOf(1, 4, 1), textLogsTimeScoped: true }} />);
+      rerender(<EvtxInsightsRail summary={brushed} records={narrowed} scope={{ ...scopeOf(1, 4, 1), textLogsScoped: true }} />);
       expect(panelText()).toHaveTextContent("Scoped to 1 visible event, 1 open log entry");
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
       act(() => useEvtxStore.setState({ timeRange: null }));

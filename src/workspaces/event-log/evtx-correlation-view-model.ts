@@ -332,14 +332,13 @@ function keyGroup(kind: string): string {
  * The evidence rows that back one edge: rows of one of its two endpoints, for a key the edge
  * carries (same value, and the same key kind). The row's `field` can name the related-activity
  * alias while the edge names the activity id, so the kinds are compared as the engine compares them.
- * The model keeps evidence per chain, not per edge, so this is how a connector is traced.
+ * Only observations of this pair can support its connector or Details link.
  */
 export function evidenceForEdge(
-  chain: Pick<CorrelationChain, "evidence">,
-  edge: Pick<CorrelationChainEdge, "left" | "right" | "keys">,
+  edge: Pick<CorrelationChainEdge, "left" | "right" | "keys" | "evidence">,
 ): CorrelationEvidenceRow[] {
   if (edge.right === null) return [];
-  return chain.evidence.filter(
+  return edge.evidence.filter(
     (row) =>
       (row.originId === edge.left || row.originId === edge.right) &&
       edge.keys.some(
@@ -736,7 +735,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
       undrawnEdges.push({ ...base, reason: "beyondMarkerCap" });
       continue;
     }
-    const evidence = evidenceForEdge(chain, edge);
+    const evidence = evidenceForEdge(edge);
     if (evidence.length === 0) {
       undrawnEdges.push({ ...base, reason: "noEvidence" });
       continue;
@@ -907,11 +906,11 @@ export function chainSequence(
   );
   let best = -1;
   placed.forEach((entry, index) => {
-    if (best < 0) {
+    const current = placed[best];
+    if (current === undefined) {
       best = index;
       return;
     }
-    const current = placed[best]!;
     const rank =
       TIMELINE_SEVERITY_RANK[entry.item.severity] - TIMELINE_SEVERITY_RANK[current.item.severity];
     if (
@@ -935,7 +934,7 @@ export function chainSequence(
       level: levelOfSeverity(item.severity),
       message: item.message,
       sameTimeAsPrevious:
-        index > 0 && placed[index - 1]!.item.timestampMs === item.timestampMs,
+        placed[index - 1]?.item.timestampMs === item.timestampMs,
       highestSeverity: index === best,
       chip: chipForOriginKind(item.origin.kind),
     };

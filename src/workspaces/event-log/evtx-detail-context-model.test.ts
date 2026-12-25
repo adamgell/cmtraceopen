@@ -236,6 +236,28 @@ describe("the 12 nearest entries", () => {
     expect(model.notices).toContain(unmatchableNote(41, FIVE_MIN, "list"));
   });
 
+  it("selects the centered occurrence when its origin was read earlier", () => {
+    const window = windowAround(record, [eventItem(20, t - 1_000), eventItem(20, t)]);
+    const model = ready({ window });
+    expect(model.selected).toEqual({ status: "found", originId: rid(20) });
+    expect(model.rows).toMatchObject([{ id: rid(20), isSelected: true, timestampMs: t, offsetMs: 0 }]);
+    expect(model.notices).toContain(sharedOriginNote(1));
+  });
+
+  it("keeps distinct matching origins ambiguous even when a prior row shares one id", () => {
+    const items = [twinOf(eventItem(21, t - 1_000), rid(88)), eventItem(20, t), twinOf(eventItem(20, t + 1_000), rid(88))];
+    const model = ready({ window: windowAround(record, items) });
+    expect(model.selected).toEqual({ status: "ambiguous", candidates: 2 });
+    expect(model.rows).toEqual([]);
+  });
+
+  it("never combines an earlier match with a different record at the center", () => {
+    const items = [eventItem(20, t - 1_000), twinOf(eventItem(21, t), rid(20))];
+    const model = ready({ window: stoppedWindow(record, items, 3) });
+    expect(model.selected).toEqual({ status: "notRead" });
+    expect(model.rows.some((row) => row.isSelected)).toBe(false);
+  });
+
   it("lists identical duplicates once", () => {
     const model = ready({ window: windowAround(record, [...entries(), eventItem(21, T0 + 21_000)]) });
     expect(ids(model).filter((id) => id === rid(21))).toHaveLength(1);
@@ -313,6 +335,14 @@ describe("the link icon marks a DIRECT Exact or Candidate edge between the entry
     const model = linked([exactTo(21)]);
     expect(linkOf(model, 21)).toEqual({ strength: "exact", name: "Exact link to this event by ActivityId" });
     expect(model.legend).toBe(LINK_LEGEND_TEXT);
+  });
+
+  it("never borrows a shared endpoint's ActivityId evidence from another pair", () => {
+    const supported = exactTo(22);
+    const unsupported = { ...exactTo(21), key: supported.key, evidence: [] };
+    const model = linked([unsupported, supported]);
+    expect(linkOf(model, 22)?.strength).toBe("exact");
+    expect(linkOf(model, 21)).toBeNull();
   });
 
   it("names the strength of THIS edge, not of the chain", () => {
@@ -986,6 +1016,7 @@ describe("an empty list, and the absence claim", () => {
 
   it.each([
     ["the scope is narrowed", { counts: countsFor([], { scope: { visibleCount: 1, loadedCount: 9, textLogCount: 0 } }) }],
+    ["only open text logs are scoped", { counts: countsFor([], { scope: { visibleCount: 1, loadedCount: 1, textLogCount: 0, textLogsScoped: true } }) }],
     ["the scope is not known", { counts: countsFor([], { scope: null }) }],
     ["a source was not fully read", { unreadSources: true }],
     ["the pair is an earlier session's", { counts: countsFor([], { updating: true }) }],

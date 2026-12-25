@@ -112,6 +112,8 @@ export interface CorrelationChainEdge {
   /** The reduced label of this pair, after every observation of it was combined. */
   strength: CorrelationChainStrength;
   keys: TimelineCorrelationKey[];
+  /** Evidence from observations of this pair only. */
+  evidence: CorrelationEvidenceRow[];
 }
 
 export interface CorrelationChain {
@@ -618,6 +620,7 @@ function toRow(
       right: relation.right,
       strength: relation.strength,
       keys: relation.keys,
+      evidence: relation.evidence,
     })),
     keys: uniqueSorted(
       relations.flatMap((relation) => relation.keys),
@@ -639,6 +642,23 @@ function toRow(
         : (isLinking(strength) ? coveringFindingTitle(all, findings) : null) ??
           derivedTitle(resolved, itemsById),
   };
+}
+
+/** The grouped view needs only endpoints and strength while paging the edge set. */
+export function timelineLinkObservation(edge: TimelineCorrelationEdge): Relation {
+  return {
+    ...orderEndpoints(edge.fromId, edge.toId), strength: timelineEdgeStrength(edge),
+    candidateIds: [], keys: [], evidence: [], gaps: [],
+  };
+}
+
+/** Keep endpoints paired so an ambiguous join vetoes only links touching that origin. */
+export function linkedTimelinePairs(observations: readonly Relation[]): [string, string][] {
+  const pairs: [string, string][] = [];
+  for (const { left, right, strength } of reduceByPair(observations)) {
+    if (isLinking(strength) && left && right && left !== right) pairs.push([left, right]);
+  }
+  return pairs;
 }
 
 export function buildCorrelationChains(

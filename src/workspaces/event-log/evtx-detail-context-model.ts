@@ -196,7 +196,7 @@ function directLinks(
       if (edge.right === null || !isLinkingStrength(edge.strength)) continue;
       const other = edge.left === originId ? edge.right : edge.right === originId ? edge.left : null;
       if (other === null || other === originId) continue;
-      if (evidenceForEdge(row, edge).length === 0) continue;
+      if (evidenceForEdge(edge).length === 0) continue;
       const labels = new Set(edge.keys.map((key) => keyKindLabel(key.kind)));
       const keyLabel = labels.size === 1 ? ([...labels][0] as string) : null;
       partners.set(other, { strength: edge.strength, keyLabel });
@@ -285,7 +285,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   const center = window.centerMs;
   const idOf = (item: TimelineItem) => timelineOriginId(item.origin);
   // The entries read again under an origin already read: counted in the window, with no row of their own.
-  const repeats = repeatedItems(window.items);
+  const repeats = repeatedItems(window.items, read.byId);
 
   // ---- the rows: the selected event, then the nearest of the rest, shown in time order ----
   const selectedItem = originId === null ? null : (read.byId.get(originId) ?? null);

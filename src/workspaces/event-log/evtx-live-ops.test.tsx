@@ -2367,6 +2367,47 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().tailCoverageGaps).toEqual([qualified]);
   });
 
+  it("keeps a selected sibling refusal through explicit Load replay until retry", async () => {
+    const refusal: EvtxCoverageGap = { source: "Security", kind: "accessDenied", reason: "Polling read was refused" };
+    const selected = ["Application", "Setup"];
+    useEvtxStore.setState({
+      loadedChannels: new Set(["Application"]), selectedChannels: new Set(selected),
+      tailCoverageGaps: [refusal], timeWindow: "24h",
+    });
+    const release = deferred<void>();
+    const queried: string[] = [];
+    const bridge = requireBridge();
+    invoke.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name !== "evtx_query_channels") return bridge(name, args);
+      const [channel] = args.channels as string[];
+      queried.push(channel);
+      if (queried.length === 1) await release.promise;
+      requiredListener("evtx-record-stream-complete")({
+        payload: { channel, requestId: args.requestId, sequenceCount: 0, totalRecords: 0 },
+      });
+      return { records: [], channels: [{ name: channel, eventCount: 0, sourceType: "live" }] };
+    });
+    const state = useEvtxStore.getState();
+    const load = state.loadSelectedChannels();
+    await waitFor(() => expect(queried).toEqual(["Setup"]));
+    state.setBeforeLoadCriteria({
+      levels: [...state.filterLevels], eventIds: "", timeWindow: "7d",
+      selectedChannels: [...selected, "Security"],
+    });
+    release.resolve(undefined);
+    await load;
+    await waitFor(() => {
+      expect(queried.slice(1).sort()).toEqual(selected);
+      expect(useEvtxStore.getState().isLoading).toBe(false);
+    });
+    const replayed = useEvtxStore.getState();
+    expect.soft(replayed.coverageDetails).toEqual([refusal]);
+    expect.soft(replayed.coverageGaps).toEqual([`Security: ${refusal.reason}`]);
+    await replayed.loadSelectedChannels();
+    expect(queried.slice(3)).toEqual(["Security"]);
+    expect(useEvtxStore.getState()).toMatchObject({ coverageDetails: [], coverageGaps: [], tailCoverageGaps: [] });
+  });
+
   it("restores a same-machine Stop warning after re-enumeration", async () => {
     useEvtxStore.setState({ remoteMachine: "LAB-A", loadedChannels: new Set(["Application"]) });
     const { startLiveTail, enumerateRemoteChannels } = useEvtxStore.getState();
@@ -4022,14 +4063,15 @@ describe("event-log live operations", () => {
 
   it("does not reopen a closed rail when a live tail batch renumbers the selection", async () => {
     await useEvtxStore.getState().startLiveTail();
-    const handler = listeners.get("evtx-tail-batch");
-    const requestId = useEvtxStore.getState().tailRequestId;
+    const handler = requiredListener("evtx-tail-batch");
+    const requestId = requiredTailId();
     const batch = (sequence: number, records: EvtxRecord[]) =>
-      handler?.({
+      handler({
         payload: { requestId, channel: "Application", sequence, mode: "subscription", records, coverageGaps: [] },
       });
     batch(0, [tailRecord(20), tailRecord(30)]);
-    const selected = useEvtxStore.getState().records.find((record) => record.eventRecordId === 30)!;
+    const selected = useEvtxStore.getState().records.find((record) => record.eventRecordId === 30);
+    if (!selected) throw new Error("Expected event record 30 in the first live-tail batch");
     selectRecordAndShowDetails(selected.id);
 
     // The user goes back to Insights and hides the rail; a batch then sorts a record before it.

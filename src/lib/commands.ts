@@ -112,6 +112,77 @@ export interface EvtxClearResponse {
   result: EvtxClearStatusResult;
 }
 
+/** What an EVTX subset is cut from: a registered channel, or an `.evtx` file on disk. */
+export type EvtxSubsetSourceKind = "channel" | "file";
+
+/**
+ * The events of one source that share a machine and a source channel. `EventRecordID` is only
+ * unique per log on the machine that wrote it, so a log that collects events (ForwardedEvents) can
+ * hold the same ID from two machines, or from two logs of one machine; the machine and the source
+ * channel are part of an event's identity and the export query names them.
+ */
+export interface EvtxSubsetRecordGroup {
+  /** `System/Computer` of these events. */
+  computer: string;
+  /** The events' own `System/Channel`. */
+  channel: string;
+  /** The captured events to verify after the export. */
+  records: EvtxSubsetRecord[];
+}
+
+export interface EvtxSubsetRecord {
+  /** Decimal System/EventRecordID, preserved without numeric conversion. */
+  recordId: string;
+  provider: string;
+  eventId: number;
+  timestamp: string;
+}
+
+/** One source log and the events to keep from it. */
+export interface EvtxSubsetSourceRequest {
+  kind: EvtxSubsetSourceKind;
+  /** The channel name, or the absolute `.evtx` path. */
+  path: string;
+  recordGroups: EvtxSubsetRecordGroup[];
+}
+
+/** Events on one side of the comparison between the request and the written file. */
+export interface EvtxSubsetIdDifference {
+  count: number;
+  /**
+   * The first few, as `EventRecordID 101 on HOST-A in System` (the machine and the log only when
+   * the event names them). Capped; `count` is the whole.
+   */
+  sample: string[];
+}
+
+export type EvtxSubsetFileStatus = "exported" | "failed";
+
+export interface EvtxSubsetFileResult {
+  kind: EvtxSubsetSourceKind;
+  sourcePath: string;
+  fileName: string;
+  outputPath: string;
+  /** Distinct events (machine, source channel and `EventRecordID`) that were asked for. */
+  requestedRecords: number;
+  status: EvtxSubsetFileStatus;
+  /** Events found by reading the written file back; null means "not verified", never zero. */
+  exportedRecords: number | null;
+  /** Requested events the file does not hold; null when the file could not be read back. */
+  missing: EvtxSubsetIdDifference | null;
+  /** Events the file holds that were not requested; null when it could not be read back. */
+  unrequested: EvtxSubsetIdDifference | null;
+  /** True only when the localized messages were archived next to the file. */
+  messagesArchived: boolean;
+  error: string | null;
+  warnings: string[];
+}
+
+export interface EvtxSubsetResult {
+  folder: string;
+  files: EvtxSubsetFileResult[];
+}
+
 export interface SystemDateTimePreferences {
   datePattern: string;
   timePattern: string;
@@ -348,6 +419,10 @@ async function invokeCommand(
     response = await invoke<unknown>(commandName, args);
   } catch (error) {
     if (commandName === "build_timeline_cmd" && isFirewallTimelineError(error)) throw error;
+    if (commandName === "evtx_export_subset" && typeof error === "object" && error !== null && isPlainDataObject(error)) {
+      const refused = readOwnStringData(error, "refused");
+      if (refused !== null) throw new EvtxSubsetRefusedError(refused);
+    }
     throw normalizeCommandInvokeError(commandName, error);
   }
 
@@ -423,6 +498,10 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
     (value.processId === undefined ||
       value.processId === null ||
       isFiniteCommandNumber(value.processId)) &&
+    (value.eventChannel === undefined ||
+      isNullableCommandString(value.eventChannel)) &&
+    (value.computerMissing === undefined || typeof value.computerMissing === "boolean") &&
+    (value.eventDescriptorMissing === undefined || typeof value.eventDescriptorMissing === "boolean") &&
     (value.activityId === undefined ||
       value.activityId === null ||
       typeof value.activityId === "string") &&
@@ -841,6 +920,9 @@ function decodeTimelineBundle(
   }
   return value;
 }
+
+/** The native export refused the request before any file could be written. */
+export class EvtxSubsetRefusedError extends Error {}
 
 export class InvalidCommandResponseError extends Error {}
 
@@ -1513,6 +1595,101 @@ export async function clearEventLogChannel(
   return response;
 }
 
+function isEvtxSubsetIdDifference(value: unknown): boolean {
+  return (
+    value === null ||
+    (isCommandRecord(value) &&
+      isNonNegativeCommandCount(value.count) &&
+      isStringArray(value.sample) &&
+      value.sample.length <= value.count)
+  );
+}
+
+function isEvtxSubsetFileResult(value: unknown): value is EvtxSubsetFileResult {
+  return (
+    isCommandRecord(value) &&
+    hasCommandFields(value, {
+      kind: (field) => field === "channel" || field === "file",
+      sourcePath: (field) => typeof field === "string",
+      fileName: (field) => typeof field === "string",
+      outputPath: (field) => typeof field === "string",
+      requestedRecords: isNonNegativeCommandCount,
+      status: (field) => field === "exported" || field === "failed",
+      exportedRecords: (field) =>
+        field === null || isNonNegativeCommandCount(field),
+      missing: isEvtxSubsetIdDifference,
+      unrequested: isEvtxSubsetIdDifference,
+      messagesArchived: (field) => typeof field === "boolean",
+      error: (field) => field === null || typeof field === "string",
+      warnings: isStringArray,
+    })
+  );
+}
+
+function hasConsistentSubsetCounts(file: EvtxSubsetFileResult): boolean {
+  // All three counts come from the same read-back. The matched events must agree
+  // whether counted from the request or from the file.
+  const { exportedRecords, requestedRecords, missing, unrequested } = file;
+  if (exportedRecords === null) return missing === null && unrequested === null;
+  return (
+    file.status === "exported" &&
+    missing !== null && unrequested !== null &&
+    missing.count <= requestedRecords && unrequested.count <= exportedRecords &&
+    requestedRecords - missing.count === exportedRecords - unrequested.count
+  );
+}
+
+function decodeEventLogSubsetResult(
+  value: unknown,
+  commandName: string,
+): EvtxSubsetResult {
+  const result = decodeRecordResponse<EvtxSubsetResult>(value, commandName, {
+    folder: (field) => typeof field === "string",
+    files: (field) => Array.isArray(field) && field.every(isEvtxSubsetFileResult),
+  });
+  return result;
+}
+
+function requestedSubsetCount(source: EvtxSubsetSourceRequest): number {
+  const identities = new Set<string>();
+  for (const { computer, channel, records } of source.recordGroups) {
+    for (const { recordId: raw } of records) {
+      // Mirror the native best-effort count for failed sources without rounding large IDs.
+      const id = parseU64Text(raw);
+      if (id === null || id === 0n) continue;
+      identities.add(JSON.stringify([computer, channel, id.toString()]));
+    }
+  }
+  return identities.size;
+}
+
+/**
+ * Copies the given events out of live channels and `.evtx` files into new `.evtx` files in
+ * `folder`, one per source. The files are raw copies and are not redacted. Windows only.
+ */
+export async function exportEventLogSubset(
+  folder: string,
+  sources: EvtxSubsetSourceRequest[],
+): Promise<EvtxSubsetResult> {
+  const result = await invokeCommand("evtx_export_subset", { folder, sources });
+  // One file result per requested source, in request order. Anything else means the response does
+  // not describe this request, and showing it would report files that were never asked for.
+  if (
+    result.folder !== folder ||
+    result.files.length !== sources.length ||
+    result.files.some(
+      (file, index) =>
+        !hasConsistentSubsetCounts(file) ||
+        file.sourcePath !== sources[index].path ||
+        file.kind !== sources[index].kind ||
+        file.requestedRecords !== requestedSubsetCount(sources[index]),
+    )
+  ) {
+    return invalidCommandResponse("evtx_export_subset");
+  }
+  return result;
+}
+
 export async function startEventLogTail(args: {
   channel: string;
   requestId: string;
@@ -2134,7 +2311,7 @@ const EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT = 5_000;
 
 function analysisCount(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2142,7 +2319,7 @@ function analysisCount(value: unknown, path: string): number {
 function analysisPageSerializedBytes(value: unknown): number {
   const count = analysisCount(value, "page.serializedBytes");
   if (count === 0 || count > EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
-    throw new Error(
+    throw new InvalidCommandResponseError(
       "Invalid event-log analysis response: page.serializedBytes",
     );
   }
@@ -2151,7 +2328,7 @@ function analysisPageSerializedBytes(value: unknown): number {
 
 function analysisRecord(value: unknown, path: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value as Record<string, unknown>;
 }
@@ -2202,6 +2379,27 @@ function decodeEventLogAnalysisCoverageGapSources(
     names.add(source);
   }
   return { sources: Array.from(names, (source) => ({ source })), totalSources };
+}
+
+export interface EventLogAnalysisGapSourcePage extends EventLogAnalysisCoverageGapSources {
+  sessionId: string;
+  revision: number;
+  offset: number;
+}
+
+function decodeEventLogAnalysisGapSourcePage(value: unknown): EventLogAnalysisGapSourcePage {
+  const page = analysisRecord(value, "gapSourcePage");
+  const offset = analysisCount(page.offset, "gapSourcePage.offset");
+  const evidence = decodeEventLogAnalysisCoverageGapSources(page);
+  if (!evidence || evidence.sources.length === 0 || offset > evidence.totalSources - evidence.sources.length) {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: gapSourcePage.sources");
+  }
+  return {
+    sessionId: analysisSessionId(page.sessionId, "gapSourcePage.sessionId"),
+    revision: analysisCount(page.revision, "gapSourcePage.revision"),
+    offset,
+    ...evidence,
+  };
 }
 
 function decodeEventLogAnalysisTimelinePage(
@@ -2272,7 +2470,7 @@ function analysisInteger(value: unknown, path: string): number {
 
 function analysisSessionId(value: unknown, path: string): string {
   if (!isEventLogSessionId(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2344,11 +2542,16 @@ function decodeEventLogAnalysisTimelineOrigins(
     notFoundIds.some((id) => typeof id !== "string" || id.length === 0) ||
     page.items.length + notFoundIds.length > EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE
   ) {
-    throw new Error("Invalid event-log analysis response: originPage results");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage results");
   }
-  const items = assertUnifiedTimelineShape({
-    items: page.items, unplaced: [], edges: [], coverageGaps: [],
-  }).items;
+  let items: EventLogAnalysisTimelineOrigins["items"];
+  try {
+    items = assertUnifiedTimelineShape({
+      items: page.items, unplaced: [], edges: [], coverageGaps: [],
+    }).items;
+  } catch {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage.items");
+  }
   const nextOffset = page.nextOffset === null
     ? null
     : analysisCount(page.nextOffset, "originPage.nextOffset");
@@ -2360,7 +2563,7 @@ function decodeEventLogAnalysisTimelineOrigins(
     (nextOffset === null) !== (omittedBy === null) ||
     (nextOffset === null && nextOccurrenceOffset !== 0)
   ) {
-    throw new Error("Invalid event-log analysis response: originPage continuation");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage continuation");
   }
   return {
     sessionId: analysisSessionId(page.sessionId, "originPage.sessionId"),
@@ -2491,6 +2694,14 @@ export async function queryEventLogAnalysisTimelineOrigins(
     offset,
     occurrenceOffset,
   });
+}
+
+export async function queryEventLogAnalysisGapSources(
+  sessionId: string,
+  revision: number,
+  offset: number,
+): Promise<EventLogAnalysisGapSourcePage> {
+  return invokeCommand("evtx_query_analysis_gap_sources", { sessionId, revision, offset });
 }
 
 /** Every correlation edge of a finalized session, `limit` edges at a time. */
@@ -3555,6 +3766,7 @@ const COMMAND_DECODERS = {
   evtx_expand_sources: decodeEventLogSourceManifest,
   evtx_parse_manifest: decodeEventLogParseResult,
   evtx_clear_channel: decodeEventLogClearResponse,
+  evtx_export_subset: decodeEventLogSubsetResult,
   evtx_start_tail: decodeEventLogTailStatus,
   evtx_stop_tail: decodeEventLogTailStatus,
   evtx_create_export_session: decodeEventLogExportSessionStatus,
@@ -3567,6 +3779,7 @@ const COMMAND_DECODERS = {
   evtx_query_analysis_timeline: decodeEventLogAnalysisTimelinePage,
   evtx_query_analysis_timeline_window: decodeEventLogAnalysisTimelineWindow,
   evtx_query_analysis_timeline_origins: decodeEventLogAnalysisTimelineOrigins,
+  evtx_query_analysis_gap_sources: decodeEventLogAnalysisGapSourcePage,
   evtx_query_analysis_edges: decodeEventLogAnalysisEdgePage,
   evtx_diagnose_analysis_session: decodeDiagnosisSummary,
   evtx_close_analysis_session: decodeUnitResponse,
