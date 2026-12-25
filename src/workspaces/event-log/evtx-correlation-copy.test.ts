@@ -680,6 +680,7 @@ describe("chainCopyText", () => {
 describe("no string claims an entry is unplaced without proof", () => {
   const STRING_EXPORTS = new Set([
     // evtx-correlation-copy.ts
+    "CONFLICTING_ORIGINS_LIST_NOTE",
     "DOCK_SCOPE_NOTE",
     "LINKS_LOADING_TEXT",
     "NOT_IN_TIMELINE_NOTE",
@@ -862,6 +863,7 @@ describe("no string claims an entry is unplaced without proof", () => {
       emptyWindowText({ halfWidthMs: 75_000, scopeNarrowed: true, unreadSources: true, updating: false, unplacedTotal: 0 }).text,
       outsideWindowNote(1, 3) ?? "",
       outsideWindowNote(3, 5) ?? "",
+      copyExports.CONFLICTING_ORIGINS_LIST_NOTE,
       sharedOriginNote(1) ?? "",
       sharedOriginNote(4) ?? "",
       notReadNote(1, 3) ?? "",
@@ -875,8 +877,8 @@ describe("no string claims an entry is unplaced without proof", () => {
       emptyWindowText({ halfWidthMs: 75_000, scopeNarrowed: false, unreadSources: false, updating: false, unplacedTotal: 1 }).text,
       emptyWindowText({ halfWidthMs: 75_000, scopeNarrowed: false, unreadSources: false, updating: false, unplacedTotal: 12 }).text,
       ...(["notLinked", "noLoadedLink", "inAnotherChain", "linkUnknownToEvent", "ambiguousWithEvent", "coverageBlockedWithEvent"] as const).map((reason) => nearbyReason(reason)),
-      dockOmissionNotice({ omittedMarkers: 2, omittedNearby: 3, omittedConnectors: 1, omittedSources: 2, omittedSourceEntries: 9 }) ?? "",
-      dockOmissionNotice({ omittedMarkers: 1, omittedNearby: 1, omittedConnectors: 0, omittedSources: 1, omittedSourceEntries: 1 }) ?? "",
+      dockOmissionNotice({ omittedMarkers: 2, omittedNearby: 3, omittedConnectors: 1, omittedSources: 2, omittedSourceEntries: 9, conflictingMarkers: 2 }) ?? "",
+      dockOmissionNotice({ omittedMarkers: 1, omittedNearby: 1, omittedConnectors: 0, omittedSources: 1, omittedSourceEntries: 1, conflictingMarkers: 1 }) ?? "",
       ...(["loading", "notInTimeline", "notRead", "unmatchable", "notInChain", "ambiguous"] as const).map((reason) => openDisabledText(reason)),
     ];
   }
@@ -1342,7 +1344,12 @@ describe("the dock's words (spec 8.12, #842)", () => {
   });
 
   describe("dockOmissionNotice", () => {
-    const none = { omittedMarkers: 0, omittedNearby: 0, omittedConnectors: 0, omittedSources: 0, omittedSourceEntries: 0 };
+    const none = { omittedMarkers: 0, omittedNearby: 0, omittedConnectors: 0, omittedSources: 0, omittedSourceEntries: 0, conflictingMarkers: 0 };
+
+    it("counts markers withheld for conflicting event identities separately from caps", () => {
+      expect(dockOmissionNotice({ ...none, conflictingMarkers: 1 })).toBe("1 marker not drawn because distinct events share its ID.");
+      expect(dockOmissionNotice({ ...none, conflictingMarkers: 1_200 })).toBe("1,200 markers not drawn because distinct events share their IDs.");
+    });
 
     it("is silent when nothing was left out", () => {
       expect(dockOmissionNotice(none)).toBeNull();
@@ -1376,11 +1383,12 @@ describe("the dock's words (spec 8.12, #842)", () => {
       expect(NOT_READ_NOTE).not.toMatch(/not among|filters/);
     });
 
-    it("counts the entries that could each be the event, and leaves them out of the context", () => {
+    it("counts ambiguous entries without claiming every provider matches the selected record", () => {
       expect(ambiguousEventNote(2)).toBe(
-        "2 entries of this window match this event, so which one it is cannot be told. They are not drawn as context, and no link is shown.",
+        "The timeline cannot identify a unique entry for this event among 2 entries in this window. They are not drawn as context, and no link is shown.",
       );
       expect(ambiguousEventNote(1_200)).toContain("1,200 entries");
+      expect(openDisabledText("ambiguous")).toBe("The timeline entry for this event is ambiguous.");
     });
 
     it("says an event with no record identity cannot be found among the entries, with the exact count", () => {
@@ -1475,7 +1483,7 @@ describe("the notes shared by the dock and the Details context list", () => {
 
     it("say 'not listed' for the list, and never 'drawn'", () => {
       expect(ambiguousEventNote(2, "list")).toBe(
-        "2 entries of this window match this event, so which one it is cannot be told. They are not listed, and no link is shown.",
+        "The timeline cannot identify a unique entry for this event among 2 entries in this window. They are not listed, and no link is shown.",
       );
       expect(unmatchableNote(3, WIDTH, "list")).toBe(
         "This event has no record identity the timeline can match, so which of the 3 entries within \u00b15 min it is cannot be told. They are not listed, and no link is shown.",

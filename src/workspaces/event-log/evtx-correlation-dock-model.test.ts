@@ -219,12 +219,56 @@ describe("the selected event, found in the window", () => {
     expect(model.open).toEqual({ disabled: "ambiguous" });
   });
 
-  it("is found when two items share one origin: identical duplicates are one origin", () => {
-    const { input, record } = pairScene();
-    const items = [...input.window!.items, input.window!.items[0]!];
-    expect(ready({ ...input, window: windowAround(record, items) }).selected).toEqual({
-      status: "found",
-      originId: rid(1),
+  describe("event origins sharing one stable ID", () => {
+    const { input, record, items } = pairScene();
+    const first = items[0]!;
+    if (first.origin.kind !== "event") throw new Error("an event origin");
+    const copy = { ...first, origin: { ...first.origin }, timestampMs: first.timestampMs + 1 };
+    const other = { ...first, origin: { ...first.origin, provider: `${record.provider}-other` } };
+
+    it("counts matching IDs once when one of them also has a conflicting provider", () => {
+      const another = { ...copy, origin: { ...copy.origin, stableId: rid(88) } };
+      const model = ready({ ...input, window: windowAround(record, [first, other, another]) });
+      expect(model.selected).toEqual({ status: "ambiguous", candidates: 2 });
+      expect(model.plot.nearby).toEqual([]);
+    });
+
+    it("keeps equivalent joins as one origin", () => {
+      const model = ready({ ...input, window: windowAround(record, [...items, first, copy]) });
+      expect(model.selected).toEqual({ status: "found", originId: rid(1) });
+      expect(model.plot.members.filter((marker) => marker.id === rid(1))).toHaveLength(1);
+    });
+
+    it.each([record.provider, other.origin.provider])("withholds the shared ID when selecting provider %s", (provider) => {
+      const selected = { ...record, provider };
+      const model = ready({ ...input, record: selected, window: windowAround(selected, [first, other, copy]) });
+      expect(model.selected).toEqual({ status: "ambiguous", candidates: 2 });
+      expect(model.open).toEqual({ disabled: "ambiguous" });
+      expect(model.notices).toContain(ambiguousEventNote(2));
+      expect(model.notices).not.toContain(NOT_IN_TIMELINE_NOTE);
+      expect(model.plot.members).toEqual([]);
+      expect(model.plot.nearby).toEqual([]);
+    });
+
+    it.each([2, 3])("withholds the conflicting marker when record %i is selected", (n) => {
+      const selected = recordFor(n);
+      const window = windowAround(selected, [first, other, eventItem(n, selected.timestampEpoch)]);
+      const model = ready({ ...input, record: selected, window });
+      expect(model.selected).toEqual({ status: "found", originId: rid(n) });
+      expect(model.plot.members.map((marker) => marker.id)).toEqual([rid(n)]);
+      expect(model.plot.nearby).toEqual([]);
+      expect(model.plot.connectors).toEqual([]);
+      expect(model.facts.has(rid(1))).toBe(false);
+      expect(model.notices).toContain("1 marker not drawn because distinct events share its ID.");
+      expect(model.empty).toBeNull();
+      expect(model.steps.map((step) => step.id)).toEqual([rid(n)]);
+      expect([model.moreSteps, model.moreStepsText]).toEqual([0, null]);
+      if (n === 2) {
+        expect(model.row).toMatchObject({
+          title: "Chain of 2 entries (2 in this window)", read: 2, notShown: 0, outsideWindow: 0,
+        });
+        expect(model.notices).not.toContain(outsideWindowNote(1, 2));
+      }
     });
   });
 
