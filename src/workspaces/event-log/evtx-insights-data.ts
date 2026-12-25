@@ -11,6 +11,7 @@ import {
   countScopeReferences,
   EVTX_LEVELS,
   hasUsableTimestamp,
+  MISSING_EVENT_ID,
   type EvtxRecordScopeCounts,
   type EvtxRecordScopeKind,
 } from "./evtx-filter";
@@ -51,7 +52,8 @@ export function isWindowsEvent(record: EvtxRecord): boolean {
 }
 
 export function recordDetailsLabel(record: EvtxRecord): string {
-  return isWindowsEvent(record) ? `Event ${record.eventId}` : "Log entry";
+  if (!isWindowsEvent(record)) return "Log entry";
+  return record.eventIdMissing ? MISSING_EVENT_ID : `Event ${record.eventId}`;
 }
 
 export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary {
@@ -60,6 +62,7 @@ export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary 
   for (const record of records) {
     if (!isWindowsEvent(record)) continue;
     total += 1;
+    if (record.eventIdMissing) continue;
     idCounts.set(record.eventId, (idCounts.get(record.eventId) ?? 0) + 1);
   }
   // Most severe first, the order of the level-mix bar and its legend.
@@ -95,9 +98,13 @@ export function buildSameIdSeries(
   selected: EvtxRecord,
   binCount = SAME_ID_BIN_COUNT,
 ): SameIdSeries {
+  if (!isWindowsEvent(selected) || selected.eventIdMissing) {
+    return { occurrences: 0, bins: [], firstEpoch: null };
+  }
   const matches = window.filter(
     (record) =>
       isWindowsEvent(record) &&
+      !record.eventIdMissing &&
       record.eventId === selected.eventId &&
       record.provider === selected.provider,
   );
@@ -393,7 +400,7 @@ export function evidenceMatchesRecord(
   value: DiagnosisEventEvidence,
   record: EvtxRecord,
 ): boolean {
-  if (!isWindowsEvent(record) || value.eventId !== record.eventId) return false;
+  if (!isWindowsEvent(record) || record.eventIdMissing || value.eventId !== record.eventId) return false;
   // Record identity first: it is a string compare, so a live tail does not build patterns for every
   // record that merely shares the event ID.
   const own = recordIdentityText(record);
@@ -457,8 +464,8 @@ export function summaryIsBounded(summary: DiagnosisSummary): boolean {
 export type EvidenceIndex = ReadonlyMap<string, readonly EvtxRecord[]>;
 
 const identityKey = (eventId: number, identity: string) => `${eventId}\u0000${identity}`;
-/** A record whose timeline origin carries another identity than its evidence identity. */
-const originIdentityKey = (eventId: number, identity: string) => `origin\u0000${eventId}\u0000${identity}`;
+/** Timeline-only keys cover rewritten record identities and absent event IDs. */
+const originIdentityKey = (eventId: number | null, identity: string) => `origin\u0000${eventId}\u0000${identity}`;
 
 /**
  * Indexes `records` once, so resolving a finding costs a lookup per reference and not a pass over
@@ -473,12 +480,13 @@ export function buildEvidenceIndex(records: readonly EvtxRecord[]): EvidenceInde
   };
   for (const record of records) {
     if (!isWindowsEvent(record)) continue;
-    const identity = recordIdentityText(record);
+    const eventId = record.eventIdMissing ? null : record.eventId;
+    const identity = eventId === null ? null : recordIdentityText(record);
     if (identity !== null) add(identityKey(record.eventId, identity), record);
-    // The origin the engine builds from a record with a refused identity carries another one.
+    // An origin can still name a numbered record whose EventID was absent.
     const originIdentity = engineTimelineRecordIdentity(record);
     if (originIdentity !== null && originIdentity !== identity) {
-      add(originIdentityKey(record.eventId, originIdentity), record);
+      add(originIdentityKey(eventId, originIdentity), record);
     }
   }
   return index;
@@ -505,10 +513,10 @@ export function recordsForIdentity(
  */
 export function recordsForOriginIdentity(
   index: EvidenceIndex,
-  eventId: number,
+  eventId: number | null,
   identity: string,
 ): readonly EvtxRecord[] {
-  const regular = index.get(identityKey(eventId, identity)) ?? [];
+  const regular = eventId === null ? [] : index.get(identityKey(eventId, identity)) ?? [];
   const rewritten = index.get(originIdentityKey(eventId, identity)) ?? [];
   return [...regular, ...rewritten].filter(
     (record) => engineTimelineRecordIdentity(record) === identity,

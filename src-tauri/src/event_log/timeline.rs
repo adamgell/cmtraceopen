@@ -222,7 +222,9 @@ fn missing_record_digest(record: &EvtxRecord) -> String {
         feed(epoch.to_string().as_bytes());
     }
     feed(b"|");
-    feed(record.event_id.to_string().as_bytes());
+    if !record.event_id_missing {
+        feed(record.event_id.to_string().as_bytes());
+    }
     feed(b"|");
     feed(record.provider.as_bytes());
     feed(b"|");
@@ -381,11 +383,13 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         timestamp,
         timestamp_epoch,
         provider,
+        provider_missing,
         channel,
         event_channel,
         computer_missing,
         event_descriptor_missing,
         event_id,
+        event_id_missing,
         level,
         computer,
         message,
@@ -415,12 +419,12 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
             number,
             timestamp,
             timestamp_epoch,
-            provider,
+            (!*provider_missing).then_some(provider),
             channel,
             event_channel,
             computer_missing,
             event_descriptor_missing,
-            event_id,
+            (!*event_id_missing).then_some(*event_id),
             level,
             computer,
             event_data,
@@ -492,6 +496,7 @@ fn origin_of(record: &EvtxRecord, input_ordinal: usize) -> TimelineOrigin {
         process_start_time: record.process_start_time.clone(),
         identity_conflicts,
         event_id: record.event_id,
+        event_id_missing: record.event_id_missing,
         record_id: record.event_record_id,
         record_id_text: record_id_text(record),
         compacted_identities: Default::default(),
@@ -1361,8 +1366,10 @@ mod tests {
                 .to_string(),
             event_channel: None,
             computer_missing: false,
+            provider_missing: false,
             event_descriptor_missing: false,
             event_id: 76,
+            event_id_missing: false,
             level,
             computer: "TESTHOST-01".to_string(),
             message: message.to_string(),

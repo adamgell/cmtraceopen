@@ -208,6 +208,51 @@ describe("resizing an applied range", () => {
     expect(storeRange()).toEqual(expected);
   });
 
+  it("restores the cursor over the applied range when Escape cancels a resize", () => {
+    const { slider, container } = mount();
+    const applied = rangeOf(20, 24);
+    seedRange(applied);
+
+    const originalEdge = x(20, 0);
+    const previewEdge = x(18, 0);
+    move(slider, originalEdge, 0);
+    expect(slider).toHaveStyle({ cursor: "ew-resize" });
+    down(slider, originalEdge);
+    move(slider, previewEdge);
+    expect(wash(container)?.dataset.evtxDraft).toBe("true");
+
+    key(slider, "Escape");
+    expect(wash(container)?.dataset.evtxDraft).toBe("false");
+    expect(slider).toHaveStyle({ cursor: "crosshair" });
+    up(slider, previewEdge);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+    expect(storeRange()).toEqual(applied);
+  });
+
+  it.each(["move", "release"] as const)(
+    "discards a resize when capture is lost immediately before a pointer %s",
+    (nextEvent) => {
+      const { slider, container } = mount();
+      const applied = rangeOf(20, 24);
+      seedRange(applied);
+
+      down(slider, x(20, 0));
+      move(slider, x(18, 0));
+      expect(wash(container)?.dataset.evtxDraft).toBe("true");
+
+      act(() => {
+        fireEvent.lostPointerCapture(slider, { pointerId: 1 });
+        if (nextEvent === "move") move(slider, x(17, 0));
+        else up(slider, x(17, 0));
+      });
+
+      expect(wash(container)?.dataset.evtxDraft).toBe("false");
+      up(slider, x(17, 0));
+      expect(setTimeRangeSpy).not.toHaveBeenCalled();
+      expect(storeRange()).toEqual(applied);
+    },
+  );
+
   it("keeps the opposite time after the histogram rebuckets an applied range", () => {
     const { slider } = mount();
     const endMs = edge(25) - MINUTE;
@@ -773,11 +818,26 @@ describe("keeping the overlay and the Time chip in step", () => {
     const label = chipLabel(edge(20), edge(25));
     fireEvent.click(screen.getByRole("button", { name: `Remove ${label}` }));
     expect(storeRange()).toBeNull();
+    expect.soft(wash(container)).toBeNull();
     up(slider, x(17, 0));
 
     expect(storeRange()).toBeNull();
     expect(wash(container)).toBeNull();
     expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a replacement range published in the same batch as a resize release", () => {
+    const { slider } = mount();
+    seedRange(rangeOf(20, 24));
+    down(slider, x(20, 0));
+    move(slider, x(17, 0));
+    const replacement = rangeOf(30, 34);
+    act(() => {
+      useEvtxStore.setState({ timeRange: replacement });
+      up(slider, x(17, 0));
+    });
+    expect(storeRange()).toEqual(replacement);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
   });
 
   it("clears the overlay when a load starts, which clears the range", () => {

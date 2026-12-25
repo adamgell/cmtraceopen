@@ -190,6 +190,10 @@ pub enum TimelineOrigin {
         compacted_identities: CompactedIdentities,
         /// Event ID, which identifies the event only in combination with the provider.
         event_id: u32,
+        /// True when System/EventID was absent or unreadable. An omitted flag defaults to
+        /// false, so a supplied event ID of zero remains a genuine ID.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        event_id_missing: bool,
         record_id: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record_id_text: Option<String>,
@@ -792,6 +796,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
             process_start_time,
             identity_conflicts,
             event_id,
+            event_id_missing,
             record_id,
             record_id_text,
             ..
@@ -852,7 +857,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
                 user_id.as_deref(),
                 "userId",
             );
-            let record = if is_conflicted(REUSED_EVENT_RECORD_ID) {
+            let record = if *event_id_missing || is_conflicted(REUSED_EVENT_RECORD_ID) {
                 None
             } else {
                 usable_record_text(record_id_text.as_deref())
@@ -1837,6 +1842,7 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
         bundle,
         provider,
         event_id,
+        event_id_missing,
         process_id,
         activity_id,
         related_activity_id,
@@ -1852,7 +1858,13 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
         return None;
     };
     Some((
-        (bundle, provider, event_id, compacted_identities),
+        (
+            bundle,
+            provider,
+            event_id,
+            event_id_missing,
+            compacted_identities,
+        ),
         (
             process_id,
             activity_id,
@@ -2629,6 +2641,7 @@ mod tests {
                 process_start_time: None,
                 identity_conflicts: Vec::new(),
                 event_id: 76,
+                event_id_missing: false,
                 record_id: 1,
                 record_id_text: Some("1".to_string()),
                 compacted_identities: CompactedIdentities::default(),
@@ -2636,6 +2649,30 @@ mod tests {
                 input_ordinal: None,
                 duplicate_of: None,
             },
+        }
+    }
+
+    #[test]
+    fn missing_event_id_cannot_supply_an_exact_record_key() {
+        for missing in [false, true] {
+            let mut origin = event(1_000, "same", TimelineSeverity::Info).origin;
+            let TimelineOrigin::Event {
+                event_id,
+                event_id_missing,
+                ..
+            } = &mut origin
+            else {
+                panic!("expected event");
+            };
+            *event_id = 0;
+            *event_id_missing = missing;
+            let observation = observation_from_origin(&origin);
+            assert_eq!(
+                observation.exact_keys.iter().any(|key| {
+                    key.kind == TimelineCorrelationKeyKind::ProviderChannelEventRecord
+                }),
+                !missing
+            );
         }
     }
 
@@ -2818,6 +2855,7 @@ mod tests {
             process_start_time: None,
             identity_conflicts: Vec::new(),
             event_id: 326,
+            event_id_missing: false,
             record_id: 42,
             record_id_text: Some("42".into()),
             compacted_identities: CompactedIdentities::default(),

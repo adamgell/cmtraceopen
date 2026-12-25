@@ -37,7 +37,6 @@ import { groupedLinkedRecordIds } from "./evtx-group-links";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
-  EVTX_VIEW_LABELS,
   EVTX_VIEW_PANEL_ID,
   evtxViewTabId,
   MAX_RAIL_WIDTH,
@@ -99,6 +98,14 @@ const NO_EVENTS: EvtxRecord[] = [];
 const NOT_IMPLEMENTED = "Not implemented in this phase";
 
 /**
+ * The Timeline view's canvas code loads when the view is first shown (spec section 11: the swimlane
+ * canvas is lazy-loaded), inside the Suspense boundary every view renders in.
+ */
+const EvtxSwimlaneView = lazy(() =>
+  import("./EvtxSwimlaneView").then((module) => ({ default: module.EvtxSwimlaneView })),
+);
+
+/**
  * One entry per workbench view. A later phase adds its view file and changes one line here; a
  * lazily loaded view (`React.lazy`) works as-is because every render sits in a Suspense boundary.
  * `keepAlive` entries stay mounted while another view is active (hidden, not unmounted), so
@@ -116,10 +123,6 @@ const DOCK_SLOTS: Record<"correlation", () => ReactNode> = {
 
 const EVTX_RAIL_ID = "evtx-insights-rail";
 const EVTX_DOCK_ID = "evtx-correlation-dock";
-
-function ViewPlaceholder({ view }: { view: EvtxViewId }) {
-  return <RegionPlaceholder title={`${EVTX_VIEW_LABELS[view]} view`} />;
-}
 
 function RegionPlaceholder({ title, loading }: { title: string; loading?: boolean }) {
   const f = useUiStore((s) => s.logListFontSize);
@@ -769,7 +772,10 @@ export function EventLogWorkspace() {
         />
       </div>
       <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
-        <EvtxTimeline nowEpoch={nowEpoch} />
+        <EvtxTimeline
+          nowEpoch={nowEpoch}
+          selectionRecords={activeView === "timeline" ? contextRecords : undefined}
+        />
       </div>
     </>
   );
@@ -842,7 +848,12 @@ export function EventLogWorkspace() {
         />
       ),
     },
-    timeline: { keepAlive: false, render: () => <ViewPlaceholder view="timeline" /> },
+    // The context, like the histogram: the events the filters leave without the time range, so a
+    // brush on the lanes never empties or rescales the lanes it was drawn on.
+    timeline: {
+      keepAlive: false,
+      render: () => <EvtxSwimlaneView records={contextRecords} loading={isLoading} />,
+    },
     charts: { keepAlive: false, render: renderChartsView },
     correlation: { keepAlive: false, render: () => <EvtxCorrelationView /> },
   };
