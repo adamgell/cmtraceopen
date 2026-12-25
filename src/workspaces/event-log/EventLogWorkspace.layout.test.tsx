@@ -27,8 +27,9 @@ vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({
   EvtxTimeline: () => <div data-testid="records-table">records</div>,
 }));
-vi.mock("./EvtxDetailPane", () => ({
-  EvtxDetailPane: () => <div role="region" aria-label="Event log details" />,
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  invoke: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("./EventDiagnosisPanel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./EventDiagnosisPanel")>()),
@@ -316,12 +317,84 @@ describe("EventLogWorkspace three-column shell", () => {
     }
   });
 
+  it.each(["click", "Enter", " "])("opens Details on grouped event activation with %j, including reactivation", (key) => {
+    onTestFinished(stubGroupedViewport(400));
+    const hidden = { panels: { channels: true, insights: false, dock: false }, railTab: "insights" as const };
+    useEvtxLayoutStore.setState(hidden);
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
+
+    const activate = () => {
+      expect(region("rail")).not.toBeVisible();
+      const row = requireElement(
+        document.querySelector<HTMLElement>('[data-evtx-grouped-row="item"]'),
+        "the expanded event row",
+      );
+      if (key === "click") fireEvent.click(row);
+      else fireEvent.keyDown(row, { key });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+      expect(region("rail")).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Event 42" })).toHaveAttribute("aria-selected", "true");
+    };
+    activate();
+    act(() => useEvtxLayoutStore.setState(hidden));
+    activate();
+  });
+
+  it("navigates Details through expanded Grouped events in display order", () => {
+    onTestFinished(stubGroupedViewport(1000));
+    // Event 1 is older than the eight expanded items. Group 99 is opened first but sorts last.
+    const records = [42, 42, 42, 42, 42, 42, 42, 42, 42, 99, 99].map((eventId, index) => {
+      const id = index + 1;
+      const timestampEpoch = Date.parse(RECORD.timestamp) + id * 1000;
+      return {
+        ...RECORD, id, eventRecordId: 100 + id, eventId, timestampEpoch,
+        timestamp: new Date(timestampEpoch).toISOString(), message: `Example event ${id}`,
+      };
+    });
+    useEvtxStore.setState({ records, sortField: "time", sortDirection: "asc" });
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+    const toggle = (id: number) =>
+      fireEvent.click(grid.getByRole("button", { name: new RegExp(`^Event ID ${id},`) }));
+    toggle(99);
+    toggle(42);
+    const order = () => grid.getAllByTestId("evtx-grouped-item-message").map((row) => row.textContent);
+    const expected = [9, 8, 7, 6, 5, 4, 3, 2, 11, 10];
+    expect(order()).toEqual(expected.map((id) => `Example event ${id}`));
+    const nav = (name: string) =>
+      within(screen.getByRole("region", { name: "Event log details" })).getByRole("button", { name });
+    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[0]);
+    expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
+    for (const id of expected.slice(1)) {
+      fireEvent.click(nav("Next event"));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(id);
+    }
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+    for (const id of expected.slice(0, -1).reverse()) {
+      fireEvent.click(nav("Previous event"));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(id);
+    }
+    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[7]);
+    toggle(99);
+    expect(order()).toEqual(expected.slice(0, 8).map((id) => `Example event ${id}`));
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(nav("Previous event"));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    toggle(42);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", () => {
     // jsdom does no layout; the virtualized list needs a viewport height to render rows.
     onTestFinished(stubGroupedViewport(400));
     render(<EventLogWorkspace />);
     fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
-    const panel = screen.getByRole("tabpanel");
+    const panel = screen.getByRole("tabpanel", { name: "Grouped" });
     const grouped = within(panel).getByRole("grid", { name: /^Grouped events, 1 group by Event ID$/ });
     expect(grouped).toBeVisible();
     expect(screen.getByTestId("records-table")).not.toBeVisible();

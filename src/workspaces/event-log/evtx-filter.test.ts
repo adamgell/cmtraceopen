@@ -87,6 +87,7 @@ describe("Event ID selectors", () => {
     const text = record({ originKind: "log", id: 2, eventId: 0 });
     const rows = [event, text];
     expect(selectVisibleRecords({
+      ...NO_TRANSIENT,
       records: rows,
       selectedChannels: new Set(["Application"]),
       filterLevels: new Set(["Information"]),

@@ -145,19 +145,19 @@ export function EvtxDetailPane({
     () => findRecordById(records, selectedRecordId),
     [records, selectedRecordId],
   );
-  // Follow the current grid order, including grouping and collapsed rows.
-  const ordered = useMemo(
-    () =>
-      navigationRecords.length > 0
-        ? renderedRecords(
-            sortForGrid(navigationRecords, sortField, sortDirection),
-            groupBy,
-            collapsedGroups,
-            timeZoneMode,
-          )
-        : NO_RECORDS,
-    [navigationRecords, sortField, sortDirection, groupBy, collapsedGroups, timeZoneMode],
-  );
+  const activeView = useEvtxLayoutStore((s) => s.activeView);
+  const ordered = useMemo(() => {
+    // Grouped supplies expanded items in display order. The Table sort and collapsed groups
+    // do not describe those rows.
+    if (activeView === "grouped") return navigationRecords;
+    if (navigationRecords.length === 0) return NO_RECORDS;
+    return renderedRecords(
+      sortForGrid(navigationRecords, sortField, sortDirection),
+      groupBy,
+      activeView === "table" ? collapsedGroups : new Set<string>(),
+      timeZoneMode,
+    );
+  }, [navigationRecords, sortField, sortDirection, groupBy, activeView, collapsedGroups, timeZoneMode]);
   // A merge can renumber neighbors in place while membership and the selected ID stay fixed.
   const { previousId, nextId } = useMemo(
     () => ({

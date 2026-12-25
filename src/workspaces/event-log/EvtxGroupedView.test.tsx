@@ -912,7 +912,10 @@ describe("a channel the store loaded only up to its bound", () => {
       groupBy: ["eventId", "level"],
       collapsedGroups: new Set(["/eventId=4624", "/eventId=4624/level=Information"]),
     });
-    const visible = () => selectVisibleRecords({ ...useEvtxStore.getState(), nowEpoch: NOW });
+    const visible = () => {
+      const state = useEvtxStore.getState();
+      return selectVisibleRecords({ ...state, scopeRecords: state.recordScope?.records ?? null, nowEpoch: NOW });
+    };
     replyWith(matches.slice(-BOUND));
     render(<EvtxGroupedView records={visible()} nowEpoch={NOW} />);
     fireEvent.click(disclosure(/^Event ID 4624/));
@@ -1245,6 +1248,8 @@ describe("a selection made in the Grouped view with the table mounted", () => {
     const state = useEvtxStore();
     const visible = selectVisibleRecords({
       records: state.records,
+      timeRange: state.timeRange,
+      scopeRecords: state.recordScope?.records ?? null,
       selectedChannels: state.selectedChannels,
       filterLevels: state.filterLevels,
       filterEventIds: state.filterEventIds,
@@ -1318,6 +1323,8 @@ describe("the visible scope the view passes to the trend", () => {
     const state = useEvtxStore();
     const visible = selectVisibleRecords({
       records: state.records,
+      timeRange: state.timeRange,
+      scopeRecords: state.recordScope?.records ?? null,
       selectedChannels: state.selectedChannels,
       filterLevels: state.filterLevels,
       filterEventIds: state.filterEventIds,
@@ -1715,6 +1722,8 @@ describe("a selected channel whose load did not finish", () => {
     const state = useEvtxStore.getState();
     const visible = selectVisibleRecords({
       records: state.records,
+      timeRange: state.timeRange,
+      scopeRecords: state.recordScope?.records ?? null,
       selectedChannels: state.selectedChannels,
       filterLevels: state.filterLevels,
       filterEventIds: state.filterEventIds,

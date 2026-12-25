@@ -1003,7 +1003,10 @@ it("keeps a grouped zero scoped to the Event IDs actually read when Stop discard
   expect(queries).toHaveLength(2);
   expect(state.channelReadThrough.get("System")).toMatchObject({ serverFiltered: true, returnedCount: 2 });
   const trendFor = (filterEventIds: string) => buildGroupSummaries({
-    records: selectVisibleRecords({ ...state, filterEventIds, nowEpoch: now }), loadedRecords: state.records,
+    records: selectVisibleRecords({
+      ...state, filterEventIds, scopeRecords: state.recordScope?.records ?? null, nowEpoch: now,
+    }),
+    loadedRecords: state.records,
     field: "provider", timeZoneMode: state.timeZoneMode, timeWindow: state.timeWindow, nowMs: now,
     sourceMode: state.sourceMode, scopeChannels: [...state.selectedChannels],
     loadReads: groupedLoadReads(state.channelReadThrough, filterEventIds, state.filterLevels),
