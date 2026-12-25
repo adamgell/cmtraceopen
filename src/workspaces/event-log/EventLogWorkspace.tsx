@@ -25,9 +25,10 @@ import { ChannelPicker } from "./ChannelPicker";
 import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxFilterChips } from "./EvtxFilterChips";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
+import { EventDiagnosisPanel } from "./EventDiagnosisPanel";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
-import { EvtxInsightsRail } from "./EvtxInsightsRail";
+import { EvtxDetailPane } from "./EvtxDetailPane";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
@@ -40,20 +41,18 @@ import {
   MIN_RAIL_WIDTH,
   maxDockHeightFor,
   useEvtxLayoutStore,
+  type EvtxRailTabId,
   type EvtxViewId,
 } from "./evtx-layout-store";
-import {
-  countHiddenForWantOfTimestamp,
-  selectAnalysisLogEntries,
-  selectVisibleRecords,
-  type VisibleRecordsInput,
-} from "./evtx-filter";
+import { filesWindowAnchor } from "./evtx-comparison";
+import { selectAnalysisLogEntries, selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -74,8 +73,10 @@ import {
 
 // The chart library stays out of the initial bundle (spec 8.10).
 const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
-const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
 
+const DEFAULT_DETAIL_HEIGHT = 300;
+const MIN_DETAIL_HEIGHT = 100;
+const MAX_DETAIL_RATIO = 0.4;
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
@@ -90,6 +91,16 @@ export interface EvtxViewEntry {
   keepAlive: boolean;
   render: () => ReactNode;
 }
+
+/**
+ * Rail contents by tab. The rail is off in this phase (its toggle is disabled), so these never
+ * show; Phase 4 replaces each entry with the Insights, Chains and Details tabs.
+ */
+const RAIL_SLOTS: Record<EvtxRailTabId, () => ReactNode> = {
+  insights: () => <RegionPlaceholder title="Insights" />,
+  chains: () => <RegionPlaceholder title="Chains" />,
+  details: () => <RegionPlaceholder title="Details" />,
+};
 
 /** Dock contents. Off in this phase; Phase 11 replaces the entry with the correlation dock. */
 const DOCK_SLOTS: Record<"correlation", () => ReactNode> = {
@@ -190,40 +201,6 @@ interface EventLogAnalysisPump {
   publishedSessionId: string | null;
 }
 
-/** A control the operator types into or picks from: Escape there belongs to the control. */
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return true;
-  return ["textbox", "searchbox", "combobox", "spinbutton"].includes(target.getAttribute("role") ?? "");
-}
-
-/** A modal dialog is open, and Escape is its to spend. */
-function isModalDialogOpen(): boolean {
-  return document.querySelector('[aria-modal="true"], dialog[open]') !== null;
-}
-
-/**
- * Escape clears the transient time range (spec section 9). One window listener for the mounted
- * workspace, so it works wherever focus sits in it. It steps aside for anything that has already
- * used the key: a popover or menu that handled it (`defaultPrevented`), a control being typed into,
- * and an open modal dialog. It clears the range only: the record scope is cleared from its chip.
- */
-function useClearTimeRangeOnEscape(): void {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (isEditableTarget(event.target) || isModalDialogOpen()) return;
-      const { timeRange, setTimeRange } = useEvtxStore.getState();
-      if (timeRange === null) return;
-      setTimeRange(null);
-      event.preventDefault();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-}
-
 function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
   return (
     left === right ||
@@ -246,7 +223,6 @@ function useStableRecordMembership<T>(records: T[]): T[] {
 }
 
 export function EventLogWorkspace() {
-  useClearTimeRangeOnEscape();
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const timeWindow = useEvtxStore((s) => s.timeWindow);
   const isLoading = useEvtxStore((s) => s.isLoading);
@@ -276,53 +252,31 @@ export function EventLogWorkspace() {
   const filterEventIds = useEvtxStore((s) => s.filterEventIds);
   const filterSearch = useEvtxStore((s) => s.filterSearch);
   const quickFilter = useEvtxStore((s) => s.quickFilter);
-  const timeRange = useEvtxStore((s) => s.timeRange);
-  const recordScope = useEvtxStore((s) => s.recordScope);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  const { entries: filteredEntries, sourceScoped } = useMemo(
-    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
-    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
+  // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
+  const nowEpoch = useMemo(
+    () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
+    [sourceMode, records, timeWindow],
   );
-  const { analysisLogEntries, untimedLogCount } = useMemo(() => {
-    if (timeRange === null || filteredEntries.length === 0) {
-      return { analysisLogEntries: filteredEntries, untimedLogCount: 0 };
-    }
-    const analysisLogEntries: LogEntry[] = [];
-    let untimedLogCount = 0;
-    for (const entry of filteredEntries) {
-      // A merge timestamp can come from a neighbouring line. Only the line's own clock places it.
-      const { timestamp } = entry;
-      if (timestamp === null || !Number.isFinite(timestamp)) {
-        untimedLogCount += 1;
-      } else if (timestamp >= timeRange.startMs && timestamp < timeRange.endMs) {
-        analysisLogEntries.push(entry);
-      }
-    }
-    return { analysisLogEntries, untimedLogCount };
-  }, [filteredEntries, timeRange]);
-  const analysisEntries = useStableRecordMembership(analysisLogEntries);
-  // Even if every line matches, a source or time filter changes the diagnosis scope.
-  const logsScoped = analysisEntries.length > 0 && (sourceScoped || timeRange !== null);
-  // Inspecting the current records does not move their time-window boundary.
-  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
-  // One input for every pass over the records, so the chip row's count cannot read another set.
-  const visibleInput = useMemo<VisibleRecordsInput>(
-    () => ({
-      records,
-      selectedChannels,
-      filterLevels,
-      nowEpoch,
-      filterEventIds,
-      filterSearch,
-      quickFilter,
-      visibleColumns: columnOrder,
-      timeZoneMode,
-      timeWindow,
-      timeRange,
-      scopeRecords: recordScope?.records ?? null,
-    }),
+  const visibleRecords = useMemo(
+    () =>
+      isLoading
+        ? []
+        : selectVisibleRecords({
+            records,
+            selectedChannels,
+            filterLevels,
+            nowEpoch,
+            filterEventIds,
+            filterSearch,
+            quickFilter,
+            visibleColumns: columnOrder,
+            timeZoneMode,
+            timeWindow,
+          }),
     [
+      isLoading,
       records,
       selectedChannels,
       filterLevels,
@@ -332,25 +286,22 @@ export function EventLogWorkspace() {
       columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange,
-      recordScope,
       nowEpoch,
     ],
   );
-  const visibleRecords = useMemo(() => selectVisibleRecords(visibleInput), [visibleInput]);
-  // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
-  const untimedHiddenCount = useMemo(
-    () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
-    [isLoading, visibleInput],
-  );
   const analysisRecords = useStableRecordMembership(visibleRecords);
+  const filteredEntries = useMemo(
+    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
+    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
+  );
+  const analysisEntries = useStableRecordMembership(filteredEntries);
 
   // The global status bar shows the grid's own counts (spec 8.14), so the workspace publishes a
   // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
   // keyed by the store's load generation, which every new load, refresh, source change and reset
   // bumps, so the bar never shows it against another source. Nothing is published while a query
-  // runs or when the read produced nothing (a refused or failed load). Empty counts would
-  // suggest a clean result while the totals are still unknown. The
+  // runs (`visibleRecords` is empty then) or when the read produced nothing (a refused or failed
+  // load): "0 events, 0 errors" would read as a clean result, and those counts are unknown. The
   // summary is cleared on unmount.
   const loadGeneration = useEvtxStore((s) => s.loadGeneration);
   const loadedChannels = useEvtxStore((s) => s.loadedChannels);
@@ -407,6 +358,7 @@ export function EventLogWorkspace() {
   const archiveMembers = useEvtxStore((s) => s.archiveMembers);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
+  const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const diagnosisCoverageGaps = useMemo(
     () =>
       mergeDiagnosisCoverageGaps(
@@ -437,6 +389,7 @@ export function EventLogWorkspace() {
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
   const panels = useEvtxLayoutStore((s) => s.panels);
+  const railTab = useEvtxLayoutStore((s) => s.railTab);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
   const setRailWidth = useEvtxLayoutStore((s) => s.setRailWidth);
@@ -457,6 +410,45 @@ export function EventLogWorkspace() {
   const dockMax = maxDockHeightFor(viewportHeight);
   const effectiveDockHeight = Math.min(Math.max(dockHeight, MIN_DOCK_HEIGHT), dockMax);
 
+  const [detailHeight, setDetailHeight] = useState(DEFAULT_DETAIL_HEIGHT);
+  const detailRef = useRef<HTMLDivElement>(null);
+  const resizeRef = useRef<{ startY: number; startHeight: number } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      const table = detailRef.current?.parentElement;
+      if (!resizeRef.current || !table) return;
+      const delta = resizeRef.current.startY - e.clientY;
+      const newHeight = Math.max(
+        MIN_DETAIL_HEIGHT,
+        Math.min(
+          resizeRef.current.startHeight + delta,
+          table.clientHeight * MAX_DETAIL_RATIO,
+        ),
+      );
+      setDetailHeight(newHeight);
+    };
+    const onMouseUp = () => {
+      if (resizeRef.current) {
+        resizeRef.current = null;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      if (resizeRef.current) {
+        resizeRef.current = null;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
+    };
+  }, []);
   useEffect(() => {
     const pump = analysisPumpRef.current;
     pump.mounted = true;
@@ -595,7 +587,6 @@ export function EventLogWorkspace() {
     analysisRecords,
     diagnosisCoverageGaps,
     analysisEntries,
-    logsScoped,
     isLoading,
     logStoreLoading,
   ]);
@@ -641,8 +632,8 @@ export function EventLogWorkspace() {
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 
-  // Today's stack: the unified timeline and the record grid. The diagnosis and the record details
-  // live in the rail; Phases 10 and 11 move the unified timeline; Phase 7 restyles the grid.
+  // Today's stack: the unified timeline, the record grid and the detail pane. Phase 4 moves the
+  // detail pane and the diagnosis card into the rail; Phase 7 restyles the grid.
   const renderTableView = () => (
     <>
       <div
@@ -670,6 +661,41 @@ export function EventLogWorkspace() {
       <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
         <EvtxTimeline nowEpoch={nowEpoch} />
       </div>
+
+      {/* Resize handle + detail pane */}
+      {selectedRecordId != null && (
+        <>
+          <div
+            style={{
+              height: "4px",
+              cursor: "row-resize",
+              backgroundColor: tokens.colorNeutralStroke2,
+              flexShrink: 0,
+            }}
+            onMouseDown={(e) => {
+              if (!detailRef.current) return;
+              e.preventDefault();
+              resizeRef.current = {
+                startY: e.clientY,
+                startHeight: detailRef.current.getBoundingClientRect().height,
+              };
+              document.body.style.cursor = "row-resize";
+              document.body.style.userSelect = "none";
+            }}
+          />
+          <div
+            ref={detailRef}
+            style={{
+              height: `${detailHeight}px`,
+              maxHeight: `${MAX_DETAIL_RATIO * 100}%`,
+              flexShrink: 0,
+              overflow: "hidden",
+            }}
+          >
+            <EvtxDetailPane />
+          </div>
+        </>
+      )}
     </>
   );
 
@@ -683,6 +709,7 @@ export function EventLogWorkspace() {
     return orderChannelNames(names.filter((name) => !textLogs.has(name)));
   }, [activeView, channels, records, archiveMembers]);
   const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
+  const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
   const chartsViewChains = useMemo(() => {
     if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
         analysisStatus === null || initialTimelinePage === null ||
@@ -711,7 +738,7 @@ export function EventLogWorkspace() {
   ) : (
     <EvtxChartsView
       key={loadGeneration}
-      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
+      records={visibleRecords}
       chains={chartsViewChains}
       hideRules={chartHideRules}
       channelOrder={chartChannelOrder}
@@ -720,6 +747,7 @@ export function EventLogWorkspace() {
       textLogCount={textLogSourceCount}
       loading={isLoading}
       windowLabel={chartWindowLabel(timeWindow)}
+      comparison={chartComparison}
       metrics={chartMetrics}
       visualTokens={visualTokens}
     />
@@ -799,13 +827,9 @@ export function EventLogWorkspace() {
       {isLoading && <ProgressBar style={{ width: "100%", flexShrink: 0 }} />}
       <EvtxViewBar nowEpoch={nowEpoch} />
       <EvtxFilterBar nowEpoch={nowEpoch} />
-      <EvtxFilterChips
-        visibleCount={visibleRecords.length}
-        loadedCount={records.length}
-        untimedHiddenCount={untimedHiddenCount}
-        untimedLogCount={logStoreLoading ? 0 : untimedLogCount}
-      />
+      <EvtxFilterChips visibleCount={visibleRecords.length} loadedCount={records.length} />
       <EvtxCoverageBanner />
+      <EventDiagnosisPanel summary={diagnosis} />
 
       {timelineError && (
         <div
@@ -895,15 +919,14 @@ export function EventLogWorkspace() {
           </div>
         </div>
 
-        {/* Hidden, not unmounted, so the rail's tab and scroll state survive a toggle. */}
+        {/* Hidden, not unmounted, so the rail's future tab state survives a toggle. */}
         <aside
           id={EVTX_RAIL_ID}
           ref={railRef}
           data-evtx-region="rail"
           aria-label="Insights rail"
           style={{
-            display: panels.insights ? "flex" : "none",
-            flexDirection: "column",
+            display: panels.insights ? "block" : "none",
             position: "relative",
             width: `${railWidth}px`,
             // The aside is a child of the body row, so this resolves against the row.
@@ -931,17 +954,7 @@ export function EventLogWorkspace() {
               if (proposed !== null) setRailWidth(proposed);
             }}
           />
-          {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
-          <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
-            <EvtxInsightsRail
-              summary={diagnosis}
-              records={analysisRecords}
-              scopeLogCount={analysisEntries.length}
-              sourceScoped={sourceScoped}
-              pending={timelinePending}
-              error={diagnosisError}
-            />
-          </div>
+          <div style={{ height: "100%", overflowY: "auto" }}>{RAIL_SLOTS[railTab]()}</div>
         </aside>
       </div>
     </div>
