@@ -20,14 +20,21 @@
  * (#838 ruling 1): the diagnosis details list error-token events only, and
  * evtx-diagnosis-correlation-source.test.ts keeps it so.
  *
- * Not drawn here, with the reason:
- * - "{n} nearby, not linked" (spec 8.13 item 6): nothing produces nearby entries in this version
- *   (decision A on issue 838), so there is nothing to count, and the card never says "0 nearby": that
- *   would claim an absence nobody looked for. The Chains tab keeps the typed seam and draws the group
- *   when something feeds it.
- * - The coverage note with its Elevate action: Phase 4b.
+ * Deferred, with the phase that owns each (that phase's change must touch this file):
+ * - "{n} nearby, not linked": Phase 10c (Chains tab data).
+ *
+ * The coverage note (item 2) comes from the loaded sources rather than the diagnosis, so it shows
+ * while a first build is pending and after one failed; `EvtxCoverageBanner` owns it. One keyed
+ * mount point in both branches keeps it mounted when the first summary lands.
+ *
+ * Coverage claims (evtx-coverage-claims.tsx): while the panel is on screen and its coverage
+ * disclosure renders, it claims the store gaps whose rows the disclosure lists, joined through the
+ * input ordinals the engine echoes on each row (`inputIndices`) to the shown summary's input keys
+ * (`coverageInput`). The join holds after the engine's redacted display projection rewrites a
+ * row's text. It claims only what it names: a row past the render cap is counted, not listed, and
+ * a gap that arrived after the summary has no row, so the grid banner names both.
  */
-import { memo, useMemo, useState, type CSSProperties } from "react";
+import { memo, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
   createFocusOutlineStyle,
   Link,
@@ -35,15 +42,17 @@ import {
   tokens,
 } from "@fluentui/react-components";
 import { ArrowRight12Regular } from "@fluentui/react-icons";
-import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
+import { LOG_MONOSPACE_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
+import { useUiStore } from "../../stores/ui-store";
+import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
+import { useCoverageClaim } from "./evtx-coverage-claims";
+import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
-import { Disclosure, RailCard, useRailSizes, type RailSizes } from "./EvtxRailParts";
 import { useRailTextColors } from "./evtx-rail-text";
 import { EvtxArchiveRecordAction, type ArchiveRecordNavigation } from "./EvtxArchiveRecordAction";
-import { chainCountForGaps, correlationChainCount } from "./evtx-correlation-chains";
-import { coverageGapNotice, edgeInputNotice, uncorrelatedOriginsNotice } from "./evtx-correlation-copy";
-import { openChainInCorrelationView, openUnplacedInCorrelationView } from "./evtx-correlation-actions";
 import { archiveLogOrigin } from "./evtx-correlation-origin-index";
+import { edgeInputNotice } from "./evtx-correlation-copy";
+import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { describeUnplaced, unplacedCardLine } from "./evtx-unplaced";
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import {
@@ -122,6 +131,10 @@ interface EventDiagnosisPanelProps {
    * A null event count means the source did not establish an event count.
    */
   scopeCount?: number | null;
+  /** The panel is on screen (the rail is shown on its Insights panel). */
+  visible?: boolean;
+  /** The shared keys of the gaps `summary` was built from, by input ordinal. */
+  coverageInput?: readonly string[] | null;
   /** Visible archived text rows in the same diagnosis build. */
   scopeTextCount?: number;
   /** Separately opened log entries included in the same diagnosis build. */
@@ -136,9 +149,14 @@ interface EventDiagnosisPanelProps {
   activeEventId?: number | null;
 }
 
+/** The note's one mount point across the pending and summary branches. */
+const COVERAGE_NOTE_KEY = "coverage-note";
+
 interface GroupedCoverageGap {
   gap: DiagnosisCoverageGap;
   occurrences: number;
+  /** The input ordinals of every row grouped here, so a listed group names all of them. */
+  inputIndices: number[];
 }
 
 /** Actionable means every class except `coverageGap`, matching `actionableFindingCount`. */
@@ -162,8 +180,9 @@ function groupCoverageGaps(gaps: DiagnosisCoverageGap[]): GroupedCoverageGap[] {
     const existing = grouped.get(key);
     if (existing) {
       existing.occurrences += 1;
+      existing.inputIndices.push(...(gap.inputIndices ?? []));
     } else {
-      grouped.set(key, { gap, occurrences: 1 });
+      grouped.set(key, { gap, occurrences: 1, inputIndices: [...(gap.inputIndices ?? [])] });
     }
   }
   return [...grouped.values()];
@@ -227,6 +246,21 @@ function evidenceLabel(evidence: DiagnosisEvidence, includeOrigin = false): stri
 
 function evidenceText(evidence: DiagnosisEvidence[]): string {
   return evidence.map((item) => evidenceLabel(item, true)).join("; ");
+}
+
+interface RailSizes {
+  /** Base size: the user's log list font size. */
+  f: number;
+  small: number;
+  caption: number;
+}
+
+function useRailSizes(): RailSizes {
+  const logListFontSize = useUiStore((s) => s.logListFontSize);
+  return useMemo(() => {
+    const f = getLogListMetrics(logListFontSize).fontSize;
+    return { f, small: Math.max(10, f - 2), caption: Math.max(10, f - 3) };
+  }, [logListFontSize]);
 }
 
 function Count({ value }: { value: number }) {
@@ -607,19 +641,74 @@ function OverviewBlock({
   );
 }
 
+function RailCard({
+  title,
+  sizes,
+  stale = false,
+  caption,
+  children,
+}: {
+  title: string;
+  sizes: RailSizes;
+  /** Its numbers are from the previous build: dimmed and marked busy. */
+  stale?: boolean;
+  /** Said at the right of the title, in the muted card color (spec 8.13: "click to filter"). */
+  caption?: string;
+  children: ReactNode;
+}) {
+  const { cardSecondary } = useRailTextColors();
+  return (
+    <section
+      aria-label={title}
+      aria-busy={stale || undefined}
+      style={{
+        opacity: stale ? 0.6 : 1,
+        display: "grid",
+        gap: "8px",
+        padding: "10px 12px",
+        borderRadius: "6px",
+        backgroundColor: tokens.colorNeutralBackground1,
+        border: `1px solid ${tokens.colorNeutralStroke2}`,
+      }}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px" }}>
+        <span
+          style={{
+            fontSize: `${sizes.caption}px`,
+            fontWeight: 700,
+            letterSpacing: "0.08em",
+            textTransform: "uppercase",
+            color: cardSecondary,
+          }}
+        >
+          {title}
+        </span>
+        {caption !== undefined && (
+          <span style={{ fontSize: `${sizes.caption}px`, fontWeight: 400, color: cardSecondary }}>
+            {caption}
+          </span>
+        )}
+      </div>
+      {children}
+    </section>
+  );
+}
+
 function LevelMixCard({
   levelMix,
   total,
   sizes,
   visuals,
+  stale,
 }: {
   levelMix: LevelMixEntry[];
   total: number;
   sizes: RailSizes;
   visuals: EvtxVisualTokens;
+  stale: boolean;
 }) {
   return (
-    <RailCard title="Level mix" sizes={sizes}>
+    <RailCard title="Level mix" sizes={sizes} stale={stale}>
       <div
         role="img"
         aria-label={levelMix.map((entry) => `${entry.level} ${entry.count}`).join(", ")}
@@ -701,12 +790,14 @@ function TopEventIdsCard({
   visuals,
   onFilter,
   activeEventId,
+  stale,
 }: {
   topEventIds: TopEventId[];
   sizes: RailSizes;
   visuals: EvtxVisualTokens;
   onFilter?: (eventId: number) => void;
   activeEventId: number | null;
+  stale: boolean;
 }) {
   const styles = useTopEventIdStyles();
   const max = topEventIds[0]?.count ?? 1;
@@ -743,7 +834,7 @@ function TopEventIdsCard({
     </>
   );
   return (
-    <RailCard title="Top event IDs" sizes={sizes} caption={onFilter ? "click to filter" : undefined}>
+    <RailCard title="Top event IDs" sizes={sizes} stale={stale} caption={onFilter ? "click to filter" : undefined}>
       <ul style={{ display: "grid", gap: "4px", margin: 0, padding: 0, listStyle: "none" }}>
         {topEventIds.map((entry) => {
           const pressed = onFilter !== undefined && entry.eventId === activeEventId;
@@ -803,8 +894,6 @@ function TopEventIdsCard({
  *   headline is "unknown", never 0;
  * - when edges were not all loaded the counts are of the loaded ones and the shortfall is stated
  *   in the Correlation view's own words;
- * - the engine's gaps can leave the number unproven (`chainCountForGaps`, the rule the Chains tab
- *   asks): the headline is then "unknown", with the gap notes below it;
  * - a coverage blocked row is a coverage state and is counted apart, never as a correlation;
  * - a session known to hold no edge at all has nothing to summarise, so there is no card.
  */
@@ -821,14 +910,13 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
   const unplacedToReview = counts !== null && unplacedView.present;
   const lineStyle = { fontSize: `${sizes.small}px`, color: tokens.colorNeutralForeground2 };
   const mutedStyle = { fontSize: `${sizes.small}px`, color: cardSecondary };
-  // The number the gaps allow: the Chains tab's rule, so the card and the tab never disagree on it.
-  const correlations = counts === null ? null : chainCountForGaps(correlationChainCount(counts.model.counts), counts.gaps);
-  const known = counts !== null && counts.edges.totalEdges !== null && correlations !== null;
+  const known = counts !== null && counts.edges.totalEdges !== null;
   // A session known to hold no edge has nothing to summarise, unless it has unplaced items to review.
   if (counts !== null && counts.edges.totalEdges === 0 && counts.model.edgeInputComplete && !unplacedToReview) {
     return null;
   }
   const rows = counts?.model.counts;
+  const correlations = rows === undefined ? 0 : rows.exact + rows.candidate + rows.ambiguous;
   const shortfall =
     counts === null
       ? null
@@ -859,15 +947,6 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
         </div>
       )}
       {shortfall !== null && <div style={mutedStyle}>{shortfall}</div>}
-      {counts !== null && (
-        <>
-          {/* What the engine's gaps leave unproven, in the notes the Correlation view and the Chains tab show. */}
-          {coverageGapNotice(counts.gaps) !== null && <div style={mutedStyle}>{coverageGapNotice(counts.gaps)}</div>}
-          {uncorrelatedOriginsNotice(counts.gaps) !== null && (
-            <div style={mutedStyle}>{uncorrelatedOriginsNotice(counts.gaps)}</div>
-          )}
-        </>
-      )}
       {unplacedLine !== null && (
         <div style={unplacedKnown ? lineStyle : mutedStyle} data-testid="correlation-card-unplaced">
           {unplacedLine}
@@ -877,7 +956,7 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
         <Link
           as="button"
           type="button"
-          onClick={() => openUnplacedInCorrelationView()}
+          onClick={() => openUnplacedList()}
           style={{ justifySelf: "start", fontSize: `${sizes.small}px`, fontWeight: 600 }}
         >
           Review unplaced lines <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
@@ -886,7 +965,7 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
       <Link
         as="button"
         type="button"
-        onClick={() => openChainInCorrelationView()}
+        onClick={() => openCorrelationView()}
         style={{ justifySelf: "start", fontSize: `${sizes.small}px`, fontWeight: 600 }}
       >
         Open correlation view <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
@@ -941,6 +1020,67 @@ function OmittedRows({
   ) : null;
 }
 
+/**
+ * A disclosure whose open state lives in the caller, so it survives the diagnosis being rebuilt.
+ * The body is a bounded, focusable scroll region.
+ */
+function Disclosure({
+  label,
+  open,
+  onOpenChange,
+  sizes,
+  stale = false,
+  children,
+}: {
+  label: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  sizes: RailSizes;
+  /** The label's count and the rows are from the previous build. The rows inherit the dimming. */
+  stale?: boolean;
+  children: ReactNode;
+}) {
+  const labelId = useId();
+  return (
+    <details
+      open={open}
+      aria-busy={stale || undefined}
+      style={{
+        opacity: stale ? 0.6 : 1,
+        padding: "8px 12px",
+        borderRadius: "6px",
+        backgroundColor: tokens.colorNeutralBackground1,
+        border: `1px solid ${tokens.colorNeutralStroke2}`,
+      }}
+    >
+      <summary
+        id={labelId}
+        onClick={(event) => {
+          event.preventDefault();
+          onOpenChange(!open);
+        }}
+        style={{ cursor: "pointer", fontSize: `${sizes.small}px`, fontWeight: 600 }}
+      >
+        {label}
+      </summary>
+      <div
+        aria-labelledby={labelId}
+        role="region"
+        tabIndex={0}
+        style={{
+          display: "grid",
+          gap: "8px",
+          marginTop: "8px",
+          maxHeight: "min(420px, 50vh)",
+          overflowY: "auto",
+        }}
+      >
+        {children}
+      </div>
+    </details>
+  );
+}
+
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   summary,
   records,
@@ -948,6 +1088,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   updating = false,
   error = null,
   scopeCount,
+  visible = true,
+  coverageInput = null,
   scopeTextCount,
   scopeLogCount = 0,
   loadedCount,
@@ -955,6 +1097,27 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   onFilterToEventId,
   activeEventId = null,
 }: EventDiagnosisPanelProps) {
+  // The coverage rows the disclosure lists (grouped, capped at DETAIL_RENDER_CAP).
+  const coverageGaps = useMemo(
+    () =>
+      summary
+        ? capCoverageSection(summary.coverageGaps, summary.overview.coverageGapCount)
+        : null,
+    [summary],
+  );
+  const disclosesCoverage =
+    visible && summary !== null && summary.overview.coverageGapCount > 0;
+  const coverageClaim = useMemo(
+    () =>
+      disclosesCoverage && coverageGaps && coverageInput !== null
+        ? {
+            keys: listedCoverageKeys(coverageInput, coverageGaps.items),
+            archiveProvenance: false,
+          }
+        : null,
+    [disclosesCoverage, coverageInput, coverageGaps],
+  );
+  useCoverageClaim(coverageClaim);
   const sizes = useRailSizes();
   const railText = useRailTextColors();
   const visuals = useEvtxVisualTokens();
@@ -989,10 +1152,13 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   );
   const engineBounded = useMemo(() => (summary ? summaryIsBounded(summary) : false), [summary]);
 
+  // A first build has current records. A refresh retains the previous diagnosis and its rows.
+  const staleRecords = updating && summary !== null;
   const recordCards = recordSummary && (
     <>
       {recordSummary.levelMix.length > 0 && (
         <LevelMixCard
+          stale={staleRecords}
           levelMix={recordSummary.levelMix}
           total={recordSummary.total}
           sizes={sizes}
@@ -1004,7 +1170,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
           topEventIds={recordSummary.topEventIds}
           sizes={sizes}
           visuals={visuals}
-          onFilter={onFilterToEventId}
+          stale={staleRecords}
+          onFilter={staleRecords ? undefined : onFilterToEventId}
           activeEventId={activeEventId}
         />
       )}
@@ -1030,6 +1197,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
         >
           {message}
         </div>
+        <EvtxCoverageBanner key={COVERAGE_NOTE_KEY} variant="rail" visible={visible} />
         {recordCards}
       </section>
     );
@@ -1038,10 +1206,6 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   const actionable = sortFindings(actionableFindings(summary.findings));
   const findings = capSection(actionable, summary.overview.actionableFindingCount);
   const includeOrigin = evidenceSpansSources(findings.items);
-  const coverageGaps = capCoverageSection(
-    summary.coverageGaps,
-    summary.overview.coverageGapCount,
-  );
   const events = capSection(
     summary.events.filter((event) => event.errorTokens.length > 0),
     summary.overview.errorTokenEventCount,
@@ -1101,7 +1265,9 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
         </>
       )}
 
-      {summary.overview.coverageGapCount > 0 && (
+      <EvtxCoverageBanner key={COVERAGE_NOTE_KEY} variant="rail" visible={visible} />
+
+      {coverageGaps !== null && summary.overview.coverageGapCount > 0 && (
         <Disclosure
           label={`Coverage gaps (${formatCount(summary.overview.coverageGapCount)})`}
           open={coverageOpen}

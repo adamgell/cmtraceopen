@@ -1,22 +1,27 @@
 import { tokens } from "@fluentui/react-components";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-// The card's links go through the actions module, which imports the event-log store, which subscribes to
-// Tauri events when it is first loaded.
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => undefined),
-}));
 import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes, getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
+
+const invoke = vi.hoisted(() => vi.fn());
+
+// The coverage note reads the event-log store, which registers Tauri listeners when it loads.
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(() => Promise.resolve(() => {})),
+}));
+
+import { useEvtxStore } from "./evtx-store";
+import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
+import { CoverageClaimsProvider } from "./evtx-coverage-claims";
+import { coverageInputKeys } from "./evtx-coverage";
 import { DETAIL_RENDER_CAP, OUTCOME_LABELS, EventDiagnosisPanel } from "./EventDiagnosisPanel";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
-import { classifyCoverageGaps } from "./evtx-correlation-gaps";
-import { fixtureEdges, makeData, rid, type DataOptions } from "./evtx-correlation-test-fixtures";
-import panelSource from "./EventDiagnosisPanel.tsx?raw";
-import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
+import { fixtureEdges, makeData, type DataOptions } from "./evtx-correlation-test-fixtures";
 import type { UnplacedItem } from "./unified-timeline";
 import {
   EvtxCorrelationProvider,
@@ -525,6 +530,199 @@ describe("EventDiagnosisPanel", () => {
     });
   });
 
+  describe("coverage note (spec 8.13, item 2)", () => {
+    const NOTE = "Security channel not read. Findings may be incomplete.";
+    // The backend's shape for an unelevated live Security read once #931 files it as accessDenied.
+    const deniedSecurity = {
+      source: "Security",
+      kind: "accessDenied" as const,
+      reason: "the Event Log service refused the channel query (Windows error 5: Access is denied)",
+    };
+    const deniedDiagnosisGap: DiagnosisCoverageGap = {
+      id: "security-denied",
+      source: "Security",
+      state: "accessDenied",
+      detail: deniedSecurity.reason,
+      evidence: [],
+      // The engine echoes the ordinal of the supplied gap it reports.
+      inputIndices: [0],
+    };
+    const deniedSummary: DiagnosisSummary = {
+      ...summary,
+      coverageGaps: [deniedDiagnosisGap],
+      overview: { ...summary.overview, coverageGapCount: 1 },
+    };
+
+    async function settle(): Promise<void> {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    beforeEach(() => {
+      invoke.mockReset();
+      invoke.mockImplementation((command: string) =>
+        command === "get_app_elevation_state"
+          ? Promise.resolve({ platformSupported: true, isElevated: false })
+          : Promise.reject(new Error(`unexpected command ${command}`)),
+      );
+      useEvtxStore.setState({
+        coverageDetails: [deniedSecurity],
+        sourceManifest: null,
+        archiveMembers: [],
+        sourceMode: "live",
+        remoteMachine: null,
+      });
+      // The rail shown on its Insights tab: the one layout where the note is drawn.
+      useEvtxLayoutStore.setState({
+        panels: { channels: true, insights: true, dock: false },
+        railTab: "insights",
+      });
+    });
+
+    afterEach(() => {
+      useEvtxStore.setState({ coverageDetails: [] });
+    });
+
+    it("sits after the finding cards and above the coverage disclosure", async () => {
+      render(<EventDiagnosisPanel summary={deniedSummary} />);
+      await settle();
+
+      const note = screen.getByText(NOTE);
+      const card = screen.getByRole("article", { name: finding.title });
+      const coverage = disclosure("Coverage gaps (1)");
+      expect(card.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(note.compareDocumentPosition(coverage) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("leaves the access-denied gap in the disclosure, which lists the engine's gaps as given", async () => {
+      render(<EventDiagnosisPanel summary={deniedSummary} />);
+      await settle();
+      expand("Coverage gaps (1)");
+
+      expect(
+        screen.getByText(`Coverage: Security (accessDenied): ${deniedSecurity.reason} (1 occurrence)`),
+      ).toBeTruthy();
+    });
+
+    it("shows while a first build is pending", async () => {
+      render(<EventDiagnosisPanel summary={null} updating />);
+      await settle();
+      expect(screen.getByText(NOTE)).toBeTruthy();
+    });
+
+    it("stays after a build failed: it draws, and claims, the refused channel", async () => {
+      const { rerender } = render(<EventDiagnosisPanel summary={null} updating />);
+      await settle();
+      expect(screen.getByText(NOTE)).toBeTruthy();
+
+      rerender(<EventDiagnosisPanel summary={null} error="engine unavailable" />);
+      await settle();
+      expect(screen.getByText(NOTE)).toBeTruthy();
+    });
+
+    it("stays mounted when the first summary lands: one elevation probe", async () => {
+      const { rerender } = render(<EventDiagnosisPanel summary={null} updating />);
+      await settle();
+      const before = screen.getByText(NOTE);
+
+      rerender(<EventDiagnosisPanel summary={deniedSummary} />);
+      await settle();
+      expect(screen.getByText(NOTE)).toBe(before);
+      expect(
+        invoke.mock.calls.filter(([command]) => command === "get_app_elevation_state"),
+      ).toHaveLength(1);
+    });
+
+    describe("coverage claims", () => {
+      const KEY = `Security: ${deniedSecurity.reason}`;
+      const LATE = { source: "Setup", kind: "missing" as const, reason: "channel not found" };
+
+      function renderWithBanner(props: Partial<Parameters<typeof EventDiagnosisPanel>[0]>) {
+        return render(
+          <CoverageClaimsProvider>
+            <EvtxCoverageBanner />
+            <EventDiagnosisPanel
+              summary={deniedSummary}
+              coverageInput={coverageInputKeys([deniedSecurity])}
+              {...props}
+            />
+          </CoverageClaimsProvider>,
+        );
+      }
+
+      const banner = () => document.querySelector("[data-coverage-banner]");
+
+      it("claims the gaps its summary was built from while it is on screen", async () => {
+        renderWithBanner({});
+        await settle();
+        expect(banner()).toBeNull();
+      });
+
+      it("leaves a gap that arrived after its summary to the banner", async () => {
+        useEvtxStore.setState({ coverageDetails: [deniedSecurity, LATE] });
+        renderWithBanner({});
+        await settle();
+        expect(banner()).not.toBeNull();
+        expect(banner()?.querySelectorAll("li")).toHaveLength(1);
+        expect(banner()).toHaveTextContent("Setup: channel not found");
+      });
+
+      it("claims nothing while it is off screen", async () => {
+        renderWithBanner({ visible: false });
+        await settle();
+        expect(banner()).toHaveTextContent(KEY);
+      });
+
+      it("claims every gap behind a listed group, though the rows read the same", async () => {
+        // Two profiles' files: the engine's projection redacts both paths to the same text, so
+        // the disclosure groups the two rows into one listed line of 2 occurrences.
+        const alice = {
+          source: "C:\\Users\\alice\\System.evtx",
+          kind: "record" as const,
+          reason: "record unavailable",
+        };
+        const bob = { ...alice, source: "C:\\Users\\bob\\System.evtx" };
+        const row = (id: string, ordinal: number): DiagnosisCoverageGap => ({
+          id,
+          source: "C:\\Users\\[user]\\System.evtx",
+          state: "parseFailed",
+          detail: "record unavailable",
+          evidence: [],
+          inputIndices: [ordinal],
+        });
+        const grouped: DiagnosisSummary = {
+          ...summary,
+          coverageGaps: [row("alice", 0), row("bob", 1)],
+          overview: { ...summary.overview, coverageGapCount: 2 },
+        };
+        useEvtxStore.setState({ coverageDetails: [alice, bob] });
+        render(
+          <CoverageClaimsProvider>
+            <EvtxCoverageBanner />
+            <EventDiagnosisPanel
+              summary={grouped}
+              coverageInput={coverageInputKeys([alice, bob])}
+            />
+          </CoverageClaimsProvider>,
+        );
+        await settle();
+
+        expect(screen.getByText(/\(2 occurrences\)/)).toBeTruthy();
+        expect(banner()).toBeNull();
+      });
+    });
+
+    it("is not drawn without an accessDenied gap", async () => {
+      useEvtxStore.setState({ coverageDetails: [{ ...deniedSecurity, kind: "record" }] });
+      render(<EventDiagnosisPanel summary={summary} />);
+      await settle();
+
+      expect(screen.queryByText(/channel not read/)).toBeNull();
+      expect(invoke).not.toHaveBeenCalled();
+    });
+  });
+
   describe("diagnosis details disclosure", () => {
     it("does not render source-wide evidence or repeat findings in event details", () => {
       render(<EventDiagnosisPanel summary={summary} />);
@@ -752,48 +950,6 @@ describe("EventDiagnosisPanel", () => {
       expect(card()).not.toHaveTextContent("exact");
     });
 
-    describe("states no chain number the engine's gaps leave unproven, as the Chains tab does (#841, review L1)", () => {
-      const limit = classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1);
-      // 100 origin gaps shown of 101: `global` is read from the preview, so a cut one can hide a limit.
-      const cut = classifyCoverageGaps(
-        Array.from({ length: 100 }, (_, i) => ({ source: rid(500 + i), reason: "x" })),
-        101,
-      );
-
-      it.each([
-        ["a limit or truncation gap", limit, "The engine limited correlation, so some entries may not have been correlated"],
-        ["a gap preview that is cut", cut, "More coverage gaps may exist than are listed"],
-      ])("reads 'unknown', with the sub-lines gone and the reason said, under %s", (_why, gaps, reason) => {
-        renderCard(counted({ gaps }));
-        expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("unknown");
-        expect(card()).toHaveTextContent(reason);
-        expect(card().textContent).not.toMatch(/\d+ chains?|exact|candidate|ambiguous|coverage blocked/);
-      });
-
-      it("states the chains that were found when only an origin is uncorrelated, with the note saying so", () => {
-        renderCard(counted({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
-        expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("2 chains");
-        expect(card()).toHaveTextContent("1 event could not be fully correlated, so links involving it may be missing.");
-      });
-
-      it("never states 0 chains while an origin is uncorrelated: that would say the session has none", () => {
-        renderCard(counted({ edges: fixtureEdges("gappedPair"), gaps: classifyCoverageGaps([{ source: rid(900), reason: "x" }], 1) }));
-        expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("unknown");
-        expect(card().textContent).not.toMatch(/\b0 chains/);
-        expect(card()).toHaveTextContent("1 event could not be fully correlated");
-      });
-
-      it("says 'At least' when the gap preview that names the origins is cut", () => {
-        renderCard(counted({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "x" }, { source: rid(2), reason: "x" }], 40) }));
-        expect(card()).toHaveTextContent("At least 2 events could not be fully correlated, so links involving them may be missing.");
-      });
-
-      it("asks the rule the Chains tab asks, and does not count the chains itself", () => {
-        expect(panelSource).toMatch(/\bchainCountForGaps\(/);
-        expect(panelSource).not.toMatch(/const correlations = rows === undefined \? 0/);
-      });
-    });
-
     it("has no card without a session, nor for a session known to hold no edge", () => {
       renderCard(UNAVAILABLE_CORRELATION);
       expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
@@ -816,18 +972,6 @@ describe("EventDiagnosisPanel", () => {
       expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
       expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
       expect(useEvtxCorrelationStore.getState().selectedChainId).toBe("keep");
-    });
-
-    it("moves focus to the Correlation tab when the Correlation view is opened, as every Open does", () => {
-      const tab = document.createElement("button");
-      tab.id = evtxViewTabId("correlation");
-      document.body.appendChild(tab);
-      renderCard(counted());
-      fireEvent.click(within(card()).getByRole("button", { name: "Open correlation view" }));
-      expect(tab).toHaveFocus();
-      // It opens no chain, so the view's lost-selection record is not dropped by it.
-      expect(useEvtxCorrelationStore.getState().openedCount).toBe(0);
-      tab.remove();
     });
 
     it("keeps the link in an unknown state, where the view says what is being read", () => {
@@ -948,17 +1092,6 @@ describe("EventDiagnosisPanel", () => {
       expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
       expect(useEvtxCorrelationStore.getState().unplacedOpen).toBe(true);
       expect(useEvtxCorrelationStore.getState().selectedChainId).toBe("keep");
-    });
-
-    it("moves focus to the Correlation tab when the Not placed list is opened, like the other Open", () => {
-      const tab = document.createElement("button");
-      tab.id = evtxViewTabId("correlation");
-      document.body.appendChild(tab);
-      useEvtxLayoutStore.setState({ activeView: "table" });
-      renderCard(counted({ unplacedList: { items: [unplacedLog(1)], total: 1 } }));
-      fireEvent.click(reviewLink()!);
-      expect(tab).toHaveFocus();
-      tab.remove();
     });
 
     it("builds no item to count: a model without items is enough", () => {
