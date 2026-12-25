@@ -428,14 +428,6 @@ export function findingForRecord(
 }
 
 /**
- * How many evidence references the engine keeps on a finding: `MAX_DIAGNOSIS_NESTED_ROWS` in
- * src-tauri/src/event_log/analysis_session.rs (line 47), applied to every finding's evidence by
- * `compact_finding` (line 1033). A finding with this many references may have been cut short.
- * Mirrored here; nothing in the TypeScript tests can see the Rust value change.
- */
-export const DIAGNOSIS_NESTED_ROW_CAP = 4;
-
-/**
  * The source of the coverage gap the engine adds when it bounded its response
  * (`DIAGNOSIS_RESPONSE_PROJECTION_SOURCE`, analysis_session.rs line 41, placed at line 1244). It is
  * the only signal that anything was omitted, and it is not per finding.
@@ -591,7 +583,7 @@ export function scopeForFinding(
     references.push(matches);
     for (const record of matches) records.add(record);
   }
-  const bounded = engineBounded || finding.evidence.length >= DIAGNOSIS_NESTED_ROW_CAP;
+  const bounded = engineBounded || finding.evidenceOmitted > 0;
   return {
     records: [...records],
     references,
