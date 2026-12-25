@@ -1019,6 +1019,24 @@ describe("EvtxInsightsRail filter actions", () => {
       textLogCount,
     });
 
+    it("retains the latest scope of the displayed summary during a rebuild", () => {
+      const records = loaded.slice(0, 2);
+      const { rerender } = render(
+        <EvtxInsightsRail summary={SUMMARY} records={records} scope={scopeOf(2, 2, 2)} />,
+      );
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+
+      rerender(<EvtxInsightsRail summary={SUMMARY} records={records} scope={scopeOf(2, 3, 2)} />);
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+
+      rerender(<EvtxInsightsRail summary={null} records={loaded} scope={scopeOf(4, 4, 2)} pending />);
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      expect(panelText()).toHaveTextContent("Scoped to 2 visible events");
+
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={loaded} scope={scopeOf(4, 4, 2)} />);
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+    });
+
     it("says they are not scoped when the visible events are fewer than the loaded ones", () => {
       render(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scope={scopeOf(2, 4, 2)} />);
       expect(panelText()).toHaveTextContent("Scoped to 2 visible events");
