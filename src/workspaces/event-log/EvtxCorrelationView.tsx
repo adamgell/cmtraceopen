@@ -567,7 +567,6 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   useEffect(() => {
     setZoom(null);
   }, [zoomChainId]);
-  const selectionLost = spokenLoss(loss, lossFacts);
   const pickChain = useCallback(
     (chainId: string | null) => {
       setLoss(null);
@@ -576,6 +575,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     [selectChain],
   );
 
+  const lossSentence = spokenLoss(loss, lossFacts);
   const gapNotice = coverageGapNotice(gaps) ?? (
     model?.chains.length === 0 && gaps.originIds.size > 0
       ? "Coverage gaps mean some entries may not have been correlated."
@@ -590,13 +590,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     return [
       `${model.totalCount.toLocaleString()} ${model.totalCount === 1 ? "chain" : "chains"}`,
       model.edgeInputComplete ? null : "Correlation edges are partial",
-      selectionLost,
+      lossSentence,
       data.updating ? "Updating" : null,
       model.chains.length === 0 ? gapNotice : null,
     ]
       .filter((part): part is string => part !== null)
       .join(". ");
-  }, [model, selectionLost, data.updating, data.error, data.stage, gapNotice]);
+  }, [model, lossSentence, data.updating, data.error, data.stage, gapNotice]);
   const spoken = useThrottledValue(announcement, CORRELATION_ANNOUNCE_MS);
   // The publications of the throttle, counted here because the throttle does not report them (it is
   // shared and stays as it is): the region's text changes exactly when it publishes.
@@ -609,9 +609,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // The loss is given to the polite region until the region has said it once; after that a later model
   // or "updating" change composes an announcement without it.
   useEffect(() => {
-    if (loss === null || !lossWasSaid(loss, selectionLost, region, announcement)) return;
+    if (loss === null || !lossWasSaid(loss, lossSentence, region, announcement)) return;
     setLoss((current) => (current === loss ? { ...current, announced: true } : current));
-  }, [loss, selectionLost, region, announcement]);
+  }, [loss, lossSentence, region, announcement]);
 
   const optionId = (index: number) => `${uid}-chain-${index}`;
   // The options of the listbox: the chains, then "Not placed" last when the session has unplaced items.
