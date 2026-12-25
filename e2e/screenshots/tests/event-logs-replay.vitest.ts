@@ -20,6 +20,7 @@ vi.mock("../helpers", () => ({
     use: vi.fn(),
     describe: (_name: string, define: () => void) => define(),
     beforeEach: register,
+    afterEach: vi.fn(),
   }),
   captureScreenshot: vi.fn(),
   dismissSplash: vi.fn(),
