@@ -587,6 +587,30 @@ describe("EVTX subset menu entry", () => {
     ]);
   });
 
+  it("offers only events in both the finding and the half-open time range for EVTX export", async () => {
+    const records = useEvtxStore.getState().records.map((record, index) => ({
+      ...record,
+      timestampEpoch: (index + 1) * 1000,
+    }));
+    useEvtxStore.setState({ records });
+    useEvtxStore.getState().setTimeRange({ startMs: 1000, endMs: 3000 });
+    useEvtxStore.getState().setRecordScope({
+      kind: "finding",
+      title: "A finding",
+      records: new Set([records[1], records[2]]),
+      counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+    });
+    render(<EvtxViewBar nowEpoch={0} />);
+    await openExportMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /EVTX subset/ }));
+
+    const dialog = await screen.findByRole("alertdialog");
+    const sources = within(within(dialog).getByRole("list", { name: "Sources" }));
+    expect(sources.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "System1 event",
+    ]);
+  });
+
   it("excludes a visible event when a filtered warning shares its Windows query key", async () => {
     const [error, warning, application] = useEvtxStore.getState().records;
     useEvtxStore.setState({

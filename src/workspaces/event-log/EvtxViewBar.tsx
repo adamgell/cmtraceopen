@@ -103,11 +103,7 @@ const PANEL_TOGGLES: ReadonlyArray<{
   unavailableReason: string;
 }> = [
   { id: "channels", label: "Channels", unavailableReason: "No event log channels loaded" },
-  {
-    id: "insights",
-    label: "Insights",
-    unavailableReason: "Available when the Insights rail ships",
-  },
+  { id: "insights", label: "Insights", unavailableReason: "" },
   {
     id: "dock",
     label: "Correlation dock",
@@ -199,6 +195,8 @@ function visibleRecordsInListOrder(
       filterSearch: state.filterSearch,
       quickFilter: state.quickFilter,
       timeWindow: state.timeWindow,
+      timeRange: state.timeRange,
+      scopeRecords: state.recordScope?.records ?? null,
       visibleColumns: state.columnConfig.order,
       timeZoneMode: state.timeZoneMode,
       nowEpoch,
