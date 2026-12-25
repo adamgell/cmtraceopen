@@ -4258,10 +4258,19 @@ mod screenshot_replies {
     /// `capture-event-log-replies.mjs --check` verifies `provenance.engineSourceSha256`.
     #[test]
     fn committed_engine_replies_match_the_engine() {
-        let input_text = read_fixture_text("event-log-engine-input.json");
+        for scope in ["", "-brush", "-resize-start", "-resize-end", "-finding"] {
+            assert_engine_replies(
+                &format!("event-log-engine{scope}-input.json"),
+                &format!("event-log-engine{scope}-replies.json"),
+            );
+        }
+    }
+
+    fn assert_engine_replies(input_name: &str, replies_name: &str) {
+        let input_text = read_fixture_text(input_name);
         let input: serde_json::Value = serde_json::from_str(&input_text)
-            .unwrap_or_else(|error| panic!("parse event-log-engine-input.json: {error}"));
-        let mut committed = read_fixture("event-log-engine-replies.json");
+            .unwrap_or_else(|error| panic!("parse {input_name}: {error}"));
+        let mut committed = read_fixture(replies_name);
         let committed = committed.as_object_mut().expect("replies are an object");
         committed.remove("about");
         let provenance = committed
@@ -4274,8 +4283,8 @@ mod screenshot_replies {
         assert_eq!(
             provenance["inputSha256"].as_str(),
             Some(input_sha256.as_str()),
-            "e2e/fixtures/event-log-engine-replies.json provenance.inputSha256 is not the SHA-256 of \
-             e2e/fixtures/event-log-engine-input.json; {REGENERATE} (do not hand-edit the replies)"
+            "e2e/fixtures/{replies_name} provenance.inputSha256 is not the SHA-256 of \
+             e2e/fixtures/{input_name}; {REGENERATE} (do not hand-edit the replies)"
         );
 
         let actual = engine_replies_for_input(&input);
@@ -4287,8 +4296,8 @@ mod screenshot_replies {
         for key in keys {
             assert!(
                 committed.get(key) == actual.get(key),
-                "e2e/fixtures/event-log-engine-replies.json field `{key}` no longer matches what the \
-                 engine answers for e2e/fixtures/event-log-engine-input.json; {REGENERATE} \
+                "e2e/fixtures/{replies_name} field `{key}` no longer matches what the \
+                 engine answers for e2e/fixtures/{input_name}; {REGENERATE} \
                  (do not hand-edit the replies)"
             );
         }
