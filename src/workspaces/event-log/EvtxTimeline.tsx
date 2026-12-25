@@ -196,12 +196,16 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   }, []);
 
 
-  // A collapsed group hides its records only in Table. Filters apply in every view.
+  // Checked against the visible records, not the rendered rows. Selection is shared by every view
+  // (spec 9): a record inside a collapsed group is still in the view's scope, and this table stays
+  // mounted, hidden, while another view is active, where a group it has collapsed must not undo a
+  // selection made there. Only a record the filters dropped, or one no longer loaded, is cleared.
   useEffect(() => {
-    if (selectedRecordId === null || rowIndexByRecordId.has(selectedRecordId)) return;
-    if (!isTableActive && filteredRecords.some((record) => record.id === selectedRecordId)) return;
-    setSelectedRecordId(null);
-  }, [isTableActive, filteredRecords, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
+    if (selectedRecordId === null) return;
+    if (!filteredRecords.some((record) => record.id === selectedRecordId)) {
+      setSelectedRecordId(null);
+    }
+  }, [filteredRecords, selectedRecordId, setSelectedRecordId]);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
