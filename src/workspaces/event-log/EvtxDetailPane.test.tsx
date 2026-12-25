@@ -53,6 +53,22 @@ describe("EvtxDetailPane correlation identity", () => {
     });
   });
 
+  it("labels archive line 42 separately from genuine Event ID zero", async () => {
+    const label = "evidence.zip::logs/AppIntent.log";
+    const event = { ...RECORD, eventId: 0 };
+    const log: EvtxRecord = {
+      ...event, id: 2, originKind: "log", sourceLabel: label, channel: label,
+      eventRecordIdText: "42", eventData: [{ name: "Line", value: "42" }], rawXml: "",
+    };
+    useEvtxStore.setState({ records: [event, log], selectedRecordId: log.id });
+    await act(async () => { render(<EvtxDetailPane />); });
+    expect.soft(screen.queryByText("Event 0")).toBeNull();
+    expect.soft(screen.queryByText("Line 42")).toBeInTheDocument();
+    expect(screen.getByText("Source:").parentElement).toHaveTextContent(label);
+    await act(async () => useEvtxStore.getState().setSelectedRecordId(event.id));
+    expect(screen.getByText("Event 0")).toBeInTheDocument();
+  });
+
   it("renders the event user identifier separately from the security identifier", () => {
     render(<EvtxDetailPane />);
 

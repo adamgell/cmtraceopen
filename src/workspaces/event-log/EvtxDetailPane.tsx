@@ -340,6 +340,9 @@ export function EvtxDetailPane({
         >
           {recordDetailsLabel(record)}
         </span>
+        {!isWindowsEvent(record) && (
+          <span>Line {record.eventRecordIdText ?? record.eventRecordId}</span>
+        )}
         <span
           style={{
             fontSize: `${Math.max(10, listFontSize - 2)}px`,
