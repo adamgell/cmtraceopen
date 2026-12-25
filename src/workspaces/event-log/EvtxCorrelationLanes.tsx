@@ -148,10 +148,10 @@ function labelBox(
 ): { left: number; width: number; rightAligned: boolean } {
   const index = ordered.findIndex((entry) => entry.id === marker.id);
   if (marker.placement.pinned === "after") {
-    const previous = index > 0 ? ordered[index - 1]!.placement.x : 0;
+    const previous = ordered[index - 1]?.placement.x ?? 0;
     return { left: previous, width: Math.max(0, marker.placement.x - previous), rightAligned: true };
   }
-  const next = index < ordered.length - 1 ? ordered[index + 1]!.placement.x : 1;
+  const next = ordered[index + 1]?.placement.x ?? 1;
   return {
     left: marker.placement.x,
     width: Math.max(0, next - marker.placement.x),

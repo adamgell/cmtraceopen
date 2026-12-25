@@ -6,6 +6,7 @@ pub mod comparison_projection;
 pub mod event_node;
 pub mod export;
 pub mod export_session;
+pub mod export_subset;
 pub mod fetch;
 pub mod maps;
 pub mod models;

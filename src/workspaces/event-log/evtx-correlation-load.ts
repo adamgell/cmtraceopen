@@ -24,6 +24,10 @@
  *   load stops and reports `stoppedBy: "budget"`.
  */
 import {
+  InvalidCommandResponseError,
+  type EventLogAnalysisGapSourcePage,
+  queryEventLogAnalysisGapSources,
+  type EventLogAnalysisCoverageGapSources,
   queryEventLogAnalysisEdges,
   EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE,
   queryEventLogAnalysisTimelineOrigins,
@@ -46,6 +50,7 @@ import {
 export const CORRELATION_EDGE_PAGE_SIZE = 1_000;
 
 export interface CorrelationLoadDeps {
+  queryGapSources?: typeof queryEventLogAnalysisGapSources;
   queryOriginItems: typeof queryEventLogAnalysisTimelineOrigins;
   queryEdgePage: (
     sessionId: string,
@@ -55,7 +60,8 @@ export interface CorrelationLoadDeps {
   sleep: (ms: number) => Promise<void>;
 }
 
-export const DEFAULT_CORRELATION_LOAD_DEPS: CorrelationLoadDeps = {
+export const DEFAULT_CORRELATION_LOAD_DEPS: Required<CorrelationLoadDeps> = {
+  queryGapSources: queryEventLogAnalysisGapSources,
   queryOriginItems: queryEventLogAnalysisTimelineOrigins,
   queryEdgePage: queryEventLogAnalysisEdges,
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -116,7 +122,9 @@ async function withRetry<T>(
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
       if (isCancelled()) throw new CorrelationLoadCancelled();
-      if (attempt >= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT) throw error;
+      if (error instanceof InvalidCommandResponseError || attempt >= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT) {
+        throw error;
+      }
       await sleep(100 * 2 ** attempt);
     }
   }
@@ -143,6 +151,55 @@ function pageMatchesStatus(
   page: Pick<EventLogAnalysisTimelinePage, "sessionId" | "revision">,
 ): boolean {
   return page.sessionId === status.sessionId && page.revision === status.revision;
+}
+
+const MAX_GAP_SOURCE_CONTINUATIONS = 64;
+
+export async function loadGapSources(
+  status: EventLogAnalysisSessionStatus,
+  first: EventLogAnalysisCoverageGapSources,
+  deps: Required<CorrelationLoadDeps>,
+  isCancelled: () => boolean,
+  settleMs: number,
+): Promise<EventLogAnalysisCoverageGapSources | "failed" | "rejected" | null> {
+  const { totalSources } = first;
+  const sources = [...first.sources];
+  if (sources.length === 0) return null;
+  const names = new Set(sources.map(({ source }) => source));
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(sources)).length;
+  if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+  await deps.sleep(settleMs);
+  for (let i = 0; sources.length < totalSources; i += 1) {
+    if (i >= MAX_GAP_SOURCE_CONTINUATIONS) return null;
+    const offset = sources.length;
+    let page: EventLogAnalysisGapSourcePage | null;
+    try {
+      page = await withRetry(
+        () => deps.queryGapSources(status.sessionId, status.revision, offset).catch((error: unknown) => {
+          if (error instanceof InvalidCommandResponseError) return null;
+          throw error;
+        }),
+        isCancelled,
+        deps.sleep,
+      );
+    } catch (error) {
+      if (error instanceof CorrelationLoadCancelled) throw error;
+      return "failed";
+    }
+    if (!page || replyProblem(page, status, offset) || page.totalSources !== totalSources ||
+        !Array.isArray(page.sources) || page.sources.length === 0 ||
+        page.sources.length > totalSources - offset) return "rejected";
+    bytes += encoder.encode(JSON.stringify(page.sources)).length;
+    if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+    for (const row of page.sources) {
+      const source = row?.source;
+      if (typeof source !== "string" || !source || names.has(source)) return "rejected";
+      names.add(source);
+      sources.push({ source });
+    }
+  }
+  return { sources, totalSources };
 }
 
 export interface LoadEdgesInput {
@@ -274,7 +331,8 @@ function originReplyCoversRange(
   }
   if (partial) {
     const previousOccurrences = end === page.offset ? page.occurrenceOffset : 0;
-    if (found.get(ids[end]!) !== page.nextOccurrenceOffset - previousOccurrences) return false;
+    const id = ids[end];
+    if (id === undefined || found.get(id) !== page.nextOccurrenceOffset - previousOccurrences) return false;
   }
   return found.size + missing.size === expected.size;
 }

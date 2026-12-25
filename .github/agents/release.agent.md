@@ -126,10 +126,13 @@ and `.app.tar.gz`, the Linux `.AppImage` / `.deb` / `.rpm`, both SBOMs, and
 curl -sL https://github.com/adamgell/cmtraceopen/releases/download/vX.Y.Z/latest.json | jq '.platforms | keys'
 ```
 
-Expect all eight targets: `windows-x86_64`, `windows-aarch64`,
-`darwin-aarch64`, `darwin-aarch64-app`, `linux-x86_64`,
-`linux-x86_64-appimage`, `linux-x86_64-deb`, `linux-x86_64-rpm`. A missing key
-means those users get no update prompt at all, which is silent and easy to miss.
+Verify all ten targets. For each Windows architecture (`x86_64`, `aarch64`),
+check that `windows-<arch>` points to the MSI and `windows-<arch>-nsis` points
+to the setup EXE. Compare each signature with that installer's own `.sig`.
+A missing NSIS key sends NSIS clients to the generic MSI download.
+
+The other six targets are `darwin-aarch64`, `darwin-aarch64-app`,
+`linux-x86_64`, `linux-x86_64-appimage`, `linux-x86_64-deb` and `linux-x86_64-rpm`.
 
 Note that the CDN caches release assets, so a `latest.json` fetched by download
 URL right after a release can be stale. Read it through the API when the answer
@@ -141,12 +144,11 @@ gh release view vX.Y.Z --json assets \
   | xargs -I{} gh api -H "Accept: application/octet-stream" {} | jq '.platforms | keys'
 ```
 
-`latest.json` is built by `.github/actions/publish-updater-manifest`, which both
-release workflows run once their builds finish. It derives every entry from the
-release's own `.sig` assets rather than from the platform that job built, so the
-workflow that finishes last publishes a complete manifest and an early one only
-ever adds keys. If a target is still missing after both workflows are green,
-that is a real gap rather than a race, and the build that owns it will be red.
+Both release workflows run `.github/actions/publish-updater-manifest`.
+Each publisher waits for all eight artifacts and their matching `.sig`
+files before uploading `latest.json`. It then downloads the published
+manifest and verifies its version and platform entries. Treat missing
+targets or mismatched signatures as release blockers.
 
 ### 7. Confirm with a release summary
 

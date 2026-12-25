@@ -41,6 +41,8 @@ interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
+  /** The active view can restrict navigation to its expanded rows. */
+  navigationRecords?: readonly EvtxRecord[];
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
@@ -105,6 +107,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 export function EvtxInsightsRail({
   summary,
   records,
+  navigationRecords = records,
   pending = false,
   error = null,
   scope = null,
@@ -126,17 +129,16 @@ export function EvtxInsightsRail({
     [logListFontSize],
   );
 
-  // After a restart the tab can be Details with nothing selected (the selection is not saved).
-  // Open on Insights then, so the diagnosis is the first thing seen. Once the rail is running a
-  // user may still open an empty Details tab.
-  const startedRef = useRef(false);
+  // A refresh can remount the rail before the selected event arrives in a later batch.
+  const isLoading = useEvtxStore((s) => s.isLoading);
+  const checkSavedDetails = useRef(railTab === "details" && selectedRecordId === null);
   useEffect(() => {
-    if (startedRef.current) return;
-    startedRef.current = true;
-    if (railTab === "details" && useEvtxStore.getState().selectedRecordId === null) {
-      setRailTab("insights");
-    }
-  }, [railTab, setRailTab]);
+    if (!checkSavedDetails.current) return;
+    const emptyDetails = railTab === "details" && selectedRecordId === null;
+    if (emptyDetails && isLoading) return;
+    checkSavedDetails.current = false;
+    if (emptyDetails) setRailTab("insights");
+  }, [isLoading, railTab, selectedRecordId, setRailTab]);
 
   const activeTab: EvtxRailTabId = RAIL_TABS.includes(railTab) ? railTab : "insights";
 
@@ -147,11 +149,13 @@ export function EvtxInsightsRail({
   // for that session, not the store's records now: the loaded count is read once, at the publish.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
+    records: readonly EvtxRecord[];
     scope: ScopeDisclosureInput | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     lastBuildRef.current = {
       summary,
+      records,
       scope,
     };
   }
@@ -162,7 +166,9 @@ export function EvtxInsightsRail({
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
   const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
-  const cardRecords = insightsActive ? debouncedRecords : NO_RECORDS;
+  // Keep a retained diagnosis and its cards together. The live Details series
+  // and initial diagnosis still follow the throttled input independently.
+  const cardRecords = insightsActive ? (pending && shown ? shown.records : debouncedRecords) : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -231,7 +237,10 @@ export function EvtxInsightsRail({
         size="small"
         aria-label="Rail tabs"
         selectedValue={activeTab}
-        onTabSelect={(_, data) => setRailTab(data.value as EvtxRailTabId)}
+        onTabSelect={(_, data) => {
+          checkSavedDetails.current = false;
+          setRailTab(data.value as EvtxRailTabId);
+        }}
         style={{
           paddingLeft: "6px",
           borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
@@ -276,7 +285,7 @@ export function EvtxInsightsRail({
           scopeCount={shown?.scope?.visibleCount ?? null}
           scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
           scopeLogCount={shown?.scope?.textLogCount ?? 0}
-          loadedCount={shown?.scope?.textLogsTimeScoped ? undefined : shown?.scope?.loadedCount}
+          loadedCount={shown?.scope?.textLogsScoped ? undefined : shown?.scope?.loadedCount}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           activeEventId={activeEventId}
@@ -291,7 +300,7 @@ export function EvtxInsightsRail({
         >
           <EvtxDetailPane
             visibleRecords={debouncedRecords}
-            navigationRecords={records}
+            navigationRecords={navigationRecords}
             findings={findings}
           />
         </div>

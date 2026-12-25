@@ -747,11 +747,11 @@ export function chainSequence(
   );
   let best = -1;
   placed.forEach((entry, index) => {
-    if (best < 0) {
+    const current = placed[best];
+    if (current === undefined) {
       best = index;
       return;
     }
-    const current = placed[best]!;
     const rank =
       TIMELINE_SEVERITY_RANK[entry.item.severity] - TIMELINE_SEVERITY_RANK[current.item.severity];
     if (
@@ -775,7 +775,7 @@ export function chainSequence(
       level: levelOfSeverity(item.severity),
       message: item.message,
       sameTimeAsPrevious:
-        index > 0 && placed[index - 1]!.item.timestampMs === item.timestampMs,
+        placed[index - 1]?.item.timestampMs === item.timestampMs,
       highestSeverity: index === best,
     };
   });

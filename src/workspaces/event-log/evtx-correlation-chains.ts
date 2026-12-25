@@ -566,6 +566,23 @@ function toRow(
   };
 }
 
+/** The grouped view needs only endpoints and strength while paging the edge set. */
+export function timelineLinkObservation(edge: TimelineCorrelationEdge): Relation {
+  return {
+    ...orderEndpoints(edge.fromId, edge.toId), strength: timelineEdgeStrength(edge),
+    candidateIds: [], keys: [], evidence: [], gaps: [],
+  };
+}
+
+/** Keep endpoints paired so an ambiguous join vetoes only links touching that origin. */
+export function linkedTimelinePairs(observations: readonly Relation[]): [string, string][] {
+  const pairs: [string, string][] = [];
+  for (const { left, right, strength } of reduceByPair(observations)) {
+    if (isLinking(strength) && left && right && left !== right) pairs.push([left, right]);
+  }
+  return pairs;
+}
+
 export function buildCorrelationChains(
   input: CorrelationChainInput,
 ): CorrelationChainModel {

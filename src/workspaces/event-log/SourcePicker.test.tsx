@@ -221,7 +221,7 @@ describe("SourcePicker remote source", () => {
 
     await waitFor(() => {
       expect(document.body.textContent).toContain("lab-host/Application: access denied");
-      expect(document.body.textContent).toContain("lab-host/Application: not read (access denied)");
+      expect(document.body.textContent).toContain("lab-host/Application: query failed (access denied)");
     });
   });
 });

@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { lazy } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
@@ -14,6 +14,10 @@ vi.mock("./event-analysis-session", () => ({
   buildEventLogAnalysisSession: vi.fn(() => new Promise(() => undefined)),
   EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
+vi.mock("./useEvtxChartComparison", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./useEvtxChartComparison")>();
+  return { ...actual, useEvtxChartComparison: vi.fn(actual.useEvtxChartComparison) };
+});
 vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
 vi.mock("./ChannelPicker", () => ({
   ChannelPicker: () => <input aria-label="Filter channels" data-testid="channel-picker" />,
@@ -23,8 +27,9 @@ vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({
   EvtxTimeline: () => <div data-testid="records-table">records</div>,
 }));
-vi.mock("./EvtxDetailPane", () => ({
-  EvtxDetailPane: () => <div role="region" aria-label="Event log details" />,
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  invoke: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("./EventDiagnosisPanel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./EventDiagnosisPanel")>()),
@@ -36,8 +41,9 @@ vi.mock("./UnifiedTimelineView", () => ({
 
 import { useLogStore } from "../../stores/log-store";
 import { EventLogWorkspace, EvtxViewHost, type EvtxViewEntry } from "./EventLogWorkspace";
+import { CHART_DATA_THROTTLE_MS } from "./EvtxChartsView";
 import { EvtxViewBar } from "./EvtxViewBar";
-import { requireElement, stubLayout } from "./evtx-test-dom";
+import { requireElement, stubGroupedViewport, stubLayout } from "./evtx-test-dom";
 import {
   EVTX_LAYOUT_STORAGE_KEY,
   EVTX_LAYOUT_VERSION,
@@ -47,7 +53,9 @@ import {
 } from "./evtx-layout-store";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
+import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import type { EvtxRecord } from "./types";
+import type { LogEntry } from "../../types/log";
 
 const RECORD: EvtxRecord = {
   id: 1,
@@ -289,7 +297,7 @@ describe("EventLogWorkspace three-column shell", () => {
     await useEvtxLayoutStore.persist.rehydrate();
     render(<EventLogWorkspace />);
     expect(screen.getByRole("tab", { name: "Charts" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText("Charts view")).toBeVisible();
+    expect(await screen.findByTestId("evtx-charts-view", {}, { timeout: 10_000 })).toBeVisible();
     expect(region("channels")).not.toBeVisible();
     expect(region("rail")).toHaveStyle({ width: "400px" });
     expect(region("dock")).toHaveStyle({ height: "250px" });
@@ -309,16 +317,152 @@ describe("EventLogWorkspace three-column shell", () => {
     }
   });
 
-  it("shows a placeholder for views that are not built yet, behind the same tablist", () => {
+  it.each(["click", "Enter", " "])("opens Details on grouped event activation with %j, including reactivation", (key) => {
+    onTestFinished(stubGroupedViewport(400));
+    const hidden = { panels: { channels: true, insights: false, dock: false }, railTab: "insights" as const };
+    useEvtxLayoutStore.setState(hidden);
     render(<EventLogWorkspace />);
-    for (const name of ["Grouped", "Timeline", "Charts"]) {
-      fireEvent.click(screen.getByRole("tab", { name }));
-      expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
-      expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
-      expect(screen.getByText(`${name} view`)).toBeVisible();
-      expect(screen.getAllByText(/Not implemented in this phase/).length).toBeGreaterThan(0);
-      expect(screen.getByTestId("records-table")).not.toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
+
+    const activate = () => {
+      expect(region("rail")).not.toBeVisible();
+      const row = requireElement(
+        document.querySelector<HTMLElement>('[data-evtx-grouped-row="item"]'),
+        "the expanded event row",
+      );
+      if (key === "click") fireEvent.click(row);
+      else fireEvent.keyDown(row, { key });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+      expect(region("rail")).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Event 42" })).toHaveAttribute("aria-selected", "true");
+    };
+    activate();
+    act(() => useEvtxLayoutStore.setState(hidden));
+    activate();
+  });
+
+  it("navigates Details through expanded Grouped events in display order", () => {
+    onTestFinished(stubGroupedViewport(1000));
+    // Event 1 is older than the eight expanded items. Group 99 is opened first but sorts last.
+    const records = [42, 42, 42, 42, 42, 42, 42, 42, 42, 99, 99].map((eventId, index) => {
+      const id = index + 1;
+      const timestampEpoch = Date.parse(RECORD.timestamp) + id * 1000;
+      return {
+        ...RECORD, id, eventRecordId: 100 + id, eventId, timestampEpoch,
+        timestamp: new Date(timestampEpoch).toISOString(), message: `Example event ${id}`,
+      };
+    });
+    useEvtxStore.setState({ records, sortField: "time", sortDirection: "asc" });
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+    const toggle = (id: number) =>
+      fireEvent.click(grid.getByRole("button", { name: new RegExp(`^Event ID ${id},`) }));
+    toggle(99);
+    toggle(42);
+    const order = () => grid.getAllByTestId("evtx-grouped-item-message").map((row) => row.textContent);
+    const expected = [9, 8, 7, 6, 5, 4, 3, 2, 11, 10];
+    expect(order()).toEqual(expected.map((id) => `Example event ${id}`));
+    const nav = (name: string) =>
+      within(screen.getByRole("region", { name: "Event log details" })).getByRole("button", { name });
+    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[0]);
+    expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
+    for (const id of expected.slice(1)) {
+      fireEvent.click(nav("Next event"));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(id);
     }
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+    for (const id of expected.slice(0, -1).reverse()) {
+      fireEvent.click(nav("Previous event"));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(id);
+    }
+    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[7]);
+    toggle(99);
+    expect(order()).toEqual(expected.slice(0, 8).map((id) => `Example event ${id}`));
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(nav("Previous event"));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    toggle(42);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", () => {
+    // jsdom does no layout; the virtualized list needs a viewport height to render rows.
+    onTestFinished(stubGroupedViewport(400));
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    const panel = screen.getByRole("tabpanel", { name: "Grouped" });
+    const grouped = within(panel).getByRole("grid", { name: /^Grouped events, 1 group by Event ID$/ });
+    expect(grouped).toBeVisible();
+    expect(screen.getByTestId("records-table")).not.toBeVisible();
+    expect(screen.queryByText("Grouped view")).toBeNull();
+
+    fireEvent.click(within(grouped).getByRole("button", { name: /^Event ID 42,/ }));
+    // Selecting an expanded event selects the record for every view (spec 9).
+    const event = requireElement(
+      grouped.querySelector<HTMLElement>('[data-evtx-grouped-row="item"]'),
+      "the expanded event row",
+    );
+    fireEvent.click(event);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+    expect(event).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(within(grouped).getByRole("button", { name: "Show all 1 in table" }));
+    expect(useEvtxStore.getState().filterEventIds).toBe("42");
+    expect(screen.getByRole("tab", { name: "Table" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("records-table")).toBeVisible();
+    // The selection made in the Grouped view is still the selection in the table.
+    expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+  });
+
+  it.each([RECORD.sourceLabel, "replacement.evtx"])("drops expanded Grouped rows immediately when a new load replaces the source (%s)", (sourceLabel) => {
+    useEvtxStore.setState({ sourcePaths: [RECORD.sourceLabel] });
+    onTestFinished(stubGroupedViewport(400));
+    vi.useFakeTimers();
+    try {
+      render(<EventLogWorkspace />);
+      fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+      fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
+      const previous = screen.getByTestId("evtx-grouped-item-message");
+      expect(previous).toBeVisible();
+      expect(screen.getByRole("button", { name: "Show all 1 in table" })).toBeVisible();
+
+      // A new capture can reuse the old numeric row ID before the debounce fires.
+      const replacement = { ...RECORD, eventId: 1000, eventRecordId: 102, sourceLabel };
+      act(() => useEvtxStore.setState((state) => ({
+        loadGeneration: state.loadGeneration + 1,
+        sourcePaths: [replacement.sourceLabel],
+        records: [replacement],
+      })));
+
+      expect.soft(previous).not.toBeInTheDocument();
+      expect.soft(screen.queryByRole("button", { name: /^Show all / })).toBeNull();
+      expect.soft(screen.queryByRole("button", { name: /^Event ID 42,/ })).toBeNull();
+      expect(screen.getByRole("button", { name: /^Event ID 1000,/ })).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a placeholder for Timeline behind the same tablist", () => {
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+    expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Timeline" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("Timeline view")).toBeVisible();
+    expect(screen.getAllByText(/Not implemented in this phase/).length).toBeGreaterThan(0);
+    expect(screen.getByTestId("records-table")).not.toBeVisible();
+  });
+
+  it("loads the Charts view lazily behind the same tablist", async () => {
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Charts" }));
+    expect(screen.getByRole("tab", { name: "Charts" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByTestId("evtx-charts-view", {}, { timeout: 10_000 })).toBeVisible();
+    expect(screen.getAllByRole("figure")).toHaveLength(4);
+    expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 
   it("builds the Correlation view instead of a placeholder, behind the same tablist and panel", async () => {
@@ -411,5 +555,261 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(panel).toHaveTextContent("Charts loaded");
     expect(panel).not.toHaveTextContent("Loading view");
     expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
+  });
+});
+
+describe("EventLogWorkspace Charts view wiring", () => {
+  const fresh = { ...RECORD, timestampEpoch: Date.now(), timestamp: new Date().toISOString() };
+
+  beforeEach(() => {
+    localStorage.clear();
+    useEvtxLayoutStore.setState({ ...sanitizeLayout(undefined), activeView: "charts" });
+    useEvtxStore.getState().reset();
+    useEvtxStore.setState({
+      records: [fresh],
+      channels: [
+        { name: "Application", eventCount: 1, sourceType: "live" },
+        { name: "System", eventCount: 0, sourceType: "live" },
+        { name: "Setup", eventCount: 0, sourceType: "live" },
+      ],
+      selectedChannels: new Set(["Application"]),
+      loadedChannels: new Set(["Application"]),
+      isLoading: false,
+      sourceMode: "files",
+      timeWindow: "all",
+    });
+    useLogStore.setState({ entries: [], activeSource: null, sourceOpenMode: "merged" });
+  });
+
+  afterEach(cleanup);
+
+  const eventsTile = async () => {
+    render(<EventLogWorkspace />);
+    await screen.findByTestId("evtx-charts-view", {}, { timeout: 10_000 });
+    return requireElement(document.querySelector<HTMLElement>('[data-kpi="events"]'), "the Events KPI");
+  };
+
+  const logLine = (filePath: string) => ({ filePath }) as unknown as LogEntry;
+
+  it("counts distinct event-record channels in files mode, and the window as all loaded", async () => {
+    const system = (id: number, sourceLabel: string): EvtxRecord => ({
+      ...fresh,
+      id,
+      eventRecordId: 100 + id,
+      channel: "System",
+      sourceLabel,
+    });
+    const archivedLog: EvtxRecord = {
+      ...fresh,
+      id: 9,
+      originKind: "log",
+      channel: "bundle.zip::logs/agent.log",
+      sourceLabel: "bundle.zip::logs/agent.log",
+    };
+    useEvtxStore.setState({
+      // Two files share the channel name "System"; an archived text log's channel is its label;
+      // the parse result also lists channels of files that contributed no records.
+      records: [fresh, system(2, "System.evtx"), system(3, "Archive-System-2026.evtx"), archivedLog],
+    });
+    const tile = await eventsTile();
+    expect(tile).toHaveTextContent("Events (all loaded)");
+    expect(tile).toHaveTextContent("2 channels · 1 text log");
+  });
+
+  it("counts completed loads (not enumerated channels) in live mode", async () => {
+    useEvtxStore.setState({ sourceMode: "live", timeWindow: "7d" });
+    const tile = await eventsTile();
+    expect(tile).toHaveTextContent("Events (7 d)");
+    expect(tile).toHaveTextContent("1 channel · 0 text logs");
+  });
+
+  it("counts text-log sources, not lines", async () => {
+    useLogStore.setState({
+      entries: [logLine("C:/logs/a.log"), logLine("C:/logs/a.log"), logLine("C:/logs/a.log")],
+    });
+    expect(await eventsTile()).toHaveTextContent("1 channel · 1 text log");
+  });
+
+  it("counts two text-log sources as text logs", async () => {
+    useLogStore.setState({ entries: [logLine("C:/logs/a.log"), logLine("C:/logs/b.log")] });
+    expect(await eventsTile()).toHaveTextContent("1 channel · 2 text logs");
+  });
+
+  it("shows a loading state, not 'no events', while a load runs with records present", async () => {
+    useEvtxStore.setState({ isLoading: true });
+    render(<EventLogWorkspace />);
+    const charts = within(screen.getByRole("tabpanel", { name: "Charts" }));
+    await charts.findByText("Loading events...", {}, { timeout: 10_000 });
+    expect(screen.queryByText(/No events to chart/)).toBeNull();
+  });
+
+  it("does not say 'No events' between a load ending and its records being drawn", async () => {
+    useEvtxStore.setState({ isLoading: true });
+    render(<EventLogWorkspace />);
+    // Real timers until the lazy chunk has loaded; fake timers only for the flip.
+    const charts = within(screen.getByRole("tabpanel", { name: "Charts" }));
+    await charts.findByText("Loading events...", {}, { timeout: 10_000 });
+    vi.useFakeTimers();
+    try {
+      // The visible rows come back in the same store update that ends the load.
+      act(() => {
+        useEvtxStore.setState({ isLoading: false });
+      });
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
+      expect(charts.getByText("Loading events...")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(CHART_DATA_THROTTLE_MS - 1);
+      });
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
+      expect(charts.getByText("Loading events...")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(screen.queryByText(/No events to chart/)).toBeNull();
+      expect(charts.queryByText("Loading events...")).toBeNull();
+      expect(screen.getByTestId("kpi-value-events")).toHaveTextContent("1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows n/a for the chains tile until a timeline page exists", async () => {
+    await eventsTile();
+    expect(screen.getByTestId("kpi-value-chains").textContent).toBe("n/a");
+  });
+
+  // Files are measured from the capture's end (owner ruling b), so "Last 24 h" of an old export is
+  // the last 24 hours it holds. A live source is measured from the clock.
+  describe("the window of a saved capture", () => {
+    const HOUR = 60 * 60 * 1000;
+    const END = Date.parse("2026-08-10T12:00:00.000Z");
+    const at = (id: number, epoch: number, channel = "Application"): EvtxRecord => ({
+      ...RECORD,
+      id,
+      eventRecordId: 100 + id,
+      channel,
+      timestampEpoch: epoch,
+      timestamp: new Date(epoch).toISOString(),
+    });
+    const events = () => screen.getByTestId("kpi-value-events").textContent;
+    const setUp = (records: EvtxRecord[], overrides: Record<string, unknown>) =>
+      useEvtxStore.setState({
+        records,
+        selectedChannels: new Set(["Application", "System"]),
+        sourceMode: "files",
+        timeWindow: "24h",
+        ...overrides,
+      });
+    const show = async (records: EvtxRecord[], overrides: Record<string, unknown> = {}) => {
+      setUp(records, overrides);
+      await eventsTile();
+    };
+    /** The view replaces itself with its empty state when nothing is in the window. */
+    const showEmpty = async (records: EvtxRecord[], overrides: Record<string, unknown> = {}) => {
+      setUp(records, overrides);
+      render(<EventLogWorkspace />);
+      await screen.findByText("No events to chart. Load events or relax the filters.", {}, { timeout: 10_000 });
+    };
+    const capture = [at(1, END - 48 * HOUR), at(2, END - 10 * HOUR), at(3, END)];
+
+    it("means the last 24 hours the capture holds, however old the capture is", async () => {
+      await show(capture);
+      expect(events()).toBe("2");
+    });
+
+    it("leaves a fresh load alone: All time shows every record, old or not", async () => {
+      await show(capture, { timeWindow: "all" });
+      expect(events()).toBe("3");
+    });
+
+    it("is moved, for every window, by one record stamped far in the future", async () => {
+      // The ruled behaviour: the capture's end is the latest usable timestamp, so a single
+      // far-future record becomes the end and the other records fall out of the window.
+      await show([...capture, at(4, END + 400 * 24 * HOUR)]);
+      expect(events()).toBe("1");
+    });
+
+    it("does not move when channels are selected or deselected", async () => {
+      // System holds the latest record, so the window ends there even while only Application is
+      // selected, and Application's records, which are older than that window, are out of it.
+      await showEmpty([...capture, at(5, END + 30 * HOUR, "System")], {
+        selectedChannels: new Set(["Application"]),
+      });
+    });
+
+    it("follows the source: the window is the clock's as soon as the source is live", async () => {
+      await show(capture);
+      expect(events()).toBe("2");
+      act(() => useEvtxStore.setState({ sourceMode: "live" }));
+      await screen.findByText("No events to chart. Load events or relax the filters.");
+    });
+
+    it("measures a live source from the clock, not from its newest record", async () => {
+      await showEmpty(capture, { sourceMode: "live" });
+    });
+  });
+
+  describe("the previous-period comparison", () => {
+    const compare = () => screen.getByRole("button", { name: "Compare with previous period" });
+    const hook = vi.mocked(useEvtxChartComparison);
+
+    it("is built only while Charts is the active view, from the grid's own instant", async () => {
+      hook.mockClear();
+      useEvtxLayoutStore.setState({ activeView: "table" });
+      render(<EventLogWorkspace />);
+      await screen.findByTestId("records-table");
+      expect(hook).toHaveBeenCalled();
+      expect(hook.mock.calls.every(([active]) => active === false)).toBe(true);
+      cleanup();
+
+      hook.mockClear();
+      useEvtxLayoutStore.setState({ activeView: "charts" });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(Date.parse("2026-08-10T12:00:00.000Z"));
+        await eventsTile();
+        // The clock moves, and a change that is not one of the grid's inputs renders it again.
+        vi.setSystemTime(Date.parse("2026-08-10T15:00:00.000Z"));
+        act(() => useEvtxStore.setState({ selectedRecordId: 1 }));
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(hook.mock.calls.length).toBeGreaterThan(1);
+      expect(hook.mock.calls.every(([active]) => active === true)).toBe(true);
+      // The grid's instant, not the clock: one finite number that did not move with the clock.
+      const instants = new Set(hook.mock.calls.map(([, nowEpoch]) => nowEpoch));
+      expect(instants.size).toBe(1);
+      expect(Number.isFinite([...instants][0])).toBe(true);
+    });
+
+    it("offers Compare, disabled with the reason, for All time (the default for opened files)", async () => {
+      await eventsTile();
+      expect(compare()).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByTestId("comparison-disabled-reason").textContent).toBe(
+        "All time has no previous period.",
+      );
+    });
+
+    it("names the capture that cannot speak for the previous period, in the comparison's words", async () => {
+      useEvtxStore.setState({ timeWindow: "24h" });
+      await eventsTile();
+      expect(compare()).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByTestId("comparison-disabled-reason").textContent).toBe(
+        "The loaded files do not cover the previous period. sample.evtx (Application) does not span it. No selected channel has entries that can be compared.",
+      );
+    });
+
+    it("offers Compare in live mode for a window with a previous period, and states a refusal in the comparison's words", async () => {
+      useEvtxStore.setState({ sourceMode: "live", timeWindow: "24h" });
+      await eventsTile();
+      expect(compare()).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(compare());
+      // Nothing was read under this test's store, so the comparison cannot fix its current period.
+      await vi.waitFor(() =>
+        expect(screen.getByTestId("comparison-status").textContent).toBe(
+          "Comparison unavailable: When Application was read is not recorded, so the current period cannot be compared.",
+        ),
+      );
+    });
   });
 });
