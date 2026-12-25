@@ -986,6 +986,17 @@ describe("soleQuickFilterEventId and quickFilterAfterEventIdClick", () => {
     expect(quickFilterAfterEventIdClick(applied, applied, 7040)).toMatchObject({ query: "7040" });
   });
 
+  it("clears the applied ID without discarding the edited scope, case or highlighting", () => {
+    const applied = filter({ mode: "eventIds", query: "1000", scope: "allColumns", caseSensitive: false, highlight: true });
+    const shown = filter({
+      mode: "fieldQuery", query: "level:erro", action: "hide",
+      scope: "visibleColumns", caseSensitive: true, highlight: false,
+    });
+    expect(quickFilterAfterEventIdClick(applied, shown, 1000)).toEqual({
+      ...shown, mode: "eventIds", action: "show", query: "",
+    });
+  });
+
   it("takes the settings from the filter being edited when it differs from the applied one", () => {
     const applied = filter({ mode: "eventIds", query: "1", highlight: true });
     const shown = filter({ mode: "fieldQuery", query: "level:erro", highlight: false });

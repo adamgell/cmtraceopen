@@ -82,8 +82,8 @@ export function quickFilterAfterEventIdClick(
   shown: EvtxQuickFilter,
   eventId: number,
 ): EvtxQuickFilter {
-  if (soleQuickFilterEventId(applied) === eventId) return { ...applied, query: "" };
-  return { ...shown, mode: "eventIds", action: "show", query: String(eventId) };
+  const query = soleQuickFilterEventId(applied) === eventId ? "" : String(eventId);
+  return { ...shown, mode: "eventIds", action: "show", query };
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
