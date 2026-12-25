@@ -1071,6 +1071,12 @@ describe("missingViewChannels", () => {
     expect(missingViewChannels(triage, new Set())).toEqual([DMEDP, AAD, "System"]);
   });
 
+  it("reports each missing channel once in first-seen order", () => {
+    const view = body();
+    view.criteria.beforeLoad.selectedChannels = ["System", AAD, AAD, DMEDP, "System", AAD];
+    expect(missingViewChannels(view, new Set(["System"]))).toEqual([AAD, DMEDP]);
+  });
+
   it("names none for a view that saved no channels", () => {
     const noChannels = body();
     delete noChannels.criteria.beforeLoad.selectedChannels;

@@ -545,5 +545,5 @@ export function viewMatchesCriteria(view: EvtxViewBody, current: EvtxFilterCrite
 
 /** The view's channels that are not in `held`: what the strip says its view cannot show. */
 export function missingViewChannels(view: EvtxViewBody, held: ReadonlySet<string>): string[] {
-  return (view.criteria.beforeLoad.selectedChannels ?? []).filter((channel) => !held.has(channel));
+  return [...new Set(view.criteria.beforeLoad.selectedChannels)].filter((channel) => !held.has(channel));
 }

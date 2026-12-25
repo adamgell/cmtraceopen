@@ -1186,6 +1186,23 @@ describe("EvtxViewStrip Import views...", () => {
     expect(within(rename).queryByRole("button", { name: "Import views..." })).toBeNull();
   });
 
+  it("counts a repeated missing channel once on the imported card and in its announcement", async () => {
+    useEvtxStore.setState({
+      sourceMode: "live",
+      channels: [channelInfo("System"), channelInfo(AAD)],
+      loadedChannels: new Set(["System"]),
+      selectedChannels: new Set(["System"]),
+    });
+    const view = bodyOf("Shared");
+    view.criteria.beforeLoad.selectedChannels = ["System", AAD, AAD];
+    await importFile(JSON.stringify({ schema: 1, views: [view] }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(card("Shared"));
+    expect(pressed("Shared")).toBe("true");
+    expect.soft(card("Shared")).toHaveAccessibleDescription("Filters · 1 channel not loaded");
+    expect(screen.getByRole("status")).toHaveTextContent("Applied Shared. 1 of its channels is not loaded.");
+  });
+
   it("imports the views in a file, says how many it added, replaced and skipped, and closes", async () => {
     const mine = makeView("Mine");
     const file = JSON.parse(buildViewExport([bodyOf("Mine", { layout: null }), bodyOf("Shared"), bodyOf("Enrollment triage")]));
