@@ -43,6 +43,7 @@ import {
   useEvtxLayoutStore,
   type EvtxViewId,
 } from "./evtx-layout-store";
+import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
   selectAnalysisLogEntries,
@@ -55,6 +56,7 @@ import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -305,8 +307,11 @@ export function EventLogWorkspace() {
   const analysisEntries = useStableRecordMembership(analysisLogEntries);
   // Even if every line matches, a source or time filter changes the diagnosis scope.
   const logsScoped = analysisEntries.length > 0 && (sourceScoped || timeRange !== null);
-  // Inspecting the current records does not move their time-window boundary.
-  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
+  // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
+  const nowEpoch = useMemo(
+    () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
+    [sourceMode, records, timeWindow],
+  );
   // One input for every pass over the records, so the chip row's count cannot read another set.
   const visibleInput = useMemo<VisibleRecordsInput>(
     () => ({
@@ -684,6 +689,7 @@ export function EventLogWorkspace() {
     return orderChannelNames(names.filter((name) => !textLogs.has(name)));
   }, [activeView, channels, records, archiveMembers]);
   const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
+  const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
   const chartsViewChains = useMemo(() => {
     if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
         analysisStatus === null || initialTimelinePage === null ||
@@ -721,6 +727,7 @@ export function EventLogWorkspace() {
       textLogCount={textLogSourceCount}
       loading={isLoading}
       windowLabel={chartWindowLabel(timeWindow)}
+      comparison={chartComparison}
       metrics={chartMetrics}
       visualTokens={visualTokens}
     />
