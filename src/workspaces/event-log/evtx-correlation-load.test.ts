@@ -5,7 +5,9 @@
  * invariants the decoders in lib/commands.ts enforce (nextOffset, offsets, per-page totals), and
  * records every call, so a test can say what was NOT asked as well as what was.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { describe, expect, it, vi } from "vitest";
+import { InvalidCommandResponseError } from "../../lib/commands";
 import type {
   EventLogAnalysisEdgePage,
   EventLogAnalysisSessionStatus,
@@ -611,7 +613,7 @@ describe("loadLinkedItems", () => {
   it.each(["rows", "bytes"] as const)("resumes duplicate occurrences across the %s cap", async (omittedBy) => {
     const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
     const wanted = ["absent", "item-1", "item-2"];
-    const original = session.items[1]!;
+    const original = requireFixture(session.items[1]);
     const duplicate = { ...original, timestampMs: original.timestampMs + 1 };
     const last = { ...original, timestampMs: original.timestampMs + 2 };
     session.failOrigins.set(0, (page) => ({
@@ -620,7 +622,7 @@ describe("loadLinkedItems", () => {
     session.failOrigins.set(1, (page) => ({
       ...page, items: [duplicate], nextOffset: 1, nextOccurrenceOffset: 2, omittedBy,
     }));
-    session.failOrigins.set(2, (page) => ({ ...page, items: [last, session.items[2]!] }));
+    session.failOrigins.set(2, (page) => ({ ...page, items: [last, requireFixture(session.items[2])] }));
     const onProgress = vi.fn();
     const loaded = await fromSession(session, wanted, { onProgress });
     expect(session.originCalls).toEqual([
@@ -632,6 +634,19 @@ describe("loadLinkedItems", () => {
     expect(loaded).toMatchObject({
       items: [original, duplicate, last, session.items[2]], notFoundIds: ["absent"],
       pendingIds: [], complete: true,
+    });
+  });
+
+  it("does not retry a malformed origin reply", async () => {
+    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
+    const message = "Invalid event-log analysis response: originPage continuation";
+    session.failOrigins.set(0, new InvalidCommandResponseError(message));
+    const loaded = await fromSession(session, ["item-5", "absent"]);
+    expect.soft(session.originCalls).toHaveLength(1);
+    expect.soft(session.sleeps).toEqual([]);
+    expect(loaded).toMatchObject({
+      complete: false, stoppedBy: "error", error: message, checkedIds: 0,
+      items: [], notFoundIds: [], pendingIds: ["item-5", "absent"],
     });
   });
 

@@ -1,3 +1,4 @@
+import { requireFixture } from "../../test-utils/require-fixture";
 import { beforeEach, describe, expect, it } from "vitest";
 import { EVTX_LAYOUT_STORAGE_KEY, useEvtxLayoutStore } from "./evtx-layout-store";
 import { openCorrelationView, openUnplacedList, useEvtxCorrelationStore } from "./evtx-correlation-store";
@@ -124,7 +125,7 @@ describe("a chain id is never saved", () => {
     openUnplacedList();
     const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
     expect(keys.filter((key) => key !== EVTX_LAYOUT_STORAGE_KEY)).toEqual([]);
-    for (const key of keys) expect(localStorage.getItem(key!)).not.toContain(CHAIN);
+    for (const key of keys) expect(localStorage.getItem(requireFixture(key))).not.toContain(CHAIN);
   });
 
   it("does not use the persist middleware or browser storage", () => {

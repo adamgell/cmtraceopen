@@ -616,7 +616,7 @@ describe("source-open integration", () => {
 
     const settled = useEvtxStore.getState();
     expect(settled.isLoading).toBe(false);
-    expect(settled.coverageGaps).toContain("Application: not read (live channel unavailable)");
+    expect(settled.coverageGaps).toContain("Application: query failed (live channel unavailable)");
     expect(settled.loadError).toBe(folderError.message);
   });
 
@@ -701,7 +701,7 @@ describe("source-open integration", () => {
         const [state] = settlements;
         expect(state.records).toHaveLength(0);
         expect(state.loadedChannels.size).toBe(0);
-        expect(state.coverageGaps).toContain("Application: not read (live channel unavailable)");
+        expect(state.coverageGaps).toContain("Application: query failed (live channel unavailable)");
       } else {
         finishLiveQuery(requestId);
         refetchReply.resolve(liveResult);
@@ -997,7 +997,7 @@ describe("source-open integration", () => {
     const settled = useEvtxStore.getState();
     expect(settled.loadedChannels).toEqual(new Set(outcome === "success" ? ["System"] : []));
     if (outcome === "failure") {
-      expect(settled.coverageGaps).toContain("System: not read (deferred refresh failed)");
+      expect(settled.coverageGaps).toContain("System: query failed (deferred refresh failed)");
     }
     expect(settled.records.some((event) => event.channel === "Application")).toBe(false);
     expect(settled.loadError).toBe(expansionError.message);

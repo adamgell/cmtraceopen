@@ -40,6 +40,11 @@ function extraPrecision(isoTimestamp: string | undefined): string {
   return match[1].slice(3);
 }
 
+/** Windows 100 ns ticks within a millisecond, independent of the displayed zone. */
+export function subMillisecondTicks(timestamp: string): number {
+  return Number(extraPrecision(timestamp).slice(0, 4).padEnd(4, "0"));
+}
+
 /**
  * Formats an event time as `YYYY-MM-DD HH:MM:SS.mmm`.
  *
