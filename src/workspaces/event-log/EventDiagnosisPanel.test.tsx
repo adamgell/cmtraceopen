@@ -1115,13 +1115,16 @@ describe("Filter to {n} events", () => {
     render(
       <EventDiagnosisPanel
         summary={summaryOf(
-          citing(
-            "a",
-            eventRef(1),
-            eventRef(999),
-            eventRef(6, { source: undefined }),
-            eventRef(0, { fallbackIdentity: "abcdef0123456789" }),
-          ),
+          {
+            ...citing(
+              "a",
+              eventRef(1),
+              eventRef(999),
+              eventRef(6, { source: undefined }),
+              eventRef(0, { fallbackIdentity: "abcdef0123456789" }),
+            ),
+            evidenceOmitted: 1,
+          },
         )}
         records={[...loaded, ...twins]}
         onFilterToFinding={vi.fn()}
