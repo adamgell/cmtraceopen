@@ -369,7 +369,8 @@ describe("EvtxDetailPane rail layout", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show all 8" }));
     fireEvent.click(screen.getByRole("tab", { name: "XML" }));
 
-    const older = { ...RECORD, id: 0, timestampEpoch: selected.timestampEpoch! - 1000 };
+    if (selected.timestampEpoch === null) throw new Error("Expected a timestamp on the selected event");
+    const older = { ...RECORD, id: 0, timestampEpoch: selected.timestampEpoch - 1000 };
     act(() => {
       selected.id = 1;
       useEvtxStore.setState({ records: [older, selected], selectedRecordId: selected.id });
@@ -461,9 +462,10 @@ describe("EvtxDetailPane rail extras", () => {
     render(<EvtxDetailPane visibleRecords={visible} />);
 
     // A filtered-out tail event sorts after the selection in storage, before both neighbors.
+    if (selected.timestampEpoch === null) throw new Error("Expected a timestamp on the selected event");
     const hidden = rec(1, {
       eventRecordId: 900,
-      timestampEpoch: selected.timestampEpoch! + 1000,
+      timestampEpoch: selected.timestampEpoch + 1000,
       eventId: 150,
     });
     act(() => {
@@ -672,13 +674,14 @@ describe("EvtxDetailPane rail extras", () => {
     render(<EvtxDetailPane visibleRecords={records} />);
 
     const detailsTab = screen.getByRole("tab", { name: "Details" });
-    const panel = document.getElementById(detailsTab.getAttribute("aria-controls") as string)!;
-    expect(panel).toHaveAttribute("role", "tabpanel");
+    const panel = screen.getByRole("tabpanel");
+    expect(detailsTab).toHaveAttribute("aria-controls", panel.id);
     expect(panel).toHaveAttribute("aria-labelledby", detailsTab.id);
 
     fireEvent.click(screen.getByRole("tab", { name: "XML" }));
     const xmlTab = screen.getByRole("tab", { name: "XML" });
-    const xmlPanel = document.getElementById(xmlTab.getAttribute("aria-controls") as string)!;
+    const xmlPanel = screen.getByRole("tabpanel");
+    expect(xmlTab).toHaveAttribute("aria-controls", xmlPanel.id);
     expect(xmlPanel).toHaveAttribute("aria-labelledby", xmlTab.id);
     expect(xmlPanel).toContainElement(screen.getByLabelText("Raw event XML"));
   });
