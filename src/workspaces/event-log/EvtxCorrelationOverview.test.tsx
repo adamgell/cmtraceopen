@@ -332,8 +332,8 @@ describe("the right edge of a 24-hour overview", () => {
     expect(lastWindow()).toEqual(win(86_390, 86_400));
   });
 
-  it("keeps the final instant's full 3 px bar inside the strip", () => {
-    const { box } = mount({ chains: day, window: win(0, 10) });
+  it("keeps the final instant's full 3 px bar inside the strip and above the end stroke", () => {
+    const { box } = mount({ chains: day, selectedId: "Z", window: win(86_390, 86_400) });
     const bar = box.querySelector<HTMLElement>("[data-bar='Z']")!;
     const left = (86_395 / 86_400) * 100;
     expect(parseFloat(bar.style.left)).toBeCloseTo(left, 4);
@@ -342,6 +342,19 @@ describe("the right edge of a 24-hour overview", () => {
     expected.marginLeft = `min(0px, calc(${100 - left}% - 3px))`;
     expect(expected.marginLeft).not.toBe("");
     expect(bar.style.marginLeft).toBe(expected.marginLeft);
+    expect(bar.dataset.selected).toBe("true");
+    expect(layer("wash")[0]!.style.minWidth).toBe("12px");
+    const edges = layer("edge");
+    expect(edges.map((edge) => edge.dataset.evtxEdge)).toEqual(["start", "end"]);
+    for (const edge of edges) {
+      const target = getComputedStyle(edge.parentElement!);
+      expect(target.width).toBe("12px");
+      expect(target.pointerEvents).toBe("auto");
+    }
+    expect(getComputedStyle(bar).pointerEvents).toBe("none");
+    // The end stroke occupies the last 2 px and follows the bar in document order.
+    const level = (node: HTMLElement) => Number(getComputedStyle(node).zIndex) || 0;
+    expect(level(bar)).toBeGreaterThan(level(edges[1]!));
   });
 });
 

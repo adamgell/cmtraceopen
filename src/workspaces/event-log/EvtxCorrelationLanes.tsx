@@ -172,12 +172,12 @@ function MarkerGlyph({
 interface MarkerCentre {
   x: number;
   y: number;
-  laneKey: string;
   columnOrder: number;
 }
 
 function layoutLanes(plot: ChainPlot, width: number, rowHeight: number) {
   const centres = new Map<string, MarkerCentre>();
+  const nextOrderByX = new Map<number, number>();
   let trackHeight = 0;
   const lanes = plot.lanes.map((lane: PlotLane) => {
     const sorted = [...lane.markers].sort(
@@ -203,11 +203,13 @@ function layoutLanes(plot: ChainPlot, width: number, rowHeight: number) {
     });
     // Reused rows can put markers at the same x in a different order from their IDs.
     const byColumn = [...entries].sort((a, b) => a.marker.placement.x - b.marker.placement.x || a.top - b.top);
-    byColumn.forEach(({ marker, top }, columnOrder) => {
+    byColumn.forEach(({ marker, top }) => {
+      const x = marker.placement.x;
+      const columnOrder = nextOrderByX.get(x) ?? 0;
+      nextOrderByX.set(x, columnOrder + 1);
       centres.set(marker.id, {
-        x: marker.placement.x,
+        x,
         y: trackHeight + top + CORRELATION_MARKER_HIT_PX / 2,
-        laneKey: lane.key,
         columnOrder,
       });
     });
@@ -304,8 +306,7 @@ function ConnectorLine({
     strokeLinecap: "butt",
     style: { stroke: visuals.strengths[connector.strength].border, vectorEffect: "non-scaling-stroke" },
   } as const;
-  if (axisWidth > 0 && left.laneKey === right.laneKey && left.x === right.x &&
-      Math.abs(left.columnOrder - right.columnOrder) > 1) {
+  if (axisWidth > 0 && left.x === right.x && Math.abs(left.columnOrder - right.columnOrder) > 1) {
     const x = left.x * axisWidth;
     // Bow 16 px at the midpoint, away from the inward-facing captions.
     const controlX = x + (left.x <= 0.5 ? -32 : 32);
