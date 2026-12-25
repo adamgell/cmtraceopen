@@ -269,7 +269,7 @@ fn compare_contexts(left: &IntuneObservationContext, right: &IntuneObservationCo
 /// The instant a reading places itself at, or `None` when it cannot be placed.
 ///
 /// A timestamp the adapter marked invalid counts as unplaceable, which is the
-/// same reading `has_order_contradiction` takes of it.
+/// same reading `phase_order` takes of it.
 ///
 /// `pub(super)` so the findings pass can ask the same question about a reading
 /// rather than inventing a second answer to it.
@@ -875,7 +875,7 @@ fn build_transaction(
     let title = observations
         .iter()
         .find_map(|observation| observation.title.clone());
-    let order_contradiction = has_order_contradiction(observations);
+    let order = phase_order(observations);
 
     let mut service_state = None;
     let mut service_evidence = Vec::new();
@@ -889,7 +889,7 @@ fn build_transaction(
     }
     sort_evidence(&mut service_evidence);
 
-    let confidence = if order_contradiction
+    let confidence = if order != PhaseOrder::Consistent
         || evidence.is_empty()
         || state == UpdateTransactionState::InsufficientEvidence
     {
@@ -913,7 +913,7 @@ fn build_transaction(
         service_state,
         service_evidence,
         confidence,
-        order_contradiction,
+        order_contradiction: order == PhaseOrder::Contradictory,
     }
 }
 
@@ -1067,51 +1067,60 @@ fn phase_rank(phase: UpdatePhase) -> u8 {
     }
 }
 
-/// True when the timestamps cannot describe a real sequence.
-///
-/// Two shapes count: a timestamp the adapter could not normalize at all
-/// (`IntuneTimestampKind::Invalid`), and a later phase stamped earlier than an
-/// earlier phase of the same update. Both mean the ordering evidence is unusable,
-/// which caps the transaction's confidence rather than being silently ignored.
-///
-/// The pair check is symmetric by construction: every ordered pair is compared,
-/// so the answer cannot depend on which of the two records the caller listed
-/// first. Comparing only *later* vector positions was the bug -- it detected
-/// `install@01:00` after `download@02:00` but not the same two records in the
-/// other order, so a bundle's ordering evidence was decided by its listing.
-fn has_order_contradiction(observations: &[UpdateObservation]) -> bool {
-    let mut stamped: Vec<(u8, RecordedInstant)> = Vec::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhaseOrder {
+    Consistent,
+    Uncertain,
+    Contradictory,
+}
 
+/// An inversion across distinct recorded activities may span separate attempts.
+/// It lowers confidence, but only a comparable inversion or invalid timestamp
+/// establishes a contradiction.
+fn phase_order(observations: &[UpdateObservation]) -> PhaseOrder {
+    let mut stamped: Vec<(u8, RecordedInstant, Option<&str>)> = Vec::new();
     for observation in observations {
-        // A supplemental format corroborates the client's reading; it never
-        // establishes a state of its own, so its timestamps cannot contradict the
-        // client's ordering and drop a client-backed verdict to low confidence.
-        // `build_transaction` draws the same line between `evidence` and
-        // `corroborating`.
+        // Supplemental evidence does not establish a transaction phase.
         if observation.supplemental.is_some() {
             continue;
         }
+        // Missing or unplaced timestamps cannot establish an inversion.
         let Some(timestamp) = &observation.context.source_timestamp else {
             continue;
         };
         if timestamp.kind == IntuneTimestampKind::Invalid {
-            return true;
+            return PhaseOrder::Contradictory;
         }
         let Some(normalized) = timestamp.normalized_utc.as_deref() else {
             continue;
         };
         let Some(parsed) = RecordedInstant::parse_normalized_utc(normalized) else {
-            // The adapter supplied a normalization that cannot establish a UTC instant.
-            return true;
+            return PhaseOrder::Contradictory;
         };
-        stamped.push((phase_rank(observation.phase), parsed));
+        let activity = observation
+            .activity_id
+            .as_deref()
+            .and_then(super::sources::guid_body)
+            .filter(|id| *id != "00000000-0000-0000-0000-000000000000");
+        stamped.push((phase_rank(observation.phase), parsed, activity));
     }
 
-    stamped.iter().any(|(rank, at)| {
-        stamped
-            .iter()
-            .any(|(other_rank, other_at)| other_rank > rank && other_at < at)
-    })
+    let mut order = PhaseOrder::Consistent;
+    for (rank, at, activity) in &stamped {
+        for (other_rank, other_at, other_activity) in &stamped {
+            if other_rank <= rank || other_at >= at {
+                continue;
+            }
+            if matches!((activity, other_activity), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+            {
+                // A different pair may still establish a contradiction.
+                order = PhaseOrder::Uncertain;
+                continue;
+            }
+            return PhaseOrder::Contradictory;
+        }
+    }
+    order
 }
 
 /// Aggregate the per-update states plus the device-level signals.
@@ -1319,14 +1328,14 @@ mod tests {
         let mut download = reading_at("download", "started", "wu-1", "2026-01-01T02:00:00Z");
 
         assert!(
-            has_order_contradiction(&[download.clone(), install.clone()]),
+            phase_order(&[download.clone(), install.clone()]) == PhaseOrder::Contradictory,
             "the client's own records contradict each other here"
         );
 
         download.supplemental = Some(SupplementalLogKind::Cbs);
 
         assert!(
-            !has_order_contradiction(&[download, install]),
+            phase_order(&[download, install]) == PhaseOrder::Consistent,
             "a supplemental line is not a contradiction with the client's ordering"
         );
     }

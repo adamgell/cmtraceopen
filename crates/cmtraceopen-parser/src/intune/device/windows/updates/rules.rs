@@ -601,6 +601,7 @@ fn push_reboot_pending(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFindi
         }
         high_confidence &= transaction.readings_are_placed
             && !transaction.order_contradiction
+            && transaction.confidence != IntuneFindingConfidence::Low
             && transaction.state != UpdateTransactionState::InsufficientEvidence;
         // A completed restart closes the preceding requirement. The reducer
         // has already resolved ties and unplaced opponents before this pass.

@@ -2360,6 +2360,100 @@ fn simultaneous_install_conflict_requires_a_later_decisive_reading() {
 }
 
 #[test]
+fn distinct_activity_order_preserves_other_contradictions() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for invalid_time in [false, true] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        bundle
+            .events
+            .retain(|event| matches!(event.event_id, 19 | 21));
+        let [install, restart] = bundle.events.as_mut_slice() else {
+            panic!("the fixture supplies one install and one restart");
+        };
+        assert_eq!((install.event_id, restart.event_id), (19, 21));
+        std::mem::swap(
+            &mut install.context.source_timestamp,
+            &mut restart.context.source_timestamp,
+        );
+        install.activity_id = Some("{aaaaaaaa-0000-0000-0000-000000000001}".to_owned());
+        restart.activity_id = Some("{bbbbbbbb-0000-0000-0000-000000000002}".to_owned());
+        if invalid_time {
+            let timestamp = bundle.events[0].context.source_timestamp.as_mut().unwrap();
+            timestamp.kind = IntuneTimestampKind::Invalid;
+            timestamp.normalized_utc = None;
+        } else {
+            let mut peer = restart.clone();
+            peer.context.evidence_ref.evidence_id = "wu-21-peer".to_owned();
+            peer.activity_id = install.activity_id.clone();
+            bundle.events.push(peer);
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            assert_eq!(snapshot.update_chain.transactions.len(), 1);
+            let tx = &snapshot.update_chain.transactions[0];
+            assert!(tx.order_contradiction, "invalid_time={invalid_time}");
+            assert_eq!(tx.confidence, IntuneFindingConfidence::Low);
+            assert!(snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.contains("/contradictory-order/")));
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn distinct_activity_order() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    let [install, restart] = bundle.events.as_mut_slice() else {
+        panic!("the fixture supplies one install and one restart");
+    };
+    assert_eq!((install.event_id, restart.event_id), (19, 21));
+    std::mem::swap(
+        &mut install.context.source_timestamp,
+        &mut restart.context.source_timestamp,
+    );
+    install.activity_id = Some("{aaaaaaaa-0000-0000-0000-000000000001}".to_owned());
+
+    for (activity_id, contradictory) in [
+        (Some("AAAAAAAA-0000-0000-0000-000000000001"), true),
+        (Some("malformed"), true),
+        (Some("{00000000-0000-0000-0000-000000000000}"), true),
+        (None, true),
+        (Some("{bbbbbbbb-0000-0000-0000-000000000002}"), false),
+    ] {
+        bundle.events[1].activity_id = activity_id.map(str::to_owned);
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            assert_eq!(snapshot.update_chain.transactions.len(), 1);
+            let tx = &snapshot.update_chain.transactions[0];
+            assert_eq!(tx.order_contradiction, contradictory, "{activity_id:?}");
+            assert_eq!(
+                snapshot
+                    .findings
+                    .iter()
+                    .any(|f| f.finding_id.contains("/contradictory-order/")),
+                contradictory,
+                "{activity_id:?}"
+            );
+            assert_eq!(tx.confidence, IntuneFindingConfidence::Low);
+            assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+            assert_eq!(
+                reboot_confidence(&snapshot),
+                Some(IntuneFindingConfidence::Medium)
+            );
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
 fn a_later_install_does_not_confirm_an_earlier_pending_restart_completed() {
     let scenario = "reboot-pending";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
@@ -2379,6 +2473,13 @@ fn a_later_install_does_not_confirm_an_earlier_pending_restart_completed() {
         let snapshot = analyze_update_bundle(&bundle);
         assert!(snapshot.update_chain.transactions[0].order_contradiction);
         assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+        let mut overridden = snapshot.clone();
+        overridden.update_chain.transactions[0].confidence = IntuneFindingConfidence::High;
+        overridden.findings = derive_findings(&overridden);
+        assert_eq!(
+            reboot_confidence(&overridden),
+            Some(IntuneFindingConfidence::Medium)
+        );
         assert_eq!(
             reboot_confidence(&snapshot),
             Some(IntuneFindingConfidence::Medium)
