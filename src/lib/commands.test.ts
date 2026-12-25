@@ -2720,6 +2720,26 @@ describe("event-log analysis timeline IPC boundary", () => {
     coverageGapSources: null,
   };
 
+  it("preserves an unplaced message at 8192 UTF-8 bytes and the total before omissions", async () => {
+    const message = "山".repeat(2730) + "é";
+    expect(new TextEncoder().encode(message)).toHaveLength(8192);
+    const row = { origin: page.items[0].origin, reason: "missingTimestamp", message };
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page, offset: 0, nextOffset: 1, serializedBytes: 9216, totalUnplaced: 2, unplacedPreview: [row],
+    });
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 1)).resolves.toMatchObject({
+      totalUnplaced: 2, unplacedPreview: [row],
+    });
+  });
+
+  it.each([undefined, 42, "山".repeat(2730) + "éx"])("rejects invalid unplaced message %#", async (message) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page, offset: 0, nextOffset: 1, serializedBytes: 9216, totalUnplaced: 1,
+      unplacedPreview: [{ origin: page.items[0].origin, reason: "missingTimestamp", message }],
+    });
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 1)).rejects.toThrow("unplaced[0].message");
+  });
+
   describe("gap source continuation IPC", () => {
     const request = { sessionId: page.sessionId, revision: page.revision, offset: 2 };
     const reply = { ...request, totalSources: 4, sources: [{ source: "event-257" }] };

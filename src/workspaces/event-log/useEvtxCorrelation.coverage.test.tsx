@@ -194,7 +194,7 @@ describe("structural correlation coverage", () => {
       totalEdges: 1,
       edgesPreview: fixtureEdges("exactPair"),
       totalUnplaced,
-      unplacedPreview: [{ origin: eventItem(2, T0).origin, reason: "missingTimestamp" }],
+      unplacedPreview: [{ origin: eventItem(2, T0).origin, reason: "missingTimestamp", message: "untimed" }],
       coverageGapSources: { sources: [], totalSources: 0 },
     });
     const status = { ...props.status, totalEdges: 1, totalUnplaced: statusTotal };

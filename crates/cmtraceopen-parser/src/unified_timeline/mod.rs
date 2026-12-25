@@ -255,6 +255,9 @@ pub fn timeline_rows<'a>(
         .chain(unplaced.iter().map(|item| (&item.origin, None)))
 }
 
+/// Maximum UTF-8 bytes in a timeline message preview.
+pub const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
+
 /// Something that could not be placed, and why.
 ///
 /// Surfaced rather than dropped: a timeline that silently omits a third of a log file looks
@@ -266,9 +269,44 @@ pub struct UnplacedItem {
     pub origin: TimelineOrigin,
     /// Why it has no position.
     pub reason: UnplacedReason,
+    /// Redacted, byte-bounded source text for the unplaced list.
+    pub message: String,
+    /// The native builder counts oversized fields once per row.
+    #[serde(skip)]
+    pub message_compacted: bool,
+    /// True when the parser or native builder replaced the message with a preview-budget placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_projected: bool,
     /// Evidence about a missing correlation peer follows this row across selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omission: Option<TimelineOmission>,
+}
+
+impl UnplacedItem {
+    /// Keep navigation independent of display redaction and compaction.
+    pub fn missing_timestamp(origin: TimelineOrigin, text: &str) -> Self {
+        use crate::diagnosis::{diagnosis_display_text_prefix, redact_event_message};
+        use crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER;
+
+        let mut message = redact_event_message(text);
+        let message_compacted =
+            message.len() > MAX_TIMELINE_MESSAGE_BYTES || message == REDACTION_OVERSIZE_MARKER;
+        if message.len() > MAX_TIMELINE_MESSAGE_BYTES {
+            let prefix = diagnosis_display_text_prefix(
+                &message,
+                MAX_TIMELINE_MESSAGE_BYTES - '…'.len_utf8(),
+            );
+            message = format!("{prefix}…");
+        }
+        Self {
+            origin,
+            reason: UnplacedReason::MissingTimestamp,
+            message,
+            message_compacted,
+            message_projected: false,
+            omission: None,
+        }
+    }
 }
 
 /// Why an item has no position on the timeline.
@@ -2233,11 +2271,24 @@ pub fn from_log_entry(entry: &LogEntry) -> Result<TimelineItem, Box<UnplacedItem
             omission: None,
             origin,
         }),
-        None => Err(Box::new(UnplacedItem {
+        None => Err(Box::new(UnplacedItem::missing_timestamp(
             origin,
-            reason: UnplacedReason::MissingTimestamp,
-            omission: None,
-        })),
+            &entry.message,
+        ))),
+    }
+}
+
+const MAX_UNPLACED_PREVIEW_BYTES: usize = 512 * 1024;
+
+fn retain_unplaced_preview(row: &mut UnplacedItem, remaining: &mut usize) {
+    if row.message_projected {
+        return;
+    }
+    if let Some(left) = remaining.checked_sub(row.message.len()) {
+        *remaining = left;
+    } else {
+        row.message = "Message omitted by the preview limit".to_owned();
+        row.message_projected = true;
     }
 }
 
@@ -2245,13 +2296,20 @@ pub fn from_log_entry(entry: &LogEntry) -> Result<TimelineItem, Box<UnplacedItem
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
     let mut placed = std::mem::take(&mut timeline.items);
     let mut unplaced = std::mem::take(&mut timeline.unplaced);
+    let mut remaining = MAX_UNPLACED_PREVIEW_BYTES;
+    for row in &mut unplaced {
+        retain_unplaced_preview(row, &mut remaining);
+    }
     for entry in entries {
         match from_log_entry(entry) {
             Ok(item) => placed.push(item),
-            Err(item) => unplaced.push(*item),
+            Err(mut row) => {
+                retain_unplaced_preview(&mut row, &mut remaining);
+                unplaced.push(*row);
+            }
         }
     }
-    *timeline = merge(placed, unplaced);
+    *timeline = merge_projected(placed, unplaced);
 }
 fn key_part(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -2550,13 +2608,30 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
 
 /// Merges already-converted items into one chronological timeline.
 ///
-/// Equal timestamps use deterministic source and row identity ordering, so channel completion
-/// order and append history cannot change the merged result.
+/// Equal timestamps use deterministic source and row identity ordering. Unplaced rows are
+/// sorted by origin after the parser allocates 512 KiB to message previews in input order.
+/// Placeholders consume none of that budget. A message that does not fit leaves the remaining
+/// bytes available for later messages. On append, existing rows use the budget first.
 pub fn merge(
     placed: impl IntoIterator<Item = TimelineItem>,
     unplaced: impl IntoIterator<Item = UnplacedItem>,
 ) -> UnifiedTimeline {
-    let mut items: Vec<TimelineItem> = placed.into_iter().collect();
+    let mut remaining = MAX_UNPLACED_PREVIEW_BYTES;
+    let unplaced = unplaced
+        .into_iter()
+        .map(|mut row| {
+            retain_unplaced_preview(&mut row, &mut remaining);
+            row
+        })
+        .collect();
+    merge_projected(placed.into_iter().collect(), unplaced)
+}
+
+/// Orders rows whose caller has already applied its preview budget.
+pub fn merge_projected(
+    mut items: Vec<TimelineItem>,
+    mut unplaced: Vec<UnplacedItem>,
+) -> UnifiedTimeline {
     // Sort the borrowed, potentially very large message first, then stably sort by the compact
     // primary key. This is exactly equivalent to `(timestamp, origin, message, severity)` ordering
     // without caching a second owned copy of every message.
@@ -2570,7 +2645,6 @@ pub fn merge(
             .cmp(&right.timestamp_ms)
             .then_with(|| origin_sort_cmp(&left.origin, &right.origin))
     });
-    let mut unplaced: Vec<UnplacedItem> = unplaced.into_iter().collect();
     unplaced.sort_by(|left, right| origin_sort_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
         items,
