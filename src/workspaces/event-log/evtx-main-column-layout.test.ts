@@ -20,7 +20,8 @@ describe("the floors of the main column", () => {
 
   it("keeps five grid rows", () => {
     expect(TABLE_GRID_FLOOR_ROWS).toBe(5);
-    expect(tableGridFloorPx(25)).toBe(125);
+    expect(tableGridFloorPx(13)).toBe(26 + 5 * 23);
+    expect(tableGridFloorPx(20)).toBe(36 + 5 * 33);
   });
 
   it("draws the strip at 320 px, at most half the window, and never under 240 px", () => {
@@ -35,11 +36,10 @@ describe("the floors of the main column", () => {
   });
 
   it("holds the Table view at its strip plus the grid floor", () => {
-    expect(tableViewMinHeightPx(25, 900)).toBe(320 + 125);
-    expect(tableViewMinHeightPx(25, 600)).toBe(300 + 125);
-    expect(tableViewMinHeightPx(25, 100)).toBe(240 + 125);
-    // A taller row (a larger font) raises the floor with it.
-    expect(tableViewMinHeightPx(35, 900)).toBe(320 + 175);
+    expect(tableViewMinHeightPx(13, 900)).toBe(320 + 141);
+    expect(tableViewMinHeightPx(13, 600)).toBe(300 + 141);
+    expect(tableViewMinHeightPx(13, 100)).toBe(240 + 141);
+    expect(tableViewMinHeightPx(20, 900)).toBe(320 + 201);
   });
 
   it("gives the dock one minimum, its header and one lane at the largest font, that the store shares", () => {
@@ -69,8 +69,8 @@ describe("the floor of every view", () => {
   });
 
   it("decides every view's floor in one place", () => {
-    const base = { gridRowPx: 29, windowHeight: 900, logListFontSize: 13 };
-    expect(viewMinHeightPx({ ...base, view: "table" })).toBe(320 + 145);
+    const base = { windowHeight: 900, logListFontSize: 13 };
+    expect(viewMinHeightPx({ ...base, view: "table" })).toBe(320 + 141);
     expect(viewMinHeightPx({ ...base, view: "correlation" })).toBe(285);
     for (const view of ["grouped", "timeline", "charts"] as const) {
       expect(viewMinHeightPx({ ...base, view })).toBe(111);

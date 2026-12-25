@@ -24,7 +24,6 @@
  */
 import { MAX_LOG_LIST_FONT_SIZE, getLogListMetrics } from "../../lib/log-accessibility";
 import { correlationSizes } from "./evtx-correlation-sizes";
-import type { EvtxColumnId } from "./evtx-columns";
 import type { EvtxViewId } from "./evtx-layout-store";
 import { UNIFIED_TIMELINE_STRIP_HEIGHT_PX } from "./evtx-timeline-strip";
 
@@ -45,19 +44,6 @@ export function listRowPx(rowHeight: number): number {
   return rowHeight + 2;
 }
 
-/** What a record row of the grid is taller than a list row while the Level column is shown. */
-const GRID_LEVEL_BADGE_EXTRA_PX = 4;
-
-/**
- * One record row of the Table grid: a list row, and 4 px more while the Level column (its badge) is
- * shown. The grid sizes its virtualized rows with this (EvtxTimeline.tsx) and the floor below counts
- * its rows with it, so five rows of the floor are five rows of the grid, whichever columns it shows
- * and whatever the font.
- */
-export function gridRecordRowPx(rowHeight: number, columnOrder: readonly EvtxColumnId[]): number {
-  return listRowPx(rowHeight) + (columnOrder.includes("level") ? GRID_LEVEL_BADGE_EXTRA_PX : 0);
-}
-
 /**
  * The height the strip is drawn at: its own 320 px, no shorter than 240 px and no taller than half
  * the window (the minimum wins when the two meet).
@@ -69,14 +55,15 @@ export function timelineStripHeightPx(windowHeight: number): number {
   );
 }
 
-/** The least height the Table grid keeps: `TABLE_GRID_FLOOR_ROWS` of its own rows (`gridRecordRowPx`). */
-export function tableGridFloorPx(gridRowPx: number): number {
-  return TABLE_GRID_FLOOR_ROWS * gridRowPx;
+/** Reserve the fixed header and five record rows at the active font size. */
+export function tableGridFloorPx(logListFontSize: number): number {
+  const { headerLineHeight, rowHeight } = getLogListMetrics(logListFontSize);
+  return headerLineHeight + 2 + TABLE_GRID_FLOOR_ROWS * rowHeight;
 }
 
-/** The least height the Table view keeps: the strip, then the grid's floor. */
-export function tableViewMinHeightPx(gridRowPx: number, windowHeight: number): number {
-  return timelineStripHeightPx(windowHeight) + tableGridFloorPx(gridRowPx);
+/** The Table keeps its timeline strip above the grid. */
+export function tableViewMinHeightPx(logListFontSize: number, windowHeight: number): number {
+  return timelineStripHeightPx(windowHeight) + tableGridFloorPx(logListFontSize);
 }
 
 /**
@@ -128,13 +115,12 @@ export function genericViewMinHeightPx(logListFontSize: number): number {
 /** The least height the active view keeps, for any view: the one place a view's floor is decided. */
 export function viewMinHeightPx(input: {
   view: EvtxViewId;
-  gridRowPx: number;
   windowHeight: number;
   logListFontSize: number;
 }): number {
   switch (input.view) {
     case "table":
-      return tableViewMinHeightPx(input.gridRowPx, input.windowHeight);
+      return tableViewMinHeightPx(input.logListFontSize, input.windowHeight);
     case "correlation":
       return correlationViewMinHeightPx(input.logListFontSize);
     default:

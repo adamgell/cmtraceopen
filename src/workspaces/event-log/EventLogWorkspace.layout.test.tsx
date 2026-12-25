@@ -53,7 +53,7 @@ import {
   sanitizeLayout,
   useEvtxLayoutStore,
 } from "./evtx-layout-store";
-import { DOCK_MIN_HEIGHT_PX, gridRecordRowPx } from "./evtx-main-column-layout";
+import { DOCK_MIN_HEIGHT_PX } from "./evtx-main-column-layout";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { useEvtxChartComparison } from "./useEvtxChartComparison";
@@ -258,12 +258,10 @@ describe("EventLogWorkspace three-column shell", () => {
   // jsdom does no layout, so these are style guards: the numbers the browser spec measures
   // (e2e/screenshots/event-logs.spec.ts, "event-logs correlation dock") come from the styles below.
   describe("the floors of the main column", () => {
-    // One row of the grid, by the function the grid sizes its rows with: the floor counts these.
-    const gridRowPx = () =>
-      gridRecordRowPx(
-        getLogListMetrics(useUiStore.getState().logListFontSize).rowHeight,
-        useEvtxStore.getState().columnConfig.order,
-      );
+    const gridFloorPx = () => {
+      const metrics = getLogListMetrics(useUiStore.getState().logListFontSize);
+      return metrics.headerLineHeight + 2 + 5 * metrics.rowHeight;
+    };
     const resizeTo = (height: number) => {
       Object.defineProperty(window, "innerHeight", { configurable: true, value: height });
       act(() => {
@@ -279,30 +277,26 @@ describe("EventLogWorkspace three-column shell", () => {
       Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
       render(<EventLogWorkspace />);
       expect(strip()).toHaveStyle({ height: "320px", flexShrink: "0" });
-      expect(gridBox()).toHaveStyle({ minHeight: `${5 * gridRowPx()}px` });
-      expect(panel()).toHaveStyle({ minHeight: `${320 + 5 * gridRowPx()}px` });
+      expect(gridBox()).toHaveStyle({ minHeight: `${gridFloorPx()}px` });
+      expect(panel()).toHaveStyle({ minHeight: `${320 + gridFloorPx()}px` });
     });
 
-    it("counts five of the grid's own rows, so the floor follows the Level column and the font", () => {
+    it("counts five of the grid's own rows below the header regardless of Level visibility", () => {
       Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
-      // 23 px of row at the default font; a grid record row is 29 px with the Level column on and
-      // 25 px without it (a list row), so the floor is 145 px and then 125 px.
-      expect(getLogListMetrics(DEFAULT_LOG_LIST_FONT_SIZE).rowHeight).toBe(23);
-      expect(gridRecordRowPx(23, ["timestamp", "level"])).toBe(29);
-      expect(gridRecordRowPx(23, ["timestamp"])).toBe(25);
       render(<EventLogWorkspace />);
       expect(useEvtxStore.getState().columnConfig.order).toContain("level");
-      expect(gridBox()).toHaveStyle({ minHeight: "145px" });
-      expect(panel()).toHaveStyle({ minHeight: "465px" });
+      expect(gridBox()).toHaveStyle({ minHeight: "141px" });
+      expect(panel()).toHaveStyle({ minHeight: "461px" });
       act(() => useEvtxStore.getState().toggleColumnVisible("level"));
-      expect(gridBox()).toHaveStyle({ minHeight: "125px" });
-      expect(panel()).toHaveStyle({ minHeight: "445px" });
+      expect(useEvtxStore.getState().columnConfig.order).not.toContain("level");
+      expect(gridBox()).toHaveStyle({ minHeight: "141px" });
+      expect(panel()).toHaveStyle({ minHeight: "461px" });
       act(() => useEvtxStore.getState().toggleColumnVisible("level"));
-      expect(gridBox()).toHaveStyle({ minHeight: "145px" });
-      // A larger font makes a taller row, and the floor follows it.
+      expect(gridBox()).toHaveStyle({ minHeight: "141px" });
       try {
         act(() => useUiStore.setState({ logListFontSize: 20 }));
-        expect(gridBox()).toHaveStyle({ minHeight: `${5 * (getLogListMetrics(20).rowHeight + 6)}px` });
+        expect(gridBox()).toHaveStyle({ minHeight: "201px" });
+        expect(panel()).toHaveStyle({ minHeight: "521px" });
       } finally {
         act(() => useUiStore.setState({ logListFontSize: DEFAULT_LOG_LIST_FONT_SIZE }));
       }
@@ -313,10 +307,10 @@ describe("EventLogWorkspace three-column shell", () => {
       render(<EventLogWorkspace />);
       resizeTo(560);
       expect(strip()).toHaveStyle({ height: "280px" });
-      expect(panel()).toHaveStyle({ minHeight: `${280 + 5 * gridRowPx()}px` });
+      expect(panel()).toHaveStyle({ minHeight: `${280 + gridFloorPx()}px` });
       resizeTo(400);
       expect(strip()).toHaveStyle({ height: "240px" });
-      expect(panel()).toHaveStyle({ minHeight: `${240 + 5 * gridRowPx()}px` });
+      expect(panel()).toHaveStyle({ minHeight: `${240 + gridFloorPx()}px` });
     });
 
     it("holds a floor for every view, not only the Table", () => {
@@ -331,7 +325,7 @@ describe("EventLogWorkspace three-column shell", () => {
         expect(panel()).toHaveStyle({ minHeight: "111px" });
       }
       act(() => useEvtxLayoutStore.getState().setActiveView("table"));
-      expect(panel()).toHaveStyle({ minHeight: `${320 + 5 * gridRowPx()}px` });
+      expect(panel()).toHaveStyle({ minHeight: `${320 + gridFloorPx()}px` });
     });
 
     it("scrolls the main column instead of clipping it", () => {
@@ -385,13 +379,13 @@ describe("EventLogWorkspace three-column shell", () => {
     const chosen = () => useEvtxLayoutStore.getState().dockHeight;
 
     it("reports the rendered height and the range the column leaves, not the chosen height", () => {
-      // The Table's floor at 900 px is 320 + 145 = 465, so a 600 px column leaves the dock 135.
+      // The Table's floor at 900 px is 320 + 141 = 461, so a 600 px column leaves the dock 139.
       stubLayout(117, 600);
       const handle = open();
       expect(chosen()).toBe(210);
       expect(handle).toHaveAttribute("aria-valuenow", "117");
       expect(handle).toHaveAttribute("aria-valuemin", String(DOCK_MIN_HEIGHT_PX));
-      expect(handle).toHaveAttribute("aria-valuemax", "135");
+      expect(handle).toHaveAttribute("aria-valuemax", "139");
     });
 
     it("steps from the rendered height, so a key press moves the dock, and a bound moves nothing", () => {
@@ -404,11 +398,11 @@ describe("EventLogWorkspace three-column shell", () => {
     });
 
     it("takes no step past a bound, and says it is at the bound by its value", () => {
-      // The dock is as tall as the column lets it be: 135 of 135.
-      stubLayout(135, 600);
+      // The dock is as tall as the column lets it be: 139 of 139.
+      stubLayout(139, 600);
       const handle = open();
-      expect(handle).toHaveAttribute("aria-valuenow", "135");
-      expect(handle).toHaveAttribute("aria-valuemax", "135");
+      expect(handle).toHaveAttribute("aria-valuenow", "139");
+      expect(handle).toHaveAttribute("aria-valuemax", "139");
       fireEvent.keyDown(handle, { key: "ArrowUp" });
       fireEvent.keyDown(handle, { key: "End" });
       expect(chosen()).toBe(210);
@@ -669,7 +663,9 @@ describe("EventLogWorkspace three-column shell", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Charts" }));
     expect(screen.getByRole("tab", { name: "Charts" })).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByTestId("evtx-charts-view", {}, { timeout: 10_000 })).toBeVisible();
-    expect(screen.getAllByRole("figure")).toHaveLength(4);
+    const charts = screen.getByRole("tabpanel", { name: "Charts" });
+    expect(within(charts).getAllByRole("figure")).toHaveLength(4);
+    expect(screen.getAllByRole("figure")).toHaveLength(5);
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 
