@@ -220,7 +220,7 @@ describe("the lanes and markers", () => {
     // The 10 s window puts the centres either together or 16 px apart.
     const items = [eventItem(1, T0), eventItem(2, T0 + delta)];
     const chain = chainOf(fixtureEdges("exactPair"), items);
-    const plot = buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW });
+    const plot = buildChainPlot({ chain, itemsById: mapOf(items), ...COMPLETE_VIEW });
     const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(400);
     try {
       draw(plot);
