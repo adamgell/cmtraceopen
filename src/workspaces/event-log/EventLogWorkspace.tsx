@@ -104,7 +104,6 @@ const EvtxCorrelationDock = lazy(() => import("./EvtxCorrelationDock"));
 
 // The chart library stays out of the initial bundle (spec 8.10).
 const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
-const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
@@ -912,7 +911,7 @@ export function EventLogWorkspace() {
   ) : (
     <EvtxChartsView
       key={loadGeneration}
-      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
+      records={isLoading ? NO_EVENTS : visibleRecords}
       chains={chartsViewChains}
       hideRules={chartHideRules}
       channelOrder={chartChannelOrder}
