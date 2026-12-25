@@ -687,6 +687,30 @@ describe("the dock variant (spec 8.12, #842)", () => {
     expect((document.querySelector("[data-lane]") as HTMLElement).style.height).toBe("24px");
   });
 
+  it.each([[400, 24], [800, 0]])("uses only the required 24 px dock rows at %i px", (width, extra) => {
+    const plot = dockPlot();
+    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+    try {
+      draw(plot, { variant: "dock" });
+    } finally {
+      measured.mockRestore();
+    }
+
+    const edge = requireFixture(plot.connectors[0]);
+    const line = requireFixture(document.querySelector("line[data-connector]"));
+    const tops = [edge.left, edge.right].map((id, index) => {
+      const button = requireFixture(document.querySelector<HTMLElement>(`button[data-marker="${id}"]`));
+      const lane = requireFixture(button.closest<HTMLElement>("[data-lane]"));
+      const top = parseFloat(button.style.top);
+      expect(line.getAttribute(`y${index + 1}`)).toBe(String(parseFloat(lane.style.top) + top + 12));
+      return top;
+    });
+    expect(tops.sort((a, b) => a - b)).toEqual([0, extra]);
+    expect(line.closest("svg")?.getAttribute("height")).toBe(String(120 + extra));
+    expect(screen.getByText("System", { selector: "[data-lane-label]" }).style.height).toBe(`${24 + extra}px`);
+    expect(document.querySelectorAll("[data-marker-label]")).toHaveLength(0);
+  });
+
   it("has no height cap and does not scroll, where the view caps the figure at 240 px", () => {
     drawDock();
     expect(figure().style.maxHeight).toBe("");
