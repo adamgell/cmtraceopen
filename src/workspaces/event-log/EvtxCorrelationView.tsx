@@ -326,7 +326,7 @@ function head(text: string): string {
 /** The phrase a marker's accessible name carries about how it is linked. */
 function linkPhrase(chain: CorrelationChain, id: string, summary: ReturnType<typeof memberLinkSummary>): string {
   const partners = summary.get(id);
-  const kinds = [...new Set(chain.keys.map((key) => keyKindLabel(key.kind)))];
+  const kinds = partners?.kinds.map(keyKindLabel) ?? [];
   const by = kinds.length === 0 ? "" : ` by ${kinds.join(", ")}`;
   if (partners !== undefined && partners.exact > 0 && partners.candidate > 0) {
     return `linked${by} (exact and candidate)`;
@@ -433,9 +433,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   useLayoutEffect(() => {
     setShowAllSequence(false);
     setShowAllWhy(false);
+  }, [chain?.id]);
+  useLayoutEffect(() => {
     setActionMessage(null);
     return () => { copyRequest.current += 1; };
-  }, [chain?.id]);
+  }, [chain]);
   const pickChain = useCallback(
     (chainId: string | null) => {
       setLostChainId(null);

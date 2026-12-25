@@ -1,0 +1,72 @@
+import { expect, it } from "vitest";
+import { requireFixture } from "../../test-utils/require-fixture";
+import vectors from "./__fixtures__/engine-compaction-vectors.json";
+import { eventItem, fixtureEdges, recordFor, T0 } from "./evtx-correlation-test-fixtures";
+import { identityReference, sourceReference } from "./evtx-engine-compaction-test-fixtures";
+import { groupedLinkedRecordIds } from "./evtx-group-links";
+
+function links(records: ReturnType<typeof recordFor>[], items: ReturnType<typeof eventItem>[]) {
+  const edgesPreview = fixtureEdges("exactPair");
+  const status = {
+    sessionId: "grouped", revision: 1, finalized: true, totalItems: items.length, eventItems: items.length,
+    logItems: 0, totalUnplaced: 0, totalEdges: edgesPreview.length, totalCoverageGaps: 0,
+  };
+  const page = {
+    ...status, offset: 0, nextOffset: null, serializedBytes: 1_024,
+    items, edgesPreview, unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+  };
+  return groupedLinkedRecordIds(records, status, page, () => false);
+}
+
+it.each([
+  ["sourceLabel", "source"],
+  ["computer", "machine"],
+  ["channel", "channel"],
+  ["provider", "provider"],
+] as const)("keeps the grouped link when the engine compacts %s", async (field, projected) => {
+  const vector = requireFixture(vectors.origins.find(v => v.name === "all-long-padded"));
+  const record = recordFor(1);
+  const item = eventItem(1, T0 + 1_000);
+  if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+  record[field] = requireFixture(vector[field]);
+  item.origin[projected] = requireFixture(vector.origin[projected]);
+  expect(await links([record, recordFor(2)], [item, eventItem(2, T0 + 2_000)])).toEqual(new Set([1, 2]));
+});
+
+const sourceLabel = requireFixture(vectors.origins.find(v => v.name === "all-long-padded")).sourceLabel;
+const computer = " ".repeat(257) + "DESKTOP-01.";
+const native = { source: sourceReference(sourceLabel), machine: identityReference(computer.trim(), true) };
+const transport = { source: identityReference(sourceLabel, false), machine: identityReference(computer, true).trim() };
+
+it.each([
+  ["native", false], ["transport", false], ["native", true], ["transport", true],
+] as const)("pairs %s source and machine projections, collision=%s", async (path, collision) => {
+  expect(native.source).not.toBe(transport.source);
+  expect(native.machine).not.toBe(transport.machine);
+  const projected = path === "native" ? native : transport;
+  const first = eventItem(1, T0 + 1_000);
+  Object.assign(first.origin, projected);
+  const records = [{ ...recordFor(1), sourceLabel, computer }, recordFor(2)];
+  const items = [first, eventItem(2, T0 + 2_000)];
+  if (collision) {
+    // A literal short record and the other projection of the long record share one possible key.
+    records.push({ ...recordFor(1), id: 3, sourceLabel: projected.source, computer: projected.machine });
+    const other = eventItem(1, T0 + 1_000);
+    Object.assign(other.origin, path === "native" ? transport : native, { stableId: "other-copy" });
+    items.push(other);
+  }
+  expect(await links(records, items)).toEqual(new Set(collision ? [] : [1, 2]));
+});
+
+it("keeps the unique native link in either record order when the transport key is shared", async () => {
+  const long = { ...recordFor(1), sourceLabel, computer };
+  const literal = { ...recordFor(1), id: 3, sourceLabel: transport.source, computer: transport.machine };
+  const peer = recordFor(2);
+  const first = eventItem(1, T0 + 1_000);
+  const third = eventItem(1, T0 + 1_000);
+  Object.assign(first.origin, native);
+  Object.assign(third.origin, transport, { stableId: "other-copy" });
+  const items = [first, eventItem(2, T0 + 2_000), third];
+  expect(await links([long, peer, literal], items)).toEqual(new Set([1, 2]));
+  expect(await links([literal, peer, long], items)).toEqual(new Set([1, 2]));
+});
