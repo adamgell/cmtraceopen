@@ -625,6 +625,8 @@ export function useAppActions(): AppActionHandlers {
       return;
     }
 
+    const { resultRevision } = useDsregcmdStore.getState();
+
     const selected = await open({
       multiple: false,
       directory: true,
@@ -632,6 +634,14 @@ export function useAppActions(): AppActionHandlers {
     const destinationPath = normalizeDialogSelection(selected);
 
     if (!destinationPath) {
+      return;
+    }
+
+    const current = useDsregcmdStore.getState();
+    if (
+      current.resultRevision !== resultRevision ||
+      current.sourceContext.bundlePath !== dsregcmdBundlePath
+    ) {
       return;
     }
 
