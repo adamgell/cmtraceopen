@@ -276,22 +276,48 @@ export const ENGINE_TIMELINE_IDENTITY_TEXT_BYTES = 256;
 export const ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES = 4096;
 const ENGINE_DISPLAY_SUFFIX = /\.\.\.\[(0|[1-9][0-9]*) bytes; digest=([0-9a-f]{8})\]$/;
 
-/**
- * Whether `compacted` is the engine's compaction of `raw`: it carries the suffix, the suffix names
- * `raw`'s UTF-8 length (which must be over the limit, or the engine would have left it alone) and
- * its digest, and the text before the suffix is `raw` cut to the same budget at a character
- * boundary. The budget is the limit less the suffix's own length, as the engine computes it.
+/** Mirror stable_token and the profile path rule in windows/common/redaction.rs.
+ * A masked profile still distinguishes users. Copying a token from the evidence
+ * would make two users with otherwise identical paths indistinguishable.
  */
-function isDisplayCompactionOf(compacted: string, raw: string): boolean {
+function projectProfilePaths(raw: string): string {
+  return raw.replace(
+    /([\\/]{1,2}(?:Users|Documents and Settings)[\\/]{1,2})([^\\/\r\n"]+)/giu,
+    (_match, root: string, segment: string) => {
+      const name = segment.replace(/\p{White_Space}+$/u, "");
+      const unquoted = name.replace(/^['"]+|['"]+$/g, "").replace(/\p{White_Space}+$/u, "");
+      if (/^\[[a-z]+:[0-9a-fA-F]{16}\]$/.test(unquoted)) return root + segment;
+      let hash = 0xcbf29ce484222325n;
+      for (const byte of new TextEncoder().encode(name)) {
+        hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+      }
+      return `${root}[user:${hash.toString(16).padStart(16, "0")}]${segment.slice(name.length)}`;
+    },
+  );
+}
+
+/** diagnosis_display_text_prefix drops a whole replacement when the byte budget splits it. */
+function displayPrefix(projected: string, prefix: string): string {
+  const start = prefix.lastIndexOf("[");
+  if (start < 0 || prefix.includes("]", start)) return prefix;
+  const token = /^\[(?:redacted|[a-z]+:[0-9a-fA-F]{16})\]/.exec(projected.slice(start));
+  return token ? prefix.slice(0, start) : prefix;
+}
+
+/** Return null only when there is no display suffix to verify. */
+function isDisplayCompactionOf(compacted: string, raw: string): boolean | null {
   const limit = ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES;
   const found = ENGINE_DISPLAY_SUFFIX.exec(compacted);
-  if (!found) return false;
+  if (!found) return null;
   const length = Number(found[1]);
-  if (!Number.isSafeInteger(length) || length <= limit) return false;
-  const fingerprint = utf8Fingerprint(raw, limit - found[0].length);
-  if (fingerprint.byteLength !== length) return false;
-  if (fingerprint.firstLaneDigest !== found[2]) return false;
-  return matchesWithTokens(compacted.slice(0, found.index), fingerprint.prefix);
+  const budget = limit - found[0].length;
+  if (!Number.isSafeInteger(length) || length <= limit || found.index > budget) return false;
+  const prefix = compacted.slice(0, found.index);
+  const projected = projectProfilePaths(raw);
+  const fingerprint = utf8Fingerprint(projected, budget);
+  return fingerprint.byteLength === length
+    && fingerprint.firstLaneDigest === found[2]
+    && displayPrefix(projected, fingerprint.prefix) === prefix;
 }
 
 /** The native engine folds ASCII in digests for Windows sources, channels and providers.
@@ -312,14 +338,10 @@ export function timelineTextMatches(
   return windows && originValue === boundUtf8WithDigest(recordValue, limit, true);
 }
 
-/**
- * Whether diagnosis evidence text names the record's raw value: `redactedValueMatches`, or the
- * engine's display compaction (`compact_display_text`) of a value over 4096 bytes, whose kept prefix
- * is redacted afterwards and so is compared with the redaction tokens as wildcards.
- */
+/** A failed display digest must never fall through to ordinary token matching. */
 export function evidenceTextMatches(evidenceValue: string, recordValue: string, foldAscii = false): boolean {
   return (
-    isDisplayCompactionOf(evidenceValue, recordValue) || redactedValueMatches(evidenceValue, recordValue, foldAscii)
+    isDisplayCompactionOf(evidenceValue, recordValue) ?? redactedValueMatches(evidenceValue, recordValue, foldAscii)
   );
 }
 

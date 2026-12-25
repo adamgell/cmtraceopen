@@ -370,13 +370,25 @@ describe("evidenceTextMatches: the diagnosis display compaction", () => {
     expect(evidenceTextMatches(`Z${ascii5000.compacted.slice(1)}`, ascii5000.input)).toBe(false);
   });
 
-  it("reads the redaction tokens in the kept prefix as wildcards, as the engine redacts after it compacts", () => {
+  it("matches the native profile token before compaction and rejects other users and reversed projection", () => {
     const profile = `C:\\Users\\case.user\\Cases\\${"x".repeat(5000)}`;
-    const compacted = displayReference(profile);
-    const redacted = compacted.replace("case.user", "[user:0123456789abcdef]");
-    expect(redacted).not.toBe(compacted);
+    // stable_token("user", "case.user") in the native redactor.
+    const token = "[user:dc8e6a494fa33a1a]";
+    const redacted = displayReference(profile.replace("case.user", token));
     expect(evidenceTextMatches(redacted, profile)).toBe(true);
     expect(evidenceTextMatches(redacted, profile.replace("case.user", "someone.el"))).toBe(false);
+    expect(evidenceTextMatches(displayReference(profile).replace("case.user", token), profile)).toBe(false);
+  });
+
+  it("drops a partially cut profile token as diagnosis_display_text_prefix does", () => {
+    const root = "C:\\" + "x".repeat(4033) + "\\Users\\";
+    const tail = "\\" + "y".repeat(200) + ".evtx";
+    const raw = root + "alice" + tail;
+    const compacted = displayReference(root + "[user:508b2abb65a03907]" + tail);
+    const native = root + compacted.slice(compacted.indexOf("...["));
+    expect(evidenceTextMatches(native, raw)).toBe(true);
+    expect(evidenceTextMatches(compacted, raw)).toBe(false);
+    expect(evidenceTextMatches(native, root + "other" + tail)).toBe(false);
   });
 
   it("does not take the timeline form, which is another format", () => {

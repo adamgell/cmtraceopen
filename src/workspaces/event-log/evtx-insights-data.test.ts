@@ -409,8 +409,8 @@ describe("findingForRecord", () => {
       computer: longMachine,
     });
     const compacted = {
-      // The engine compacts first and redacts the kept prefix afterwards.
-      source: displayReference(longSource).replace("case.user", USER),
+      // The native display projection redacts the source before compacting it.
+      source: displayReference(longSource.replace("case.user", "[user:dc8e6a494fa33a1a]")),
       provider: displayReference(longProvider),
       channel: displayReference(longChannel),
       machine: displayReference(longMachine),
@@ -626,6 +626,39 @@ describe("scopeForFinding", () => {
     const scope = find(findingWith(evidence({ recordId: 1001, source: displayReference(longSource) })), loaded);
     expect(names(scope.records)).toEqual([1]);
     expect(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
+  });
+
+  it("links a compacted, masked profile path only when the projected path identifies one record", () => {
+    const sourceLabel = `C:\\Users\\J\u00f6rg Example\\Cases\\${"x".repeat(5000)}.evtx`;
+    const source = displayReference(sourceLabel.replace("J\u00f6rg Example", "[user:280f07ec1ec21bc9]"));
+    const finding = findingWith(evidence({ recordId: 1001, source }));
+    const original = record(1, { sourceLabel });
+    const twin = record(2, { eventRecordId: 1001, sourceLabel });
+    expect(find(finding, [original]).records).toEqual([original]);
+    expect(find(finding, [original, twin]).counts.ambiguous).toBe(1);
+    expect(find(finding, [original, twin]).records).toEqual([original, twin]);
+    expect(findingForRecord([finding], original, [original, twin])).toBeNull();
+    for (const other of [
+      sourceLabel.replace("J\u00f6rg Example", "other"),
+      sourceLabel.replace(".evtx", ".evty"),
+      sourceLabel.replace("J\u00f6rg Example", "extra\\other"),
+      sourceLabel.replace("J\u00f6rg Example", ""),
+    ]) {
+      expect(find(finding, [record(1, { sourceLabel: other })]).records).toEqual([]);
+    }
+  });
+
+  it("keeps the record link when the visible profile token ends exactly at the display cutoff", () => {
+    const root = "C:\\" + "x".repeat(4031) + "\\Users\\";
+    const sourceLabel = root + "alice\\" + "y".repeat(200) + ".evtx";
+    const token = "[user:508b2abb65a03907]";
+    const source = displayReference(sourceLabel.replace("alice", token));
+    expect(source).toContain(token + "...[");
+    const finding = findingWith(evidence({ recordId: 1001, source }));
+    const original = record(1, { sourceLabel });
+    expect(find(finding, [original]).records).toEqual([original]);
+    const altered = record(1, { sourceLabel: sourceLabel.replace(".evtx", ".evty") });
+    expect(find(finding, [altered]).records).toEqual([]);
   });
 
   it("is the set evidenceMatchesRecord selects, for every shape of reference", () => {
