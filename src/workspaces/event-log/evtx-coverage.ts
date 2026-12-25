@@ -264,6 +264,9 @@ export function mergeStructuredCoverageGaps(
 }
 
 const MAX_DIAGNOSIS_COVERAGE_GAPS = 256;
+/** The source a legacy gap string without a "source: " prefix is filed under. */
+const LEGACY_GAP_SOURCE = "event-log";
+
 function tailOmissionReason(count: string): string {
   return `${count} additional live tail diagnostics were coalesced`;
 }
@@ -345,14 +348,13 @@ export function mergeDiagnosisCoverageGaps(
     kind: gap.kind,
     reason: gap.reason,
   }));
-  // Match display copies before excluding successful polling from diagnosis.
-  const formattedCoverageGaps = new Set(
-    [...coverageDetails, ...typedManifestGaps, ...tailCoverageGaps].map((gap) => formatCoverageGap(gap).trim())
-  );
   const tailGaps = tailCoverageGaps.filter((gap) => gap.kind !== "tailPollingFallback");
+  const formattedCoverageGaps = new Set(
+    [...coverageDetails, ...typedManifestGaps, ...tailGaps].map((gap) => formatCoverageGap(gap).trim())
+  );
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
-    .map((gap) => legacyCoverageGap(gap, "event-log"));
+    .map((gap) => legacyCoverageGap(gap, LEGACY_GAP_SOURCE));
   const merged = mergeStructuredCoverageGaps(
     [],
     [
@@ -379,6 +381,44 @@ export function mergeDiagnosisCoverageGaps(
   ];
 }
 
+/** Tail diagnostics and remote sources can share a display line across distinct watches or machines. */
+export function coverageDisclosureKey(gap: EvtxCoverageGap): string {
+  return isTailOmissionSummary(gap) || gap.remoteMachine !== undefined ||
+    gap.tailWatchGeneration !== undefined || gap.tailSequence !== undefined
+    ? coverageGapKey(gap)
+    : formatCoverageGap(gap);
+}
+
+/** Legacy lines use the same source default and trimming as diagnosis. */
+export function legacyCoverageDisclosureKey(message: string): string {
+  return formatCoverageGap(legacyCoverageGap(message, LEGACY_GAP_SOURCE));
+}
+
+/** Only retained originals have a store key. Their order matches the actual delivery. */
+export function coverageInputKeys(retainedOriginals: readonly EvtxCoverageGap[]): readonly string[] {
+  return retainedOriginals.map(coverageDisclosureKey);
+}
+
+/**
+ * The store gap keys the listed rows name, joined through the ordinals the engine echoes on each
+ * row (`inputIndices`). The join survives the engine's redacted display projection, which rewrites
+ * a row's text. A row the surface only counts names no gap, so it is not passed here, and an
+ * engine-found row has no ordinals.
+ */
+export function listedCoverageKeys(
+  inputKeys: readonly string[],
+  listedRows: readonly { inputIndices?: readonly number[] }[],
+): Set<string> {
+  const keys = new Set<string>();
+  for (const row of listedRows) {
+    for (const ordinal of row.inputIndices ?? []) {
+      const key = inputKeys[ordinal];
+      if (key !== undefined) keys.add(key);
+    }
+  }
+  return keys;
+}
+
 /**
  * Merges newly reported gaps into the ones already on screen.
  *
@@ -395,53 +435,6 @@ export function mergeCoverageGaps(
   return [...new Set([...existing, ...incoming])];
 }
 
-/**
- * The gap kinds that leave no record out of the loaded set: a source that has no events, and a
- * provider whose message text could not be resolved (its records are loaded; only the description
- * is missing). Every other kind names records that were not loaded or may not have been: a file, a
- * chunk, a record or a rendered value that was rejected, a source that could not be opened, found,
- * read or parsed, a read that stopped at a limit, and a live read the operator cancelled.
- */
-const KINDS_THAT_LOSE_NO_RECORD: ReadonlySet<EvtxCoverageGapKind> = new Set<EvtxCoverageGapKind>([
-  "empty",
-  "provider",
-]);
-
-/**
- * Whether any source's records were not (all) loaded, so a surface that reasons about what the
- * loaded events leave out (the correlation dock's "no other entries", its "time only, not linked")
- * must say the data may be incomplete. Archive members with the `inventoryOnly` outcome are
- * reported as provenance and do not enter this list. Genuine unsupported reads are typed gaps.
- * `gaps` is the merged, typed list (`mergeDiagnosisCoverageGaps`).
- * Not exported: on a list that is not the merged one it skips the manifest, legacy and live-tail gaps,
- * so every consumer goes through `unreadSourcesFrom` (or the `useUnreadSources` hook over it).
- * A gap is not evidence that an event did not occur, and the absence of one is not evidence that
- * every source was read: this says only that something is known to be missing.
- */
-function hasUnreadSources(gaps: readonly EvtxCoverageGap[]): boolean {
-  return gaps.some((gap) => !KINDS_THAT_LOSE_NO_RECORD.has(gap.kind));
-}
-
-/** The four coverage inputs the workspace keeps, merged as the diagnosis merges them. */
-interface CoverageState {
-  coverageDetails: readonly EvtxCoverageGap[];
-  manifestCoverage: readonly EventLogSourceCoverage[];
-  coverageGaps: readonly string[];
-  tailCoverageGaps: readonly EvtxCoverageGap[];
-}
-
-/** `hasUnreadSources` over the store's coverage state, structured, manifest, legacy and live-tail. */
-export function unreadSourcesFrom(state: CoverageState): boolean {
-  return hasUnreadSources(
-    mergeDiagnosisCoverageGaps(
-      state.coverageDetails,
-      state.manifestCoverage,
-      state.coverageGaps,
-      state.tailCoverageGaps,
-    ),
-  );
-}
-
 /** Remove display copies before applying any criterion-specific exclusions to typed gaps. */
 export function unmatchedReadErrors(reply: {
   errorMessages: readonly string[];
@@ -453,27 +446,6 @@ export function unmatchedReadErrors(reply: {
     unmatched.delete(formatCoverageGap(gap));
   }
   return [...unmatched];
-}
-
-export function coverageForDisplay(
-  legacyGaps: readonly string[],
-  structuredGaps: readonly EvtxCoverageGap[],
-  tailGaps: readonly EvtxCoverageGap[],
-) {
-  const tailDetails = tailGaps.filter(
-    (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
-  );
-  const tailTotals = tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort();
-  const polling = [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))];
-  const displayedSeparately = new Set([...tailTotals, ...polling].map((message) => message.trim()));
-  const gaps = [...new Set([
-    ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-    ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-    ...legacyGaps.filter((message) => !displayedSeparately.has(message.trim())),
-    ...tailDetails.map(formatCoverageGap),
-    ...structuredGaps.map(formatCoverageGap),
-  ])];
-  return { gaps, tailTotals, polling, gapCount: gaps.length + tailTotals.length };
 }
 
 /** Wording for the legacy string banner summary. */
