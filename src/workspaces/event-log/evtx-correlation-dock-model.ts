@@ -70,6 +70,7 @@ import { UNKNOWN_CORRELATION_GAPS } from "./evtx-correlation-gaps";
 import {
   isUnmatchableEvent,
   itemsByOriginId,
+  linkPartnerCounts,
   logOriginNamesRecord,
   originLookup,
   resolveOriginRecords,
@@ -293,6 +294,21 @@ function originsNaming(record: EvtxRecord, items: readonly TimelineItem[]): Set<
   return found;
 }
 
+/** IDs shared across timed and untimed event identities. A partial preview cannot rule out collisions. */
+export function unverifiedLinks(items: readonly TimelineItem[], counts: DockCounts | null): ReadonlySet<string> | null {
+  const ids = new Set<string>();
+  if (counts === null) return ids;
+  const { items: unplaced, total } = counts.unplacedList;
+  if (!counts.unplacedListComplete || total !== unplaced.length) return null;
+  if (unplaced.length === 0) return ids;
+  const timed = originLookup(items, []);
+  for (const [id, origins] of originLookup(items, unplaced)) {
+    const placed = timed.get(id);
+    if (placed !== undefined && !Array.isArray(placed) && Array.isArray(origins)) ids.add(id);
+  }
+  return ids;
+}
+
 /**
  * Why "Open in Correlation view" has no row to open. What is known of the selected event comes
  * first: it is true whether or not the links are in. Only an identified event waits for them.
@@ -506,11 +522,20 @@ export function buildDockModel(input: DockModelInput): DockModel {
   } = windowRead;
 
   // ---- its rows, from the uncapped index of the SAME session ----
-  const rows =
+  const candidateRows =
     pairedCounts !== null && originId !== null
       ? (pairedCounts.model.rowsByMember.get(originId) ?? [])
       : [];
+  const unverified = unverifiedLinks(window.items, pairedCounts);
+  const suppressLabels = unverified === null || unverified.size > 0;
+  const uncertainId = (id: string) => unverified === null || unverified.has(id);
+  const rows = suppressLabels
+    ? candidateRows.filter((candidate) =>
+        !candidate.memberIds.some(uncertainId) && !candidate.unresolvedMemberIds.some(uncertainId),
+      )
+    : candidateRows;
   const row = rows[0] ?? null;
+  const withheld = row === null && candidateRows.length > 0;
   const rowMembers =
     row === null
       ? []
@@ -567,13 +592,19 @@ export function buildDockModel(input: DockModelInput): DockModel {
   const plot = buildChainPlot({
     chain: part,
     itemsById: drawableById,
-    edgeInputComplete: pairedCounts === null ? false : pairedCounts.model.edgeInputComplete,
+    edgeInputComplete: !suppressLabels && pairedCounts !== null && pairedCounts.model.edgeInputComplete,
     narrowed,
     gaps: pairedCounts === null ? UNKNOWN_CORRELATION_GAPS : pairedCounts.gaps,
     window: { startMs: window.startMs, endMs: window.endMs },
     nearby: drawnContext,
-    linkPartners: pairedCounts === null ? undefined : pairedCounts.linkPartners,
-    selectionIdentified: identified,
+    linkPartners: pairedCounts === null || unverified === null
+      ? undefined
+      : unverified.size === 0
+        ? pairedCounts.linkPartners
+        : linkPartnerCounts(pairedCounts.model.linkedPairs.filter(
+            ({ left, right }) => !unverified.has(left) && !unverified.has(right),
+          )),
+    selectionIdentified: identified && !withheld,
     selectedMemberId: originId,
   });
 
@@ -720,7 +751,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
     ? { disabled: "loading" }
     : dockRow !== null
       ? { rowId: dockRow.id }
-      : { disabled: openDisabledReason(selected, paired) };
+      : { disabled: withheld ? "unverified" : openDisabledReason(selected, paired) };
 
   return {
     kind: "ready",
@@ -831,7 +862,7 @@ export function resolveMarkerClick(
  * only a click can settle (does exactly one loaded record match?): pass what the click found.
  */
 export function dockMarkerName(
-  model: Pick<DockReady, "facts" | "plot" | "updating">,
+  model: Pick<DockReady, "facts" | "plot" | "updating" | "open">,
   marker: PlotMarker,
   timeZoneMode: EvtxTimeZoneMode,
   selectability?: MarkerSelectability,
@@ -846,7 +877,7 @@ export function dockMarkerName(
           ? null
           : nearbyReason(facts.reason)
         : facts.strength === null
-          ? facts.role === "selected"
+          ? facts.role === "selected" && "disabled" in model.open && model.open.disabled === "notInChain"
             ? "no loaded chain"
             : null
           : isLinking(facts.strength)
