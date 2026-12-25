@@ -205,7 +205,7 @@ const useStyles = makeStyles({
   tooltip: {
     position: "absolute",
     zIndex: 10,
-    pointerEvents: "none",
+    cursor: "default",
     left: 0,
     top: 0,
     width: "max-content",
@@ -451,6 +451,17 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     click: { dragThresholdPx: DRAG_THRESHOLD_PX, select: selectDot },
     onPointerHover(event) {
       const hit = hitAt(event, view);
+      const tooltip = tooltipRef.current;
+      if (!hit && hover && tooltip) {
+        // Cross the gap toward the positioned tooltip without widening the dot's click target.
+        const plot = event.currentTarget.getBoundingClientRect();
+        const dx = event.clientX - plot.left + PLOT_INSET_PX - hover.x;
+        const dy = event.clientY - plot.top - hover.y;
+        const top = parseFloat(tooltip.style.top);
+        const edge = top < hover.y ? top + tooltip.getBoundingClientRect().height : top;
+        const gap = edge - hover.y;
+        if (dy * gap > 0 && Math.abs(dy) <= Math.abs(gap) && Math.abs(dx) <= 12) return;
+      }
       setHover((previous) =>
         previous?.lane === hit?.lane && previous?.dot === hit?.dot && previous?.more === hit?.more ? previous : hit,
       );
@@ -657,11 +668,18 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     }
   }
 
-  // The floating tooltip is for the pointer only: at the keyboard cursor it would sit over the lanes
-  // for as long as focus stays on the plot, and nothing dismisses it (Escape clears the range). The
-  // cursor cell's text is shown inline in the caption line instead, which is persistent content, and
-  // the slider's value text carries it for assistive technology.
+  // The keyboard cursor's text stays inline. Escape dismisses pointer feedback without
+  // consuming the key that cancels a brush draft or clears the applied range.
   const tip = ready && !dragging ? hover : null;
+  const tooltipVisible = tip !== null;
+  useEffect(() => {
+    if (!tooltipVisible) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setHover(null);
+    };
+    window.addEventListener("keydown", dismiss, true);
+    return () => window.removeEventListener("keydown", dismiss, true);
+  }, [tooltipVisible]);
   const tooltipRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const plot = plotRef.current;
@@ -922,6 +940,8 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
                   <div
                     aria-hidden="true"
                     data-evtx-tooltip
+                    onPointerMove={(event) => event.stopPropagation()}
+                    onPointerDown={(event) => event.stopPropagation()}
                     ref={tooltipRef}
                     className={styles.tooltip}
                     style={{ fontSize: `${Math.max(10, fontSize - 2)}px` }}

@@ -10,9 +10,7 @@
  * - The histogram and lanes both exclude archive text. Events without a usable timestamp
  *   count toward `untimed` only, so `placed + untimed` accounts for every event.
  *   Lanes are ranked by what is placed, so a lane never ranks on events it cannot show.
- * - Lanes are the top 12 keys by count and then one "Other" lane folding the rest, except that
- *   when only one key would fold it keeps its own lane: "Other (1 lane)" would hide one name for
- *   nothing.
+ * - Lanes are the top 12 keys by count followed by one "Other" lane for any remaining keys.
  * - Every lane keeps its dots in time order, which is also x order. That order is the index the
  *   hit test searches. The store hands the records over sorted by time, so the order is checked
  *   and a lane is sorted only if it is not.
@@ -187,8 +185,7 @@ export function buildSwimlanes(
   const ranked = keys
     .map((_, id) => id)
     .sort((a, b) => keyCounts[b] - keyCounts[a] || compareKeys(keys[a], keys[b], field));
-  // Thirteen keys are thirteen lanes: an Other that folds one lane names nothing it hides.
-  const namedCount = keys.length <= MAX_NAMED_LANES + 1 ? keys.length : MAX_NAMED_LANES;
+  const namedCount = Math.min(keys.length, MAX_NAMED_LANES);
   const foldedCount = keys.length - namedCount;
   const laneCount = namedCount + (foldedCount > 0 ? 1 : 0);
   const laneOfKey = new Int32Array(keys.length);
@@ -232,7 +229,7 @@ export function buildSwimlanes(
     const named = isOther ? null : keys[ranked[lane]];
     lanes.push({
       id: isOther ? OTHER_LANE_ID : (named as string),
-      label: isOther ? `Other (${formatCount(foldedCount)} lanes)` : (named as string),
+      label: isOther ? `Other (${formatCount(foldedCount)} ${foldedCount === 1 ? "lane" : "lanes"})` : (named as string),
       isOther,
       foldedLaneCount: isOther ? foldedCount : 0,
       foldedKeys: isOther
@@ -371,7 +368,7 @@ export function describeFoldedLanes(lane: SwimlaneLane, field: SwimlaneField): s
   const shown = lane.foldedKeys.join(", ");
   const rest = lane.foldedLaneCount - lane.foldedKeys.length;
   return (
-    `${formatCount(lane.foldedLaneCount)} ${noun} lanes folded into Other: ${shown}` +
+    `${formatCount(lane.foldedLaneCount)} ${noun} ${lane.foldedLaneCount === 1 ? "lane" : "lanes"} folded into Other: ${shown}` +
     (rest > 0 ? `, and ${formatCount(rest)} more` : "")
   );
 }

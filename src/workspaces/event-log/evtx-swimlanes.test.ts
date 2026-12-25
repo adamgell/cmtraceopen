@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { requireValue } from "./__fixtures__/recording-canvas";
 import { buildGroupedRows } from "./evtx-filter";
 import {
   HISTOGRAM_STACK_ORDER,
@@ -117,7 +118,7 @@ describe("lane keys", () => {
   });
   it("separates missing file fields from literal Unknown and keeps the live subscription channel", () => {
     const file = { provider: "Unknown", channel: "Unknown", sourceLabel: "System.evtx", eventId: 7 };
-    const missing = rec({ ...file, eventDescriptorMissing: true, eventChannel: null });
+    const missing = { ...rec({ ...file, eventDescriptorMissing: true, eventChannel: null }), providerMissing: true };
     const literal = rec({ ...file, eventChannel: "Unknown" });
     const live = rec({ sourceLabel: "Live", channel: "ForwardedEvents", eventChannel: null });
     const rows = [missing, literal];
@@ -134,8 +135,23 @@ describe("lane keys", () => {
     expect(laneKeyOf(rec({ ...file, sourceLabel: "Security.evtx.bak" }), "channel")).toBe("(no channel)");
     expect(laneKeyOf(rec({ ...file, sourceLabel: "Remote: host", eventChannel: null }), "channel")).toBe("Unknown");
     expect(laneKeyOf(rec({ ...file, sourceLabel: "Live" }), "channel")).toBe("Unknown");
-    // A missing event ID alone also sets eventDescriptorMissing.
-    expect(laneKeyOf(rec({ ...file, eventDescriptorMissing: true, eventIdMissing: true }), "provider")).toBe("Unknown");
+  });
+
+  it("groups missing providers together independently of a missing Event ID", () => {
+    const file = { sourceLabel: "System.evtx", provider: "Unknown", eventChannel: "System", eventDescriptorMissing: true };
+    const missingProvider = { ...rec({ ...file, eventId: 7 }), providerMissing: true };
+    const missingId = { ...file, eventId: 0, eventIdMissing: true };
+    const missingBoth = { ...rec(missingId), providerMissing: true };
+    const literal = { ...rec(missingId), providerMissing: false };
+    const rows = [missingProvider, missingBoth, literal];
+    const expected = [["(no provider)", 2], ["Unknown", 1]];
+    expect.soft(build(rows, "provider").lanes.map((lane) => [lane.label, lane.count])).toEqual(expected);
+    expect.soft(buildGroupedRows(rows, ["provider"], new Set(), "utc").flatMap((row) =>
+      row.kind === "group" ? [[row.label, row.count]] : [],
+    )).toEqual(expected);
+    expect.soft(describeDot(missingBoth, "utc", 0)).toContain("(no provider) (no event ID) · System");
+    expect(laneKeyOf(literal, "provider")).toBe("Unknown");
+    expect(describeDot(literal, "utc", 0)).toContain("Unknown (no event ID) · System");
   });
 
   it.each(["provider", "channel"] as const)("keeps literal and quoted missing %s labels distinct", (field) => {
@@ -234,14 +250,20 @@ describe("the Other lane", () => {
     expect(scene.lanes.reduce((sum, lane) => sum + lane.count, 0)).toBe(scene.placed);
   });
 
-  it("keeps thirteen keys as thirteen lanes: Other would hide one name for nothing", () => {
-    const scene = build(providers(13));
+  it("folds the thirteenth provider into Other without losing its events", () => {
+    const records = providers(13);
+    const scene = build(records);
     expect(scene.lanes).toHaveLength(13);
-    expect(scene.lanes.some((lane) => lane.isOther)).toBe(false);
-    expect(scene.lanes[12].label).toBe("provider-12");
+    expect(scene.lanes.slice(0, 12).map((lane) => lane.label)).toEqual(
+      Array.from({ length: 12 }, (_, i) => `provider-${String(i).padStart(2, "0")}`),
+    );
+    const other = scene.lanes[12];
+    expect(other).toMatchObject({ id: OTHER_LANE_ID, isOther: true, label: "Other (1 lane)", foldedLaneCount: 1, count: 88 });
+    expect(other.records).toEqual(records.filter((record) => record.provider === "provider-12"));
+    expect(scene.lanes.reduce((sum, lane) => sum + lane.count, 0)).toBe(records.length);
   });
 
-  it("folds from the fourteenth key, as 'Other (2 lanes)'", () => {
+  it("folds the thirteenth and fourteenth keys into 'Other (2 lanes)'", () => {
     const scene = build(providers(14));
     expect(scene.lanes).toHaveLength(13);
     expect(scene.lanes[12].label).toBe("Other (2 lanes)");
@@ -348,10 +370,10 @@ describe("the axis is the histogram's", () => {
 
   it("is the extent of the timed records rounded out to bucket edges, not the raw first and last", () => {
     const records = [rec({ timestampEpoch: T0 + 7 * MINUTE }), rec({ timestampEpoch: T0 + 13 * HOUR + 4 * MINUTE })];
-    const { domain } = build(records).axis;
-    expect(domain!.startMs).toBeLessThanOrEqual(T0 + 7 * MINUTE);
-    expect(domain!.endMs).toBeGreaterThan(T0 + 13 * HOUR + 4 * MINUTE);
-    expect(domain!.startMs % MINUTE).toBe(0);
+    const domain = requireValue(build(records).axis.domain, "chart domain");
+    expect(domain.startMs).toBeLessThanOrEqual(T0 + 7 * MINUTE);
+    expect(domain.endMs).toBeGreaterThan(T0 + 13 * HOUR + 4 * MINUTE);
+    expect(domain.startMs % MINUTE).toBe(0);
     expect(domain).not.toEqual({ startMs: T0 + 7 * MINUTE, endMs: T0 + 13 * HOUR + 4 * MINUTE });
   });
 
@@ -388,7 +410,7 @@ describe("the axis is the histogram's", () => {
     const scene = build(spread());
     const { axis } = scene;
     const range = { startMs: axis.edges[10], endMs: axis.edges[11] };
-    const onPlot = rangeOnPlot(axis, range)!;
+    const onPlot = requireValue(rangeOnPlot(axis, range), "range on plot");
     const inside = scene.lanes.flatMap((lane) =>
       Array.from(lane.epochs, (epoch, dot) => ({ epoch, fraction: lane.fractions[dot] })).filter(
         (dotInfo) => dotInfo.epoch >= range.startMs && dotInfo.epoch < range.endMs,
@@ -490,9 +512,9 @@ describe("a lane in one cell", () => {
   });
 
   it("selects the most severe event, and the earliest of those", () => {
-    expect(topEventInCell(lane(), T0, T0 + 10 * MINUTE)!.eventId).toBe(12);
-    expect(topEventInCell(lane(), T0, T0 + 3 * MINUTE)!.level).toBe("Error");
-    expect(topEventInCell(lane(), T0, T0 + 3 * MINUTE)!.eventId).toBe(10);
+    expect(requireValue(topEventInCell(lane(), T0, T0 + 10 * MINUTE), "top event in cell").eventId).toBe(12);
+    expect(requireValue(topEventInCell(lane(), T0, T0 + 3 * MINUTE), "top event in cell").level).toBe("Error");
+    expect(requireValue(topEventInCell(lane(), T0, T0 + 3 * MINUTE), "top event in cell").eventId).toBe(10);
   });
 
   it("selects nothing in an empty cell", () => {
@@ -572,9 +594,9 @@ describe("the words", () => {
 
   it("name the field, the charted span and its zone in the figure's name", () => {
     const scene = build(many("a", 30));
-    const { domain } = scene.axis;
+    const domain = requireValue(scene.axis.domain, "chart domain");
     expect(describeSwimlaneFigure(scene, "utc")).toBe(
-      `Events by provider over ${formatTimeRange(domain!.startMs, domain!.endMs, "utc", false)} ` +
+      `Events by provider over ${formatTimeRange(domain.startMs, domain.endMs, "utc", false)} ` +
         "(UTC), one lane per provider",
     );
     expect(describeSwimlaneFigure(build(many("a", 3), "eventId"), "utc")).toContain("Events by event ID over");

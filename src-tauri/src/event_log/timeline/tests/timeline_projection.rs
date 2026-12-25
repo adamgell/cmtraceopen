@@ -2,6 +2,51 @@ use super::*;
 use cmtraceopen_parser::unified_timeline::origin_id;
 
 #[test]
+fn provider_missing_survives_an_absent_event_id() {
+    use super::super::super::{
+        comparison_projection::{ComparisonProjection, QueryBatch},
+        event_node::parse_event_xml,
+        export::redact_record,
+        rendered::parse_xml_to_record,
+    };
+    use cmtraceopen_parser::eventmap::MapRegistry;
+    use serde_json::to_value;
+
+    let projection = ComparisonProjection::default();
+    for (provider, missing) in [
+        ("<Provider Name='Unknown'/>", false),
+        ("<Provider EventSourceName='Unknown'/>", false),
+        ("", true),
+    ] {
+        let xml = format!("<Event><System>{provider}<Channel>System</Channel></System></Event>");
+        let mut record = parse_xml_to_record(&xml, "System", &MapRegistry::new(), None).unwrap();
+        assert_eq!(record.provider, "Unknown");
+        assert!(record.event_descriptor_missing && record.event_id_missing);
+        record.raw_xml.clear();
+        let record: EvtxRecord = serde_json::from_value(to_value(record).unwrap()).unwrap();
+        let mut batch = QueryBatch::default();
+        batch.push_event(
+            Some(&projection),
+            &parse_event_xml(&xml).unwrap(),
+            "System",
+            |_, _| panic!("count-only query resolved a message"),
+            |_, _, _| panic!("count-only query built a record"),
+        );
+        let flags = [
+            to_value(&record).unwrap(),
+            to_value(redact_record(&record)).unwrap(),
+            to_value(projection.record(&record)).unwrap(),
+            to_value(&batch.counts[0]).unwrap(),
+        ]
+        .map(|wire| {
+            assert_eq!(wire["eventIdMissing"], true);
+            wire["providerMissing"].as_bool().unwrap_or(false)
+        });
+        assert_eq!(flags, [missing; 4], "{xml}");
+    }
+}
+
+#[test]
 fn event_id_missing_survives_record_serialization() {
     use super::super::super::rendered::parse_xml_to_record;
     use cmtraceopen_parser::eventmap::MapRegistry;

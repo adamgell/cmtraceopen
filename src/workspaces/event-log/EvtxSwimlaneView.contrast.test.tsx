@@ -11,6 +11,7 @@ import { useUiStore } from "../../stores/ui-store";
 import {
   installRecordingCanvas,
   markCalls,
+  requireValue,
   type MarkSummary,
   type RecordingCanvases,
 } from "./__fixtures__/recording-canvas";
@@ -100,7 +101,7 @@ afterEach(() => {
 
 const themes = getAllThemes();
 type ThemeId = (typeof themes)[number]["id"];
-const themeOf = (themeId: string) => themes.find((candidate) => candidate.id === themeId)!;
+const themeOf = (themeId: string) => requireValue(themes.find((candidate) => candidate.id === themeId), "theme");
 
 /** `rgb(r, g, b)` or `#rrggbb` as `#rrggbb`. */
 function toHex(color: string): string {
@@ -144,12 +145,12 @@ interface PaintModel {
 function paintModel(container: HTMLElement, themeId: string): PaintModel {
   const surface = resolved("var(--colorNeutralBackground1)", themeId);
   const layers = [...container.querySelectorAll<HTMLElement>("[data-evtx-layer]")];
-  const washLayer = layers.find((layer) => layer.dataset.evtxLayer === "wash")!;
+  const washLayer = requireValue(layers.find((layer) => layer.dataset.evtxLayer === "wash"), "layer name");
   const opacity = Number(washLayer.style.opacity);
   const fill = resolved(washLayer.style.backgroundColor, themeId);
   const wash = compositeOver(surface, fill, opacity);
-  const canvas = container.querySelector<HTMLCanvasElement>('canvas[data-evtx-layer="marks"]')!;
-  const calls = markCalls(canvases.contextOf(canvas)!);
+  const canvas = requireValue(container.querySelector<HTMLCanvasElement>('canvas[data-evtx-layer="marks"]'), "marks canvas");
+  const calls = markCalls(requireValue(canvases.contextOf(canvas), "recording context"));
   const marks: PaintModel["marks"] = {};
   const knockouts: EvtxLevel[] = [];
   calls.forEach((call, index) => {
@@ -169,11 +170,11 @@ function paintModel(container: HTMLElement, themeId: string): PaintModel {
   const edges = layers
     .filter((layer) => layer.dataset.evtxLayer === "edge")
     .map((layer) => {
-      const color = resolved(/var\([^)]*\)/.exec(layer.style.borderLeft)![0], themeId);
+      const color = resolved(requireValue(/var\([^)]*\)/.exec(layer.style.borderLeft), "CSS variable")[0], themeId);
       return { onSurface: contrastRatio(color, surface), onWash: contrastRatio(color, wash) };
     });
   return {
-    order: layers.map((layer) => layer.dataset.evtxLayer!),
+    order: layers.map((layer) => requireValue(layer.dataset.evtxLayer, "layer name")),
     opacity,
     surface,
     wash,
@@ -228,10 +229,10 @@ describe("the brushed range keeps every dot at 3:1 (issue #845, Adam's criterion
       const model = paintModel(container, themeId);
       const visual = buildEvtxVisualTokens(themeOf(themeId));
       for (const level of LEVELS) {
-        expect(model.marks[level]!.color, `${themeId} ${level}`).toBe(
+        expect(requireValue(model.marks[level], "recorded mark").color, `${themeId} ${level}`).toBe(
           toHex(resolveToken(visual.levels[level].dotColor, themeOf(themeId))),
         );
-        expect(model.marks[level]!.color).toBe(toHex(swimlaneColors(themeOf(themeId)).dots[level]));
+        expect(requireValue(model.marks[level], "recorded mark").color).toBe(toHex(swimlaneColors(themeOf(themeId)).dots[level]));
       }
     },
   );
@@ -293,9 +294,9 @@ describe("the brushed range keeps every dot at 3:1 (issue #845, Adam's criterion
       cleanup();
       const { container } = renderBrushed(theme.id);
       const { marks } = paintModel(container, theme.id);
-      expect(marks.Information!.alpha, theme.id).toBe(0.55);
+      expect(requireValue(marks.Information, "recorded mark").alpha, theme.id).toBe(0.55);
       for (const level of LEVELS.filter((candidate) => candidate !== "Information")) {
-        expect(marks[level]!.alpha, `${theme.id} ${level}`).toBe(1);
+        expect(requireValue(marks[level], "recorded mark").alpha, `${theme.id} ${level}`).toBe(1);
       }
     }
   });
@@ -344,7 +345,7 @@ describe("the brushed range keeps every dot at 3:1 (issue #845, Adam's criterion
       const colorOf = (which: string, property: "outline" | "border") => {
         const layer = container.querySelector<HTMLElement>(`[data-evtx-layer="${which}"]`);
         expect(layer, `${theme.id} ${which}`).not.toBeNull();
-        return resolved(/var\([^)]*\)/.exec(layer!.style[property])![0], theme.id);
+        return resolved(requireValue(/var\([^)]*\)/.exec(requireValue(layer, "canvas layer").style[property]), "CSS variable")[0], theme.id);
       };
       const colors = [
         colorOf("cursor", "outline"),
@@ -361,8 +362,8 @@ describe("the brushed range keeps every dot at 3:1 (issue #845, Adam's criterion
 
   it("paints the wash behind the canvas in the document, not by a z-index that could be changed alone", () => {
     const { container } = renderBrushed("light");
-    const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
-    const marks = container.querySelector<HTMLElement>('[data-evtx-layer="marks"]')!;
+    const wash = requireValue(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'), "wash layer");
+    const marks = requireValue(container.querySelector<HTMLElement>('[data-evtx-layer="marks"]'), "marks canvas");
     expect(wash.compareDocumentPosition(marks) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(wash.style.zIndex).toBe("");
     expect(marks.style.zIndex).toBe("");
@@ -370,7 +371,7 @@ describe("the brushed range keeps every dot at 3:1 (issue #845, Adam's criterion
 
   it("names the brush colours by token: the wash, and the borders on colorNeutralStrokeAccessible", () => {
     const { container } = renderBrushed("light");
-    const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
+    const wash = requireValue(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'), "wash layer");
     expect(wash.style.backgroundColor).toBe("var(--colorNeutralBackground1Selected)");
     for (const edge of container.querySelectorAll<HTMLElement>('[data-evtx-layer="edge"]')) {
       expect(edge.style.borderLeft).toContain("var(--colorNeutralStrokeAccessible)");
@@ -381,9 +382,9 @@ describe("the brushed range keeps every dot at 3:1 (issue #845, Adam's criterion
     for (const theme of themes) {
       cleanup();
       const { container } = renderBrushed(theme.id);
-      const canvas = container.querySelector<HTMLCanvasElement>('canvas[data-evtx-layer="marks"]')!;
-      const lines = canvases
-        .contextOf(canvas)!
+      const canvas = requireValue(container.querySelector<HTMLCanvasElement>('canvas[data-evtx-layer="marks"]'), "marks canvas");
+      const lines = requireValue(canvases
+        .contextOf(canvas), "recording context")
         .calls.filter((call) => call.path.every((item) => item.kind === "move" || item.kind === "line"))
         .map((call) => call.strokeStyle);
       expect(lines, theme.id).toEqual([

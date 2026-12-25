@@ -7,7 +7,7 @@ function eventParts(record: EvtxRecord) {
     record.channel,
     record.timestamp,
     record.timestampEpoch,
-    record.provider,
+    record.providerMissing ? null : record.provider,
     record.eventChannel,
     record.computerMissing ?? false,
     record.eventDescriptorMissing ?? false,

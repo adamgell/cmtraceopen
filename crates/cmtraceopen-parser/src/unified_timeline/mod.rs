@@ -187,6 +187,8 @@ pub enum TimelineOrigin {
         compacted_identities: CompactedIdentities,
         /// Event ID, which identifies the event only in combination with the provider.
         event_id: u32,
+        /// True when System/EventID was absent or unreadable. An omitted flag defaults to
+        /// false, so a supplied event ID of zero remains a genuine ID.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         event_id_missing: bool,
         record_id: u64,

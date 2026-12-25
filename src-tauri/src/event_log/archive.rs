@@ -856,6 +856,7 @@ fn text_entry_to_record(entry: LogEntry, source_label: &str) -> EvtxRecord {
         timestamp: entry.timestamp_display.unwrap_or_default(),
         timestamp_epoch: entry.timestamp,
         provider,
+        provider_missing: false,
         channel,
         event_channel: None,
         computer_missing: false,

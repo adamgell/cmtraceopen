@@ -7,6 +7,8 @@ export interface EvtxRecord {
   /** Null when the source cannot establish an absolute instant. Zero is a valid instant. */
   timestampEpoch: number | null;
   provider: string;
+  /** True when System/Provider supplied no name and the parser substituted a display label. */
+  providerMissing?: boolean;
   /**
    * The log the record was read from: the queried channel, or for an `.evtx` file the event's own
    * channel. For a collector log such as ForwardedEvents this is the collector.

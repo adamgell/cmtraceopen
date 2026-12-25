@@ -671,6 +671,7 @@ mod tests {
             channel: "Application".to_string(),
             event_channel: None,
             computer_missing: false,
+            provider_missing: false,
             event_descriptor_missing: false,
             event_id: 100,
             event_id_missing: false,

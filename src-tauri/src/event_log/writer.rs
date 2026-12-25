@@ -946,6 +946,7 @@ fn record(message: &str) -> EvtxRecord {
         channel: "Application".into(),
         event_channel: None,
         computer_missing: false,
+        provider_missing: false,
         event_descriptor_missing: false,
         event_id: 326,
         event_id_missing: false,

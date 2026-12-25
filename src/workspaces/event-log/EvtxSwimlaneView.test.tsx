@@ -11,6 +11,7 @@ import {
   installRecordingCanvas,
   lineCalls,
   markCalls,
+  requireValue,
   type RecordingCanvases,
   type RecordingContext,
 } from "./__fixtures__/recording-canvas";
@@ -127,8 +128,8 @@ afterEach(() => {
 
 const last = <T,>(items: readonly T[]): T => items[items.length - 1];
 const markLayer = (container: HTMLElement) =>
-  container.querySelector<HTMLCanvasElement>('canvas[data-evtx-layer="marks"]')!;
-const contextOf = (container: HTMLElement): RecordingContext => canvases.contextOf(markLayer(container))!;
+  requireValue(container.querySelector<HTMLCanvasElement>('canvas[data-evtx-layer="marks"]'), "marks canvas");
+const contextOf = (container: HTMLElement): RecordingContext => requireValue(canvases.contextOf(markLayer(container)), "recording context");
 /** Fills of the marks that are drawn (not the knockouts that clear), in paint order. */
 const drawn = (context: RecordingContext) => markCalls(context).filter((call) => call.composite === "source-over");
 
@@ -149,7 +150,7 @@ describe("EvtxSwimlaneView", () => {
     expect(SWIMLANE_HELP_TEXT).toBe(
       "each dot is one event · larger = more severe · drag to select a time range",
     );
-    expect(document.querySelector("[data-evtx-swimlane-help]")!.textContent).toBe(SWIMLANE_HELP_TEXT);
+    expect(requireValue(document.querySelector("[data-evtx-swimlane-help]"), "swimlane help").textContent).toBe(SWIMLANE_HELP_TEXT);
     expect(SWIMLANE_HELP_TEXT).not.toMatch(/zoom/i);
   });
 
@@ -157,7 +158,7 @@ describe("EvtxSwimlaneView", () => {
     const { container } = render(<EvtxSwimlaneView records={sample()} loading={false} />);
     const lanes = [...container.querySelectorAll<HTMLElement>("[data-evtx-lane]")];
     expect(lanes.map((lane) => lane.children[0].textContent)).toEqual(["A", "B"]);
-    expect(lanes.map((lane) => lane.querySelector("[data-evtx-lane-count]")!.textContent)).toEqual([
+    expect(lanes.map((lane) => requireValue(lane.querySelector("[data-evtx-lane-count]"), "lane count").textContent)).toEqual([
       "5 events",
       "2 events",
     ]);
@@ -166,7 +167,7 @@ describe("EvtxSwimlaneView", () => {
 
   it("is 36 px a lane and a 172 px label with 8 px of padding at the default size", () => {
     const { container } = render(<EvtxSwimlaneView records={sample()} loading={false} />);
-    const lane = container.querySelector<HTMLElement>("[data-evtx-lane]")!;
+    const lane = requireValue(container.querySelector<HTMLElement>("[data-evtx-lane]"), "lane");
     expect(lane.style.height).toBe("36px");
     expect(LABEL_WIDTH_PX).toBe(172 + 8);
     expect(laneHeightFor(13)).toBe(36);
@@ -175,7 +176,7 @@ describe("EvtxSwimlaneView", () => {
   it("makes the lane taller with the list font size, so its two label lines are not clipped", () => {
     useUiStore.setState({ logListFontSize: 20 });
     const { container } = render(<EvtxSwimlaneView records={sample()} loading={false} />);
-    const lane = container.querySelector<HTMLElement>("[data-evtx-lane]")!;
+    const lane = requireValue(container.querySelector<HTMLElement>("[data-evtx-lane]"), "lane");
     expect(lane.style.height).toBe(`${laneHeightFor(20)}px`);
     expect(laneHeightFor(20)).toBeGreaterThan(36);
     const [name, count] = [...lane.children] as HTMLElement[];
@@ -285,16 +286,25 @@ describe("EvtxSwimlaneView", () => {
       expect(other.children[0].textContent).toBe("Other (8 lanes)");
       expect(other.title).toContain("8 provider lanes folded into Other");
       expect(other.title).toContain("provider-12");
-      const row = within(screen.getByRole("table")).getAllByRole("row").pop()!;
+      const row = requireValue(within(screen.getByRole("table")).getAllByRole("row").pop(), "table row");
       expect(within(row).getByRole("rowheader").textContent).toContain("Other (8 lanes)");
       expect(within(row).getByRole("rowheader").textContent).toContain("provider-12");
     });
 
-    it("keeps thirteen providers as thirteen lanes", () => {
+    it("names the single folded provider in the Other lane title and table", () => {
       const { container } = render(<EvtxSwimlaneView records={providers(13)} loading={false} />);
       const lanes = [...container.querySelectorAll<HTMLElement>("[data-evtx-lane]")];
       expect(lanes).toHaveLength(13);
-      expect(lanes.some((lane) => lane.children[0].textContent!.startsWith("Other"))).toBe(false);
+      const other = lanes[12];
+      expect(other.children[0].textContent).toBe("Other (1 lane)");
+      expect(other.title).toContain("1 provider lane folded into Other");
+      expect(other.title).toContain("provider-12");
+      expect(other.querySelector("[data-evtx-lane-count]")).toHaveTextContent("88 events");
+      const row = requireValue(within(screen.getByRole("table")).getAllByRole("row").pop(), "table row");
+      expect(within(row).getByRole("rowheader")).toHaveTextContent("Other (1 lane)");
+      expect(within(row).getByRole("rowheader")).toHaveTextContent("1 provider lane folded into Other");
+      expect(within(row).getByRole("rowheader")).toHaveTextContent("provider-12");
+      expect(within(row).getAllByRole("cell").map((cell) => Number(cell.textContent))).toEqual([0, 0, 0, 88, 0, 88]);
     });
   });
 
@@ -308,7 +318,7 @@ describe("EvtxSwimlaneView", () => {
     );
     items.forEach((item, index) => {
       const level = HISTOGRAM_STACK_ORDER[HISTOGRAM_STACK_ORDER.length - 1 - index];
-      const swatch = item.querySelector<HTMLElement>("span")!;
+      const swatch = requireValue(item.querySelector<HTMLElement>("span"), "legend swatch");
       expect(item.dataset.evtxLegendLevel).toBe(level);
       expect(swatch.dataset.evtxLegendShape).toBe(DOT_MARKS[level].shape);
       expect(swatch.style.width).toBe(`${DOT_MARKS[level].size}px`);
@@ -316,7 +326,7 @@ describe("EvtxSwimlaneView", () => {
       expect(Number(swatch.style.opacity)).toBe(DOT_MARKS[level].opacity);
     });
     // Sizes 10, 9, 7 and 5 are the spec's; Verbose is the fifth entry.
-    expect(items.slice(0, 4).map((item) => item.querySelector<HTMLElement>("span")!.style.width)).toEqual([
+    expect(items.slice(0, 4).map((item) => requireValue(item.querySelector<HTMLElement>("span"), "legend swatch").style.width)).toEqual([
       "10px",
       "9px",
       "7px",
@@ -354,7 +364,7 @@ describe("EvtxSwimlaneView", () => {
     ticks.forEach((tick, index) => {
       expect(parseFloat(tick.style.left)).toBeCloseTo(expected[index].fraction * 100, 4);
     });
-    expect(container.querySelector("[data-evtx-zone]")!.textContent).toBe(timeZoneLabel("utc", histogram.domain!.startMs));
+    expect(requireValue(container.querySelector("[data-evtx-zone]"), "time zone").textContent).toBe(timeZoneLabel("utc", requireValue(histogram.domain, "chart domain").startMs));
   });
 
   it("carries every lane's counts by level in a table a screen reader can reach", () => {
@@ -374,7 +384,7 @@ describe("EvtxSwimlaneView", () => {
         lane.levelCounts.Information, lane.levelCounts.Verbose, lane.count,
       ]);
     });
-    const total = rows.reduce((sum, row) => sum + Number(within(row).getAllByRole("cell").pop()!.textContent), 0);
+    const total = rows.reduce((sum, row) => sum + Number(requireValue(within(row).getAllByRole("cell").pop(), "table cell").textContent), 0);
     expect(total).toBe(scene.placed);
   });
 
@@ -395,7 +405,7 @@ describe("EvtxSwimlaneView", () => {
 
     it("paints each level in its resolved colour, severity on top, and the lane baselines", () => {
       const { container } = render(<EvtxSwimlaneView records={sample()} loading={false} />);
-      const colors = swimlaneColors(getAllThemes().find((theme) => theme.id === "light")!);
+      const colors = swimlaneColors(requireValue(getAllThemes().find((theme) => theme.id === "light"), "theme"));
       const context = contextOf(container);
       expect(drawn(context).map((call) => call.color)).toEqual(
         ["Verbose", "Information", "Warning", "Error", "Critical"].map((level) => colors.dots[level as EvtxLevel]),
@@ -407,7 +417,7 @@ describe("EvtxSwimlaneView", () => {
       const { container } = render(<EvtxSwimlaneView records={sample()} loading={false} />);
       const context = contextOf(container);
       expect(context.clears).toHaveLength(1);
-      fireEvent.pointerMove(markLayer(container).parentElement!, { clientX: LEFT + 50, clientY: 10 });
+      fireEvent.pointerMove(requireValue(markLayer(container).parentElement, "canvas parent"), { clientX: LEFT + 50, clientY: 10 });
       expect(context.clears).toHaveLength(1);
     });
 
@@ -486,7 +496,7 @@ describe("EvtxSwimlaneView", () => {
         const context = contextOf(container);
         context.reset();
         act(() => useUiStore.setState({ themeId }));
-        const theme = themes.find((candidate) => candidate.id === themeId)!;
+        const theme = requireValue(themes.find((candidate) => candidate.id === themeId), "theme");
         const colors = swimlaneColors(theme);
         // The same canvas node, so nothing remounted; painted exactly once more, in the new colours.
         expect(markLayer(container)).toBe(canvas);
@@ -511,8 +521,8 @@ describe("EvtxSwimlaneView", () => {
     it("moves the wash to the new theme's solved opacity", () => {
       seed({ timeRange: { startMs: T0, endMs: T0 + HOUR } });
       const { container } = render(<EvtxSwimlaneView records={sample()} loading={false} />);
-      const wash = () => container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
-      const opacity = (id: string) => solveBrushOpacity(brushPaletteFor(themes.find((theme) => theme.id === id)!));
+      const wash = () => requireValue(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'), "wash layer");
+      const opacity = (id: string) => solveBrushOpacity(brushPaletteFor(requireValue(themes.find((theme) => theme.id === id), "theme")));
       expect(Number(wash().style.opacity)).toBe(opacity("light"));
       act(() => useUiStore.setState({ themeId: "high-contrast" }));
       expect(Number(wash().style.opacity)).toBe(opacity("high-contrast"));
@@ -526,7 +536,7 @@ describe("EvtxSwimlaneView", () => {
       const { container } = render(<EvtxSwimlaneView records={sample()} loading={false} />);
       const layers = [...container.querySelectorAll<HTMLElement>("[data-evtx-layer]")].map((layer) => layer.dataset.evtxLayer);
       expect(layers).toEqual(["wash", "marks", "edge", "edge"]);
-      const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
+      const wash = requireValue(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'), "wash layer");
       expect(wash.style.zIndex).toBe("");
       expect(markLayer(container).style.zIndex).toBe("");
     });
@@ -543,7 +553,7 @@ describe("EvtxSwimlaneView", () => {
       const histogram = buildHistogram(records, "utc");
       seed({ timeRange: { startMs: histogram.edges[10], endMs: histogram.edges[20] } });
       const { container } = render(<EvtxSwimlaneView records={records} loading={false} />);
-      const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
+      const wash = requireValue(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'), "wash layer");
       const count = histogram.buckets.length;
       expect(parseFloat(wash.style.left)).toBeCloseTo((10 / count) * 100, 4);
       expect(parseFloat(wash.style.right)).toBeCloseTo(((count - 20) / count) * 100, 4);
@@ -561,12 +571,12 @@ describe("EvtxSwimlaneView", () => {
       const { container } = render(<EvtxSwimlaneView records={sample()} loading={false} />);
       const forced = (element: HTMLElement, property: string): string[] => rulesIn(element, property, true);
       const base = (element: HTMLElement, property: string): string[] => rulesIn(element, property, false);
-      const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
+      const wash = requireValue(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'), "wash layer");
       expect(forced(wash, "display")).toEqual(["none"]);
       expect(base(wash, "display")).toEqual([]);
       const swatches = within(screen.getByRole("list", { name: "Levels" }))
         .getAllByRole("listitem")
-        .map((item) => item.querySelector<HTMLElement>("span")!);
+        .map((item) => requireValue(item.querySelector<HTMLElement>("span"), "legend swatch"));
       expect(swatches).toHaveLength(5);
       for (const swatch of swatches) {
         expect(forced(swatch, "outline-color")).toEqual(["canvastext"]);
@@ -735,11 +745,11 @@ describe("EvtxSwimlaneView", () => {
       const records = [...sample(), rec({ timestampEpoch: null }), rec({ timestampEpoch: Number.NaN })];
       const { container } = render(<EvtxSwimlaneView records={records} loading={false} />);
       expect(screen.getByText(describeUntimed(2))).toBeInTheDocument();
-      const last = within(screen.getByRole("table")).getAllByRole("row").pop()!;
+      const last = requireValue(within(screen.getByRole("table")).getAllByRole("row").pop(), "table row");
       expect(within(last).getByRole("rowheader").textContent).toBe("Not charted: no timestamp");
-      expect(within(last).getAllByRole("cell").pop()!.textContent).toBe("2");
+      expect(requireValue(within(last).getAllByRole("cell").pop(), "table cell").textContent).toBe("2");
       // The lane counts are the placed events, so lanes plus untimed are the records given.
-      const laneTotals = [...container.querySelectorAll("[data-evtx-lane-count]")].map((count) => parseInt(count.textContent!));
+      const laneTotals = [...container.querySelectorAll("[data-evtx-lane-count]")].map((count) => parseInt(requireValue(count.textContent, "lane count text")));
       expect(laneTotals.reduce((a, b) => a + b, 0) + 2).toBe(records.length);
     });
 

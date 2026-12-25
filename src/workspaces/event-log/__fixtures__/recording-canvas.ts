@@ -9,6 +9,11 @@
 import { vi } from "vitest";
 import type { Paint2D } from "../evtx-swimlane-canvas";
 
+export function requireValue<T>(value: T, label: string): NonNullable<T> {
+  if (value === null || value === undefined) throw new Error(`Missing ${label}`);
+  return value;
+}
+
 export type PathItem =
   | { kind: "move"; x: number; y: number }
   | { kind: "line"; x: number; y: number }

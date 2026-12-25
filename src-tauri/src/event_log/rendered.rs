@@ -102,7 +102,8 @@ pub fn record_from_parts(
     maps: &MapRegistry,
     rendered_message: Option<&str>,
 ) -> EvtxRecord {
-    let event_descriptor_missing = system.provider.is_none() || system.event_id.is_none();
+    let provider_missing = system.provider.is_none();
+    let event_descriptor_missing = provider_missing || system.event_id.is_none();
     let RecordHeader {
         provider,
         event_id,
@@ -168,6 +169,7 @@ pub fn record_from_parts(
         timestamp,
         timestamp_epoch,
         provider,
+        provider_missing,
         // The queried channel names the record. The caller knows which channel it asked for, and a
         // forwarded event names the channel it came from rather than the one holding it.
         channel: channel.to_string(),

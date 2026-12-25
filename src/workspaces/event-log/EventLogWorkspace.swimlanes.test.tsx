@@ -31,7 +31,7 @@ vi.mock("./UnifiedTimelineView", () => ({
 }));
 
 import { useLogStore } from "../../stores/log-store";
-import { installRecordingCanvas, type RecordingCanvases } from "./__fixtures__/recording-canvas";
+import { installRecordingCanvas, requireValue, type RecordingCanvases } from "./__fixtures__/recording-canvas";
 import { EventLogWorkspace } from "./EventLogWorkspace";
 import workspaceSource from "./EventLogWorkspace.tsx?raw";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
@@ -125,7 +125,7 @@ const showTimeline = async () => {
   return screen.findByRole("figure", { name: /^Events by / });
 };
 const lanesSlider = () => screen.getByRole("slider", { name: "Time range, by lane" });
-const histogramRegion = () => document.querySelector<HTMLElement>('[data-evtx-region="histogram"]')!;
+const histogramRegion = () => requireValue(document.querySelector<HTMLElement>('[data-evtx-region="histogram"]'), "histogram region");
 const lanesRegion = () => document.querySelector<HTMLElement>('[data-evtx-region="swimlanes"]');
 const storeRange = () => useEvtxStore.getState().timeRange;
 const readout = () => document.querySelector("[data-evtx-filter-count]")?.textContent ?? null;
@@ -150,7 +150,7 @@ describe("the Timeline view in the workspace", () => {
     // (The hidden correlation dock keeps its own placeholder until Phase 11; the view has none.)
     expect(within(panel).queryByText(/Not implemented in this phase/)).toBeNull();
     // The histogram stays above the body on every view, so both charts share the screen.
-    const main = document.querySelector('[data-evtx-region="main"]')!;
+    const main = requireValue(document.querySelector('[data-evtx-region="main"]'), "main region");
     expect(histogramRegion().compareDocumentPosition(main) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(histogramRegion()).getByRole("slider", { name: "Time range" })).toBeInTheDocument();
     expect(within(figure).getByRole("slider", { name: "Time range, by lane" })).toBeInTheDocument();
@@ -202,7 +202,7 @@ describe("the Timeline view in the workspace", () => {
     const histogramTicks = [...histogramRegion().querySelectorAll<HTMLElement>("[data-evtx-tick]")].map((tick) => tick.textContent);
     expect(tickLabels()).toEqual(histogramTicks);
     const labelsBefore = laneLabels();
-    const countsBefore = [...lanesRegion()!.querySelectorAll("[data-evtx-lane-count]")].map((count) => count.textContent);
+    const countsBefore = [...requireValue(lanesRegion(), "swimlanes region").querySelectorAll("[data-evtx-lane-count]")].map((count) => count.textContent);
 
     act(() => {
       useEvtxStore.setState({ timeRange: { startMs: histogram.edges[2], endMs: histogram.edges[4] } });
@@ -211,10 +211,10 @@ describe("the Timeline view in the workspace", () => {
     expect(readout()).not.toBe("Showing 12 of 12");
     expect(tickLabels()).toEqual(histogramTicks);
     expect(laneLabels()).toEqual(labelsBefore);
-    expect([...lanesRegion()!.querySelectorAll("[data-evtx-lane-count]")].map((count) => count.textContent)).toEqual(
+    expect([...requireValue(lanesRegion(), "swimlanes region").querySelectorAll("[data-evtx-lane-count]")].map((count) => count.textContent)).toEqual(
       countsBefore,
     );
-    expect(lanesRegion()!.querySelector('[data-evtx-layer="wash"]')).not.toBeNull();
+    expect(requireValue(lanesRegion(), "swimlanes region").querySelector('[data-evtx-layer="wash"]')).not.toBeNull();
   });
 
   it("brushes with the pointer on the lanes: the chip appears, the count narrows, the lanes keep every dot", async () => {
@@ -242,15 +242,15 @@ describe("the Timeline view in the workspace", () => {
     expect(readout()).toMatch(/^Showing \d+ of 12$/);
     expect(readout()).not.toBe("Showing 12 of 12");
     await flushThrottle();
-    const total = [...lanesRegion()!.querySelectorAll("[data-evtx-lane-count]")]
-      .map((count) => parseInt(count.textContent!))
+    const total = [...requireValue(lanesRegion(), "swimlanes region").querySelectorAll("[data-evtx-lane-count]")]
+      .map((count) => parseInt(requireValue(count.textContent, "lane count text")))
       .reduce((a, b) => a + b, 0);
     expect(total).toBe(12);
     // Both figures draw the same wash for the same range.
-    const washOf = (root: Element) => root.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
-    expect(washOf(lanesRegion()!).style.left).toBe(washOf(histogramRegion()).style.left);
-    expect(washOf(lanesRegion()!).style.right).toBe(washOf(histogramRegion()).style.right);
-    expect(washOf(lanesRegion()!).style.opacity).toBe(washOf(histogramRegion()).style.opacity);
+    const washOf = (root: Element) => requireValue(root.querySelector<HTMLElement>('[data-evtx-layer="wash"]'), "wash layer");
+    expect(washOf(requireValue(lanesRegion(), "swimlanes region")).style.left).toBe(washOf(histogramRegion()).style.left);
+    expect(washOf(requireValue(lanesRegion(), "swimlanes region")).style.right).toBe(washOf(histogramRegion()).style.right);
+    expect(washOf(requireValue(lanesRegion(), "swimlanes region")).style.opacity).toBe(washOf(histogramRegion()).style.opacity);
   });
 
   it("takes Escape twice from the lanes: the pending selection first, the applied range second", async () => {
@@ -271,7 +271,7 @@ describe("the Timeline view in the workspace", () => {
     expect(storeRange()).toEqual(range);
     fireEvent.keyDown(slider, { key: "Escape" });
     expect(storeRange()).toBeNull();
-    expect(lanesRegion()!.querySelector('[data-evtx-layer="wash"]')).toBeNull();
+    expect(requireValue(lanesRegion(), "swimlanes region").querySelector('[data-evtx-layer="wash"]')).toBeNull();
   });
 
   it("preserves the range when Escape cancels a pending pointer press", async () => {
@@ -338,7 +338,7 @@ describe("the Timeline view in the workspace", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /^Remove Time: brushed/ }));
     expect(storeRange()).toBeNull();
-    expect(lanesRegion()!.querySelector('[data-evtx-layer="wash"]')).toBeNull();
+    expect(requireValue(lanesRegion(), "swimlanes region").querySelector('[data-evtx-layer="wash"]')).toBeNull();
   });
 
   it("refreshes the tooltip when a replacement record occupies the same dot", async () => {
@@ -351,12 +351,12 @@ describe("the Timeline view in the workspace", () => {
       clientX: LEFT + lane.fractions[0] * PLOT_W, clientY: LANE / 2, buttons: 0, pointerId: 1,
     });
     hover();
-    expect(lanesRegion()!.querySelector("[data-evtx-tooltip]")).toHaveTextContent("Alpha 42");
+    expect(requireValue(lanesRegion(), "swimlanes region").querySelector("[data-evtx-tooltip]")).toHaveTextContent("Alpha 42");
     act(() => useEvtxStore.setState({ records: [record(0, T0, "Beta")] }));
     await flushThrottle();
     expect(laneLabels()).toEqual(["Beta"]);
     hover();
-    expect(lanesRegion()!.querySelector("[data-evtx-tooltip]")).toHaveTextContent("Beta 42");
+    expect(requireValue(lanesRegion(), "swimlanes region").querySelector("[data-evtx-tooltip]")).toHaveTextContent("Beta 42");
   });
 
   it("selects a clicked dot, opens Details in the rail, and leaves the range as it was", async () => {
@@ -390,7 +390,7 @@ describe("the Timeline view in the workspace", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Table" }));
     await showTimeline();
     expect(useEvtxStore.getState().selectedRecordId).toBe(selected);
-    expect(lanesRegion()!.querySelector('[data-evtx-layer="selected"]')).not.toBeNull();
+    expect(requireValue(lanesRegion(), "swimlanes region").querySelector('[data-evtx-layer="selected"]')).not.toBeNull();
   });
 
   it("charts nothing while a load runs, and the Table's records are not the lanes' business", async () => {

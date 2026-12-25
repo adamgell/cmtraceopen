@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { getAllThemes } from "../../lib/themes";
-import { createRecordingContext, lineCalls, markCalls, summarizeCall } from "./__fixtures__/recording-canvas";
+import { createRecordingContext, lineCalls, markCalls, requireValue, summarizeCall } from "./__fixtures__/recording-canvas";
 import {
   DOT_MARKS,
   KNOCKOUT_PX,
@@ -149,7 +149,7 @@ describe("the colours", () => {
   it.each(getAllThemes().map((theme) => [theme.id] as const))(
     "resolve to hex from the theme object in %s",
     (themeId) => {
-      const theme = getAllThemes().find((candidate) => candidate.id === themeId)!;
+      const theme = requireValue(getAllThemes().find((candidate) => candidate.id === themeId), "theme");
       const colors = swimlaneColors(theme);
       const visual = buildEvtxVisualTokens(theme);
       for (const level of LEVELS) {
@@ -163,7 +163,7 @@ describe("the colours", () => {
   );
 
   it("differ between themes, so a theme switch has something to re-resolve", () => {
-    const [light, dark] = [getAllThemes().find((t) => t.id === "light")!, getAllThemes().find((t) => t.id === "dark")!];
+    const [light, dark] = [requireValue(getAllThemes().find((t) => t.id === "light"), "theme"), requireValue(getAllThemes().find((t) => t.id === "dark"), "theme")];
     expect(swimlaneColors(light).dots.Error).not.toBe(swimlaneColors(dark).dots.Error);
     expect(swimlaneColors(light).baseline).not.toBe(swimlaneColors(dark).baseline);
   });
@@ -300,7 +300,7 @@ describe("painting", () => {
     expect(byColor[COLORS.dots.Information]).toMatchObject({ shape: "circle", extent: 5, action: "fill", alpha: 0.55 });
     // Verbose is hollow: stroked, 1.5 px, on a circle whose outer edge is 5 px.
     expect(byColor[COLORS.dots.Verbose]).toMatchObject({ shape: "circle", action: "stroke", lineWidth: 1.5, alpha: 1 });
-    expect(byColor[COLORS.dots.Verbose].extent! + 1.5).toBe(5);
+    expect(requireValue(byColor[COLORS.dots.Verbose].extent, "mark extent") + 1.5).toBe(5);
   });
 
   it("knocks out a ring 1 px larger than the mark before every level but Information", () => {
@@ -388,8 +388,8 @@ function drawnOuterRadii(): Record<EvtxLevel, number> {
   for (const level of LEVELS) {
     const context = createRecordingContext();
     paintSwimlanes(context, planPaint(sceneOf([[{ f: 0.5, level }]]), GEOMETRY), COLORS, null);
-    const mark = markCalls(context).find((call) => call.composite === "source-over")!;
-    radii[level] = mark.extent! / 2 + (mark.action === "stroke" ? mark.lineWidth / 2 : 0);
+    const mark = requireValue(markCalls(context).find((call) => call.composite === "source-over"), "recorded mark");
+    radii[level] = requireValue(mark.extent, "mark extent") / 2 + (mark.action === "stroke" ? mark.lineWidth / 2 : 0);
   }
   return radii;
 }
@@ -418,9 +418,9 @@ describe("hit-testing", () => {
   it("hits a dot's centre", () => {
     const hit = hitTest(sceneOf([[{ f: 0.5, level: "Error" }]]), GEOMETRY, px(0.5), py(0));
     expect(hit).not.toBeNull();
-    expect(hit!.distance).toBe(0);
-    expect(hit!.lane).toBe(0);
-    expect(hit!.dot).toBe(0);
+    expect(requireValue(hit, "swimlane hit").distance).toBe(0);
+    expect(requireValue(hit, "swimlane hit").lane).toBe(0);
+    expect(requireValue(hit, "swimlane hit").dot).toBe(0);
   });
 
   it.each(LEVELS.map((level) => [level] as const))(
@@ -463,7 +463,7 @@ describe("hit-testing", () => {
     const offset = 4.9 * Math.SQRT1_2;
     const hit = hitTest(scene, GEOMETRY, px(0.5) + offset, py(0) + offset);
     expect(hit).not.toBeNull();
-    expect(hit!.distance).toBe(0);
+    expect(requireValue(hit, "swimlane hit").distance).toBe(0);
   });
 
   it("gives an overlap to the dot drawn on top: a point on both discs selects the more severe", () => {
@@ -472,10 +472,10 @@ describe("hit-testing", () => {
     const scene = sceneOf([[{ f: 0, level: "Critical", tag: "critical" }, { f: 6 / 1000, level: "Error", tag: "error" }]]);
     const x = px(0) + 3.2;
     const y = py(0) + 3.2;
-    expect(hitTest(scene, GEOMETRY, x, y)!.record.message).toBe("critical");
+    expect(requireValue(hitTest(scene, GEOMETRY, x, y), "swimlane hit").record.message).toBe("critical");
     // Off the Critical disc and on the Error one, the visible dot is the one selected.
     const onlyError = hitTest(scene, GEOMETRY, px(0) + 6 + 3.0, py(0) + 3.2);
-    expect(onlyError!.record.message).toBe("error");
+    expect(requireValue(onlyError, "swimlane hit").record.message).toBe("error");
   });
 
   it("hits anywhere on the visible disc, rim included: the edge is the measure, not the centre", () => {
@@ -483,14 +483,14 @@ describe("hit-testing", () => {
     // 5 px from the centre of a 10 px dot is its rim, further than the 4 px slop is from the centre.
     const hit = hitTest(scene, GEOMETRY, px(0.5) + 5, py(0));
     expect(hit).not.toBeNull();
-    expect(hit!.distance).toBe(0);
-    expect(hit!.centerDistance).toBe(5);
+    expect(requireValue(hit, "swimlane hit").distance).toBe(0);
+    expect(requireValue(hit, "swimlane hit").centerDistance).toBe(5);
   });
 
   it("returns the nearer of two dots", () => {
     const scene = sceneOf([[{ f: 0.5, level: "Warning", tag: "left" }, { f: 0.5 + 12 / 1000, level: "Warning", tag: "right" }]]);
-    expect(hitTest(scene, GEOMETRY, px(0.5) + 2, py(0))!.record.message).toBe("left");
-    expect(hitTest(scene, GEOMETRY, px(0.5) + 10, py(0))!.record.message).toBe("right");
+    expect(requireValue(hitTest(scene, GEOMETRY, px(0.5) + 2, py(0)), "swimlane hit").record.message).toBe("left");
+    expect(requireValue(hitTest(scene, GEOMETRY, px(0.5) + 10, py(0)), "swimlane hit").record.message).toBe("right");
   });
 
   it("prefers the smaller distance even over a more severe level", () => {
@@ -501,7 +501,7 @@ describe("hit-testing", () => {
       ],
     ]);
     // On the Information disc (distance 0); the Critical dot's edge is 10 - 5 - 1 = 4 px away.
-    expect(hitTest(scene, GEOMETRY, px(0.5) + 1, py(0))!.record.message).toBe("info");
+    expect(requireValue(hitTest(scene, GEOMETRY, px(0.5) + 1, py(0)), "swimlane hit").record.message).toBe("info");
   });
 
   describe("ties, in order", () => {
@@ -513,7 +513,7 @@ describe("hit-testing", () => {
           { f: 0.5, level: "Information", tag: "info" },
         ],
       ]);
-      expect(hitTest(scene, GEOMETRY, px(0.5), py(0))!.record.message).toBe("critical");
+      expect(requireValue(hitTest(scene, GEOMETRY, px(0.5), py(0)), "swimlane hit").record.message).toBe("critical");
     });
 
     it("(3) then the nearer centre", () => {
@@ -524,8 +524,8 @@ describe("hit-testing", () => {
           { f: 0.5 + 4 / 1000, level: "Error", tag: "right" },
         ],
       ]);
-      expect(hitTest(scene, GEOMETRY, px(0.5) + 3, py(0))!.record.message).toBe("right");
-      expect(hitTest(scene, GEOMETRY, px(0.5) + 1, py(0))!.record.message).toBe("left");
+      expect(requireValue(hitTest(scene, GEOMETRY, px(0.5) + 3, py(0)), "swimlane hit").record.message).toBe("right");
+      expect(requireValue(hitTest(scene, GEOMETRY, px(0.5) + 1, py(0)), "swimlane hit").record.message).toBe("left");
     });
 
     it("(4) then the earlier time", () => {
@@ -538,7 +538,7 @@ describe("hit-testing", () => {
       // The hand-built lane keeps dot order by fraction; give the later time the lower index.
       const lane = scene.lanes[0];
       expect(lane.records[0].message).toBe("later");
-      expect(hitTest(scene, GEOMETRY, px(0.5), py(0))!.record.message).toBe("earlier");
+      expect(requireValue(hitTest(scene, GEOMETRY, px(0.5), py(0)), "swimlane hit").record.message).toBe("earlier");
     });
 
     it("picks the earlier 100 ns tick when equal-severity dots overlap", () => {
@@ -558,14 +558,14 @@ describe("hit-testing", () => {
           { f: 0.5, level: "Error", epoch: T0 + 100, tag: "second" },
         ],
       ]);
-      expect(hitTest(scene, GEOMETRY, px(0.5), py(0))!.record.message).toBe("first");
+      expect(requireValue(hitTest(scene, GEOMETRY, px(0.5), py(0)), "swimlane hit").record.message).toBe("first");
     });
 
     it("does not let a record's id, which the store rewrites, decide a tie", () => {
       const scene = sceneOf([[{ f: 0.5, level: "Error", tag: "a" }, { f: 0.5, level: "Error", tag: "b" }]]);
       scene.lanes[0].records[0].id = 900;
       scene.lanes[0].records[1].id = 1;
-      expect(hitTest(scene, GEOMETRY, px(0.5), py(0))!.record.message).toBe("a");
+      expect(requireValue(hitTest(scene, GEOMETRY, px(0.5), py(0)), "swimlane hit").record.message).toBe("a");
     });
   });
 
@@ -578,16 +578,16 @@ describe("hit-testing", () => {
         { f: 0.7, level: "Error" },
       ],
     ]);
-    expect(hitTest(scene, GEOMETRY, px(0.5), py(0))!.more).toBe(2);
-    expect(hitTest(scene, GEOMETRY, px(0.7), py(0))!.more).toBe(0);
+    expect(requireValue(hitTest(scene, GEOMETRY, px(0.5), py(0)), "swimlane hit").more).toBe(2);
+    expect(requireValue(hitTest(scene, GEOMETRY, px(0.7), py(0)), "swimlane hit").more).toBe(0);
   });
 
   it("searches only the lane under the pointer", () => {
     const scene = sceneOf([[{ f: 0.5, level: "Critical", tag: "above" }], [{ f: 0.5, level: "Critical", tag: "below" }]]);
     // On the boundary between the lanes, 18 px from either centre: further than any dot's reach.
     expect(hitTest(scene, GEOMETRY, px(0.5), 36)).toBeNull();
-    expect(hitTest(scene, GEOMETRY, px(0.5), 36 + 18)!.record.message).toBe("below");
-    expect(hitTest(scene, GEOMETRY, px(0.5), 36 + 18)!.lane).toBe(1);
+    expect(requireValue(hitTest(scene, GEOMETRY, px(0.5), 36 + 18), "swimlane hit").record.message).toBe("below");
+    expect(requireValue(hitTest(scene, GEOMETRY, px(0.5), 36 + 18), "swimlane hit").lane).toBe(1);
   });
 
   it("can never reach a dot in another lane: half a lane is more than the largest rim plus the slop", () => {
@@ -598,8 +598,8 @@ describe("hit-testing", () => {
 
   it("reaches dots on the first and last instant of the axis", () => {
     const scene = sceneOf([[{ f: 0, level: "Critical" }, { f: 1, level: "Critical" }]]);
-    expect(hitTest(scene, GEOMETRY, px(0), py(0))!.dot).toBe(0);
-    expect(hitTest(scene, GEOMETRY, px(1), py(0))!.dot).toBe(1);
+    expect(requireValue(hitTest(scene, GEOMETRY, px(0), py(0)), "swimlane hit").dot).toBe(0);
+    expect(requireValue(hitTest(scene, GEOMETRY, px(1), py(0)), "swimlane hit").dot).toBe(1);
   });
 
   it("is null for an empty lane, a point off the stack, a degenerate size and no lanes", () => {
@@ -613,7 +613,7 @@ describe("hit-testing", () => {
 
   it("hands back the record object it drew, whose id is read when the click happens", () => {
     const scene = sceneOf([[{ f: 0.5, level: "Error" }]]);
-    const hit = hitTest(scene, GEOMETRY, px(0.5), py(0))!;
+    const hit = requireValue(hitTest(scene, GEOMETRY, px(0.5), py(0)), "swimlane hit");
     expect(hit.record).toBe(scene.lanes[0].records[0]);
     scene.lanes[0].records[0].id = 4242;
     expect(hit.record.id).toBe(4242);

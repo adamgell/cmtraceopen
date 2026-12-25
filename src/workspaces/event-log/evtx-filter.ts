@@ -969,10 +969,8 @@ export type EvtxRow = EvtxGroupRow | EvtxRecordRow;
 export function eventNameLabel(record: EvtxRecord, field: "provider" | "channel"): string {
   const name = record[field];
   const placeholder = `(no ${field})`;
-  if (!name) return placeholder;
+  if (!name || (field === "provider" && record.providerMissing)) return placeholder;
   if (name === "Unknown") {
-    // A missing ID alone also sets eventDescriptorMissing, so provider absence is ambiguous then.
-    if (field === "provider" && record.eventDescriptorMissing && !record.eventIdMissing) return placeholder;
     // A live subscription can itself be named Unknown, independently of System/Channel.
     if (field === "channel" && record.eventChannel == null && isEventRecord(record) &&
         !record.sourceLabel.startsWith("Remote: ") && isEvtxFileName(record.sourceLabel)) return placeholder;

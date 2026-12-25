@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { useUiStore } from "../../stores/ui-store";
-import { installRecordingCanvas, type RecordingCanvases } from "./__fixtures__/recording-canvas";
+import { installRecordingCanvas, requireValue, type RecordingCanvases } from "./__fixtures__/recording-canvas";
 import { EvtxFilterChips } from "./EvtxFilterChips";
 import { EvtxHistogram } from "./EvtxHistogram";
 import { DRAG_THRESHOLD_PX, EvtxSwimlaneView } from "./EvtxSwimlaneView";
@@ -156,7 +156,7 @@ const up = (target: Element, clientX: number, clientY = 18) =>
 const key = (target: Element, name: string, init: Record<string, unknown> = {}) =>
   fireEvent.keyDown(target, { key: name, ...init });
 
-const region = (name: "histogram" | "swimlanes") => document.querySelector<HTMLElement>(`[data-evtx-region="${name}"]`)!;
+const region = (name: "histogram" | "swimlanes") => requireValue(document.querySelector<HTMLElement>(`[data-evtx-region="${name}"]`), "plot element");
 const layer = (name: "histogram" | "swimlanes", which: string) =>
   region(name).querySelector<HTMLElement>(`[data-evtx-layer="${which}"]`);
 const edges = (name: "histogram" | "swimlanes") =>
@@ -210,7 +210,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
       key(slider(), "ArrowLeft", { shiftKey: true });
     }
     expect(layer(name, "wash")?.dataset.evtxDraft).toBe("true");
-    const fresh = records.map((row) => ({ ...row, timestampEpoch: row.timestampEpoch! + 5 * DAY }));
+    const fresh = records.map((row) => ({ ...row, timestampEpoch: requireValue(row.timestampEpoch, "fixture timestamp") + 5 * DAY }));
     act(() => {
       useEvtxStore.setState({ sourcePaths: ["b.evtx"], records: fresh });
       rerender(stack(fresh));
@@ -256,7 +256,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
       key(plot, "ArrowLeft", { shiftKey: true });
     }
     expect(layer(name, "wash")?.dataset.evtxDraft).toBe("true");
-    const fresh = records.map((row) => ({ ...row, timestampEpoch: row.timestampEpoch! + 5 * DAY }));
+    const fresh = records.map((row) => ({ ...row, timestampEpoch: requireValue(row.timestampEpoch, "fixture timestamp") + 5 * DAY }));
     act(() => {
       useEvtxStore.setState({ isLoading: true });
       syncStore(fresh);
@@ -282,7 +282,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
     move(slider(), x(7));
     expect(setTimeRangeSpy).not.toHaveBeenCalled();
     expect(storeRange()).toBeNull();
-    const draft = layer(name, "wash")!;
+    const draft = requireValue(layer(name, "wash"), "wash layer");
     expect(draft.dataset.evtxDraft).toBe("true");
     expect(percent(draft.style.left)).toBeCloseTo((3 / 72) * 100, 4);
     expect(percent(draft.style.right)).toBeCloseTo(((72 - 8) / 72) * 100, 4);
@@ -292,7 +292,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
     expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
     expect(setTimeRangeSpy).toHaveBeenCalledWith(rangeOf(3, 7));
     expect(storeRange()).toEqual(rangeOf(3, 7));
-    expect(layer(name, "wash")!.dataset.evtxDraft).toBe("false");
+    expect(requireValue(layer(name, "wash"), "wash layer").dataset.evtxDraft).toBe("false");
     expect(edges(name).every((el) => el.style.borderLeft.includes("solid"))).toBe(true);
   });
 
@@ -318,8 +318,8 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
     down(slider(), x(3));
     move(slider(), x(8));
     expect(region(name).querySelectorAll('[data-evtx-layer="wash"]')).toHaveLength(1);
-    expect(layer(name, "wash")!.dataset.evtxDraft).toBe("true");
-    expect(percent(layer(name, "wash")!.style.left)).toBeCloseTo((3 / 72) * 100, 4);
+    expect(requireValue(layer(name, "wash"), "wash layer").dataset.evtxDraft).toBe("true");
+    expect(percent(requireValue(layer(name, "wash"), "wash layer").style.left)).toBeCloseTo((3 / 72) * 100, 4);
   });
 
   it("makes the Time chip appear with the range it set", () => {
@@ -387,7 +387,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
     down(slider(), x(3));
     move(slider(), x(8));
     expect(key(slider(), "Escape")).toBe(false);
-    expect(layer(name, "wash")!.dataset.evtxDraft).toBe("false");
+    expect(requireValue(layer(name, "wash"), "wash layer").dataset.evtxDraft).toBe("false");
     up(slider(), x(8));
     expect(setTimeRangeSpy).not.toHaveBeenCalled();
     expect(storeRange()).toEqual(rangeOf(30, 33));
@@ -397,7 +397,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
     const { rerender } = mount();
     down(slider(), x(3));
     move(slider(), x(8));
-    expect(layer(name, "wash")!.dataset.evtxDraft).toBe("true");
+    expect(requireValue(layer(name, "wash"), "wash layer").dataset.evtxDraft).toBe("true");
     act(() => {
       useEvtxStore.setState({ isLoading: true });
     });
@@ -436,7 +436,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
       key(slider(), "ArrowLeft");
       key(slider(), "ArrowLeft", { shiftKey: true });
       key(slider(), "ArrowLeft", { shiftKey: true });
-      expect(layer(name, "wash")!.dataset.evtxDraft).toBe("true");
+      expect(requireValue(layer(name, "wash"), "wash layer").dataset.evtxDraft).toBe("true");
       expect(setTimeRangeSpy).not.toHaveBeenCalled();
       key(slider(), "Enter");
       expect(storeRange()).toEqual(rangeOf(68, 70));
@@ -467,12 +467,12 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
       seedRange(rangeOf(10, 14));
       fireEvent.focus(slider());
       key(slider(), "ArrowRight", { shiftKey: true });
-      expect(layer(name, "wash")!.dataset.evtxDraft).toBe("true");
+      expect(requireValue(layer(name, "wash"), "wash layer").dataset.evtxDraft).toBe("true");
       // The first Escape cancels the draft and is spent (preventDefault), so the workspace's window
       // handler, which skips a key that was already handled, leaves the applied range alone.
       expect(key(slider(), "Escape")).toBe(false);
       expect(storeRange()).toEqual(rangeOf(10, 14));
-      expect(layer(name, "wash")!.dataset.evtxDraft).toBe("false");
+      expect(requireValue(layer(name, "wash"), "wash layer").dataset.evtxDraft).toBe("false");
       // The second has nothing pending, is not prevented, and reaches that handler.
       expect(key(slider(), "Escape")).toBe(true);
     });
@@ -587,7 +587,7 @@ describe.each(subjects)("$name brush", ({ name, label }) => {
         slider().focus();
       });
       key(slider(), "ArrowLeft", { shiftKey: true });
-      expect(layer(name, "wash")!.dataset.evtxDraft).toBe("true");
+      expect(requireValue(layer(name, "wash"), "wash layer").dataset.evtxDraft).toBe("true");
       rerender(stack([], true));
       act(() => {
         vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
@@ -894,7 +894,7 @@ describe("clicking a dot", () => {
     const target = pick(0, 3);
     down(laneSlider, target.x, target.y);
     up(laneSlider, target.x, target.y);
-    const ring = region("swimlanes").querySelector<HTMLElement>('[data-evtx-layer="selected"]')!;
+    const ring = requireValue(region("swimlanes").querySelector<HTMLElement>('[data-evtx-layer="selected"]'), "region");
     expect(ring).toHaveAttribute("aria-hidden", "true");
     const scene = buildSwimlanes(records, "provider", "utc");
     expect(percent(ring.style.left)).toBeCloseTo(scene.lanes[0].fractions[3] * 100, 4);
@@ -986,6 +986,45 @@ describe("hovering a dot", () => {
   /** Midway between two neighbouring dots of the first lane: further than the slop from both. */
   const gap = () => (dotPoint(records, 0, 3).x + dotPoint(records, 0, 4).x) / 2;
 
+  it("keeps a dot tooltip open across the gap and over its text, then closes on empty space", () => {
+    const { laneSlider, container } = mount();
+    const scroller = container.querySelector<HTMLElement>("[data-evtx-swimlane-scroller]");
+    if (!scroller) throw new Error("Missing swimlane scroller");
+    Object.defineProperty(scroller, "clientHeight", { value: 300, configurable: true });
+    const target = point();
+    move(laneSlider, target.x, target.y, 0);
+    const tip = tooltip();
+    if (!tip) throw new Error("Missing dot tooltip");
+    expect.soft(getComputedStyle(tip).pointerEvents).not.toBe("none");
+    move(laneSlider, target.x, target.y + 10, 0);
+    expect(tooltip()).toBe(tip);
+    move(tip, target.x, target.y + 16, 0);
+    expect(tooltip()).toBe(tip);
+    expect(tip).toHaveTextContent(describeDot(target.record, "utc", 0));
+    fireEvent.pointerLeave(tip, { relatedTarget: laneSlider });
+    move(laneSlider, gap(), target.y, 0);
+    expect(tooltip()).toBeNull();
+  });
+
+  it.each([false, true])("dismisses a hovered dot on focused Escape while preserving brush ownership (draft %s)", (draft) => {
+    const { laneSlider } = mount();
+    seedRange(rangeOf(10, 14));
+    act(() => laneSlider.focus());
+    expect(laneSlider).toHaveFocus();
+    if (draft) key(laneSlider, "ArrowRight", { shiftKey: true });
+    const target = point();
+    move(laneSlider, target.x, target.y, 0);
+    expect(tooltip()).not.toBeNull();
+    expect(key(laneSlider, "Escape")).toBe(!draft);
+    expect(tooltip()).toBeNull();
+    expect(layer("swimlanes", "hover")).toBeNull();
+    expect(laneSlider).toHaveFocus();
+    if (draft) {
+      expect(storeRange()).toEqual(rangeOf(10, 14));
+      expect(key(laneSlider, "Escape")).toBe(true);
+    }
+  });
+
   it("shows nothing over empty lane space", () => {
     const { laneSlider } = mount();
     const target = point();
@@ -1006,7 +1045,7 @@ describe("hovering a dot", () => {
     expect(cluster).toBeGreaterThanOrEqual(0);
     const at = dotPoint(crowded, 0, cluster);
     move(laneSlider, at.x, at.y, 0);
-    expect(tooltip()!.textContent).toMatch(/\+\d+ more within 4 px/);
+    expect(requireValue(tooltip(), "dot tooltip").textContent).toMatch(/\+\d+ more within 4 px/);
   });
 
   it("is never the only carrier: it is hidden from assistive technology and is no role=tooltip", () => {
@@ -1043,11 +1082,11 @@ describe("hovering a dot", () => {
 
   it("puts a first-lane tooltip below its dot and drops it on scroll", () => {
     const { laneSlider, container } = mount();
-    const scroller = container.querySelector<HTMLElement>("[data-evtx-swimlane-scroller]")!;
+    const scroller = requireValue(container.querySelector<HTMLElement>("[data-evtx-swimlane-scroller]"), "swimlane scroller");
     Object.defineProperty(scroller, "clientHeight", { value: 300, configurable: true });
     const target = point();
     move(laneSlider, target.x, target.y, 0);
-    expect(tooltip()!.style.top).toBe(`${target.y + 12}px`);
+    expect(requireValue(tooltip(), "dot tooltip").style.top).toBe(`${target.y + 12}px`);
     fireEvent.scroll(scroller);
     expect(tooltip()).toBeNull();
   });
@@ -1062,13 +1101,13 @@ describe("the lane cursor", () => {
       "aria-valuetext",
       describeLaneCell(scene.lanes[0], bucket.startMs, bucket.endMs, "utc", scene.axis.showYear),
     );
-    expect(laneSlider.getAttribute("aria-valuetext")!.startsWith("A, ")).toBe(true);
+    expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("A, ")).toBe(true);
   });
 
   it("moves between lanes with Up and Down, and stops at the first and last", () => {
     const { laneSlider } = mount();
     fireEvent.focus(laneSlider);
-    const lane = () => laneSlider.getAttribute("aria-valuetext")!.split(", ")[0];
+    const lane = () => requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").split(", ")[0];
     expect(lane()).toBe("A");
     key(laneSlider, "ArrowDown");
     expect(lane()).toBe("B");
@@ -1077,11 +1116,11 @@ describe("the lane cursor", () => {
     key(laneSlider, "ArrowUp");
     key(laneSlider, "ArrowUp");
     expect(lane()).toBe("A");
-    const outline = layer("swimlanes", "cursor")!;
+    const outline = requireValue(layer("swimlanes", "cursor"), "plot layer");
     expect(outline.style.top).toBe("0px");
     key(laneSlider, "ArrowDown");
-    expect(layer("swimlanes", "cursor")!.style.top).toBe(`${LANE}px`);
-    expect(layer("swimlanes", "cursor")!.style.height).toBe(`${LANE}px`);
+    expect(requireValue(layer("swimlanes", "cursor"), "plot layer").style.top).toBe(`${LANE}px`);
+    expect(requireValue(layer("swimlanes", "cursor"), "plot layer").style.height).toBe(`${LANE}px`);
   });
 
   describe("while a live tail re-ranks the lanes", () => {
@@ -1105,7 +1144,7 @@ describe("the lane cursor", () => {
       expect(labels()).toEqual(["first", "second", "third"]);
       fireEvent.focus(laneSlider);
       key(laneSlider, "ArrowDown");
-      expect(laneSlider.getAttribute("aria-valuetext")!.startsWith("second, ")).toBe(true);
+      expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("second, ")).toBe(true);
 
       const next = grown(list);
       syncStore(next);
@@ -1115,8 +1154,8 @@ describe("the lane cursor", () => {
       });
       // Second now ranks third, in row 2, and the cursor went with it.
       expect(labels()).toEqual(["third", "first", "second"]);
-      expect(laneSlider.getAttribute("aria-valuetext")!.startsWith("second, ")).toBe(true);
-      expect(layer("swimlanes", "cursor")!.style.top).toBe(`${2 * LANE}px`);
+      expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("second, ")).toBe(true);
+      expect(requireValue(layer("swimlanes", "cursor"), "plot layer").style.top).toBe(`${2 * LANE}px`);
       key(laneSlider, " ");
       // The newest event overall is second's, in the newest bucket the cursor started on.
       expect(useEvtxStore.getState().selectedRecordId).toBe(list[7].id);
@@ -1133,7 +1172,7 @@ describe("the lane cursor", () => {
         vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
       });
       key(laneSlider, "ArrowUp");
-      expect(laneSlider.getAttribute("aria-valuetext")!.startsWith("first, ")).toBe(true);
+      expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("first, ")).toBe(true);
     });
 
     it("binds a cursor that was never moved to the lane it started on", () => {
@@ -1141,13 +1180,13 @@ describe("the lane cursor", () => {
       const list = start();
       const { laneSlider, rerender } = mount(list);
       fireEvent.focus(laneSlider);
-      expect(laneSlider.getAttribute("aria-valuetext")!.startsWith("first, ")).toBe(true);
+      expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("first, ")).toBe(true);
       rerender(stack(grown(list)));
       act(() => {
         vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
       });
       expect(labels()).toEqual(["third", "first", "second"]);
-      expect(laneSlider.getAttribute("aria-valuetext")!.startsWith("first, ")).toBe(true);
+      expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("first, ")).toBe(true);
     });
 
     it("falls back to the clamped row only when the lane is gone", () => {
@@ -1157,15 +1196,15 @@ describe("the lane cursor", () => {
       fireEvent.focus(laneSlider);
       key(laneSlider, "ArrowDown");
       key(laneSlider, "ArrowDown");
-      expect(laneSlider.getAttribute("aria-valuetext")!.startsWith("third, ")).toBe(true);
+      expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("third, ")).toBe(true);
       rerender(stack(list.filter((record) => record.provider !== "third")));
       act(() => {
         vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
       });
       expect(labels()).toEqual(["first", "second"]);
       // Row 2 no longer exists: the cursor is on the last row, and then follows that lane.
-      expect(laneSlider.getAttribute("aria-valuetext")!.startsWith("second, ")).toBe(true);
-      expect(layer("swimlanes", "cursor")!.style.top).toBe(`${LANE}px`);
+      expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("second, ")).toBe(true);
+      expect(requireValue(layer("swimlanes", "cursor"), "plot layer").style.top).toBe(`${LANE}px`);
     });
   });
 
@@ -1180,7 +1219,7 @@ describe("the lane cursor", () => {
   it("shows the cell's words inline in the caption while the keyboard has focus", () => {
     const { laneSlider } = mount();
     fireEvent.focus(laneSlider);
-    expect(cursorText("swimlanes")!.textContent).toBe(laneSlider.getAttribute("aria-valuetext"));
+    expect(requireValue(cursorText("swimlanes"), "cursor text").textContent).toBe(laneSlider.getAttribute("aria-valuetext"));
   });
 
   it("selects the most severe event in the cell with Space, earliest on a tie, and shows it in Details", () => {
@@ -1341,7 +1380,7 @@ describe("a reload that finishes inside the throttle window", () => {
     key(laneSlider, " ");
     const selected = useEvtxStore.getState().selectedRecordId;
     expect(selected).not.toBeNull();
-    expect(useEvtxStore.getState().records[selected!].provider).toBe("A");
+    expect(useEvtxStore.getState().records[requireValue(selected, "selected record")].provider).toBe("A");
   });
 
   it("rings no dot of the old scene, and rings the selected id's dot in the new one", () => {
@@ -1368,7 +1407,7 @@ describe("the lane stack scrolls", () => {
   ).flat();
 
   function scrollerOf(container: HTMLElement) {
-    const scroller = container.querySelector<HTMLElement>("[data-evtx-swimlane-scroller]")!;
+    const scroller = requireValue(container.querySelector<HTMLElement>("[data-evtx-swimlane-scroller]"), "swimlane scroller");
     // jsdom has no layout: give the scroller a 100 px window onto the stack.
     Object.defineProperty(scroller, "clientHeight", { value: 100, configurable: true });
     Object.defineProperty(scroller, "scrollTop", { value: 0, writable: true, configurable: true });
@@ -1413,7 +1452,7 @@ describe("the slider", () => {
     const { laneSlider } = mount();
     expect(laneSlider.getAttribute("aria-keyshortcuts")).toContain("ArrowUp");
     expect(laneSlider.getAttribute("aria-keyshortcuts")).toContain("Space");
-    const description = document.getElementById(laneSlider.getAttribute("aria-describedby")!)!;
+    const description = requireValue(document.getElementById(requireValue(laneSlider.getAttribute("aria-describedby"), "slider attribute")), "slider description");
     expect(description.textContent).toMatch(/Space selects the most severe event/);
     expect(description.textContent).toMatch(/Table view lists every event/);
   });
