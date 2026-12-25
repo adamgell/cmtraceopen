@@ -20,7 +20,7 @@
  *   every merge, so an id read now may name another event after the next batch; whoever selects a
  *   record reads `.id` at the moment of the click.
  */
-import { eventIdLabel, hasUsableTimestamp, isEventRecord, MISSING_EVENT_ID } from "./evtx-filter";
+import { eventIdLabel, eventNameLabel, hasUsableTimestamp, isEventRecord, MISSING_EVENT_ID } from "./evtx-filter";
 import {
   HISTOGRAM_STACK_ORDER,
   buildHistogram,
@@ -36,6 +36,7 @@ import { findRecordById, formatCount } from "./evtx-insights-data";
 import {
   formatEventTime,
   formatTimeRange,
+  subMillisecondTicks,
   timeRangeZoneSuffix,
   timeZoneLabel,
   type EvtxTimeZoneMode,
@@ -82,9 +83,8 @@ export const OTHER_LANE_ID = "\u0000other";
 export function laneKeyOf(record: EvtxRecord, field: SwimlaneField): string {
   switch (field) {
     case "provider":
-      return record.provider || "(no provider)";
     case "channel":
-      return record.channel || "(no channel)";
+      return eventNameLabel(record, field);
     case "eventId":
       return eventIdLabel(record);
   }
@@ -208,7 +208,12 @@ export function buildSwimlanes(
     if (id < 0 || !hasUsableTimestamp(record)) continue;
     const lane = laneOfKey[id];
     const position = laneRecords[lane].length;
-    if (position > 0 && record.timestampEpoch < epochs[lane][position - 1]) unsorted[lane] = true;
+    if (position > 0 && !unsorted[lane]) {
+      const previous = epochs[lane][position - 1];
+      unsorted[lane] = record.timestampEpoch < previous ||
+        (record.timestampEpoch === previous &&
+          subMillisecondTicks(record.timestamp) < subMillisecondTicks(laneRecords[lane][position - 1].timestamp));
+    }
     epochs[lane][position] = record.timestampEpoch;
     levels[lane][position] = LEVEL_SLOT[record.level] ?? 0;
     laneRecords[lane].push(record);
@@ -254,7 +259,8 @@ export function buildSwimlanes(
 /** Puts a lane in time order, keeping the arrival order of equal times. */
 function sortLane(epochs: Float64Array, levels: Uint8Array, records: EvtxRecord[]): void {
   const order = Array.from({ length: records.length }, (_, index) => index).sort(
-    (a, b) => epochs[a] - epochs[b] || a - b,
+    (a, b) => epochs[a] - epochs[b] ||
+      subMillisecondTicks(records[a].timestamp) - subMillisecondTicks(records[b].timestamp) || a - b,
   );
   const sortedEpochs = Float64Array.from(order, (index) => epochs[index]);
   const sortedLevels = Uint8Array.from(order, (index) => levels[index]);
@@ -406,8 +412,8 @@ export function describeLaneCell(
 export function describeDot(record: EvtxRecord, mode: EvtxTimeZoneMode, more: number): string {
   if (!hasUsableTimestamp(record)) return "No usable timestamp";
   return (
-    `${formatEventTime(record.timestampEpoch, mode)} · ${record.level} · ` +
-    `${record.provider || "(no provider)"} ${eventIdLabel(record)} · ${record.channel || "(no channel)"} ` +
+    `${formatEventTime(record.timestampEpoch, mode, record.timestamp)} · ${record.level} · ` +
+    `${eventNameLabel(record, "provider")} ${eventIdLabel(record)} · ${eventNameLabel(record, "channel")} ` +
     `(${timeZoneLabel(mode, record.timestampEpoch)})` +
     (more > 0 ? ` · +${formatCount(more)} more within ${HIT_SLOP_PX} px` : "")
   );

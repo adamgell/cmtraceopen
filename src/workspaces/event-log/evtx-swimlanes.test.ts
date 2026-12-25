@@ -115,6 +115,43 @@ describe("lane keys", () => {
     expect.soft(describeDot(missing, "utc", 0)).toContain("P (no event ID) · System");
     expect(describeDot(zero, "utc", 0)).toContain("P 0 · System");
   });
+  it("separates missing file fields from literal Unknown and keeps the live subscription channel", () => {
+    const file = { provider: "Unknown", channel: "Unknown", sourceLabel: "System.evtx", eventId: 7 };
+    const missing = rec({ ...file, eventDescriptorMissing: true, eventChannel: null });
+    const literal = rec({ ...file, eventChannel: "Unknown" });
+    const live = rec({ sourceLabel: "Live", channel: "ForwardedEvents", eventChannel: null });
+    const rows = [missing, literal];
+    for (const field of ["provider", "channel"] as const) {
+      const expected = ["(no " + field + ")", "Unknown"];
+      expect.soft(build(rows, field).lanes.map((lane) => lane.label).sort()).toEqual(expected);
+      expect.soft(buildGroupedRows(rows, [field], new Set(), "utc").flatMap((row) =>
+        row.kind === "group" ? [row.label] : [],
+      ).sort()).toEqual(expected);
+    }
+    expect.soft(describeDot(missing, "utc", 0)).toContain("(no provider) 7 · (no channel)");
+    expect.soft(describeDot(literal, "utc", 0)).toContain("Unknown 7 · Unknown");
+    expect(laneKeyOf(live, "channel")).toBe("ForwardedEvents");
+    expect(laneKeyOf(rec({ ...file, sourceLabel: "Security.evtx.bak" }), "channel")).toBe("(no channel)");
+    expect(laneKeyOf(rec({ ...file, sourceLabel: "Remote: host", eventChannel: null }), "channel")).toBe("Unknown");
+    expect(laneKeyOf(rec({ ...file, sourceLabel: "Live" }), "channel")).toBe("Unknown");
+    // A missing event ID alone also sets eventDescriptorMissing.
+    expect(laneKeyOf(rec({ ...file, eventDescriptorMissing: true, eventIdMissing: true }), "provider")).toBe("Unknown");
+  });
+
+  it.each(["provider", "channel"] as const)("keeps literal and quoted missing %s labels distinct", (field) => {
+    const placeholder = `(no ${field})`;
+    const quoted = JSON.stringify(placeholder);
+    const rows = ["", placeholder, quoted].map((name) => rec({ [field]: name }));
+    const expected = [placeholder, quoted, JSON.stringify(quoted)];
+    const lanes = build(rows, field).lanes;
+    expect.soft(lanes.map((lane) => lane.label).sort()).toEqual([...expected].sort());
+    expect.soft(new Set(lanes.map((lane) => lane.id)).size).toBe(3);
+    const groups = buildGroupedRows(rows, [field], new Set(), "utc").filter((row) => row.kind === "group");
+    expect.soft(groups.map((group) => group.label)).toEqual(expected);
+    const collapsed = buildGroupedRows([...rows].reverse(), [field], new Set([groups[0].key]), "utc");
+    expect(collapsed.flatMap((row) => row.kind === "record" ? [row.record] : [])).toEqual([rows[2], rows[1]]);
+  });
+
   it("name an empty provider or channel, and write the event ID as plain digits", () => {
     expect(laneKeyOf(rec({ provider: "" }), "provider")).toBe("(no provider)");
     expect(laneKeyOf(rec({ channel: "" }), "channel")).toBe("(no channel)");
@@ -389,6 +426,21 @@ describe("a lane's dots", () => {
     // The two events at minute 1 keep the order they arrived in.
     expect(lane.records.filter((record) => record.timestampEpoch === T0 + MINUTE).map((r) => r.eventId)).toEqual([1, 3]);
     expect(Array.from(lane.fractions)).toEqual([...lane.fractions].sort((a, b) => a - b));
+  });
+
+  it("orders same-millisecond dots by 100 ns ticks and selects the earliest at equal severity", () => {
+    const later = rec({ timestamp: "2026-10-06T10:20:00.0000009Z" });
+    const earlier = rec({ timestamp: "2026-10-06T11:20:00.0000008+01:00" });
+    for (const records of [[later, earlier], [earlier, later]]) {
+      const lane = build(records).lanes[0];
+      expect.soft(lane.records).toEqual([earlier, later]);
+      expect.soft(topEventInCell(lane, T0, T0 + 1)).toBe(earlier);
+    }
+  });
+
+  it("shows the source ticks in the dot description after converting to UTC", () => {
+    const record = rec({ timestamp: "2026-10-06T11:20:00.0000008+01:00" });
+    expect(describeDot(record, "utc", 0)).toContain("2026-10-06 10:20:00.0000008 ·");
   });
 
   it("keep their order and their identity when the records are already in time order", () => {

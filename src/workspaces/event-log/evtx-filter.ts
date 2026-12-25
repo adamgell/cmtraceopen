@@ -20,6 +20,7 @@ import {
   discoverMappedProperties,
   type EvtxColumnId,
 } from "./evtx-columns";
+import { isEvtxFileName } from "./evtx-channel-order";
 import { compareEventTimes, eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
 import {
   parseFieldQuery,
@@ -964,6 +965,22 @@ export interface EvtxRecordRow {
 
 export type EvtxRow = EvtxGroupRow | EvtxRecordRow;
 
+/** Display names shared by the Grouped and Timeline views. */
+export function eventNameLabel(record: EvtxRecord, field: "provider" | "channel"): string {
+  const name = record[field];
+  const placeholder = `(no ${field})`;
+  if (!name) return placeholder;
+  if (name === "Unknown") {
+    // A missing ID alone also sets eventDescriptorMissing, so provider absence is ambiguous then.
+    if (field === "provider" && record.eventDescriptorMissing && !record.eventIdMissing) return placeholder;
+    // A live subscription can itself be named Unknown, independently of System/Channel.
+    if (field === "channel" && record.eventChannel == null && isEventRecord(record) &&
+        !record.sourceLabel.startsWith("Remote: ") && isEvtxFileName(record.sourceLabel)) return placeholder;
+  }
+  // Labels also serve as group keys. Escape the quote prefix so quoted names stay distinct.
+  return name === placeholder || name.startsWith('"') ? JSON.stringify(name) : name;
+}
+
 function groupValue(
   record: EvtxRecord,
   field: EvtxGroupField,
@@ -973,9 +990,8 @@ function groupValue(
     case "level":
       return record.level;
     case "provider":
-      return record.provider || "(no provider)";
     case "channel":
-      return record.channel || "(no channel)";
+      return eventNameLabel(record, field);
     case "eventId":
       return isEventRecord(record) ? eventIdLabel(record) : "(no Event ID)";
     case "day":

@@ -241,6 +241,31 @@ describe("EvtxSwimlaneView", () => {
     expect(screen.queryByRole("list", { name: "Unread channels" })).toBeNull();
   });
 
+  it.each([true, false])("discloses a Security Live Tail failure once, with retained events %s", (retained) => {
+    const records = retained ? [rec({ channel: "Security", sourceLabel: "Security" })] : [rec({ channel: "System" })];
+    const refusal = {
+      source: "Security", kind: "accessDenied", unreadChannel: "Security", reason: "access denied",
+    } as const;
+    seed({
+      sourceMode: "live",
+      selectedChannels: new Set(["Security", "System"]),
+      records,
+      tailCoverageGaps: [refusal, { ...refusal }],
+    });
+    const { container } = render(<EvtxSwimlaneView records={records} loading={false} />);
+    fireEvent.click(screen.getByRole("combobox", { name: "Lanes" }));
+    fireEvent.click(screen.getByRole("option", { name: "Channel" }));
+
+    expect(container.querySelector("[data-evtx-lane-count]")).toHaveTextContent(/^1 event$/);
+    expect(screen.queryByRole("list", { name: "Unread channels" })).toBeNull();
+    expect(screen.queryByText(/latest read of Security failed/i)).toBeNull();
+    expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
+    const tail = screen.getByRole("list", { name: /live tail/i });
+    expect(tail.children).toHaveLength(1);
+    expect(tail).toHaveTextContent("Security");
+    expect(tail.textContent?.match(/access denied/gi)).toHaveLength(1);
+  });
+
   it("starts on providers every time it is mounted: the choice is not remembered across views", () => {
     const first = render(<EvtxSwimlaneView records={sample()} loading={false} />);
     fireEvent.click(screen.getByRole("combobox", { name: "Lanes" }));

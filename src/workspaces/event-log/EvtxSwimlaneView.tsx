@@ -414,6 +414,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const coverageEntries = useCoverageEntries();
   const structuredGaps = useEvtxStore((s) => s.coverageDetails);
+  const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
 
@@ -469,16 +470,22 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   );
 
   const storeRecords = useEvtxStore((s) => s.records);
-  const { unreadChannels, failedChannelReads } = useMemo(() => {
+  const { unreadChannels, failedChannelReads, tailFailures } = useMemo(() => {
     const unreadChannels = new Map<string, Set<string>>();
     const failedChannelReads = new Map<string, Set<string>>();
-    const channelReadStatus = { unreadChannels, failedChannelReads };
+    const tailFailures = new Map<string, Set<string>>();
+    const channelReadStatus = { unreadChannels, failedChannelReads, tailFailures };
     if (field !== "channel" || sourceMode !== "live" || loading) return channelReadStatus;
-    for (const { unreadChannel, reason } of structuredGaps) {
-      if (unreadChannel === undefined || !selectedChannels.has(unreadChannel)) continue;
-      const reasons = unreadChannels.get(unreadChannel) ?? new Set<string>();
-      reasons.add(reason);
-      unreadChannels.set(unreadChannel, reasons);
+    // A failed tail does not establish the result of the most recent channel query.
+    for (const [gaps, destination] of [[structuredGaps, unreadChannels], [tailGaps, tailFailures]] as const) {
+      for (const { unreadChannel, reason } of gaps) {
+        if (unreadChannel === undefined || !selectedChannels.has(unreadChannel)) continue;
+        const message = reason.trim();
+        if (unreadChannels.get(unreadChannel)?.has(message)) continue;
+        const reasons = destination.get(unreadChannel) ?? new Set<string>();
+        reasons.add(message);
+        destination.set(unreadChannel, reasons);
+      }
     }
     if (unreadChannels.size === 0) return channelReadStatus;
 
@@ -491,7 +498,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
       if (unreadChannels.size === 0) break;
     }
     return channelReadStatus;
-  }, [field, loading, selectedChannels, sourceMode, storeRecords, structuredGaps]);
+  }, [field, loading, selectedChannels, sourceMode, storeRecords, structuredGaps, tailGaps]);
 
   const fontSize = metrics.fontSize;
   const laneHeight = laneHeightFor(fontSize);
@@ -622,7 +629,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
     const hit = hitAt(event, plot);
     // Read the current id from the record. A scene that survived a reload inside the throttle
     // window can hold ids that now refer to different events.
-    if (hit === null || !isCurrentRecord(hit.record, useEvtxStore.getState().records)) return;
+    if (hit === null || !records.includes(hit.record) || !isCurrentRecord(hit.record, useEvtxStore.getState().records)) return;
     selectRecordAndShowDetails(hit.record.id);
     setCursorLane({ id: plot.lanes[hit.lane].id, index: hit.lane });
   }
@@ -640,7 +647,7 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
       const row = view.lanes[laneIndex];
       const bucket = view.axis.buckets[bucketIndex];
       const record = row && bucket ? topEventInCell(row, bucket.startMs, bucket.endMs) : null;
-      if (record !== null && isCurrentRecord(record, current.records)) {
+      if (record !== null && records.includes(record) && isCurrentRecord(record, current.records)) {
         selectRecordAndShowDetails(record.id);
       }
     }
@@ -955,25 +962,30 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
             ))}
           </ul>
         )}
-        {failedChannelReads.size > 0 && (
-          <ul
-            role="list"
-            aria-label="Channel read failures"
-            className={styles.channelStatusList}
-            style={{
-              fontSize: `${smallPx}px`,
-              lineHeight: `${captionLine}px`,
-              color: TEXT_COLOR,
-              overflowWrap: "anywhere",
-            }}
-          >
-            {[...failedChannelReads].map(([channel, reasons]) => (
-              <li key={channel}>
-                {`The latest read of ${channel} failed. Previously read events are still available. ${[...reasons].join(" ")}`}
-              </li>
-            ))}
-          </ul>
-        )}
+        {([["Channel read failures", failedChannelReads], ["Live Tail coverage", tailFailures]] as const)
+          .map(([label, failures]) => failures.size > 0 && (
+            <ul
+              key={label}
+              role="list"
+              aria-label={label}
+              className={styles.channelStatusList}
+              style={{
+                fontSize: `${smallPx}px`,
+                lineHeight: `${captionLine}px`,
+                color: TEXT_COLOR,
+                overflowWrap: "anywhere",
+              }}
+            >
+              {[...failures].map(([channel, reasons]) => (
+                <li key={channel}>
+                  {failures === tailFailures
+                    ? `Live Tail gap for ${channel}. `
+                    : `The latest read of ${channel} failed. Previously read events are still available. `}
+                  {[...reasons].join(" ")}
+                </li>
+              ))}
+            </ul>
+          ))}
       </div>
 
       <div

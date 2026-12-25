@@ -740,6 +740,32 @@ describe("clicking a dot", () => {
     expect(storeRange()).toEqual(rangeOf(30, 33));
   });
 
+  it.each(["pointer", "Space"] as const)("rejects a filtered-out record on %s before scene publication", (input) => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    const { laneSlider, rerender } = mount();
+    const target = pick(0, 0);
+    if (input === "pointer") {
+      down(laneSlider, target.x, target.y);
+    } else {
+      fireEvent.focus(laneSlider);
+      key(laneSlider, "Home");
+    }
+
+    const originalTab = useEvtxLayoutStore.getState().railTab;
+    rerender(stack(records.filter((record) => record.provider !== target.record.provider)));
+    expect(useEvtxStore.getState().records[target.record.id]).toBe(target.record);
+    if (input === "pointer") {
+      act(() => vi.advanceTimersByTime(100));
+      up(laneSlider, target.x, target.y);
+    } else {
+      key(laneSlider, " ");
+    }
+
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().railTab).toBe(originalTab);
+    expect(setTimeRangeSpy).not.toHaveBeenCalled();
+  });
+
   it("does nothing on empty lane space: no selection, no range, no toggle of a bucket", () => {
     const { laneSlider } = mount();
     seedRange(rangeOf(30, 33));

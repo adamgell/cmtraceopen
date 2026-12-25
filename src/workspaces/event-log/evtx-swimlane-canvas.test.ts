@@ -541,6 +541,16 @@ describe("hit-testing", () => {
       expect(hitTest(scene, GEOMETRY, px(0.5), py(0))!.record.message).toBe("earlier");
     });
 
+    it("picks the earlier 100 ns tick when equal-severity dots overlap", () => {
+      const later = rec({ timestamp: "2026-10-06T10:20:00.0000009Z" });
+      const earlier = rec({ timestamp: "2026-10-06T11:20:00.0000008+01:00" });
+      for (const records of [[later, earlier], [earlier, later]]) {
+        const scene = buildSwimlanes(records, "provider", "utc");
+        const x = px(scene.lanes[0].fractions[0]);
+        expect(hitTest(scene, GEOMETRY, x, py(0))?.record).toBe(earlier);
+      }
+    });
+
     it("(5) then the lower position in the lane", () => {
       const scene = sceneOf([
         [
