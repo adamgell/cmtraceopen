@@ -590,6 +590,7 @@ describe("chainCopyText", () => {
 describe("no string claims an entry is unplaced without proof", () => {
   const STRING_EXPORTS = new Set([
     // evtx-correlation-copy.ts
+    "CONFLICTING_ORIGINS_LIST_NOTE",
     "DOCK_SCOPE_NOTE",
     "LINKS_LOADING_TEXT",
     "NOT_IN_TIMELINE_NOTE",
@@ -740,6 +741,7 @@ describe("no string claims an entry is unplaced without proof", () => {
       emptyWindowText({ halfWidthMs: 75_000, narrowed: true, unreadSources: true, updating: false, unplacedTotal: 0 }).text,
       outsideWindowNote(1, 3) ?? "",
       outsideWindowNote(3, 5) ?? "",
+      copyExports.CONFLICTING_ORIGINS_LIST_NOTE,
       sharedOriginNote(1) ?? "",
       sharedOriginNote(4) ?? "",
       notReadNote(1, 3) ?? "",
@@ -1298,7 +1300,7 @@ describe("the notes shared by the dock and the Details context list", () => {
 
     it("say 'not listed' for the list, and never 'drawn'", () => {
       expect(ambiguousEventNote(2, "list")).toBe(
-        "2 entries of this window match this event, so which one it is cannot be told. They are not listed, and no link is shown.",
+        "The timeline cannot identify a unique entry for this event among 2 entries in this window. They are not listed, and no link is shown.",
       );
       expect(unmatchableNote(3, WIDTH, "list")).toBe(
         "This event has no record identity the timeline can match, so which of the 3 entries within \u00b15 min it is cannot be told. They are not listed, and no link is shown.",

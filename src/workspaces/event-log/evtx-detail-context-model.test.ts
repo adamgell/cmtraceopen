@@ -258,6 +258,39 @@ describe("the 12 nearest entries", () => {
     expect(model.rows.some((row) => row.isSelected)).toBe(false);
   });
 
+  it.each([{ provider: "Other" }, { eventId: 999 }])("keeps the selected ID ambiguous across distinct joins (%o)", (difference) => {
+    const selected = eventItem(20, t);
+    if (selected.origin.kind !== "event") throw new Error("Expected event fixture");
+    const other = { ...selected, origin: { ...selected.origin, ...difference } };
+    const counts = countsFor([synthetic("e", rid(20), rid(21))]);
+    const alone = ready({ window: windowAround(record, [selected, other]), counts });
+    expect.soft(alone.selected).toEqual({ status: "ambiguous", candidates: 2 });
+    expect.soft(alone.rows).toEqual([]);
+    expect.soft(alone.empty).toBeNull();
+    expect.soft(alone.notices).not.toContain(sharedOriginNote(1));
+    const model = ready({ window: windowAround(record, [other, selected, eventItem(21, t + 1_000)]), counts });
+    expect.soft(ids(model)).toEqual([rid(21)]);
+    expect.soft(model.rows.every((row) => row.link === null)).toBe(true);
+  });
+
+  it("lists an equivalent repeat once but discloses a nearby ID shared by different providers", () => {
+    const selected = eventItem(20, t);
+    const nearby = eventItem(21, t + 1_000);
+    if (nearby.origin.kind !== "event") throw new Error("Expected event fixture");
+    const counts = countsFor([synthetic("e", rid(20), rid(21))]);
+    const repeat = ready({ window: windowAround(record, [selected, nearby, { ...nearby }]), counts });
+    expect(ids(repeat)).toEqual([rid(20), rid(21)]);
+    expect(repeat.rows[1]?.link?.strength).toBe("exact");
+    expect(repeat.notices).toContain(sharedOriginNote(1));
+    const other = { ...nearby, origin: { ...nearby.origin, provider: "Other" } };
+    const model = ready({ window: windowAround(record, [selected, nearby, other]), counts });
+    expect.soft(ids(model)).toEqual([rid(20)]);
+    expect.soft(model.legend).toBeNull();
+    expect.soft(model.empty).toBeNull();
+    expect.soft(model.notices).not.toContain(sharedOriginNote(1));
+    expect.soft(model.notices.some((note) => /share/i.test(note) && /not listed/i.test(note))).toBe(true);
+  });
+
   it("lists identical duplicates once", () => {
     const model = ready({ window: windowAround(record, [...entries(), eventItem(21, T0 + 21_000)]) });
     expect(ids(model).filter((id) => id === rid(21))).toHaveLength(1);

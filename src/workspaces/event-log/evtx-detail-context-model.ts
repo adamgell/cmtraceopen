@@ -33,6 +33,7 @@
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import {
   ANALYSIS_BUILDING_TEXT,
+  CONFLICTING_ORIGINS_LIST_NOTE,
   DOCK_SCOPE_NOTE,
   LINKS_LOADING_TEXT,
   NOT_IN_TIMELINE_NOTE,
@@ -251,6 +252,7 @@ function captionFor(input: {
   halfWidthMs: number;
   apart: number | null;
   repeats: boolean;
+  conflicts: boolean;
 }): string {
   const width = windowWidthLabel(input.halfWidthMs);
   const plain = `${count(input.shown)} nearest`;
@@ -259,6 +261,7 @@ function captionFor(input: {
   const clauses = [
     input.apart === null ? null : `apart from the ${count(input.apart)} that may be ${input.subject}`,
     input.repeats ? "counting repeats once" : null,
+    input.conflicts ? "excluding entries with conflicting identities" : null,
   ].filter((clause): clause is string => clause !== null);
   const qualified = clauses.length === 0 ? "" : `, ${clauses.join(" and ")},`;
   const lead = input.apart === null ? plain : input.shown === 1 ? "The nearest" : `The ${plain}`;
@@ -285,7 +288,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   const center = window.centerMs;
   const idOf = (item: TimelineItem) => timelineOriginId(item.origin);
   // The entries read again under an origin already read: counted in the window, with no row of their own.
-  const repeats = repeatedItems(window.items, read.byId);
+  const repeats = repeatedItems(window.items, read.byId).filter((item) => !read.conflicts.has(idOf(item)));
 
   // ---- the rows: the selected event, then the nearest of the rest, shown in time order ----
   const selectedItem = originId === null ? null : (read.byId.get(originId) ?? null);
@@ -333,12 +336,12 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   // A row is "the nearest" only if nothing set aside is nearer: the entries that may be an ambiguous
   // event are left out of the rows, and one of them may be closer to the event than the farthest row.
   const nearerSetAside =
-    selected.status === "ambiguous" &&
+    selected.status === "ambiguous" && read.naming.size > 1 &&
     [...read.naming].some((id) => {
       const setAside = read.byId.get(id);
       return setAside !== undefined && Math.abs(setAside.timestampMs - center) < farthest;
     })
-      ? selected.candidates
+      ? read.naming.size
       : null;
   const repeatsNearer = repeats.some((item) => Math.abs(item.timestampMs - center) < farthest);
   const nearestProven =
@@ -352,6 +355,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   };
   push(windowNotice(window));
   push(sharedOriginNote(repeats.length));
+  if (read.conflicts.size > 0) push(CONFLICTING_ORIGINS_LIST_NOTE);
   if (pairedCounts === null) {
     push(LINKS_LOADING_TEXT);
   } else {
@@ -430,6 +434,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
             halfWidthMs: window.halfWidthMs,
             apart: nearerSetAside,
             repeats: repeatsNearer,
+            conflicts: read.conflicts.size > 0,
           }),
     legend: rows.some((row) => row.link !== null) ? linkLegend(subject) : null,
     notices,
