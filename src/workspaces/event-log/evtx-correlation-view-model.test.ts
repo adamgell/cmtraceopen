@@ -32,6 +32,7 @@ import {
   middleTruncate,
   placeInWindow,
   reconcileSelection,
+  shortEntryId,
   spanText,
   tickLabels,
   whyRows,
@@ -404,6 +405,16 @@ describe("lanes", () => {
 });
 
 describe("entryLabel", () => {
+  it("distinguishes a missing event ID from zero in full and pinned labels", () => {
+    const zero = eventItem(1, 0, "info", { eventId: 0 });
+    if (zero.origin.kind !== "event") throw new Error("an event origin");
+    const missing = { ...zero, origin: { ...zero.origin, eventIdMissing: true } };
+    expect([entryLabel(zero, undefined), shortEntryId(zero, undefined)]).toEqual(["0 · System", "0"]);
+    expect([entryLabel(missing, undefined), shortEntryId(missing, undefined)]).toEqual([
+      "(no event ID) · System", "(no event ID)",
+    ]);
+  });
+
   it("reads {eventId} and the channel for an event", () => {
     expect(entryLabel(eventItem(1, 0, "info", { eventId: 76, channel: "Admin" }), undefined)).toBe(
       "76 · Admin",
