@@ -14,13 +14,10 @@ import { useRailTextColors } from "./evtx-rail-text";
 import {
   coverageDisclosureKey,
   formatCoverageGap,
-  isTailOmissionSummary,
-  legacyCoverageDisclosureKey,
   summarizeCoverageGaps,
 } from "./evtx-coverage";
-import { useCoverageClaim, useCoverageClaims } from "./evtx-coverage-claims";
+import { type CoverageEntry, useCoverageClaim, useCoverageClaims, useCoverageEntries } from "./evtx-coverage-claims";
 import type { EventLogSourceCoverage, EvtxArchiveMember, EvtxCoverageGap } from "./types";
-
 const MAX_DISPLAYED_ARCHIVE_MEMBERS = 4_096;
 const NO_ARCHIVE_MEMBERS: readonly EvtxArchiveMember[] = [];
 const MAX_DISPLAYED_COVERAGE_GAPS = 100;
@@ -129,44 +126,6 @@ export function EvtxCoverageBanner(props: EvtxCoverageBannerProps) {
   if (props.variant === "announcer") return <CoverageAnnouncer />;
   if (props.variant === "rail") return <CoverageNotes visible={props.visible} />;
   return <GridBanner />;
-}
-
-interface CoverageEntry {
-  key: string;
-  text: string;
-  group: "gap" | "denied" | "total" | "polling";
-}
-
-function useCoverageEntries(): CoverageEntry[] {
-  const legacy = useEvtxStore((s) => s.coverageGaps);
-  const structured = useEvtxStore((s) => s.coverageDetails);
-  const tail = useEvtxStore((s) => s.tailCoverageGaps);
-  const manifest = useEvtxStore((s) => s.sourceManifest?.coverage);
-  return useMemo(() => {
-    const entries = new Map<string, CoverageEntry>();
-    for (const text of legacy) {
-      const key = legacyCoverageDisclosureKey(text);
-      if (!entries.has(key)) entries.set(key, { key, text, group: "gap" });
-    }
-    const legacyOnly = new Set(entries.keys());
-    const add = (gap: EvtxCoverageGap) => {
-      const key = coverageDisclosureKey(gap);
-      const text = formatCoverageGap(gap);
-      const legacyKey = legacyCoverageDisclosureKey(text);
-      if (legacyOnly.delete(legacyKey) && key !== legacyKey) entries.delete(legacyKey);
-      const previous = entries.get(key);
-      const group = isTailOmissionSummary(gap) ? "total"
-        : gap.kind === "tailPollingFallback" ? "polling"
-        : gap.kind === "accessDenied" ? "denied" : "gap";
-      if (!previous || previous.group === "gap") {
-        entries.set(key, { key, text: previous?.text ?? text, group });
-      }
-    };
-    tail.forEach(add);
-    structured.forEach(add);
-    for (const { path, reason, kind } of manifest ?? []) add({ source: path, reason, kind });
-    return [...entries.values()];
-  }, [legacy, tail, structured, manifest]);
 }
 
 type DeniedSource = Pick<EvtxCoverageGap, "source" | "remoteMachine"> & { manifest: boolean };

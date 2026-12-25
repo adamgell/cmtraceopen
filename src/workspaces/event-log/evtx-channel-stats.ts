@@ -421,6 +421,20 @@ function filePathOf(channel: EvtxChannelInfo): string | null {
   return typeof source === "object" && "file" in source ? source.file.path : null;
 }
 
+/** A zero-row EVTX can have an empty marker and a later recovery error for the same path. */
+export function hasConfirmedEmptyEventFile(
+  channels: readonly EvtxChannelInfo[],
+  details: readonly EvtxCoverageGap[],
+): boolean {
+  const bySource = indexGaps(details);
+  return channels.some((channel) => {
+    const path = filePathOf(channel);
+    if (channel.eventCount !== 0 || path === null || evtxStem(path) === null) return false;
+    const gaps = bySource.get(path);
+    return gaps !== undefined && gaps.some((gap) => gap.kind === "empty") && !gaps.some(isIncomplete);
+  });
+}
+
 interface ListedChannel {
   channel: EvtxChannelInfo;
   /** The live source name or each file path the channel came from. */
