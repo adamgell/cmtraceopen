@@ -35,6 +35,7 @@ import {
 } from "./evtx-comparison";
 import { buildComparisonPresentation } from "./evtx-chart-comparison";
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords } from "./evtx-filter";
+import { buildGroupSummaries, classifyChannelReads } from "./evtx-group-summaries";
 import type { EvtxChannelInfo, EvtxLevel, EvtxRecord } from "./types";
 
 /** The test types carry no Node globals; this is the one Node API the file touches. */
@@ -54,7 +55,8 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-const { cancelActiveLoad, comparePreviousPeriod, comparisonVisibility, useEvtxStore } = await import("./evtx-store");
+const { cancelActiveLoad, comparePreviousPeriod, comparisonVisibility, groupedLoadReads, useEvtxStore } =
+  await import("./evtx-store");
 
 const ALL_LEVELS: EvtxLevel[] = ["Critical", "Error", "Warning", "Information", "Verbose"];
 const ANCHOR = Date.parse("2026-08-10T12:00:00.000Z");
@@ -948,6 +950,45 @@ async function stoppedLoadOfSecurity(): Promise<void> {
   expect(useEvtxStore.getState().loadedChannels.has("Security")).toBe(false);
 }
 
+it("keeps a grouped zero scoped to the Event IDs actually read when Stop discards a clear", async () => {
+  await resetStore({
+    channels: LIVE_CHANNELS.map(liveInfo), selectedChannels: new Set(["System", "Security"]),
+    loadedChannels: new Set<string>(), filterEventIds: "1000",
+  });
+  const now = Date.now();
+  const system = useEvtxStore.getState().queryChannels(["System"]);
+  await untilQueries(1);
+  expect(queries[0].args.filter.eventIds).toEqual([{ kind: "single", id: 1000 }]);
+  queries[0].resolve(streamedReply(queries[0].args, [3, 1].map((hours) =>
+    record("System", { provider: "P", eventId: 1000, timestampEpoch: now - hours * HOUR })
+  )));
+  await system;
+  const security = useEvtxStore.getState().loadSelectedChannels();
+  await untilQueries(2);
+  expect(queries[1].args.channels).toEqual(["Security"]);
+  useEvtxStore.getState().setFilterEventIds("");
+  await cancelActiveLoad();
+  queries[1].resolve(streamedReply(queries[1].args, [], [STOPPED_GAP]));
+  await security;
+  useEvtxStore.getState().toggleChannel("Security");
+  const state = useEvtxStore.getState();
+  expect(queries).toHaveLength(2);
+  expect(state.channelReadThrough.get("System")).toMatchObject({ serverFiltered: true, returnedCount: 2 });
+  const trendFor = (filterEventIds: string) => buildGroupSummaries({
+    records: selectVisibleRecords({ ...state, filterEventIds, nowEpoch: now }), loadedRecords: state.records,
+    field: "provider", timeZoneMode: state.timeZoneMode, timeWindow: state.timeWindow, nowMs: now,
+    sourceMode: state.sourceMode, scopeChannels: [...state.selectedChannels],
+    loadReads: groupedLoadReads(state.channelReadThrough, filterEventIds, state.filterLevels),
+    channelReads: classifyChannelReads({
+      remoteMachine: state.remoteMachine, channels: state.channels, coverageDetails: state.coverageDetails,
+      manifestCoverage: [], legacyCoverage: state.coverageGaps, tailCoverage: state.tailCoverageGaps,
+      providerGapsMatter: false,
+    }),
+  }).summaries[0].trend.slice(-3);
+  expect(trendFor("1000")).toEqual([1, 0, 1]);
+  expect(trendFor("")).toEqual([1, null, 1]);
+});
+
 describe("when the current period is not fully loaded", () => {
   it("preserves the automatic cap on a bounded replay until the filter changes", async () => {
     await resetStore({ channels: [liveInfo("Security")], selectedChannels: new Set(["Security"]), loadedChannels: new Set<string>() });
@@ -1442,6 +1483,12 @@ describe("what fixes the anchor of a live comparison", () => {
     expect(outcome.status).toBe("partial");
     if (outcome.status !== "partial") return;
     expect(outcome.result.prior.anchorEpoch).toBe(ANCHOR);
+    expect(useEvtxStore.getState().channelReadThrough.get("System")).toMatchObject({
+      readThrough: outcome.result.prior.anchorEpoch,
+      returnedCount: 0,
+      oldestPlacedMs: null,
+      serverFiltered: false,
+    });
     expect(outcome.result.gaps).toEqual([
       "Current period: System may be missing up to 30 min at the start of its current period: the service evaluated its window at some point during a read that took 30 min.",
     ]);
