@@ -121,6 +121,7 @@ export async function groupedLinkedRecordIds(
   // A resolved log is a valid peer (null). An absent or conflicting endpoint is undefined.
   const origins = new Map<string, string | null | undefined>();
   const seenKeys = new Map<EvtxRecord, string>();
+  const mismatchedKeys = new Set<string>();
   function observe(origin: EventLogAnalysisTimelinePage["items"][number]["origin"], at: number | null) {
     const id = timelineOriginId(origin);
     const unique = Boolean(id) && !origins.has(id);
@@ -128,7 +129,7 @@ export async function groupedLinkedRecordIds(
       origins.set(id, unique ? null : undefined);
       return;
     }
-    const key = eventKey(ambiguous, origin.source, origin.machine, origin.channel,
+    const key = eventKey(mismatchedKeys, origin.source, origin.machine, origin.channel,
       origin.recordId, origin.recordIdText);
     const record = key && !ambiguous.has(key) ? byKey.get(key) : undefined;
     if (key && record) {
@@ -160,6 +161,17 @@ export async function groupedLinkedRecordIds(
     if (cancelled() || !validPage(page, status, offset)) return undefined;
   }
   if (placedEvents !== status.eventItems) return undefined;
+
+  // Wait for all pages so a mismatch can invalidate an alias observed in either order.
+  // A shared key cannot identify which record's alias to invalidate.
+  for (const key of mismatchedKeys) {
+    if (ambiguous.has(key)) continue;
+    const record = byKey.get(key);
+    if (!record) continue;
+    const observedKey = seenKeys.get(record);
+    if (observedKey !== undefined) ambiguous.add(observedKey);
+    ambiguous.add(key);
+  }
   function resolve(id: string): number | null | undefined {
     const key = origins.get(id);
     if (key == null) return key;
