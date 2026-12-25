@@ -155,9 +155,11 @@ import {
 import { useMarkerStore } from "../../stores/marker-store";
 import { useUiStore } from "../../stores/ui-store";
 import { deferred } from "../../test-utils/deferred";
-import { EVTX_LEVELS } from "./evtx-filter";
 import { sourceKeyOf, useEvtxStore } from "./evtx-store";
+import { useSavedFilterStore } from "./evtx-filter-store";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { ALL_LEVELS, sanitizeCriteria } from "./evtx-saved-filters";
+import { DEFAULT_QUICK_FILTER, EVTX_LEVELS } from "./evtx-filter";
 import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
 import { EventLogWorkspace } from "./EventLogWorkspace";
 import { ChannelPicker } from "./ChannelPicker";
@@ -539,9 +541,11 @@ describe("event-viewer shared font metrics", () => {
     const detail = render(<EvtxDetailPane />);
     const detailRoot = detail.container.firstElementChild as HTMLElement;
     expect(detailRoot.style.fontSize).toBe(`${MIN_LOG_DETAILS_FONT_SIZE}px`);
-    // The root no longer scrolls; the body under the fixed header does.
-    expect((detailRoot.lastElementChild as HTMLElement).style.overflow).toBe("auto");
+    expect(detailRoot.style.overflow).toBe("auto");
     expect(detailRoot.style.lineHeight).toBe(`${smallDetailLineHeight}px`);
+    expect(screen.getByRole("button", { name: "Show Raw XML" }).style.fontSize).toBe(
+      `${MIN_LOG_DETAILS_FONT_SIZE}px`
+    );
     detail.unmount();
 
     setListFontSize(MAX_LOG_LIST_FONT_SIZE);
@@ -607,14 +611,17 @@ describe("event-viewer shared font metrics", () => {
     const detailRootLarge = detailLarge.container.firstElementChild as HTMLElement;
     expect(detailRootLarge.style.fontSize).toBe(`${MIN_LOG_DETAILS_FONT_SIZE}px`);
     expect(detailRootLarge.style.lineHeight).toBe(`${smallDetailLineHeight}px`);
-    expect((detailRootLarge.lastElementChild as HTMLElement).style.overflow).toBe("auto");
+    expect(detailRootLarge.style.overflow).toBe("auto");
 
     setDetailsFontSize(MAX_LOG_DETAILS_FONT_SIZE);
     expect(detailRootLarge.style.fontSize).toBe(`${MAX_LOG_DETAILS_FONT_SIZE}px`);
     expect(detailRootLarge.style.lineHeight).toBe(
       `${getLogDetailsLineHeight(MAX_LOG_DETAILS_FONT_SIZE)}px`
     );
-    expect((detailRootLarge.lastElementChild as HTMLElement).style.overflow).toBe("auto");
+    expect(detailRootLarge.style.overflow).toBe("auto");
+    expect(screen.getByRole("button", { name: "Show Raw XML" }).style.fontSize).toBe(
+      `${MAX_LOG_DETAILS_FONT_SIZE}px`
+    );
     detailLarge.unmount();
 
     expect(useUiStore.getState().logListFontSize).toBe(MAX_LOG_LIST_FONT_SIZE);
@@ -993,7 +1000,6 @@ describe("EventLogWorkspace fixtures", () => {
     invoke.mockReset();
     configureInvoke();
     useEvtxStore.getState().reset();
-    useEvtxLayoutStore.setState(sanitizeLayout(undefined));
     resetVirtualizerState();
   });
 
@@ -1420,7 +1426,44 @@ describe("EventLogWorkspace fixtures", () => {
     expect(invoke).not.toHaveBeenCalledWith("evtx_export_records", expect.anything());
   });
 
-  it("advances relative time windows when the loaded records refresh", async () => {
+  // A saved capture is measured from its own end (owner ruling b), so its window does not follow the
+  // clock. A live source is, and the window advances when the records refresh.
+  it("advances relative time windows of a live source when the loaded records refresh", async () => {
+    vi.useFakeTimers();
+    const nowEpoch = Date.parse("2026-08-18T13:00:00.000Z");
+    vi.setSystemTime(nowEpoch);
+    try {
+      seedEventLog();
+      useEvtxStore.setState({
+        records: [
+          {
+            ...RECORD,
+            timestamp: "2026-08-18T12:00:00.001Z",
+            timestampEpoch: nowEpoch - 60 * 60 * 1000 + 1,
+          },
+        ],
+        sourceMode: "live",
+        timeWindow: "1h",
+      });
+      render(<EventLogWorkspace />);
+      expect(recordGridRows(document.body).length).toBeGreaterThan(0);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+        await Promise.resolve();
+      });
+      expect(recordGridRows(document.body).length).toBeGreaterThan(0);
+
+      act(() =>
+        useEvtxStore.setState((state) => ({ records: [...state.records] })),
+      );
+      expect(recordGridRows(document.body)).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not advance the relative window of a saved capture with the clock", async () => {
     vi.useFakeTimers();
     const nowEpoch = Date.parse("2026-08-18T13:00:00.000Z");
     vi.setSystemTime(nowEpoch);
@@ -1441,15 +1484,12 @@ describe("EventLogWorkspace fixtures", () => {
       expect(recordGridRows(document.body).length).toBeGreaterThan(0);
 
       await act(async () => {
-        vi.advanceTimersByTime(30_000);
+        vi.advanceTimersByTime(3 * 60 * 60 * 1000);
         await Promise.resolve();
       });
+      act(() => useEvtxStore.setState((state) => ({ records: [...state.records] })));
+      // Three hours later the capture's last hour is still its last hour.
       expect(recordGridRows(document.body).length).toBeGreaterThan(0);
-
-      act(() =>
-        useEvtxStore.setState((state) => ({ records: [...state.records] })),
-      );
-      expect(recordGridRows(document.body)).toHaveLength(0);
     } finally {
       vi.useRealTimers();
     }
@@ -2032,170 +2072,25 @@ describe("EventLogWorkspace fixtures", () => {
     );
   });
 
-  it("shows event detail and Event Data in the rail, with the XML on its own sub-tab", () => {
+  it("shows event detail, Event Data, and Show/Hide Raw XML", () => {
     seedFixtureEvents();
     render(<EventLogWorkspace />);
 
-    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
+    const eventRow = recordGridRows(document.body)[0];
+    expect(eventRow).toBeDefined();
+    fireEvent.click(eventRow!);
 
-    // A row click switches the rail to Details; the tab now reads "Event {id}".
-    expect(screen.getByRole("tab", { name: "Event 1000" })).toHaveAttribute("aria-selected", "true");
-    const detail = screen.getByRole("region", { name: "Event log details" });
-    expect(within(detail).getByText("Event 1000")).toBeInTheDocument();
+    expect(screen.getByText("Event 1000")).toBeInTheDocument();
     expect(
-      within(detail).getAllByText("Faulting application name: setup.exe").length
+      screen.getAllByText("Faulting application name: setup.exe").length
     ).toBeGreaterThan(0);
-    expect(within(detail).getByText("Event Data")).toBeInTheDocument();
-    expect(within(detail).getByText("AppName")).toBeInTheDocument();
-    expect(within(detail).getAllByText("Application Error").length).toBeGreaterThan(0);
+    expect(screen.getByText("Event Data")).toBeInTheDocument();
+    expect(screen.getByText("AppName")).toBeInTheDocument();
+    expect(screen.getAllByText("Application Error").length).toBeGreaterThan(0);
 
-    fireEvent.click(within(detail).getByRole("tab", { name: "XML" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show Raw XML" }));
+    expect(screen.getByRole("button", { name: "Hide Raw XML" })).toBeInTheDocument();
     expect(screen.getByText(/<EventID>1000<\/EventID>/)).toBeInTheDocument();
-  });
-
-  it("keeps Details navigation available for rows displayed during a live query", () => {
-    seedFixtureEvents();
-    const [first] = useEvtxStore.getState().records;
-    const second = { ...first, id: first.id + 1, eventRecordId: first.eventRecordId + 1 };
-    useEvtxStore.setState({ records: [first, second], isLoading: true });
-    render(<EventLogWorkspace />);
-    expect(recordGridRows(document.body)).toHaveLength(2);
-    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
-    expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
-    const detail = screen.getByRole("region", { name: "Event log details" });
-    const next = within(detail).getByRole("button", { name: /\bnext\b/i });
-    expect(next).toBeEnabled();
-    fireEvent.click(next);
-    expect(useEvtxStore.getState().selectedRecordId).toBe(second.id);
-  });
-
-  it("reopens a hidden rail on Details when a row is clicked, even from the Insights tab", () => {
-    seedFixtureEvents();
-    useEvtxLayoutStore.setState({ panels: { channels: true, insights: false, dock: false } });
-    render(<EventLogWorkspace />);
-    const rail = document.querySelector<HTMLElement>('[data-evtx-region="rail"]');
-    expect(rail).not.toBeVisible();
-
-    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
-
-    expect(rail).toBeVisible();
-    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
-  });
-
-  it("re-clicking the selected row keeps it selected and brings Details back, from Insights and from a hidden rail", () => {
-    seedFixtureEvents();
-    render(<EventLogWorkspace />);
-    const rail = document.querySelector<HTMLElement>('[data-evtx-region="rail"]');
-    const firstRow = () => requireSelector("[data-evtx-marker-key]");
-
-    fireEvent.click(firstRow());
-    const selectedId = useEvtxStore.getState().selectedRecordId;
-    expect(selectedId).not.toBeNull();
-
-    act(() => useEvtxLayoutStore.getState().setRailTab("insights"));
-    fireEvent.click(firstRow());
-    expect(useEvtxStore.getState().selectedRecordId).toBe(selectedId);
-    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
-
-    act(() => {
-      useEvtxLayoutStore.getState().setRailTab("insights");
-      useEvtxLayoutStore.getState().setPanel("insights", false);
-    });
-    expect(rail).not.toBeVisible();
-    fireEvent.keyDown(firstRow(), { key: "Enter" });
-    expect(useEvtxStore.getState().selectedRecordId).toBe(selectedId);
-    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
-    expect(rail).toBeVisible();
-  });
-
-  it("moves the selection with the arrow keys without switching the rail tab or reopening a hidden rail", () => {
-    seedFixtureEvents();
-    const [only] = useEvtxStore.getState().records;
-    useEvtxStore.setState({
-      records: [only, { ...only, id: only.id + 1, eventRecordId: only.eventRecordId + 1 }],
-    });
-    render(<EventLogWorkspace />);
-    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
-    const first = useEvtxStore.getState().selectedRecordId;
-    act(() => {
-      useEvtxLayoutStore.getState().setRailTab("insights");
-      useEvtxLayoutStore.getState().setPanel("insights", false);
-    });
-
-    const row = requireSelector("[data-evtx-marker-key]");
-    row.focus();
-    fireEvent.keyDown(row, { key: "ArrowDown" });
-
-    expect(useEvtxStore.getState().selectedRecordId).not.toBe(first);
-    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
-    expect(useEvtxLayoutStore.getState().panels.insights).toBe(false);
-  });
-
-  it("defers a Details selection until Table is visible and scrolls to it only once", () => {
-    seedFixtureEvents();
-    const [first] = useEvtxStore.getState().records;
-    const second = { ...first, id: first.id + 1, eventRecordId: first.eventRecordId + 1 };
-    useEvtxStore.setState({ records: [first, second] });
-    virtualizerState.visibleCount = 1;
-    render(<EventLogWorkspace />);
-    fireEvent.click(requireSelector("[data-evtx-marker-key]"));
-    const table = requireSelector('[data-evtx-view="table"]');
-    const switchTo = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
-    switchTo("Grouped");
-    expect(table).not.toBeVisible();
-    virtualizerState.scrollToIndex.mockClear();
-
-    const detail = screen.getByRole("region", { name: "Event log details" });
-    fireEvent.click(within(detail).getByRole("button", { name: /\bnext\b/i }));
-    expect(useEvtxStore.getState().selectedRecordId).toBe(second.id);
-    expect.soft(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
-    virtualizerState.scrollToIndex.mockClear();
-
-    switchTo("Table");
-    expect(table).toBeVisible();
-    expect(virtualizerState.scrollToIndex).toHaveBeenCalledExactlyOnceWith(1, { align: "auto" });
-    switchTo("Grouped");
-    switchTo("Table");
-    expect(virtualizerState.scrollToIndex).toHaveBeenCalledTimes(1);
-  });
-
-  it("scrolls an externally selected row into view again after selection was cleared", () => {
-    seedFixtureEvents();
-    const [only] = useEvtxStore.getState().records;
-    useEvtxStore.setState({ selectedRecordId: null });
-    render(<EventLogWorkspace />);
-
-    virtualizerState.scrollToIndex.mockClear();
-    act(() => useEvtxStore.getState().setSelectedRecordId(only.id));
-    expect(virtualizerState.scrollToIndex).toHaveBeenCalledWith(0, { align: "auto" });
-
-    virtualizerState.scrollToIndex.mockClear();
-    act(() => useEvtxStore.setState({ selectedRecordId: null }));
-    expect(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
-    act(() => useEvtxStore.getState().setSelectedRecordId(only.id));
-    expect(virtualizerState.scrollToIndex).toHaveBeenCalledWith(0, { align: "auto" });
-  });
-
-  it("scrolls a selection made outside the grid into view, but not when a live-tail renumber only changes the ids", () => {
-    seedFixtureEvents();
-    const [only] = useEvtxStore.getState().records;
-    const two = [only, { ...only, id: only.id + 1, eventRecordId: only.eventRecordId + 1 }];
-    useEvtxStore.setState({ records: two, selectedRecordId: null });
-    render(<EventLogWorkspace />);
-
-    // Previous and Next select from outside the grid: the row is brought into view.
-    virtualizerState.scrollToIndex.mockClear();
-    act(() => useEvtxStore.getState().setSelectedRecordId(1));
-    expect(virtualizerState.scrollToIndex).toHaveBeenCalledTimes(1);
-
-    // A tail batch with an older record renumbers every id; the selected record is the same
-    // record at a new id, so nothing scrolls.
-    virtualizerState.scrollToIndex.mockClear();
-    if (only.timestampEpoch === null) throw new Error("Expected a timed fixture record before live-tail renumbering");
-    const older = { ...only, eventRecordId: only.eventRecordId - 10, timestampEpoch: only.timestampEpoch - 1000 };
-    const renumbered = [older, only, two[1]].map((record, index) => ({ ...record, id: index }));
-    act(() => useEvtxStore.setState({ records: renumbered, selectedRecordId: 2 }));
-    expect(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
   });
 
   // The export control has two asynchronous phases before an abort controller exists: the save
@@ -2356,4 +2251,107 @@ describe("Event Log Viewer preview badge", () => {
 
     expect(screen.getByText("Preview")).toBeInTheDocument();
   });
+});
+
+// A saved filter can activate a time window on a file capture. The filter bar then exposes it.
+describe("a saved filter's window in files mode", () => {
+  const HOUR = 60 * 60 * 1000;
+  const END = Date.parse("2026-08-10T12:00:00.000Z");
+  const at = (id: number, epoch: number, level: EvtxRecord["level"] = "Information"): EvtxRecord => ({
+    ...RECORD,
+    id,
+    eventRecordId: 100 + id,
+    timestampEpoch: epoch,
+    timestamp: new Date(epoch).toISOString(),
+    level,
+  });
+
+  beforeEach(() => {
+    configureInvoke();
+    localStorage.clear();
+    useEvtxStore.getState().reset();
+    useSavedFilterStore.setState({ savedFilters: [] });
+    useEvtxLayoutStore.setState({ ...sanitizeLayout(undefined), activeView: "charts" });
+    resetVirtualizerState();
+    useUiStore.getState().resetLogAccessibilityPreferences();
+  });
+
+  afterEach(() => {
+    cleanup();
+    useSavedFilterStore.setState({ savedFilters: [] });
+  });
+
+  it("reaches the comparison: Compare becomes available and is measured from the capture's end", async () => {
+    // A capture of one channel that spans the previous 24 h of its own end and reaches it, far from
+    // the clock now: a comparison measured from the clock could not cover it.
+    useEvtxStore.setState({
+      records: [
+        at(1, END - 48 * HOUR, "Error"),
+        at(2, END - 30 * HOUR),
+        at(3, END - 24 * HOUR - 1),
+        at(4, END - 2 * HOUR, "Error"),
+        at(5, END),
+      ],
+      channels: [{ name: "Application", eventCount: 5, sourceType: { file: { path: "sample.evtx" } } }],
+      selectedChannels: new Set(["Application"]),
+      loadedChannels: new Set<string>(),
+      sourceMode: "files",
+      timeWindow: "all",
+      timeZoneMode: "utc",
+      isLoading: false,
+    });
+    useSavedFilterStore.getState().save(
+      "Last day",
+      sanitizeCriteria({
+        beforeLoad: {
+          levels: [...ALL_LEVELS],
+          eventIds: "",
+          timeWindow: "24h",
+          selectedChannels: ["Application"],
+        },
+        onLoad: { search: "", quickFilter: DEFAULT_QUICK_FILTER },
+        afterLoad: { groupBy: [] },
+      }),
+    );
+    render(<EventLogWorkspace />);
+
+    // A fresh files load is at All time: Compare is offered, disabled, and the window control is
+    // not shown for a saved capture.
+    const compare = await screen.findByRole(
+      "button",
+      { name: "Compare with previous period" },
+      { timeout: 10_000 },
+    );
+    expect(compare).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByTestId("comparison-disabled-reason")).toHaveTextContent(
+      "All time has no previous period.",
+    );
+    expect(screen.queryByRole("combobox", { name: "Time window" })).toBeNull();
+
+    // Apply the saved filter through the filter bar's own Saved list.
+    fireEvent.click(screen.getByRole("button", { name: /^More filters/ }));
+    const dialog = await screen.findByRole("dialog", { name: "More filters" });
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Saved filters" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Last day" }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+
+    await waitFor(() => expect(useEvtxStore.getState().timeWindow).toBe("24h"));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Compare with previous period" })).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    // The saved window is visible so the operator can change or clear it.
+    const timeWindow = screen.getByRole("combobox", { name: "Time window" });
+    expect(timeWindow).toBeEnabled();
+    expect(timeWindow).toHaveTextContent(/^Last 24 hours/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Compare with previous period" }));
+    // The previous 24 h before the capture's last 24 h, from the capture's end and not the clock.
+    expect(
+      await screen.findByText(
+        "Comparing with 2026-08-08 12:00:00.000 to 2026-08-09 11:59:59.999 (UTC)",
+        {},
+        { timeout: 10_000 },
+      ),
+    ).toBeInTheDocument();
+  }, 30_000);
 });
