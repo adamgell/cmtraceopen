@@ -266,6 +266,37 @@ describe("EventLogWorkspace coverage wiring", () => {
     expect(bannerLines()).toEqual([formatCoverageGap(SETUP_MISSING)]);
   });
 
+  it("moves a late gap and a narrower time range together when the new diagnosis lands", async () => {
+    answerBuildsFromInput();
+    showLoadedWorkspace([SYSTEM_LIMIT]);
+    const startMs = Date.parse(RECORD.timestamp);
+    const later = { ...RECORD, id: 2, eventRecordId: 102, timestampEpoch: startMs + 5000,
+      timestamp: new Date(startMs + 5000).toISOString() };
+    useEvtxStore.setState({ records: [RECORD, later], timeWindow: "all" });
+    render(<EventLogWorkspace />);
+    await screen.findByText("Coverage gaps (1)");
+    const panel = () => screen.getByLabelText("Operational diagnosis");
+    expect(panel()).toHaveTextContent("Scoped to 2 visible events");
+
+    let release!: () => void;
+    const gate = new Promise<void>((done) => { release = done; });
+    build.mockImplementationOnce(async ({ coverageGaps }: BuildInput) => {
+      await gate;
+      return { status: { sessionId: "filtered", revision: 2 }, initialPage: null, diagnosis: summaryFor(coverageGaps) };
+    });
+    act(() => {
+      useEvtxStore.setState(storeGaps([SYSTEM_LIMIT, SETUP_MISSING]));
+      useEvtxStore.getState().setTimeRange({ startMs, endMs: startMs + 1000 });
+    });
+    await waitFor(() => expect(build).toHaveBeenCalledTimes(2));
+    expect(panel()).toHaveTextContent("Scoped to 2 visible events");
+    expect(bannerLines()).toEqual([formatCoverageGap(SETUP_MISSING)]);
+    await act(async () => release());
+    await screen.findByText("Coverage gaps (2)");
+    expect(panel()).toHaveTextContent("Scoped to 1 visible event");
+    expect(bannerLines()).toEqual([]);
+  });
+
   it("keeps one announcer through the picker, the spinner and the loaded workspace", async () => {
     answerBuildsFromInput();
     render(<EventLogWorkspace />);
