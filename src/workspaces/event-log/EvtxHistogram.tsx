@@ -25,7 +25,7 @@ import { makeStyles, mergeClasses, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
-import { coverageForDisplay } from "./evtx-coverage";
+import { useCoverageEntries } from "./evtx-coverage-claims";
 import {
   HISTOGRAM_BAR_AREA_PX,
   HISTOGRAM_LEVEL_LABELS,
@@ -295,9 +295,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const listFontSize = useUiStore((s) => s.logListFontSize);
   const metrics = useMemo(() => getLogListMetrics(listFontSize), [listFontSize]);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
-  const legacyGaps = useEvtxStore((s) => s.coverageGaps);
-  const structuredGaps = useEvtxStore((s) => s.coverageDetails);
-  const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
+  const coverageEntries = useCoverageEntries();
 
   // A load can start and finish between renders. Observe the same transitions that clear
   // transient criteria so a refused preflight or a live append leaves the gesture intact.
@@ -325,8 +323,8 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     [visual],
   );
   const gapCount = useMemo(
-    () => coverageForDisplay(legacyGaps, structuredGaps, tailGaps).gapCount,
-    [legacyGaps, structuredGaps, tailGaps],
+    () => coverageEntries.filter((entry) => entry.group !== "polling").length,
+    [coverageEntries],
   );
 
   const plotRef = useRef<HTMLDivElement>(null);

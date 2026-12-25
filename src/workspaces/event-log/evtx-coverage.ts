@@ -264,6 +264,9 @@ export function mergeStructuredCoverageGaps(
 }
 
 const MAX_DIAGNOSIS_COVERAGE_GAPS = 256;
+/** The source a legacy gap string without a "source: " prefix is filed under. */
+const LEGACY_GAP_SOURCE = "event-log";
+
 function tailOmissionReason(count: string): string {
   return `${count} additional live tail diagnostics were coalesced`;
 }
@@ -352,7 +355,7 @@ export function mergeDiagnosisCoverageGaps(
   const tailGaps = tailCoverageGaps.filter((gap) => gap.kind !== "tailPollingFallback");
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
-    .map((gap) => legacyCoverageGap(gap, "event-log"));
+    .map((gap) => legacyCoverageGap(gap, LEGACY_GAP_SOURCE));
   const merged = mergeStructuredCoverageGaps(
     [],
     [
@@ -377,6 +380,44 @@ export function mergeDiagnosisCoverageGaps(
         "backend diagnosis also enforces an input cap",
     },
   ];
+}
+
+/** Tail diagnostics and remote sources can share a display line across distinct watches or machines. */
+export function coverageDisclosureKey(gap: EvtxCoverageGap): string {
+  return isTailOmissionSummary(gap) || gap.remoteMachine !== undefined ||
+    gap.tailWatchGeneration !== undefined || gap.tailSequence !== undefined
+    ? coverageGapKey(gap)
+    : formatCoverageGap(gap);
+}
+
+/** Legacy lines use the same source default and trimming as diagnosis. */
+export function legacyCoverageDisclosureKey(message: string): string {
+  return formatCoverageGap(legacyCoverageGap(message, LEGACY_GAP_SOURCE));
+}
+
+/** Only retained originals have a store key. Their order matches the actual delivery. */
+export function coverageInputKeys(retainedOriginals: readonly EvtxCoverageGap[]): readonly string[] {
+  return retainedOriginals.map(coverageDisclosureKey);
+}
+
+/**
+ * The store gap keys the listed rows name, joined through the ordinals the engine echoes on each
+ * row (`inputIndices`). The join survives the engine's redacted display projection, which rewrites
+ * a row's text. A row the surface only counts names no gap, so it is not passed here, and an
+ * engine-found row has no ordinals.
+ */
+export function listedCoverageKeys(
+  inputKeys: readonly string[],
+  listedRows: readonly { inputIndices?: readonly number[] }[],
+): Set<string> {
+  const keys = new Set<string>();
+  for (const row of listedRows) {
+    for (const ordinal of row.inputIndices ?? []) {
+      const key = inputKeys[ordinal];
+      if (key !== undefined) keys.add(key);
+    }
+  }
+  return keys;
 }
 
 /**
@@ -453,27 +494,6 @@ export function unmatchedReadErrors(reply: {
     unmatched.delete(formatCoverageGap(gap));
   }
   return [...unmatched];
-}
-
-export function coverageForDisplay(
-  legacyGaps: readonly string[],
-  structuredGaps: readonly EvtxCoverageGap[],
-  tailGaps: readonly EvtxCoverageGap[],
-) {
-  const tailDetails = tailGaps.filter(
-    (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
-  );
-  const tailTotals = tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort();
-  const polling = [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))];
-  const displayedSeparately = new Set([...tailTotals, ...polling].map((message) => message.trim()));
-  const gaps = [...new Set([
-    ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-    ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-    ...legacyGaps.filter((message) => !displayedSeparately.has(message.trim())),
-    ...tailDetails.map(formatCoverageGap),
-    ...structuredGaps.map(formatCoverageGap),
-  ])];
-  return { gaps, tailTotals, polling, gapCount: gaps.length + tailTotals.length };
 }
 
 /** Wording for the legacy string banner summary. */

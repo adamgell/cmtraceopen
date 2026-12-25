@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { EventLogSourceCoverage, EvtxCoverageGap, EvtxCoverageGapKind } from "./types";
+import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import {
   assertParseResultShape,
-  coverageForDisplay,
+  coverageInputKeys,
   formatCoverageGap,
+  legacyCoverageDisclosureKey,
+  listedCoverageKeys,
   mergeCoverageGaps,
   mergeDiagnosisCoverageGaps,
   mergeStructuredCoverageGaps,
@@ -541,21 +544,38 @@ describe("typed tail coverage", () => {
       .toEqual([unqualified, remote, total(source, "9007199254741004")]);
   });
 
-  it("keeps mirrored polling out of displayed gaps", () => {
-    const polling = { source: "System", kind: "tailPollingFallback" as const, reason: "using polling" };
-    const message = formatCoverageGap(polling);
-    expect(coverageForDisplay([message], [], [polling])).toEqual({
-      gaps: [], tailTotals: [], polling: [message], gapCount: 0,
-    });
+  it("keeps identical Live Tail text distinct by machine and kind when claiming one ordinal", () => {
+    const local = total("HOST-A/Security", "18");
+    const remote = { ...local, remoteMachine: "HOST-A" };
+    const literal = { source: local.source, kind: "limitReached" as const, reason: local.reason };
+    const input = mergeDiagnosisCoverageGaps([literal], [], [formatCoverageGap(literal)], [local, remote]);
+    expect(input).toEqual([local, remote, literal]);
+    const keys = coverageInputKeys(input);
+    expect(new Set(keys).size).toBe(3);
+    for (const ordinal of [0, 1, 2]) {
+      const claimed = listedCoverageKeys(keys, [{ inputIndices: [ordinal] }]);
+      expect(keys.map((key) => claimed.has(key))).toEqual(keys.map((_, index) => index === ordinal));
+    }
   });
 
-  it("counts a mirrored tail omission summary once alongside an independent read error", () => {
-    const summary = total("System", "3");
-    const message = formatCoverageGap(summary);
-    const error = "System: read interrupted";
-    expect(coverageForDisplay([message, error], [], [summary])).toEqual({
-      gaps: [error], tailTotals: [message], polling: [], gapCount: 2,
-    });
+  it("keeps local delivery losses from separate watch generations independently visible", () => {
+    const first = {
+      source: "Application",
+      kind: "tailDelivery" as const,
+      reason: "live tail batch 0 was not delivered",
+      tailSequence: 0,
+      tailWatchGeneration: 1,
+    };
+    const second = { ...first, tailWatchGeneration: 2 };
+    expect(formatCoverageGap(first)).toBe(formatCoverageGap(second));
+    const input = mergeDiagnosisCoverageGaps([first], [], [formatCoverageGap(first)], [second, { ...second }]);
+    expect(input).toEqual([first, second]);
+    const keys = coverageInputKeys(input);
+    expect(coverageInputKeys([{ ...second }])).toEqual([keys[1]]);
+    for (const ordinal of [0, 1]) {
+      const claimed = listedCoverageKeys(keys, [{ inputIndices: [ordinal] }]);
+      expect(input.filter((_, index) => !claimed.has(keys[index]))).toEqual([input[1 - ordinal]]);
+    }
   });
 
   it("keeps a successful polling fallback out of diagnosis gaps", () => {
@@ -587,6 +607,22 @@ describe("typed tail coverage", () => {
 });
 
 describe("diagnosis coverage gaps", () => {
+  it("keeps a CRLF-terminated remote refusal once alongside unrelated notices", () => {
+    const refusal = {
+      source: "LAB-A/Security",
+      remoteMachine: "LAB-A",
+      kind: "accessDenied" as const,
+      reason: "Zugriff verweigert (1314)\r\n",
+    };
+    expect(mergeDiagnosisCoverageGaps(
+      [refusal], [],
+      [formatCoverageGap(refusal), "Application: live batch 1 was not delivered"], [],
+    )).toEqual([
+      refusal,
+      { source: "Application", kind: "record", reason: "live batch 1 was not delivered" },
+    ]);
+  });
+
   it("does not infer a coverage kind from untyped reasons", () => {
     const refusal = { source: "Security", kind: "accessDenied" as const, reason: "Read refused" };
     expect(mergeDiagnosisCoverageGaps(
@@ -796,5 +832,132 @@ describe("unreadSourcesFrom: the store's coverage state, merged as the diagnosis
     }));
     expect(unreadSourcesFrom({ ...none, coverageDetails: many.slice(0, 1) })).toBe(false);
     expect(unreadSourcesFrom({ ...none, coverageDetails: many })).toBe(true);
+  });
+});
+
+describe("the shared coverage key", () => {
+  // The grid banner keys its lines with these and the rail claims a summary's input keys, so a gap
+  // and the diagnosis input it became must share one key or it shows twice or nowhere.
+  const keysOf = (...args: Parameters<typeof mergeDiagnosisCoverageGaps>) => {
+    const input = mergeDiagnosisCoverageGaps(...args);
+    return new Set(coverageInputKeys(input));
+  };
+
+  it("keys a legacy line with no source the way diagnosis files it", () => {
+    expect(legacyCoverageDisclosureKey("  reader stalled  ")).toBe(
+      "event-log: reader stalled",
+    );
+    const tail = { source: "live-tail", kind: "tailDelivery" as const, reason: "batch 4 was not received" };
+    expect(keysOf([], [], ["  reader stalled  "], [tail])).toEqual(
+      new Set(["event-log: reader stalled", "live-tail: batch 4 was not received"]),
+    );
+  });
+
+  it("keys a manifest row and its mirrored legacy line as one", () => {
+    const path = "C:\\Fixture\\EventLogs\\Security.evtx";
+    const reason = "source metadata access was denied";
+    const legacyKey = legacyCoverageDisclosureKey(`${path}: ${reason}`);
+    expect(legacyKey).toBe(`${path}: ${reason}`);
+    expect(
+      keysOf([], [{ kind: "accessDenied", path, reason }], [`${path}: ${reason}`], []),
+    ).toEqual(new Set([legacyKey]));
+  });
+
+  it("keys a located gap by its formatted line, legacy copy included", () => {
+    const gap = { source: "C:\\x.evtx", kind: "chunk" as const, reason: "chunk rejected", chunkId: 3 };
+    const line = formatCoverageGap(gap);
+    expect(line).toBe("C:\\x.evtx chunk 3: chunk rejected");
+    expect(legacyCoverageDisclosureKey(line)).toBe(line);
+    expect(keysOf([gap], [], [line], [])).toEqual(new Set([line]));
+  });
+
+  it("leaves gaps beyond the frontend bound out of the input keys", () => {
+    const gaps = Array.from({ length: 258 }, (_, index) => ({
+      source: `source-${index}`,
+      kind: "record" as const,
+      reason: `gap ${index}`,
+    }));
+    const keys = keysOf(gaps, [], [], []);
+    expect(keys.has("source-0: gap 0")).toBe(true);
+    expect(keys.has("source-254: gap 254")).toBe(true);
+    expect(keys.has("source-255: gap 255")).toBe(false);
+    expect(keys.has("source-257: gap 257")).toBe(false);
+  });
+});
+
+describe("claiming only the coverage rows a surface lists", () => {
+  const SYSTEM = { source: "System", kind: "record" as const, reason: "record unavailable" };
+  const PROFILE = {
+    source: "C:\\Users\\alice\\Downloads\\System.evtx",
+    kind: "chunk" as const,
+    reason: "chunk 3 is missing or zero-filled",
+    chunkId: 3,
+  };
+
+  it("keys the inputs that reach the engine at their own ordinal", () => {
+    expect(coverageInputKeys([SYSTEM, PROFILE])).toEqual([
+      formatCoverageGap(SYSTEM),
+      formatCoverageGap(PROFILE),
+    ]);
+    // A bounded transport's notice takes the next ordinal; it names no store gap.
+    expect(coverageInputKeys([SYSTEM])).toEqual([formatCoverageGap(SYSTEM)]);
+  });
+
+  it("joins a listed row to its gaps by ordinal, whatever the row's text says", () => {
+    const keys = coverageInputKeys([SYSTEM, PROFILE]);
+    // The engine's display projection rewrote the profile path; the ordinal still names it.
+    const redactedRow = { source: "C:\\Users\\[user]\\Downloads\\System.evtx", inputIndices: [1] };
+    expect(listedCoverageKeys(keys, [redactedRow])).toEqual(new Set([formatCoverageGap(PROFILE)]));
+    // One row may report several inputs.
+    expect(listedCoverageKeys(keys, [{ inputIndices: [0, 1] }])).toEqual(
+      new Set([formatCoverageGap(SYSTEM), formatCoverageGap(PROFILE)]),
+    );
+  });
+
+  it("names nothing through an engine-found row, an unknown ordinal, or an unlisted row", () => {
+    const keys = coverageInputKeys([SYSTEM]);
+    expect(listedCoverageKeys(keys, [{}, { inputIndices: [] }])).toEqual(new Set());
+    expect(listedCoverageKeys(keys, [{ inputIndices: [5] }])).toEqual(new Set());
+    expect(listedCoverageKeys(keys, [])).toEqual(new Set());
+  });
+});
+
+describe("which input ordinals reach the engine", () => {
+  const gap = (index: number) => ({
+    source: `Channel-${index}`,
+    kind: "record" as const,
+    reason: `gap ${index}`,
+  });
+  const oversized = { ...gap(0), reason: "x".repeat(5_000) };
+
+  it("is every gap when the transport carries them unchanged", () => {
+    expect(projectDiagnosisCoverageGaps([gap(0), gap(1)]).retainedOriginals).toHaveLength(2);
+  });
+
+  it("is every gap when it only compacts a field: its notice follows them", () => {
+    expect(projectDiagnosisCoverageGaps([oversized, gap(1)]).retainedOriginals).toHaveLength(2);
+  });
+
+  it("keeps original disclosure keys in wire order when a late refusal displaces a gap", () => {
+    const refusal = { ...gap(255), kind: "accessDenied" as const };
+    const ordinary = Array.from({ length: 254 }, (_, i) => gap(i + 1));
+    const input = [oversized, ...ordinary, refusal];
+    const projection = projectDiagnosisCoverageGaps(input);
+    expect(projection.gaps[0]).toEqual(refusal);
+    expect(projection.gaps[1].reason).toContain("…[truncated:");
+    expect(projection.gaps[255].source).toBe("diagnosis-input-projection");
+    expect(projection).toHaveProperty("retainedOriginals", [refusal, oversized, ...ordinary.slice(0, -1)]);
+    const keys = coverageInputKeys(projection.retainedOriginals);
+    expect(listedCoverageKeys(keys, [{ inputIndices: [0, 1, 255] }])).toEqual(
+      new Set([formatCoverageGap(refusal), formatCoverageGap(oversized)]),
+    );
+    expect(input[0]).toBe(oversized);
+    expect(input[255]).toBe(refusal);
+  });
+
+  it("stops one short at the transport bound: the notice takes the last ordinal", () => {
+    const full = [oversized, ...Array.from({ length: 255 }, (_, index) => gap(index + 1))];
+    expect(full).toHaveLength(256);
+    expect(projectDiagnosisCoverageGaps(full).retainedOriginals).toHaveLength(255);
   });
 });
