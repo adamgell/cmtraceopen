@@ -2,6 +2,50 @@ use cmtraceopen_parser::dsregcmd::{redacted_bundle_artifacts, DsregcmdBundleArti
 
 const STATUS: &str = "evidence/command-output/dsregcmd-status.txt";
 
+#[test]
+fn short_domain_in_export_paths() {
+    let export = |domain: &str, path: &str| {
+        redacted_bundle_artifacts(
+            &format!("AzureAdJoined : YES\nDomainName : {domain}\n"),
+            Default::default(),
+            vec![DsregcmdBundleArtifact {
+                relative_path: path.into(),
+                text: "ok".into(),
+            }],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+    };
+
+    for path in [
+        "evidence/ACME.txt",
+        "evidence/aCmE.backup.txt",
+        "evidence/ACME.backup/notes.txt",
+        r"evidence\aCmE.backup.txt",
+        r"evidence\AcMe.backup\notes.txt",
+    ] {
+        let error = export("ACME", path)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {path}"));
+        assert!(!error.to_ascii_lowercase().contains("acme"));
+    }
+
+    assert!(export("ALPHA", "evidence/review.aLpHa.notes.txt").is_err());
+    assert!(export("AC.ME", "evidence/ac.me.txt").is_err());
+    assert!(export("AC.ME", "evidence/ac.me.backup.txt").is_err());
+    assert!(export("AC.ME", "evidence/ac.me.backup/notes.txt").is_err());
+    assert!(export("AC.ME", "evidence/mac.me.backup.txt").is_ok());
+
+    for path in [
+        "evidence/ACMECORP.backup.txt",
+        "evidence/ACMECORP.backup/notes.txt",
+    ] {
+        let artifacts = export("ACME", path).unwrap();
+        assert!(artifacts
+            .iter()
+            .any(|artifact| artifact.relative_path == path));
+    }
+}
+
 fn project_one_artifact(path: &str, text: &str) -> String {
     redacted_bundle_artifacts(
         "AzureAdJoined : YES\n",

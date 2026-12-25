@@ -293,6 +293,12 @@ impl IdentityLiterals {
     }
 
     fn scrub_gap(&self, value: &str, before: Option<char>, after: Option<char>) -> String {
+        self.scrub_matching(value, |start, end| {
+            on_token_boundary(value, start, end, before, after)
+        })
+    }
+
+    fn scrub_matching(&self, value: &str, at_boundary: impl Fn(usize, usize) -> bool) -> String {
         if self.values.is_empty() {
             return value.to_string();
         }
@@ -338,7 +344,7 @@ impl IdentityLiterals {
             };
             let start = spans[first].1.start;
             let end = spans[last].1.end;
-            if literal.requires_boundary && !on_token_boundary(value, start, end, before, after) {
+            if literal.requires_boundary && !at_boundary(start, end) {
                 continue;
             }
             let best = matches
@@ -741,6 +747,15 @@ pub fn redacted_bundle_artifacts(
         .zip(decoded)
         .map(|(artifact, json)| {
             projection.check_export_name(&artifact.relative_path)?;
+            let path = artifact.relative_path.as_str();
+            // Dots can delimit a name or occur inside a classified domain. Match the whole literal first.
+            if projection.literals.scrub_matching(path, |start, end| {
+                (start == 0 || path[..start].ends_with(['/', '\\', '.']))
+                    && (end == path.len() || path[end..].starts_with(['/', '\\', '.']))
+            }) != path
+            {
+                return Err("Cannot export a bundle with a sensitive artifact path".into());
+            }
             // A file extension can hide a short identifier at the end of the stem.
             if let Some((stem, _)) = artifact
                 .relative_path
