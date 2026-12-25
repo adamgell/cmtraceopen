@@ -31,12 +31,11 @@ import {
   useEvtxLayoutStore,
   type EvtxRailTabId,
 } from "./evtx-layout-store";
-import { findRecordById, formatCount, recordDetailsLabel } from "./evtx-insights-data";
+import { findRecordById, formatCount, isWindowsEvent, recordDetailsLabel } from "./evtx-insights-data";
+import { readStateFor } from "./evtx-status-summary";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
-import { DERIVATION_THROTTLE_MS } from "./evtx-throttle";
-import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 
 interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
@@ -44,20 +43,26 @@ interface EvtxInsightsRailProps {
   records: readonly EvtxRecord[];
   /** The active view can restrict navigation to its expanded rows. */
   navigationRecords?: readonly EvtxRecord[];
+  /** Open log entries included separately in the analysis session. */
+  scopeLogCount?: number;
+  /** A source field query applies to the open logs, even if every line matches. */
+  sourceScoped?: boolean;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
   error?: string | null;
   /**
-   * What the session `summary` came from was built from: the visible, loaded and text-log counts,
-   * read once when the session was published. The workspace gives the Correlation view the same
-   * object, so the two surfaces state one scope for one session. Null when there is none.
+   * The shared keys of the gaps `summary` was built from, by input ordinal (`coverageInputKeys`).
+   * Retained with the summary, so the panel claims only gaps of the summary it shows.
    */
-  scope?: ScopeDisclosureInput | null;
+  summaryCoverageInput?: readonly string[] | null;
 }
 
 /** Tabs the rail can show today, in order. Phase 10c adds "chains" between the two. */
 const RAIL_TABS: readonly EvtxRailTabId[] = ["insights", "details"];
+
+/** Record summaries publish at most once per this long (spec section 11, the 75 ms precedent). */
+export const INSIGHTS_DEBOUNCE_MS = 75;
 
 /**
  * The one event ID a quick filter is showing, or null: the applied filter is in Event IDs mode, shows
@@ -82,8 +87,8 @@ export function quickFilterAfterEventIdClick(
   shown: EvtxQuickFilter,
   eventId: number,
 ): EvtxQuickFilter {
-  if (soleQuickFilterEventId(applied) === eventId) return { ...applied, query: "" };
-  return { ...shown, mode: "eventIds", action: "show", query: String(eventId) };
+  const query = soleQuickFilterEventId(applied) === eventId ? "" : String(eventId);
+  return { ...shown, mode: "eventIds", action: "show", query };
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
@@ -144,9 +149,11 @@ export function EvtxInsightsRail({
   summary,
   records,
   navigationRecords = records,
+  scopeLogCount = 0,
+  sourceScoped = false,
   pending = false,
   error = null,
-  scope = null,
+  summaryCoverageInput = null,
 }: EvtxInsightsRailProps) {
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
@@ -180,19 +187,44 @@ export function EvtxInsightsRail({
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
-  // The session's scope is stored WITH the summary, so the scope line states the scope the shown
-  // numbers were built from, never the new count beside old numbers. It is the workspace's scope
-  // for that session, not the store's records now: the loaded count is read once, at the publish.
+  // Snapshot the counts with each completed diagnosis so a pending build cannot change its scope.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
     records: readonly EvtxRecord[];
-    scope: ScopeDisclosureInput | null;
+    scopeCount: number | null;
+    scopeTextCount: number;
+    scopeLogCount: number;
+    loadedCount: number | undefined;
+    coverageInput: readonly string[] | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
+    const { sourceMode, loadedChannels, timeRange } = useEvtxStore.getState();
+    let scopeTextCount = 0;
+    let loadedCount = storeRecords.length;
+    if (sourceMode !== "live") {
+      for (const record of records) {
+        if (!isWindowsEvent(record)) scopeTextCount += 1;
+      }
+      if (scopeLogCount > 0) {
+        for (const record of storeRecords) {
+          if (!isWindowsEvent(record)) loadedCount -= 1;
+        }
+      }
+    }
+    const events = records.length - scopeTextCount;
+    const eventsRead = events > 0 || readStateFor({
+      sourceMode,
+      loadedChannelCount: loadedChannels.size,
+      records: storeRecords,
+    }) === "events";
     lastBuildRef.current = {
       summary,
       records,
-      scope,
+      scopeCount: eventsRead ? events : null,
+      scopeTextCount,
+      scopeLogCount,
+      loadedCount: timeRange !== null || sourceScoped ? undefined : loadedCount,
+      coverageInput: summaryCoverageInput,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
@@ -201,10 +233,11 @@ export function EvtxInsightsRail({
 
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
-  const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
-  // Keep a retained diagnosis and its cards together. The live Details series
-  // and initial diagnosis still follow the throttled input independently.
-  const cardRecords = insightsActive ? (pending && shown ? shown.records : debouncedRecords) : NO_RECORDS;
+  const debouncedRecords = useThrottledRecords(records, INSIGHTS_DEBOUNCE_MS);
+  // Publish a completed diagnosis and its cards together even if the throttle still holds older
+  // rows. Retain that snapshot during a refresh. Other live batches follow the throttle.
+  const useSnapshot = shown && (pending || shown.records === records);
+  const cardRecords = insightsActive ? (useSnapshot ? shown.records : debouncedRecords) : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -318,12 +351,16 @@ export function EvtxInsightsRail({
           records={cardRecords.length > 0 ? cardRecords : undefined}
           updating={pending}
           error={error}
-          scopeCount={shown?.scope?.visibleCount ?? null}
-          scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
-          scopeLogCount={shown?.scope?.textLogCount ?? 0}
-          loadedCount={shown?.scope?.textLogsScoped ? undefined : shown?.scope?.loadedCount}
+          scopeCount={shown?.scopeCount ?? null}
+          // The panel is on screen only while the rail is shown on the tab that renders it (a
+          // persisted tab this build lacks renders Insights, so it counts as Insights here).
+          visible={insightsActive}
+          coverageInput={shown?.coverageInput ?? null}
+          scopeTextCount={shown?.scopeTextCount ?? 0}
+          scopeLogCount={shown?.scopeLogCount ?? 0}
+          loadedCount={shown?.loadedCount}
           onFilterToFinding={filterToFinding}
-          onFilterToEventId={filterToEventId}
+          onFilterToEventId={cardRecords === records ? filterToEventId : undefined}
           activeEventId={activeEventId}
         />
       </div>
