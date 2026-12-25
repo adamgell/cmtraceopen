@@ -184,7 +184,7 @@ export function EvtxViewNameDialog({
                   setError(null);
                 }}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                     event.preventDefault();
                     save();
                   }

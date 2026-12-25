@@ -612,6 +612,18 @@ describe("EvtxViewStrip", () => {
       expect(useEvtxViewStore.getState().views[0].layout).toBeNull();
     });
 
+    it("leaves Enter to the input method until composition finishes", () => {
+      const dialog = openDialog();
+      const name = within(dialog).getByRole("textbox", { name: /Name/ });
+      fireEvent.change(name, { target: { value: "入力" } });
+      expect(fireEvent.keyDown(name, { key: "Enter", isComposing: true })).toBe(true);
+      expect(dialog).toBeVisible();
+      expect(useEvtxViewStore.getState().views).toHaveLength(0);
+      fireEvent.change(name, { target: { value: "入力完了" } });
+      fireEvent.keyDown(name, { key: "Enter", isComposing: false });
+      expect(useEvtxViewStore.getState().views.map((view) => view.name)).toEqual(["入力完了"]);
+    });
+
     it("submits on Enter", () => {
       const dialog = openDialog();
       const name = within(dialog).getByRole("textbox", { name: /Name/ });
