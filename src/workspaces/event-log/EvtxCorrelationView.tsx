@@ -525,11 +525,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   );
 
   const activateMarker = useCallback(
-    (marker: PlotMarker) => {
+    (marker: PlotMarker, inputs: readonly EvtxRecord[]) => {
       if (data.updating || !hasItems) return;
+      const loadedEvidenceIndex = () => loadedOriginIndex(inputs);
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
-      const resolution = resolveOriginRecords(item.origin, loadedOriginIndex(data.inputRecords));
+      const resolution = resolveOriginRecords(item.origin, loadedEvidenceIndex());
       if (resolution.kind === "notEvent") {
         reply("A text-log line is not an event record, so there is no record to select.");
       } else if (resolution.kind === "noUsableIdentity") {
@@ -545,7 +546,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [data.updating, data.inputRecords, hasItems, itemsById, reply],
+    [data.updating, hasItems, itemsById, reply],
   );
 
   const filterToChain = () => {
@@ -828,7 +829,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                   sizes={sizes}
                   label={`Lane plot for ${chainAccessibleName(chain)}: ${chain.memberCount.toLocaleString()} entries across ${plot.lanes.length.toLocaleString()} sources. Sequence lists the same entries in order.`}
                   markerName={markerName}
-                  onActivate={activateMarker}
+                  onActivate={(marker) => activateMarker(marker, data.inputRecords)}
                   onEscape={() => listRef.current?.focus()}
                 />
                 {plotNotice !== null && (
