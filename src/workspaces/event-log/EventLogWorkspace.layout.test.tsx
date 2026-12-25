@@ -27,8 +27,9 @@ vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({
   EvtxTimeline: () => <div data-testid="records-table">records</div>,
 }));
-vi.mock("./EvtxDetailPane", () => ({
-  EvtxDetailPane: () => <div role="region" aria-label="Event log details" />,
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  invoke: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("./EventDiagnosisPanel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./EventDiagnosisPanel")>()),
@@ -339,6 +340,53 @@ describe("EventLogWorkspace three-column shell", () => {
     activate();
     act(() => useEvtxLayoutStore.setState(hidden));
     activate();
+  });
+
+  it("navigates Details through expanded Grouped events in display order", () => {
+    onTestFinished(stubGroupedViewport(1000));
+    // Event 1 is older than the eight expanded items. Group 99 is opened first but sorts last.
+    const records = [42, 42, 42, 42, 42, 42, 42, 42, 42, 99, 99].map((eventId, index) => {
+      const id = index + 1;
+      const timestampEpoch = Date.parse(RECORD.timestamp) + id * 1000;
+      return {
+        ...RECORD, id, eventRecordId: 100 + id, eventId, timestampEpoch,
+        timestamp: new Date(timestampEpoch).toISOString(), message: `Example event ${id}`,
+      };
+    });
+    useEvtxStore.setState({ records, sortField: "time", sortDirection: "asc" });
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+    const toggle = (id: number) =>
+      fireEvent.click(grid.getByRole("button", { name: new RegExp(`^Event ID ${id},`) }));
+    toggle(99);
+    toggle(42);
+    const order = () => grid.getAllByTestId("evtx-grouped-item-message").map((row) => row.textContent);
+    const expected = [9, 8, 7, 6, 5, 4, 3, 2, 11, 10];
+    expect(order()).toEqual(expected.map((id) => `Example event ${id}`));
+    const nav = (name: string) =>
+      within(screen.getByRole("region", { name: "Event log details" })).getByRole("button", { name });
+    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[0]);
+    expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
+    for (const id of expected.slice(1)) {
+      fireEvent.click(nav("Next event"));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(id);
+    }
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+    for (const id of expected.slice(0, -1).reverse()) {
+      fireEvent.click(nav("Previous event"));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(id);
+    }
+    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[7]);
+    toggle(99);
+    expect(order()).toEqual(expected.slice(0, 8).map((id) => `Example event ${id}`));
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(nav("Previous event"));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    toggle(42);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
   });
 
   it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", () => {

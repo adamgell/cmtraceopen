@@ -38,6 +38,8 @@ interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
+  /** The active view can restrict navigation to its expanded rows. */
+  navigationRecords?: readonly EvtxRecord[];
   /** Open log entries included separately in the analysis session. */
   scopeLogCount?: number;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
@@ -109,6 +111,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 export function EvtxInsightsRail({
   summary,
   records,
+  navigationRecords = records,
   scopeLogCount = 0,
   pending = false,
   error = null,
@@ -288,7 +291,7 @@ export function EvtxInsightsRail({
         >
           <EvtxDetailPane
             visibleRecords={debouncedRecords}
-            navigationRecords={records}
+            navigationRecords={navigationRecords}
             findings={findings}
           />
         </div>

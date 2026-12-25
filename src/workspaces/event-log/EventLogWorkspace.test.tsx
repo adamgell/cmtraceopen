@@ -2167,11 +2167,43 @@ describe("EventLogWorkspace fixtures", () => {
     expect(useEvtxLayoutStore.getState().panels.insights).toBe(false);
   });
 
+  it("keeps Grouped navigation during a tail merge without scrolling a renumbered selection", () => {
+    seedFixtureEvents();
+    const [first] = useEvtxStore.getState().records;
+    const second = { ...first, id: 1, eventRecordId: first.eventRecordId + 1 };
+    useEvtxStore.setState({ records: [first, second] });
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+    fireEvent.click(grid.getByRole("button", { name: /^Event ID 1000,/ }));
+    fireEvent.click(screen.getAllByTestId("evtx-grouped-item-message")[0]);
+    const detail = within(screen.getByRole("region", { name: "Event log details" }));
+    const next = () => detail.getByRole("button", { name: "Next event" });
+    expect(useEvtxStore.getState().selectedRecordId).toBe(second.id);
+    expect(next()).not.toHaveAttribute("aria-disabled", "true");
+    virtualizerState.scrollToIndex.mockClear();
+
+    // A live merge reuses the record objects while inserting older rows.
+    const earlier = { ...first, id: 0, eventRecordId: 1, channel: "Unselected" };
+    act(() => {
+      first.id = 1;
+      second.id = 2;
+      useEvtxStore.setState({ records: [earlier, first, second], selectedRecordId: second.id });
+    });
+    expect.soft(next()).not.toHaveAttribute("aria-disabled", "true");
+    expect.soft(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
+    fireEvent.click(next());
+    expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
+    act(() => useEvtxStore.setState({ records: [first] }));
+    expect(detail.getByRole("button", { name: "Previous event" })).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("defers a Details selection until Table is visible and scrolls to it only once", () => {
     seedFixtureEvents();
     const [first] = useEvtxStore.getState().records;
     const second = { ...first, id: first.id + 1, eventRecordId: first.eventRecordId + 1 };
-    useEvtxStore.setState({ records: [first, second] });
+    const third = { ...first, id: first.id + 2, eventRecordId: first.eventRecordId + 2 };
+    useEvtxStore.setState({ records: [first, second, third] });
     virtualizerState.visibleCount = 1;
     render(<EventLogWorkspace />);
     fireEvent.click(requireSelector("[data-evtx-marker-key]"));
@@ -2179,12 +2211,15 @@ describe("EventLogWorkspace fixtures", () => {
     const switchTo = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
     switchTo("Grouped");
     expect(table).not.toBeVisible();
+    const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+    fireEvent.click(grid.getByRole("button", { name: /^Event ID 1000,/ }));
     virtualizerState.scrollToIndex.mockClear();
 
     const detail = screen.getByRole("region", { name: "Event log details" });
-    fireEvent.click(within(detail).getByRole("button", { name: /\bnext\b/i }));
+    // Grouped is newest first (third, second, first), with a heading at index zero.
+    fireEvent.click(within(detail).getByRole("button", { name: "Previous event" }));
     expect(useEvtxStore.getState().selectedRecordId).toBe(second.id);
-    expect.soft(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
+    expect(virtualizerState.scrollToIndex).toHaveBeenCalledExactlyOnceWith(2, { align: "auto" });
     virtualizerState.scrollToIndex.mockClear();
 
     switchTo("Table");
