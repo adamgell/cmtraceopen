@@ -395,7 +395,7 @@ export function EventLogWorkspace() {
   const activeView = useEvtxLayoutStore((s) => s.activeView);
   const groupedAnalysis = activeView === "grouped" && !isLoading && !logStoreLoading && analysis &&
     analysis.snapshot.records === analysisRecords &&
-    analysis.snapshot.entries === scopedLogEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
+    analysis.snapshot.entries === analysisEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
     ? analysis : null;
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
