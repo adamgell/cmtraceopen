@@ -291,6 +291,24 @@ describe("the chain list (spec 8.11)", () => {
     expect(screen.getAllByText("No correlation chains were found in this session.").length).toBe(1);
   });
 
+  it("qualifies an empty result when a group over 256 names only per-origin gaps", () => {
+    const items = Array.from({ length: 257 }, (_, i) => eventItem(i + 10, T0));
+    const sources = items.map((_, i) => ({ source: rid(i + 10) }));
+    const gaps = classifyCoverageGaps(sources, sources.length);
+    const scope = { visibleCount: items.length, loadedCount: items.length, textLogCount: 0 };
+    const stray = eventItem(9, T0 + 3_000);
+    const { update } = show(makeData({ items, edges: [], gaps, scope }), [stray]);
+    expect(screen.queryByText("No correlation chains were found in this session.")).toBeNull();
+    expect(screen.getByText("No chains were found among the edges that were loaded.")).toBeInTheDocument();
+    const notices = screen.getByTestId("correlation-notices");
+    expect(notices).toHaveTextContent(/coverage gaps?.*some entries/i);
+    expect(notices).not.toHaveTextContent(/engine limited correlation|paged and bounded/i);
+
+    update(pairData({ gaps }));
+    expect(screen.queryByTestId("correlation-notices")).toBeNull();
+    expect(screen.getByRole("group", { name: "Legend" })).toHaveTextContent("not linked (no line)");
+  });
+
   it("marks a partial chain and counts its entries from every member (acceptance 11)", () => {
     // Member 2's item was never read: it is unresolved, not absent.
     const edges = fixtureEdges("exactPair");
