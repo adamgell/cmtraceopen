@@ -214,7 +214,8 @@ const useStyles = makeStyles({
     fontVariantNumeric: "tabular-nums",
   },
   legend: {
-    width: "84px",
+    minWidth: "84px",
+    width: "6.5em",
     flexShrink: 0,
     boxSizing: "border-box",
     display: "flex",
@@ -238,7 +239,7 @@ const useStyles = makeStyles({
       outlineColor: "CanvasText",
     },
   },
-  zone: { fontFamily: tokens.fontFamilyNumeric, whiteSpace: "nowrap" },
+  zone: { fontFamily: tokens.fontFamilyNumeric, whiteSpace: "normal" },
   notes: { margin: "2px 0 0" },
   visuallyHidden: {
     position: "absolute",
@@ -287,6 +288,24 @@ interface EvtxHistogramProps {
   records: readonly EvtxRecord[];
   /** A load is running: the records are being replaced and nothing can be said about them. */
   loading: boolean;
+}
+
+function fitAxisTicks(ticks: ReturnType<typeof buildAxisTicks>, width: number, fontSize: number) {
+  if (width <= 0 || ticks.length <= 2) return ticks;
+  // Keep the bucket edges fixed. Endpoints face inward while interior labels are centered.
+  const labelWidth = Math.max(...ticks.map((tick) => tick.label.length)) * fontSize * 0.625;
+  const last = ticks.length - 1;
+  for (let step = 1; step < last; step++) {
+    if (last % step !== 0) continue;
+    const subset = ticks.filter((_, index) => index % step === 0);
+    const fits = subset.every((tick, i) => {
+      if (i === 0) return true;
+      const gap = (tick.fraction - subset[i - 1].fraction) * width;
+      return gap >= labelWidth * (i === 1 || i === subset.length - 1 ? 1.5 : 1) + 8;
+    });
+    if (fits) return subset;
+  }
+  return [ticks[0], ticks[last]];
 }
 
 export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
@@ -374,7 +393,22 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   const smallPx = Math.max(10, metrics.fontSize - 3);
   const axisHeight = Math.max(16, Math.round(axisPx * 1.5));
   const captionLine = Math.round(smallPx * 1.4);
-  const ticks = useMemo(() => buildAxisTicks(view, timeZoneMode), [view, timeZoneMode]);
+  const axisRef = useRef<HTMLDivElement>(null);
+  const [axisWidth, setAxisWidth] = useState(0);
+  useLayoutEffect(() => {
+    const axis = axisRef.current;
+    if (!axis) return;
+    const measure = () => setAxisWidth(axis.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(axis);
+    return () => observer.disconnect();
+  }, []);
+  const ticks = useMemo(
+    () => fitAxisTicks(buildAxisTicks(view, timeZoneMode), axisWidth, axisPx),
+    [view, timeZoneMode, axisWidth, axisPx],
+  );
 
   const appliedSpan = ready && timeRange !== null ? spanOfRange(view, timeRange) : null;
   const appliedOnPlot = ready && timeRange !== null ? rangeOnPlot(view, timeRange) : null;
@@ -773,6 +807,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
           )}
           <div
             aria-hidden="true"
+            ref={axisRef}
             className={styles.axis}
             style={{
               height: `${axisHeight}px`,
