@@ -34,6 +34,7 @@ import { useUiStore } from "../../stores/ui-store";
 import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS, scopeFailureText } from "./EvtxCorrelationView";
 import viewSource from "./EvtxCorrelationView.tsx?raw";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
+import { originLookup } from "./evtx-correlation-origin-index";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { pickRailTextColors } from "./evtx-rail-text";
@@ -965,6 +966,25 @@ describe("selecting an entry's record from the plot", () => {
 
     act(() => useEvtxStore.setState({ filterEventIds: "101" }));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+  });
+
+  it.each(["conflicting", "unknown", "missing"])("does not select a preferred marker with %s origins", (state) => {
+    seedStore([recordFor(1)]);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    const data = pairData();
+    const item = requireFixture(data.itemsById.get(rid(1)));
+    if (item.origin.kind !== "event") throw new Error("Expected event fixture");
+    const other = { ...item, origin: { ...item.origin, provider: "Other" } };
+    const origins = state === "unknown" ? null : state === "missing" ? new Map() : originLookup([item, other], []);
+    const { update } = show({ ...data, origins });
+    const activate = () => fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
+    activate();
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect.soft(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    update({ ...data, origins: originLookup([item, { ...item }], []) });
+    activate();
+    expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
   });
 
   it("does not open replacement records through a stale marker while updating", () => {
