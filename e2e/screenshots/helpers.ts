@@ -21,6 +21,12 @@ export async function dismissSplash(page: Page): Promise<void> {
   await page.waitForSelector("#splash", { state: "detached", timeout: 15_000 });
 }
 
+export async function captureElementScreenshot(page: Page, name: string, element: Locator): Promise<void> {
+  await expect(element).toBeVisible();
+  await assertNoHostPaths(page, name);
+  await element.screenshot({ animations: "disabled", path: path.join(outputDirectory, name) });
+}
+
 export async function captureScreenshot(
   page: Page,
   name: string,

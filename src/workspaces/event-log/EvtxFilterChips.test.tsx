@@ -23,6 +23,7 @@ import {
   type EvtxRecordScopeKind,
 } from "./evtx-filter";
 import { useEvtxStore } from "./evtx-store";
+import { requireSelector } from "./evtx-test-dom";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
 import { useUiStore } from "../../stores/ui-store";
@@ -548,7 +549,7 @@ describe("EvtxFilterChips", () => {
     seed({ filterSearch: "logon", isLoading: true });
     // The workspace passes an empty visible list while loading.
     render(<EvtxFilterChips visibleCount={0} loadedCount={0} />);
-    const readout = document.querySelector("[data-evtx-filter-count]")!;
+    const readout = requireSelector("[data-evtx-filter-count]");
     expect(readout.textContent).toBe("Loading events...");
     expect(readout.textContent).not.toMatch(/Showing/);
   });
@@ -556,7 +557,7 @@ describe("EvtxFilterChips", () => {
   it("sizes the chips at f - 2 from the list font with an explicit line height", () => {
     seed({ filterSearch: "logon" });
     const { unmount } = render(<EvtxFilterChips visibleCount={1} loadedCount={1} />);
-    const row = () => document.querySelector<HTMLElement>("[data-evtx-region='chip-row']")!;
+    const row = () => requireSelector("[data-evtx-region='chip-row']");
     // The default list size is 13: chips at 11 px on a 16 px line, so a chip is 16 + 2 x 2 padding
     // + 2 x 1 border = 22 px and the row 22 + 6 = 28 px (spec 5.1: about 26). Inherited, the
     // provider's 20 px line made the chip 26 px and the row 32.
@@ -573,7 +574,7 @@ describe("EvtxFilterChips", () => {
   it("draws the readout in the numeric font with tabular figures", () => {
     seed({ filterSearch: "logon" });
     render(<EvtxFilterChips visibleCount={1} loadedCount={1} />);
-    const readout = document.querySelector("[data-evtx-filter-count]")!;
+    const readout = requireSelector("[data-evtx-filter-count]");
     expect(rulesText(readout)).toMatch(/font-family:\s*var\(--fontFamilyNumeric\)/);
     expect(rulesText(readout)).toMatch(/font-variant-numeric:\s*tabular-nums/);
   });
@@ -847,15 +848,16 @@ describe("EvtxFilterChips with the transient criteria", () => {
   it("draws the Time chip in the selection colors and no other chip", () => {
     arm();
     render(<EvtxFilterChips visibleCount={3} loadedCount={9} />);
-    const selection = buildEvtxVisualTokens(
-      getAllThemes().find((theme) => theme.id === useUiStore.getState().themeId)!,
-    ).selection;
-    const time = document.querySelector<HTMLElement>("[data-evtx-chip='timeRange']")!;
+    const { themeId } = useUiStore.getState();
+    const theme = getAllThemes().find((candidate) => candidate.id === themeId);
+    if (!theme) throw new Error(`Expected active theme ${themeId}`);
+    const selection = buildEvtxVisualTokens(theme).selection;
+    const time = requireSelector("[data-evtx-chip='timeRange']");
     expect(time.style.backgroundColor).toBe(selection.background);
     expect(time.style.borderColor).toBe(selection.border);
     expect(time.style.color).toBe(selection.foreground);
     for (const other of ["channels", "recordScope"]) {
-      const li = document.querySelector<HTMLElement>(`[data-evtx-chip='${other}']`)!;
+      const li = requireSelector(`[data-evtx-chip='${other}']`);
       expect(li.style.backgroundColor).toBe("");
     }
   });
@@ -997,9 +999,9 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
 
     it("reads the Showing readout at 4.5:1 on the row surface", () => {
       render(<EvtxFilterChips visibleCount={1} loadedCount={2} />);
-      const readout = document.querySelector("[data-evtx-filter-count]")!;
+      const readout = requireSelector("[data-evtx-filter-count]");
       expect(declared(readout, "", "color")).toEqual([tokens.colorNeutralForeground2]);
-      expect(declared(document.querySelector("[data-evtx-region='chip-row']")!, "", "background-color")).toEqual([
+      expect(declared(requireSelector("[data-evtx-region='chip-row']"), "", "background-color")).toEqual([
         tokens.colorNeutralBackground1,
       ]);
       atLeast("readout", tokens.colorNeutralForeground2, tokens.colorNeutralBackground1, 4.5);
@@ -1042,7 +1044,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
 
     it("reads the chip text at 4.5:1 on the selection fill", () => {
       renderChip();
-      const chip = document.querySelector<HTMLElement>("[data-evtx-chip='timeRange']")!;
+      const chip = requireSelector("[data-evtx-chip='timeRange']");
       expect(chip.style.color).toBe(tokens.colorPaletteBlueForeground2);
       expect(chip.style.backgroundColor).toBe(tokens.colorPaletteBlueBackground2);
       expect(selection).toMatchObject({
@@ -1055,7 +1057,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
 
     it("draws the remove icon at rest in the token map's selection foreground, at 4.5:1 on the fill", () => {
       const remove = renderChip();
-      const chip = document.querySelector<HTMLElement>("[data-evtx-chip='timeRange']")!;
+      const chip = requireSelector("[data-evtx-chip='timeRange']");
       // The class reads a variable and the chip sets it from the map, so the painted color is the
       // map's selection foreground, whatever token that is.
       expect(declared(remove, "", "color")).toEqual(["var(--evtx-chip-remove-color)"]);
@@ -1077,7 +1079,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
 
     it("bounds the chip with a border at 3:1 on the row surface", () => {
       renderChip();
-      const row = document.querySelector("[data-evtx-region='chip-row']")!;
+      const row = requireSelector("[data-evtx-region='chip-row']");
       expect(declared(row, "", "background-color")).toEqual([tokens.colorNeutralBackground1]);
       atLeast("chip border", selection.border, tokens.colorNeutralBackground1, 3);
     });

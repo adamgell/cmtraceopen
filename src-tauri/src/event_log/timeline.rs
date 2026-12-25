@@ -382,6 +382,9 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         timestamp_epoch,
         provider,
         channel,
+        event_channel,
+        computer_missing,
+        event_descriptor_missing,
         event_id,
         level,
         computer,
@@ -414,6 +417,9 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
             timestamp_epoch,
             provider,
             channel,
+            event_channel,
+            computer_missing,
+            event_descriptor_missing,
             event_id,
             level,
             computer,
@@ -1353,6 +1359,9 @@ mod tests {
                 .to_string(),
             channel: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
                 .to_string(),
+            event_channel: None,
+            computer_missing: false,
+            event_descriptor_missing: false,
             event_id: 76,
             level,
             computer: "TESTHOST-01".to_string(),
@@ -1625,6 +1634,25 @@ mod tests {
         assert!(ids[0].starts_with("source5:a/b#c|machine11:TESTHOST-01|channel5:d/e#f|missing"));
         assert!(ids.iter().all(|id| id.len() < 128));
         assert!(ids.iter().all(|id| !id.contains("secret")));
+    }
+
+    #[test]
+    fn forwarded_events_from_different_original_channels_are_not_copies() {
+        let mut first = record(1_000, "same", EvtxLevel::Information);
+        first.channel = "ForwardedEvents".into();
+        first.event_channel = Some("System".into());
+        let mut second = first.clone();
+        second.event_channel = Some("Security".into());
+        let timeline = build(&[], &[first, second]);
+        assert_eq!(timeline.items.len(), 2);
+        assert!(timeline.items.iter().all(|item| matches!(
+            &item.origin,
+            TimelineOrigin::Event {
+                observation_digest: Some(_),
+                duplicate_of: None,
+                ..
+            }
+        )));
     }
 
     #[test]

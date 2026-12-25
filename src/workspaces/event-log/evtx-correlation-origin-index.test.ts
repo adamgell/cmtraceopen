@@ -6,6 +6,7 @@
  * identity limit and the machine normalized. Its stable id is deliberately opaque: the join must
  * never read it.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
@@ -353,7 +354,7 @@ describe("resolveOriginRecords: the strict field join", () => {
     it.each(ENGINE_NO_PROVENANCE)(
       "reads the engine's placeholder %j as no machine, in any case and padding",
       (word) => {
-        for (const computer of [word, word.toUpperCase(), `  ${word}  `, word[0]!.toUpperCase() + word.slice(1)]) {
+        for (const computer of [word, word.toUpperCase(), `  ${word}  `, requireFixture(word[0]).toUpperCase() + word.slice(1)]) {
           const wanted = record(42, { computer });
           const origin = originOf(wanted);
           expect(origin.machine, `engine: ${computer}`).toBeNull();
@@ -432,7 +433,7 @@ describe("scopeForChain", () => {
       totalTimelineEdges: 1,
       findings: [],
     });
-    const chain = model.chains[0]!;
+    const chain = requireFixture(model.chains[0]);
     expect(chain.strength).toBe("exact");
     const scope = scopeForChain(
       chain,
@@ -1013,6 +1014,30 @@ describe("linkCountsByRecord", () => {
     expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: "none" });
   });
 
+  it.each([{ provider: "Other" }, { eventId: 999 }])("keeps every unplaced candidate sharing an origin ID (%o)", (difference) => {
+    const a = fixturePair(1);
+    const first = record(2, { eventId: 102, timestampEpoch: null });
+    const second = { ...first, id: 3, ...difference };
+    const loaded = [a.source, first, second];
+    const index = indexOf(loaded);
+    for (const candidates of [[first, second], [second, first]]) {
+      const origins = originLookup([a.item], candidates.map((row) => ({
+        origin: originOf(row, { stableId: rid(2) }), reason: "missingTimestamp" as const,
+      })));
+      const scope = scopeForChain(
+        { memberIds: [], unresolvedMemberIds: [rid(2)] }, origins, index, { edgeInputComplete: true },
+      );
+      expect(new Set(scope.records)).toEqual(new Set([first, second]));
+      expect(scope.references).toHaveLength(1);
+      expect(scope.counts).toMatchObject({ ambiguous: 1, notLoaded: 0 });
+      const result = linkCountsByRecord(
+        linkPartnerCounts([{ left: rid(1), right: rid(2) }]), origins, index, complete(loaded),
+      );
+      expect(result.ambiguousOrigins).toBe(1);
+      for (const row of candidates) expect(recordLinkStatus(result, row)).toEqual({ kind: "unknown" });
+    }
+  });
+
   it("resolves an untimed origin through the unplaced list", () => {
     const a = fixturePair(1);
     const untimed = fixturePair(2);
@@ -1035,9 +1060,10 @@ describe("linkCountsByRecord", () => {
       const uncorrelated = fixturePair(5);
       const quiet = fixturePair(6);
       const loaded = [linked.source, partner.source, uncorrelated.source, quiet.source];
-      const origins = originLookup([linked.item, partner.item, uncorrelated.item, quiet.item], []);
+      const items = [linked.item, partner.item, uncorrelated.item, quiet.item];
+      const origins = originLookup(items, []);
       const partners = linkPartnerCounts([{ left: rid(1), right: rid(2) }]);
-      return { linked, partner, uncorrelated, quiet, loaded, origins, partners };
+      return { linked, partner, uncorrelated, quiet, loaded, origins, partners, items };
     }
     const gapOn = (id: string, reason = FAN_OUT) => ({ source: id, reason });
 
@@ -1158,7 +1184,7 @@ describe("linkCountsByRecord", () => {
     });
 
     it("ignores a gap on a text-log origin: it is not a record", () => {
-      const { quiet, loaded, origins, partners } = setup();
+      const { quiet, loaded, items, partners } = setup();
       const log = itemOf({
         kind: "log",
         file: "C:\\Logs\\a.log",
@@ -1173,7 +1199,7 @@ describe("linkCountsByRecord", () => {
       const gaps = classifyCoverageGaps([gapOn(logId, "machine identity unavailable")], 1);
       const result = linkCountsByRecord(
         partners,
-        originLookup([...origins.values()].map((origin) => itemOf(origin)).concat([log]), []),
+        originLookup([...items, log], []),
         indexOf(loaded),
         complete(loaded, gaps),
       );
@@ -1197,12 +1223,12 @@ describe("linkCountsByRecord", () => {
     });
 
     it("does not make a record unknown for a gap whose origin names no loaded record", () => {
-      const { quiet, loaded, origins, partners } = setup();
+      const { quiet, loaded, items, partners } = setup();
       const gone = fixturePair(8);
       const gaps = classifyCoverageGaps([gapOn(rid(8))], 1);
       const result = linkCountsByRecord(
         partners,
-        originLookup([...origins.values()].map((origin) => itemOf(origin)).concat([gone.item]), []),
+        originLookup([...items, gone.item], []),
         indexOf(loaded),
         complete(loaded, gaps),
       );
@@ -1223,7 +1249,7 @@ describe("linkCountsByRecord", () => {
       unattributedGapOrigins: 0,
       complete: true,
     });
-    expect(recordLinkStatus(result, loaded[0]!)).toEqual({ kind: "none" });
+    expect(recordLinkStatus(result, requireFixture(loaded[0]))).toEqual({ kind: "none" });
   });
 });
 
@@ -1267,8 +1293,8 @@ describe("an origin the engine compacted (a record that reached the engine whole
       const origin = originOf(wanted, {
         source: c.origin.source,
         machine: c.origin.machine,
-        provider: c.origin.provider!,
-        channel: c.origin.channel!,
+        provider: requireFixture(c.origin.provider),
+        channel: requireFixture(c.origin.channel),
       });
       const peers = [record(42, { ...wanted, sourceLabel: sourceLabel + "X" }),
         record(42, { ...wanted, channel: channel + "X" }),
@@ -1410,7 +1436,7 @@ describe("an origin the engine compacted (a record that reached the engine whole
       findings: [],
     });
     const scope = scopeForChain(
-      model.chains[0]!,
+      requireFixture(model.chains[0]),
       originLookup(pairs.map((pair) => pair.item), []),
       indexOf(pairs.map((pair) => pair.source)),
       { edgeInputComplete: model.edgeInputComplete },
@@ -1433,8 +1459,8 @@ describe("an origin the engine compacted (a record that reached the engine whole
       { records: loaded, edgeInputComplete: true, scanComplete: true, gaps: CLEAR_GAPS },
     );
     expect(result).toMatchObject({ unloadedOrigins: 0, ambiguousOrigins: 0, unmatchedOrigins: 0, complete: true });
-    expect(recordLinkStatus(result, loaded[0]!)).toEqual({ kind: "linked", count: 1, atLeast: false });
-    expect(recordLinkStatus(result, loaded[1]!)).toEqual({ kind: "linked", count: 1, atLeast: false });
+    expect(recordLinkStatus(result, requireFixture(loaded[0]))).toEqual({ kind: "linked", count: 1, atLeast: false });
+    expect(recordLinkStatus(result, requireFixture(loaded[1]))).toEqual({ kind: "linked", count: 1, atLeast: false });
   });
 
   it("marks the records of a lane unknown when an origin there has no usable identity, with a long source and channel", () => {

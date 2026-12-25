@@ -1,15 +1,13 @@
 # tauri-utils
 
-CMTrace Open maintains this copy of the published tauri-utils 2.9.3 crate.
+CMTrace Open maintains this copy of the published tauri-utils 2.11.1 crate.
 This copy includes local Rust fixes for build, configuration, platform, and
 resource handling. The upstream source commit is recorded in
 `.cargo_vcs_info.json` and the registry archive checksum is recorded in
 `Cargo.toml`.
 
-The dependency manifest enables only the `serde_with` macros Tauri uses,
-matching [Tauri's macros-only commit](https://github.com/tauri-apps/tauri/commit/89da5fbcc4a538f0900ad26003f9c5d1d3576f64).
-This removes Chrono from the workspace lockfile while retaining CMTrace Open's
-Rust 1.89 floor.
+Upstream tauri-utils 2.11.1 disables the default features of `serde_with` and
+requires only its `macros` feature. This copy retains that upstream setting.
 
 The workspace uses this crate through its root Cargo patch. Run
 `python3 .github/scripts/audit-cargo-lockfile.py` from the repository root to

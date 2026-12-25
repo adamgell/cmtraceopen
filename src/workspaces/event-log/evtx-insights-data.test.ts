@@ -7,7 +7,6 @@ import {
   buildEvidenceIndex,
   buildSameIdSeries,
   describeScopeCounts,
-  DIAGNOSIS_NESTED_ROW_CAP,
   DIAGNOSIS_PROJECTION_GAP_SOURCE,
   engineRecordIdentity,
   eventEvidenceLabel,
@@ -283,6 +282,36 @@ describe("findingForRecord", () => {
     const remote = record(1, { computer: "LAB-PC-07", sourceLabel: "Remote: LAB-PC-07" });
     const live = findingWith(evidence({ machine: HOST, source: `Remote: ${HOST}` }));
     expect(findingForRecord([live], remote, [remote])).toBe(live);
+  });
+  it("matches the native masked remote route without exposing or guessing the host", () => {
+    const remote = record(1, { computer: "LAB-PC-07", sourceLabel: "Remote: LAB-PC-07" });
+    const ref = evidence({ machine: HOST, source: "Remote: [redacted]" });
+    const finding = findingWith(ref);
+    const excluded = ["a.evtx", "Live", "Remote: ", "Remote:  LAB-PC-07", "Remote: LAB-PC-07 ",
+      "Remote: folder/System.evtx", "Remote: folder\\System.evtx", "Remote: LAB\nPC"]
+      .map((sourceLabel, i) => ({ ...remote, id: i + 10, sourceLabel }));
+    const loaded = [remote, ...excluded];
+    expect(findingForRecord([finding], remote, loaded)).toBe(finding);
+    expect(scopeForFinding(finding, buildEvidenceIndex(loaded), false).records).toEqual([remote]);
+    expect(eventEvidenceLabel(ref.value, true)).not.toContain("LAB-PC-07");
+    expect(redactedValueMatches("[redacted]", remote.computer)).toBe(false);
+    const twin = { ...remote, id: 2, computer: "LAB-PC-08", sourceLabel: "Remote: LAB-PC-08" };
+    expect(findingForRecord([finding], remote, [remote, twin])).toBeNull();
+    expect(scopeForFinding(finding, buildEvidenceIndex([remote, twin]), false).counts.ambiguous).toBe(1);
+  });
+  it("matches the producer's field-specific digest modes for oversized event identities", () => {
+    const long = `Microsoft-Windows-${"Very".repeat(80)}`;
+    const row = record(1, { provider: `${long}-Provider`, channel: `${long}/Admin`, computer: `${long}-PC`, sourceLabel: `${long}.evtx` });
+    const bound = (value: string, foldAscii: boolean) =>
+      boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
+    const ref = evidence({ provider: bound(row.provider, true), channel: bound(row.channel, true),
+      machine: bound(row.computer, true), source: bound(row.sourceLabel, false) });
+    const finding = findingWith(ref);
+    expect(findingForRecord([finding], row, [row])).toBe(finding);
+    for (const key of ["provider", "channel", "computer", "sourceLabel"] as const) {
+      expect(evidenceMatchesRecord(ref.value, { ...row, [key]: `${row[key]}-other` })).toBe(false);
+    }
+    expect(evidenceMatchesRecord({ ...ref.value, source: bound(row.sourceLabel, true) }, row)).toBe(false);
   });
   it("matches when the provider and channel were digest-bounded in transit", () => {
     const longProvider = `Microsoft-Windows-${"Very".repeat(80)}-Provider`;
@@ -593,12 +622,13 @@ describe("scopeForFinding", () => {
     expect(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
   });
 
-  it("marks the scope bounded at the engine's evidence cap, and when the response was bounded", () => {
-    const refs = (n: number) => Array.from({ length: n }, (_, i) => evidence({ recordId: 1001 + i }));
+  it("distinguishes a complete four-reference finding from an actual omission", () => {
     const loaded = [1, 2, 3, 4, 5].map((n) => record(n));
-    expect(find(findingWith(...refs(DIAGNOSIS_NESTED_ROW_CAP - 1)), loaded).counts.bounded).toBe(false);
-    expect(find(findingWith(...refs(DIAGNOSIS_NESTED_ROW_CAP)), loaded).counts.bounded).toBe(true);
-    expect(find(findingWith(...refs(1)), loaded, true).counts.bounded).toBe(true);
+    const complete = findingWith(...[1001, 1002, 1003, 1004].map((recordId) => evidence({ recordId })));
+    expect(find(complete, loaded).counts.bounded).toBe(false);
+    const shortened = findingWith(evidence({ recordId: 1001 }));
+    expect(find({ ...shortened, evidenceOmitted: 1 }, loaded).counts.bounded).toBe(true);
+    expect(find(shortened, loaded, true).counts.bounded).toBe(true);
   });
 
   it("is an empty scope for a finding that cites no event", () => {

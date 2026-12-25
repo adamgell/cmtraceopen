@@ -4,6 +4,7 @@
  * `FakeSession` answers the paged queries from arrays and records every call. A gate lets a test
  * hold one reply open while the session changes underneath it.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
@@ -164,6 +165,9 @@ class FakeSession {
         this.sleeps.push(ms);
         if (ms > 0 && this.sleepGate !== null) await this.sleepGate.promise;
       },
+      queryGapSources: async (sessionId, revision, offset) => ({
+        sessionId, revision, offset, sources: [], totalSources: this.options.totalCoverageGaps ?? 0,
+      }),
       queryOriginItems: async (sessionId, revision, originIds, offset, occurrenceOffset) => {
         this.originCalls.push({ originIds, offset, occurrenceOffset });
         expect([sessionId, revision]).toEqual([this.id, this.revision]);
@@ -441,7 +445,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     await waitFor(() => expect(result.current.stage).toBe("ready"));
     expect(session.originCalls).toHaveLength(1);
     expect(session.originCalls[0]).toMatchObject({ offset: 0, occurrenceOffset: 0 });
-    expect([...session.originCalls[0]!.originIds].sort()).toEqual([
+    expect([...requireFixture(session.originCalls[0]).originIds].sort()).toEqual([
       "item-1200", "item-2400", "item-5", "item-7",
     ]);
     expect([...result.current.itemsById.keys()].sort()).toEqual([
@@ -489,8 +493,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
 
   it("withholds a partially read duplicate origin when the continuation fails", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], unplacedCount: 1 });
-    const completed = session.items[5]!;
-    const partial = session.items[1_200]!;
+    const completed = requireFixture(session.items[5]);
+    const partial = requireFixture(session.items[1_200]);
     const continuation = gate();
     const props = session.props({
       needItems: true,
@@ -746,6 +750,70 @@ describe("items (the Correlation view and the Chains tab)", () => {
       reason: "exact UserId identity group exceeds the 256-member correlation limit",
     });
 
+    it("retries failed gap sources while retaining the known pair", async () => {
+      const session = new FakeSession({
+        itemCount: 4, pairs: [[2, 3]], gaps: [fanOut("item-0")], totalCoverageGaps: 2,
+      });
+      const recovery = gate();
+      const calls: [string, number, number][] = [];
+      let unavailable = true;
+      const props = session.props({
+        needItems: true,
+        initialPage: session.page(0, 1),
+        deps: {
+          ...session.deps(),
+          queryGapSources: async (sessionId, revision, offset) => {
+            calls.push([sessionId, revision, offset]);
+            if (unavailable) throw new Error("Source page unavailable");
+            await recovery.promise;
+            return { sessionId, revision, offset, totalSources: 2, sources: [{ source: "item-1" }] };
+          },
+        },
+      });
+      const { result } = renderHook(() => useEvtxCorrelation(props));
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      expect(calls.length).toBeGreaterThan(1);
+      expect(result.current.edges.complete).toBe(true);
+      expect(result.current.scan.state).toBe("complete");
+      expect(result.current.linkPartners.get("item-2")).toBe(1);
+      expect(result.current.gaps).toMatchObject({ previewCut: true, sourceLoadFailed: true });
+      expect(session.originCalls).toHaveLength(1);
+      expect(result.current.itemsById.has("item-2")).toBe(true);
+      expect(result.current.itemsById.has("item-3")).toBe(true);
+      const firstAttempts = calls.length;
+      session.failOriginReplies.remaining = 99;
+      act(() => result.current.retry());
+      await waitFor(() => {
+        expect(calls.length).toBeGreaterThan(firstAttempts);
+        expect(result.current.stage).toBe("ready");
+      });
+      expect(session.originCalls).toHaveLength(1);
+      expect(result.current.scan.state).toBe("complete");
+      expect(result.current.gaps).toMatchObject({ previewCut: true, sourceLoadFailed: true });
+      expect(result.current.itemsById.has("item-2")).toBe(true);
+      expect(result.current.itemsById.has("item-3")).toBe(true);
+      expect(result.current.linkPartners.get("item-2")).toBe(1);
+      session.failOriginReplies.remaining = 0;
+      const shown = result.current.model;
+      const attempts = calls.length;
+      unavailable = false;
+      act(() => result.current.retry());
+      await waitFor(() => expect(calls).toHaveLength(attempts + 1));
+      expect(calls[attempts]).toEqual([session.id, session.revision, 1]);
+      expect(result.current.model).toBe(shown);
+      expect(result.current.linkPartners.get("item-2")).toBe(1);
+      await act(async () => { recovery.open(); });
+      await waitFor(() => expect(result.current.gaps.previewCut).toBe(false));
+      expect(result.current.stage).toBe("ready");
+      expect(result.current.scan.state).toBe("complete");
+      expect(result.current.gaps).not.toMatchObject({ sourceLoadFailed: true });
+      expect(result.current.gaps.originIds).toEqual(new Set(["item-0", "item-1"]));
+      expect(result.current.origins.has("item-1")).toBe(true);
+      expect(session.originCalls).toHaveLength(2);
+      expect(requireFixture(session.originCalls[1]).originIds).toEqual(expect.arrayContaining(["item-0", "item-1"]));
+      expect(result.current.linkPartners.get("item-2")).toBe(1);
+    });
+
     it("exposes the classified gaps of the model's own first reply, with no scan needed", async () => {
       const session = new FakeSession({
         itemCount: 50,
@@ -835,7 +903,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
         await waitFor(() => expect(result.current.stage).toBe("ready"));
         // Attribution cannot make the answer complete, so no page is read for it.
         expect(session.originCalls).toEqual([]);
-        expect(session.sleeps.filter((ms) => ms > 0)).toEqual([]);
+        expect(session.sleeps.filter((ms) => ms > 0)).toEqual(total === 301 ? [CORRELATION_SETTLE_MS] : []);
         expect(result.current.itemsById.size).toBe(0);
         expect(result.current.gaps.originIds.has("item-1200")).toBe(Number.isFinite(total));
       });

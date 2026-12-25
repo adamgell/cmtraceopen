@@ -3,6 +3,7 @@
  * the parser crate's own reducer) drives the shapes; synthetic edges cover what the engine cannot
  * yet produce (a log-line member, a mixed Exact and Candidate chain, an edge with no evidence).
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { describe, expect, it } from "vitest";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
@@ -174,15 +175,15 @@ describe("defaultLaneWindow (spec 8.11: padded 25% on each side, at least 10 s)"
   it("is 10 s wide and centred on a span that is shorter or a single instant", () => {
     expect(defaultLaneWindow(100_000, 102_000)).toEqual({ startMs: 96_000, endMs: 106_000 });
     expect(defaultLaneWindow(50_000, 50_000)).toEqual({ startMs: 45_000, endMs: 55_000 });
-    const window = defaultLaneWindow(0, 1)!;
+    const window = requireFixture(defaultLaneWindow(0, 1));
     expect(window.endMs - window.startMs).toBe(CORRELATION_MIN_WINDOW_MS);
   });
 
   it("stops padding to the minimum exactly where 25% each side reaches 10 s", () => {
     // A 6.667 s span padded to 10 s: just over is padded 25% a side, just under takes the minimum.
-    const wide = defaultLaneWindow(0, 7_000)!;
+    const wide = requireFixture(defaultLaneWindow(0, 7_000));
     expect(wide.endMs - wide.startMs).toBe(10_500);
-    const narrow = defaultLaneWindow(0, 6_000)!;
+    const narrow = requireFixture(defaultLaneWindow(0, 6_000));
     expect(narrow.endMs - narrow.startMs).toBe(10_000);
   });
 
@@ -259,7 +260,7 @@ describe("lanes", () => {
       logItem("C:\\Logs\\a.log", 2, 0, "two.cpp").origin,
     ];
     expect(describeLanes(oneFileTwoSources)).toHaveLength(1);
-    expect(laneKeyOf(oneFileTwoSources[0]!)).toBe(laneKeyOf(oneFileTwoSources[1]!));
+    expect(laneKeyOf(requireFixture(oneFileTwoSources[0]))).toBe(laneKeyOf(requireFixture(oneFileTwoSources[1])));
   });
 
   it("keys an event lane by source and channel", () => {
@@ -368,7 +369,7 @@ describe("evidenceForEdge", () => {
 
   it("reads the related-activity alias as the activity id, as the engine does", () => {
     const rows = evidenceForEdge(
-      { evidence: [evidence[1]!] },
+      { evidence: [requireFixture(evidence[1])] },
       { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
     );
     expect(rows).toHaveLength(1);
@@ -401,7 +402,7 @@ describe("buildChainPlot", () => {
     expect(plot.members.map((m) => m.id)).toEqual([rid(1), rid(2)]);
     expect(plot.lanes).toHaveLength(1);
     expect(plot.connectors).toHaveLength(1);
-    const connector = plot.connectors[0]!;
+    const connector = requireFixture(plot.connectors[0]);
     expect(connector).toMatchObject({ left: rid(1), right: rid(2), strength: "exact" });
     expect(connector.evidence.map((row) => row.originId).sort()).toEqual([rid(1), rid(2)]);
     expect(plot.undrawnEdges).toEqual([]);
@@ -430,7 +431,7 @@ describe("buildChainPlot", () => {
     expect(chain.strength).toBe("candidate");
     const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items) });
     expect(plot.connectors.map((c) => c.strength)).toEqual(["candidate"]);
-    expect(plot.connectors[0]!.evidence.length).toBeGreaterThan(0);
+    expect(requireFixture(plot.connectors[0]).evidence.length).toBeGreaterThan(0);
   });
 
   it("never draws a connector for an ambiguous group, whatever its edges say", () => {
@@ -510,10 +511,10 @@ describe("buildChainPlot", () => {
     const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items), window });
     const [before, after] = plot.members;
     expect(before).toMatchObject({ id: rid(1) });
-    expect(before!.placement).toEqual({ x: 0, pinned: "before", outsideMs: 3_000 });
-    expect(before!.pinLabel).toBe("76 · 3 s earlier");
-    expect(after!.placement).toEqual({ x: 1, pinned: "after", outsideMs: 10_000 });
-    expect(after!.pinLabel).toBe("72 · 10 s later");
+    expect(requireFixture(before).placement).toEqual({ x: 0, pinned: "before", outsideMs: 3_000 });
+    expect(requireFixture(before).pinLabel).toBe("76 · 3 s earlier");
+    expect(requireFixture(after).placement).toEqual({ x: 1, pinned: "after", outsideMs: 10_000 });
+    expect(requireFixture(after).pinLabel).toBe("72 · 10 s later");
     // A pinned member is still a member and still joined: nothing is dropped for being outside.
     expect(plot.connectors).toHaveLength(1);
   });
@@ -605,7 +606,7 @@ describe("buildChainPlot", () => {
     });
 
     it("never draws a member twice, and never marks one as not linked", () => {
-      const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [items[0]!, stray] });
+      const plot = buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [requireFixture(items[0]), stray] });
       expect(plot.nearby.map((m) => m.id)).toEqual([rid(9)]);
     });
 
@@ -715,12 +716,12 @@ describe("buildChainPlot", () => {
         });
 
         it("withdraws it for a member with no loaded item, which is never drawn", () => {
-          const partial = chainOf(fixtureEdges("exactPair"), [items[0]!]);
+          const partial = chainOf(fixtureEdges("exactPair"), [requireFixture(items[0])]);
           expect(partial.unresolvedMemberIds).toEqual([rid(2)]);
           const plot = buildChainPlot({
             ...VIEW,
             chain: partial,
-            itemsById: mapOf([items[0]!]),
+            itemsById: mapOf([requireFixture(items[0])]),
             nearby: [stray],
             gaps: classifyCoverageGaps([aliasConflict(rid(2))], 1),
           });
@@ -801,7 +802,7 @@ describe("buildChainPlot", () => {
     const second = logItem("C:\\Logs\\AppDiscovery.log", 4, T0 + 2_000, "ccmutillib.cpp");
     const items = [first, second];
     const ids = items.map((item) => timelineOriginId(item.origin));
-    const chain = chainOf([synthetic("e1", ids[0]!, ids[1]!, "exact")], items);
+    const chain = chainOf([synthetic("e1", requireFixture(ids[0]), requireFixture(ids[1]), "exact")], items);
     const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items) });
     // Two files, one shared source: two lanes.
     expect(plot.lanes.map((lane) => lane.label)).toEqual(["AppDiscovery.log", "AppEnforce.log"]);
@@ -898,7 +899,9 @@ describe("chainSequence", () => {
     const chain = chainOf(fixtureEdges("exactPair"), items);
     const sequence = chainSequence(chain, mapOf(items));
     expect(sequence.entries.map((e) => e.highestSeverity)).toEqual([true, false]);
-    expect(chain.title).toContain(String(items[0]!.origin.kind === "event" ? items[0]!.origin.eventId : ""));
+    const { origin } = requireFixture(items[0]);
+    if (origin.kind !== "event") throw new Error("Expected the first fixture to be a Windows event");
+    expect(chain.title).toContain(String(origin.eventId));
   });
 
   it("flags members that share a timestamp, because time does not order them", () => {

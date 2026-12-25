@@ -65,7 +65,8 @@ export function itemsByOriginId(
 }
 
 /** Timeline origins by the origin id the edges name them with. */
-export type OriginLookup = ReadonlyMap<string, TimelineOrigin>;
+type LookupOrigin = TimelineOrigin | EventOrigin[];
+export type OriginLookup = ReadonlyMap<string, LookupOrigin>;
 
 /**
  * Every origin the session gave us, by id: the placed items AND the unplaced ones. The engine
@@ -76,11 +77,17 @@ export type OriginLookup = ReadonlyMap<string, TimelineOrigin>;
 export function originLookup(
   items: Iterable<TimelineItem>,
   unplaced: readonly UnplacedItem[],
-): Map<string, TimelineOrigin> {
-  const byId = new Map<string, TimelineOrigin>();
-  for (const entry of unplaced) {
-    const id = timelineOriginId(entry.origin);
-    if (!byId.has(id)) byId.set(id, entry.origin);
+): Map<string, LookupOrigin> {
+  const byId = new Map<string, LookupOrigin>();
+  for (const { origin } of unplaced) {
+    const id = timelineOriginId(origin);
+    const existing = byId.get(id);
+    if (existing === undefined) byId.set(id, origin);
+    else if (origin.kind === "event") {
+      // The engine's stable ID omits provider and event ID. Keep every candidate.
+      if (Array.isArray(existing)) existing.push(origin);
+      else if (existing.kind === "event") byId.set(id, [existing, origin]);
+    }
   }
   for (const item of items) byId.set(timelineOriginId(item.origin), item.origin);
   return byId;
@@ -221,6 +228,27 @@ export function soleRecordForOrigin(
     : null;
 }
 
+function resolveLookupOrigin(
+  origin: LookupOrigin,
+  index: EvidenceIndex,
+  unknownLanes?: Map<string, EventOrigin>,
+): OriginResolution {
+  if (!Array.isArray(origin) && origin.kind !== "event") return { kind: "notEvent" };
+  const candidates = Array.isArray(origin) ? origin : [origin];
+  let records: Set<EvtxRecord> | undefined;
+  for (const candidate of candidates) {
+    const resolution = resolveOriginRecords(candidate, index);
+    if (resolution.kind !== "matches") {
+      unknownLanes?.set(`${candidate.source}\u0000${candidate.channel}`, candidate);
+      continue;
+    }
+    if (candidates.length === 1) return resolution;
+    records ??= new Set<EvtxRecord>();
+    for (const record of resolution.records) records.add(record);
+  }
+  return records ? { kind: "matches", records: [...records] } : { kind: "noUsableIdentity" };
+}
+
 export interface ChainScope {
   /** The distinct loaded records the chain's event members name. */
   records: EvtxRecord[];
@@ -269,7 +297,7 @@ export function scopeForChain(
       unresolved += 1;
       continue;
     }
-    const resolution = resolveOriginRecords(origin, index);
+    const resolution = resolveLookupOrigin(origin, index);
     if (resolution.kind === "notEvent") continue;
     if (resolution.kind === "unresolvedInput") {
       unresolved += 1;
@@ -401,13 +429,8 @@ export function linkCountsByRecord(
       unmatchedOrigins += 1;
       continue;
     }
-    // A text-log origin is not a record: it changes nothing about any record.
-    if (origin.kind !== "event") continue;
-    const resolution = resolveOriginRecords(origin, index);
-    if (resolution.kind !== "matches") {
-      unknownLanes.set(`${origin.source}\u0000${origin.channel}`, origin);
-      continue;
-    }
+    const resolution = resolveLookupOrigin(origin, index, unknownLanes);
+    if (resolution.kind !== "matches") continue;
     if (resolution.records.length === 0) {
       unloadedOrigins += 1;
     } else if (resolution.records.length > 1) {
@@ -426,12 +449,8 @@ export function linkCountsByRecord(
       unattributedGapOrigins += 1;
       continue;
     }
-    if (origin.kind !== "event") continue;
-    const resolution = resolveOriginRecords(origin, index);
-    if (resolution.kind !== "matches") {
-      unknownLanes.set(`${origin.source}\u0000${origin.channel}`, origin);
-      continue;
-    }
+    const resolution = resolveLookupOrigin(origin, index, unknownLanes);
+    if (resolution.kind !== "matches") continue;
     for (const record of resolution.records) unknownRecords.add(record);
   }
   if (unknownLanes.size > 0) {

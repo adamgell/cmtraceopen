@@ -871,6 +871,33 @@ describe("EventDiagnosisPanel", () => {
       expect(card).toHaveTextContent("record 2 \u00b7 b.evtx \u00b7 PC-2");
     });
 
+    it("distinguishes matching record IDs across coverage and event details using projected origins", () => {
+      const first = eventEvidence({ recordId: 1, machine: "[host:0123456789abcdef]" });
+      const second = eventEvidence({ recordId: 1, source: "b.evtx", machine: "[host:fedcba9876543210]" });
+      render(
+        <EventDiagnosisPanel
+          summary={{
+            ...summary,
+            findings: [{ ...finding, evidence: [first] }],
+            coverageGaps: [{ ...coverageGap, evidence: [first] }],
+            events: [{ ...summary.events[0], evidence: [second] }],
+          }}
+        />,
+      );
+
+      const coverage = expand(/Coverage gaps/);
+      const details = expand("Show diagnosis details");
+      expect(screen.getByRole("article")).not.toHaveTextContent("a.evtx");
+      expect(screen.queryByText(/summary\.evtx/)).toBeNull();
+      expect([
+        within(coverage).getByText(/^Coverage evidence:/).textContent,
+        within(details).getByText(/^Event evidence:/).textContent,
+      ]).toEqual([
+        "Coverage evidence: 76 · DeviceManagement/Admin · record 1 · a.evtx · [host:0123456789abcdef]",
+        "Event evidence: 76 · DeviceManagement/Admin · record 1 · b.evtx · [host:fedcba9876543210]",
+      ]);
+    });
+
     it("leaves the origin out when every reference shares it", () => {
       render(
         <EventDiagnosisPanel
@@ -1185,13 +1212,16 @@ describe("Filter to {n} events", () => {
     render(
       <EventDiagnosisPanel
         summary={summaryOf(
-          citing(
-            "a",
-            eventRef(1),
-            eventRef(999),
-            eventRef(6, { source: undefined }),
-            eventRef(0, { fallbackIdentity: "abcdef0123456789" }),
-          ),
+          {
+            ...citing(
+              "a",
+              eventRef(1),
+              eventRef(999),
+              eventRef(6, { source: undefined }),
+              eventRef(0, { fallbackIdentity: "abcdef0123456789" }),
+            ),
+            evidenceOmitted: 1,
+          },
         )}
         records={[...loaded, ...twins]}
         onFilterToFinding={vi.fn()}

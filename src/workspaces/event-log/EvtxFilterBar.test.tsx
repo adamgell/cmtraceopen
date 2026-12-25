@@ -34,6 +34,7 @@ import {
   type LevelToggleState,
 } from "./evtx-level-toggle";
 import { serverFilterKey, useEvtxStore } from "./evtx-store";
+import { requireElement, requireSelector } from "./evtx-test-dom";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import { EVTX_TIME_WINDOW_LABELS } from "./types";
 import type { EvtxLevel, EvtxRecord, EvtxTimeWindow } from "./types";
@@ -274,15 +275,19 @@ describe("EvtxFilterBar row", () => {
   });
 });
 
+function warningOf(): string {
+  const { themeId } = useUiStore.getState();
+  const theme = getAllThemes().find((candidate) => candidate.id === themeId);
+  if (!theme) throw new Error(`Expected the active theme "${themeId}" to be registered`);
+  return buildEvtxVisualTokens(theme).levels.Warning.textColor;
+}
+
 describe("the search box's field grammar (issue #833)", () => {
   const search = () => screen.getByRole("textbox", { name: "Search events" });
-  const status = () => document.getElementById(EVTX_SEARCH_ERROR_ID)!;
+  const status = () => requireSelector(`#${EVTX_SEARCH_ERROR_ID}`);
+  const searchBorder = () => requireElement(search().parentElement, "the Search events wrapper").style.borderColor;
   const type = (value: string) => fireEvent.change(search(), { target: { value } });
   const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
-  const warningOf = () =>
-    buildEvtxVisualTokens(
-      getAllThemes().find((theme) => theme.id === useUiStore.getState().themeId)!,
-    ).levels.Warning.textColor;
   const notApplied = (value: string) =>
     `Not applied: level: takes critical, error, warning, info, information or verbose, not "${value}".`;
 
@@ -300,7 +305,8 @@ describe("the search box's field grammar (issue #833)", () => {
     expect(status().style.marginTop).toBe("0px");
     expect(search()).toHaveAttribute("aria-invalid", "false");
     expect(search()).not.toHaveAccessibleDescription();
-    expect(search().closest("[data-evtx-region='filter-row']")!.lastElementChild).toBe(status());
+    const row = requireElement(search().closest("[data-evtx-region='filter-row']"), "the search filter row");
+    expect(row.lastElementChild).toBe(status());
   });
 
   it("keeps applying the last search that parsed, and the chip names that one, not the text typed", () => {
@@ -395,7 +401,7 @@ describe("the search box's field grammar (issue #833)", () => {
     wait(QUERY_ERROR_SETTLE_MS - 1);
     expect(status()).toBeEmptyDOMElement();
     expect(search()).toHaveAttribute("aria-invalid", "false");
-    expect(search().parentElement!.style.borderColor).toBe("");
+    expect(searchBorder()).toBe("");
 
     wait(1);
     expect(status()).toHaveTextContent("Not applied: The quote at character 13 is not closed.");
@@ -433,11 +439,11 @@ describe("the search box's field grammar (issue #833)", () => {
   it("colors the message and the search border with the Warning text color from the token map", () => {
     seed({ filterSearchDraft: 'boot "failed' });
     render(<EvtxFilterBar nowEpoch={0} />);
-    expect(search().parentElement!.style.borderColor).toBe("");
+    expect(searchBorder()).toBe("");
     wait(QUERY_ERROR_SETTLE_MS);
     expect(status()).toHaveTextContent("Not applied: The quote at character 6 is not closed.");
     expect(status().style.color).toBe(hexToRgb(warningOf()));
-    expect(search().parentElement!.style.borderColor).toBe(hexToRgb(warningOf()));
+    expect(searchBorder()).toBe(hexToRgb(warningOf()));
   });
 
   it("sizes the message at f - 2 from the list font", () => {
@@ -567,7 +573,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
         seed({ filterSearchDraft: "id:abc" });
         render(<EvtxFilterBar nowEpoch={0} />);
         act(() => vi.advanceTimersByTime(QUERY_ERROR_SETTLE_MS));
-        const region = document.getElementById(EVTX_SEARCH_ERROR_ID)!;
+        const region = requireSelector(`#${EVTX_SEARCH_ERROR_ID}`);
         expect(region).toHaveTextContent(/^Not applied: id: takes Event IDs/);
         expect(region.style.color).toBe(
           hexToRgb(buildEvtxVisualTokens(theme).levels.Warning.textColor),
@@ -1221,9 +1227,7 @@ describe("More filters", () => {
     seed();
     render(<EvtxFilterBar nowEpoch={0} />);
     const popover = within(await openPopover());
-    const warning = buildEvtxVisualTokens(
-      getAllThemes().find((theme) => theme.id === useUiStore.getState().themeId)!,
-    ).levels.Warning.textColor;
+    const warning = warningOf();
 
     fireEvent.click(popover.getByRole("combobox", { name: "Quick filter matching grammar" }));
     fireEvent.click(await screen.findByRole("option", { name: "Field query" }));
@@ -1280,7 +1284,7 @@ describe("More filters", () => {
         expect(useEvtxStore.getState().quickFilter).toMatchObject({ mode: "oneString", query: text });
         expect(query).toHaveAttribute("aria-invalid", "false");
         expect(query).not.toHaveAccessibleDescription();
-        expect(query.parentElement!.style.borderColor).toBe("");
+        expect(requireElement(query.parentElement, "the Quick filter query wrapper").style.borderColor).toBe("");
         expect(popover.queryByRole("status")).toBeNull();
       }
     } finally {

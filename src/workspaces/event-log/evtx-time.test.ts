@@ -128,11 +128,9 @@ describe("formatTimeRange", () => {
     expect(formatTimeRange(utc(16, 9, 0), utc(16, 9, 1, 59), "utc")).toBe(`09:00:00${SEP}09:01:59`);
   });
 
-  it("reads the same instants on the local clock in local mode", () => {
-    const start = utc(16, 9, 0);
-    const end = utc(16, 9, 45);
-    expect(formatTimeRange(start, end, "local")).toBe(
-      `${formatClock(start, "local")}${SEP}${formatClock(end, "local")}`,
-    );
+  it("shows only clocks for a single-day local range", () => {
+    const start = new Date(2026, 9, 16, 9, 0).getTime();
+    const end = new Date(2026, 9, 16, 9, 45).getTime();
+    expect(formatTimeRange(start, end, "local")).toBe(`09:00${SEP}09:45`);
   });
 });

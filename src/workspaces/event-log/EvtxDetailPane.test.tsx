@@ -53,6 +53,22 @@ describe("EvtxDetailPane correlation identity", () => {
     });
   });
 
+  it("labels archive line 42 separately from genuine Event ID zero", async () => {
+    const label = "evidence.zip::logs/AppIntent.log";
+    const event = { ...RECORD, eventId: 0 };
+    const log: EvtxRecord = {
+      ...event, id: 2, originKind: "log", sourceLabel: label, channel: label,
+      eventRecordIdText: "42", eventData: [{ name: "Line", value: "42" }], rawXml: "",
+    };
+    useEvtxStore.setState({ records: [event, log], selectedRecordId: log.id });
+    await act(async () => { render(<EvtxDetailPane />); });
+    expect.soft(screen.queryByText("Event 0")).toBeNull();
+    expect.soft(screen.queryByText("Line 42")).toBeInTheDocument();
+    expect(screen.getByText("Source:").parentElement).toHaveTextContent(label);
+    await act(async () => useEvtxStore.getState().setSelectedRecordId(event.id));
+    expect(screen.getByText("Event 0")).toBeInTheDocument();
+  });
+
   it("renders the event user identifier separately from the security identifier", () => {
     render(<EvtxDetailPane />);
 
@@ -353,7 +369,8 @@ describe("EvtxDetailPane rail layout", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show all 8" }));
     fireEvent.click(screen.getByRole("tab", { name: "XML" }));
 
-    const older = { ...RECORD, id: 0, timestampEpoch: selected.timestampEpoch! - 1000 };
+    if (selected.timestampEpoch === null) throw new Error("Expected a timestamp on the selected event");
+    const older = { ...RECORD, id: 0, timestampEpoch: selected.timestampEpoch - 1000 };
     act(() => {
       selected.id = 1;
       useEvtxStore.setState({ records: [older, selected], selectedRecordId: selected.id });
@@ -445,9 +462,10 @@ describe("EvtxDetailPane rail extras", () => {
     render(<EvtxDetailPane visibleRecords={visible} />);
 
     // A filtered-out tail event sorts after the selection in storage, before both neighbors.
+    if (selected.timestampEpoch === null) throw new Error("Expected a timestamp on the selected event");
     const hidden = rec(1, {
       eventRecordId: 900,
-      timestampEpoch: selected.timestampEpoch! + 1000,
+      timestampEpoch: selected.timestampEpoch + 1000,
       eventId: 150,
     });
     act(() => {
@@ -490,6 +508,26 @@ describe("EvtxDetailPane rail extras", () => {
     // A disabled-but-focusable button does nothing when activated again.
     fireEvent.click(next);
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
+  });
+
+  it("navigates grouped events even if the same group is collapsed in Table", () => {
+    const rows = [rec(1, { provider: "Q" }), rec(3, { provider: "Q" })];
+    useEvtxStore.setState({
+      records: rows,
+      selectedRecordId: 1,
+      groupBy: ["provider"],
+      collapsedGroups: new Set(["/provider=Q"]),
+    });
+    useEvtxLayoutStore.getState().setActiveView("grouped");
+    render(<EvtxDetailPane visibleRecords={rows} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Next event" }));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    fireEvent.click(screen.getByRole("button", { name: "Previous event" }));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+
+    act(() => useEvtxLayoutStore.getState().setActiveView("table"));
+    expect(screen.getByRole("button", { name: "Next event" })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("walks the rendered rows: grouped, with the records of a collapsed group skipped", () => {
@@ -656,13 +694,14 @@ describe("EvtxDetailPane rail extras", () => {
     render(<EvtxDetailPane visibleRecords={records} />);
 
     const detailsTab = screen.getByRole("tab", { name: "Details" });
-    const panel = document.getElementById(detailsTab.getAttribute("aria-controls") as string)!;
-    expect(panel).toHaveAttribute("role", "tabpanel");
+    const panel = screen.getByRole("tabpanel");
+    expect(detailsTab).toHaveAttribute("aria-controls", panel.id);
     expect(panel).toHaveAttribute("aria-labelledby", detailsTab.id);
 
     fireEvent.click(screen.getByRole("tab", { name: "XML" }));
     const xmlTab = screen.getByRole("tab", { name: "XML" });
-    const xmlPanel = document.getElementById(xmlTab.getAttribute("aria-controls") as string)!;
+    const xmlPanel = screen.getByRole("tabpanel");
+    expect(xmlTab).toHaveAttribute("aria-controls", xmlPanel.id);
     expect(xmlPanel).toHaveAttribute("aria-labelledby", xmlTab.id);
     expect(xmlPanel).toContainElement(screen.getByLabelText("Raw event XML"));
   });

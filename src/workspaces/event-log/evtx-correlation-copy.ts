@@ -72,8 +72,8 @@ export interface ScopeDisclosureInput {
   loadedCount: number;
   /** Text-log entries in the session. */
   textLogCount: number;
-  /** Present when the session applied a time range to the text log input. */
-  textLogsTimeScoped?: true;
+  /** Present when a source query or time range scoped the session's open log entries. */
+  textLogsScoped?: true;
 }
 
 export interface ScopeDisclosure {
@@ -102,7 +102,7 @@ export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclo
   if (!(input.visibleCount < input.loadedCount)) return null;
   return {
     strengthNote: `Links and strengths are computed over the ${events(input.visibleCount)} visible. Events outside the view can make an Exact link ambiguous.`,
-    textLogNote: input.textLogCount > 0 && !input.textLogsTimeScoped ? "Text logs are not scoped." : null,
+    textLogNote: input.textLogCount > 0 && !input.textLogsScoped ? "Text logs are not scoped." : null,
   };
 }
 
@@ -119,7 +119,7 @@ export interface EdgeInputState {
 export function edgeInputNotice(state: EdgeInputState): string | null {
   if (state.edgeInputComplete) return null;
   return state.unloadedEdgeCount > 0
-    ? `Correlation details are paged and bounded: ${count(state.unloadedEdgeCount)} correlation edges were not loaded, so chains may be incomplete.`
+    ? `Correlation details are paged and bounded: ${count(state.unloadedEdgeCount)} correlation ${state.unloadedEdgeCount === 1 ? "edge was" : "edges were"} not loaded, so chains may be incomplete.`
     : "Correlation details are paged and bounded: the number of correlation edges in this session is not known, so chains may be incomplete.";
 }
 
@@ -135,6 +135,7 @@ export function coverageGapNotice(gaps: CorrelationGaps): string | null {
     return `The engine limited correlation and may report more coverage gaps than are listed, ${tail}`;
   }
   if (gaps.global) return `The engine limited correlation, ${tail}`;
+  if (gaps.sourceLoadFailed) return `Could not load all coverage gap sources after repeated attempts, ${tail}`;
   return `More coverage gaps may exist than are listed, ${tail}`;
 }
 
@@ -186,9 +187,15 @@ export function unresolvedNotice(
   const missing = chain.unresolvedMemberIds.length;
   if (missing === 0) return null;
   const proven = chain.unresolvedMemberIds.every((id) => isProvenUnplaced(id, evidence));
+  const subject = `${count(missing)} of ${count(chain.memberCount)} entries`;
+  if (missing === 1) {
+    return proven
+      ? `${subject} carries no timestamp, so it is not placed on the plot.`
+      : `${subject} has no loaded timeline position, so it is not drawn on the plot.`;
+  }
   return proven
-    ? `${count(missing)} of ${count(chain.memberCount)} entries carry no timestamp, so they are not placed on the plot.`
-    : `${count(missing)} of ${count(chain.memberCount)} entries have no loaded timeline position, so they are not drawn on the plot.`;
+    ? `${subject} carry no timestamp, so they are not placed on the plot.`
+    : `${subject} have no loaded timeline position, so they are not drawn on the plot.`;
 }
 
 /** The line after the plot when a cap left entries or connectors undrawn. Null when none was. */
@@ -248,7 +255,7 @@ export function whyStatement(
 }
 
 function capitalize(text: string): string {
-  return text === "" ? text : text[0]!.toUpperCase() + text.slice(1);
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 // ---- copy as text -------------------------------------------------------------------------------

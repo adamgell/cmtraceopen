@@ -55,6 +55,7 @@ import {
   edgeEndpointIds,
   knownTotal,
   loadAnalysisEdges,
+  loadGapSources,
   loadLinkedItems,
   modelEdgeTotal,
   type CorrelationLoadDeps,
@@ -74,6 +75,7 @@ import {
   originLookup,
   type OriginLookup,
 } from "./evtx-correlation-origin-index";
+import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { EvtxRecord } from "./types";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
@@ -106,17 +108,17 @@ function readCorrelationGaps(
     return UNKNOWN_CORRELATION_GAPS;
   }
 
-  if (evidence.sources.length === evidence.totalSources) {
-    const sources = new Set(evidence.sources.map(({ source }) => source));
-    const previewSources = new Set(page.coverageGapsPreview.map(({ source }) => source));
-    const unpreviewedGaps = totalGaps - page.coverageGapsPreview.length;
-    if (
-      sources.size !== evidence.totalSources ||
-      [...previewSources].some((source) => !sources.has(source)) ||
-      sources.size - previewSources.size > unpreviewedGaps
-    ) {
-      return UNKNOWN_CORRELATION_GAPS;
-    }
+  const sources = new Set(evidence.sources.map(({ source }) => source));
+  const previewSources = new Set(page.coverageGapsPreview.map(({ source }) => source));
+  const unpreviewedGaps = totalGaps - page.coverageGapsPreview.length;
+  if (
+    knownTotal(evidence.totalSources) === null ||
+    sources.size !== evidence.sources.length ||
+    [...sources].some((source) => typeof source !== "string" || source.length === 0) ||
+    new Set([...sources, ...previewSources]).size > evidence.totalSources ||
+    evidence.totalSources - previewSources.size > unpreviewedGaps
+  ) {
+    return UNKNOWN_CORRELATION_GAPS;
   }
   return classifyCoverageGaps(evidence.sources, evidence.totalSources);
 }
@@ -385,9 +387,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         cache.itemsFor = undefined;
         cache.detail = undefined;
       }
-      if (cache.items !== undefined && !cache.items.complete) {
-        cache.items = undefined;
-        cache.itemsFor = undefined;
+      const gaps = cache.counts?.gaps;
+      const retrySources = gaps && !gaps.global && (gaps.sourceLoadFailed || gaps.sourcePageRejected);
+      if (cache.detail?.scan.state === "incomplete" || retrySources) {
         cache.detail = undefined;
       }
     }
@@ -484,32 +486,76 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         update({ counts, phase: needItems ? "scanning" : "edgesOnly", error: null });
         if (!needItems) return;
 
-        let linked = cache.items;
-        if (linked === undefined || cache.itemsFor !== loadedEdges) {
-          // A gap can name an origin with no edges. Resolve it to attribute the gap to its records
-          // when the structural gap evidence is complete and no global gap already limits coverage.
-          const wantedIds = edgeEndpointIds(loadedEdges.edges);
-          if (!gapsClearCompleteness(gaps)) {
-            for (const originId of gaps.originIds) wantedIds.add(originId);
+        const first = initialPage.coverageGapSources;
+        if (first && counts.gaps !== UNKNOWN_CORRELATION_GAPS &&
+            counts.gaps.previewCut && !counts.gaps.global) {
+          const evidence = await loadGapSources(status, first, deps, cancelled, settleMs);
+          if (cancelled()) return;
+          let recovered = gaps;
+          if (evidence === "failed") {
+            recovered = { ...gaps, sourceLoadFailed: true };
+          } else if (evidence === "rejected") {
+            recovered = { ...gaps, sourcePageRejected: true };
+          } else if (evidence !== null) {
+            // The prefix was valid. A contradictory later page can be requested again.
+            const combined = readCorrelationGaps(status, { ...initialPage, coverageGapSources: evidence });
+            recovered = combined === UNKNOWN_CORRELATION_GAPS
+              ? { ...gaps, sourcePageRejected: true }
+              : combined;
           }
+          counts = { ...counts, gaps: recovered };
+          cache.counts = counts;
+          update({ counts });
+        }
+        // A gap can name an origin with no edges. Resolve it only when the evidence is complete.
+        const wantedIds = edgeEndpointIds(loadedEdges.edges);
+        if (!gapsClearCompleteness(counts.gaps)) {
+          for (const id of counts.gaps.originIds) wantedIds.add(id);
+        }
+        const previous = cache.itemsFor === loadedEdges ? cache.items : undefined;
+        if (previous) {
+          for (const { origin } of previous.items) wantedIds.delete(timelineOriginId(origin));
+          for (const id of previous.notFoundIds) wantedIds.delete(id);
+        }
+        let linked = previous;
+        if (!linked || wantedIds.size > 0) {
           update({ nextScan: { state: "running", progress: null, stoppedBy: null, error: null } });
           if (initialPage.nextOffset !== null && wantedIds.size > 0) {
             await deps.sleep(settleMs);
             if (cancelled()) return;
           }
-          linked = await loadLinkedItems({
+          const retained = previous?.checkedIds ?? 0;
+          const extra = await loadLinkedItems({
             status,
             initialPage,
             wantedIds,
+            byteBudget: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT - (previous?.retainedBytes ?? 0),
             isCancelled: cancelled,
-            onProgress: (progress) =>
-              update({
-                nextScan: { state: "running", progress, stoppedBy: null, error: null },
-              }),
+            onProgress: (progress) => update({
+              nextScan: {
+                state: "running", stoppedBy: null, error: null,
+                progress: {
+                  checkedIds: retained + progress.checkedIds,
+                  totalIds: retained + progress.totalIds,
+                  retainedItems: (previous?.items.length ?? 0) + progress.retainedItems,
+                },
+              },
+            }),
             deps,
           });
-          cache.items = linked;
-          cache.itemsFor = loadedEdges;
+          if (cancelled()) return;
+          linked = previous ? {
+            ...extra,
+            items: previous.items.concat(extra.items),
+            notFoundIds: previous.notFoundIds.concat(extra.notFoundIds),
+            checkedIds: retained + extra.checkedIds,
+            totalIds: retained + extra.totalIds,
+            retainedBytes: previous.retainedBytes + extra.retainedBytes,
+          } : extra;
+          if (linked.complete) {
+            cache.items = linked;
+            cache.itemsFor = loadedEdges;
+          }
         }
 
         await deps.sleep(0);
@@ -529,7 +575,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           itemsById,
           origins: originLookup(itemsById.values(), resolvedUnplaced),
           edges: edgeState(loadedEdges),
-          gaps,
+          gaps: counts.gaps,
           scope,
           inputRecords,
           scan: {

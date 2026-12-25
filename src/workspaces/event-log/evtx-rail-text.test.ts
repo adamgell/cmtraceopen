@@ -58,7 +58,11 @@ describe("rail text colors on the rail surface (colorNeutralBackground2)", () =>
   );
 
   it("keeps the designed Foreground1 and Foreground3 wherever they pass, and falls back to Foreground2 only where they miss", () => {
-    const byId = (id: string) => pickRailTextColors(getAllThemes().find((theme) => theme.id === id)!);
+    const byId = (id: string) => {
+      const theme = getAllThemes().find((candidate) => candidate.id === id);
+      if (!theme) throw new Error(`Expected theme ${id}`);
+      return pickRailTextColors(theme);
+    };
     // Measured on the rail surface: solarized-dark Foreground1 4.11, Foreground3 2.92;
     // dracula Foreground3 3.36.
     // On the card surface (Background1) Foreground3 measures 3.37:1 in solarized-dark and 3.03:1 in

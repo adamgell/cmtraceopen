@@ -4,6 +4,7 @@
  * real engine-shaped exact pair, so the REAL hook builds a real model with no further IPC, and the
  * REAL lazy view, view bar and Escape handler are exercised end to end.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
   queryOrigins: vi.fn(),
+  queryGapSources: vi.fn(),
   queryEdges: vi.fn(),
   hook: vi.fn(),
   rail: vi.fn(),
@@ -27,6 +29,7 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
   queryEventLogAnalysisTimelineOrigins: mocks.queryOrigins,
+  queryEventLogAnalysisGapSources: mocks.queryGapSources,
   queryEventLogAnalysisEdges: mocks.queryEdges,
 }));
 vi.mock("./event-analysis-session", async (importOriginal) => ({
@@ -142,7 +145,7 @@ function seed(): void {
 const hookCalls = () => mocks.hook.mock.calls.map((call) => call[0] as UseEvtxCorrelationOptions);
 const lastHookCall = () => {
   const calls = hookCalls();
-  return calls[calls.length - 1]!;
+  return requireFixture(calls[calls.length - 1]);
 };
 const tab = (name: string) => screen.getByRole("tab", { name });
 type RailScope = { visibleCount: number; loadedCount: number; textLogCount: number } | null;
@@ -185,9 +188,9 @@ describe("what the workspace gives the shared hook", () => {
     expect(published.length).toBeGreaterThan(0);
     // One object for the life of the session: a fresh one per render would restart the hook each time.
     expect(new Set(published.map((call) => call.initialPage)).size).toBe(1);
-    const built = await mocks.buildAnalysis.mock.results[0]!.value;
-    expect(published[0]!.initialPage).toBe(built.initialPage);
-    expect(published[0]!.status).toBe(built.status);
+    const built = await requireFixture(mocks.buildAnalysis.mock.results[0]).value;
+    expect(requireFixture(published[0]).initialPage).toBe(built.initialPage);
+    expect(requireFixture(published[0]).status).toBe(built.status);
     expect(lastHookCall().pending).toBe(false);
   });
 
@@ -243,6 +246,23 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
   }
 
+  it("keeps the narrowing disclosure without calling source-filtered text logs unscoped", async () => {
+    const entry = { ...logEntry(1), filePath: "C:/logs/AppIntent.log", timestamp: 1_000 };
+    useLogStore.setState({ entries: [entry], sourceOpenMode: "merged" });
+    useEvtxStore.setState({ filterLevels: new Set(["Information"]) });
+    const { quickFilter, setQuickFilter } = useEvtxStore.getState();
+    setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "hide", query: "source:Other.log" });
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(lastHookCall().status).not.toBeNull());
+    expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 3, textLogCount: 1, textLogsScoped: true });
+    expect(lastRailScope()).toBe(lastHookCall().scope);
+    fireEvent.click(tab("Correlation"));
+    await screen.findAllByRole("option");
+    const notice = await screen.findByTestId("correlation-notices");
+    expect(notice).toHaveTextContent("Links and strengths are computed over the 2 events visible.");
+    expect(notice).not.toHaveTextContent("Text logs are not scoped.");
+  });
+
   it("counts the hidden event as loaded, so the session is narrowed (visible < loaded)", async () => {
     await buildPendingWithAHiddenAppend();
     expect(lastHookCall().scope).toEqual(SESSION_SCOPE);
@@ -291,9 +311,9 @@ describe("the Correlation view in the workspace", () => {
   it("shows the chain the real model built, in the tabpanel the layout tablist controls", async () => {
     const options = await openView();
     expect(options).toHaveLength(1);
-    expect(within(options[0]!).getByText("Exact")).toBeInTheDocument();
+    expect(within(requireFixture(options[0])).getByText("Exact")).toBeInTheDocument();
     // The counts arrive first, untitled; the title comes with the entries the scan read.
-    await waitFor(() => expect(within(screen.getAllByRole("option")[0]!).getByText("101 · first failed")).toBeInTheDocument());
+    await waitFor(() => expect(within(requireFixture(screen.getAllByRole("option")[0])).getByText("101 · first failed")).toBeInTheDocument());
     expect(screen.getByRole("tabpanel", { name: "Correlation" })).toContainElement(
       screen.getByTestId("correlation-view"),
     );
@@ -312,7 +332,7 @@ describe("the Correlation view in the workspace", () => {
         "Links and strengths are computed over the 2 events visible.",
       ),
     );
-    const snapshot = mocks.buildAnalysis.mock.calls[1]![0] as { records: unknown[] };
+    const snapshot = requireFixture(mocks.buildAnalysis.mock.calls[1])[0] as { records: unknown[] };
     expect(snapshot.records).toHaveLength(2);
   });
 
@@ -332,7 +352,7 @@ describe("the Correlation view in the workspace", () => {
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent("Text logs are not scoped.");
     // The hook was given the session's own counts together with its status and page.
     const withScope = hookCalls().filter((call) => call.initialPage !== null && call.scope !== null);
-    expect(withScope[withScope.length - 1]!.scope).toEqual({ visibleCount: 2, loadedCount: 3, textLogCount: 3 });
+    expect(requireFixture(withScope[withScope.length - 1]).scope).toEqual({ visibleCount: 2, loadedCount: 3, textLogCount: 3 });
     // Every later session says more pages follow, and the page never arrives: its scan cannot
     // finish, so the first session's full model stays on show, marked updating.
     mocks.queryOrigins.mockReturnValue(new Promise(() => undefined));
@@ -399,6 +419,7 @@ describe("the Correlation view in the workspace", () => {
     expect(tab("Table")).toHaveAttribute("aria-selected", "true");
     // The chip says whose scope it is, and its tooltip speaks of the chain, not of a finding.
     const chip = await screen.findByText(/^Chain: 101/);
+    expect(mocks.queryGapSources).not.toHaveBeenCalled();
     expect(chip).toBeInTheDocument();
   });
 
@@ -406,7 +427,7 @@ describe("the Correlation view in the workspace", () => {
     await openView();
     await screen.findByRole("figure");
     act(() => useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 60_000 }));
-    const marker = document.querySelector<HTMLElement>("button[data-marker]")!;
+    const marker = requireFixture(document.querySelector<HTMLElement>("button[data-marker]"));
     marker.focus();
     fireEvent.keyDown(marker, { key: "Escape" });
     expect(useEvtxStore.getState().timeRange).not.toBeNull();

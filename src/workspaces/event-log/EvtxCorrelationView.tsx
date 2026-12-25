@@ -12,7 +12,7 @@
  * never 0; a chain built from fewer events than were loaded says so; an entry with no loaded
  * position is called "not placed" only when the session proves it.
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Button, makeStyles, tokens } from "@fluentui/react-components";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Copy16Regular, Filter16Regular } from "@fluentui/react-icons";
@@ -375,13 +375,20 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     () => model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
     [model, reconciled.selectedId],
   );
-  // A selection that no longer exists is replaced, not kept: a stale id would reappear if a chain
-  // with that id came back. Only once the model is current, so a rebuild does not lose the choice.
+  // A pending model cannot establish loss. A returning chain clears its notice
+  // without taking selection back from the replacement.
+  const [lostChainId, setLostChainId] = useState<string | null>(null);
+  const returned = lostChainId !== null && model?.chains.some((row) => row.id === lostChainId);
+  const selectionLost = lostChainId !== null && chain !== null && !returned;
   useEffect(() => {
-    if (model !== null && !data.updating && reconciled.selectedId !== selectedChainId) {
+    if (model === null || data.updating) return;
+    if (reconciled.selectedId !== selectedChainId) {
+      setLostChainId(reconciled.lost ? selectedChainId : null);
       selectChain(reconciled.selectedId);
+    } else if (returned) {
+      setLostChainId(null);
     }
-  }, [model, data.updating, reconciled.selectedId, selectedChainId, selectChain]);
+  }, [model, data.updating, reconciled.selectedId, reconciled.lost, selectedChainId, selectChain, returned]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:
@@ -424,19 +431,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const [actionMessage, setActionMessage] = useState<ActionMessage | null>(null);
   const reply = useCallback((text: string) => setActionMessage({ kind: "reply", text }), []);
   const fail = useCallback((text: string) => setActionMessage({ kind: "failure", text }), []);
-  // The chain that was selected is gone and another is shown: said once, until the operator picks.
-  const [selectionLost, setSelectionLost] = useState(false);
-  useEffect(() => {
+  const copyRequest = useRef(0);
+  useLayoutEffect(() => {
     setShowAllSequence(false);
     setShowAllWhy(false);
     setActionMessage(null);
+    return () => { copyRequest.current += 1; };
   }, [chain?.id]);
-  useEffect(() => {
-    if (reconciled.lost) setSelectionLost(true);
-  }, [reconciled.lost]);
   const pickChain = useCallback(
     (chainId: string | null) => {
-      setSelectionLost(false);
+      setLostChainId(null);
       selectChain(chainId);
     },
     [selectChain],
@@ -576,10 +580,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       scan,
       unplaced,
     });
+    const request = ++copyRequest.current;
     try {
       await writeText(text);
-      reply("Copied the chain as text.");
+      if (request === copyRequest.current) reply("Copied the chain as text.");
     } catch (error) {
+      if (request !== copyRequest.current) return;
       const message = error instanceof Error ? error.message : String(error);
       fail(`Copy failed: ${message}`);
     }
@@ -753,7 +759,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             ))}
           </ul>
         )}
-        {(edges.error !== null || scan.state === "incomplete") && (
+        {!data.updating && !reading && (edges.error !== null || scan.state === "incomplete" ||
+          ((gaps.sourceLoadFailed || gaps.sourcePageRejected) && !gaps.global)) && (
           <div>
             <Button size="small" appearance="secondary" onClick={data.retry}>
               Retry

@@ -393,6 +393,12 @@ export function evidenceMatchesRecord(
   if (!evidenceTextMatches(value.provider, record.provider, true)) return false;
   if (value.channel && !evidenceTextMatches(value.channel, record.channel, true)) return false;
   if (value.machine && !evidenceTextMatches(value.machine, record.computer, true)) return false;
+  if (value.source === "Remote: [redacted]") {
+    // Mirror diagnosis.rs redacted_remote_source_label only for this source field.
+    if (!record.sourceLabel.startsWith("Remote: ")) return false;
+    const machine = record.sourceLabel.slice("Remote: ".length);
+    return machine.length > 0 && !/^\p{White_Space}|\p{White_Space}$|[\/\\\p{Cc}]/u.test(machine);
+  }
   if (value.source && !evidenceTextMatches(value.source, record.sourceLabel)) return false;
   return true;
 }
@@ -420,14 +426,6 @@ export function findingForRecord(
   }
   return null;
 }
-
-/**
- * How many evidence references the engine keeps on a finding: `MAX_DIAGNOSIS_NESTED_ROWS` in
- * src-tauri/src/event_log/analysis_session.rs (line 47), applied to every finding's evidence by
- * `compact_finding` (line 1033). A finding with this many references may have been cut short.
- * Mirrored here; nothing in the TypeScript tests can see the Rust value change.
- */
-export const DIAGNOSIS_NESTED_ROW_CAP = 4;
 
 /**
  * The source of the coverage gap the engine adds when it bounded its response
@@ -585,7 +583,7 @@ export function scopeForFinding(
     references.push(matches);
     for (const record of matches) records.add(record);
   }
-  const bounded = engineBounded || finding.evidence.length >= DIAGNOSIS_NESTED_ROW_CAP;
+  const bounded = engineBounded || finding.evidenceOmitted > 0;
   return {
     records: [...records],
     references,
