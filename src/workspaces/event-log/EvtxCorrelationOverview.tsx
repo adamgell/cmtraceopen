@@ -8,8 +8,9 @@
  * histogram and no diagnosis. Escape is spent here with `preventDefault`, so the workspace's own
  * Escape handler, which clears that criterion, does not also run.
  *
- * Paint, in document order: the wash, the bars, then the handles (`data-evtx-layer`, like the
- * histogram's brush). The wash is behind the bars because over them a bar measures 1.80 to 3.38:1 in
+ * Document order is wash, bars, then handles (`data-evtx-layer`, like the histogram's brush).
+ * The selected bar paints above the handle strokes so even a 3 px span stays visible. The bars
+ * ignore pointer events. The wash is behind the bars because over them a bar measures 1.80 to 3.38:1 in
  * every theme; its opacity is solved from the token map (`overviewBandOpacity`), so every bar keeps
  * 3:1 on it (Adam's criterion on #840). The selected chain's bar is solid; the others are drawn at
  * 40% in their FILL only, with a full-opacity 1 px outline, because a bar faded as a whole misses
@@ -372,6 +373,7 @@ export function EvtxCorrelationOverview({
                   top: `${rowTop(bar.row)}px`,
                   height: `${OVERVIEW_BAR_HEIGHT_PX}px`,
                   border: `1px solid ${color}`,
+                  zIndex: bar.selected ? 1 : undefined,
                 }}
               >
                 <span

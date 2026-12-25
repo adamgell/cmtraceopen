@@ -376,8 +376,13 @@ describe("the lanes and markers", () => {
 });
 
 describe("connectors (acceptance 3 and 4)", () => {
-  it.each(["before", "after"])("routes the outer candidate around the middle marker pinned %s the window", (side) => {
-    const items = [eventItem(1, T0), eventItem(2, T0 + 2_000), eventItem(3, T0 + 4_000)];
+  it.each([
+    ["before", "System"],
+    ["after", "System"],
+    ["before", "Application"],
+    ["after", "Application"],
+  ] as const)("routes the outer candidate around the middle marker pinned %s the window (first two in %s)", (side, channel) => {
+    const items = [eventItem(1, T0, "info", channel), eventItem(2, T0 + 2_000, "info", channel), eventItem(3, T0 + 4_000)];
     const chain = chainOf(fixtureEdges("secondaryGroup3"), items);
     const startMs = side === "before" ? T0 + 5_000 : T0 - 2_000;
     const window = { startMs, endMs: startMs + 1_000 };
@@ -388,9 +393,14 @@ describe("connectors (acceptance 3 and 4)", () => {
       measured.mockRestore();
     }
 
-    const y = (n: number) => parseFloat(requireFixture(document.querySelector<HTMLElement>(
-      `button[data-marker="${rid(n)}"][data-pinned="${side}"]`,
-    )).style.top) + 12;
+    expect(document.querySelectorAll("[data-lane]")).toHaveLength(channel === "System" ? 1 : 2);
+    const y = (n: number) => {
+      const button = requireFixture(document.querySelector<HTMLElement>(
+        `button[data-marker="${rid(n)}"][data-pinned="${side}"]`,
+      ));
+      const lane = requireFixture(button.closest<HTMLElement>("[data-lane]"));
+      return parseFloat(lane.style.top) + parseFloat(button.style.top) + 12;
+    };
     const lines = Array.from(document.querySelectorAll("line[data-connector]"));
     expect(lines.map((line) => [Number(line.getAttribute("y1")), Number(line.getAttribute("y2"))])).toEqual([
       [y(1), y(2)], [y(2), y(3)],
