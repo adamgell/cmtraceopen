@@ -369,7 +369,7 @@ describe("EvtxDetailPane rail layout", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show all 8" }));
     fireEvent.click(screen.getByRole("tab", { name: "XML" }));
 
-    if (selected.timestampEpoch === null) throw new Error("Expected a timestamp on the selected event");
+    if (selected.timestampEpoch == null) throw new Error("Expected a dated selection");
     const older = { ...RECORD, id: 0, timestampEpoch: selected.timestampEpoch - 1000 };
     act(() => {
       selected.id = 1;
@@ -462,7 +462,7 @@ describe("EvtxDetailPane rail extras", () => {
     render(<EvtxDetailPane visibleRecords={visible} />);
 
     // A filtered-out tail event sorts after the selection in storage, before both neighbors.
-    if (selected.timestampEpoch === null) throw new Error("Expected a timestamp on the selected event");
+    if (selected.timestampEpoch == null) throw new Error("Expected a dated selection");
     const hidden = rec(1, {
       eventRecordId: 900,
       timestampEpoch: selected.timestampEpoch + 1000,
@@ -694,13 +694,15 @@ describe("EvtxDetailPane rail extras", () => {
     render(<EvtxDetailPane visibleRecords={records} />);
 
     const detailsTab = screen.getByRole("tab", { name: "Details" });
-    const panel = screen.getByRole("tabpanel");
+    const panel = screen.getByRole("tabpanel", { name: "Details" });
+    expect(panel.id).not.toBe("");
     expect(detailsTab).toHaveAttribute("aria-controls", panel.id);
     expect(panel).toHaveAttribute("aria-labelledby", detailsTab.id);
 
     fireEvent.click(screen.getByRole("tab", { name: "XML" }));
     const xmlTab = screen.getByRole("tab", { name: "XML" });
-    const xmlPanel = screen.getByRole("tabpanel");
+    const xmlPanel = screen.getByRole("tabpanel", { name: "XML" });
+    expect(xmlPanel.id).not.toBe("");
     expect(xmlTab).toHaveAttribute("aria-controls", xmlPanel.id);
     expect(xmlPanel).toHaveAttribute("aria-labelledby", xmlTab.id);
     expect(xmlPanel).toContainElement(screen.getByLabelText("Raw event XML"));

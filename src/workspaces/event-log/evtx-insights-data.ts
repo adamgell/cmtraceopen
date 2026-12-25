@@ -202,15 +202,25 @@ const REDACTION_TOKEN = /\[[a-z]+:[0-9a-f]{16}\]/g;
 /** The suffix `boundUtf8WithDigest` writes on a value it bounded. */
 const TRUNCATED_SUFFIX = /\u2026\[truncated:([0-9a-f]{16})\]$/;
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** `evidence` with each redaction token a non-empty wildcard and the rest literal, anchored. */
+/** Anchor both ends and consume each interior literal at its first possible position.
+ * Each token needs at least one character. Taking the earliest match leaves the
+ * most room for later tokens and avoids backtracking on repeated literals.
+ */
 function matchesWithTokens(evidence: string, raw: string): boolean {
-  if (!evidence.match(REDACTION_TOKEN)) return evidence === raw;
-  const segments = evidence.split(REDACTION_TOKEN).map(escapeRegExp);
-  return new RegExp(`^${segments.join(".+")}$`, "s").test(raw);
+  const parts = evidence.split(REDACTION_TOKEN);
+  if (parts.length === 1) return evidence === raw;
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  if (!raw.startsWith(first) || !raw.endsWith(last)) return false;
+  const end = raw.length - last.length;
+  let cursor = first.length;
+  for (let i = 1; i < parts.length - 1; i++) {
+    if (cursor >= end) return false;
+    const at = raw.indexOf(parts[i], cursor + 1);
+    if (at < 0) return false;
+    cursor = at + parts[i].length;
+  }
+  return cursor < end;
 }
 
 /**
