@@ -17,6 +17,7 @@ const { EvtxDetailPane } = await import("./EvtxDetailPane");
 const { useEvtxStore } = await import("./evtx-store");
 const { sanitizeLayout, useEvtxLayoutStore } = await import("./evtx-layout-store");
 const { useMarkerStore } = await import("../../stores/marker-store");
+const { evtxMarkerFileKey } = await import("./evtx-marker-adapter");
 const { useUiStore } = await import("../../stores/ui-store");
 
 const RECORD: EvtxRecord = {
@@ -49,7 +50,7 @@ describe("EvtxDetailPane correlation identity", () => {
     });
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:Application.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 
@@ -115,7 +116,7 @@ describe("EvtxDetailPane error codes", () => {
     });
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:Application.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 
@@ -279,7 +280,7 @@ describe("EvtxDetailPane rail layout", () => {
     useEvtxLayoutStore.setState(sanitizeLayout({ railTab: "details" }));
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:Application.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 
@@ -430,7 +431,7 @@ describe("EvtxDetailPane rail extras", () => {
     useEvtxLayoutStore.setState(sanitizeLayout({ railTab: "details" }));
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:Application.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 

@@ -79,7 +79,28 @@ describe("EVTX marker identity adapter", () => {
 
     expect(evtxMarkerKey(original)).toBe(evtxMarkerKey(reordered));
     expect(evtxMarkerLineId(original)).toBe(evtxMarkerLineId(reordered));
-    expect(evtxMarkerFileKey(original.sourceLabel)).toContain("event-log:");
+  });
+
+  it("loads, resolves and saves event markers only in the v2 namespace", () => {
+    const row = record();
+    const oldKey = `event-log:${row.sourceLabel}`;
+    const currentKey = `event-log-v2:${row.sourceLabel}`;
+    const lineId = evtxMarkerLineId(row);
+    const identity = evtxMarkerKey(row);
+    const store = useMarkerStore.getState();
+    store.toggleMarker(oldKey, lineId, identity);
+    const oldMarkers = useMarkerStore.getState().markersByFile;
+
+    loadEvtxMarkers([row.sourceLabel]);
+    expect(store.loadMarkers).toHaveBeenCalledExactlyOnceWith(currentKey);
+    expect(getEvtxMarker(row, oldMarkers)).toBeNull();
+
+    toggleEvtxTag(row);
+    const { markersByFile } = useMarkerStore.getState();
+    expect(store.saveMarkers).toHaveBeenCalledExactlyOnceWith(currentKey);
+    expect(markersByFile.get(oldKey)).toBe(oldMarkers.get(oldKey));
+    expect(markersByFile.get(currentKey)?.get(lineId)?.identity).toBe(identity);
+    expect(getEvtxMarker(row, markersByFile)).toBe(markersByFile.get(currentKey)?.get(lineId));
   });
 
   it("separates equal record IDs from different source labels and channels", () => {
