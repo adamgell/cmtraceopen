@@ -406,11 +406,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       });
     const gaps = readCorrelationGaps(status, initialPage);
     // From this run's own page and status, so the evidence belongs to the model it is stored with.
+    const unplacedListComplete =
+      initialPage.unplacedPreview.length === initialPage.totalUnplaced &&
+      initialPage.totalUnplaced === status.totalUnplaced;
     const unplacedEvidence = (scanComplete: boolean): UnplacedEvidence => ({
       scanComplete,
-      unplacedListComplete:
-        initialPage.unplacedPreview.length === initialPage.totalUnplaced &&
-        initialPage.totalUnplaced === status.totalUnplaced,
+      unplacedListComplete,
       unplacedIds: new Set(initialPage.unplacedPreview.map((entry) => timelineOriginId(entry.origin))),
     });
 
@@ -465,7 +466,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             model,
             hasItems: false,
             itemsById: NO_ITEMS,
-            origins: originLookup([], initialPage.unplacedPreview),
+            // An unscanned placed origin may share an ID with a previewed unplaced origin.
+            origins: null,
             edges: edgeState(loadedEdges),
             gaps,
             scope,
@@ -565,7 +567,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           model: full,
           hasItems: true,
           itemsById,
-          origins: originLookup(resolvedItems, resolvedUnplaced),
+          origins: unplacedListComplete ? originLookup(resolvedItems, resolvedUnplaced) : null,
           edges: edgeState(loadedEdges),
           gaps: counts.gaps,
           scope,
@@ -611,7 +613,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       model: primary?.model ?? null,
       hasItems: primary?.hasItems ?? false,
       itemsById: primary?.itemsById ?? NO_ITEMS,
-      origins: primary?.origins ?? NO_ORIGINS,
+      origins: primary === null ? NO_ORIGINS : primary.origins,
       edges: primary?.edges ?? NO_EDGES,
       gaps: primary?.gaps ?? UNKNOWN_CORRELATION_GAPS,
       scope: primary?.scope ?? null,
