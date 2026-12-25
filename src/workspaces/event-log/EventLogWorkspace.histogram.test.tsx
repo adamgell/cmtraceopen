@@ -175,16 +175,28 @@ describe("the histogram in the workspace", () => {
     expect(chips.compareDocumentPosition(histogramRegion()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(histogramRegion().compareDocumentPosition(main) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(histogramRegion().parentElement).toBe(chips.parentElement);
-    // And above the coverage banner, which Phase 4b later moves into the rail.
-    const banner = histogramRegion().nextElementSibling as HTMLElement;
-    expect(banner).toHaveAttribute("role", "status");
-    expect(banner).toHaveAttribute("aria-live", "polite");
-    expect(banner.nextElementSibling).toBe(main.parentElement);
+    expect(histogramRegion().nextElementSibling).toBe(main.parentElement);
+    expect(document.querySelector("[data-coverage-banner]")).toBeNull();
+    const announcer = requireFixture(document.querySelector("[data-coverage-announcer]"));
+    expect(announcer).toHaveAttribute("role", "status");
+    expect(announcer).toHaveAttribute("aria-live", "polite");
     // The panel toggles are Channels, Insights and Correlation dock (spec 8.2); the histogram has none.
     expect(screen.queryByRole("button", { name: /histogram/i })).toBeNull();
     for (const name of ["Channels", "Insights", "Correlation dock"]) {
       expect(screen.getByRole("button", { name })).toBeInTheDocument();
     }
+  });
+
+  it("keeps an unclaimed gap between the histogram and the body without a second live region", () => {
+    seed([record(1, T0 - HOUR)], {
+      coverageDetails: [{ source: "System", kind: "record", reason: "unread record" }],
+    });
+    render(<EventLogWorkspace />);
+    const banner = requireFixture(document.querySelector("[data-coverage-banner]"));
+    const main = requireFixture(document.querySelector('[data-evtx-region="main"]'));
+    expect(histogramRegion().nextElementSibling).toBe(banner);
+    expect(banner.nextElementSibling).toBe(main.parentElement);
+    expect(banner).not.toHaveAttribute("aria-live");
   });
 
   it("charts the events the filters leave without the time range, so a brush never empties its own histogram", async () => {

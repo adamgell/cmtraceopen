@@ -307,6 +307,25 @@ describe("EvtxHistogram", () => {
     expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
   });
 
+  it("counts a padded legacy copy and its structured refusal as one gap", () => {
+    seed({ coverageGaps: ["  Security: access denied  "], coverageDetails: [refusal] });
+    render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
+    expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
+  });
+
+  it("counts delivery gaps from distinct watch generations", () => {
+    const first = {
+      source: "Application",
+      kind: "tailDelivery" as const,
+      reason: "live tail batch 0 was not delivered",
+      tailSequence: 0,
+      tailWatchGeneration: 1,
+    };
+    seed({ tailCoverageGaps: [first, { ...first, tailWatchGeneration: 2 }] });
+    render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
+    expect(screen.getByText(describeCoverage(2))).toBeInTheDocument();
+  });
+
   it("shows no missing-events warning for healthy Live Tail polling alone", () => {
     seed({ tailCoverageGaps: [polling] });
     render(<EvtxHistogram records={dayOfEvents()} loading={false} />);

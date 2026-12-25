@@ -916,6 +916,49 @@ describe("EvtxInsightsRail filter actions", () => {
     const row = (name: string) => screen.getByRole("button", { name });
     const quick = () => useEvtxStore.getState().quickFilter;
 
+    it("keeps retained record cards read-only until the replacement diagnosis arrives", async () => {
+      const next = [{ ...RECORD, eventId: 42 }];
+      const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
+      const original = quick();
+      rerender(<EvtxInsightsRail summary={null} records={next} pending />);
+      const top = screen.getByRole("region", { name: "Top event IDs" });
+      fireEvent.click(within(top).getByText("1000"));
+      expect(quick()).toEqual(original);
+      expect(top).toHaveAttribute("aria-busy", "true");
+      expect(screen.getByRole("region", { name: "Level mix" })).toHaveAttribute("aria-busy", "true");
+      expect(within(top).queryByRole("button")).toBeNull();
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={next} />);
+      expect(screen.queryByRole("button", { name: "Event ID 1000, 3 events" })).toBeNull();
+      const fresh = await screen.findByRole("button", { name: "Event ID 42, 1 event" });
+      expect(screen.getByRole("region", { name: "Top event IDs" })).not.toHaveAttribute("aria-busy");
+      fireEvent.click(fresh);
+      expect(quick()).toMatchObject({ mode: "eventIds", query: "42" });
+    });
+
+    it("allows the first batch of event IDs while the first diagnosis builds", () => {
+      render(<EvtxInsightsRail summary={null} records={loaded} pending />);
+      fireEvent.click(row("Event ID 1000, 3 events"));
+      expect(quick()).toMatchObject({ mode: "eventIds", query: "1000" });
+    });
+
+    it("disables old IDs while the first diagnosis is still receiving batches", () => {
+      vi.useFakeTimers();
+      try {
+        const { rerender } = render(<EvtxInsightsRail summary={null} records={loaded} pending />);
+        const original = quick();
+        rerender(<EvtxInsightsRail summary={null} records={[{ ...RECORD, eventId: 42 }]} pending />);
+        const top = screen.getByRole("region", { name: "Top event IDs" });
+        fireEvent.click(within(top).getByText("1000"));
+        expect(quick()).toEqual(original);
+        expect(within(top).queryByRole("button")).toBeNull();
+        act(() => void vi.advanceTimersByTime(75));
+        fireEvent.click(row("Event ID 42, 1 event"));
+        expect(quick()).toMatchObject({ mode: "eventIds", query: "42" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("applies the ID as an Event IDs quick filter that shows matches, without a query", async () => {
       render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
       fireEvent.click(row("Event ID 1000, 3 events"));
@@ -1096,6 +1139,17 @@ describe("soleQuickFilterEventId and quickFilterAfterEventIdClick", () => {
     const applied = filter({ mode: "eventIds", query: "7036", caseSensitive: true });
     expect(quickFilterAfterEventIdClick(applied, applied, 7036)).toEqual({ ...applied, query: "" });
     expect(quickFilterAfterEventIdClick(applied, applied, 7040)).toMatchObject({ query: "7040" });
+  });
+
+  it("clears the applied ID without discarding the edited scope, case or highlighting", () => {
+    const applied = filter({ mode: "eventIds", query: "1000", scope: "allColumns", caseSensitive: false, highlight: true });
+    const shown = filter({
+      mode: "fieldQuery", query: "level:erro", action: "hide",
+      scope: "visibleColumns", caseSensitive: true, highlight: false,
+    });
+    expect(quickFilterAfterEventIdClick(applied, shown, 1000)).toEqual({
+      ...shown, mode: "eventIds", action: "show", query: "",
+    });
   });
 
   it("takes the settings from the filter being edited when it differs from the applied one", () => {

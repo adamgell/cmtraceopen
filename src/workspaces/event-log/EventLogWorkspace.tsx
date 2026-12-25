@@ -16,6 +16,7 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
+import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -62,7 +63,8 @@ import {
   type VisibleRecordsInput,
 } from "./evtx-filter";
 import { clipLogEntriesToTimeRange, scopeLogEntries } from "./unified-timeline";
-import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { hasConfirmedEmptyEventFile } from "./evtx-channel-stats";
@@ -505,6 +507,7 @@ export function EventLogWorkspace() {
   const [diagnosis, setDiagnosis] = useState<{
     summary: DiagnosisSummary;
     archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord>;
+    coverageInput: readonly string[];
   } | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<{
@@ -748,7 +751,13 @@ export function EventLogWorkspace() {
               ...(snapshot.textLogsScoped ? { textLogsScoped: true } : {}),
             },
           });
-          setDiagnosis({ summary: result.diagnosis, archiveEvidenceRecords });
+          setDiagnosis({
+            summary: result.diagnosis,
+            archiveEvidenceRecords,
+            coverageInput: coverageInputKeys(
+              projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals,
+            ),
+          });
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -937,8 +946,18 @@ export function EventLogWorkspace() {
     correlation: { keepAlive: false, render: () => <EvtxCorrelationView /> },
   };
 
+  // The one polite live region for newly reported gaps, whichever surface shows them. It is the
+  // first child of every branch below, so it stays mounted through the picker and the spinner and
+  // is already in place when a load's first gaps arrive.
+  const announcer = <EvtxCoverageBanner variant="announcer" />;
+
   if (!hasData && !isLoading) {
-    return <SourcePicker />;
+    return (
+      <>
+        {announcer}
+        <SourcePicker />
+      </>
+    );
   }
 
   const loadErrorAlert = (loadError || clearError) && (
@@ -956,30 +975,33 @@ export function EventLogWorkspace() {
 
   if (isLoading && records.length === 0 && !firstLoadDone) {
     return (
-      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-        {loadErrorAlert}
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: tokens.spacingVerticalS,
-          }}
-        >
-          <Spinner label="Loading event logs..." />
-          {sourceMode === "live" && channels.length > 0 && (
-            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
-              Stop load
-            </Button>
-          )}
+      <>
+        {announcer}
+        <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+          {loadErrorAlert}
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: tokens.spacingVerticalS,
+            }}
+          >
+            <Spinner label="Loading event logs..." />
+            {sourceMode === "live" && channels.length > 0 && (
+              <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+                Stop load
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      </>
     );
   }
 
-  return (
+  const workspace = (
     <EvtxAnalysisSessionProvider value={analysisStatus}>
       <EvtxCorrelationProvider value={correlation}>
         <div
@@ -1169,6 +1191,7 @@ export function EventLogWorkspace() {
                   pending={timelinePending}
                   error={diagnosisError}
                   scope={analysisScope}
+                  summaryCoverageInput={diagnosis?.coverageInput ?? null}
                 />
               </div>
             </aside>
@@ -1176,5 +1199,12 @@ export function EventLogWorkspace() {
         </div>
       </EvtxCorrelationProvider>
     </EvtxAnalysisSessionProvider>
+  );
+
+  return (
+    <>
+      {announcer}
+      <CoverageClaimsProvider>{workspace}</CoverageClaimsProvider>
+    </>
   );
 }

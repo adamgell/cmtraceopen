@@ -146,16 +146,9 @@ describe("SourcePicker remote source", () => {
     expect(document.body.textContent).toContain("Security: not read (access denied)");
   });
 
-  it("announces asynchronously added coverage gaps as a bounded list", async () => {
+  it("shows asynchronously added coverage gaps as a bounded static list", () => {
     render(<SourcePicker />);
-
-    const status = document.querySelector<HTMLElement>(
-      '[role="status"][aria-label="Coverage gaps"]',
-    );
-    expect(status).not.toBeNull();
-    if (!status) return;
-    expect(status).toHaveAttribute("aria-live", "polite");
-    expect(status.querySelectorAll("li")).toHaveLength(0);
+    expect(screen.queryByRole("group", { name: "Coverage gaps" })).toBeNull();
 
     act(() => {
       useEvtxStore.setState({
@@ -166,12 +159,12 @@ describe("SourcePicker remote source", () => {
       });
     });
 
-    await waitFor(() => {
-      expect(status.querySelectorAll("li")).toHaveLength(256);
-    });
-    expect(status).toHaveTextContent("source-255: coverage gap 255");
-    expect(status).toHaveTextContent("2 additional coverage gaps omitted by display limit.");
-    expect(status).not.toHaveTextContent("source-257: coverage gap 257");
+    const group = screen.getByRole("group", { name: "Coverage gaps" });
+    expect(group.closest('[aria-live], [role="status"]')).toBeNull();
+    expect(group.querySelectorAll("li")).toHaveLength(256);
+    expect(group).toHaveTextContent("source-255: coverage gap 255");
+    expect(group).toHaveTextContent("2 additional coverage gaps omitted by display limit.");
+    expect(group).not.toHaveTextContent("source-257: coverage gap 257");
   });
 
   it("renders every coverage gap when the list exactly reaches the display limit", () => {
@@ -184,13 +177,10 @@ describe("SourcePicker remote source", () => {
 
     render(<SourcePicker />);
 
-    const status = document.querySelector<HTMLElement>(
-      '[role="status"][aria-label="Coverage gaps"]',
-    );
-    expect(status).not.toBeNull();
-    expect(status?.querySelectorAll("li")).toHaveLength(256);
-    expect(status).toHaveTextContent("source-255: coverage gap 255");
-    expect(status).not.toHaveTextContent("omitted by display limit");
+    const group = screen.getByRole("group", { name: "Coverage gaps" });
+    expect(group.querySelectorAll("li")).toHaveLength(256);
+    expect(group).toHaveTextContent("source-255: coverage gap 255");
+    expect(group).not.toHaveTextContent("omitted by display limit");
   });
 
   it("announces a source error while the empty picker remains visible", () => {

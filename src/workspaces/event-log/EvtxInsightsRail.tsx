@@ -58,11 +58,11 @@ interface EvtxInsightsRailProps {
   /** Why the last diagnosis build failed. */
   error?: string | null;
   /**
-   * What the session `summary` came from was built from: the visible, loaded and text-log counts,
-   * read once when the session was published. The workspace gives the Correlation view the same
-   * object, so the two surfaces state one scope for one session. Null when there is none.
+   * The session scope shared with the Correlation view, captured when the session was published.
    */
   scope?: ScopeDisclosureInput | null;
+  /** The gap keys for the same diagnosis, in input ordinal order. */
+  summaryCoverageInput?: readonly string[] | null;
 }
 
 // The Chains body is loaded when the tab is first shown: the model, the copy and the cards stay out of
@@ -92,8 +92,8 @@ export function quickFilterAfterEventIdClick(
   shown: EvtxQuickFilter,
   eventId: number,
 ): EvtxQuickFilter {
-  if (soleQuickFilterEventId(applied) === eventId) return { ...applied, query: "" };
-  return { ...shown, mode: "eventIds", action: "show", query: String(eventId) };
+  const query = soleQuickFilterEventId(applied) === eventId ? "" : String(eventId);
+  return { ...shown, mode: "eventIds", action: "show", query };
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
@@ -146,6 +146,7 @@ export function EvtxInsightsRail({
   pending = false,
   error = null,
   scope = null,
+  summaryCoverageInput = null,
 }: EvtxInsightsRailProps) {
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
@@ -188,6 +189,7 @@ export function EvtxInsightsRail({
     archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord> | undefined;
     records: readonly EvtxRecord[];
     scope: ScopeDisclosureInput | null;
+    coverageInput: readonly string[] | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     lastBuildRef.current = {
@@ -195,6 +197,7 @@ export function EvtxInsightsRail({
       archiveEvidenceRecords,
       records,
       scope,
+      coverageInput: summaryCoverageInput,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
@@ -205,9 +208,6 @@ export function EvtxInsightsRail({
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
   const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
-  // Keep a retained diagnosis and its cards together. The live Details series
-  // and initial diagnosis still follow the throttled input independently.
-  const cardRecords = insightsActive ? (pending && shown ? shown.records : debouncedRecords) : NO_RECORDS;
   const hasArchiveEvidence = useMemo(() => shownSummary?.findings.some((finding) =>
     finding.evidence.some((item) => item.kind === "textLog" && item.value.archiveRecordId !== undefined)
   ) ?? false, [shownSummary]);
@@ -217,6 +217,10 @@ export function EvtxInsightsRail({
       : undefined,
     [insightsActive, hasArchiveEvidence, storeRecords, shownArchiveEvidenceRecords],
   );
+  // Publish a completed diagnosis and its cards together even if the throttle still holds older
+  // rows. Retain that snapshot during a refresh. Other live batches follow the throttle.
+  const useSnapshot = shown && (pending || shown.records === records);
+  const cardRecords = insightsActive ? (useSnapshot ? shown.records : debouncedRecords) : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -335,8 +339,10 @@ export function EvtxInsightsRail({
           scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
           scopeLogCount={shown?.scope?.textLogCount ?? 0}
           loadedCount={shown?.scope?.textLogsScoped ? undefined : shown?.scope?.loadedCount}
+          visible={insightsActive}
+          coverageInput={shown?.coverageInput ?? null}
           onFilterToFinding={filterToFinding}
-          onFilterToEventId={filterToEventId}
+          onFilterToEventId={cardRecords === records ? filterToEventId : undefined}
           activeEventId={activeEventId}
         />
       </div>
