@@ -1005,6 +1005,28 @@ describe("EventLogWorkspace fixtures", () => {
     useEvtxStore.getState().reset();
   });
 
+  it("announces a failed remote enumeration once while the source picker is visible", async () => {
+    const machine = "lab-host";
+    const reason = "remote source access denied";
+    const line = `${machine}: ${reason}`;
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "evtx_enumerate_remote_channels") throw { kind: "accessDenied", reason };
+      return undefined;
+    });
+    render(<EventLogWorkspace />);
+    const announcer = requireSelector("[data-coverage-announcer]");
+    await act(async () => { await useEvtxStore.getState().enumerateRemoteChannels(machine); });
+
+    expect(useEvtxStore.getState().sourceMode).toBeNull();
+    expect(screen.getByRole("button", { name: "Open .evtx files..." })).toBeVisible();
+    expect(screen.getByText(line, { selector: "li" })).toBeVisible();
+    const announcements = Array.from(document.querySelectorAll('[aria-live="polite"], [role="status"]'))
+      .filter((region) => region.textContent?.includes(line));
+    expect(announcements).toHaveLength(1);
+    expect(announcements[0]).toBe(announcer);
+    expect(announcer.textContent).toBe(line);
+  });
+
   it.each([false, true])("keeps archive inventory separate from unread coverage (refused=%s)", async (refused) => {
     const sha256 = "a".repeat(64);
     const source = "bundle.zip::logs/link.bin";
@@ -1026,14 +1048,33 @@ describe("EventLogWorkspace fixtures", () => {
     expect(useEvtxStore.getState().coverageDetails).toEqual(refused ? [gap] : []);
     expect(useEvtxStore.getState().archiveMembers).toEqual(archiveMembers);
     render(<EventLogWorkspace />);
-    expect(screen.getByText(`Archive member provenance (${archiveMembers.length})`)).toBeInTheDocument();
-    expect(screen.getByText("bundle.zip::logs: directory inventory only")).toBeInTheDocument();
+    const title = `Archive member provenance (${archiveMembers.length})`;
+    const member = "bundle.zip::logs: directory inventory only";
+    const rail = requireSelector('[data-evtx-region="rail"]');
+    expect(rail).toBeVisible();
+    expect(within(rail).getByText(title)).toBeInTheDocument();
+    expect(within(rail).getByText(member)).toBeInTheDocument();
+    expect(document.querySelector("[data-coverage-banner] [data-archive-provenance]")).toBeNull();
     if (refused) {
-      expect(screen.getByText("1 gap in this view")).toBeInTheDocument();
-      expect(screen.getByText(`${source}: ${reason}`)).toBeInTheDocument();
+      const banner = within(requireSelector("[data-coverage-banner]"));
+      expect(banner.getByText("1 gap in this view")).toBeVisible();
+      expect(banner.getByText(`${source}: ${reason}`)).toBeVisible();
+      expect(requireSelector("[data-coverage-announcer]")).toHaveTextContent(`${source}: ${reason}`);
     } else {
-      expect(screen.getByText("3 archive members in this view")).toBeInTheDocument();
-      expect(screen.queryByText(/\bgaps? in this view/)).not.toBeInTheDocument();
+      expect(document.querySelector("[data-coverage-banner]")).toBeNull();
+    }
+
+    act(() => useEvtxLayoutStore.getState().setPanel("insights", false));
+    expect(rail).not.toBeVisible();
+    const grid = within(requireSelector("[data-coverage-banner]"));
+    expect(grid.getByText(title)).toBeInTheDocument();
+    expect(grid.getByText(member)).toBeInTheDocument();
+    if (refused) {
+      expect(grid.getByText("1 gap in this view")).toBeVisible();
+      expect(grid.getByText(`${source}: ${reason}`)).toBeVisible();
+    } else {
+      expect(grid.getByText("3 archive members in this view")).toBeVisible();
+      expect(grid.queryByText(/\bgaps? in this view/)).not.toBeInTheDocument();
     }
   });
 

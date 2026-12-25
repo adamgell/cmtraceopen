@@ -249,23 +249,17 @@ export function SourcePicker() {
         </div>
       )}
 
-      <div
-        role="status"
-        aria-label="Coverage gaps"
-        aria-live="polite"
-        aria-atomic="false"
-        style={
-          displayedCoverageGaps.length === 0
-            ? undefined
-            : {
-                fontSize: `${secondaryFontSize}px`,
-                color: tokens.colorPaletteYellowForeground1,
-                maxWidth: "500px",
-                textAlign: "start",
-              }
-        }
-      >
-        {displayedCoverageGaps.length > 0 && (
+      {displayedCoverageGaps.length > 0 && (
+        <div
+          role="group"
+          aria-label="Coverage gaps"
+          style={{
+            fontSize: `${secondaryFontSize}px`,
+            color: tokens.colorPaletteYellowForeground1,
+            maxWidth: "500px",
+            textAlign: "start",
+          }}
+        >
           <ul style={{ margin: 0, paddingInlineStart: "20px" }}>
             {displayedCoverageGaps.map((gap, index) => (
               <li key={`${index}:${gap}`} style={{ wordBreak: "break-word" }}>
@@ -273,14 +267,14 @@ export function SourcePicker() {
               </li>
             ))}
           </ul>
-        )}
-        {omittedCoverageGaps > 0 && (
-          <div>
-            {omittedCoverageGaps} additional coverage gaps omitted by display
-            limit.
-          </div>
-        )}
-      </div>
+          {omittedCoverageGaps > 0 && (
+            <div>
+              {omittedCoverageGaps} additional coverage gaps omitted by display
+              limit.
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
