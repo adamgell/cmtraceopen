@@ -134,7 +134,12 @@ export const UTC_CLOCK: ZoneClock = {
       seconds: date.getUTCSeconds(),
     };
   },
-  instant: (p) => Date.UTC(p.year, p.month, p.day, p.hours, p.minutes, p.seconds),
+  instant: (p) => {
+    // The multi-argument Date constructors map years 0–99 into the 1900s.
+    const date = new Date(0);
+    date.setUTCFullYear(p.year, p.month, p.day);
+    return date.setUTCHours(p.hours, p.minutes, p.seconds, 0);
+  },
 };
 
 export const LOCAL_CLOCK: ZoneClock = {
@@ -149,7 +154,14 @@ export const LOCAL_CLOCK: ZoneClock = {
       seconds: date.getSeconds(),
     };
   },
-  instant: (p) => new Date(p.year, p.month, p.day, p.hours, p.minutes, p.seconds).getTime(),
+  instant: (p) => {
+    // Normalize overflow before applying the zone. Set the requested time first so
+    // the epoch's local hour cannot fall in a gap and push the target date forward.
+    const wall = UTC_CLOCK.wall(UTC_CLOCK.instant(p));
+    const date = new Date(0);
+    date.setHours(wall.hours, wall.minutes, wall.seconds, 0);
+    return date.setFullYear(wall.year, wall.month, wall.day);
+  },
 };
 
 export function zoneClockFor(mode: EvtxTimeZoneMode): ZoneClock {
@@ -220,7 +232,7 @@ export function bucketEdges(
       if (edge > maxMs) break;
     }
     // A zone whose midnight is skipped can resolve the first edge above the first record.
-    while (edges[0] > minMs) edges[0] -= intervalMs;
+    if (edges[0] > minMs) edges[0] -= Math.ceil((edges[0] - minMs) / intervalMs) * intervalMs;
     return edges;
   }
   const origin = clock.wall(minMs);
@@ -235,11 +247,9 @@ export function bucketEdges(
     minutes: Math.floor((floored % 3600) / 60),
     seconds: floored % 60,
   });
-  // A wall time the zone skips resolves forward, which can pass the first record by an interval.
-  while (edge > minMs) edge -= intervalMs;
-  // A wall time the zone repeats (a DST fall-back) resolves to its FIRST occurrence, up to a whole
-  // shift before the first record. Leading buckets that end before it hold nothing that was read.
-  while (edge + intervalMs <= minMs) edge += intervalMs;
+  // A skipped or repeated wall time can resolve on either side of the first event.
+  // Align in one step, even when a clock change spans many small intervals.
+  edge += Math.floor((minMs - edge) / intervalMs) * intervalMs;
   edges.push(edge);
   while (edge <= maxMs) {
     edge += intervalMs;

@@ -230,6 +230,25 @@ describe("EvtxHistogram", () => {
     expect(requireFixture(ticks[0].parentElement).style.color).toBe("var(--colorNeutralForeground2)");
   });
 
+  it.each([100, 200, 400, 1800])("fits historical dates on a %i px axis at the largest font", (width) => {
+    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+    try {
+      useUiStore.setState({ logListFontSize: 20 });
+      const records = [rec(Date.UTC(2024, 2, 3, 10)), rec(Date.UTC(2024, 8, 1, 10), "Error", 2)];
+      const expected = buildAxisTicks(buildHistogram(records, "utc"), "utc");
+      const { container } = render(<EvtxHistogram records={records} loading={false} />);
+      const ticks = Array.from(container.querySelectorAll("[data-evtx-tick]"), (tick) => tick.textContent);
+      const labels = expected.map((tick) => tick.label);
+      expect(labels).toHaveLength(7);
+      if (width === 100) expect(ticks).toEqual([]);
+      else if (width === 200) expect(ticks).toEqual([labels[0]]);
+      else if (width === 400) expect(ticks).toEqual([labels[0], labels[6]]);
+      else expect(ticks).toEqual(labels);
+    } finally {
+      measured.mockRestore();
+    }
+  });
+
   it("sets the axis and legend type from the log list font size", () => {
     const records = dayOfEvents();
     useUiStore.setState({ logListFontSize: 20 });
@@ -552,9 +571,12 @@ describe("EvtxHistogram", () => {
     const restore = modelZone(LONDON_2026);
     try {
       seed({ timeZoneMode: "local" });
+      useUiStore.setState({ logListFontSize: 20 });
       const records = [rec(Date.UTC(2026, 9, 25, 0, 50)), rec(Date.UTC(2026, 9, 25, 1, 10), "Warning", 2)];
       render(<EvtxHistogram records={records} loading={false} />);
-      expect(screen.getByRole("list", { name: "Levels" })).toHaveTextContent("UTC+01:00 to UTC+00:00");
+      const legend = screen.getByRole("list", { name: "Levels" });
+      const zone = within(legend).getByText("UTC+01:00 to UTC+00:00");
+      expect([getComputedStyle(legend).width, getComputedStyle(zone).whiteSpace]).not.toEqual(["84px", "nowrap"]);
     } finally {
       restore();
     }

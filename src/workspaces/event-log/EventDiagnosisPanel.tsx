@@ -27,7 +27,7 @@
  * row's text. It claims only what it names: a row past the render cap is counted, not listed, and
  * a gap that arrived after the summary has no row, so the grid banner names both.
  */
-import { memo, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, memo, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
   createFocusOutlineStyle,
   Link,
@@ -131,6 +131,8 @@ interface EventDiagnosisPanelProps {
   onFilterToFinding?: (finding: DiagnosisFinding, scope: FindingScope) => void;
   /** Narrow the view to one event ID. */
   onFilterToEventId?: (eventId: number) => void;
+  /** The first analysis can receive a new batch before the cards catch up. */
+  recordsPending?: boolean;
   /** The single event ID selected by the applied quick filter. */
   activeEventId?: number | null;
 }
@@ -737,6 +739,7 @@ const useTopEventIdStyles = makeStyles({
     font: "inherit",
     textAlign: "left",
     cursor: "pointer",
+    "&[aria-disabled='true']": { cursor: "default" },
     ":hover": {
       backgroundColor: tokens.colorSubtleBackgroundHover,
       "--evtx-top-id-color": tokens.colorNeutralForeground1Hover,
@@ -801,7 +804,7 @@ function TopEventIdsCard({
     </>
   );
   return (
-    <RailCard title="Top event IDs" sizes={sizes} stale={stale} caption={onFilter ? "click to filter" : undefined}>
+    <RailCard title="Top event IDs" sizes={sizes} stale={stale} caption={onFilter && !stale ? "click to filter" : undefined}>
       <ul style={{ display: "grid", gap: "4px", margin: 0, padding: 0, listStyle: "none" }}>
         {topEventIds.map((entry) => {
           const pressed = onFilter !== undefined && entry.eventId === activeEventId;
@@ -827,7 +830,8 @@ function TopEventIdsCard({
                   className={styles.row}
                   aria-pressed={pressed}
                   aria-label={`Event ID ${entry.eventId}, ${formatCount(entry.count)} ${entry.count === 1 ? "event" : "events"}`}
-                  onClick={() => onFilter(entry.eventId)}
+                  aria-disabled={stale || undefined}
+                  onClick={stale ? undefined : () => onFilter(entry.eventId)}
                   // The pressed row is the selection (Q-1): its fill, its inset edge, and the
                   // selection foreground for the ID and the count. Inline, so hover cannot undo it.
                   style={
@@ -1044,6 +1048,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   loadedCount,
   onFilterToFinding,
   onFilterToEventId,
+  recordsPending = false,
   activeEventId = null,
 }: EventDiagnosisPanelProps) {
   // The coverage rows the disclosure lists (grouped, capped at DETAIL_RENDER_CAP).
@@ -1102,9 +1107,9 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   const engineBounded = useMemo(() => (summary ? summaryIsBounded(summary) : false), [summary]);
 
   // A first build has current records. A refresh retains the previous diagnosis and its rows.
-  const staleRecords = updating && summary !== null;
+  const staleRecords = recordsPending || (updating && summary !== null);
   const recordCards = recordSummary && (
-    <>
+    <Fragment key="record-cards">
       {recordSummary.levelMix.length > 0 && (
         <LevelMixCard
           stale={staleRecords}
@@ -1120,11 +1125,11 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
           sizes={sizes}
           visuals={visuals}
           stale={staleRecords}
-          onFilter={staleRecords ? undefined : onFilterToEventId}
+          onFilter={onFilterToEventId}
           activeEventId={activeEventId}
         />
       )}
-    </>
+    </Fragment>
   );
 
   if (!summary) {
