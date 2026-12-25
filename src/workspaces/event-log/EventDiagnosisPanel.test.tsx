@@ -22,7 +22,6 @@ import { coverageInputKeys } from "./evtx-coverage";
 import { DETAIL_RENDER_CAP, OUTCOME_LABELS, EventDiagnosisPanel } from "./EventDiagnosisPanel";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { fixtureEdges, makeData, type DataOptions } from "./evtx-correlation-test-fixtures";
-import { useEvtxLayoutStore } from "./evtx-layout-store";
 import {
   EvtxCorrelationProvider,
   UNAVAILABLE_CORRELATION,
