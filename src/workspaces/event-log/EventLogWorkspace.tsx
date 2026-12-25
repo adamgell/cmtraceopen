@@ -15,6 +15,7 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
+import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -45,14 +46,10 @@ import {
   type EvtxViewId,
 } from "./evtx-layout-store";
 import { filesWindowAnchor } from "./evtx-comparison";
-import {
-  countHiddenForWantOfTimestamp,
-  selectAnalysisLogEntries,
-  selectVisibleRecords,
-  type VisibleRecordsInput,
-} from "./evtx-filter";
+import { selectAnalysisLogEntries, selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
-import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
@@ -194,40 +191,6 @@ interface EventLogAnalysisPump {
   publishedSessionId: string | null;
 }
 
-/** A control the operator types into or picks from: Escape there belongs to the control. */
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return true;
-  return ["textbox", "searchbox", "combobox", "spinbutton"].includes(target.getAttribute("role") ?? "");
-}
-
-/** A modal dialog is open, and Escape is its to spend. */
-function isModalDialogOpen(): boolean {
-  return document.querySelector('[aria-modal="true"], dialog[open]') !== null;
-}
-
-/**
- * Escape clears the transient time range (spec section 9). One window listener for the mounted
- * workspace, so it works wherever focus sits in it. It steps aside for anything that has already
- * used the key: a popover or menu that handled it (`defaultPrevented`), a control being typed into,
- * and an open modal dialog. It clears the range only: the record scope is cleared from its chip.
- */
-function useClearTimeRangeOnEscape(): void {
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (isEditableTarget(event.target) || isModalDialogOpen()) return;
-      const { timeRange, setTimeRange } = useEvtxStore.getState();
-      if (timeRange === null) return;
-      setTimeRange(null);
-      event.preventDefault();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-}
-
 function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
   return (
     left === right ||
@@ -250,7 +213,6 @@ function useStableRecordMembership<T>(records: T[]): T[] {
 }
 
 export function EventLogWorkspace() {
-  useClearTimeRangeOnEscape();
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const timeWindow = useEvtxStore((s) => s.timeWindow);
   const isLoading = useEvtxStore((s) => s.isLoading);
@@ -280,55 +242,27 @@ export function EventLogWorkspace() {
   const filterEventIds = useEvtxStore((s) => s.filterEventIds);
   const filterSearch = useEvtxStore((s) => s.filterSearch);
   const quickFilter = useEvtxStore((s) => s.quickFilter);
-  const timeRange = useEvtxStore((s) => s.timeRange);
-  const recordScope = useEvtxStore((s) => s.recordScope);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  const { entries: filteredEntries, sourceScoped } = useMemo(
-    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
-    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
-  );
-  const { analysisLogEntries, untimedLogCount } = useMemo(() => {
-    if (timeRange === null || filteredEntries.length === 0) {
-      return { analysisLogEntries: filteredEntries, untimedLogCount: 0 };
-    }
-    const analysisLogEntries: LogEntry[] = [];
-    let untimedLogCount = 0;
-    for (const entry of filteredEntries) {
-      // A merge timestamp can come from a neighbouring line. Only the line's own clock places it.
-      const { timestamp } = entry;
-      if (timestamp === null || !Number.isFinite(timestamp)) {
-        untimedLogCount += 1;
-      } else if (timestamp >= timeRange.startMs && timestamp < timeRange.endMs) {
-        analysisLogEntries.push(entry);
-      }
-    }
-    return { analysisLogEntries, untimedLogCount };
-  }, [filteredEntries, timeRange]);
-  const analysisEntries = useStableRecordMembership(analysisLogEntries);
-  // Even if every line matches, a source or time filter changes the diagnosis scope.
-  const logsScoped = analysisEntries.length > 0 && (sourceScoped || timeRange !== null);
   // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
   const nowEpoch = useMemo(
     () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
     [sourceMode, records, timeWindow],
   );
-  // One input for every pass over the records, so the chip row's count cannot read another set.
-  const visibleInput = useMemo<VisibleRecordsInput>(
-    () => ({
-      records,
-      selectedChannels,
-      filterLevels,
-      nowEpoch,
-      filterEventIds,
-      filterSearch,
-      quickFilter,
-      visibleColumns: columnOrder,
-      timeZoneMode,
-      timeWindow,
-      timeRange,
-      scopeRecords: recordScope?.records ?? null,
-    }),
+  const visibleRecords = useMemo(
+    () =>
+      selectVisibleRecords({
+        records,
+        selectedChannels,
+        filterLevels,
+        nowEpoch,
+        filterEventIds,
+        filterSearch,
+        quickFilter,
+        visibleColumns: columnOrder,
+        timeZoneMode,
+        timeWindow,
+      }),
     [
       records,
       selectedChannels,
@@ -339,18 +273,15 @@ export function EventLogWorkspace() {
       columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange,
-      recordScope,
       nowEpoch,
     ],
   );
-  const visibleRecords = useMemo(() => selectVisibleRecords(visibleInput), [visibleInput]);
-  // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
-  const untimedHiddenCount = useMemo(
-    () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
-    [isLoading, visibleInput],
-  );
   const analysisRecords = useStableRecordMembership(visibleRecords);
+  const filteredEntries = useMemo(
+    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
+    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
+  );
+  const analysisEntries = useStableRecordMembership(filteredEntries);
 
   // The global status bar shows the grid's own counts (spec 8.14), so the workspace publishes a
   // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
@@ -426,6 +357,11 @@ export function EventLogWorkspace() {
   );
 
   const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
+  // The shared keys of the gaps `diagnosis` was built from (its snapshot's input), by the ordinal
+  // the engine echoes on each row, set and cleared with it, so the rail claims only gaps of that
+  // summary whose rows it lists, never a gap that arrived since.
+  const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
+    useState<readonly string[] | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
@@ -523,6 +459,7 @@ export function EventLogWorkspace() {
     }
 
     setDiagnosis(null);
+    setDiagnosisCoverageInput(null);
     setDiagnosisError(null);
     setAnalysis(null);
     setLinks(undefined);
@@ -597,6 +534,9 @@ export function EventLogWorkspace() {
           });
           setAnalysis({ snapshot, status: result.status, page: result.initialPage });
           setDiagnosis(result.diagnosis);
+          setDiagnosisCoverageInput(
+            coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
+          );
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -611,6 +551,7 @@ export function EventLogWorkspace() {
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
           setDiagnosis(null);
+          setDiagnosisCoverageInput(null);
           setDiagnosisError(
             `Operational diagnosis could not be built: ${message}`,
           );
@@ -627,7 +568,6 @@ export function EventLogWorkspace() {
     analysisRecords,
     diagnosisCoverageGaps,
     analysisEntries,
-    logsScoped,
     isLoading,
     logStoreLoading,
   ]);
@@ -778,8 +718,18 @@ export function EventLogWorkspace() {
     correlation: { keepAlive: false, render: () => <ViewPlaceholder view="correlation" /> },
   };
 
+  // The one polite live region for newly reported gaps, whichever surface shows them. It is the
+  // first child of every branch below, so it stays mounted through the picker and the spinner and
+  // is already in place when a load's first gaps arrive.
+  const announcer = <EvtxCoverageBanner variant="announcer" />;
+
   if (!hasData && !isLoading) {
-    return <SourcePicker />;
+    return (
+      <>
+        {announcer}
+        <SourcePicker />
+      </>
+    );
   }
 
   const loadErrorAlert = (loadError || clearError) && (
@@ -797,30 +747,33 @@ export function EventLogWorkspace() {
 
   if (isLoading && records.length === 0 && !firstLoadDone) {
     return (
-      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-        {loadErrorAlert}
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: tokens.spacingVerticalS,
-          }}
-        >
-          <Spinner label="Loading event logs..." />
-          {sourceMode === "live" && channels.length > 0 && (
-            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
-              Stop load
-            </Button>
-          )}
+      <>
+        {announcer}
+        <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+          {loadErrorAlert}
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: tokens.spacingVerticalS,
+            }}
+          >
+            <Spinner label="Loading event logs..." />
+            {sourceMode === "live" && channels.length > 0 && (
+              <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+                Stop load
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      </>
     );
   }
 
-  return (
+  const workspace = (
     <div
       style={{
         flex: 1,
@@ -844,12 +797,9 @@ export function EventLogWorkspace() {
       {isLoading && <ProgressBar style={{ width: "100%", flexShrink: 0 }} />}
       <EvtxViewBar nowEpoch={nowEpoch} />
       <EvtxFilterBar nowEpoch={nowEpoch} />
-      <EvtxFilterChips
-        visibleCount={visibleRecords.length}
-        loadedCount={records.length}
-        untimedHiddenCount={untimedHiddenCount}
-        untimedLogCount={logStoreLoading ? 0 : untimedLogCount}
-      />
+      <EvtxFilterChips visibleCount={visibleRecords.length} loadedCount={records.length} />
+      {/* The gaps no other surface shows (evtx-coverage-claims.tsx): the rail claims what its
+          coverage note and its coverage disclosure render, while they are on screen. */}
       <EvtxCoverageBanner />
 
       {timelineError && (
@@ -983,13 +933,20 @@ export function EventLogWorkspace() {
               records={analysisRecords}
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
               scopeLogCount={analysisEntries.length}
-              sourceScoped={sourceScoped}
               pending={timelinePending}
               error={diagnosisError}
+              summaryCoverageInput={diagnosisCoverageInput}
             />
           </div>
         </aside>
       </div>
     </div>
+  );
+
+  return (
+    <>
+      {announcer}
+      <CoverageClaimsProvider>{workspace}</CoverageClaimsProvider>
+    </>
   );
 }

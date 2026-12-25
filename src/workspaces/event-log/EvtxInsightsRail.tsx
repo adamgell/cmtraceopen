@@ -10,7 +10,6 @@
  * callout. The Details body mounts on demand and scrolls itself under its fixed header.
  */
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -22,8 +21,6 @@ import { Tab, TabList, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
 import { EventDiagnosisPanel, actionableFindings, sortFindings } from "./EventDiagnosisPanel";
-import { parseEventIdSelectors, type EvtxQuickFilter } from "./evtx-filter";
-import type { FindingScope } from "./evtx-insights-data";
 import { EvtxDetailPane } from "./EvtxDetailPane";
 import {
   evtxRailPanelId,
@@ -45,12 +42,15 @@ interface EvtxInsightsRailProps {
   navigationRecords?: readonly EvtxRecord[];
   /** Open log entries included separately in the analysis session. */
   scopeLogCount?: number;
-  /** A source field query applies to the open logs, even if every line matches. */
-  sourceScoped?: boolean;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
   error?: string | null;
+  /**
+   * The shared keys of the gaps `summary` was built from, by input ordinal (`coverageInputKeys`).
+   * Retained with the summary, so the panel claims only gaps of the summary it shows.
+   */
+  summaryCoverageInput?: readonly string[] | null;
 }
 
 /** Tabs the rail can show today, in order. Phase 10c adds "chains" between the two. */
@@ -58,33 +58,6 @@ const RAIL_TABS: readonly EvtxRailTabId[] = ["insights", "details"];
 
 /** Record summaries publish at most once per this long (spec section 11, the 75 ms precedent). */
 export const INSIGHTS_DEBOUNCE_MS = 75;
-
-/**
- * The one event ID a quick filter is showing, or null: the applied filter is in Event IDs mode, shows
- * what matches, and names exactly one ID (a range or a list names more, and an invalid one none).
- */
-export function soleQuickFilterEventId(filter: EvtxQuickFilter): number | null {
-  if (filter.mode !== "eventIds" || filter.action !== "show") return null;
-  const { selectors, invalid } = parseEventIdSelectors(filter.query);
-  if (invalid || selectors.length !== 1) return null;
-  const [only] = selectors;
-  return only.kind === "single" && only.id !== undefined ? only.id : null;
-}
-
-/**
- * The quick filter after a click on a Top event IDs row. It REPLACES the quick filter slot: mode,
- * query and action become "this ID, show" while the operator's scope, case and highlight settings
- * stay, and the filter that was there is gone (its chip changes to this one). A click on the row
- * that is the only ID shown clears the query instead, as removing the chip does.
- */
-export function quickFilterAfterEventIdClick(
-  applied: EvtxQuickFilter,
-  shown: EvtxQuickFilter,
-  eventId: number,
-): EvtxQuickFilter {
-  const query = soleQuickFilterEventId(applied) === eventId ? "" : String(eventId);
-  return { ...shown, mode: "eventIds", action: "show", query };
-}
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
 const NO_FINDINGS: readonly DiagnosisFinding[] = [];
@@ -145,9 +118,9 @@ export function EvtxInsightsRail({
   records,
   navigationRecords = records,
   scopeLogCount = 0,
-  sourceScoped = false,
   pending = false,
   error = null,
+  summaryCoverageInput = null,
 }: EvtxInsightsRailProps) {
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
@@ -158,7 +131,6 @@ export function EvtxInsightsRail({
     () => findRecordById(storeRecords, selectedRecordId),
     [storeRecords, selectedRecordId],
   );
-  const activeEventId = useEvtxStore((s) => soleQuickFilterEventId(s.quickFilter));
   const railText = useRailTextColors();
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const countSize = useMemo(
@@ -188,20 +160,14 @@ export function EvtxInsightsRail({
     scopeCount: number | null;
     scopeTextCount: number;
     scopeLogCount: number;
-    loadedCount: number | undefined;
+    coverageInput: readonly string[] | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
-    const { sourceMode, loadedChannels, timeRange } = useEvtxStore.getState();
+    const { sourceMode, loadedChannels } = useEvtxStore.getState();
     let scopeTextCount = 0;
-    let loadedCount = storeRecords.length;
     if (sourceMode !== "live") {
       for (const record of records) {
         if (!isWindowsEvent(record)) scopeTextCount += 1;
-      }
-      if (scopeLogCount > 0) {
-        for (const record of storeRecords) {
-          if (!isWindowsEvent(record)) loadedCount -= 1;
-        }
       }
     }
     const events = records.length - scopeTextCount;
@@ -216,7 +182,7 @@ export function EvtxInsightsRail({
       scopeCount: eventsRead ? events : null,
       scopeTextCount,
       scopeLogCount,
-      loadedCount: timeRange !== null || sourceScoped ? undefined : loadedCount,
+      coverageInput: summaryCoverageInput,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
@@ -239,29 +205,6 @@ export function EvtxInsightsRail({
         : NO_FINDINGS,
     [shownSummary, pending],
   );
-
-  // "Filter to {n} events": the scope is the loaded events the finding names, its title is kept as
-  // written (a rebuilt diagnosis may drop the finding), and Table is shown only if it was applied.
-  //
-  // Both handlers read the stores when called, so they close over nothing and are made once: a new
-  // function on every render would defeat the panel's `memo` and rebuild its evidence index each time.
-  const filterToFinding = useCallback((finding: DiagnosisFinding, scope: FindingScope) => {
-    const applied = useEvtxStore.getState().setRecordScope({
-      kind: "finding",
-      title: finding.title,
-      records: new Set(scope.records),
-      references: scope.references,
-      counts: scope.counts,
-    });
-    if (applied) useEvtxLayoutStore.getState().setActiveView("table");
-  }, []);
-  // A Top event IDs row replaces the quick filter with that ID, an on-load criterion: no re-query.
-  const filterToEventId = useCallback((eventId: number) => {
-    const state = useEvtxStore.getState();
-    state.setQuickFilter(
-      quickFilterAfterEventIdClick(state.quickFilter, state.quickFilterDraft ?? state.quickFilter, eventId),
-    );
-  }, []);
 
   const insightsScrollRef = useRef<HTMLDivElement>(null);
   const savedScrollRef = useRef(0);
@@ -343,12 +286,12 @@ export function EvtxInsightsRail({
           updating={pending}
           error={error}
           scopeCount={shown?.scopeCount ?? null}
+          // The panel is on screen only while the rail is shown on the tab that renders it (a
+          // persisted tab this build lacks renders Insights, so it counts as Insights here).
+          visible={insightsActive}
+          coverageInput={shown?.coverageInput ?? null}
           scopeTextCount={shown?.scopeTextCount ?? 0}
           scopeLogCount={shown?.scopeLogCount ?? 0}
-          loadedCount={shown?.loadedCount}
-          onFilterToFinding={filterToFinding}
-          onFilterToEventId={filterToEventId}
-          activeEventId={activeEventId}
         />
       </div>
       {activeTab === "details" && (
