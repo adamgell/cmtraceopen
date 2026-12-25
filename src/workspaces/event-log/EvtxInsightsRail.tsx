@@ -153,6 +153,7 @@ export function EvtxInsightsRail({
   // Snapshot the counts with each completed diagnosis so a pending build cannot change its scope.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
+    records: readonly EvtxRecord[];
     scopeCount: number | null;
     scopeTextCount: number;
     scopeLogCount: number;
@@ -174,6 +175,7 @@ export function EvtxInsightsRail({
     }) === "events";
     lastBuildRef.current = {
       summary,
+      records,
       scopeCount: eventsRead ? events : null,
       scopeTextCount,
       scopeLogCount,
@@ -187,7 +189,9 @@ export function EvtxInsightsRail({
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
   const debouncedRecords = useThrottledRecords(records, INSIGHTS_DEBOUNCE_MS);
-  const cardRecords = insightsActive ? debouncedRecords : NO_RECORDS;
+  // Keep a retained diagnosis and its cards together. The live Details series
+  // and initial diagnosis still follow the throttled input independently.
+  const cardRecords = insightsActive ? (pending && shown ? shown.records : debouncedRecords) : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.

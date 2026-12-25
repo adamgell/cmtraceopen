@@ -19,6 +19,7 @@ import {
   appendEventLogAnalysisChunk,
   appendEventLogExportChunk,
   clearEventLogChannel,
+  exportEventLogSubset,
   isEventLogTailBatch,
   isInvalidEventLogTailResponse,
   startEventLogTail,
@@ -1324,6 +1325,140 @@ describe("event-log manifest commands", () => {
     );
   });
 
+  const subsetFile = {
+    kind: "channel",
+    sourcePath: "System",
+    fileName: "System-subset.evtx",
+    outputPath: "C:\\out\\System-subset.evtx",
+    requestedRecords: 2,
+    status: "exported",
+    exportedRecords: 2,
+    missing: { count: 0, sample: [] },
+    unrequested: { count: 0, sample: [] },
+    messagesArchived: true,
+    error: null,
+    warnings: [],
+  };
+  const subsetRecord = (recordId: string) => ({
+    recordId, provider: "Provider", eventId: 1, timestamp: "2026-08-09T12:00:00Z",
+  });
+  const subsetSources = [
+    {
+      kind: "channel" as const,
+      path: "System",
+      recordGroups: [{ computer: "HOST-A", channel: "System", records: ["5", "6"].map(subsetRecord) }],
+    },
+  ];
+
+  it("sends the folder and the record ids as text per computer, and returns the validated per-file results", async () => {
+    const response = { folder: "C:\\out", files: [subsetFile] };
+    invokeMock.mockResolvedValueOnce(response);
+
+    await expect(exportEventLogSubset("C:\\out", subsetSources)).resolves.toEqual(response);
+    expect(invokeMock).toHaveBeenCalledWith("evtx_export_subset", {
+      folder: "C:\\out",
+      sources: subsetSources,
+    });
+  });
+
+  it("counts distinct subset identities across repeated groups and forwarded origins", async () => {
+    const group = { computer: "HOST-A", channel: "System", records: ["5"].map(subsetRecord) };
+    const sources = [{ ...subsetSources[0], recordGroups: [
+      group, { ...group, records: ["5", "05"].map(subsetRecord) },
+      { ...group, computer: "HOST-B" }, { ...group, channel: "Security" },
+    ] }];
+    const folder = "C:\\out";
+    const file = {
+      ...subsetFile,
+      requestedRecords: 3,
+      exportedRecords: 2,
+      missing: { count: 2, sample: [] },
+      unrequested: { count: 1, sample: [] },
+    };
+    const valid = { folder, files: [file] };
+    invokeMock.mockResolvedValueOnce(valid);
+    await expect(exportEventLogSubset(folder, sources)).resolves.toEqual(valid);
+    invokeMock.mockResolvedValueOnce({ folder, files: [subsetFile] });
+    await expect(exportEventLogSubset(folder, sources)).rejects.toThrow("invalid response");
+  });
+
+  it("accepts a failed file, and an exported one whose read-back could not be done", async () => {
+    const response = {
+      folder: "C:\\out",
+      files: [
+        {
+          ...subsetFile,
+          status: "failed",
+          exportedRecords: null,
+          missing: null,
+          unrequested: null,
+          error: "access denied",
+        },
+      ],
+    };
+    invokeMock.mockResolvedValueOnce(response);
+    await expect(exportEventLogSubset("C:\\out", subsetSources)).resolves.toEqual(response);
+    const unread = { ...subsetFile, exportedRecords: null, missing: null, unrequested: null };
+    const unverified = { folder: "C:\\out", files: [unread] };
+    invokeMock.mockResolvedValueOnce(unverified);
+    await expect(exportEventLogSubset("C:\\out", subsetSources)).resolves.toEqual(unverified);
+  });
+
+  it.each([
+    [null],
+    [{ folder: "C:\\out" }],
+    [{ files: [] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, status: "partial" }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, exportedRecords: -1 }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, warnings: "none" }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, messagesArchived: "yes" }] }],
+    // The read-back is all or nothing: a count without its comparisons would read as a clean file.
+    [{ folder: "C:\\out", files: [{ ...subsetFile, missing: null }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, unrequested: null }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, missing: null, unrequested: null }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, exportedRecords: null }] }],
+    // A failed file was never read back, so it carries none of the three.
+    [{ folder: "C:\\out", files: [{ ...subsetFile, status: "failed" }] }],
+    [
+      {
+        folder: "C:\\out",
+        files: [
+          { ...subsetFile, status: "failed", exportedRecords: null, missing: null, unrequested: { count: 0, sample: [] } },
+        ],
+      },
+    ],
+    // The comparison with the request must be present and well formed: absent is not "none".
+    [{ folder: "C:\\out", files: [{ ...subsetFile, missing: undefined }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, unrequested: { count: -1, sample: [] } }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, missing: { count: 1, sample: [5] } }] }],
+    [{ folder: "C:\\other", files: [{ ...subsetFile, outputPath: "C:\\other\\System-subset.evtx" }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, requestedRecords: 1, exportedRecords: 1 }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, requestedRecords: 1, exportedRecords: null, missing: null, unrequested: null }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, exportedRecords: 1 }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, exportedRecords: 3 }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, missing: { count: 3, sample: [] }, unrequested: { count: 3, sample: [] } }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, missing: { count: 0, sample: ["EventRecordID 5"] } }] }],
+    // A reply that does not describe the request: wrong source, wrong kind, extra file, or
+    // missing file.
+    [{ folder: "C:\\out", files: [{ ...subsetFile, sourcePath: "Application" }] }],
+    [{ folder: "C:\\out", files: [{ ...subsetFile, kind: "file" }] }],
+    [{ folder: "C:\\out", files: [subsetFile, subsetFile] }],
+    [{ folder: "C:\\out", files: [] }],
+  ])("rejects a malformed or mismatched subset reply (%#)", async (reply) => {
+    invokeMock.mockResolvedValueOnce(reply);
+
+    await expect(exportEventLogSubset("C:\\out", subsetSources)).rejects.toThrow(
+      "Command 'evtx_export_subset' returned an invalid response.",
+    );
+  });
+
+  it("passes a refused request's message through to the caller", async () => {
+    invokeMock.mockRejectedValueOnce({ refused: "These files already exist in C:\\out and are never overwritten: System-subset.evtx." });
+    await expect(exportEventLogSubset("C:\\out", subsetSources)).rejects.toThrow(
+      "never overwritten: System-subset.evtx",
+    );
+  });
+
   const validEventRecord = {
     id: 1,
     eventRecordId: 42,
@@ -1550,6 +1685,60 @@ describe("event-log manifest commands", () => {
     async (eventRecordIdText) => {
       vi.mocked(invoke).mockResolvedValueOnce({
         records: [{ ...validEventRecord, eventRecordIdText }],
+        channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+        totalRecords: 1,
+        parseErrors: 0,
+        errorMessages: [],
+      });
+
+      await expect(
+        parseEventLogManifest({ entries: [], coverage: [] }),
+      ).rejects.toThrow(
+        "Command 'evtx_parse_manifest' returned an invalid response.",
+      );
+    },
+  );
+
+  it.each([
+    ["absent", {}],
+    ["null", { eventChannel: null }],
+    ["string", { eventChannel: "Security" }],
+  ] as const)(
+    "accepts %s eventChannel values",
+    async (_label, identity) => {
+      const result = {
+        records: [{ ...validEventRecord, ...identity }],
+        channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+        totalRecords: 1,
+        parseErrors: 0,
+        errorMessages: [],
+      };
+      vi.mocked(invoke).mockResolvedValueOnce(result);
+
+      await expect(
+        parseEventLogManifest({ entries: [], coverage: [] }),
+      ).resolves.toEqual(result);
+    },
+  );
+
+  it("rejects a malformed computerMissing flag", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      records: [{ ...validEventRecord, computerMissing: "false" }],
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      totalRecords: 1,
+      parseErrors: 0,
+      errorMessages: [],
+    });
+    await expect(parseEventLogManifest({ entries: [], coverage: [] })).rejects.toThrow(
+      "Command 'evtx_parse_manifest' returned an invalid response.",
+    );
+  });
+
+  it.each([[42], [true], [[]], [{ value: "Security" }]])(
+    "rejects malformed eventChannel type %s",
+    async (eventChannel) => {
+      vi.mocked(invoke).mockResolvedValueOnce({
+        records: [{ ...validEventRecord, eventChannel }],
         channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
         totalRecords: 1,
         parseErrors: 0,

@@ -394,6 +394,32 @@ describe("EvtxInsightsRail", () => {
       );
     });
 
+    it("keeps partial refresh counts out of the previous diagnosis", () => {
+      vi.useFakeTimers();
+      try {
+        useEvtxStore.setState({ sourceMode: "live" });
+        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
+        const partial = [...firstBatch, { ...RECORD, id: 3, eventRecordId: 103, eventId: 1001 }];
+        act(() => useEvtxStore.setState({ isLoading: true, records: partial }));
+        for (const records of [partial, []]) {
+          rerender(<EvtxInsightsRail summary={null} records={records} pending />);
+          act(() => void vi.advanceTimersByTime(75));
+          expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent("Scoped to 1 visible event");
+          expect.soft(screen.getByRole("region", { name: "Level mix" })).toHaveTextContent("Error 1");
+          expect.soft(screen.getByRole("region", { name: "Top event IDs" })).not.toHaveTextContent("1001");
+        }
+        const complete = [...partial, RECORD];
+        act(() => useEvtxStore.setState({ isLoading: false, records: complete }));
+        rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={complete} />);
+        act(() => void vi.advanceTimersByTime(75));
+        expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent("Scoped to 3 visible events");
+        expect(screen.getByRole("region", { name: "Level mix" })).toHaveTextContent("Error 3");
+        expect(screen.getByRole("region", { name: "Top event IDs" })).toHaveTextContent("1001");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("suppresses the Details callout while a rebuild is pending", () => {
       const evidenceSummary: DiagnosisSummary = {
         ...SUMMARY,

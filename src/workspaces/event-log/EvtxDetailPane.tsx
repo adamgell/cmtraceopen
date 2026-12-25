@@ -145,18 +145,19 @@ export function EvtxDetailPane({
     () => findRecordById(records, selectedRecordId),
     [records, selectedRecordId],
   );
-  // Follow the current grid order, including grouping and collapsed rows.
+  // A group collapsed in Table can still have visible rows in another view.
+  const tableActive = useEvtxLayoutStore((s) => s.activeView === "table");
   const ordered = useMemo(
     () =>
       navigationRecords.length > 0
         ? renderedRecords(
             sortForGrid(navigationRecords, sortField, sortDirection),
             groupBy,
-            collapsedGroups,
+            tableActive ? collapsedGroups : new Set<string>(),
             timeZoneMode,
           )
         : NO_RECORDS,
-    [navigationRecords, sortField, sortDirection, groupBy, collapsedGroups, timeZoneMode],
+    [navigationRecords, sortField, sortDirection, groupBy, tableActive, collapsedGroups, timeZoneMode],
   );
   // A merge can renumber neighbors in place while membership and the selected ID stay fixed.
   const { previousId, nextId } = useMemo(

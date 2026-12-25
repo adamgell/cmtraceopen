@@ -273,7 +273,9 @@ export function parseEventIdSelectors(raw: string): EvtxEventIdSelectorParseResu
   }
   return { selectors, invalid };
 }
-function eventIdMatchesSelectors(eventId: number, parsed: EvtxEventIdSelectorParseResult): boolean {
+function eventIdMatchesSelectors(record: EvtxFilterRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
+  if (!isEventRecord(record)) return false;
+  const { eventId } = record;
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"
       ? selector.id === eventId
@@ -356,7 +358,7 @@ export function matchesQuickFilter(
 
   if (quickFilter.mode === "eventIds") {
     return eventIdMatchesSelectors(
-      record.eventId,
+      record,
       parsedEventIdSelectors ?? parseEventIdSelectors(query)
     );
   }
@@ -428,10 +430,10 @@ export function recordMatchesVisibleFilter(
   }
   if (!input.filterLevels.has(record.level)) return false;
   if (input.eventIdSelectors) {
-    if (!eventIdMatchesSelectors(record.eventId, input.eventIdSelectors)) return false;
+    if (!eventIdMatchesSelectors(record, input.eventIdSelectors)) return false;
   } else if (
     input.filterEventIds.trim() &&
-    !eventIdMatchesSelectors(record.eventId, parseEventIdSelectors(input.filterEventIds))
+    !eventIdMatchesSelectors(record, parseEventIdSelectors(input.filterEventIds))
   ) {
     return false;
   }
@@ -544,7 +546,7 @@ function groupValue(
     case "channel":
       return record.channel || "(no channel)";
     case "eventId":
-      return String(record.eventId);
+      return record.originKind === "log" ? "(no Event ID)" : String(record.eventId);
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.
