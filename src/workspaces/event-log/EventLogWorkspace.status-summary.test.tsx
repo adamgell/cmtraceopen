@@ -35,8 +35,6 @@ vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
 vi.mock("./ChannelPicker", () => ({ ChannelPicker: () => null }));
 vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
-vi.mock("./EvtxDetailPane", () => ({ EvtxDetailPane: () => null }));
-vi.mock("./EventDiagnosisPanel", () => ({ EventDiagnosisPanel: () => null }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 
 import { StatusBar } from "../../components/layout/StatusBar";
@@ -398,7 +396,23 @@ describe("EventLogWorkspace status summary", () => {
         finalized: true,
       },
       initialPage: {},
-      diagnosis: {},
+      diagnosis: {
+        findings: [],
+        evidence: [],
+        coverageGaps: [],
+        correlations: [],
+        events: [],
+        overview: {
+          outcome: "noFindings",
+          headline: "No issues found",
+          findingCount: 0,
+          actionableFindingCount: 0,
+          coverageGapCount: 0,
+          evidenceCount: 0,
+          correlationCount: 0,
+          errorTokenEventCount: 0,
+        },
+      },
     });
 
     const waitForAnalysis = () =>
@@ -407,6 +421,31 @@ describe("EventLogWorkspace status summary", () => {
         if (analysis === null) throw new Error("Expected an active correlation analysis session");
         return analysis;
       });
+
+    it("shows only the open log entries submitted for diagnosis in the Insights scope", async () => {
+      const scoped = [
+        logEntry(1, "C:\\Logs\\Intune\\a.log"),
+        logEntry(2, "C:\\Logs\\Intune\\a.log"),
+        logEntry(3, "C:\\Logs\\Intune\\b.log"),
+      ];
+      useLogStore.setState({
+        entries: [...scoped, logEntry(4, "C:\\Logs\\Other\\c.log")],
+        sourceOpenMode: "single-file",
+        activeSource: { kind: "folder", path: "C:\\Logs\\Intune" },
+      });
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce(
+        sessionResult("session-7", 3) as never,
+      );
+      render(<EventLogWorkspace />);
+      const diagnosis = await screen.findByLabelText("Operational diagnosis");
+
+      expect(buildEventLogAnalysisSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({ entries: scoped }),
+      );
+      expect(visibleSummary()?.textLogs).toBe(2);
+      expect(diagnosis).toBeVisible();
+      expect(diagnosis).toHaveTextContent("Scoped to 4 visible events, 3 open log entries");
+    });
 
     it("names the analysis session on screen once it is ready, under the current generation", async () => {
       vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce(

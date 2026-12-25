@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
   queryEdges: vi.fn(),
+  rail: vi.fn(),
 }));
 
 vi.mock("../../lib/commands", () => ({
@@ -34,8 +35,12 @@ vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
 vi.mock("./EvtxViewBar", () => ({ EvtxViewBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({ EvtxTimeline: () => null }));
-vi.mock("./EvtxDetailPane", () => ({ EvtxDetailPane: () => null }));
-vi.mock("./EventDiagnosisPanel", () => ({ EventDiagnosisPanel: () => null }));
+vi.mock("./EvtxInsightsRail", () => ({
+  EvtxInsightsRail: (props: unknown) => {
+    mocks.rail(props);
+    return null;
+  },
+}));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 
 import { loadSelectedLogFile } from "../../lib/log-source";
@@ -534,6 +539,9 @@ describe("EventLogWorkspace text-log wiring", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(100); });
       expect.soft(mocks.buildAnalysis).toHaveBeenLastCalledWith(
         expect.objectContaining({ entries, records, coverageGaps: [gap] }),
+      );
+      expect.soft(mocks.rail).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scopeLogCount: entries.length }),
       );
     };
     setFilterSearch("id:42");

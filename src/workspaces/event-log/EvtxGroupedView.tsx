@@ -15,6 +15,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -53,6 +54,7 @@ import {
   type TrendBin,
 } from "./evtx-group-summaries";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { groupedLoadReads, useEvtxStore } from "./evtx-store";
 import { formatEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
@@ -375,6 +377,10 @@ export interface EvtxGroupedTableProps {
   selectedRecordId?: number | null;
   /** Selects an expanded event: clicking its row, or Enter or Space on it (spec 9). */
   onSelectRecord?: (id: number) => void;
+  /** Expanded event rows in display order, including rows outside the viewport. */
+  onNavigationChange?: (records: readonly EvtxRecord[]) => void;
+  /** Current filter membership while the displayed groups await their next update. */
+  pendingRecords?: readonly EvtxRecord[];
 }
 
 export function EvtxGroupedTable({
@@ -387,6 +393,8 @@ export function EvtxGroupedTable({
   linkedRecordIds,
   selectedRecordId = null,
   onSelectRecord,
+  onNavigationChange,
+  pendingRecords,
 }: EvtxGroupedTableProps) {
   const styles = useStyles();
   const visual = useMemo(() => buildEvtxVisualTokens(theme), [theme]);
@@ -432,6 +440,17 @@ export function EvtxGroupedTable({
     }
     return list;
   }, [summaries, expanded, showAllAvailable]);
+  useLayoutEffect(() => {
+    if (!onNavigationChange) return;
+    const current = pendingRecords && new Set(pendingRecords);
+    const events: EvtxRecord[] = [];
+    for (const row of rows) {
+      if (row.kind === "item" && (!current || current.has(row.record))) events.push(row.record);
+    }
+    onNavigationChange(events);
+    return () => onNavigationChange([]);
+  }, [rows, onNavigationChange, pendingRecords]);
+
   const [rowKey] = useState(createRowKey);
   const rowKeys = useMemo(() => rows.map(rowKey), [rows, rowKey]);
   const indexByKey = useMemo(
@@ -455,6 +474,21 @@ export function EvtxGroupedTable({
     getItemKey,
     overscan: GROUPED_OVERSCAN,
   });
+
+  // Reveal a selection made in Details without moving focus away from its buttons.
+  const previousSelection = useRef<EvtxRecord | null>(null);
+  useLayoutEffect(() => {
+    const index = selectedRecordId === null
+      ? -1
+      : rows.findIndex((row) => row.kind === "item" && row.record.id === selectedRecordId);
+    const row = rows[index];
+    const selected = row?.kind === "item" ? row.record : null;
+    // A live merge can renumber the same object without changing the selection.
+    if (selected && selected !== previousSelection.current) {
+      virtualizer.scrollToIndex(index, { align: "auto" });
+    }
+    previousSelection.current = selected;
+  }, [rows, selectedRecordId, virtualizer]);
 
   // The roving tab stop: the active row, else the first row.
   const [activeKey, setActiveKey] = useState<string | null>(null);
@@ -970,10 +1004,11 @@ export interface EvtxGroupedViewProps {
   /** The workspace clock snapshot: a finite time window ends here. */
   nowEpoch: number;
   linkedRecordIds?: ReadonlySet<number>;
+  onNavigationChange?: (records: readonly EvtxRecord[]) => void;
 }
 
 /** The Grouped view, wired to the Event Logs stores. */
-export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds }: EvtxGroupedViewProps) {
+export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds, onNavigationChange }: EvtxGroupedViewProps) {
   const loadedRecords = useEvtxStore((s) => s.records);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const groupBy = useEvtxStore((s) => s.groupBy);
@@ -1005,7 +1040,6 @@ export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds }: EvtxGrou
   );
   const showLoadedEventId = useEvtxStore((s) => s.showLoadedEventId);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
-  const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
   const setActiveView = useEvtxLayoutStore((s) => s.setActiveView);
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const metrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
@@ -1098,7 +1132,9 @@ export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds }: EvtxGrou
       onShowAll={showAll}
       linkedRecordIds={settled.records === records ? linkedRecordIds : undefined}
       selectedRecordId={selectedRecordId}
-      onSelectRecord={setSelectedRecordId}
+      onSelectRecord={selectRecordAndShowDetails}
+      onNavigationChange={onNavigationChange}
+      pendingRecords={settled.records === records ? undefined : records}
     />
   );
 }
