@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "04166e95da36e1ea22d112621398ce69025df81d",
+    "engineCommit": "dfae914ea60b3d0ede1c54666b7534f83873f31b",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "772a7cf87e68dace166c1bb040bf33f8112693dd160d24f9cf2cd5206dd7dc72",
-    "engineSourceSha256": "f901d61159eb4a71cf2bfa098e43ad7cc5a78851152dc4eeb32539724048f730"
+    "engineSourceSha256": "fe3c959e4f087a749233fb583f29ffecd650d81e4e60ff07591fb45bd1ee479c"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -27762,7 +27762,10 @@
             "source": "C:\\Fixture\\EventLogs\\Security.evtx",
             "state": "accessDenied",
             "detail": "source metadata access was denied",
-            "evidence": []
+            "evidence": [],
+            "inputIndices": [
+              0
+            ]
           }
         ],
         "recommendedChecks": [
@@ -28734,7 +28737,10 @@
         "source": "C:\\Fixture\\EventLogs\\Security.evtx",
         "state": "accessDenied",
         "detail": "source metadata access was denied",
-        "evidence": []
+        "evidence": [],
+        "inputIndices": [
+          0
+        ]
       },
       {
         "id": "coverage:timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008:Skipped:conflicting explicit identity aliases for activityId",
