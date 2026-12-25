@@ -5,6 +5,7 @@
  * Importing the store from a test fires that subscription, so anything worth unit-testing lives
  * here where it can be imported without a Tauri runtime.
  */
+import type { LogEntry } from "../../types/log";
 import {
   EVTX_TIME_WINDOW_MS,
   type EvtxFilterRecord,
@@ -33,6 +34,14 @@ export type EvtxSortDirection = "asc" | "desc";
 /** Delimiters accepted by the multi-string quick-filter grammar. */
 export const EVTX_STRING_QUERY_SEPARATOR = /[,;\r\n]+/;
 
+const LEVEL_ORDER: Record<EvtxLevel, number> = {
+  Critical: 0,
+  Error: 1,
+  Warning: 2,
+  Information: 3,
+  Verbose: 4,
+};
+
 /** Every level, most severe first: the order the level toggles and the counts use. */
 export const EVTX_LEVELS: readonly EvtxLevel[] = [
   "Critical",
@@ -41,22 +50,6 @@ export const EVTX_LEVELS: readonly EvtxLevel[] = [
   "Information",
   "Verbose",
 ];
-
-/**
- * Windows raw levels determine the XPath sent to the service independently of display order.
- */
-export const EVTX_RAW_LEVEL: Readonly<Record<EvtxLevel, number>> = {
-  Critical: 1,
-  Error: 2,
-  Warning: 3,
-  Information: 4,
-  Verbose: 5,
-};
-
-/** How far down the severity order a level sits: 0 for Critical, 4 for Verbose. */
-export const EVTX_LEVEL_RANK = Object.fromEntries(
-  EVTX_LEVELS.map((level, index) => [level, index]),
-) as Readonly<Record<EvtxLevel, number>>;
 
 /**
  * Count loaded events by level in one pass. Archived text rows have their own log-entry count.
@@ -88,9 +81,10 @@ export function countByLevel(records: readonly EvtxRecord[]): Record<EvtxLevel, 
  * expressions, so any selection that includes Information is evaluated locally instead. Only a
  * strict subset without Information is pushed down.
  *
- * `buildServerFilter` in `evtx-store.ts` calls this function, so the request the store sends and
- * the filter row's unknown counts read one rule. `evtx-store-server-filter.test.ts` pins the level
- * numbers it sends for every level subset.
+ * `evtx-store.ts` keeps its own copy of this predicate in `buildServerFilter`; it does not call this
+ * function. The filter row's unknown counts depend on this one, so `evtx-store-server-filter.test.ts`
+ * pins the two together for every level subset. Merging them is a store change that belongs to
+ * Phase 6a (#834).
  */
 export function levelsFilteredAtSource(levels: ReadonlySet<EvtxLevel>): boolean {
   return levels.size > 0 && levels.size < EVTX_LEVELS.length && !levels.has("Information");
@@ -125,7 +119,7 @@ export function sortRecords(
         comparison = a.eventId - b.eventId;
         break;
       case "level":
-        comparison = EVTX_LEVEL_RANK[a.level] - EVTX_LEVEL_RANK[b.level];
+        comparison = LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level];
         break;
       case "provider":
         comparison = a.provider.localeCompare(b.provider);
@@ -208,105 +202,6 @@ export interface EvtxFilterModel {
   beforeLoad: EvtxBeforeLoadCriteria;
   onLoad: EvtxOnLoadCriteria;
   afterLoad: EvtxAfterLoadCriteria;
-}
-
-/**
- * A span of event time, half open: `startMs` is inside it and `endMs` is not, so the span of one
- * histogram bucket and the span of the next never share an event. Both are epoch milliseconds.
- */
-export interface EvtxTimeRange {
-  startMs: number;
-  endMs: number;
-}
-
-/** What a record scope was made from. */
-export type EvtxRecordScopeKind = "finding" | "chain";
-
-/**
- * What did not make it into a record scope, kept apart so the interface can say each one. A scope
- * never claims to be the whole of what it was built from. Every number counts REFERENCES (what the
- * finding or chain cited), never records: two candidates of one reference are one reference, and
- * the same event cited twice is one.
- */
-export interface EvtxRecordScopeCounts {
-  /** References whose identity is usable but which now name no loaded record. */
-  notLoaded: number;
-  /** References with no usable identity (a fallback hash, or none), which can never match. */
-  noUsableIdentity: number;
-  /** References that name more than one loaded record. Every candidate is in the scope. */
-  ambiguous: number;
-  /** The source may have cited more events than it sent (the engine bounds a finding's evidence). */
-  bounded: boolean;
-}
-
-/**
- * The counts a scope's references give: a reference with no candidate left is not loaded, and one
- * with more than one is ambiguous. Used where a scope is built and where it is pruned, so the two
- * cannot count differently.
- */
-export function countScopeReferences(
-  references: readonly (readonly EvtxRecord[])[],
-  noUsableIdentity: number,
-  bounded: boolean,
-): EvtxRecordScopeCounts {
-  let notLoaded = 0;
-  let ambiguous = 0;
-  for (const candidates of references) {
-    if (candidates.length === 0) notLoaded += 1;
-    else if (candidates.length > 1) ambiguous += 1;
-  }
-  return { notLoaded, noUsableIdentity, ambiguous, bounded };
-}
-
-/**
- * Records the operator narrowed the view to, from a finding (or, later, a chain).
- *
- * Held by record OBJECT: `EvtxRecord.id` is an index the store reassigns on every merge, so a set
- * of ids would point at other events after one live-tail batch. A merge keeps the objects it
- * already holds, so this set follows its events through a renumber.
- */
-export interface EvtxRecordScope {
-  kind: EvtxRecordScopeKind;
-  /** The finding's or chain's title, captured when the scope was applied: a rebuilt diagnosis may drop it. */
-  title: string;
-  records: ReadonlySet<EvtxRecord>;
-  /**
-   * For each distinct cited reference with a usable identity, the loaded records it names: none
-   * (not loaded), one (a match) or several (ambiguous, all of them in `records`). Pruned with the
-   * records, and `counts` is recomputed from it, so a count never reads in records. Absent, each
-   * record is a reference of its own and a record that leaves is counted as not loaded.
-   */
-  references?: readonly (readonly EvtxRecord[])[];
-  counts: EvtxRecordScopeCounts;
-}
-
-/**
- * Criteria that live only in the current view: not read from the service, never saved. They are
- * deliberately NOT part of `EvtxFilterModel`, whose shape is what a saved filter stores; a field
- * added there would be serialized. A load or a change of source clears them.
- */
-export interface EvtxTransientCriteria {
-  timeRange: EvtxTimeRange | null;
-  recordScope: EvtxRecordScope | null;
-}
-
-/** Epoch zero and finite pre-epoch values are valid instants. */
-export function hasUsableTimestamp<T extends Pick<EvtxFilterRecord, "timestampEpoch">>(
-  record: T,
-): record is T & { timestampEpoch: number } {
-  return record.timestampEpoch !== null && Number.isFinite(record.timestampEpoch);
-}
-
-/**
- * Whether a record lies inside the range. A record with no usable timestamp lies in no range: it
- * cannot be shown to be inside one.
- */
-export function isWithinTimeRange(record: Pick<EvtxFilterRecord, "timestampEpoch">, range: EvtxTimeRange): boolean {
-  return (
-    hasUsableTimestamp(record) &&
-    record.timestampEpoch >= range.startMs &&
-    record.timestampEpoch < range.endMs
-  );
 }
 
 export const DEFAULT_QUICK_FILTER: EvtxQuickFilter = {
@@ -426,16 +321,6 @@ export interface VisibleRecordsInput<T extends EvtxFilterRecord = EvtxRecord> {
   nowEpoch?: number;
   /** Parsed once by selectVisibleRecords for the whole visible-record pass. */
   eventIdSelectors?: EvtxEventIdSelectorParseResult;
-  /**
-   * The transient time range, or null for none. Required rather than optional: `tsc` then lists
-   * every caller of the selector, and a caller that left it out would show a set the others do not.
-   */
-  timeRange: EvtxTimeRange | null;
-  /**
-   * The records of the transient record scope, or null for none. Required for the same reason as
-   * `timeRange`. An empty set is a scope of nothing and shows nothing; it is not the same as null.
-   */
-  scopeRecords: ReadonlySet<T> | null;
 }
 
 function normalizeText(value: string, caseSensitive: boolean): string {
@@ -480,15 +365,11 @@ function queryFieldText(record: EvtxFilterRecord, field: EvtxQueryTextField): st
     case "provider":
       return record.provider;
     case "channel":
-      return record.channel;
+      return isEventRecord(record) ? record.channel : "";
     case "computer":
       return record.computer ?? "";
     case "source":
-      // The label the backend gives the record: an EVTX file's path, an archive member's
-      // "<archive>::<member>" label (text members too), or "Live" / "Remote: <machine>". For a
-      // text-log line that is the file it came from, the analysis session's origin.file, never
-      // the code file a CCM line names. The grid filters these records only; the text logs
-      // correlated from the Log workspace are not grid records.
+      // For text logs this is the analysis origin's file, never the code file named by a CCM line.
       return record.sourceLabel ?? "";
   }
 }
@@ -634,7 +515,7 @@ function termMatches(
       return term.pattern.test(queryFieldText(record, term.field));
     case "data":
       // A record without the field does not match, so a negated term keeps it.
-      return (record.eventData ?? []).some(
+      return isEventRecord(record) && (record.eventData ?? []).some(
         (field) => field.name?.toLowerCase() === term.name && term.pattern.test(field.value)
       );
   }
@@ -739,16 +620,11 @@ export function matchesQuickFilter(
 }
 
 /** A record's final visibility after all filter stages have been evaluated. */
-export function recordMatchesVisibleFilter<T extends EvtxFilterRecord>(
-  record: T,
+export function recordMatchesVisibleFilter(
+  record: EvtxFilterRecord,
   input: Pick<
-    VisibleRecordsInput<T>,
-    | "filterEventIds"
-    | "filterSearch"
-    | "filterLevels"
-    | "selectedChannels"
-    | "timeRange"
-    | "scopeRecords"
+    VisibleRecordsInput,
+    "filterEventIds" | "filterSearch" | "filterLevels" | "selectedChannels"
   > & {
     quickFilter?: EvtxQuickFilter;
     visibleColumns?: readonly EvtxColumnId[];
@@ -765,9 +641,6 @@ export function recordMatchesVisibleFilter<T extends EvtxFilterRecord>(
   }
 ): boolean {
   if (!input.selectedChannels.has(record.channel)) return false;
-  // The transient criteria first: a set lookup and two comparisons, cheaper than any text match.
-  if (input.scopeRecords !== null && !input.scopeRecords.has(record)) return false;
-  if (input.timeRange !== null && !isWithinTimeRange(record, input.timeRange)) return false;
   if (
     input.timeWindow &&
     !isWithinTimeWindow(record.timestampEpoch, input.timeWindow, input.nowEpoch)
@@ -860,18 +733,52 @@ export function selectVisibleRecords<T extends EvtxFilterRecord>(input: VisibleR
   return input.records.filter((record) => recordMatchesVisibleFilter(record, predicateInput));
 }
 
-/**
- * Count grid rows that pass every other criterion but have no usable timestamp for the range.
- * Zero without a range.
- */
-export function countHiddenForWantOfTimestamp(input: VisibleRecordsInput): number {
-  if (input.timeRange === null) return 0;
-  // The records without a usable timestamp first, then every other criterion on only those: the
-  // criteria are per record, so this is the count of running them all and keeping the untimed, at
-  // the cost of a cheap pass over the loaded records and the full predicate over the few.
-  const untimed = input.records.filter((record) => !hasUsableTimestamp(record));
-  if (untimed.length === 0) return 0;
-  return selectVisibleRecords({ ...input, records: untimed, timeRange: null }).length;
+// Event-only searches leave the correlated text logs in context. A source term opts the
+// entire expression into text matching, including its other OR arms and negated terms.
+function sourceQuery(text: string, caseSensitive: boolean) {
+  if (!text.trim()) return undefined;
+  const compiled = compileFieldQuery(text, caseSensitive);
+  if (!compiled.ok) return undefined;
+  return compiled.query.clauses.some((clause) =>
+    clause.some((term) => term.kind === "textField" && term.field === "source")
+  ) ? compiled : undefined;
+}
+
+export function selectAnalysisLogEntries(
+  entries: LogEntry[],
+  filterSearch: string,
+  quickFilter: EvtxQuickFilter,
+  visibleColumns: readonly EvtxColumnId[],
+  timeZoneMode: EvtxTimeZoneMode,
+): LogEntry[] {
+  if (entries.length === 0) return entries;
+  const search = sourceQuery(filterSearch, false);
+  const quick = quickFilter.mode === "fieldQuery"
+    ? sourceQuery(quickFilter.query, quickFilter.caseSensitive)
+    : undefined;
+  if (!search && !quick) return entries;
+  const columns = quick ? availableColumns([]).map(({ id }) => id) : undefined;
+  return entries.filter((entry) => {
+    // Match analysisEntryInput's file identity and archive.rs text_entry_to_record's fields.
+    const sourceLabel = entry.retiredSource?.path ?? entry.filePath;
+    const record: EvtxFilterRecord = {
+      originKind: "log",
+      sourceLabel,
+      channel: sourceLabel,
+      eventId: 0,
+      eventRecordId: entry.lineNumber,
+      timestampEpoch: entry.timestamp,
+      timestamp: entry.timestampDisplay ?? "",
+      level: entry.severity === "Error" || entry.severity === "Warning" ? entry.severity : "Information",
+      provider: entry.component ?? "",
+      message: entry.message,
+      threadId: entry.thread,
+    };
+    if (search && !matchesFieldQuery(record, search.query, searchBoxText(record))) return false;
+    if (!quick) return true;
+    const matched = matchesQuickFilter(record, quickFilter, visibleColumns, timeZoneMode, undefined, columns, quick);
+    return quickFilter.action === "hide" ? !matched : matched;
+  });
 }
 
 /** A field the event list can group by. */
@@ -921,7 +828,7 @@ function groupValue(
     case "channel":
       return record.channel || "(no channel)";
     case "eventId":
-      return String(record.eventId);
+      return isEventRecord(record) ? String(record.eventId) : "(no Event ID)";
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.
