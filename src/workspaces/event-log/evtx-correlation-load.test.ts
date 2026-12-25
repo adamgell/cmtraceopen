@@ -5,6 +5,7 @@
  * invariants the decoders in lib/commands.ts enforce (nextOffset, offsets, per-page totals), and
  * records every call, so a test can say what was NOT asked as well as what was.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { describe, expect, it, vi } from "vitest";
 import type {
   EventLogAnalysisEdgePage,
@@ -606,7 +607,7 @@ describe("loadLinkedItems", () => {
   it.each(["rows", "bytes"] as const)("resumes duplicate occurrences across the %s cap", async (omittedBy) => {
     const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
     const wanted = ["absent", "item-1", "item-2"];
-    const original = session.items[1]!;
+    const original = requireFixture(session.items[1]);
     const duplicate = { ...original, timestampMs: original.timestampMs + 1 };
     const last = { ...original, timestampMs: original.timestampMs + 2 };
     session.failOrigins.set(0, (page) => ({
@@ -615,7 +616,7 @@ describe("loadLinkedItems", () => {
     session.failOrigins.set(1, (page) => ({
       ...page, items: [duplicate], nextOffset: 1, nextOccurrenceOffset: 2, omittedBy,
     }));
-    session.failOrigins.set(2, (page) => ({ ...page, items: [last, session.items[2]!] }));
+    session.failOrigins.set(2, (page) => ({ ...page, items: [last, requireFixture(session.items[2])] }));
     const onProgress = vi.fn();
     const loaded = await fromSession(session, wanted, { onProgress });
     expect(session.originCalls).toEqual([

@@ -2,6 +2,7 @@
  * The words the Correlation view says, and the copied text. The two things this file protects most
  * are that a narrowed or partial view says so, and that nothing here reads as cause.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { describe, expect, it, vi } from "vitest";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
@@ -111,7 +112,7 @@ function chainFor(name: string, items: TimelineItem[]): CorrelationChain {
     totalTimelineEdges: edges.length,
     findings: [],
   });
-  return model.chains[0]!;
+  return requireFixture(model.chains[0]);
 }
 
 const mapOf = (items: TimelineItem[]) =>
@@ -213,6 +214,10 @@ describe("edgeInputNotice", () => {
     expect(edgeInputNotice(COMPLETE)).toBeNull();
   });
 
+  it("uses a singular edge when only one is missing", () => {
+    expect(edgeInputNotice({ edgeInputComplete: false, unloadedEdgeCount: 1 })).toContain("1 correlation edge was not loaded");
+  });
+
   it("says how many edges were left out when it knows", () => {
     expect(edgeInputNotice({ edgeInputComplete: false, unloadedEdgeCount: 40 })).toBe(
       "Correlation details are paged and bounded: 40 correlation edges were not loaded, so chains may be incomplete.",
@@ -272,7 +277,7 @@ describe("unresolvedNotice", () => {
     ["one is not on the list", { scanComplete: true, unplacedListComplete: true, unplacedIds: new Set<string>() }],
   ])("only says no position was loaded when %s", (_why, evidence) => {
     const text = unresolvedNotice(chain(["a"]), evidence);
-    expect(text).toBe("1 of 5 entries have no loaded timeline position, so they are not drawn on the plot.");
+    expect(text).toBe("1 of 5 entries has no loaded timeline position, so it is not drawn on the plot.");
     expect(text).not.toContain("timestamp");
   });
 });
@@ -468,9 +473,9 @@ describe("chainCopyText", () => {
   });
 
   it("carries the scope, text-log, paged-and-bounded and partial notices the screen shows", () => {
-    const chain = chainFor("exactPair", [items[0]!]);
+    const chain = chainFor("exactPair", [requireFixture(items[0])]);
     const text = chainCopyText(
-      copyInput(chain, [items[0]!], {
+      copyInput(chain, [requireFixture(items[0])], {
         scope: scopeDisclosure({ visibleCount: 2, loadedCount: 10, textLogCount: 1 }),
         edgeInput: { edgeInputComplete: false, unloadedEdgeCount: 7 },
         unplaced: { scanComplete: false, unplacedListComplete: false, unplacedIds: new Set() },
@@ -479,7 +484,7 @@ describe("chainCopyText", () => {
     expect(text).toContain("Links and strengths are computed over the 2 events visible.");
     expect(text).toContain("Text logs are not scoped.");
     expect(text).toContain("Correlation details are paged and bounded: 7 correlation edges were not loaded");
-    expect(text).toContain("1 of 2 entries have no loaded timeline position");
+    expect(text).toContain("1 of 2 entries has no loaded timeline position");
     // The scan did not finish, so nothing is proven unplaced: none of it may say so.
     expect(text).toContain("Entries: 2 (1 placed, 1 with no loaded position)");
     expect(text).toContain("Entries with no loaded timeline position:");
@@ -489,7 +494,7 @@ describe("chainCopyText", () => {
 
   it("lists at most 20 unplaced ids and counts the rest", () => {
     const edges = Array.from({ length: 24 }, (_, i) => ({
-      ...fixtureEdges("exactPair")[0]!,
+      ...requireFixture(fixtureEdges("exactPair")[0]),
       id: `e${i}`,
       fromId: rid(100),
       toId: rid(101 + i),
@@ -501,7 +506,7 @@ describe("chainCopyText", () => {
       totalTimelineEdges: edges.length,
       findings: [],
     });
-    const text = chainCopyText(copyInput(model.chains[0]!, []));
+    const text = chainCopyText(copyInput(requireFixture(model.chains[0]), []));
     expect(text.match(/source4:Live/g)?.length).toBe(20);
     expect(text).toContain("and 5 more");
   });
@@ -609,9 +614,9 @@ describe("no string claims an entry is unplaced without proof", () => {
     ["neither is known", { scanComplete: false, unplacedListComplete: false, unplacedIds: new Set() }],
   ];
   const shapes: [string, CorrelationChain, TimelineItem[]][] = [
-    ["a pair with one item read", chainFor("exactPair", [items[0]!]), [items[0]!]],
+    ["a pair with one item read", chainFor("exactPair", [requireFixture(items[0])]), [requireFixture(items[0])]],
     ["a pair with no item read", chainFor("exactPair", []), []],
-    ["an ambiguous group with one item read", chainFor("group3", [items[0]!]), [items[0]!]],
+    ["an ambiguous group with one item read", chainFor("group3", [requireFixture(items[0])]), [requireFixture(items[0])]],
     ["a coverage blocked pair with no item read", chainFor("gappedPair", []), []],
   ];
 
@@ -730,16 +735,16 @@ describe("no string claims an entry is unplaced without proof", () => {
   }
 
   it("still says it, in the places that may, once the proof holds", () => {
-    const chain = chainFor("exactPair", [items[0]!]);
+    const chain = chainFor("exactPair", [requireFixture(items[0])]);
     const proof: UnplacedEvidence = {
       scanComplete: true,
       unplacedListComplete: true,
       unplacedIds: new Set([rid(2)]),
     };
     expect(unresolvedNotice(chain, proof)).toBe(
-      "1 of 2 entries carry no timestamp, so they are not placed on the plot.",
+      "1 of 2 entries carries no timestamp, so it is not placed on the plot.",
     );
-    const text = chainCopyText(copyInput(chain, [items[0]!], { unplaced: proof }));
+    const text = chainCopyText(copyInput(chain, [requireFixture(items[0])], { unplaced: proof }));
     expect(text).toContain("Entries: 2 (1 placed, 1 not placed)");
     expect(text).toContain("Entries without a timeline position:");
     expect(text).toContain("Entry without a timeline position: activityId = x");
@@ -747,7 +752,7 @@ describe("no string claims an entry is unplaced without proof", () => {
 
   it("splits a chain's itemless entries into the proven and the unknown when only some are proven", () => {
     const edges = [rid(5), rid(6), rid(7)].map((to, i) => ({
-      ...fixtureEdges("exactPair")[0]!,
+      ...requireFixture(fixtureEdges("exactPair")[0]),
       id: `e${i}`,
       fromId: rid(4),
       toId: to,
@@ -759,7 +764,7 @@ describe("no string claims an entry is unplaced without proof", () => {
       totalTimelineEdges: edges.length,
       findings: [],
     });
-    const chain = model.chains[0]!;
+    const chain = requireFixture(model.chains[0]);
     const text = chainCopyText(
       copyInput(chain, [], {
         unplaced: { scanComplete: true, unplacedListComplete: true, unplacedIds: new Set([rid(5), rid(6)]) },

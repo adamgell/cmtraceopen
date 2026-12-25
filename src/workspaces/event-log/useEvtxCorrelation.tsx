@@ -380,7 +380,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         cache.itemsFor = undefined;
         cache.detail = undefined;
       }
-      if (cache.detail?.scan.state === "incomplete" || cache.counts?.gaps.sourceLoadFailed) {
+      const gaps = cache.counts?.gaps;
+      // Retry an incomplete continuation on request even when the response was malformed.
+      const retrySources = gaps !== undefined && gaps !== UNKNOWN_CORRELATION_GAPS &&
+        gaps.previewCut && !gaps.global && (initialPage.coverageGapSources?.sources.length ?? 0) > 0;
+      if (cache.detail?.scan.state === "incomplete" || retrySources) {
         cache.detail = undefined;
       }
     }

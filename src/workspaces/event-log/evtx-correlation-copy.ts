@@ -119,7 +119,7 @@ export interface EdgeInputState {
 export function edgeInputNotice(state: EdgeInputState): string | null {
   if (state.edgeInputComplete) return null;
   return state.unloadedEdgeCount > 0
-    ? `Correlation details are paged and bounded: ${count(state.unloadedEdgeCount)} correlation edges were not loaded, so chains may be incomplete.`
+    ? `Correlation details are paged and bounded: ${count(state.unloadedEdgeCount)} correlation ${state.unloadedEdgeCount === 1 ? "edge was" : "edges were"} not loaded, so chains may be incomplete.`
     : "Correlation details are paged and bounded: the number of correlation edges in this session is not known, so chains may be incomplete.";
 }
 
@@ -187,9 +187,15 @@ export function unresolvedNotice(
   const missing = chain.unresolvedMemberIds.length;
   if (missing === 0) return null;
   const proven = chain.unresolvedMemberIds.every((id) => isProvenUnplaced(id, evidence));
+  const subject = `${count(missing)} of ${count(chain.memberCount)} entries`;
+  if (missing === 1) {
+    return proven
+      ? `${subject} carries no timestamp, so it is not placed on the plot.`
+      : `${subject} has no loaded timeline position, so it is not drawn on the plot.`;
+  }
   return proven
-    ? `${count(missing)} of ${count(chain.memberCount)} entries carry no timestamp, so they are not placed on the plot.`
-    : `${count(missing)} of ${count(chain.memberCount)} entries have no loaded timeline position, so they are not drawn on the plot.`;
+    ? `${subject} carry no timestamp, so they are not placed on the plot.`
+    : `${subject} have no loaded timeline position, so they are not drawn on the plot.`;
 }
 
 /** The line after the plot when a cap left entries or connectors undrawn. Null when none was. */
@@ -249,7 +255,7 @@ export function whyStatement(
 }
 
 function capitalize(text: string): string {
-  return text === "" ? text : text[0]!.toUpperCase() + text.slice(1);
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 // ---- copy as text -------------------------------------------------------------------------------

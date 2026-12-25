@@ -4,6 +4,7 @@
  * data with it (`DERIVATION_THROTTLE_MS`, spec 11).
  */
 import { act, renderHook } from "@testing-library/react";
+import { startTransition, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
 
@@ -58,6 +59,30 @@ describe("useThrottledValue", () => {
       vi.advanceTimersByTime(1_000);
     });
     expect(result.current).toBe(4);
+  });
+
+  it("publishes only committed values when a later render suspends", async () => {
+    const suspended = new Promise<never>(() => {});
+    const attempted = vi.fn();
+    const { result, unmount } = renderHook(() => {
+      const [value, setValue] = useState("first");
+      const published = useThrottledValue(value, 5_000);
+      if (value === "abandoned") {
+        attempted();
+        throw suspended;
+      }
+      return { value, setValue, published };
+    });
+    act(() => { result.current.setValue("committed"); });
+    await act(async () => {
+      startTransition(() => result.current.setValue("abandoned"));
+    });
+    expect(attempted).toHaveBeenCalled();
+    expect(result.current.value).toBe("committed");
+    expect(result.current.published).toBe("first");
+    act(() => { vi.advanceTimersByTime(5_000); });
+    expect(result.current.published).toBe("committed");
+    unmount();
   });
 
   it("publishes nothing after it unmounts", () => {

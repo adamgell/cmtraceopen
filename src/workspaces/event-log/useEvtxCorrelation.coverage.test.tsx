@@ -1,4 +1,5 @@
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { requireFixture } from "../../test-utils/require-fixture";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvalidCommandResponseError } from "../../lib/commands";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
@@ -75,6 +76,25 @@ describe("paged correlation gap sources", () => {
     });
   }
 
+  it("rechecks malformed gap sources only on manual retry after a complete item scan", async () => {
+    const { props } = truncated(2);
+    const queryGapSources = vi.fn(async (sessionId: string, revision: number, offset: number) => ({
+      sessionId, revision, offset, totalSources: 2, sources: [{ source: rid(2) }],
+    })).mockRejectedValueOnce(new InvalidCommandResponseError("Malformed source page"));
+    const input = { ...props, deps: { ...props.deps, queryGapSources } };
+    const { result } = renderHook(() => useEvtxCorrelation(input));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.scan.state).toBe("complete");
+    expect(queryGapSources).toHaveBeenCalledTimes(1);
+    expect(result.current.gaps.previewCut).toBe(true);
+    expect(result.current.gaps).not.toMatchObject({ sourceLoadFailed: true });
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.gaps.previewCut).toBe(false));
+    expect(queryGapSources.mock.calls).toEqual([[SESSION_ID, 2, 1], [SESSION_ID, 2, 1]]);
+    expect(result.current.gaps.originIds).toEqual(new Set([rid(1), rid(2)]));
+    expect(result.current.stage).toBe("ready");
+  });
+
   it("does not retry a malformed gap source continuation or report a transport failure", async () => {
     const { props } = truncated(2);
     const queryGapSources = vi.fn(async () => {
@@ -109,7 +129,7 @@ describe("paged correlation gap sources", () => {
     expect(queryGapSources.mock.calls).toEqual([[SESSION_ID, 2, 1], [SESSION_ID, 2, 2]]);
     expect(queryOriginItems).toHaveBeenCalledTimes(1);
     expect(queryOriginItems).toHaveBeenCalledWith(SESSION_ID, 2, [rid(1), rid(2), rid(3)], 0, 0);
-    expect(queryGapSources.mock.invocationCallOrder[1]).toBeLessThan(queryOriginItems.mock.invocationCallOrder[0]!);
+    expect(queryGapSources.mock.invocationCallOrder[1]).toBeLessThan(requireFixture(queryOriginItems.mock.invocationCallOrder[0]));
   });
 
   it.each([

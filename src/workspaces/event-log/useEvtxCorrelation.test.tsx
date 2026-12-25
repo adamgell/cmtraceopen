@@ -4,6 +4,7 @@
  * `FakeSession` answers the paged queries from arrays and records every call. A gate lets a test
  * hold one reply open while the session changes underneath it.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
@@ -444,7 +445,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     await waitFor(() => expect(result.current.stage).toBe("ready"));
     expect(session.originCalls).toHaveLength(1);
     expect(session.originCalls[0]).toMatchObject({ offset: 0, occurrenceOffset: 0 });
-    expect([...session.originCalls[0]!.originIds].sort()).toEqual([
+    expect([...requireFixture(session.originCalls[0]).originIds].sort()).toEqual([
       "item-1200", "item-2400", "item-5", "item-7",
     ]);
     expect([...result.current.itemsById.keys()].sort()).toEqual([
@@ -492,8 +493,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
 
   it("withholds a partially read duplicate origin when the continuation fails", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], unplacedCount: 1 });
-    const completed = session.items[5]!;
-    const partial = session.items[1_200]!;
+    const completed = requireFixture(session.items[5]);
+    const partial = requireFixture(session.items[1_200]);
     const continuation = gate();
     const props = session.props({
       needItems: true,
@@ -809,7 +810,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(result.current.gaps.originIds).toEqual(new Set(["item-0", "item-1"]));
       expect(result.current.origins.has("item-1")).toBe(true);
       expect(session.originCalls).toHaveLength(2);
-      expect(session.originCalls[1]!.originIds).toEqual(expect.arrayContaining(["item-0", "item-1"]));
+      expect(requireFixture(session.originCalls[1]).originIds).toEqual(expect.arrayContaining(["item-0", "item-1"]));
       expect(result.current.linkPartners.get("item-2")).toBe(1);
     });
 

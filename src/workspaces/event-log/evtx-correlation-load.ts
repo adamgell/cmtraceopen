@@ -329,7 +329,8 @@ function originReplyCoversRange(
   }
   if (partial) {
     const previousOccurrences = end === page.offset ? page.occurrenceOffset : 0;
-    if (found.get(ids[end]!) !== page.nextOccurrenceOffset - previousOccurrences) return false;
+    const id = ids[end];
+    if (id === undefined || found.get(id) !== page.nextOccurrenceOffset - previousOccurrences) return false;
   }
   return found.size + missing.size === expected.size;
 }
