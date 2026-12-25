@@ -397,6 +397,15 @@ describe("findingForRecord", () => {
     const other = record(1, { ...rec, provider: `${longProvider}-b` });
     expect(findingForRecord([finding], other, [other])).toBeNull();
   });
+  it("links an unchanged provider that ends with a literal display suffix", () => {
+    const provider = "P...[1 bytes; digest=deadbeef]";
+    const rec = record(1, { provider });
+    const finding = findingWith(evidence({ provider }));
+    expect(findingForRecord([finding], rec, [rec])).toBe(finding);
+    const other = record(1, { provider: provider.replace("P", "Q") });
+    expect(findingForRecord([finding], other, [other])).toBeNull();
+  });
+
   it("matches evidence the diagnosis compacted at 4096 bytes (compact_display_text), and only the record it was compacted from", () => {
     const longSource = `C:\\Users\\case.user\\Cases\\${"x".repeat(5000)}.evtx`;
     const longProvider = `Provider-${"y".repeat(4200)}`;
