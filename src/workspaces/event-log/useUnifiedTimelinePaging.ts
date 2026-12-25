@@ -207,6 +207,10 @@ export function useUnifiedTimelinePaging({
 
   useEffect(() => {
     pageSessionGenerationRef.current += 1;
+    pendingPageRequestRef.current = null;
+  }, [sessionId, sessionRevision]);
+
+  useEffect(() => {
     continuationOffsetRef.current = null;
     retryAttemptsRef.current.clear();
     if (automaticRetryRef.current !== null) {

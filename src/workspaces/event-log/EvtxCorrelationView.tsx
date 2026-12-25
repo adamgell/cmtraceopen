@@ -365,7 +365,15 @@ const cardStyle = {
 
 function head(text: string): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
-  return oneLine.length <= MESSAGE_HEAD_CHARS ? oneLine : `${oneLine.slice(0, MESSAGE_HEAD_CHARS - 1)}…`;
+  if (oneLine.length <= MESSAGE_HEAD_CHARS) return oneLine;
+  let count = 0;
+  let prefixEnd = 0;
+  for (const point of oneLine) {
+    count += 1;
+    if (count > MESSAGE_HEAD_CHARS) return `${oneLine.slice(0, prefixEnd)}…`;
+    if (count < MESSAGE_HEAD_CHARS) prefixEnd += point.length;
+  }
+  return oneLine;
 }
 
 /** The phrase a marker's accessible name carries about how it is linked. */
