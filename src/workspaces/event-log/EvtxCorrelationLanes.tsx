@@ -21,7 +21,7 @@
  *
  * Colors come from the visual tokens and the theme; text sizes from the log list font size.
  */
-import { Fragment, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-components";
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -278,6 +278,20 @@ export function EvtxCorrelationLanes({
     [plot.lanes],
   );
 
+  const axisRef = useRef<HTMLDivElement>(null);
+  const [axisWidth, setAxisWidth] = useState(0);
+  const hasWindow = plot.window !== null;
+  useLayoutEffect(() => {
+    const axis = axisRef.current;
+    if (!axis) return;
+    const measure = () => setAxisWidth(axis.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(axis);
+    return () => observer.disconnect();
+  }, [hasWindow]);
+
   if (plot.window === null) {
     return (
       <figure
@@ -331,6 +345,16 @@ export function EvtxCorrelationLanes({
 
   const trackHeight = Math.max(1, plot.lanes.length) * laneHeight;
   const tickLast = plot.ticks.length - 1;
+  // Allow 5 em for HH:mm:ss and 8 px between labels. Endpoints face inward,
+  // so a centered neighbour needs another half clock of clearance.
+  const clockWidth = 5 * sizes.tick;
+  const spacing = 1.5 * clockWidth + 8;
+  const showTick = (index: number) => {
+    if (axisWidth === 0 || index === 0) return true;
+    if (index === tickLast) return axisWidth >= 2 * clockWidth + 8;
+    if (index === tickLast / 2) return axisWidth >= 2 * spacing;
+    return axisWidth >= tickLast * spacing;
+  };
 
   return (
     <figure
@@ -464,10 +488,11 @@ export function EvtxCorrelationLanes({
           </div>
           <div
             aria-hidden="true"
+            ref={axisRef}
             data-axis=""
             style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}
           >
-            {plot.ticks.map((tick, index) => (
+            {plot.ticks.map((tick, index) => showTick(index) && (
               <span
                 key={index}
                 style={{
@@ -478,6 +503,9 @@ export function EvtxCorrelationLanes({
                   fontFamily: tokens.fontFamilyNumeric,
                   color: cardSecondary,
                   whiteSpace: "nowrap",
+                  maxWidth: "100%",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
                 }}
               >
                 {formatClock(tick, timeZoneMode, true)}
