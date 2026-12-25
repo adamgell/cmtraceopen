@@ -17,14 +17,12 @@ import { bundleOfSource } from "./evtx-collector-bundle";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import {
   isUnmatchableEvent,
-  itemsByOriginId,
   logOriginNamesRecord,
   originLookup,
   linkCountsByRecord,
   linkPartnerCounts,
   originIdentityText,
   recordLinkStatus,
-  repeatedItems,
   resolveOriginRecords,
   scopeForChain,
   soleRecordForOrigin,
@@ -115,6 +113,7 @@ function originOf(source: EvtxRecord, overrides: Partial<EventOrigin> = {}): Eve
     provider: boundUtf8WithDigest(source.provider, 256, true),
     processId: null,
     eventId: source.eventId,
+    ...(source.eventIdMissing ? { eventIdMissing: true } : {}),
     recordId: source.eventRecordId,
     recordIdText: engineRecordIdText(source.eventRecordIdText),
     ...overrides,
@@ -497,7 +496,7 @@ describe("scopeForChain", () => {
     const untimed = fixturePair(2);
     const scope = scopeForChain(
       { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] },
-      originLookup([a.item], [{ origin: untimed.item.origin, message: "", reason: "missingTimestamp" }]),
+      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp" }]),
       indexOf([a.source, untimed.source]),
       { edgeInputComplete: true },
     );
@@ -511,7 +510,7 @@ describe("scopeForChain", () => {
     const untimed = fixturePair(2);
     const scope = scopeForChain(
       { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] },
-      originLookup([a.item], [{ origin: untimed.item.origin, message: "", reason: "missingTimestamp" }]),
+      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp" }]),
       indexOf([a.source]),
       { edgeInputComplete: true },
     );
@@ -648,14 +647,17 @@ describe("originLookup", () => {
   it("holds the placed items' origins and the unplaced origins by id", () => {
     const placed = fixturePair(1);
     const unplaced = fixturePair(2);
-    const lookup = originLookup([placed.item], [{ origin: unplaced.item.origin, message: "", reason: "missingTimestamp" }]);
+    const lookup = originLookup([placed.item], [{ origin: unplaced.item.origin, reason: "missingTimestamp" }]);
     expect([...lookup.keys()].sort()).toEqual([rid(1), rid(2)]);
     expect(lookup.get(rid(2))).toBe(unplaced.item.origin);
   });
 
-  it("lets a placed item win over an unplaced origin with the same id", () => {
+  it("keeps the placed representative when an unplaced origin has equivalent join fields", () => {
     const placed = fixturePair(1);
-    const twin = { origin: { ...placed.item.origin, provider: "Other" } as TimelineOrigin, message: "", reason: "missingTimestamp" as const };
+    const twin = {
+      origin: originOf(placed.source, { stableId: rid(1), processId: 17 }),
+      reason: "missingTimestamp" as const,
+    };
     expect(originLookup([placed.item], [twin]).get(rid(1))).toBe(placed.item.origin);
   });
 });
@@ -958,15 +960,15 @@ describe("linkCountsByRecord", () => {
     expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: "none" });
   });
 
-  it.each([{ provider: "Other" }, { eventId: 999 }])("keeps every unplaced candidate sharing an origin ID (%o)", (difference) => {
+  it.each([{ provider: "Other" }, { eventId: 999 }, { eventIdMissing: true }])("keeps every unplaced candidate sharing an origin ID (%o)", (difference) => {
     const a = fixturePair(1);
-    const first = record(2, { eventId: 102, timestampEpoch: null });
+    const first = record(2, { eventId: 0, timestampEpoch: null });
     const second = { ...first, id: 3, ...difference };
     const loaded = [a.source, first, second];
     const index = indexOf(loaded);
     for (const candidates of [[first, second], [second, first]]) {
       const origins = originLookup([a.item], candidates.map((row) => ({
-        origin: originOf(row, { stableId: rid(2) }), reason: "missingTimestamp" as const, message: null,
+        origin: originOf(row, { stableId: rid(2) }), reason: "missingTimestamp" as const,
       })));
       const scope = scopeForChain(
         { memberIds: [], unresolvedMemberIds: [rid(2)] }, origins, index, { edgeInputComplete: true },
@@ -988,7 +990,7 @@ describe("linkCountsByRecord", () => {
     const loaded = [a.source, untimed.source];
     const result = linkCountsByRecord(
       linkPartnerCounts([{ left: rid(1), right: rid(2) }]),
-      originLookup([a.item], [{ origin: untimed.item.origin, message: "", reason: "missingTimestamp" }]),
+      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp" }]),
       indexOf(loaded),
       complete(loaded),
     );
@@ -1010,6 +1012,69 @@ describe("linkCountsByRecord", () => {
       return { linked, partner, uncorrelated, quiet, loaded, origins, partners, items };
     }
     const gapOn = (id: string, reason = FAN_OUT) => ({ source: id, reason });
+
+    it.each([{ provider: "Other" }, { eventIdMissing: true }])(
+      "keeps a distinct unplaced candidate of a placed gap origin (%o)",
+      (difference) => {
+        const first = record(2, { eventId: 0, timestampEpoch: 1_000 });
+        const second = { ...first, id: 3, timestampEpoch: null, ...difference };
+        const loaded = [first, second, record(9)];
+        const index = indexOf(loaded);
+        const placed = itemOf(originOf(first, { stableId: rid(2) }));
+        const unplacedPreview = [{
+          origin: originOf(second, { stableId: rid(2) }), reason: "missingTimestamp" as const,
+        }];
+        const origins = originLookup([placed], unplacedPreview);
+        const gaps = classifyCoverageGaps([gapOn(rid(2))], 1);
+        const result = linkCountsByRecord(new Map(), origins, index, complete(loaded, gaps));
+        expect(result.complete).toBe(true);
+        expect(result.unattributedGapOrigins).toBe(0);
+        expect.soft(loaded.map((row) => recordLinkStatus(result, row).kind)).toEqual([
+          "unknown", "unknown", "none",
+        ]);
+        const scope = scopeForChain(
+          { memberIds: [rid(2)], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+        );
+        expect(scope.counts).toMatchObject({ ambiguous: 1, notLoaded: 0 });
+        expect(scope.references).toHaveLength(1);
+        expect(new Set(scope.records)).toEqual(new Set([first, second]));
+      },
+    );
+
+    it("marks every placed candidate of a gap on a continuation page, preserving a distinct long label", async () => {
+      const { DEFAULT_CORRELATION_LOAD_DEPS, loadGapSources } = await import("./evtx-correlation-load");
+      const prefix = Array.from({ length: 5_000 }, (_, i) => fixturePair(i + 1).item);
+      const sources = prefix.map(({ origin }) => ({ source: timelineOriginId(origin) }));
+      const first = record(5_001, { sourceLabel: vectorText("bundle-path-276") });
+      const second = { ...first, id: 5_002, provider: "Other" };
+      const quiet = { ...first, id: 5_003, sourceLabel: sameWidthVariant(first.sourceLabel) };
+      const loaded = [first, second, quiet];
+      const tail = engineOriginOf(first);
+      expect(tail.source).not.toBe(first.sourceLabel);
+      expect(timelineOriginId(engineOriginOf(second))).toBe(timelineOriginId(tail));
+      const status = {
+        sessionId: "gap-pages", revision: 1, finalized: true, totalItems: 5_003,
+        eventItems: 5_003, logItems: 0, totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 5_001,
+      };
+      const queryGapSources = vi.fn(async (sessionId: string, revision: number, offset: number) => ({
+        sessionId, revision, offset, totalSources: 5_001, sources: [{ source: timelineOriginId(tail) }],
+      }));
+      const evidence = await loadGapSources(
+        status, { sources, totalSources: 5_001 },
+        { ...DEFAULT_CORRELATION_LOAD_DEPS, queryGapSources, sleep: async () => {} }, () => false, 0,
+      );
+      expect(queryGapSources).toHaveBeenCalledWith(status.sessionId, status.revision, 5_000);
+      if (!evidence || typeof evidence === "string") throw new Error("expected complete source pages");
+      const gaps = classifyCoverageGaps(evidence.sources, evidence.totalSources);
+      expect(gaps.originIds.size).toBe(5_001);
+      for (const candidates of [[first, second], [second, first]]) {
+        const items = [...prefix, ...candidates.map((row) => itemOf(engineOriginOf(row))), itemOf(engineOriginOf(quiet))];
+        const result = linkCountsByRecord(new Map(), originLookup(items, []), indexOf(loaded), complete(loaded, gaps));
+        expect(result.unattributedGapOrigins).toBe(0);
+        expect(recordLinkStatus(result, quiet)).toEqual({ kind: "none" });
+        for (const row of candidates) expect(recordLinkStatus(result, row)).toEqual({ kind: "unknown" });
+      }
+    });
 
     it("makes the records of an origin a fan-out gap names unknown, though it has no edge at all", () => {
       const { uncorrelated, quiet, loaded, origins, partners } = setup();
@@ -1136,7 +1201,7 @@ describe("linkCountsByRecord", () => {
       const gaps = classifyCoverageGaps([gapOn(rid(7))], 1);
       const result = linkCountsByRecord(
         partners,
-        originLookup([linked.item, partner.item], [{ origin: untimed.item.origin, message: "", reason: "missingTimestamp" }]),
+        originLookup([linked.item, partner.item], [{ origin: untimed.item.origin, reason: "missingTimestamp" }]),
         indexOf(all),
         complete(all, gaps),
       );
@@ -1890,62 +1955,5 @@ describe("isUnmatchableEvent: an event record the join can never name (#842)", (
       const found = [...candidates].some((identity) => recordsForOriginIdentity(index, sample.eventId, identity).includes(sample));
       expect(isUnmatchableEvent(sample), `${sample.eventRecordIdText ?? "null"} / ${sample.eventRecordId}`).toBe(!found);
     }
-  });
-});
-
-/**
- * `itemsByOriginId` keeps the first entry of an origin and leaves the rest out; `repeatedItems` is
- * those rest, so a surface that counts the entries read and shows each origin once can say how many
- * it left out, from the same rule (#843).
- */
-describe("repeatedItems: the entries an origin's first entry leaves out", () => {
-  const at = (n: number, timestampMs: number): TimelineItem => ({
-    timestampMs,
-    severity: "info",
-    message: `message ${n}`,
-    origin: {
-      kind: "event",
-      stableId: `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`,
-      source: "Live",
-      machine: "DESKTOP-01",
-      bundle: null,
-      channel: "System",
-      provider: "P",
-      processId: null,
-      eventId: 100 + n,
-      recordId: n,
-    },
-  });
-
-  it("is empty when every origin is read once", () => {
-    expect(repeatedItems([at(1, 10), at(2, 20)])).toEqual([]);
-    expect(repeatedItems([])).toEqual([]);
-  });
-
-  it("holds each later entry of an origin, in the order read, and never the first", () => {
-    const first = at(1, 10);
-    const later = at(1, 30);
-    const third = at(1, 50);
-    const other = at(2, 20);
-    const repeats = repeatedItems([first, other, later, third]);
-    expect(repeats).toEqual([later, third]);
-    expect(repeats[0]).toBe(later);
-    expect(repeats).not.toContain(first);
-  });
-
-  it("counts an entry that is the very same object twice", () => {
-    const entry = at(1, 10);
-    expect(repeatedItems([entry, entry])).toEqual([entry]);
-  });
-
-  it("splits the entries with itemsByOriginId exactly: the first of each origin and the rest", () => {
-    const items = [at(1, 10), at(2, 20), at(1, 25), at(3, 30), at(2, 35), at(1, 40)];
-    const byId = itemsByOriginId(items);
-    const repeats = repeatedItems(items);
-    expect(byId.size + repeats.length).toBe(items.length);
-    for (const item of repeats) {
-      expect(byId.get(timelineOriginId(item.origin))).not.toBe(item);
-    }
-    expect(repeats.map((item) => item.timestampMs)).toEqual([25, 35, 40]);
   });
 });

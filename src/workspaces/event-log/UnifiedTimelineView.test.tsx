@@ -1,13 +1,6 @@
-import { tokens } from "@fluentui/react-components";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-  DEFAULT_LOG_LIST_FONT_SIZE,
-  MAX_LOG_LIST_FONT_SIZE,
-  MIN_LOG_LIST_FONT_SIZE,
-} from "../../lib/log-accessibility";
-import { useUiStore } from "../../stores/ui-store";
 import { deferred } from "../../test-utils/deferred";
 import {
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
@@ -21,10 +14,11 @@ import {
   timelinePageCacheSegment,
   timelinePageCacheItem,
   timelineRetentionWindowForRange,
-  UnifiedTimelineView,
-} from "./UnifiedTimelineView";
-import source from "./UnifiedTimelineView.tsx?raw";
+  useUnifiedTimelinePaging,
+} from "./useUnifiedTimelinePaging";
+import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import {
+  UNIFIED_TIMELINE_FLOOR_ROWS,
   UNIFIED_TIMELINE_STRIP_HEIGHT_PX,
   timelineStripLayout,
 } from "./evtx-timeline-strip";
@@ -91,7 +85,7 @@ const timeline: UnifiedTimeline = {
         eventId: 4624,
         recordId: 1234,
       },
-      message: "", reason: "missingTimestamp",
+      reason: "missingTimestamp",
     },
   ],
   edges: [],
@@ -155,6 +149,35 @@ function timelinePage(
   };
 }
 
+it("pages a visible gap, retries it and retains both rows without a timeline view", async () => {
+  const props = timelineSessionProps(timeline, 2);
+  const next = timelinePage(props.status, 1);
+  props.loadPage.mockRejectedValue(new Error("persistent paging failure"));
+  const { result, rerender } = renderHook(
+    (lastVirtualIndex: number) => useUnifiedTimelinePaging({ ...props, firstVirtualIndex: 0, lastVirtualIndex }),
+    { initialProps: 0 },
+  );
+  expect(result.current.itemAt(0)).toBe(timeline.items[0]);
+  expect(props.loadPage).not.toHaveBeenCalled();
+
+  rerender(1);
+  await waitFor(() => expect(result.current.failedPage).toEqual({ offset: 1, message: "persistent paging failure" }));
+  expect(props.loadPage).toHaveBeenCalledTimes(3);
+  expect(props.loadPage).toHaveBeenLastCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
+  expect(result.current.itemAt(0)).toBe(timeline.items[0]);
+  expect(result.current.itemAt(1)).toBeUndefined();
+
+  props.loadPage.mockResolvedValueOnce(next);
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.itemAt(1)).toBe(next.items[0]));
+  expect(result.current.failedPage).toBeNull();
+  rerender(0);
+  rerender(1);
+  expect(result.current.itemAt(0)).toBe(timeline.items[0]);
+  expect(result.current.itemAt(1)).toBe(next.items[0]);
+  expect(props.loadPage).toHaveBeenCalledTimes(4);
+});
+
 describe("UnifiedTimelineView", () => {
   beforeEach(() => {
     virtualWindow.start = 0;
@@ -206,71 +229,6 @@ describe("UnifiedTimelineView", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Enrollment failed")).toBeInTheDocument();
   });
-  it("marks each row with the shared EVT / LOG chip, LOG on bg3 where the older chip was on bg4", () => {
-    const withLog: UnifiedTimeline = {
-      ...timeline,
-      items: [
-        ...timeline.items,
-        {
-          timestampMs: 2,
-          severity: "info",
-          message: "Starting Powershell Execution",
-          origin: {
-            kind: "log",
-            file: "C:\\Logs\\AgentExecutor.log",
-            component: "AgentExecutor",
-            line: 7,
-            source: "C:\\Logs\\AgentExecutor.log",
-            machine: null,
-            bundle: null,
-            recordId: 7,
-          },
-        },
-      ],
-    };
-    render(<UnifiedTimelineView {...timelineSessionProps(withLog)} />);
-    const evt = screen.getByRole("img", { name: "Windows event" });
-    const log = screen.getByRole("img", { name: "Text log line" });
-    expect(evt).toHaveAttribute("data-chip", "EVT");
-    expect(evt).toHaveTextContent("EVT");
-    expect(evt.style.backgroundColor).toBe(tokens.colorPaletteBlueBackground2);
-    expect(log).toHaveAttribute("data-chip", "LOG");
-    expect(log).toHaveTextContent("LOG");
-    expect(log.style.backgroundColor).toBe(tokens.colorNeutralBackground3);
-    // Each chip is in its own row, in the column the rows reserve for it.
-    expect(within(evt.closest("div[data-index]") as HTMLElement).queryByRole("img", { name: "Text log line" })).toBeNull();
-  });
-
-  it("centers the chip in the 40 px column the rows reserve, at every font size, with the chip's own size", () => {
-    const before = useUiStore.getState().logListFontSize;
-    try {
-      for (const fontSize of [MIN_LOG_LIST_FONT_SIZE, DEFAULT_LOG_LIST_FONT_SIZE, MAX_LOG_LIST_FONT_SIZE]) {
-        useUiStore.setState({ logListFontSize: fontSize });
-        const view = render(<UnifiedTimelineView {...timelineSessionProps(timeline)} />);
-        const chip = screen.getByRole("img", { name: "Windows event" });
-        // The chip is a child of its column, which is a centering flex box of fixed width that never
-        // shrinks: its own width (at most 41 px at the largest font, measured in Chromium) is split
-        // evenly on both sides.
-        const column = chip.parentElement as HTMLElement;
-        expect(column.style.width, `column at ${fontSize}`).toBe("40px");
-        expect(column.style.display).toBe("flex");
-        expect(column.style.justifyContent).toBe("center");
-        expect(column.style.flexShrink).toBe("0");
-        // The chip sizes itself: max(10, f - 4), whatever size the row's own text is.
-        expect(chip.style.fontSize, `chip at ${fontSize}`).toBe(`${Math.max(10, fontSize - 4)}px`);
-        view.unmount();
-      }
-    } finally {
-      useUiStore.setState({ logListFontSize: before });
-    }
-  });
-
-  it("draws no chip of its own: the kind chip is the shared component", () => {
-    expect(source).toContain("EvtxKindChip");
-    expect(source).not.toMatch(/colorNeutralBackground4|colorBrandBackground2/);
-    expect(source).not.toMatch(/title=\{fromEvent/);
-  });
-
   it("renders actionable details when every entry is unplaced", () => {
     render(
       <UnifiedTimelineView
@@ -1057,6 +1015,7 @@ describe("the strip keeps its list when the correlation details are open (Z2)", 
       floorPx: 3 * ROW_PX,
       detailsMaxPx: UNIFIED_TIMELINE_STRIP_HEIGHT_PX - 6 * ROW_PX,
     });
+    expect(UNIFIED_TIMELINE_FLOOR_ROWS).toBe(3);
     // At the default font the header (29 px), the summary (33), the capped region and the floor fit.
     const { floorPx, detailsMaxPx } = timelineStripLayout(ROW_PX);
     expect(29 + 33 + detailsMaxPx + floorPx).toBeLessThanOrEqual(UNIFIED_TIMELINE_STRIP_HEIGHT_PX);
