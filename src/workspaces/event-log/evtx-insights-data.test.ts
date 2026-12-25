@@ -26,7 +26,7 @@ import {
   summarizeRecords,
   summaryIsBounded,
 } from "./evtx-insights-data";
-import { soleRecordForOrigin } from "./evtx-correlation-origin-index";
+import { buildOriginIndex, soleRecordForOrigin } from "./evtx-correlation-origin-index";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 
 vi.mock("../../lib/commands", async (importOriginal) => ({
@@ -78,11 +78,12 @@ describe("summarizeRecords", () => {
       provider: zero.provider, channel: zero.channel, bundle: null, processId: null,
       eventId: 0, recordId: zero.eventRecordId,
     };
-    expect(soleRecordForOrigin(origin, index)).toBe(zero);
+    const originIndex = buildOriginIndex(rows);
+    expect(soleRecordForOrigin(origin, originIndex)).toBe(zero);
     const missingOrigin = { ...origin, eventIdMissing: true };
-    expect(soleRecordForOrigin(missingOrigin, index)).toBe(missing);
-    expect(soleRecordForOrigin(missingOrigin, buildEvidenceIndex([zero]))).toBeNull();
-    expect(soleRecordForOrigin(origin, buildEvidenceIndex([missing]))).toBeNull();
+    expect(soleRecordForOrigin(missingOrigin, originIndex)).toBe(missing);
+    expect(soleRecordForOrigin(missingOrigin, buildOriginIndex([zero]))).toBeNull();
+    expect(soleRecordForOrigin(origin, buildOriginIndex([missing]))).toBeNull();
   });
 
   it("counts levels most severe first and ranks IDs by count then ID", () => {
