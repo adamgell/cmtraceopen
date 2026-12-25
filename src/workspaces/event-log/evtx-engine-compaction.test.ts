@@ -364,6 +364,14 @@ describe("evidenceTextMatches: the diagnosis display compaction", () => {
     expect(evidenceTextMatches(short.compacted, `${short.input}z`)).toBe(false);
   });
 
+  it("accepts a literal display suffix only within the UTF-8 display limit", () => {
+    const suffix = "...[5000 bytes; digest=deadbeef]";
+    const atLimit = "\u00e9".repeat((4096 - suffix.length) / 2) + suffix;
+    expect(evidenceTextMatches(atLimit, atLimit)).toBe(true);
+    expect(evidenceTextMatches("x" + atLimit, "x" + atLimit)).toBe(false);
+    expect(evidenceTextMatches("[user:0123456789abcdef]" + suffix, "someone" + suffix)).toBe(false);
+  });
+
   it("does not name a record with another length, digest or prefix", () => {
     expect(evidenceTextMatches(ascii5000.compacted, `${ascii5000.input}x`)).toBe(false);
     expect(evidenceTextMatches(ascii5000.compacted, `${ascii5000.input.slice(0, -1)}q`)).toBe(false);
