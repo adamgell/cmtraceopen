@@ -1274,6 +1274,53 @@ fn an_unreadable_device_record_is_not_evidence_of_the_workload_owner() {
 }
 
 #[test]
+fn service_guid_spelling_does_not_change_the_scanned_source() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let lower = "abcdefab-0000-4000-8000-000000000001";
+    let braced = "{ABCDEFAB-0000-4000-8000-000000000001}";
+    bundle.device.expected_update_source = Some(UpdateSource::Unknown(lower.into()));
+    bundle.events[0]
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == "serviceGuid")
+        .unwrap()
+        .value = braced.into();
+    let snapshot = analyze_update_bundle(&bundle);
+    let s = &snapshot.policy_chain.effective_source;
+    assert_eq!(s.scanned, Some(UpdateSource::Unknown(braced.into())));
+    assert_eq!(s.matches_expectation, Some(true));
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+
+    for (guid, same) in [
+        (lower, true),
+        ("abcdefab-0000-4000-8000-000000000002", false),
+    ] {
+        let mut peer = bundle.events[0].clone();
+        peer.context.evidence_ref.evidence_id = "wu-27".into();
+        peer.named_data
+            .iter_mut()
+            .find(|v| v.name == "serviceGuid")
+            .unwrap()
+            .value = guid.into();
+        bundle.events.push(peer);
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let s = &snapshot.policy_chain.effective_source;
+            assert_eq!(s.scanned.is_some(), same);
+            assert_eq!(s.matches_expectation, same.then_some(true));
+            assert_eq!(s.scanned_evidence.len(), 2);
+            bundle.events.reverse();
+        }
+        bundle.events.pop();
+    }
+}
+
+#[test]
 fn conflicting_scans_without_a_latest_service_cannot_prove_a_mismatch() {
     use cmtraceopen_parser::intune::device::windows::updates::ChainLinkState;
 

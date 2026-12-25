@@ -562,9 +562,17 @@ fn assess_effective_source(
 }
 
 /// Windows Update and Windows Update for Business scan the same service, so an
-/// expectation of one is satisfied by the other. Every other pair must match
-/// exactly.
+/// expectation of one is satisfied by the other. Unrecognized service GUIDs
+/// compare without braces or case differences. Other pairs must match exactly.
 fn sources_agree(expected: &UpdateSource, effective: &UpdateSource) -> bool {
+    if let (UpdateSource::Unknown(a), UpdateSource::Unknown(b)) = (expected, effective) {
+        if let (Some(a), Some(b)) = (
+            super::sources::nonzero_guid_body(a),
+            super::sources::nonzero_guid_body(b),
+        ) {
+            return a.eq_ignore_ascii_case(b);
+        }
+    }
     let public_wu = |source: &UpdateSource| {
         matches!(
             source,
@@ -1100,8 +1108,7 @@ fn phase_order(observations: &[UpdateObservation]) -> PhaseOrder {
         let activity = observation
             .activity_id
             .as_deref()
-            .and_then(super::sources::guid_body)
-            .filter(|id| *id != "00000000-0000-0000-0000-000000000000");
+            .and_then(super::sources::nonzero_guid_body);
         stamped.push((phase_rank(observation.phase), parsed, activity));
     }
 

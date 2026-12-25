@@ -129,10 +129,10 @@ const UPDATE_SERVICE_IDS: [(&str, UpdateSource); 6] = [
     ("3da21691-e39d-4da6-8a4b-b43877bcb1b7", UpdateSource::Wsus),
 ];
 
-/// The all-zero service id the client emits when no service is specified. It
-/// names nothing, so it must not become an `Unknown` source that then
-/// participates in a mismatch comparison.
-const UNSPECIFIED_SERVICE_ID: &str = "00000000-0000-0000-0000-000000000000";
+/// An all-zero GUID identifies neither a service nor an activity.
+pub(super) fn nonzero_guid_body(raw: &str) -> Option<&str> {
+    guid_body(raw).filter(|id| *id != "00000000-0000-0000-0000-000000000000")
+}
 
 /// Resolve a service GUID to the source it identifies.
 ///
@@ -141,10 +141,7 @@ const UNSPECIFIED_SERVICE_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// Microsoft adds a service.
 pub fn source_for_service_id(raw: &str) -> Option<UpdateSource> {
     let raw = raw.trim();
-    let id = guid_body(raw)?;
-    if id == UNSPECIFIED_SERVICE_ID {
-        return None;
-    }
+    let id = nonzero_guid_body(raw)?;
     UPDATE_SERVICE_IDS
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(id))
