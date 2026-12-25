@@ -673,6 +673,7 @@ export type OpenDisabled =
   | "notRead"
   | "unmatchable"
   | "notInChain"
+  | "unverified"
   | "ambiguous";
 
 export function openDisabledText(reason: OpenDisabled): string {
@@ -685,6 +686,8 @@ export function openDisabledText(reason: OpenDisabled): string {
       return "The read of this window did not reach this event.";
     case "unmatchable":
       return "This event cannot be matched to an entry.";
+    case "unverified":
+      return "The timeline cannot verify which records belong to this chain.";
     case "notInChain":
       return "Not in a loaded chain.";
     case "ambiguous":

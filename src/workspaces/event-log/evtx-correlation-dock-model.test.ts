@@ -233,6 +233,39 @@ describe("the selected event, found in the window", () => {
       expect(model.plot.nearby).toEqual([]);
     });
 
+    const withUnplaced = (origin: TimelineItem["origin"], total = 1) => counts(fixtureEdges("exactPair"), {
+      unplacedList: { items: [{ origin, reason: "missingTimestamp" }], total },
+    });
+
+    it.each([[1, 1], [2, 1], [1, 2], [2, 2]] as const)(
+      "keeps timed record %i but withholds its chain when a provider conflicts among %i untimed entries",
+      (n, total) => {
+        const selected = n === 1 ? record : { ...recordFor(2), timestampEpoch: items[1]!.timestampMs };
+        const model = ready({ ...input, record: selected, window: windowAround(selected, items), counts: withUnplaced(other.origin, total) });
+        expect(model.selected).toEqual({ status: "found", originId: rid(n) });
+        expect.soft(model.row).toBeNull();
+        expect.soft(model.open).toEqual({ disabled: "unverified" });
+        expect.soft(model.plot.connectors).toEqual([]);
+        expect.soft(model.steps.map((step) => step.id)).toEqual([rid(n)]);
+        expect.soft(model.notices.join(" ")).not.toContain("among 2 entries in this window");
+      },
+    );
+
+    it("ignores another session's untimed conflict and keeps equivalent joins linked", () => {
+      const stale = ready({ ...input, counts: { ...withUnplaced(other.origin), builtFor: "session:2" } });
+      expect(stale.selected).toEqual({ status: "found", originId: rid(1) });
+      expect(stale.open).toEqual({ disabled: "loading" });
+      const equivalent = ready({ ...input, counts: withUnplaced(copy.origin) });
+      expect(equivalent.plot.connectors).toHaveLength(1);
+      expect(equivalent.steps.map((step) => step.id)).toEqual([rid(1), rid(2)]);
+    });
+
+    it("withholds the chain while the preview may omit another occurrence", () => {
+      const model = ready({ ...input, counts: counts(fixtureEdges("exactPair"), { unplacedList: { items: [], total: 1 } }) });
+      expect(model.row).toBeNull();
+      expect(model.open).toEqual({ disabled: "unverified" });
+    });
+
     it("keeps equivalent joins as one origin", () => {
       const model = ready({ ...input, window: windowAround(record, [...items, first, copy]) });
       expect(model.selected).toEqual({ status: "found", originId: rid(1) });
@@ -1013,6 +1046,38 @@ describe("context: the other entries of the window, by time and no more", () => 
     expect(reasons[rid(10)]).toBe("inAnotherChain");
     expect(reasons[rid(11)]).toBe("noLoadedLink");
     expect(model.plot.nearby.find((m) => m.id === rid(9))?.linkLabel).toBe(IN_ANOTHER_CHAIN_LABEL);
+  });
+
+  it("keeps independent partner labels when an untimed provider conflicts with another pair", () => {
+    const conflict = eventItem(11, t + 5_000);
+    if (conflict.origin.kind !== "event") throw new Error("an event origin");
+    const origin = { ...conflict.origin, provider: `${conflict.origin.provider}-other` };
+    const edges = [...exactPair(), synthetic("o", rid(9), rid(10)), synthetic("c", rid(11), rid(12))];
+    const model = build([eventItem(9, t + 3_000), eventItem(10, t + 4_000), conflict, eventItem(12, t + 6_000)], {
+      counts: counts(edges, { unplacedList: { items: [{ origin, reason: "missingTimestamp" }], total: 1 } }),
+    });
+    expect(model.plot.connectors).toHaveLength(1);
+    for (const n of [9, 10, 11, 12]) {
+      expect(model.plot.nearby.find((marker) => marker.id === rid(n))?.linkLabel).toBe(
+        n <= 10 ? IN_ANOTHER_CHAIN_LABEL : NO_LOADED_LINK_LABEL,
+      );
+      expect(model.nearby.find((entry) => entry.id === rid(n))?.reason).toBe(n <= 10 ? "inAnotherChain" : "noLoadedLink");
+    }
+  });
+
+  it("keeps a partner's relation to the selected event unknown when their shared row is withheld", () => {
+    const conflict = eventItem(3, t + 3_000);
+    if (conflict.origin.kind !== "event") throw new Error("an event origin");
+    const origin = { ...conflict.origin, provider: `${conflict.origin.provider}-other` };
+    const edges = [synthetic("e2", rid(1), rid(2)), synthetic("e3", rid(1), rid(3))];
+    const model = build([conflict], {
+      counts: counts(edges, { unplacedList: { items: [{ origin, reason: "missingTimestamp" }], total: 1 } }),
+    });
+    expect(model.row).toBeNull();
+    expect(model.open).toEqual({ disabled: "unverified" });
+    expect(model.plot.connectors).toEqual([]);
+    expect(model.plot.nearby.find((marker) => marker.id === rid(2))?.linkLabel).toBe(LINK_TO_EVENT_UNKNOWN_LABEL);
+    expect(model.nearby.find((entry) => entry.id === rid(2))?.reason).toBe("linkUnknownToEvent");
   });
 
   it("names an entry that shares an ambiguous or coverage blocked row with the event", () => {
