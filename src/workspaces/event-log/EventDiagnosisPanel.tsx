@@ -11,13 +11,8 @@
  * records the finding's event evidence names and what could not be resolved), and the Top event IDs
  * click (`onFilterToEventId`). Without a handler there is no link and no button.
  *
- * The Correlations card reads the workspace's shared edges-only correlation model
- * (`useEvtxCorrelationData().counts`), never `summary.correlations`: it needs no timeline scan, and
- * an unknown count reads "unknown", not 0. Its link opens the Correlation view. No other part of
- * the panel shows a correlation row or count either (#838 ruling 1): the diagnosis details list
- * error-token events only, and evtx-diagnosis-correlation-source.test.ts keeps it so.
- *
  * Deferred, with the phase that owns each (that phase's change must touch this file):
+ * - "Open correlation view": Phase 10 (Correlation view).
  * - "Review unplaced lines": Phase 10b (unplaced list).
  * - "{n} nearby, not linked": Phase 10c (Chains tab data).
  *
@@ -32,7 +27,7 @@
  * row's text. It claims only what it names: a row past the render cap is counted, not listed, and
  * a gap that arrived after the summary has no row, so the grid banner names both.
  */
-import { memo, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, memo, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
   createFocusOutlineStyle,
   Link,
@@ -47,11 +42,9 @@ import { useCoverageClaim } from "./evtx-coverage-claims";
 import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useRailTextColors } from "./evtx-rail-text";
-import { edgeInputNotice } from "./evtx-correlation-copy";
-import { openCorrelationView } from "./evtx-correlation-store";
-import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import {
   buildEvidenceIndex,
+  correlationBreakdown,
   describeScopeCounts,
   eventEvidenceLabel,
   evidenceSpansSources,
@@ -65,6 +58,7 @@ import {
   type TopEventId,
 } from "./evtx-insights-data";
 import type {
+  DiagnosisCorrelationEdge,
   DiagnosisCoverageGap,
   DiagnosisErrorToken,
   DiagnosisEvidence,
@@ -137,6 +131,8 @@ interface EventDiagnosisPanelProps {
   onFilterToFinding?: (finding: DiagnosisFinding, scope: FindingScope) => void;
   /** Narrow the view to one event ID. */
   onFilterToEventId?: (eventId: number) => void;
+  /** The first analysis can receive a new batch before the cards catch up. */
+  recordsPending?: boolean;
   /** The single event ID selected by the applied quick filter. */
   activeEventId?: number | null;
 }
@@ -481,7 +477,7 @@ function ScopeLink({
   const { cardSecondary } = useRailTextColors();
   if (!finding.evidence.some((evidence) => evidence.kind === "event")) return null;
   const count = scope.records.length;
-  const gaps = describeScopeCounts(scope.counts, "finding");
+  const gaps = describeScopeCounts(scope.counts);
   return (
     <div style={{ display: "grid", gap: "2px", fontSize: `${sizes.small}px` }}>
       {count > 0 && (
@@ -743,6 +739,7 @@ const useTopEventIdStyles = makeStyles({
     font: "inherit",
     textAlign: "left",
     cursor: "pointer",
+    "&[aria-disabled='true']": { cursor: "default" },
     ":hover": {
       backgroundColor: tokens.colorSubtleBackgroundHover,
       "--evtx-top-id-color": tokens.colorNeutralForeground1Hover,
@@ -807,7 +804,7 @@ function TopEventIdsCard({
     </>
   );
   return (
-    <RailCard title="Top event IDs" sizes={sizes} stale={stale} caption={onFilter ? "click to filter" : undefined}>
+    <RailCard title="Top event IDs" sizes={sizes} stale={stale} caption={onFilter && !stale ? "click to filter" : undefined}>
       <ul style={{ display: "grid", gap: "4px", margin: 0, padding: 0, listStyle: "none" }}>
         {topEventIds.map((entry) => {
           const pressed = onFilter !== undefined && entry.eventId === activeEventId;
@@ -833,7 +830,8 @@ function TopEventIdsCard({
                   className={styles.row}
                   aria-pressed={pressed}
                   aria-label={`Event ID ${entry.eventId}, ${formatCount(entry.count)} ${entry.count === 1 ? "event" : "events"}`}
-                  onClick={() => onFilter(entry.eventId)}
+                  aria-disabled={stale || undefined}
+                  onClick={stale ? undefined : () => onFilter(entry.eventId)}
                   // The pressed row is the selection (Q-1): its fill, its inset edge, and the
                   // selection foreground for the ID and the count. Inline, so hover cannot undo it.
                   style={
@@ -860,65 +858,73 @@ function TopEventIdsCard({
   );
 }
 
-/**
- * The chain counts of the session, from the shared edges-only model. It needs no timeline scan:
- * the counts are right from the edges alone, and titles and spans are the view's. Rules:
- * - while the model is not in, and whenever the number of edges in the session is not known, the
- *   headline is "unknown", never 0;
- * - when edges were not all loaded the counts are of the loaded ones and the shortfall is stated
- *   in the Correlation view's own words;
- * - a coverage blocked row is a coverage state and is counted apart, never as a correlation;
- * - a session known to hold no edge at all has nothing to summarise, so there is no card.
- */
-function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boolean }) {
-  const { counts, stage } = useEvtxCorrelationData();
+function CorrelationSummaryCard({
+  summary,
+  sizes,
+  stale,
+}: {
+  summary: DiagnosisSummary;
+  sizes: RailSizes;
+  stale: boolean;
+}) {
   const { cardSecondary } = useRailTextColors();
-  if (counts === null && stage === "unavailable") return null;
+  const breakdown = correlationBreakdown(summary);
+  const total = summary.overview.correlationCount;
+  const preview = summary.correlations.length;
   const lineStyle = { fontSize: `${sizes.small}px`, color: tokens.colorNeutralForeground2 };
   const mutedStyle = { fontSize: `${sizes.small}px`, color: cardSecondary };
-  const known = counts !== null && counts.edges.totalEdges !== null;
-  if (counts !== null && counts.edges.totalEdges === 0 && counts.model.edgeInputComplete) return null;
-  const rows = counts?.model.counts;
-  const correlations = rows === undefined ? 0 : rows.exact + rows.candidate + rows.ambiguous;
-  const shortfall =
-    counts === null
-      ? null
-      : edgeInputNotice({
-          edgeInputComplete: counts.model.edgeInputComplete,
-          unloadedEdgeCount: counts.model.unloadedEdgeCount,
-        });
   return (
-    <RailCard title="Correlations" sizes={sizes} stale={stale || counts?.updating === true}>
-      <div style={known ? lineStyle : mutedStyle} data-testid="correlation-card-headline">
-        {known ? (
-          <>
-            <Count value={correlations} /> {correlations === 1 ? "chain" : "chains"}
-          </>
-        ) : (
-          "unknown"
-        )}
-      </div>
-      {known && rows !== undefined && correlations > 0 && (
+    <RailCard title="Correlations" sizes={sizes} stale={stale}>
+      {breakdown.complete ? (
         <div style={lineStyle}>
-          <Count value={rows.exact} /> exact {"\u00b7"} <Count value={rows.candidate} /> candidate{" "}
-          {"\u00b7"} <Count value={rows.ambiguous} /> ambiguous
+          <Count value={breakdown.correlations} />{" "}
+          {breakdown.correlations === 1 ? "correlation" : "correlations"}
         </div>
-      )}
-      {known && rows !== undefined && rows.coverageBlocked > 0 && (
+      ) : (
+        // The overview total counts relations of every status, so it is not a correlation count.
         <div style={mutedStyle}>
-          <Count value={rows.coverageBlocked} /> coverage blocked
+          Showing the first <Count value={preview} /> of <Count value={total} /> relations
         </div>
       )}
-      {shortfall !== null && <div style={mutedStyle}>{shortfall}</div>}
-      <Link
-        as="button"
-        type="button"
-        onClick={() => openCorrelationView()}
-        style={{ justifySelf: "start", fontSize: `${sizes.small}px`, fontWeight: 600 }}
-      >
-        Open correlation view <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
-      </Link>
+      {preview > 0 && (
+        <div style={lineStyle}>
+          <Count value={breakdown.exact} /> exact {"·"} <Count value={breakdown.candidate} />{" "}
+          candidate {"·"} <Count value={breakdown.ambiguous} /> ambiguous
+        </div>
+      )}
+      {breakdown.coverageBlocked > 0 && (
+        <div style={mutedStyle}>
+          <Count value={breakdown.coverageBlocked} /> coverage blocked
+        </div>
+      )}
     </RailCard>
+  );
+}
+
+function CorrelationRow({
+  edge,
+  sizes,
+}: {
+  edge: DiagnosisCorrelationEdge;
+  sizes: RailSizes;
+}) {
+  const { cardSecondary } = useRailTextColors();
+  const target =
+    edge.right ?? (edge.candidateIds.join(", ") || "no direct match");
+  return (
+    <div style={{ display: "grid", gap: "2px", fontSize: `${sizes.small}px` }}>
+      <span>
+        Correlation: {edge.status} ({edge.basis}) {edge.left} {"→"} {target}
+      </span>
+      {edge.evidence.length > 0 && (
+        <span style={{ color: cardSecondary }}>
+          Correlation evidence:{" "}
+          {edge.evidence
+            .map((item) => `${item.originId} ${item.field}=${item.value}`)
+            .join("; ")}
+        </span>
+      )}
+    </div>
   );
 }
 
@@ -1042,6 +1048,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   loadedCount,
   onFilterToFinding,
   onFilterToEventId,
+  recordsPending = false,
   activeEventId = null,
 }: EventDiagnosisPanelProps) {
   // The coverage rows the disclosure lists (grouped, capped at DETAIL_RENDER_CAP).
@@ -1100,9 +1107,9 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   const engineBounded = useMemo(() => (summary ? summaryIsBounded(summary) : false), [summary]);
 
   // A first build has current records. A refresh retains the previous diagnosis and its rows.
-  const staleRecords = updating && summary !== null;
+  const staleRecords = recordsPending || (updating && summary !== null);
   const recordCards = recordSummary && (
-    <>
+    <Fragment key="record-cards">
       {recordSummary.levelMix.length > 0 && (
         <LevelMixCard
           stale={staleRecords}
@@ -1118,11 +1125,11 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
           sizes={sizes}
           visuals={visuals}
           stale={staleRecords}
-          onFilter={staleRecords ? undefined : onFilterToEventId}
+          onFilter={onFilterToEventId}
           activeEventId={activeEventId}
         />
       )}
-    </>
+    </Fragment>
   );
 
   if (!summary) {
@@ -1153,11 +1160,12 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   const actionable = sortFindings(actionableFindings(summary.findings));
   const findings = capSection(actionable, summary.overview.actionableFindingCount);
   const includeOrigin = evidenceSpansSources(findings.items);
+  const correlations = summary.correlations.slice(0, DETAIL_RENDER_CAP);
   const events = capSection(
     summary.events.filter((event) => event.errorTokens.length > 0),
     summary.overview.errorTokenEventCount,
   );
-  const hasDetails = events.items.length > 0;
+  const hasDetails = correlations.length > 0 || events.items.length > 0;
 
   return (
     <section
@@ -1239,7 +1247,9 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
 
       {recordCards}
 
-      <CorrelationSummaryCard sizes={sizes} stale={updating} />
+      {(summary.overview.correlationCount > 0 || summary.correlations.length > 0) && (
+        <CorrelationSummaryCard summary={summary} sizes={sizes} stale={updating} />
+      )}
 
       {(hasDetails || events.omitted > 0) && (
         <Disclosure
@@ -1249,6 +1259,13 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
           sizes={sizes}
           stale={updating}
         >
+          {correlations.map((edge, index) => (
+            <CorrelationRow
+              key={`${edge.left}-${edge.right ?? "none"}-${index}`}
+              edge={edge}
+              sizes={sizes}
+            />
+          ))}
           {events.items.map((event, index) => (
             <EventRow key={`${event.family}-${index}`} event={event} sizes={sizes} />
           ))}

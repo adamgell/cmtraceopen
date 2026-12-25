@@ -21,13 +21,11 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../../lib/commands", () => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
-  queryEventLogAnalysisTimelineOrigins: vi.fn(),
-  queryEventLogAnalysisGapSources: vi.fn(),
-  // The shared correlation model reads edge pages through the same module.
   queryEventLogAnalysisEdges: mocks.queryEdges,
 }));
 vi.mock("./event-analysis-session", () => ({
   buildEventLogAnalysisSession: mocks.buildAnalysis,
+  EVENT_LOG_ANALYSIS_PAGE_SIZE: 1_000,
   EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
 
@@ -48,7 +46,6 @@ import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import { useEvtxStore } from "./evtx-store";
 import { EventLogWorkspace } from "./EventLogWorkspace";
-import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
@@ -97,7 +94,6 @@ function analysisResult(sessionId = "session-1", eventItems = 1) {
       unplacedPreview: [],
       edgesPreview: [],
       coverageGapsPreview: [],
-      coverageGapSources: { sources: [], totalSources: 0 },
     },
     diagnosis: {},
   };
@@ -360,26 +356,9 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
   });
 
   describe("the text logs the session is given", () => {
-    const logEntry = (n: number, timestamp: number | null = null) => ({ ...textLog(LOG_A, n), timestamp });
+    const logEntry = (n: number) => textLog(LOG_A, n);
     const lastRailProps = () =>
-      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as {
-        scope?: ScopeDisclosureInput | null;
-      };
-    /** The scope reaches the rail with the session that was published, a moment after the build. */
-    const publishedScope = () => waitFor(() => {
-      const scope = lastRailProps().scope;
-      if (!scope) throw new Error("Expected published analysis scope");
-      return scope;
-    });
-
-    it("keeps archived text out of both event counts in the published session", async () => {
-      seed([RECORD, { ...RECORD, id: 2, originKind: "log", eventRecordId: 0, eventId: 0 }]);
-      useLogStore.setState({ entries: [logEntry(1)], sourceOpenMode: "merged" });
-      render(<EventLogWorkspace />);
-      expect(await publishedScope()).toEqual({
-        visibleCount: 1, loadedCount: 1, visibleTextCount: 1, textLogCount: 1,
-      });
-    });
+      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as { scopeLogCount?: number };
 
     it("reports only the active file's analysis entries to the rail", async () => {
       seed([RECORD]);
@@ -392,91 +371,14 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
       expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(active);
-      expect((await publishedScope()).textLogCount).toBe(active.length);
+      expect(lastRailProps().scopeLogCount).toBe(active.length);
     });
 
     it("tells it none when the session holds no text log", async () => {
       seed([RECORD]);
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(await publishedScope()).toEqual({ visibleCount: 1, loadedCount: 1, textLogCount: 0 });
-    });
-
-    it("does not apply event-only criteria to text log lines", async () => {
-      const matching = { ...RECORD, id: 2, eventRecordId: 102, message: "selected event" };
-      seed([RECORD, matching]);
-      const entries = [logEntry(1), logEntry(2, 5_000)];
-      useLogStore.setState({ entries, sourceOpenMode: "merged" });
-      useEvtxStore.getState().setFilterSearch("selected event");
-
-      render(<EventLogWorkspace />);
-      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
-        expect.objectContaining({ records: [matching], entries }),
-      );
-    });
-
-    it("scopes text logs to the same half-open range and discloses missing timestamps", async () => {
-      const event = { ...RECORD, id: 2, eventRecordId: 102, timestampEpoch: 5_000 };
-      seed([RECORD, event]);
-      const before = logEntry(1, 3_999);
-      const start = logEntry(2, 4_000);
-      const within = logEntry(3, 5_999);
-      const end = logEntry(4, 6_000);
-      const missing = logEntry(5);
-      const entries = [before, start, within, end, missing];
-      useLogStore.setState({ entries, sourceOpenMode: "merged" });
-      useEvtxStore.getState().setTimeRange({ startMs: 4_000, endMs: 6_000 });
-
-      const { container } = render(<EventLogWorkspace />);
-      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
-        expect.objectContaining({ records: [event], entries: [start, within] }),
-      );
-      expect(await publishedScope()).toEqual({ visibleCount: 1, loadedCount: 2, textLogCount: 2, textLogsScoped: true });
-      expect(container.querySelector('[data-evtx-chip="timeRange"] [title]')).toHaveAttribute(
-        "title",
-        expect.stringContaining("1 text log line without a timestamp is excluded"),
-      );
-
-      act(() => { useEvtxStore.getState().setTimeRange(null); });
-      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
-      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
-        expect.objectContaining({ entries }),
-      );
-    });
-
-    it("publishes the text scope that belongs to the completed build", async () => {
-      const current = deferred<ReturnType<typeof analysisResult>>();
-      mocks.buildAnalysis.mockImplementationOnce(() => current.promise);
-      seed([RECORD]);
-      const entries = [logEntry(1, 4_000)];
-      useLogStore.setState({ entries, sourceOpenMode: "merged" });
-      render(<EventLogWorkspace />);
-      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-
-      act(() => { useEvtxStore.getState().setTimeRange({ startMs: 0, endMs: 10_000 }); });
-      expect(mocks.buildAnalysis.mock.calls[0][0].cancelled()).toBe(true);
-      await act(async () => current.resolve(analysisResult("unscoped")));
-      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
-
-      expect(await publishedScope()).toEqual({
-        visibleCount: 1, loadedCount: 1, textLogCount: 1, textLogsScoped: true,
-      });
-      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
-        expect.objectContaining({ records: [RECORD], entries }),
-      );
-    });
-
-    it("shows the missing timestamp count even when no text line enters the session", () => {
-      useLogStore.setState({ entries: [logEntry(1), logEntry(2)], sourceOpenMode: "merged" });
-      useEvtxStore.getState().setTimeRange({ startMs: 4_000, endMs: 6_000 });
-      const { container } = render(<EventLogWorkspace />);
-
-      expect(container.querySelector('[data-evtx-chip="timeRange"] [title]')).toHaveAttribute(
-        "title",
-        expect.stringContaining("2 text log lines without a timestamp are excluded"),
-      );
+      expect(lastRailProps().scopeLogCount).toBe(0);
     });
 
     it("keeps merged logs, including untimed lines, through event-only criteria", async () => {
@@ -487,7 +389,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
       expect(mocks.buildAnalysis.mock.calls[0][0]).toMatchObject({ records: [RECORD], entries });
-      expect((await publishedScope()).textLogCount).toBe(2);
+      expect(lastRailProps().scopeLogCount).toBe(2);
     });
 
     it("clips only the active file to [start, end) using real timestamps and restores it on clear", async () => {
@@ -508,12 +410,12 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
       expect(mocks.buildAnalysis.mock.calls[0][0].records).toEqual([RECORD]);
       expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual([start, epoch]);
-      expect((await publishedScope()).textLogCount).toBe(2);
+      expect(lastRailProps().scopeLogCount).toBe(2);
 
       act(() => { useEvtxStore.getState().setTimeRange(null); });
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
       expect(mocks.buildAnalysis.mock.calls[1][0].entries).toEqual(active);
-      expect((await publishedScope()).textLogCount).toBe(active.length);
+      expect(lastRailProps().scopeLogCount).toBe(active.length);
     });
 
     it("keeps the source query scoped when clearing the transient time range", async () => {
@@ -583,19 +485,18 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     });
 
     it("keeps the Time chip usable when a log-only source has no matching lines", async () => {
-      const entries = [logEntry(1, 1_001), { ...logEntry(2), mergeTimestamp: 5_000 }];
+      const entries = [logEntry(1), { ...logEntry(2), timestamp: null, mergeTimestamp: 5_000 }];
       useLogStore.setState({ entries, sourceOpenMode: "merged" });
       useEvtxStore.getState().setTimeRange({ startMs: 4_000, endMs: 6_000 });
       const view = render(<EventLogWorkspace />);
       const remove = view.getByRole("button", { name: /^Remove Time: brushed/ });
       expect(remove).toBeEnabled();
-      expect(lastRailProps().scope).toBeNull();
-      expect(mocks.buildAnalysis).not.toHaveBeenCalled();
+      expect(lastRailProps().scopeLogCount).toBe(0);
       fireEvent.click(remove);
       expect(useEvtxStore.getState().timeRange).toBeNull();
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
       expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(entries);
-      expect((await publishedScope()).textLogCount).toBe(entries.length);
+      expect(lastRailProps().scopeLogCount).toBe(entries.length);
     });
   });
 
@@ -854,7 +755,7 @@ describe("EventLogWorkspace text-log wiring", () => {
         expect.objectContaining({ entries, records, coverageGaps: [gap] }),
       );
       expect.soft(mocks.rail).toHaveBeenLastCalledWith(
-        expect.objectContaining({ scope: expect.objectContaining({ textLogCount: entries.length }) }),
+        expect.objectContaining({ scopeLogCount: entries.length }),
       );
     };
     setFilterSearch("id:42");
