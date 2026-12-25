@@ -307,6 +307,12 @@ describe("EvtxHistogram", () => {
     expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
   });
 
+  it("counts a padded legacy copy and its structured refusal as one gap", () => {
+    seed({ coverageGaps: ["  Security: access denied  "], coverageDetails: [refusal] });
+    render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
+    expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
+  });
+
   it("shows no missing-events warning for healthy Live Tail polling alone", () => {
     seed({ tailCoverageGaps: [polling] });
     render(<EvtxHistogram records={dayOfEvents()} loading={false} />);

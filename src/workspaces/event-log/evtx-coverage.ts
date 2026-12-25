@@ -448,26 +448,6 @@ export function unmatchedReadErrors(reply: {
   return [...unmatched];
 }
 
-export function coverageForDisplay(
-  legacyGaps: readonly string[],
-  structuredGaps: readonly EvtxCoverageGap[],
-  tailGaps: readonly EvtxCoverageGap[],
-) {
-  const tailDetails = tailGaps.filter(
-    (gap) => !isTailOmissionSummary(gap) && gap.kind !== "tailPollingFallback",
-  );
-  const gaps = [...new Set([
-    ...tailDetails.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-    ...structuredGaps.filter((gap) => gap.kind === "accessDenied").map(formatCoverageGap),
-    ...legacyGaps,
-    ...tailDetails.map(formatCoverageGap),
-    ...structuredGaps.map(formatCoverageGap),
-  ])];
-  const tailTotals = tailGaps.filter(isTailOmissionSummary).map(formatCoverageGap).sort();
-  const polling = [...new Set(tailGaps.filter((gap) => gap.kind === "tailPollingFallback").map(formatCoverageGap))];
-  return { gaps, tailTotals, polling, gapCount: gaps.length + tailTotals.length };
-}
-
 /** Wording for the legacy string banner summary. */
 export function summarizeCoverageGaps(gaps: readonly string[]): string {
   return gaps.length === 1 ? "1 gap in this view" : `${gaps.length} gaps in this view`;
