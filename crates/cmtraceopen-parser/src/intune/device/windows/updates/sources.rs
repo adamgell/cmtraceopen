@@ -22,7 +22,10 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::intune::evidence::{IntuneErrorCode, IntuneNamedValue};
+use crate::intune::evidence::{
+    IntuneErrorCode, IntuneNamedValue, IntuneObservationContext, IntuneRegistryProvenance,
+    IntuneSourceKind,
+};
 use crate::intune::normalized::{
     NormalizedEventLevel, NormalizedSettingOutcome, NormalizedSettingReport, NormalizedWindowsEvent,
 };
@@ -240,7 +243,7 @@ pub const UPDATE_SERVICE_URL_VALUE: &str = "UpdateServiceUrl";
 ///
 /// Documented semantics: `0` selects Windows Update, `1` (the default) selects
 /// Windows Server Update Services.
-const POLICY_DRIVEN_SOURCE_VALUES: [&str; 4] = [
+pub(super) const POLICY_DRIVEN_SOURCE_VALUES: [&str; 4] = [
     "SetPolicyDrivenUpdateSourceForQualityUpdates",
     "SetPolicyDrivenUpdateSourceForFeatureUpdates",
     "SetPolicyDrivenUpdateSourceForDriverUpdates",
@@ -552,12 +555,24 @@ pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<Polic
     })
 }
 
+pub(super) fn machine_registry(
+    context: &IntuneObservationContext,
+) -> Option<&IntuneRegistryProvenance> {
+    if context.provenance.source_kind != IntuneSourceKind::Registry {
+        return None;
+    }
+    let registry = context.provenance.registry.as_ref()?;
+    (registry.hive.eq_ignore_ascii_case("HKLM")
+        || registry.hive.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE"))
+    .then_some(registry)
+}
+
 /// Classify one registry fact into a policy observation.
 ///
 /// Only the values that decide the effective update source are modeled. Others
 /// are retained by the caller as context but make no claim.
 pub fn classify_registry_fact(fact: &UpdateRegistryFact) -> Option<PolicyObservation> {
-    let registry = fact.context.provenance.registry.as_ref()?;
+    let registry = machine_registry(&fact.context)?;
     let key = registry.key.trim_start_matches('\\');
     let value_name = registry.value_name.as_deref().unwrap_or_default();
     let value = fact.value.as_deref().unwrap_or_default();
@@ -602,26 +617,18 @@ pub fn classify_registry_fact(fact: &UpdateRegistryFact) -> Option<PolicyObserva
         Some(UpdateSource::Wsus)
     } else {
         None
-    };
-
-    let signal = if source.is_some() {
-        PolicySignal::EffectiveSource
-    } else if key.eq_ignore_ascii_case(POLICY_MANAGER_UPDATE_KEY) {
-        PolicySignal::Applied
-    } else {
-        return None;
-    };
+    }?;
 
     Some(PolicyObservation {
         context: fact.context.clone(),
-        signal,
+        signal: PolicySignal::EffectiveSource,
         setting_uri: Some(format!("{}\\{}", registry.key, value_name)),
         setting_id: Some(value_name.to_owned()),
         policy_id: None,
         value: fact.value.clone(),
         error: None,
         event_id: None,
-        source,
+        source: Some(source),
         named_data: fact.named_data.clone(),
     })
 }

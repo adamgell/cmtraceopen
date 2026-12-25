@@ -924,6 +924,60 @@ fn artifact_export_refuses_an_ambiguous_private_coverage_target() {
 }
 
 #[test]
+fn export_limits_registry_provenance_to_update_locations_and_safe_value_names() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    let mut snapshot = analyze_update_bundle(&bundle);
+    let original = snapshot.policy_chain.observations[0].context.clone();
+    let registry = original.provenance.registry.as_ref().unwrap();
+    let hive = registry.hive.as_str();
+    let key = registry.key.as_str();
+    let clean = serde_json::to_string(&redacted_export_projection(&snapshot).unwrap()).unwrap();
+    assert!(clean.contains(&serde_json::to_string(hive).unwrap()));
+    assert!(clean.contains(&serde_json::to_string(key).unwrap()));
+
+    let private = "alice@example.invalid";
+    for (candidate_hive, candidate_key, forbidden) in [
+        (private, key, private),
+        (hive, r"SOFTWARE\alice@example.invalid", private),
+        (hive, r"SOFTWARE\UnrelatedFixture", "UnrelatedFixture"),
+    ] {
+        let context = &mut snapshot.policy_chain.observations[0].context;
+        let location = context.provenance.registry.as_mut().unwrap();
+        location.hive = candidate_hive.to_owned();
+        location.key = candidate_key.to_owned();
+        let projected = redacted_export_projection(&snapshot).unwrap();
+        assert!(!serde_json::to_string(&projected)
+            .unwrap()
+            .contains(forbidden));
+    }
+
+    snapshot.policy_chain.observations[0].context = original.clone();
+    snapshot.device.context = Some(original.clone());
+    let projected = redacted_export_projection(&snapshot).unwrap();
+    assert_eq!(
+        projected
+            .device
+            .context
+            .unwrap()
+            .provenance
+            .registry
+            .as_ref(),
+        Some(registry)
+    );
+
+    for name in [private, "PRIVATE-SRV01"] {
+        let mut device = original.clone();
+        device.provenance.registry.as_mut().unwrap().value_name = Some(name.to_owned());
+        snapshot.device.context = Some(device);
+        let projected = redacted_export_projection(&snapshot).unwrap();
+        assert!(!serde_json::to_string(&projected).unwrap().contains(name));
+    }
+}
+
+#[test]
 fn the_export_is_a_pure_function_of_the_snapshot() {
     for scenario in SCENARIOS {
         let (snapshot, _, _) = analyze(scenario);
@@ -1393,6 +1447,99 @@ fn conflicting_scans_without_a_latest_service_cannot_prove_a_mismatch() {
             assert_eq!(source.matches_expectation, Some(true));
             assert_eq!(resolved.linkage.state, ChainLinkState::SourceDisagreement);
         }
+    }
+}
+
+#[test]
+fn update_policy_requires_machine_registry_provenance() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    for (hive, kind) in [
+        ("HKCU", IntuneSourceKind::Registry),
+        ("HKEY_CURRENT_USER", IntuneSourceKind::Registry),
+        ("", IntuneSourceKind::Registry),
+        ("HKLM_BACKUP", IntuneSourceKind::Registry),
+        ("HKEY_LOCAL_MACHINE_OTHER", IntuneSourceKind::Registry),
+        ("HKLM", IntuneSourceKind::EventLog),
+    ] {
+        let provenance = &mut bundle.registry_facts[0].context.provenance;
+        provenance.registry.as_mut().unwrap().hive = hive.into();
+        provenance.source_kind = kind;
+        let policy = analyze_update_bundle(&bundle).policy_chain;
+        assert!(policy.observations.is_empty(), "hive={hive}");
+        assert!(policy.conflicts.is_empty());
+        assert_eq!(policy.effective_source.configured, None);
+    }
+}
+
+#[test]
+fn opposing_user_policy_cannot_override_or_conflict_with_machine_policy() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    let mut shadow = bundle.registry_facts[0].clone();
+    shadow.context.evidence_ref.evidence_id = "user-selector".into();
+    shadow.context.provenance.registry.as_mut().unwrap().hive = "HKCU".into();
+    shadow.value = Some("1".into());
+    bundle.registry_facts.push(shadow);
+    for hive in ["hKlM", "Hkey_Local_Machine"] {
+        let provenance = &mut bundle.registry_facts[0].context.provenance;
+        provenance.registry.as_mut().unwrap().hive = hive.into();
+        for _ in 0..2 {
+            let policy = analyze_update_bundle(&bundle).policy_chain;
+            assert_eq!(policy.observations.len(), 1);
+            assert!(policy.conflicts.is_empty());
+            assert_eq!(
+                policy.effective_source.configured,
+                Some(UpdateSource::WindowsUpdateForBusiness)
+            );
+            bundle.registry_facts.reverse();
+        }
+    }
+}
+
+#[test]
+fn policy_manager_requires_a_recognized_setting_with_a_usable_value() {
+    use cmtraceopen_parser::intune::device::windows::updates::POLICY_MANAGER_UPDATE_KEY;
+
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    let registry = bundle.registry_facts[0]
+        .context
+        .provenance
+        .registry
+        .as_mut()
+        .unwrap();
+    registry.key = POLICY_MANAGER_UPDATE_KEY.into();
+    let selector = registry.value_name.clone().unwrap();
+    for (name, value) in [
+        (Some("PRIVATE-SRV01"), Some("0")),
+        (None, Some("0")),
+        (Some(selector.as_str()), None),
+        (Some(selector.as_str()), Some("malformed")),
+    ] {
+        let fact = &mut bundle.registry_facts[0];
+        fact.context
+            .provenance
+            .registry
+            .as_mut()
+            .unwrap()
+            .value_name = name.map(str::to_owned);
+        fact.value = value.map(str::to_owned);
+        let snapshot = analyze_update_bundle(&bundle);
+        assert!(
+            snapshot.policy_chain.observations.is_empty(),
+            "{name:?}={value:?}"
+        );
+        assert_eq!(snapshot.policy_chain.state, PolicyChainState::NotObserved);
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("PRIVATE-SRV01"));
     }
 }
 

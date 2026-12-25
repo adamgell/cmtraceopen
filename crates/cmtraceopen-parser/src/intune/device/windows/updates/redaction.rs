@@ -135,8 +135,35 @@ fn plain_reference(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn public_policy_location(value: &str) -> bool {
+fn known_update_value(name: &str) -> bool {
+    use super::sources::{
+        POLICY_DRIVEN_SOURCE_VALUES, UPDATE_SERVICE_URL_VALUE, USE_WU_SERVER_VALUE,
+        WSUS_SERVER_VALUE,
+    };
+
+    POLICY_DRIVEN_SOURCE_VALUES
+        .into_iter()
+        .chain([
+            WSUS_SERVER_VALUE,
+            USE_WU_SERVER_VALUE,
+            UPDATE_SERVICE_URL_VALUE,
+        ])
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+fn update_policy_key(key: &str) -> bool {
     use super::sources::{POLICY_MANAGER_UPDATE_KEY, WSUS_AU_POLICY_KEY, WSUS_POLICY_KEY};
+
+    [
+        POLICY_MANAGER_UPDATE_KEY,
+        WSUS_POLICY_KEY,
+        WSUS_AU_POLICY_KEY,
+    ]
+    .iter()
+    .any(|known| key.trim_start_matches('\\').eq_ignore_ascii_case(known))
+}
+
+fn public_policy_location(value: &str) -> bool {
     if plain_reference(value) {
         return true;
     }
@@ -150,16 +177,9 @@ fn public_policy_location(value: &str) -> bool {
             .iter()
             .any(|known| area.eq_ignore_ascii_case(known));
     }
-    value.rsplit_once('\\').is_some_and(|(key, name)| {
-        plain_reference(name)
-            && [
-                POLICY_MANAGER_UPDATE_KEY,
-                WSUS_POLICY_KEY,
-                WSUS_AU_POLICY_KEY,
-            ]
-            .iter()
-            .any(|known| key.trim_start_matches('\\').eq_ignore_ascii_case(known))
-    })
+    value
+        .rsplit_once('\\')
+        .is_some_and(|(key, name)| known_update_value(name) && update_policy_key(key))
 }
 
 fn project_policy_locations(
@@ -190,15 +210,6 @@ fn project_policy_locations(
                     Some(index) => conflicts[*index].node.clone(),
                     None => REDACTED.to_owned(),
                 };
-            }
-        }
-        if let Some(registry) = &mut observation.context.provenance.registry {
-            if registry
-                .value_name
-                .as_deref()
-                .is_some_and(|name| !plain_reference(name))
-            {
-                mask_present(&mut registry.value_name);
             }
         }
     }
@@ -439,10 +450,18 @@ fn redact_device(device: &UpdateDeviceFacts) -> UpdateDeviceFacts {
 /// source at all.
 fn redact_context(context: &mut IntuneObservationContext) {
     context.provenance.file_path = None;
-    if let Some(registry) = context.provenance.registry.as_mut() {
-        // Hive, key, and value name are policy locations, not user data. Nothing
-        // to remove; the *value* never lives on the provenance.
-        let _ = registry;
+    if super::sources::machine_registry(context)
+        .is_none_or(|registry| !update_policy_key(&registry.key))
+    {
+        context.provenance.registry = None;
+    } else if let Some(registry) = context.provenance.registry.as_mut() {
+        if registry
+            .value_name
+            .as_deref()
+            .is_some_and(|name| !known_update_value(name))
+        {
+            mask_present(&mut registry.value_name);
+        }
     }
 }
 
