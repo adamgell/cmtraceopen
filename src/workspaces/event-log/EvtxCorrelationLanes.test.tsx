@@ -216,6 +216,40 @@ describe("the lanes and markers", () => {
     expect(glyph.style.height).toBe("14px");
   });
 
+  it.each([0, 400])("separates targets %i ms apart on a 400 px track without shifting time", (delta) => {
+    // The 10 s window puts the centres either together or 16 px apart.
+    const items = [eventItem(1, T0), eventItem(2, T0 + delta)];
+    const chain = chainOf(fixtureEdges("exactPair"), items);
+    const plot = buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW });
+    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(400);
+    try {
+      draw(plot);
+    } finally {
+      measured.mockRestore();
+    }
+
+    expect(document.querySelectorAll("[data-lane-label]")).toHaveLength(1);
+    const line = requireFixture(document.querySelector("line[data-connector]"));
+    const edge = requireFixture(plot.connectors[0]);
+    const tops = [edge.left, edge.right].map((id, index) => {
+      const button = requireFixture(document.querySelector<HTMLElement>(`button[data-marker="${id}"]`));
+      const marker = requireFixture(plot.members.find((entry) => entry.id === id));
+      const x = delta === 0 ? "50%" : id === rid(1) ? "48%" : "52%";
+      expect(button.style.left).toBe(`calc(${x} - 12px)`);
+      const top = parseFloat(button.style.top);
+      expect(line.getAttribute(`x${index + 1}`)).toBe(x);
+      expect(line.getAttribute(`y${index + 1}`)).toBe(String(top + 12));
+      const label = screen.getByText(marker.entry, { selector: "[data-marker-label]" });
+      expect(parseFloat(label.style.width)).toBeGreaterThan(0);
+      expect(parseFloat(label.style.top)).toBe(top + 24);
+      const gutter = x === "52%" ? label.style.paddingInlineEnd : label.style.paddingInlineStart;
+      expect(["8px", "12px"]).toContain(gutter);
+      expect(label.style.boxSizing).toBe("border-box");
+      return top;
+    });
+    expect(Math.abs(requireFixture(tops[1]) - requireFixture(tops[0]))).toBeGreaterThanOrEqual(24 + SIZES.label + 2);
+  });
+
   it("draws an event as a circle and a log line as a 3 px rounded square", () => {
     const items = [eventItem(1, T0), logItem("C:\\Logs\\A.log", 1, T0 + 1_000)];
     const plot = buildChainPlot({
@@ -507,6 +541,11 @@ describe("keyboard", () => {
   };
   const buttons = () => Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-marker]"));
 
+  it("reports a displayed marker missing from keyboard order", () => {
+    const plot = exactPlot();
+    expect(() => draw({ ...plot, members: plot.members.slice(1) })).toThrow(/marker.*keyboard order/i);
+  });
+
   it("is one tab stop: the first marker, then whichever has focus", () => {
     draw(three());
     expect(buttons().map((b) => b.tabIndex)).toEqual([0, -1, -1]);
@@ -651,6 +690,30 @@ describe("the dock variant (spec 8.12, #842)", () => {
     cleanup();
     drawDock({ sizes: correlationSizes(20) });
     expect((document.querySelector("[data-lane]") as HTMLElement).style.height).toBe("24px");
+  });
+
+  it.each([[400, 24], [800, 0]])("uses only the required 24 px dock rows at %i px", (width, extra) => {
+    const plot = dockPlot();
+    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+    try {
+      draw(plot, { variant: "dock" });
+    } finally {
+      measured.mockRestore();
+    }
+
+    const edge = requireFixture(plot.connectors[0]);
+    const line = requireFixture(document.querySelector("line[data-connector]"));
+    const tops = [edge.left, edge.right].map((id, index) => {
+      const button = requireFixture(document.querySelector<HTMLElement>(`button[data-marker="${id}"]`));
+      const lane = requireFixture(button.closest<HTMLElement>("[data-lane]"));
+      const top = parseFloat(button.style.top);
+      expect(line.getAttribute(`y${index + 1}`)).toBe(String(parseFloat(lane.style.top) + top + 12));
+      return top;
+    });
+    expect(tops.sort((a, b) => a - b)).toEqual([0, extra]);
+    expect(line.closest("svg")?.getAttribute("height")).toBe(String(120 + extra));
+    expect(screen.getByText("System", { selector: "[data-lane-label]" }).style.height).toBe(`${24 + extra}px`);
+    expect(document.querySelectorAll("[data-marker-label]")).toHaveLength(0);
   });
 
   it("has no height cap and does not scroll, where the view caps the figure at 240 px", () => {

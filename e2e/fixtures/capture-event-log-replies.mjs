@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * Regenerates full, brushed, resized and finding-scoped Event Logs engine inputs and replies.
+ * Regenerates Event Logs inputs and replies for the full dataset, brush, both resizes,
+ * finding and Enrollment triage.
  *
  * Why this exists
  * ---------------

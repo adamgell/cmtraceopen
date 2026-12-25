@@ -4507,6 +4507,7 @@ mod screenshot_replies {
             "-resize-end",
             "-finding",
             "-brush-text",
+            "-triage",
         ] {
             assert_engine_replies(
                 &format!("event-log-engine{scope}-input.json"),
