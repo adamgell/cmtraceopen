@@ -154,8 +154,14 @@ function RegionPlaceholder({ title, loading }: { title: string; loading?: boolea
 function useDockMeasure(
   slot: HTMLElement | null,
   main: HTMLElement | null,
-): { renderedHeight: number | null; mainHeight: number | null } {
-  const [measure, setMeasure] = useState<{ renderedHeight: number | null; mainHeight: number | null }>({
+  tableBody: HTMLElement | null,
+) {
+  const [measure, setMeasure] = useState<{
+    renderedHeight: number | null;
+    mainHeight: number | null;
+    scrollbarHeight: number;
+  }>({
+    scrollbarHeight: 0,
     renderedHeight: null,
     mainHeight: null,
   });
@@ -167,9 +173,13 @@ function useDockMeasure(
       const next = {
         renderedHeight: rendered > 0 ? rendered : null,
         mainHeight: mainHeight > 0 ? mainHeight : null,
+        // The borderless row group loses scrollable height to classic horizontal scrollbars.
+        scrollbarHeight: tableBody ? Math.max(0, tableBody.offsetHeight - tableBody.clientHeight) : 0,
       };
       setMeasure((previous) =>
-        previous.renderedHeight === next.renderedHeight && previous.mainHeight === next.mainHeight
+        previous.renderedHeight === next.renderedHeight &&
+        previous.mainHeight === next.mainHeight &&
+        previous.scrollbarHeight === next.scrollbarHeight
           ? previous
           : next,
       );
@@ -179,8 +189,9 @@ function useDockMeasure(
     const observer = new ResizeObserver(read);
     observer.observe(slot);
     observer.observe(main);
+    if (tableBody) observer.observe(tableBody);
     return () => observer.disconnect();
-  }, [slot, main]);
+  }, [slot, main, tableBody]);
   return measure;
 }
 
@@ -560,18 +571,19 @@ export function EventLogWorkspace() {
   // The floors of the main column (evtx-main-column-layout.ts): the Table grid keeps five rows, the
   // dock gives way down to its header and one lane, and the column scrolls when they do not fit.
   const logListFontSize = useUiStore((s) => s.logListFontSize);
-  const tableGridFloor = tableGridFloorPx(logListFontSize);
+  const [dockSlot, setDockSlot] = useState<HTMLElement | null>(null);
+  const [mainColumn, setMainColumn] = useState<HTMLElement | null>(null);
+  const [tableBody, setTableBody] = useState<HTMLDivElement | null>(null);
+  const dockMeasure = useDockMeasure(dockSlot, mainColumn, activeView === "table" ? tableBody : null);
+  const scrollbarHeight = activeView === "table" ? dockMeasure.scrollbarHeight : 0;
+  const tableGridFloor = tableGridFloorPx(logListFontSize) + scrollbarHeight;
   const dockMin = DOCK_MIN_HEIGHT_PX;
   const viewMin = viewMinHeightPx({
     view: activeView,
     windowHeight: viewportHeight,
     logListFontSize,
-  });
-  // The dock's resize handle speaks for the dock as rendered: its measured height, and what the
-  // column leaves it after the active view's floor, never above the store's maximum.
-  const [dockSlot, setDockSlot] = useState<HTMLElement | null>(null);
-  const [mainColumn, setMainColumn] = useState<HTMLElement | null>(null);
-  const dockMeasure = useDockMeasure(dockSlot, mainColumn);
+  }) + scrollbarHeight;
+  // The handle describes the height left for the dock after the active view's floor.
   const dockHandle = dockHandleBounds({
     renderedHeight: dockMeasure.renderedHeight ?? effectiveDockHeight,
     availableHeight: dockMeasure.mainHeight === null ? Number.POSITIVE_INFINITY : dockMeasure.mainHeight - viewMin,
@@ -833,7 +845,7 @@ export function EventLogWorkspace() {
         />
       </div>
       <div style={{ flex: 1, minHeight: `${tableGridFloor}px`, overflow: "hidden" }}>
-        <EvtxTimeline nowEpoch={nowEpoch} />
+        <EvtxTimeline nowEpoch={nowEpoch} bodyRef={setTableBody} />
       </div>
     </>
   );

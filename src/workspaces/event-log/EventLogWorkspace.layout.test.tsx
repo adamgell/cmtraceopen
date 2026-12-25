@@ -25,7 +25,9 @@ vi.mock("./ChannelPicker", () => ({
 vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({
-  EvtxTimeline: () => <div data-testid="records-table">records</div>,
+  EvtxTimeline: ({ bodyRef }: { bodyRef?: React.Ref<HTMLDivElement> }) => (
+    <div data-testid="records-table" ref={bodyRef}>records</div>
+  ),
 }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
@@ -377,6 +379,38 @@ describe("EventLogWorkspace three-column shell", () => {
       return screen.getByRole("separator", { name: "Resize correlation dock" });
     };
     const chosen = () => useEvtxLayoutStore.getState().dockHeight;
+
+    it("reserves classic scrollbar space below five whole records and releases it on resize", () => {
+      stubLayout(117, 600);
+      const callbacks = new Set<ResizeObserverCallback>();
+      vi.stubGlobal("ResizeObserver", class {
+        constructor(private callback: ResizeObserverCallback) {}
+        observe(element: HTMLElement) {
+          if (element.dataset.testid === "records-table") callbacks.add(this.callback);
+        }
+        unobserve() {}
+        disconnect() { callbacks.delete(this.callback); }
+      });
+      try {
+        const handle = open();
+        const body = screen.getByTestId("records-table");
+        const grid = body.parentElement!;
+        Object.defineProperty(body, "offsetHeight", { configurable: true, value: 115 });
+        const resize = (height: number) => {
+          Object.defineProperty(body, "clientHeight", { configurable: true, value: height });
+          act(() => callbacks.forEach((callback) => callback([], {} as ResizeObserver)));
+        };
+        resize(100);
+        expect(grid).toHaveStyle({ minHeight: "156px" });
+        expect(screen.getByRole("tabpanel", { name: "Table" })).toHaveStyle({ minHeight: "476px" });
+        expect(handle).toHaveAttribute("aria-valuemax", "124");
+        resize(115);
+        expect(grid).toHaveStyle({ minHeight: "141px" });
+        expect(handle).toHaveAttribute("aria-valuemax", "139");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
 
     it("reports the rendered height and the range the column leaves, not the chosen height", () => {
       // The Table's floor at 900 px is 320 + 141 = 461, so a 600 px column leaves the dock 139.
