@@ -289,6 +289,8 @@ function projectRecordForAnalysis(record: EvtxRecord): EvtxRecord {
       true,
     ),
     eventId: record.eventId,
+    ...(record.providerMissing ? { providerMissing: true } : {}),
+    ...(record.eventIdMissing ? { eventIdMissing: true } : {}),
     level: record.level,
     computer: boundUtf8WithDigest(
       record.computer,

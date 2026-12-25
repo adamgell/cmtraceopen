@@ -55,6 +55,22 @@ function record(id: number, overrides: Partial<EvtxRecord> = {}): EvtxRecord {
 }
 
 describe("summarizeRecords", () => {
+  it("keeps a missing Event ID in totals but out of zero counts and evidence", () => {
+    const zero = record(1, { eventId: 0 });
+    const missing = record(2, { eventId: 0, eventIdMissing: true, level: "Warning", eventRecordId: 1001 });
+    const rows = [missing, zero];
+    const summary = summarizeRecords(rows);
+    expect(summary.total).toBe(2);
+    expect(summary.levelMix).toEqual([{ level: "Warning", count: 1 }, { level: "Information", count: 1 }]);
+    expect.soft(summary.topEventIds).toEqual([{ eventId: 0, count: 1 }]);
+    expect.soft(buildSameIdSeries(rows, zero, 2)).toEqual({ occurrences: 1, bins: [1, 0], firstEpoch: 1000 });
+    expect.soft(buildSameIdSeries(rows, missing, 2)).toEqual({ occurrences: 0, bins: [], firstEpoch: null });
+    const ref = evidence({ eventId: 0 });
+    expect(evidenceMatchesRecord(ref.value, zero)).toBe(true);
+    expect.soft(evidenceMatchesRecord(ref.value, missing)).toBe(false);
+    expect(scopeForFinding(findingWith(ref), buildEvidenceIndex(rows), false).records).toEqual([zero]);
+  });
+
   it("counts levels most severe first and ranks IDs by count then ID", () => {
     const summary = summarizeRecords([
       record(1, { level: "Warning", eventId: 7 }),
