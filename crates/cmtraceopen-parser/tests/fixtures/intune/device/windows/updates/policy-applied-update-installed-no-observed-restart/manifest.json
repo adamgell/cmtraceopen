@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "policy-applied-update-installed-no-observed-restart",
   "workload": "device/windows/updates",
   "description": "A policy was applied and the update installed. The corpus holds no record of a completed restart, so this scenario pins the installation and the absence of a pending-restart record -- not a restart.",

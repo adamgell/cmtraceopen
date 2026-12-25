@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "maintenance-deadline-deferral",
   "workload": "device/windows/updates",
   "description": "The update downloaded and is held by an active-hours or deadline policy. A held update is working as configured, not failing.",

@@ -164,7 +164,9 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         bundle,
         update_observations,
         excluded_install_failures,
-        input_coverage.extraction_profile_unsupported || client_record_gap,
+        input_coverage.extraction_profile.is_none()
+            || input_coverage.extraction_profile_unsupported
+            || client_record_gap,
     );
     let linkage = link_chains(&policy_chain);
 
@@ -1301,7 +1303,7 @@ fn reboot_pending_flag(
     if transactions.is_empty() && !signals.client_evidence_present {
         return None;
     }
-    // An unsupported profile or excluded client record can hide a restart.
+    // A missing or unsupported profile or an excluded client record can hide a restart.
     if client_input_incomplete
         || client_capture_is_incomplete(coverage)
         || transactions.iter().any(|transaction| {

@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "effective-wsus-source-when-wufb-expected",
   "workload": "device/windows/updates",
   "description": "The device was expected on Windows Update for Business but both policy and the update client agree it is pointed at a WSUS server.",

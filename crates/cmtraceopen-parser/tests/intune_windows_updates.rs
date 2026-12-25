@@ -92,6 +92,7 @@ fn scenario_root(scenario: &str) -> PathBuf {
 fn build_bundle(scenario: &str, manifest: &Value) -> UpdateEvidenceBundle {
     let root = scenario_root(scenario);
     let mut bundle = UpdateEvidenceBundle {
+        extraction_profile: manifest["extractionProfile"].as_str().map(str::to_owned),
         generated_at_utc: manifest["generatedAtUtc"]
             .as_str()
             .unwrap_or_default()
@@ -1087,6 +1088,17 @@ fn unsupported_extraction_preserves_installation_but_cannot_prove_restart_absenc
     let mut bundle = build_bundle(scenario, &manifest);
     let baseline = analyze_update_bundle(&bundle);
     assert_eq!(baseline.update_chain.reboot_pending, Some(false));
+    bundle.extraction_profile = None;
+    let undeclared = analyze_update_bundle(&bundle);
+    assert_eq!(undeclared.input_coverage.extraction_profile, None);
+    assert!(!undeclared.input_coverage.extraction_profile_unsupported);
+    assert_eq!(undeclared.update_chain.state, UpdateChainState::Installed);
+    assert_eq!(
+        undeclared.update_chain.transactions[0].evidence,
+        baseline.update_chain.transactions[0].evidence
+    );
+    assert_eq!(undeclared.update_chain.reboot_pending, None);
+
     let pending = [UPDATES_EXTRACTION_PROFILE, "", "  ", "future-profile-v99"].map(|profile| {
         bundle.extraction_profile = Some(profile.to_owned());
         let snapshot = analyze_update_bundle(&bundle);
@@ -1137,6 +1149,15 @@ fn excluded_client_restart_records_prevent_a_negative_restart_claim() {
     let bundle = build_bundle(scenario, &manifest);
     assert_eq!(
         analyze_update_bundle(&bundle).update_chain.reboot_pending,
+        Some(true)
+    );
+
+    let mut undeclared = bundle.clone();
+    undeclared.extraction_profile = None;
+    assert_eq!(
+        analyze_update_bundle(&undeclared)
+            .update_chain
+            .reboot_pending,
         Some(true)
     );
 

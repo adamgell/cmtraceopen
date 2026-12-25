@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "rotation-multiline-supplemental-log",
   "workload": "device/windows/updates",
   "description": "Supplemental evidence arrives across a rotation boundary and includes a wrapped multi-line record. Every corroborating line keeps its own citation.",

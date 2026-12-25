@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "local-success-stale-service-report",
   "workload": "device/windows/updates",
   "description": "The device installed the update; the Intune update report still says pending. The local record is the more recent of the two.",

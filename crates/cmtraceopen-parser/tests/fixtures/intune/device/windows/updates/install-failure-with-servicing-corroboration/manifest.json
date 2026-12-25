@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "install-failure-with-servicing-corroboration",
   "workload": "device/windows/updates",
   "description": "An install failure reported by the update client, corroborated by CBS and DISM lines that name the same KB. The servicing logs corroborate; they do not establish the state.",
