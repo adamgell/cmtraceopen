@@ -910,7 +910,60 @@ describe("Filter table to chain (acceptance 6 to 8)", () => {
   });
 });
 
+function expandedPairData() {
+  return pairData({
+    builtFor: "session:2",
+    scope: { visibleCount: 3, loadedCount: 9, textLogCount: 0 },
+    edges: [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryPair", 1)],
+    items: [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok"), eventItem(3, T0 + 9_000)],
+  });
+}
+
+it("names only the identifiers evidenced at each marker in a mixed chain", () => {
+  show(expandedPairData());
+  const label = (n: number) => requireFixture(document.querySelector(`[data-marker="${rid(n)}"]`)).getAttribute("aria-label");
+  expect([label(1), label(3)]).toEqual([
+    expect.stringMatching(/linked by ActivityId \(exact\)$/),
+    expect.stringMatching(/linked by secondary identifier \(candidate\)$/),
+  ]);
+  expect(label(2)).toContain("ActivityId");
+  expect(label(2)).toContain("secondary identifier");
+  expect(label(2)).toContain("(exact and candidate)");
+});
+
 describe("Copy as text", () => {
+  it.each([
+    { timing: "settled", outcome: "success" },
+    { timing: "settled", outcome: "failure" },
+    { timing: "late", outcome: "success" },
+    { timing: "late", outcome: "failure" },
+  ])("discards a $timing clipboard $outcome when new evidence retains the chain ID", async ({ timing, outcome }) => {
+    const copy = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(copy.promise);
+    const { update } = show(pairData());
+    const selected = useEvtxCorrelationStore.getState().selectedChainId;
+    expect(selected).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const settle = async () => {
+      await act(async () => {
+        if (outcome === "success") copy.resolve(undefined);
+        else copy.reject(new Error("clipboard denied"));
+        await copy.promise.catch(() => undefined);
+      });
+    };
+    if (timing === "settled") {
+      await settle();
+      if (outcome === "success") expect(status()).toHaveTextContent("Copied the chain as text.");
+      else expect(alertText()).toHaveTextContent("Copy failed: clipboard denied");
+    }
+    update(expandedPairData());
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected);
+    expect(document.querySelectorAll("[data-sequence-entry]")).toHaveLength(3);
+    if (timing === "late") await settle();
+    expect(status()).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("correlation-action-alert")).toBeNull();
+  });
   it.each([
     {
       scenario: "mixed candidate chain",
