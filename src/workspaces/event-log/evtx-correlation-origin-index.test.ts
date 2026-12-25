@@ -1197,6 +1197,53 @@ describe("linkCountsByRecord", () => {
     }
   });
 
+  it("keeps distinct provider candidates ambiguous when only one is loaded", () => {
+    const a = fixturePair(1);
+    const first = record(2, { eventId: 0, timestampEpoch: null });
+    const second = { ...first, id: 3, provider: "Other" };
+    const partners = linkPartnerCounts([{ left: rid(1), right: rid(2) }]);
+    for (const candidates of [[first, second], [second, first]]) {
+      const origins = originLookup(
+        [a.item],
+        candidates.map((row) => ({
+          origin: originOf(row, { stableId: rid(2) }),
+          message: row.message,
+          reason: "missingTimestamp" as const,
+        })),
+      );
+      for (const row of [first, second]) {
+        const loaded = [a.source, row];
+        const result = linkCountsByRecord(partners, origins, indexOf(loaded), complete(loaded));
+        expect(result.ambiguousOrigins).toBe(1);
+        expect(recordLinkStatus(result, row)).toEqual({ kind: "unknown" });
+        expect(result.counts.get(a.source)).toBe(1);
+      }
+    }
+  });
+
+  it("counts a repeated identical unplaced origin once", () => {
+    const a = fixturePair(1);
+    const row = record(2, { eventId: 0, timestampEpoch: null });
+    const loaded = [a.source, row];
+    const origins = originLookup(
+      [a.item],
+      [row, row].map((candidate) => ({
+        origin: originOf(candidate, { stableId: rid(2) }),
+        message: candidate.message,
+        reason: "missingTimestamp" as const,
+      })),
+    );
+    const result = linkCountsByRecord(
+      linkPartnerCounts([{ left: rid(1), right: rid(2) }]),
+      origins,
+      indexOf(loaded),
+      complete(loaded),
+    );
+    expect(result.ambiguousOrigins).toBe(0);
+    expect(result.counts.get(row)).toBe(1);
+    expect(result.counts.get(a.source)).toBe(1);
+  });
+
   it("resolves an untimed origin through the unplaced list", () => {
     const a = fixturePair(1);
     const untimed = fixturePair(2);
