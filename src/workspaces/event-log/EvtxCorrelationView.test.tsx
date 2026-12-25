@@ -1052,6 +1052,30 @@ describe("selecting an entry's record from the plot", () => {
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
   });
 
+  it("retains both candidate origins and excludes an ambiguous stable ID from itemsById", () => {
+    const item = eventItem(1, T0);
+    if (item.origin.kind !== "event") throw new Error("Expected event fixture");
+    const other = { ...item, origin: { ...item.origin, provider: `${item.origin.provider}-other` } };
+    const data = pairData({ items: [item, other, eventItem(2, T0 + 6000)] });
+
+    expect(data.origins?.get(rid(1))).toHaveLength(2);
+    expect(data.itemsById.has(rid(1))).toBe(false);
+  });
+
+  it("resolves identical duplicates like a single event", () => {
+    const item = eventItem(1, T0);
+    const data = pairData({ items: [item, eventItem(1, T0), eventItem(2, T0 + 6000)] });
+
+    expect(data.origins?.get(rid(1))).toEqual(pairData({}).origins?.get(rid(1)));
+    expect(data.itemsById.get(rid(1))).toEqual(item);
+  });
+
+  it("reports unknown origins when the unplaced list is incomplete", () => {
+    const data = pairData({ unplaced: { unplacedListComplete: false } });
+
+    expect(data.origins).toBeNull();
+  });
+
   it.each(["conflicting", "unknown", "missing"])("does not select a preferred marker with %s origins", (state) => {
     seedStore([recordFor(1)]);
     useEvtxLayoutStore.setState({ railTab: "insights" });

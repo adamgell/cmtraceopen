@@ -254,6 +254,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
   it.each([
     ["complete", 8], ["veto", 6], ["wrong revision", 0], ["superseded", 0],
     ["endpoint conflict", 6],
+    ["hidden arrival", 8],
   ] as const)("marks Linked after all grouped pages settle (%s)", async (mode, expected) => {
     vi.useFakeTimers();
     onTestFinished(stubGroupedViewport(500));
@@ -293,6 +294,9 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     };
     const edges = Array.from({ length: 101 }, (_, i) => pair(i));
     if (mode === "veto") edges.push(pair(99, true));
+    if (mode === "hidden arrival") {
+      useEvtxStore.setState({ filterLevels: new Set(["Information"]) });
+    }
     const result = analysisResult("paged", records.length);
     const status = { ...result.status, totalEdges: edges.length };
     const page = { ...result.initialPage, ...status };
@@ -316,6 +320,21 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(150); });
     expect(screen.getAllByTestId("evtx-grouped-item-message")).toHaveLength(8);
     expect(screen.queryByText("Linked")).toBeNull();
+    if (mode === "hidden arrival") {
+      const calls = mocks.queryEdges.mock.calls.length;
+      expect(calls).toBeGreaterThan(0);
+      const hidden = { ...RECORD, sourceLabel: "Live", channel: "System", level: "Verbose" as const };
+      await act(async () => {
+        useEvtxStore.setState({
+          records: [
+            ...useEvtxStore.getState().records,
+            { ...hidden, id: 100_001, eventRecordId: 100_001 },
+            { ...hidden, id: 100_002, eventRecordId: 100_002 },
+          ],
+        });
+      });
+      expect(mocks.queryEdges).toHaveBeenCalledTimes(calls);
+    }
     if (mode === "superseded") {
       act(() => { useEvtxStore.setState({ records: records.map(r => ({ ...r, computer: "TEST-PC" })) }); });
     }
