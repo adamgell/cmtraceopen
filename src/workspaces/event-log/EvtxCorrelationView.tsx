@@ -448,6 +448,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     [selectChain],
   );
 
+  const gapNotice = coverageGapNotice(gaps) ?? (
+    model?.chains.length === 0 && gaps.originIds.size > 0
+      ? "Coverage gaps mean some entries may not have been correlated."
+      : null
+  );
   const announcement = useMemo(() => {
     if (model === null) {
       // Without a model the one polite status says where things stand; a failure is an alert.
@@ -459,10 +464,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       model.edgeInputComplete ? null : "Correlation edges are partial",
       selectionLost ? "The selected chain is no longer present, showing another" : null,
       data.updating ? "Updating" : null,
+      model.chains.length === 0 ? gapNotice : null,
     ]
       .filter((part): part is string => part !== null)
       .join(". ");
-  }, [model, selectionLost, data.updating, data.error, data.stage]);
+  }, [model, selectionLost, data.updating, data.error, data.stage, gapNotice]);
   const spoken = useThrottledValue(announcement, CORRELATION_ANNOUNCE_MS);
 
   const optionId = (index: number) => `${uid}-chain-${index}`;
@@ -661,11 +667,6 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   const reading = data.nextScan?.state === "running" || data.stage === "scanning";
   const progress = data.nextScan?.progress ?? scan.progress;
-  const gapNotice = coverageGapNotice(gaps) ?? (
-    model.chains.length === 0 && gaps.originIds.size > 0
-      ? "Coverage gaps mean some entries may not have been correlated."
-      : null
-  );
   const notices = [
     edgeInputNotice({ edgeInputComplete: model.edgeInputComplete, unloadedEdgeCount: model.unloadedEdgeCount }),
     edgeErrorNotice(edges.error),
