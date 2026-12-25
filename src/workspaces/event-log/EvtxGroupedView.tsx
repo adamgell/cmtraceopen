@@ -938,19 +938,24 @@ export function EvtxGroupedTable({
  * that started the wait. Changes during the wait do not restart it, so a live tail that never goes
  * quiet still updates the view every `ms` instead of starving it.
  */
-function useSettledValue<T>(value: T, ms: number): T {
-  const [settled, setSettled] = useState(value);
+function useSettledValue<T>(value: T, ms: number, generation: number | null): T {
+  const [settled, setSettled] = useState({ value, generation });
   const latest = useRef(value);
   useEffect(() => {
     latest.current = value;
   });
-  const pending = !Object.is(settled, value);
+  const pending = !Object.is(settled.value, value);
   useEffect(() => {
     if (!pending) return undefined;
-    const timer = setTimeout(() => setSettled(latest.current), ms);
+    const timer = setTimeout(() => setSettled({ value: latest.current, generation }), ms);
     return () => clearTimeout(timer);
-  }, [pending, settled, ms]);
-  return settled;
+  }, [pending, settled, ms, generation]);
+  // A new load can reuse the same path and row IDs. Never offer actions on the old rows.
+  if (settled.generation !== generation) {
+    setSettled({ value, generation });
+    return value;
+  }
+  return settled.value;
 }
 
 export interface EvtxGroupedViewProps {
@@ -1045,7 +1050,8 @@ export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds }: EvtxGrou
       channelReadThrough,
     ],
   );
-  const settled = useSettledValue(input, GROUPED_DEBOUNCE_MS);
+  const loadGeneration = useEvtxStore((s) => s.loadGeneration);
+  const settled = useSettledValue(input, GROUPED_DEBOUNCE_MS, isLoading ? null : loadGeneration);
   const result = useMemo(() => buildGroupSummaries(settled), [settled]);
   const showAll = useCallback(
     (eventId: number) => {

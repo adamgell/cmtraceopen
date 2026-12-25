@@ -774,7 +774,14 @@ export function EventLogWorkspace() {
     table: { keepAlive: true, render: renderTableView },
     grouped: {
       keepAlive: false,
-      render: () => <EvtxGroupedView records={visibleRecords} nowEpoch={nowEpoch} linkedRecordIds={linkedRecordIds} />,
+      render: () => (
+        <EvtxGroupedView
+          key={sourceKey}
+          records={visibleRecords}
+          nowEpoch={nowEpoch}
+          linkedRecordIds={linkedRecordIds}
+        />
+      ),
     },
     timeline: { keepAlive: false, render: () => <ViewPlaceholder view="timeline" /> },
     charts: { keepAlive: false, render: renderChartsView },
