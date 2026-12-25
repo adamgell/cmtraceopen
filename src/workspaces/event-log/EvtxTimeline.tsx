@@ -196,17 +196,12 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   }, []);
 
 
-  // Checked against the rendered rows, not the filtered records. Filtering already dropped a
-  // hidden selection, but collapsing a group leaves the record in sortedRecords while taking its
-  // row out of the list, so keyboard navigation could not find the current position and the
-  // detail pane showed a record that was not on screen. Rows covers both.
+  // A collapsed group hides its records only in Table. Filters apply in every view.
   useEffect(() => {
-    if (selectedRecordId === null) return;
-    const stillVisible = rows.some(
-      (row) => row.kind === "record" && row.record.id === selectedRecordId
-    );
-    if (!stillVisible) setSelectedRecordId(null);
-  }, [rows, selectedRecordId, setSelectedRecordId]);
+    if (selectedRecordId === null || rowIndexByRecordId.has(selectedRecordId)) return;
+    if (!isTableActive && filteredRecords.some((record) => record.id === selectedRecordId)) return;
+    setSelectedRecordId(null);
+  }, [isTableActive, filteredRecords, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,

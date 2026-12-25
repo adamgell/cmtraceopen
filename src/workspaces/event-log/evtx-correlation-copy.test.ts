@@ -197,7 +197,7 @@ describe("scopeDisclosure (decision 10)", () => {
 
   it("omits the unscoped log notice for a session built with a text log time range", () => {
     const disclosure = scopeDisclosure({
-      visibleCount: 1, loadedCount: 5, textLogCount: 3, textLogsTimeScoped: true,
+      visibleCount: 1, loadedCount: 5, textLogCount: 3, textLogsScoped: true,
     });
     expect(disclosure?.strengthNote).toContain("1 event visible");
     expect(disclosure?.textLogNote).toBeNull();

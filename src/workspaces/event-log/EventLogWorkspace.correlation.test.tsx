@@ -244,6 +244,23 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
   }
 
+  it("keeps the narrowing disclosure without calling source-filtered text logs unscoped", async () => {
+    const entry = { ...logEntry(1), filePath: "C:/logs/AppIntent.log", timestamp: 1_000 };
+    useLogStore.setState({ entries: [entry], sourceOpenMode: "merged" });
+    useEvtxStore.setState({ filterLevels: new Set(["Information"]) });
+    const { quickFilter, setQuickFilter } = useEvtxStore.getState();
+    setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "hide", query: "source:Other.log" });
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(lastHookCall().status).not.toBeNull());
+    expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 3, textLogCount: 1, textLogsScoped: true });
+    expect(lastRailScope()).toBe(lastHookCall().scope);
+    fireEvent.click(tab("Correlation"));
+    await screen.findAllByRole("option");
+    const notice = await screen.findByTestId("correlation-notices");
+    expect(notice).toHaveTextContent("Links and strengths are computed over the 2 events visible.");
+    expect(notice).not.toHaveTextContent("Text logs are not scoped.");
+  });
+
   it("counts the hidden event as loaded, so the session is narrowed (visible < loaded)", async () => {
     await buildPendingWithAHiddenAppend();
     expect(lastHookCall().scope).toEqual(SESSION_SCOPE);

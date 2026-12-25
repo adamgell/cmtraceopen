@@ -877,7 +877,7 @@ describe("EvtxInsightsRail filter actions", () => {
         <EvtxInsightsRail
           summary={SUMMARY}
           records={[loaded[1]]}
-          scope={{ ...scopeOf(1, 4, 1), textLogsTimeScoped: true }}
+          scope={{ ...scopeOf(1, 4, 1), textLogsScoped: true }}
         />,
       );
       expect(panelText()).toHaveTextContent("Scoped to 1 visible event");
@@ -900,7 +900,7 @@ describe("EvtxInsightsRail filter actions", () => {
       rerender(<EvtxInsightsRail summary={null} records={narrowed} pending />);
       expect(panelText()).toHaveTextContent("Text logs are not scoped.");
       const brushed = { ...SUMMARY };
-      rerender(<EvtxInsightsRail summary={brushed} records={narrowed} scope={{ ...scopeOf(1, 4, 1), textLogsTimeScoped: true }} />);
+      rerender(<EvtxInsightsRail summary={brushed} records={narrowed} scope={{ ...scopeOf(1, 4, 1), textLogsScoped: true }} />);
       expect(panelText()).toHaveTextContent("Scoped to 1 visible event, 1 open log entry");
       expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
       act(() => useEvtxStore.setState({ timeRange: null }));

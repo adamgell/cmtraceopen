@@ -246,7 +246,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
         expect.objectContaining({ records: [event], entries: [start, within] }),
       );
-      expect(await publishedScope()).toEqual({ visibleCount: 1, loadedCount: 2, textLogCount: 2, textLogsTimeScoped: true });
+      expect(await publishedScope()).toEqual({ visibleCount: 1, loadedCount: 2, textLogCount: 2, textLogsScoped: true });
       expect(container.querySelector('[data-evtx-chip="timeRange"] [title]')).toHaveAttribute(
         "title",
         expect.stringContaining("1 text log line without a timestamp is excluded"),
@@ -274,7 +274,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
 
       expect(await publishedScope()).toEqual({
-        visibleCount: 1, loadedCount: 1, textLogCount: 1, textLogsTimeScoped: true,
+        visibleCount: 1, loadedCount: 1, textLogCount: 1, textLogsScoped: true,
       });
       expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
         expect.objectContaining({ records: [RECORD], entries }),
