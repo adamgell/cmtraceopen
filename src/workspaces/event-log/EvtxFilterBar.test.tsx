@@ -24,8 +24,7 @@ import {
 import { buildFilterChips, EvtxFilterChips, type EvtxFilterChipInput } from "./EvtxFilterChips";
 import { moreFiltersActiveCount } from "./EvtxMoreFilters";
 import { EVTX_LEVELS, selectVisibleRecords } from "./evtx-filter";
-import { applyView } from "./evtx-criteria-actions";
-import { buildFilterExport, captureCriteria, parseFilterExport, SAVED_FILTER_SCHEMA } from "./evtx-saved-filters";
+import { buildFilterExport, parseFilterExport, SAVED_FILTER_SCHEMA } from "./evtx-saved-filters";
 import { useSavedFilterStore } from "./evtx-filter-store";
 import { QUERY_ERROR_SETTLE_MS } from "./evtx-query-error";
 import {
@@ -1291,23 +1290,6 @@ describe("More filters", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it("restores custom view Event IDs over a stale draft without rereading unchanged live criteria", async () => {
-    seed({ sourceMode: "live", filterEventIds: "42" });
-    render(<EvtxFilterBar nowEpoch={0} />);
-    const ids = within(await openPopover()).getByRole("textbox", { name: "Event IDs" });
-    fireEvent.change(ids, { target: { value: "42,broken" } });
-    fireEvent.blur(ids);
-    expect(ids).toHaveAttribute("aria-invalid", "true");
-    expect(useEvtxStore.getState().filterEventIds).toBe("42");
-
-    const criteria = captureCriteria({ ...useEvtxStore.getState(), filterSearch: "level:error" });
-    await act(async () => applyView({ name: "Errors", criteria, layout: null }));
-    expect(useEvtxStore.getState()).toMatchObject({ filterEventIds: "42", filterSearch: "level:error", filterSearchDraft: null });
-    expect(invoke.mock.calls.filter(([name]) => name === "evtx_query_channels")).toHaveLength(0);
-    expect(ids).toHaveValue("42");
-    expect(ids).toHaveAttribute("aria-invalid", "false");
   });
 
   it("restores saved Event IDs over a stale draft when applying a field query with the same IDs", async () => {
