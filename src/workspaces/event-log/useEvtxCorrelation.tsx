@@ -619,7 +619,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           model: full,
           hasItems: true,
           itemsById,
-          origins: originLookup(itemsById.values(), resolvedUnplaced),
+          origins: originLookup(resolvedItems, resolvedUnplaced),
           edges: edgeState(loadedEdges),
           gaps: counts.gaps,
           scope,

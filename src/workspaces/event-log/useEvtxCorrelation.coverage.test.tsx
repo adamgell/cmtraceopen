@@ -180,6 +180,19 @@ describe("paged correlation gap sources", () => {
 });
 
 describe("structural correlation coverage", () => {
+  it("marks both providers sharing a placed gap ID and leaves a quiet record clear", async () => {
+    const first = eventItem(1, T0);
+    if (first.origin.kind !== "event") throw new Error("expected event");
+    const second = { ...first, origin: { ...first.origin, provider: "Other" } };
+    const { props } = session(3, 1, {
+      items: [first, second, eventItem(3, T0 + 3_000)],
+      coverageGapsPreview: [{ source: rid(1), reason: "gap" }],
+      coverageGapSources: { sources: [{ source: rid(1) }], totalSources: 1 },
+    });
+    const record = recordFor(1);
+    const records = [record, { ...record, id: 2, provider: "Other" }, recordFor(3)];
+    expect(await linkStatuses({ props, records })).toEqual(["unknown", "unknown", "none"]);
+  });
   it("marks only the 257 members of an oversized exact ActivityId group unknown", async () => {
     const sources = Array.from({ length: 257 }, (_, i) => ({ source: rid(i + 1) }));
     const statuses = await linkStatuses(session(258, sources.length, {
