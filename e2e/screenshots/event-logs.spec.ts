@@ -27,7 +27,7 @@
  */
 import type { Locator } from "@playwright/test";
 import { compareEventTimes } from "../../src/workspaces/event-log/evtx-time";
-import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
+import { captureElementScreenshot, captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
   EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
@@ -226,14 +226,26 @@ test.describe("event-logs screenshots", () => {
     });
     await expect(page.getByText("Loading timeline row…", { exact: true })).toHaveCount(0);
 
-    // Newest first, through the filter bar's own sort control, so the table opens on the Warning
-    // rows instead of the early-morning run of Information rows. The first Error is row 39.
-    await page
+    // Newest first, through the sort control in the More filters popover, so the table opens on
+    // the Warning rows instead of the early-morning run of Information rows. The first Error is
+    // row 39. The popover is closed again before any capture.
+    await page.getByRole("button", { name: /^More filters/ }).click();
+    const moreFilters = page.getByRole("dialog", { name: "More filters" });
+    await moreFilters
       .getByRole("button", { name: "Change sort direction to descending" })
       .click();
     await expect(
-      page.getByRole("button", { name: "Change sort direction to ascending" }),
+      moreFilters.getByRole("button", { name: "Change sort direction to ascending" }),
     ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(moreFilters).toHaveCount(0);
+    // Escape returns focus to the More filters button, and after a key press the browser paints
+    // its keyboard focus ring there. Wait for that, then drop it, so no capture shows a ring the
+    // operator did not ask for.
+    const moreFiltersButton = page.getByRole("button", { name: /^More filters/ });
+    await expect(moreFiltersButton).toBeFocused();
+    await moreFiltersButton.evaluate((element) => (element as HTMLElement).blur());
+    await expect(moreFiltersButton).not.toBeFocused();
   });
 
   for (const [width, height] of [[1280, 720], [1366, 768]] as const) {
@@ -282,7 +294,11 @@ test.describe("event-logs screenshots", () => {
     await expect(firstRecord).toHaveAttribute("aria-rowindex", "2");
     await expect(timeHeader).toHaveAttribute("aria-sort", "descending");
     await expect(firstRecord.getByText("1098", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Change sort direction to ascending" }).click();
+    await page.getByRole("button", { name: /^More filters/ }).click();
+    const filters = page.getByRole("dialog", { name: "More filters" });
+    await filters.getByRole("button", { name: "Change sort direction to ascending" }).click();
+    await page.keyboard.press("Escape");
+    await expect(filters).toHaveCount(0);
     await expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
     const earliest = buildParseResult().records[0];
     await expect(firstRecord.getByText(String(earliest.eventId), { exact: true })).toBeVisible();
@@ -405,7 +421,11 @@ test.describe("event-logs screenshots", () => {
   test("event-logs table states", async ({ page }) => {
     // Tall enough for the unified-timeline pane, the Details pane and about twenty grid rows.
     await page.setViewportSize({ width: 1440, height: 1500 });
-    await page.getByPlaceholder("Quick filter...").fill("2026");
+    await page.getByRole("button", { name: /^More filters/ }).click();
+    const filters = page.getByRole("dialog", { name: "More filters" });
+    await filters.getByRole("textbox", { name: "Quick filter query" }).fill("2026");
+    await page.keyboard.press("Escape");
+    await expect(filters).toHaveCount(0);
     const grid = page.getByRole("grid", { name: /^Event log timeline - \d+ records$/ });
     const scroller = grid.getByRole("rowgroup");
     await expect(grid).toHaveAttribute("aria-label", timelineGridName);
@@ -470,5 +490,41 @@ test.describe("event-logs screenshots", () => {
     if (!clip) throw new Error("The event grid has no visible bounds.");
     await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
     await captureScreenshot(page, "event-logs-table-states.png", { ready: grid, clip });
+  });
+
+  test("event-logs chart labels align with the cells at narrow width", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.getByRole("tab", { name: "Charts" }).click();
+    const view = page.getByTestId("evtx-charts-view");
+    const heat = view.getByRole("figure", { name: /^Activity by hour/ });
+    await expect(heat.getByRole("table")).toBeVisible();
+    await expect.poll(() => view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    const cell = await heat.locator("[data-cell]").first().boundingBox();
+    const label = await heat.getByText("00", { exact: true }).boundingBox();
+    expect(cell).not.toBeNull();
+    expect(label).not.toBeNull();
+    expect(Math.abs(cell!.x - label!.x)).toBeLessThanOrEqual(1);
+  });
+
+  test("event-logs charts view", async ({ page }) => {
+    await page.getByRole("tab", { name: "Charts" }).click();
+    await expect(page.getByRole("figure", { name: /^Events by channel/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    // Chart data is throttled; wait for the settled KPI grid and all four figures.
+    await expect(page.getByRole("figure")).toHaveCount(4);
+    await expect(page.getByTestId("kpi-value-events")).not.toHaveText("0");
+    const view = page.getByTestId("evtx-charts-view");
+    await captureScreenshot(page, "event-logs-charts.png", { ready: view });
+    // The element scrolls inside the shell; grow it to its content so one capture shows everything.
+    await view.evaluate((el) => {
+      el.style.overflow = "visible";
+      for (let parent = el.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        parent.style.overflow = "visible";
+        parent.style.height = "auto";
+        parent.style.maxHeight = "none";
+      }
+    });
+    await captureElementScreenshot(page, "event-logs-charts-view.png", view);
   });
 });
