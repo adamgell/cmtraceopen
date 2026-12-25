@@ -709,18 +709,17 @@ describe("sanitizeViewBody", () => {
   });
 
   describe("the layout", () => {
-    it("turns off a panel this build cannot show, as the layout store does, and still reads the view", () => {
-      const input = plain();
-      assert.isNotNull(input.layout);
-      input.layout.panels = { channels: true, insights: true, dock: true };
-      expect(sanitizeViewBody(input)?.layout?.panels).toEqual({ channels: true, insights: true, dock: false });
-    });
-
-    it("captures a layout from named fields, with the dock off", () => {
-      const source = { activeView: "charts" as const, panels: { channels: false, insights: true, dock: true }, railWidth: 400 };
-      const layout = captureLayout(source);
-      expect(layout).toEqual({ activeView: "charts", panels: { channels: false, insights: true, dock: false } });
-      expect(Object.keys(layout)).toEqual(["activeView", "panels"]);
+    it.each([true, false])("captures and imports only named layout fields with dock=%s", (dock) => {
+      const expected = { activeView: "charts" as const, panels: { channels: false, insights: true, dock } };
+      const source = {
+        ...expected,
+        panels: { ...expected.panels, unknown: true },
+        railWidth: 400,
+        dockCollapsed: true,
+      };
+      expect(captureLayout(source)).toEqual(expected);
+      const file = JSON.stringify({ schema: SAVED_VIEW_SCHEMA, views: [body({ layout: source })] });
+      expect(parseViewExport(file)).toEqual({ ok: true, views: [body({ layout: expected })], skipped: 0 });
     });
   });
 });

@@ -19,15 +19,23 @@
  * is handed to `onEscape` after `preventDefault`, so the workspace's Escape handler does not also
  * clear the time range.
  *
+ * Two variants share all of the above. The `view` variant is the Correlation view's plot (spec 8.11).
+ * The `dock` variant is the Correlation dock's (spec 8.12): 12 px glyphs in the same 24 px hit box,
+ * a 170 px label column at max(10, f - 3), lanes 24 px tall with no label row under them, no height
+ * cap (the dock caps the lanes at five instead), no per-marker text (the marker's accessible name
+ * and tooltip carry it), and a 1 px rule at 50% of the track, which is the selected event's instant
+ * because the dock's window is centered on it.
+ *
  * Colors come from the visual tokens and the theme; text sizes from the log list font size.
  */
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-components";
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
-import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useRailTextColors } from "./evtx-rail-text";
-import { formatClock, type EvtxTimeZoneMode } from "./evtx-time";
-import type { ChainPlot, PlotConnector, PlotLane, PlotMarker } from "./evtx-correlation-view-model";
+import { EvtxCorrelationTicks } from "./EvtxCorrelationTicks";
+import type { CorrelationSizes } from "./evtx-correlation-sizes";
+import type { EvtxTimeZoneMode } from "./evtx-time";
+import { tickLabels, type ChainPlot, type PlotConnector, type PlotLane, type PlotMarker } from "./evtx-correlation-view-model";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 
 /** Spec 8.11: markers are 14 px; the lane label column is 184 px. */
@@ -36,7 +44,10 @@ export const CORRELATION_LANE_LABEL_PX = 184;
 /** The clickable box around a marker: WCAG 2.5.8 asks for 24 px, the drawn marker stays 14. */
 export const CORRELATION_MARKER_HIT_PX = 24;
 /** Spec 8.11: the lane plot is 240 px tall. */
-export const CORRELATION_PLOT_HEIGHT_PX = 240;
+const CORRELATION_PLOT_HEIGHT_PX = 240;
+/** Spec 8.12: the dock draws 12 px markers, a 170 px label column and 24 px lanes. */
+const DOCK_MARKER_PX = 12;
+const DOCK_LANE_LABEL_PX = 170;
 /** Spec 8.11: an exact connector is 2.5 px solid, a candidate one 1.5 px dashed `5 4`. */
 export const CONNECTOR_STYLES = {
   exact: { width: 2.5, dash: undefined },
@@ -44,31 +55,6 @@ export const CONNECTOR_STYLES = {
 } as const;
 /** Spec 8.11: a pinned entry's fill is drawn at 55% opacity. Only the fill. */
 export const PINNED_FILL_OPACITY = 0.55;
-
-/**
- * The text sizes of the view, from the user's log list font size `f` (spec 7.1, 8.11). The only
- * floors are the spec's own: captions and badge text max(10, f - 3), axis ticks max(9, f - 4).
- * Secondary labels (the lane labels) are f - 2 with none; `f` is at least 11 in the app.
- */
-export interface CorrelationSizes {
-  f: number;
-  /** f - 2: lane labels. */
-  lane: number;
-  /** max(10, f - 3): marker labels, captions. */
-  label: number;
-  /** max(9, f - 4): axis ticks. */
-  tick: number;
-}
-
-export function correlationSizes(logListFontSize: number): CorrelationSizes {
-  const f = getLogListMetrics(logListFontSize).fontSize;
-  return {
-    f,
-    lane: f - 2,
-    label: Math.max(10, f - 3),
-    tick: Math.max(9, f - 4),
-  };
-}
 
 const useStyles = makeStyles({
   marker: {
@@ -86,17 +72,60 @@ const useStyles = makeStyles({
   },
 });
 
-function laneHeightFor(sizes: CorrelationSizes): number {
-  return CORRELATION_MARKER_HIT_PX + sizes.label + 10;
+type CorrelationLanesVariant = "view" | "dock";
+
+/** What differs between the two variants, so the drawing below reads one object. */
+interface LaneGeometry {
+  markerPx: number;
+  labelColumnPx: number;
+  laneHeight: number;
+  /** The lane label's text size. */
+  laneLabelSize: number;
+  /** The figure's height cap, or null for none. */
+  maxHeight: number | null;
+  /** A text label under each marker. */
+  markerLabels: boolean;
+  /** A rule at the middle of the track. */
+  centerRule: boolean;
+}
+
+function geometryFor(variant: CorrelationLanesVariant, sizes: CorrelationSizes): LaneGeometry {
+  return variant === "dock"
+    ? {
+        markerPx: DOCK_MARKER_PX,
+        labelColumnPx: DOCK_LANE_LABEL_PX,
+        laneHeight: CORRELATION_MARKER_HIT_PX,
+        laneLabelSize: sizes.label,
+        maxHeight: null,
+        markerLabels: false,
+        centerRule: true,
+      }
+    : {
+        markerPx: CORRELATION_MARKER_PX,
+        labelColumnPx: CORRELATION_LANE_LABEL_PX,
+        laneHeight: CORRELATION_MARKER_HIT_PX + sizes.label + 10,
+        laneLabelSize: sizes.lane,
+        maxHeight: CORRELATION_PLOT_HEIGHT_PX,
+        markerLabels: true,
+        centerRule: false,
+      };
 }
 
 const pct = (x: number) => `${x * 100}%`;
 
 /** The glyph inside a marker's box: the ring, the fill and (for a log line) the rounded square. */
-function MarkerGlyph({ marker, visuals }: { marker: PlotMarker; visuals: EvtxVisualTokens }) {
+function MarkerGlyph({
+  marker,
+  visuals,
+  markerPx,
+}: {
+  marker: PlotMarker;
+  visuals: EvtxVisualTokens;
+  markerPx: number;
+}) {
   const dot = visuals.levels[marker.level].dotColor;
   const radius = marker.kind === "event" ? "50%" : "3px";
-  const size = `${CORRELATION_MARKER_PX}px`;
+  const size = `${markerPx}px`;
   if (marker.role === "nearby") {
     return (
       <span
@@ -143,10 +172,12 @@ function MarkerGlyph({ marker, visuals }: { marker: PlotMarker; visuals: EvtxVis
 interface MarkerCentre {
   x: number;
   y: number;
+  columnOrder: number;
 }
 
 function layoutLanes(plot: ChainPlot, width: number, rowHeight: number) {
   const centres = new Map<string, MarkerCentre>();
+  const nextOrderByX = new Map<number, number>();
   let trackHeight = 0;
   const lanes = plot.lanes.map((lane: PlotLane) => {
     const sorted = [...lane.markers].sort(
@@ -168,8 +199,19 @@ function layoutLanes(plot: ChainPlot, width: number, rowHeight: number) {
       else height += rowHeight;
       pending.push({ x, top, row });
       const index = row.push(marker) - 1;
-      centres.set(marker.id, { x, y: trackHeight + top + CORRELATION_MARKER_HIT_PX / 2 });
       return { marker, top, row, index };
+    });
+    // Reused rows can put markers at the same x in a different order from their IDs.
+    const byColumn = [...entries].sort((a, b) => a.marker.placement.x - b.marker.placement.x || a.top - b.top);
+    byColumn.forEach(({ marker, top }) => {
+      const x = marker.placement.x;
+      const columnOrder = nextOrderByX.get(x) ?? 0;
+      nextOrderByX.set(x, columnOrder + 1);
+      centres.set(marker.id, {
+        x,
+        y: trackHeight + top + CORRELATION_MARKER_HIT_PX / 2,
+        columnOrder,
+      });
     });
     const top = trackHeight;
     trackHeight += height;
@@ -244,36 +286,39 @@ function MarkerLabel({
 function ConnectorLine({
   connector,
   centres,
+  axisWidth,
   visuals,
 }: {
   connector: PlotConnector;
   centres: ReadonlyMap<string, MarkerCentre>;
+  axisWidth: number;
   visuals: EvtxVisualTokens;
 }) {
   const left = centres.get(connector.left);
   const right = centres.get(connector.right);
   if (left === undefined || right === undefined) return null;
   const style = CONNECTOR_STYLES[connector.strength];
-  return (
-    <line
-      data-connector=""
-      data-strength={connector.strength}
-      x1={pct(left.x)}
-      y1={left.y}
-      x2={pct(right.x)}
-      y2={right.y}
-      strokeWidth={style.width}
-      strokeDasharray={style.dash}
-      strokeLinecap="butt"
-      style={{
-        stroke: visuals.strengths[connector.strength].border,
-        vectorEffect: "non-scaling-stroke",
-      }}
-    />
-  );
+  const stroke = {
+    "data-connector": "",
+    "data-strength": connector.strength,
+    strokeWidth: style.width,
+    strokeDasharray: style.dash,
+    strokeLinecap: "butt",
+    style: { stroke: visuals.strengths[connector.strength].border, vectorEffect: "non-scaling-stroke" },
+  } as const;
+  if (axisWidth > 0 && left.x === right.x && Math.abs(left.columnOrder - right.columnOrder) > 1) {
+    const x = left.x * axisWidth;
+    // Bow 16 px at the midpoint, away from the inward-facing captions.
+    const controlX = x + (left.x <= 0.5 ? -32 : 32);
+    const d = `M ${x} ${left.y} Q ${controlX} ${(left.y + right.y) / 2} ${x} ${right.y}`;
+    return <path {...stroke} fill="none" d={d} />;
+  }
+  return <line {...stroke} x1={pct(left.x)} y1={left.y} x2={pct(right.x)} y2={right.y} />;
 }
 
 export interface EvtxCorrelationLanesProps {
+  /** `view` (the default) is the Correlation view's plot; `dock` is the dock's. */
+  variant?: CorrelationLanesVariant;
   plot: ChainPlot;
   timeZoneMode: EvtxTimeZoneMode;
   sizes: CorrelationSizes;
@@ -289,6 +334,7 @@ export interface EvtxCorrelationLanesProps {
 
 /** The lane plot. A chain with no placed entry draws a sentence instead, never an empty frame. */
 export function EvtxCorrelationLanes({
+  variant = "view",
   plot,
   timeZoneMode,
   sizes,
@@ -300,7 +346,8 @@ export function EvtxCorrelationLanes({
   const styles = useStyles();
   const visuals = useEvtxVisualTokens();
   const { cardSecondary } = useRailTextColors();
-  const rowHeight = laneHeightFor(sizes);
+  const geometry = geometryFor(variant, sizes);
+  const { laneHeight: rowHeight } = geometry;
   const ordered = useMemo(() => [...plot.members, ...plot.nearby], [plot.members, plot.nearby]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
@@ -382,36 +429,40 @@ export function EvtxCorrelationLanes({
     }
   };
 
-  const tickLast = plot.ticks.length - 1;
-  // Allow 5 em for HH:mm:ss and 8 px between labels. Endpoints face inward,
-  // so a centered neighbour needs another half clock of clearance.
-  const clockWidth = 5 * sizes.tick;
-  const spacing = 1.5 * clockWidth + 8;
-  const showTick = (index: number) => {
+  // With seconds always: a lane window can be as narrow as 10 s. The day (and year) join the label
+  // when the window crosses midnight or is not in this year, so one clock never names two days.
+  const labels = tickLabels(plot.ticks, timeZoneMode, { withSeconds: true });
+  const last = labels.length - 1;
+  const labelWidth = Math.max(0, ...labels.map((label) => label.length)) * sizes.tick * 0.625;
+  // EvtxCorrelationTicks caps each label at 64% of an interval. Allow an 8 px gap too.
+  const spacing = Math.max(labelWidth / 0.64, 1.5 * labelWidth + 8);
+  const axisLabels = labels.filter((_, index) => {
     if (axisWidth === 0 || index === 0) return true;
-    if (index === tickLast) return axisWidth >= 2 * clockWidth + 8;
-    if (index === tickLast / 2) return axisWidth >= 2 * spacing;
-    return axisWidth >= tickLast * spacing;
-  };
+    if (index === last) return axisWidth >= 2 * labelWidth + 8;
+    if (index === last / 2) return axisWidth >= 2 * spacing;
+    return axisWidth >= last * spacing;
+  });
 
   return (
     <figure
       aria-label={label}
       data-testid="lane-plot"
+      data-variant={variant}
       style={{
         margin: 0,
         border: `1px solid ${tokens.colorNeutralStroke2}`,
         borderRadius: "6px",
         padding: "6px 10px",
         backgroundColor: tokens.colorNeutralBackground1,
-        maxHeight: `${CORRELATION_PLOT_HEIGHT_PX}px`,
-        overflowY: "auto",
+        ...(geometry.maxHeight === null
+          ? {}
+          : { maxHeight: `${geometry.maxHeight}px`, overflowY: "auto" as const }),
         overflowX: "hidden",
         boxSizing: "border-box",
       }}
     >
       <div style={{ display: "flex" }}>
-        <div style={{ width: `${CORRELATION_LANE_LABEL_PX}px`, flexShrink: 0 }}>
+        <div style={{ width: `${geometry.labelColumnPx}px`, flexShrink: 0 }}>
           {lanes.map(({ lane, height }) => (
             <div
               key={lane.key}
@@ -420,10 +471,10 @@ export function EvtxCorrelationLanes({
               style={{
                 height: `${height}px`,
                 boxSizing: "border-box",
-                paddingTop: `${CORRELATION_MARKER_HIT_PX / 2 - sizes.lane / 2 - 1}px`,
+                paddingTop: `${CORRELATION_MARKER_HIT_PX / 2 - geometry.laneLabelSize / 2 - 1}px`,
                 paddingRight: "8px",
-                fontSize: `${sizes.lane}px`,
-                lineHeight: `${sizes.lane + 2}px`,
+                fontSize: `${geometry.laneLabelSize}px`,
+                lineHeight: `${geometry.laneLabelSize + 2}px`,
                 color: tokens.colorNeutralForeground2,
                 overflow: "hidden",
                 whiteSpace: "nowrap",
@@ -449,6 +500,20 @@ export function EvtxCorrelationLanes({
                 }}
               />
             ))}
+            {geometry.centerRule && (
+              <div
+                aria-hidden="true"
+                data-center-rule=""
+                style={{
+                  position: "absolute",
+                  left: "50%",
+                  top: 0,
+                  bottom: 0,
+                  width: "1px",
+                  backgroundColor: tokens.colorNeutralStrokeAccessible,
+                }}
+              />
+            )}
             <svg
               aria-hidden="true"
               width="100%"
@@ -460,6 +525,7 @@ export function EvtxCorrelationLanes({
                   key={`${connector.left}|${connector.right}|${connector.strength}`}
                   connector={connector}
                   centres={centres}
+                  axisWidth={axisWidth}
                   visuals={visuals}
                 />
               ))}
@@ -496,6 +562,7 @@ export function EvtxCorrelationLanes({
                           data-pinned={marker.placement.pinned ?? undefined}
                           tabIndex={marker.id === tabStopId ? 0 : -1}
                           aria-label={markerName(marker)}
+                          aria-disabled={variant === "dock" && !onActivate ? true : undefined}
                           title={markerName(marker)}
                           style={{
                             left: `calc(${pct(marker.placement.x)} - ${CORRELATION_MARKER_HIT_PX / 2}px)`,
@@ -505,16 +572,18 @@ export function EvtxCorrelationLanes({
                           onClick={() => onActivate?.(marker)}
                           onKeyDown={(event) => onKeyDown(event, orderIndex)}
                         >
-                          <MarkerGlyph marker={marker} visuals={visuals} />
+                          <MarkerGlyph marker={marker} visuals={visuals} markerPx={geometry.markerPx} />
                         </button>
-                        <MarkerLabel
-                          marker={marker}
-                          top={top}
-                          box={labelBox(marker, row, index)}
-                          stackedWidth={height > rowHeight ? axisWidth : 0}
-                          sizes={sizes}
-                          color={cardSecondary}
-                        />
+                        {geometry.markerLabels && (
+                          <MarkerLabel
+                            marker={marker}
+                            top={top}
+                            box={labelBox(marker, row, index)}
+                            stackedWidth={height > rowHeight ? axisWidth : 0}
+                            sizes={sizes}
+                            color={cardSecondary}
+                          />
+                        )}
                       </Fragment>
                     );
                   })}
@@ -522,31 +591,8 @@ export function EvtxCorrelationLanes({
               );
             })}
           </div>
-          <div
-            aria-hidden="true"
-            ref={axisRef}
-            data-axis=""
-            style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}
-          >
-            {plot.ticks.map((tick, index) => showTick(index) && (
-              <span
-                key={index}
-                style={{
-                  position: "absolute",
-                  left: pct(tickLast <= 0 ? 0 : index / tickLast),
-                  transform: index === 0 ? "none" : index === tickLast ? "translateX(-100%)" : "translateX(-50%)",
-                  fontSize: `${sizes.tick}px`,
-                  fontFamily: tokens.fontFamilyNumeric,
-                  color: cardSecondary,
-                  whiteSpace: "nowrap",
-                  maxWidth: "100%",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
-              >
-                {formatClock(tick, timeZoneMode, true)}
-              </span>
-            ))}
+          <div ref={axisRef} data-axis="" style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}>
+            <EvtxCorrelationTicks labels={axisLabels} size={sizes.tick} color={cardSecondary} />
           </div>
         </div>
       </div>
