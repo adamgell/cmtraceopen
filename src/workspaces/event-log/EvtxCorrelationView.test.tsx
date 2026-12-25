@@ -411,6 +411,21 @@ describe("the chain list (spec 8.11)", () => {
     expect(screen.getAllByText("No correlation chains were found in this session.").length).toBe(1);
   });
 
+  it.each([
+    ["per-origin gaps", classifyCoverageGaps([{ source: rid(1) }, { source: rid(2) }], 2), /coverage gaps?.*some entries/i],
+    ["a global limit", classifyCoverageGaps([{ source: "correlation", reason: "edge budget" }], 1), /the engine limited correlation/i],
+    ["an incomplete gap list", classifyCoverageGaps([], 40), /more coverage gaps may exist/i],
+  ] as const)("announces the visible coverage warning for zero chains with %s", (_reason, gaps, warning) => {
+    show(makeData({ items: [eventItem(1, T0), eventItem(2, T0)], edges: [], totalEdges: 0, gaps }));
+    const notice = within(screen.getByTestId("correlation-notices")).getByText(warning);
+    expect(announcer()).toHaveTextContent(`0 chains. ${notice.textContent}`);
+  });
+
+  it("announces only zero chains when all edges were loaded and coverage has no gaps", () => {
+    show(makeData({ items: [], edges: [], totalEdges: 0 }));
+    expect(announcer()).toHaveTextContent(/^0 chains$/);
+  });
+
   it("qualifies an empty result when a group over 256 names only per-origin gaps", () => {
     const items = Array.from({ length: 257 }, (_, i) => eventItem(i + 10, T0));
     const sources = items.map((_, i) => ({ source: rid(i + 10) }));
