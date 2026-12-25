@@ -14,53 +14,20 @@ import {
   toggleEvtxBookmark,
   toggleEvtxTag,
 } from "./evtx-marker-adapter";
-import { useEvtxStore, type EvtxSortField } from "./evtx-store";
+import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { useEvtxStore } from "./evtx-store";
 import {
   selectVisibleRecords,
   buildGroupedRows,
   matchesQuickFilter,
   type EvtxRow,
 } from "./evtx-filter";
-import type { EvtxRecord, EvtxLevel } from "./types";
-import { compareEventTimes } from "./evtx-time";
+import type { EvtxRecord } from "./types";
 import { visibleColumns } from "./evtx-columns";
 import { channelColorIndices, textLogChannelNames } from "./evtx-channel-order";
 import { evtxRowMinWidth, EvtxTimelineHeader, EvtxTimelineRow } from "./EvtxTimelineRow";
-
-const LEVEL_ORDER: Record<EvtxLevel, number> = {
-  Critical: 0,
-  Error: 1,
-  Warning: 2,
-  Information: 3,
-  Verbose: 4,
-};
-
-function compareRecords(
-  a: EvtxRecord,
-  b: EvtxRecord,
-  field: EvtxSortField,
-  direction: "asc" | "desc"
-): number {
-  let cmp = 0;
-  switch (field) {
-    case "time":
-      cmp = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
-      break;
-    case "eventId":
-      cmp = a.eventId - b.eventId;
-      break;
-    case "level":
-      cmp = LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level];
-      break;
-    case "provider":
-      cmp = a.provider.localeCompare(b.provider);
-      break;
-    case "channel":
-      cmp = a.channel.localeCompare(b.channel);
-      break;
-  }
-  return direction === "asc" ? cmp : -cmp;
-}
+import { selectRecordAndShowDetails } from "./evtx-select-record";
+import { sortForGrid } from "./evtx-row-order";
 
 function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
   const occurrencesByFingerprint = new Map<string, number>();
@@ -103,8 +70,11 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   const collapsedGroups = useEvtxStore((s) => s.collapsedGroups);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const timeWindow = useEvtxStore((s) => s.timeWindow);
+  const timeRange = useEvtxStore((s) => s.timeRange);
+  const recordScope = useEvtxStore((s) => s.recordScope);
   const toggleGroup = useEvtxStore((s) => s.toggleGroup);
   const columnConfig = useEvtxStore((s) => s.columnConfig);
+  const isTableActive = useEvtxLayoutStore((s) => s.activeView === "table");
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
   const markersByFile = useMarkerStore((s) => s.markersByFile);
@@ -128,6 +98,8 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
         visibleColumns: columnConfig.order,
         timeZoneMode,
         timeWindow,
+        timeRange,
+        scopeRecords: recordScope?.records ?? null,
         nowEpoch: currentNowEpoch,
       }),
     [
@@ -140,14 +112,14 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
       columnConfig.order,
       timeZoneMode,
       timeWindow,
+      timeRange,
+      recordScope,
       currentNowEpoch,
     ]
   );
 
   const sortedRecords = useMemo(() => {
-    return [...filteredRecords].sort((a, b) =>
-      compareRecords(a, b, sortField, sortDirection)
-    );
+    return sortForGrid(filteredRecords, sortField, sortDirection);
   }, [filteredRecords, sortField, sortDirection]);
 
   const hasMatches = sortedRecords.length > 0;
@@ -294,6 +266,26 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
     previousUiRowKeysRef.current = uiRowKeys;
   }, [measureConnectedRow, uiRowKeys]);
 
+  // A selection made outside the grid (Details previous and next, spec section 9) keeps its row in
+  // view. `align: "auto"` leaves a row that is already visible where it is. The effect is keyed on
+  // the record's identity, not its id: a merge renumbers every id, and a live-tail batch must not
+  // scroll the grid when only the numbering changed.
+  const lastScrolledRowKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const selectedRowIndex =
+      selectedRecordId === null ? undefined : rowIndexByRecordId.get(selectedRecordId);
+    if (selectedRowIndex === undefined) {
+      lastScrolledRowKeyRef.current = null;
+      return;
+    }
+    // Table stays mounted in other views. Defer the scroll until its viewport is visible.
+    if (!isTableActive) return;
+    const key = uiRowKeys[selectedRowIndex];
+    if (lastScrolledRowKeyRef.current === key) return;
+    lastScrolledRowKeyRef.current = key;
+    virtualizer.scrollToIndex(selectedRowIndex, { align: "auto" });
+  }, [isTableActive, rowIndexByRecordId, selectedRecordId, uiRowKeys, virtualizer]);
+
   const virtualRows = virtualizer.getVirtualItems();
 
   const fontSize = metrics.fontSize;
@@ -362,6 +354,8 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
 
       setActiveRowIndex(nextIndex);
       const row = rows[nextIndex];
+      // A selection move, not a row click: Details follows if it is the active tab, but the rail
+      // is neither switched nor reopened (spec section 9).
       if (row?.kind === "record") setSelectedRecordId(row.record.id);
       focusRow(nextIndex);
     },
@@ -519,7 +513,7 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
                 columnConfig={columnConfig}
                 columns={columns}
                 timeZoneMode={timeZoneMode}
-                onSelect={setSelectedRecordId}
+                onSelect={selectRecordAndShowDetails}
                 marker={marker}
                 quickFilter={quickFilter}
                 quickFilterMatch={quickFilterMatch}

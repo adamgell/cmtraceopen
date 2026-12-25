@@ -933,6 +933,7 @@ describe("source: matches the grid record's source label", () => {
     const log = { ...archiveText, eventId: 0, eventRecordId: 42, eventRecordIdText: "42", eventData };
     const event = { ...evtxFile, eventId: 0, eventData };
     const find = (query: string) => selectVisibleRecords({
+      ...NO_TRANSIENT,
       records: [log, event], selectedChannels: new Set([log.channel, event.channel]),
       filterLevels: new Set(EVTX_LEVELS), filterEventIds: "",
       filterSearch: mode === "search" ? query : "",
