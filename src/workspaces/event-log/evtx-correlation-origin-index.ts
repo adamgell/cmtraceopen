@@ -183,7 +183,7 @@ export function buildOriginIndex(loaded: readonly EvtxRecord[], inputs?: readonl
       return (membership ??= new Set(loaded)).has(record);
     },
     get fields() {
-      return (fields ??= buildEvidenceIndex(loaded));
+      return (fields ??= buildEvidenceIndex(inputs ?? loaded));
     },
   };
 }
@@ -209,12 +209,14 @@ export function resolveOriginRecords(
     return { kind: "matches", records: index.has(record) ? [record] : [] };
   }
   if (identity === null) return { kind: "noUsableIdentity" };
-  return {
-    kind: "matches",
-    records: recordsForOriginIdentity(index.fields, origin.eventId, identity).filter((record) =>
-      fieldsAgree(origin, record),
-    ),
-  };
+  const records = recordsForOriginIdentity(index.fields, origin.eventId, identity).filter((record) =>
+    fieldsAgree(origin, record),
+  );
+  // Losing a session candidate cannot make its twin the unique source of this origin.
+  if (index.inputs !== undefined && records.some((record) => !index.has(record))) {
+    return { kind: "unresolvedInput" };
+  }
+  return { kind: "matches", records };
 }
 
 /** The one record an origin names, or null when it names none or several (never a guess). */

@@ -902,7 +902,7 @@ describe("describeScopeCounts", () => {
       ).toEqual([
         "2 events of this chain are not loaded.",
         "1 event of this chain cannot be matched to a loaded event: no usable record identity.",
-        "4 entries of this chain could not be matched to a record because their timeline items were not read.",
+        "4 entries of this chain could not be matched to a record.",
         "3 entries of this chain match more than one loaded event. Every match is included.",
         "Edges were not all loaded, so this chain may include more events.",
       ]);
@@ -911,7 +911,7 @@ describe("describeScopeCounts", () => {
     it("uses the singular for one", () => {
       expect(describeScopeCounts(counts({ notLoaded: 1 }), "chain")).toEqual(["1 event of this chain is not loaded."]);
       expect(describeScopeCounts(counts({ unresolved: 1 }), "chain")).toEqual([
-        "1 entry of this chain could not be matched to a record because its timeline item was not read.",
+        "1 entry of this chain could not be matched to a record.",
       ]);
       expect(describeScopeCounts(counts({ ambiguous: 1 }), "chain")).toEqual([
         "1 entry of this chain matches more than one loaded event. Every match is included.",

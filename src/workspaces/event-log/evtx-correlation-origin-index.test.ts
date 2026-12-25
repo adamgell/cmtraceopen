@@ -809,6 +809,39 @@ describe("linkCountsByRecord", () => {
     gaps,
   });
 
+  it.each([true, false])("does not reassign an ordinal-free session origin after removal (twin in input: %s)", (inInput) => {
+    const removed = record(42, { sourceLabel: "same.zip::System.evtx", timestampEpoch: null });
+    const twin = { ...removed, id: 2 };
+    const log = { ...removed, id: 3, originKind: "log" as const };
+    const other = record(43, { channel: "Application" });
+    const inputs = inInput ? [other, log, removed, twin] : [other, log, removed];
+    const loaded = [twin, log, other];
+    const index = indexOf(loaded, inputs);
+    const origin = originOf(removed);
+    const id = timelineOriginId(origin);
+    const origins = originLookup([], [{ origin, reason: "missingTimestamp" }]);
+
+    expect(soleRecordForOrigin(originOf(other, { inputOrdinal: 0 }), index)).toBe(other);
+    expect(soleRecordForOrigin(originOf(other), index)).toBe(other);
+    expect(soleRecordForOrigin(origin, indexOf(loaded))).toBe(twin);
+    expect.soft(soleRecordForOrigin(origin, index)).toBeNull();
+    const scope = scopeForChain(
+      { memberIds: [id], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+    );
+    expect.soft(scope.records).toEqual([]);
+    const result = linkCountsByRecord(new Map([[id, 1]]), origins, index, complete(loaded));
+    expect.soft(result.counts.has(twin)).toBe(false);
+    expect.soft(recordLinkStatus(result, twin)).toEqual({ kind: "unknown" });
+    expect(recordLinkStatus(result, other)).toEqual({ kind: "none" });
+  });
+
+  it("checks a field match against the session before considering new copies", () => {
+    const first = record(42);
+    const twin = { ...first, id: 2 };
+    expect(soleRecordForOrigin(originOf(first), indexOf([first, twin], [first]))).toBe(first);
+    expect(soleRecordForOrigin(originOf(first), indexOf([first], []))).toBeNull();
+  });
+
   it("counts links and scopes only the addressed archive copy", () => {
     const first = record(42, { sourceLabel: "same.zip::System.evtx" });
     const twin = { ...first, id: 2 };
