@@ -438,6 +438,32 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.origins?.get("item-1")).toEqual(failure.origin);
   });
 
+  it.each([false, true])("leaves a shared ID unresolved when providers disagree (reversed: %s)", async (reversed) => {
+    const session = new FakeSession({ itemCount: 4, pairs: [[1, 3]] });
+    const first = itemAt(1);
+    if (first.origin.kind !== "event") throw new Error("expected event");
+    const other: TimelineItem = {
+      ...first,
+      origin: { ...first.origin, provider: "Other" },
+      timestampMs: 1_002_000,
+      message: "other provider",
+    };
+    session.items[1] = reversed ? other : first;
+    session.items[2] = reversed ? first : other;
+    const props = session.props({ needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const candidates = result.current.origins?.get("item-1");
+    expect(candidates).toHaveLength(2);
+    expect(candidates).toEqual(expect.arrayContaining([first.origin, other.origin]));
+    expect(result.current.itemsById.has("item-1")).toBe(false);
+    const chain = result.current.model?.chains[0];
+    expect(chain?.memberIds).toEqual(["item-3"]);
+    expect(chain?.unresolvedMemberIds).toEqual(["item-1"]);
+    expect(chain?.edges).toHaveLength(1);
+    expect(chain?.title).toBe("103 · message 3");
+  });
+
   it("looks up the endpoints across a large timeline", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200], [2_400, 7]] });
     const props = session.props({ needItems: true });

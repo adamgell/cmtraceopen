@@ -560,14 +560,18 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         const resolvedUnplaced = initialPage.unplacedPreview.filter(
           ({ origin }) => !pendingIds.has(timelineOriginId(origin)),
         );
-        const full = build(loadedEdges, resolvedItems);
-        const itemsById = itemsByOriginId(resolvedItems);
+        const origins = originLookup(resolvedItems, resolvedUnplaced);
+        const unambiguousItems = resolvedItems.filter(
+          ({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))),
+        );
+        const full = build(loadedEdges, unambiguousItems);
+        const itemsById = itemsByOriginId(unambiguousItems);
         const detail: ModelState = {
           builtFor: sessionKey,
           model: full,
           hasItems: true,
           itemsById,
-          origins: unplacedListComplete ? originLookup(resolvedItems, resolvedUnplaced) : null,
+          origins: unplacedListComplete ? origins : null,
           edges: edgeState(loadedEdges),
           gaps: counts.gaps,
           scope,
