@@ -1014,6 +1014,29 @@ describe("linkCountsByRecord", () => {
     expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: "none" });
   });
 
+  it("does not reduce conflicting unplaced input slots to a single verified member", () => {
+    const a = fixturePair(1);
+    const first = record(2, { eventId: 102, timestampEpoch: null });
+    const second = { ...first, id: 3, provider: "Other" };
+    const loaded = [a.source, first, second];
+    const index = indexOf(loaded, loaded);
+    for (const candidates of [[first, second], [second, first]]) {
+      const origins = originLookup([a.item], candidates.map((row) => ({
+        origin: originOf(row, { stableId: rid(2), inputOrdinal: 1 }), reason: "missingTimestamp" as const,
+      })));
+      const scope = scopeForChain(
+        { memberIds: [rid(2)], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+      );
+      expect.soft(scope.records).toEqual([]);
+      expect.soft(scope.counts.unresolved).toBe(1);
+      const result = linkCountsByRecord(
+        linkPartnerCounts([{ left: rid(1), right: rid(2) }]), origins, index, complete(loaded),
+      );
+      expect.soft(recordLinkStatus(result, first)).toEqual({ kind: "unknown" });
+      expect.soft(recordLinkStatus(result, second)).toEqual({ kind: "unknown" });
+    }
+  });
+
   it.each([{ provider: "Other" }, { eventId: 999 }])("keeps every unplaced candidate sharing an origin ID (%o)", (difference) => {
     const a = fixturePair(1);
     const first = record(2, { eventId: 102, timestampEpoch: null });
@@ -1066,6 +1089,35 @@ describe("linkCountsByRecord", () => {
       return { linked, partner, uncorrelated, quiet, loaded, origins, partners, items };
     }
     const gapOn = (id: string, reason = FAN_OUT) => ({ source: id, reason });
+
+    it.each(["link", "gap"])("limits uncertainty to the claimed lane and the conflicting slot for a %s", (kind) => {
+      const slot = record(42);
+      const claimed = record(42, { id: 2, channel: "Application" });
+      const sibling = record(43);
+      const other = record(44, { channel: "Security" });
+      const loaded = [claimed, sibling, slot, other];
+      const index = indexOf(loaded, [slot, claimed, sibling, other]);
+      const conflict = originOf(claimed, { inputOrdinal: 0 });
+      const origins = new Map([
+        ["conflict", conflict],
+        ["verified", originOf(slot, { inputOrdinal: 0 })],
+      ]);
+      const partners = new Map<string, number>();
+      if (kind === "link") partners.set("conflict", 2);
+      const gaps = kind === "gap" ? classifyCoverageGaps([gapOn("conflict")], 1) : CLEAR_GAPS;
+      const counts = () => linkCountsByRecord(partners, origins, index, complete(loaded, gaps));
+
+      expect(resolveOriginRecords(conflict, index)).toEqual({ kind: "unresolvedInput" });
+      const result = counts();
+      expect(result.counts.size).toBe(0);
+      expect(recordLinkStatus(result, claimed)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(result, sibling)).toEqual({ kind: "none" });
+      expect(recordLinkStatus(result, other)).toEqual({ kind: "none" });
+      expect(recordLinkStatus(result, slot)).toEqual({ kind: "unknown" });
+
+      partners.set("verified", 1);
+      expect(recordLinkStatus(counts(), slot)).toEqual({ kind: "linked", count: 1, atLeast: true });
+    });
 
     it.each(["link", "gap"])("keeps an invalid input slot unknown for a %s", (kind) => {
       const row = record(42);

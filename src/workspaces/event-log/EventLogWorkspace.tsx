@@ -664,6 +664,7 @@ export function EventLogWorkspace() {
   // restart it every time). Items are scanned only while the Correlation view is the one shown;
   // counts-only consumers never cause a scan.
   const correlation = useEvtxCorrelation({
+    inputRecords: analysis?.snapshot.records,
     status: analysisStatus,
     initialPage: initialTimelinePage,
     pending: timelinePending,

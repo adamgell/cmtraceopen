@@ -230,21 +230,34 @@ export function soleRecordForOrigin(
 
 function resolveLookupOrigin(
   origin: LookupOrigin,
-  index: EvidenceIndex,
+  index: OriginIndex,
   unknownLanes?: Map<string, EventOrigin>,
+  unknownRecords?: Set<EvtxRecord>,
 ): OriginResolution {
   if (!Array.isArray(origin) && origin.kind !== "event") return { kind: "notEvent" };
   const candidates = Array.isArray(origin) ? origin : [origin];
   let records: Set<EvtxRecord> | undefined;
+  let unresolvedInput = false;
   for (const candidate of candidates) {
     const resolution = resolveOriginRecords(candidate, index);
     if (resolution.kind !== "matches") {
+      if (resolution.kind === "unresolvedInput") {
+        unresolvedInput = true;
+        // The slot may point outside the source and channel claimed by the origin.
+        const slot = candidate.inputOrdinal === undefined ? undefined : index.inputs?.[candidate.inputOrdinal];
+        if (slot && index.has(slot)) unknownRecords?.add(slot);
+      }
       unknownLanes?.set(`${candidate.source}\u0000${candidate.channel}`, candidate);
       continue;
     }
     if (candidates.length === 1) return resolution;
     records ??= new Set<EvtxRecord>();
     for (const record of resolution.records) records.add(record);
+  }
+  // A contradictory candidate cannot turn the remaining candidate into a unique match.
+  if (unresolvedInput) {
+    if (records) for (const record of records) unknownRecords?.add(record);
+    return { kind: "unresolvedInput" };
   }
   return records ? { kind: "matches", records: [...records] } : { kind: "noUsableIdentity" };
 }
@@ -429,7 +442,7 @@ export function linkCountsByRecord(
       unmatchedOrigins += 1;
       continue;
     }
-    const resolution = resolveLookupOrigin(origin, index, unknownLanes);
+    const resolution = resolveLookupOrigin(origin, index, unknownLanes, unknownRecords);
     if (resolution.kind !== "matches") continue;
     if (resolution.records.length === 0) {
       unloadedOrigins += 1;
@@ -449,7 +462,7 @@ export function linkCountsByRecord(
       unattributedGapOrigins += 1;
       continue;
     }
-    const resolution = resolveLookupOrigin(origin, index, unknownLanes);
+    const resolution = resolveLookupOrigin(origin, index, unknownLanes, unknownRecords);
     if (resolution.kind !== "matches") continue;
     for (const record of resolution.records) unknownRecords.add(record);
   }

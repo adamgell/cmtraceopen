@@ -112,6 +112,7 @@ export async function groupedLinkedRecordIds(
     if (key) seenKeys.add(key);
     const record = key ? byKey.get(key) : undefined;
     const resolved = unique && !origin.identityConflicts?.length && record &&
+      (origin.inputOrdinal === undefined || records[origin.inputOrdinal] === record) &&
       gridCounts.get(record.id) === 1 && record.provider === origin.provider &&
       record.eventId === origin.eventId && record.timestampEpoch === at;
     origins.set(id, resolved ? key : undefined);
