@@ -1798,17 +1798,19 @@ describe("an origin the engine compacted (a record that reached the engine whole
     const unidentified = record(7, { sourceLabel: label, channel, eventRecordId: 0, eventRecordIdText: null });
     const sameLane = record(8, { sourceLabel: label, channel });
     const otherLane = record(9, { sourceLabel: `${label}z`, channel });
+    const archivedText: EvtxRecord = { ...sameLane, id: 10, originKind: "log" };
     const origin = engineOriginOf(unidentified, { recordId: 0, recordIdText: null, stableId: rid(7) });
     const partner = fixturePair(1);
-    const loaded = [sameLane, otherLane, partner.source];
+    const loaded = [sameLane, otherLane, archivedText, partner.source];
     const result = linkCountsByRecord(
       linkPartnerCounts([{ left: rid(7), right: rid(1) }]),
       originLookup([itemOf(origin), partner.item], []),
       indexOf(loaded),
       { records: loaded, edgeInputComplete: true, scanComplete: true, gaps: CLEAR_GAPS },
     );
-    expect(result.unknownRecords.has(sameLane)).toBe(true);
+    expect(recordLinkStatus(result, sameLane)).toEqual({ kind: "unknown" });
     expect(result.unknownRecords.has(otherLane)).toBe(false);
+    expect(recordLinkStatus(result, archivedText)).toEqual({ kind: "none" });
   });
 });
 
