@@ -1467,6 +1467,7 @@ fn bundle_projection(
         }
     }
     let mut decoded = Vec::with_capacity(artifacts.len());
+    let mut joininfo_structure = Vec::new();
     for artifact in artifacts {
         let path = &artifact.relative_path;
         if is_json_artifact(path) {
@@ -1486,13 +1487,19 @@ fn bundle_projection(
                 .rsplit_once('.')
                 .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("reg"))
             {
-                collect_joininfo_keys(&artifact.text, &mut literals)?;
+                collect_joininfo_keys(&artifact.text, &mut literals, &mut joininfo_structure)?;
             }
         }
     }
     // The registry and task readers require GUIDs. A file cannot carry the
     // separate masked matches available to the in-memory analysis.
     let projection = Projection { literals };
+    if joininfo_structure
+        .into_iter()
+        .any(|name| projection.text(name) != name)
+    {
+        return Err("Cannot export bundle without preserving JoinInfo registry names".into());
+    }
     if !projection.masked_enrollment_keys(&result).is_empty() {
         return Err(
             "Cannot export bundle without losing enrollment evidence during masking".into(),
@@ -1503,7 +1510,11 @@ fn bundle_projection(
 
 /// Only the immediate child identifies the join. A key alone does not
 /// establish a tenant. Descendants can contain unrelated correlation IDs.
-fn collect_joininfo_keys(text: &str, literals: &mut IdentityLiterals) -> Result<(), String> {
+fn collect_joininfo_keys<'a>(
+    text: &'a str,
+    literals: &mut IdentityLiterals,
+    structure: &mut Vec<&'a str>,
+) -> Result<(), String> {
     use regex::Regex;
     use std::sync::LazyLock;
 
@@ -1537,19 +1548,47 @@ fn collect_joininfo_keys(text: &str, literals: &mut IdentityLiterals) -> Result<
         Ok(value)
     }
 
+    let mut in_joininfo_child = false;
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_joininfo_child = false;
+        } else if in_joininfo_child {
+            let (name, value) = line.split_once('=').unwrap_or((line, ""));
+            if name.trim().eq_ignore_ascii_case("\"IdpDomain\"") {
+                structure.push(name.trim());
+                let domain = value
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .ok_or(INVALID)?;
+                if domain.contains(['"', '\\']) || domain.chars().any(char::is_control) {
+                    return Err(INVALID.into());
+                }
+                let domain = domain.trim();
+                if domain.is_empty() || redact_field_value(KIND_TENANT, domain) == domain {
+                    continue;
+                }
+                if domain.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
+                    return Err(INVALID.into());
+                }
+                literals.push_identifier(domain, KIND_TENANT);
+                continue;
+            }
+        }
         let Some(root) = ROOT.find(line) else {
             continue;
         };
         if !matches!(line[..root.start()].trim_end(), "[" | "[-") {
             return Err(INVALID.into());
         }
+        structure.push(&line[..root.end()]);
         let path = line[root.end()..]
             .strip_suffix(']')
             .ok_or(INVALID)?
             .trim_end();
         let mut parts = path.split('\\');
         let id = component(parts.next().ok_or(INVALID)?)?;
+        in_joininfo_child = parts.clone().next().is_none();
         for part in parts {
             component(part)?;
         }

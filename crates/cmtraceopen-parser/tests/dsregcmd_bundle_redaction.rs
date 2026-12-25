@@ -46,6 +46,113 @@ fn short_domain_in_export_paths() {
     }
 }
 
+#[test]
+fn joininfo_registry_domain() {
+    let registry = r#"[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo\8F9B2B41-1C0D-4F3A-9A1B-7D2E5C6F8A90]
+"IdpDomain"="tenant.example.test"
+"#;
+    let artifact = |path: &str, text: &str| DsregcmdBundleArtifact {
+        relative_path: path.into(),
+        text: text.into(),
+    };
+    let export = |artifacts| {
+        redacted_bundle_artifacts(
+            "AzureAdJoined : NO\n",
+            Default::default(),
+            artifacts,
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+    };
+
+    for notes_first in [false, true] {
+        let mut inputs = vec![
+            artifact("join.REG", registry),
+            artifact("notes.txt", "TeNaNt.ExAmPlE.TeSt unrelated.example.test"),
+        ];
+        if notes_first {
+            inputs.reverse();
+        }
+        let outputs = export(inputs).unwrap();
+        for path in ["join.REG", "notes.txt"] {
+            let output = outputs.iter().find(|a| a.relative_path == path).unwrap();
+            assert!(!output
+                .text
+                .to_ascii_lowercase()
+                .contains("tenant.example.test"));
+            if path == "notes.txt" {
+                assert!(output.text.contains("unrelated.example.test"));
+            }
+        }
+    }
+
+    assert!(export(vec![
+        artifact("notes.TeNaNt.ExAmPlE.TeSt.txt", "unrelated control"),
+        artifact("join.REG", registry),
+    ])
+    .is_err());
+}
+
+const JOININFO_REGISTRY_ROOT: &str =
+    r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo";
+const JOININFO_REGISTRY_CHILD_ID: &str = "8F9B2B41-1C0D-4F3A-9A1B-7D2E5C6F8A90";
+
+#[test]
+fn joininfo_registry_domain_stays_within_immediate_child_keys() {
+    let child = format!(r"{JOININFO_REGISTRY_ROOT}\{JOININFO_REGISTRY_CHILD_ID}");
+    for next_key in [
+        JOININFO_REGISTRY_ROOT.to_owned(),
+        format!(r"{child}\Nested"),
+        r"HKEY_LOCAL_MACHINE\SOFTWARE\Fixture".to_owned(),
+    ] {
+        let registry = format!(
+            "[{child}]\n\"iDPdOMAIN\"=\"tenant.example.test\"\n[{next_key}]\n\"IdpDomain\"=\"public.example.test\"\n"
+        );
+        let projected = project_one_artifact("join.REG", &registry);
+        assert!(projected.contains("\"iDPdOMAIN\"=\"[tenant:"), "{next_key}");
+        assert!(!projected.contains("tenant.example.test"), "{next_key}");
+        assert!(projected.contains("\"IdpDomain\"=\"public.example.test\""));
+    }
+}
+
+#[test]
+fn joininfo_registry_domain_rejects_invalid_values() {
+    for value in [
+        r#""tenant\q.example.test""#,
+        "hex(2):74,00,00,00",
+        r#""abc""#,
+        r#""  abc  ""#,
+        r#""IdpDomain""#,
+        r#""iDPdOMAIN""#,
+        r#""JoinInfo""#,
+        r#""CurrentControl""#,
+        r#""SYSTEM""#,
+    ] {
+        let result = redacted_bundle_artifacts(
+            "AzureAdJoined : NO\n",
+            Default::default(),
+            vec![DsregcmdBundleArtifact {
+                relative_path: "join.REG".into(),
+                text: format!(
+                    "[{JOININFO_REGISTRY_ROOT}\\{JOININFO_REGISTRY_CHILD_ID}]\n\"IdpDomain\"={value}\n"
+                ),
+            }],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        );
+        assert!(result.is_err(), "accepted IdpDomain={value}");
+    }
+}
+
+#[test]
+fn joininfo_registry_domain_reexports_masked_values_unchanged() {
+    let registry = format!(
+        "[{JOININFO_REGISTRY_ROOT}\\{JOININFO_REGISTRY_CHILD_ID}]\n\"IdpDomain\"=\"tenant.example.test\"\n"
+    );
+    let projected = project_one_artifact("join.REG", &registry);
+    assert!(projected.contains("\"IdpDomain\"=\"[tenant:"));
+    assert!(!projected.contains("tenant.example.test"));
+    assert_eq!(project_one_artifact("join.REG", &projected), projected);
+}
+
 fn project_one_artifact(path: &str, text: &str) -> String {
     redacted_bundle_artifacts(
         "AzureAdJoined : YES\n",
