@@ -15,6 +15,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
 } from "react";
 import { Tab, TabList, tokens } from "@fluentui/react-components";
@@ -34,7 +35,6 @@ import { findRecordById, formatCount, isWindowsEvent, recordDetailsLabel } from 
 import { readStateFor } from "./evtx-status-summary";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
-import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 
 interface EvtxInsightsRailProps {
@@ -51,10 +51,18 @@ interface EvtxInsightsRailProps {
   pending?: boolean;
   /** Why the last diagnosis build failed. */
   error?: string | null;
+  /**
+   * The shared keys of the gaps `summary` was built from, by input ordinal (`coverageInputKeys`).
+   * Retained with the summary, so the panel claims only gaps of the summary it shows.
+   */
+  summaryCoverageInput?: readonly string[] | null;
 }
 
 /** Tabs the rail can show today, in order. Phase 10c adds "chains" between the two. */
 const RAIL_TABS: readonly EvtxRailTabId[] = ["insights", "details"];
+
+/** Record summaries publish at most once per this long (spec section 11, the 75 ms precedent). */
+export const INSIGHTS_DEBOUNCE_MS = 75;
 
 /**
  * The one event ID a quick filter is showing, or null: the applied filter is in Event IDs mode, shows
@@ -79,12 +87,47 @@ export function quickFilterAfterEventIdClick(
   shown: EvtxQuickFilter,
   eventId: number,
 ): EvtxQuickFilter {
-  if (soleQuickFilterEventId(applied) === eventId) return { ...applied, query: "" };
-  return { ...shown, mode: "eventIds", action: "show", query: String(eventId) };
+  const query = soleQuickFilterEventId(applied) === eventId ? "" : String(eventId);
+  return { ...shown, mode: "eventIds", action: "show", query };
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
 const NO_FINDINGS: readonly DiagnosisFinding[] = [];
+
+/**
+ * Publish the initial records immediately. The first change starts a timer that publishes the
+ * latest batch without restarting on every update, so a continuous tail cannot starve the cards.
+ * Clearing the records discards both the published snapshot and the pending batch.
+ */
+function useThrottledRecords(records: readonly EvtxRecord[], delayMs: number): readonly EvtxRecord[] {
+  const reset = records.length === 0;
+  const value = reset ? NO_RECORDS : records;
+  const [published, setPublished] = useState(value);
+  const latestRef = useRef(value);
+  const timerRef = useRef<number | null>(null);
+  latestRef.current = value;
+  useLayoutEffect(() => {
+    if (reset) {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+      if (published !== NO_RECORDS) setPublished(NO_RECORDS);
+      return;
+    }
+    if (published === value || timerRef.current !== null) return;
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setPublished(latestRef.current);
+    }, delayMs);
+  }, [value, published, delayMs, reset]);
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    },
+    [],
+  );
+  return reset ? NO_RECORDS : published;
+}
 
 function Count({ value, size, color }: { value: number; size: number; color: string }) {
   return (
@@ -110,6 +153,7 @@ export function EvtxInsightsRail({
   sourceScoped = false,
   pending = false,
   error = null,
+  summaryCoverageInput = null,
 }: EvtxInsightsRailProps) {
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
@@ -151,6 +195,7 @@ export function EvtxInsightsRail({
     scopeTextCount: number;
     scopeLogCount: number;
     loadedCount: number | undefined;
+    coverageInput: readonly string[] | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     const { sourceMode, loadedChannels, timeRange } = useEvtxStore.getState();
@@ -179,6 +224,7 @@ export function EvtxInsightsRail({
       scopeTextCount,
       scopeLogCount,
       loadedCount: timeRange !== null || sourceScoped ? undefined : loadedCount,
+      coverageInput: summaryCoverageInput,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
@@ -187,10 +233,11 @@ export function EvtxInsightsRail({
 
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
-  const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
-  // Keep a retained diagnosis and its cards together. The live Details series
-  // and initial diagnosis still follow the throttled input independently.
-  const cardRecords = insightsActive ? (pending && shown ? shown.records : debouncedRecords) : NO_RECORDS;
+  const debouncedRecords = useThrottledRecords(records, INSIGHTS_DEBOUNCE_MS);
+  // Publish a completed diagnosis and its cards together even if the throttle still holds older
+  // rows. Retain that snapshot during a refresh. Other live batches follow the throttle.
+  const useSnapshot = shown && (pending || shown.records === records);
+  const cardRecords = insightsActive ? (useSnapshot ? shown.records : debouncedRecords) : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -305,11 +352,15 @@ export function EvtxInsightsRail({
           updating={pending}
           error={error}
           scopeCount={shown?.scopeCount ?? null}
+          // The panel is on screen only while the rail is shown on the tab that renders it (a
+          // persisted tab this build lacks renders Insights, so it counts as Insights here).
+          visible={insightsActive}
+          coverageInput={shown?.coverageInput ?? null}
           scopeTextCount={shown?.scopeTextCount ?? 0}
           scopeLogCount={shown?.scopeLogCount ?? 0}
           loadedCount={shown?.loadedCount}
           onFilterToFinding={filterToFinding}
-          onFilterToEventId={filterToEventId}
+          onFilterToEventId={cardRecords === records ? filterToEventId : undefined}
           activeEventId={activeEventId}
         />
       </div>

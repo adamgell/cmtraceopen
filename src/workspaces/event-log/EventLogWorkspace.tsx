@@ -15,6 +15,7 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
+import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -24,7 +25,6 @@ import { SourcePicker } from "./SourcePicker";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxFilterChips } from "./EvtxFilterChips";
-import { EvtxHistogram } from "./EvtxHistogram";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
@@ -53,11 +53,11 @@ import {
   type VisibleRecordsInput,
 } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
-import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
-import { hasConfirmedEmptyEventFile } from "./evtx-channel-stats";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
@@ -80,11 +80,9 @@ import {
 
 // The chart library stays out of the initial bundle (spec 8.10).
 const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
-
+const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
-
-const NO_EVENTS: EvtxRecord[] = [];
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
 
@@ -317,8 +315,8 @@ export function EventLogWorkspace() {
     () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
     [sourceMode, records, timeWindow],
   );
-  // The histogram retains the record scope and all filters except the brush itself.
-  const contextInput = useMemo<VisibleRecordsInput>(
+  // One input for every pass over the records, so the chip row's count cannot read another set.
+  const visibleInput = useMemo<VisibleRecordsInput>(
     () => ({
       records,
       selectedChannels,
@@ -330,7 +328,7 @@ export function EventLogWorkspace() {
       visibleColumns: columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange: null,
+      timeRange,
       scopeRecords: recordScope?.records ?? null,
     }),
     [
@@ -343,19 +341,12 @@ export function EventLogWorkspace() {
       columnOrder,
       timeZoneMode,
       timeWindow,
+      timeRange,
       recordScope,
       nowEpoch,
     ],
   );
-  const visibleInput = useMemo<VisibleRecordsInput>(
-    () => ({ ...contextInput, timeRange }),
-    [contextInput, timeRange],
-  );
-  const contextRecords = useMemo(() => selectVisibleRecords(contextInput), [contextInput]);
-  const visibleRecords = useMemo(
-    () => (timeRange === null ? contextRecords : selectVisibleRecords(visibleInput)),
-    [timeRange, contextRecords, visibleInput],
-  );
+  const visibleRecords = useMemo(() => selectVisibleRecords(visibleInput), [visibleInput]);
   // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
   const untimedHiddenCount = useMemo(
     () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
@@ -423,10 +414,6 @@ export function EventLogWorkspace() {
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
   const archiveMembers = useEvtxStore((s) => s.archiveMembers);
-  const confirmedEmptyFile = useMemo(
-    () => sourceMode === "files" && readState !== "events" && hasConfirmedEmptyEventFile(channels, coverageDetails),
-    [sourceMode, readState, channels, coverageDetails],
-  );
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const diagnosisCoverageGaps = useMemo(
@@ -441,6 +428,11 @@ export function EventLogWorkspace() {
   );
 
   const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
+  // The shared keys of the gaps `diagnosis` was built from (its snapshot's input), by the ordinal
+  // the engine echoes on each row, set and cleared with it, so the rail claims only gaps of that
+  // summary whose rows it lists, never a gap that arrived since.
+  const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
+    useState<readonly string[] | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
@@ -538,6 +530,7 @@ export function EventLogWorkspace() {
     }
 
     setDiagnosis(null);
+    setDiagnosisCoverageInput(null);
     setDiagnosisError(null);
     setAnalysis(null);
     setLinks(undefined);
@@ -612,6 +605,9 @@ export function EventLogWorkspace() {
           });
           setAnalysis({ snapshot, status: result.status, page: result.initialPage });
           setDiagnosis(result.diagnosis);
+          setDiagnosisCoverageInput(
+            coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
+          );
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -626,6 +622,7 @@ export function EventLogWorkspace() {
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
           setDiagnosis(null);
+          setDiagnosisCoverageInput(null);
           setDiagnosisError(
             `Operational diagnosis could not be built: ${message}`,
           );
@@ -759,7 +756,7 @@ export function EventLogWorkspace() {
   ) : (
     <EvtxChartsView
       key={loadGeneration}
-      records={isLoading ? NO_EVENTS : visibleRecords}
+      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
       chains={chartsViewChains}
       hideRules={chartHideRules}
       channelOrder={chartChannelOrder}
@@ -793,8 +790,18 @@ export function EventLogWorkspace() {
     correlation: { keepAlive: false, render: () => <ViewPlaceholder view="correlation" /> },
   };
 
+  // The one polite live region for newly reported gaps, whichever surface shows them. It is the
+  // first child of every branch below, so it stays mounted through the picker and the spinner and
+  // is already in place when a load's first gaps arrive.
+  const announcer = <EvtxCoverageBanner variant="announcer" />;
+
   if (!hasData && !isLoading) {
-    return <SourcePicker />;
+    return (
+      <>
+        {announcer}
+        <SourcePicker />
+      </>
+    );
   }
 
   const loadErrorAlert = (loadError || clearError) && (
@@ -812,30 +819,33 @@ export function EventLogWorkspace() {
 
   if (isLoading && records.length === 0 && !firstLoadDone) {
     return (
-      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-        {loadErrorAlert}
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: tokens.spacingVerticalS,
-          }}
-        >
-          <Spinner label="Loading event logs..." />
-          {sourceMode === "live" && channels.length > 0 && (
-            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
-              Stop load
-            </Button>
-          )}
+      <>
+        {announcer}
+        <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+          {loadErrorAlert}
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: tokens.spacingVerticalS,
+            }}
+          >
+            <Spinner label="Loading event logs..." />
+            {sourceMode === "live" && channels.length > 0 && (
+              <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+                Stop load
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      </>
     );
   }
 
-  return (
+  const workspace = (
     <div
       style={{
         flex: 1,
@@ -865,10 +875,8 @@ export function EventLogWorkspace() {
         untimedHiddenCount={untimedHiddenCount}
         untimedLogCount={logStoreLoading ? 0 : untimedLogCount}
       />
-      {/* Spec 5.1 order: chip row, histogram, body. It charts the context, not the brushed set. */}
-      {(isLoading || readState === "events" || confirmedEmptyFile) && (
-        <EvtxHistogram records={isLoading || confirmedEmptyFile ? NO_EVENTS : contextRecords} loading={isLoading} />
-      )}
+      {/* The gaps no other surface shows (evtx-coverage-claims.tsx): the rail claims what its
+          coverage note and its coverage disclosure render, while they are on screen. */}
       <EvtxCoverageBanner />
 
       {timelineError && (
@@ -1005,10 +1013,18 @@ export function EventLogWorkspace() {
               sourceScoped={sourceScoped}
               pending={timelinePending}
               error={diagnosisError}
+              summaryCoverageInput={diagnosisCoverageInput}
             />
           </div>
         </aside>
       </div>
     </div>
+  );
+
+  return (
+    <>
+      {announcer}
+      <CoverageClaimsProvider>{workspace}</CoverageClaimsProvider>
+    </>
   );
 }
