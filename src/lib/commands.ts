@@ -924,8 +924,10 @@ function decodeTimelineBundle(
 /** The native export refused the request before any file could be written. */
 export class EvtxSubsetRefusedError extends Error {}
 
+export class InvalidCommandResponseError extends Error {}
+
 function invalidCommandResponse(commandName: string): never {
-  throw new Error(`Command '${commandName}' returned an invalid response.`);
+  throw new InvalidCommandResponseError(`Command '${commandName}' returned an invalid response.`);
 }
 
 type CommandFieldValidator = (value: unknown) => boolean;
