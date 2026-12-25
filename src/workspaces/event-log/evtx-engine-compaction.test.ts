@@ -149,8 +149,11 @@ describe("timelineTextMatches: an origin text the engine compacted", () => {
     (_name, c) => {
       // The last character swapped for another of the same width: same length, same prefix.
       const lastChar = [...c.input].pop() as string;
-      const swapped = `${c.input.slice(0, c.input.length - lastChar.length)}${lastChar === "q" ? "r" : "q"}`;
-      if (new TextEncoder().encode(swapped).length !== c.inputBytes) return;
+      // UTF-8 width boundaries are even, so toggling the low bit preserves the width.
+      const replacement = String.fromCodePoint((lastChar.codePointAt(0) as number) ^ 1);
+      const swapped = `${c.input.slice(0, -lastChar.length)}${replacement}`;
+      expect(swapped).not.toBe(c.input);
+      expect(new TextEncoder().encode(swapped).length).toBe(c.inputBytes);
       expect(timelineTextMatches(c.compacted, swapped)).toBe(false);
     },
   );
