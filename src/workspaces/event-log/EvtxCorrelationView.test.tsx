@@ -1330,6 +1330,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
 function unplacedLog(n: number): UnplacedItem {
   return {
     reason: "missingTimestamp",
+    message: `line ${n}`,
     origin: {
       kind: "log",
       file: "C:\\Logs\\IntuneManagementExtension.log",

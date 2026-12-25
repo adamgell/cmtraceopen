@@ -996,6 +996,7 @@ describe("EventDiagnosisPanel", () => {
 
     const unplacedLog = (n: number): UnplacedItem => ({
       reason: "missingTimestamp",
+      message: "Example",
       origin: {
         kind: "log",
         file: "C:\\Logs\\IntuneManagementExtension.log",
@@ -1009,6 +1010,7 @@ describe("EventDiagnosisPanel", () => {
     });
     const unplacedEvent = (n: number): UnplacedItem => ({
       reason: "missingTimestamp",
+      message: "Example",
       origin: {
         kind: "event",
         stableId: `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`,

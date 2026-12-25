@@ -206,6 +206,11 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
                   {OPEN_IN_LOG_VIEWER_LABEL}
                 </Button>
               )}
+              {row.message && (
+                <span style={{ flexBasis: "100%", minWidth: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                  {row.message}
+                </span>
+              )}
             </li>
           );
         })}
