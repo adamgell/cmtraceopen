@@ -253,6 +253,8 @@ export default function EvtxCorrelationDock({
       style={{
         display: "flex",
         flexDirection: "column",
+        // Leave 80 px for the track after 240 px of framing, labels and gutters.
+        minWidth: collapsed ? undefined : "320px",
         minHeight: 0,
         backgroundColor: tokens.colorNeutralBackground2,
         color: primary,

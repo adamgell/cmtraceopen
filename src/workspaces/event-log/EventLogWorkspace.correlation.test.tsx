@@ -565,6 +565,19 @@ describe("the correlation dock in the workspace", () => {
     expect(mocks.queryWindow.mock.calls[1]![1]).toBe(recordFor(3).timestampEpoch - 75_000);
   });
 
+  it("keeps the marker track inside the scrollable dock when the slot is narrow", async () => {
+    showDock(true);
+    render(<EventLogWorkspace />);
+    await dockPlot();
+    const dock = screen.getByRole("region", { name: "Correlation dock" });
+    const scroller = requireFixture(dock.closest<HTMLElement>("[data-evtx-dock-scroll]"));
+    expect(scroller.style.overflow).toBe("auto");
+    expect(within(dock).getByTestId("lane-plot")).toBeInTheDocument();
+    // Body padding, figure frame, source column and marker gutters consume 240 px.
+    const fixedWidth = 24 + 22 + 170 + 24;
+    expect(parseFloat(dock.style.minWidth) - fixedWidth).toBeGreaterThanOrEqual(80);
+  });
+
   it("sizes its slot from the store with a resize handle, and collapses it to the header with none", async () => {
     showDock(true);
     render(<EventLogWorkspace />);
