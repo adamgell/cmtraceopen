@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "3228fe51c22381069b88218a5dc110dbb22dcf95",
+    "engineCommit": "d0919d1be301057e87489bc15a494872c14b4079",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "f5fb31d995982198920dcc7664e4e6eb9095652a5d6fa21370d1a81846da92d4",
-    "engineSourceSha256": "57c51312791d72e85c0f824625e7ee22c4c2b70c245c39d26c5a457eee59667d"
+    "engineSourceSha256": "c9fda53e597ca6af81411b7aa1407cf73ebc5989c9659251e768d5fb73f10af5"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -76,6 +76,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89056",
+              "inputOrdinal": 0,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -94,6 +95,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89059",
+              "inputOrdinal": 1,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -112,6 +114,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89062",
+              "inputOrdinal": 2,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -130,6 +133,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89065",
+              "inputOrdinal": 3,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -148,6 +152,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89068",
+              "inputOrdinal": 4,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -166,6 +171,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89071",
+              "inputOrdinal": 5,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -184,6 +190,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89074",
+              "inputOrdinal": 6,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -202,6 +209,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89077",
+              "inputOrdinal": 7,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -220,6 +228,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89080",
+              "inputOrdinal": 8,
               "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -238,6 +247,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89083",
+              "inputOrdinal": 9,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -256,6 +266,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89086",
+              "inputOrdinal": 10,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -274,6 +285,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89089",
+              "inputOrdinal": 11,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -292,6 +304,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89092",
+              "inputOrdinal": 12,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -310,6 +323,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89095",
+              "inputOrdinal": 13,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -328,6 +342,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89098",
+              "inputOrdinal": 14,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -346,6 +361,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89101",
+              "inputOrdinal": 15,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -364,6 +380,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89104",
+              "inputOrdinal": 16,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -382,6 +399,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89107",
+              "inputOrdinal": 17,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -400,6 +418,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89110",
+              "inputOrdinal": 18,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -418,6 +437,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89113",
+              "inputOrdinal": 19,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -436,6 +456,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89116",
+              "inputOrdinal": 20,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -454,6 +475,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89119",
+              "inputOrdinal": 21,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -472,6 +494,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89122",
+              "inputOrdinal": 22,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -490,6 +513,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89125",
+              "inputOrdinal": 23,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -508,6 +532,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89128",
+              "inputOrdinal": 24,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -526,6 +551,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89131",
+              "inputOrdinal": 25,
               "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -544,6 +570,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89134",
+              "inputOrdinal": 26,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -562,6 +589,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89137",
+              "inputOrdinal": 27,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -580,6 +608,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89140",
+              "inputOrdinal": 28,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -598,6 +627,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89143",
+              "inputOrdinal": 29,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -616,6 +646,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89146",
+              "inputOrdinal": 30,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -634,6 +665,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89149",
+              "inputOrdinal": 31,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -652,6 +684,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89152",
+              "inputOrdinal": 32,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -670,6 +703,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89155",
+              "inputOrdinal": 33,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -688,6 +722,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89158",
+              "inputOrdinal": 34,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -706,6 +741,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89161",
+              "inputOrdinal": 35,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -724,6 +760,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89164",
+              "inputOrdinal": 36,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -742,6 +779,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89167",
+              "inputOrdinal": 37,
               "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -760,6 +798,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89170",
+              "inputOrdinal": 38,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -778,6 +817,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89173",
+              "inputOrdinal": 39,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -796,6 +836,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89176",
+              "inputOrdinal": 40,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -814,6 +855,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89179",
+              "inputOrdinal": 41,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -832,6 +874,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89182",
+              "inputOrdinal": 42,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -850,6 +893,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89185",
+              "inputOrdinal": 43,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -868,6 +912,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89188",
+              "inputOrdinal": 44,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -886,6 +931,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89191",
+              "inputOrdinal": 45,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -904,6 +950,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89194",
+              "inputOrdinal": 46,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -922,6 +969,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89197",
+              "inputOrdinal": 47,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -940,6 +988,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89200",
+              "inputOrdinal": 48,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -958,6 +1007,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89203",
+              "inputOrdinal": 49,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -976,6 +1026,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89206",
+              "inputOrdinal": 50,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -994,6 +1045,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89209",
+              "inputOrdinal": 51,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1012,6 +1064,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89212",
+              "inputOrdinal": 52,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1030,6 +1083,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89215",
+              "inputOrdinal": 53,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1048,6 +1102,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89218",
+              "inputOrdinal": 54,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1066,6 +1121,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89221",
+              "inputOrdinal": 55,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1084,6 +1140,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89224",
+              "inputOrdinal": 56,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1102,6 +1159,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89227",
+              "inputOrdinal": 57,
               "source": "C:\\Fixture\\EventLogs\\Application.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1120,6 +1178,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89230",
+              "inputOrdinal": 58,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1138,6 +1197,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89233",
+              "inputOrdinal": 59,
               "source": "C:\\Fixture\\EventLogs\\System.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1156,6 +1216,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89236",
+              "inputOrdinal": 60,
               "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1174,6 +1235,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89239",
+              "inputOrdinal": 61,
               "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -1193,7 +1255,7 @@
           "sources": [],
           "totalSources": 0
         },
-        "serializedBytes": 32188
+        "serializedBytes": 33294
       }
     }
   ],
