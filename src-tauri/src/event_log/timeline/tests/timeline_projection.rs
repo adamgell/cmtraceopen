@@ -113,6 +113,24 @@ fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
 }
 
 #[test]
+fn missing_event_id_and_zero_are_distinct_observations() {
+    let mut zero = record(1_000, "same", EvtxLevel::Information);
+    zero.event_id = 0;
+    let mut missing = zero.clone();
+    missing.event_id_missing = true;
+    let timeline = build(&[], &[zero, missing]);
+    assert_eq!(timeline.items.len(), 2);
+    assert!(timeline.items.iter().all(|item| matches!(
+        &item.origin,
+        TimelineOrigin::Event {
+            observation_digest: Some(_),
+            duplicate_of: None,
+            ..
+        }
+    )));
+}
+
+#[test]
 fn numbered_event_duplicates_preserve_insertion_slots() {
     let mut first = record(1_000, "first record", EvtxLevel::Information);
     let leading = Some(vec![String::new(), "value".into()]);

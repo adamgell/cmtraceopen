@@ -342,7 +342,7 @@ describe("coverage gaps through the store", () => {
         parseErrors: 1,
         coverageGaps: [{ source: channel, kind: "accessDenied", reason, unreadChannel: channel }],
       });
-      const latest = outcome === "resolved" ? "Current denial" : "not read (bridge disconnected)";
+      const latest = outcome === "resolved" ? "Current denial" : "query failed (bridge disconnected)";
       for (const reason of ["Earlier denial A", "Earlier denial B", "Earlier denial C"]) {
         deny(reason);
         await useEvtxStore.getState().queryChannels([channel]);
@@ -402,6 +402,9 @@ describe("coverage gaps through the store", () => {
       expect(state.coverageDetails.filter((gap) => gap.kind === "accessDenied").map((gap) => gap.reason))
         .toEqual(earlier);
       expect(state.coverageDetails.some((gap) => gap.unreadChannel !== undefined)).toBe(false);
+      expect(state.coverageDetails.filter((gap) => gap.kind === "record")).toEqual([
+        { source, kind: "record", reason: "Current failure", ...(remoteMachine ? { remoteMachine } : {}) },
+      ]);
       const pane = buildChannelPaneModel({
         ...state, nowMs: 2_000, timeWindow: "all", manifestCoverage: [],
         legacyCoverage: state.coverageGaps, tailCoverage: [], isSwitchedOff: () => false,
@@ -422,7 +425,7 @@ describe("coverage gaps through the store", () => {
       "Application: query failed (access denied)"
     );
     expect(useEvtxStore.getState().coverageDetails).toEqual([
-      { source: "Application", kind: "record", reason: "not read (access denied)" },
+      { source: "Application", kind: "record", reason: "query failed (access denied)" },
     ]);
 
     invoke.mockResolvedValueOnce(result("Application", []));
@@ -1839,6 +1842,25 @@ describe("records that arrive in batches while the query runs", () => {
     expect(failure?.reason).toContain("access denied");
     expect(failure?.unreadChannel).toBeUndefined();
   });
+  it.each([
+    ["equivalent copy", {}, 1],
+    ["different original channel", { eventChannel: "Security" }, 2],
+    ["missing computer", { computerMissing: true }, 2],
+    ["missing descriptor", { eventDescriptorMissing: true }, 2],
+    ["missing Event ID versus zero", { eventIdMissing: true }, 2],
+  ] as const)("reconciles a numbered forwarded record with a terminal %s", async (_, change, count) => {
+    const channel = "ForwardedEvents";
+    const first = { ...streamedRecord(channel, 1), eventId: 0, eventChannel: "System" };
+    invoke.mockImplementationOnce(async () => {
+      emitBatch(channel, 0, [first]);
+      emitTerminal(channel, 1, 2);
+      return { ...streamedReply(channel, 2), records: [{ ...first, ...change }] };
+    });
+    await useEvtxStore.getState().queryChannels([channel]);
+    expect(useEvtxStore.getState().records).toHaveLength(count);
+    expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+  });
+
   it("deduplicates an equivalent producerless terminal record after a streamed batch", async () => {
     const streamed = {
       ...record("Application", 0),

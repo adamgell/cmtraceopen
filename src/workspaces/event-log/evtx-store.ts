@@ -1492,6 +1492,8 @@ interface EvtxState {
    * changes; see the subscription below the store.
    */
   timeRange: EvtxTimeRange | null;
+  /** Invalidates drafts even when React batches a complete reload into one render. */
+  brushRevision: number;
   /**
    * The transient record scope (a finding's or chain's events), held by record object because ids
    * are renumbered on every merge. Cleared with `timeRange`, and pruned when a channel is cleared.
@@ -1802,6 +1804,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   timeZoneMode: "local" as EvtxTimeZoneMode,
   timeWindow: "24h",
   timeRange: null,
+  brushRevision: 0,
   recordScope: null,
   columnConfig: defaultColumnConfig(),
   groupBy: [],
@@ -2163,7 +2166,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
             ? channels.length === 0
             : finalState.loadedChannels.size === 0 &&
               finalState.coverageGaps.length > 0 &&
-              !cancelled);
+              !cancelled &&
+              !finalState.coverageDetails.some((gap) => gap.unreadChannel !== undefined));
         activeLiveQueryRequestId = null;
         set({
           ...settledCriteria(filterSnapshot, !remoteQueryFailed),
@@ -2288,6 +2292,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
 
   queryChannels: async (channels, maxEvents, boundedChannels) => {
+    const retriedChannels = new Set(channels);
     const generation = get().loadGeneration + 1;
     const requestId = beginRequest(
       "liveQuery",
@@ -2305,6 +2310,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       ),
       isLoading: true,
       loadError: null,
+      // Prior gaps remain evidence about the retained rows. Read status belongs to the new attempt.
+      coverageDetails: get().coverageDetails.map((gap) => {
+        const { unreadChannel, ...detail } = gap;
+        return unreadChannel !== undefined && retriedChannels.has(unreadChannel) ? detail : gap;
+      }),
       sourceManifest: null,
       archiveMembers: [],
       selectedRecordId: null,
@@ -2484,24 +2494,25 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         })),
         loadedChannels,
         coverageGaps: mergeCoverageGaps(
+          reportedGaps,
           state.coverageGaps.filter(
             (gap) =>
               !processedChannelNames.some((channel) =>
                 coverageBelongsToChannel(gap, channel, remoteMachine)
               )
-          ),
-          reportedGaps
+          )
         ),
-        coverageDetails: mergeStructuredCoverageGaps(
-          state.coverageDetails.filter(
+        // The channel pane shows three distinct reasons. Give this attempt priority over retained history.
+        coverageDetails: mergeStructuredCoverageGaps([], [
+          ...reportedDetails,
+          ...state.coverageDetails.filter(
             (detail) => isTailDeliveryLoss(detail)
               ? keepTailCoverage(detail)
               : !processedChannelNames.some((channel) =>
                   coverageDetailBelongsToChannel(detail, channel, remoteMachine)
                 )
           ),
-          reportedDetails
-        ),
+        ]),
         tailCoverageGaps: state.tailCoverageGaps.filter(keepTailCoverage),
         ...settledCriteria(filterSnapshot, state.sourceMode === "live"),
         isLoading: false,
@@ -2739,7 +2750,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       remoteMachine !== null &&
       loadedChannels.size === 0 &&
       nextCoverageGaps.length > 0 &&
-      !cancelled;
+      !cancelled &&
+      !reportedDetails.some((gap) => gap.unreadChannel !== undefined);
     clearVisibleRequestPublication(requestId);
     activeLiveQueryRequestId = null;
     set({
@@ -3426,17 +3438,16 @@ useEvtxStore.subscribe((state, previous) => {
   }
 });
 
-// Clears the transient criteria when a load starts or the source changes. Both are about records
-// that are about to be replaced: a record scope holds record objects a load drops, and a time range
-// was drawn over another set of events. One subscription covers every load entry and every source
-// change, present and future, where editing each `set` that starts a load would cover only the ones
-// it found. It is a second `set`, like the one above, and safe for the same reason: `isLoading` is
-// already true and the workspace shows no visible records while it is, so the criteria are never
-// applied to the new data.
+// Retire drafts as soon as loading starts and publish the replacement grid at completion,
+// even when React batches both transitions. A refused preflight changes only loadGeneration.
 useEvtxStore.subscribe((state, previous) => {
-  if (state.timeRange === null && state.recordScope === null) return;
-  if ((!previous.isLoading && state.isLoading) || sourceKeyOf(state) !== sourceKeyOf(previous)) {
-    useEvtxStore.setState({ timeRange: null, recordScope: null });
+  const sourceChanged =
+    (state.sourceMode !== previous.sourceMode ||
+      state.remoteMachine !== previous.remoteMachine ||
+      state.sourcePaths !== previous.sourcePaths) &&
+    sourceKeyOf(state) !== sourceKeyOf(previous);
+  if (sourceChanged || previous.isLoading !== state.isLoading) {
+    useEvtxStore.setState({ timeRange: null, recordScope: null, brushRevision: state.brushRevision + 1 });
   }
 });
 
@@ -3861,32 +3872,51 @@ function reconcileStreamedResult(
     read.limit = "automaticCap";
     addReadLimit(`newest ${AUTO_LOAD_MAX_EVENTS} events shown (the channel may hold more)`);
   }
+  const channelUnread =
+    records.length === 0 &&
+    streamed.missingSequences.length === 0 &&
+    !recordShortfall &&
+    result.channels.some((entry) => entry.name === channel && entry.eventCount === 0);
+  // Accept native unread status only for the requested source and a reconciled empty result.
+  const coverageGaps = checked.coverageGaps.map((gap) => {
+    const { unreadChannel, ...detail } = gap;
+    if (unreadChannel === undefined) return gap;
+    return channelUnread && unreadChannel === channel && matchesLiveCoverageSource(gap, source)
+      ? gap
+      : detail;
+  });
   // An empty failed read publishes no read stamp. Preserve its unmatched errors only
   // when no structured gap already limits the channel's event counts.
   const unreadErrors = records.length === 0 &&
     !result.channels.some((entry) => entry.name === channel && entry.eventCount > 0) &&
-    !checked.coverageGaps.some((gap) =>
+    !coverageGaps.some((gap) =>
       gap.kind !== "provider" && !gap.kind.startsWith("tail") &&
       coverageDetailBelongsToChannel(gap, channel, source.remoteMachine ?? null)
     )
     ? read?.unmatchedErrors ?? []
     : [];
   const prefix = `${source.source}: `;
+  const otherSources: string[] = [];
   for (const message of unreadErrors) {
-    checked.coverageGaps.push({
+    // A sibling channel or another host owns its explicitly qualified error.
+    if (!message.startsWith(prefix) && message.includes(": ")) {
+      otherSources.push(message);
+      continue;
+    }
+    coverageGaps.push({
       ...source,
       kind: "record",
       reason: message.startsWith(prefix) ? message.slice(prefix.length) : message,
     });
   }
-  const formatted = checked.coverageGaps.map(formatCoverageGap);
+  const formatted = coverageGaps.map(formatCoverageGap);
   return {
-    checked,
+    checked: { ...checked, coverageGaps },
     result,
     records,
     missingSequences: streamed.missingSequences,
     recordShortfall: recordShortfall || hasForeignRows,
-    gaps: unreadErrors.length > 0 ? formatted : [...checked.errorMessages, ...formatted],
+    gaps: [...(unreadErrors.length > 0 ? otherSources : checked.errorMessages), ...formatted],
   };
 }
 
