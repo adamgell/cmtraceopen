@@ -99,6 +99,10 @@ function onChannel(n: number, timestampMs: number, channel: string, message?: st
   return item.origin.kind === "event" ? { ...item, origin: { ...item.origin, channel } } : item;
 }
 
+function unplacedItem(origin: TimelineItem["origin"]) {
+  return { origin, reason: "missingTimestamp" as const, message: `message ${origin.recordId}` };
+}
+
 function ready(input: DockModelInput): DockReady {
   const model = buildDockModel(input);
   if (model.kind !== "ready") throw new Error(`expected a ready dock, got ${model.kind}`);
@@ -234,7 +238,7 @@ describe("the selected event, found in the window", () => {
     });
 
     const withUnplaced = (origin: TimelineItem["origin"], total = 1) => counts(fixtureEdges("exactPair"), {
-      unplacedList: { items: [{ origin, reason: "missingTimestamp", message: null }], total },
+      unplacedList: { items: [unplacedItem(origin)], total },
     });
 
     it.each([[1, 1], [2, 1], [1, 2], [2, 2]] as const)(
@@ -1054,7 +1058,7 @@ describe("context: the other entries of the window, by time and no more", () => 
     const origin = { ...conflict.origin, provider: `${conflict.origin.provider}-other` };
     const edges = [...exactPair(), synthetic("o", rid(9), rid(10)), synthetic("c", rid(11), rid(12))];
     const model = build([eventItem(9, t + 3_000), eventItem(10, t + 4_000), conflict, eventItem(12, t + 6_000)], {
-      counts: counts(edges, { unplacedList: { items: [{ origin, reason: "missingTimestamp", message: null }], total: 1 } }),
+      counts: counts(edges, { unplacedList: { items: [unplacedItem(origin)], total: 1 } }),
     });
     expect(model.plot.connectors).toHaveLength(1);
     for (const n of [9, 10, 11, 12]) {
@@ -1071,7 +1075,7 @@ describe("context: the other entries of the window, by time and no more", () => 
     const origin = { ...conflict.origin, provider: `${conflict.origin.provider}-other` };
     const edges = [synthetic("e2", rid(1), rid(2)), synthetic("e3", rid(1), rid(3))];
     const model = build([conflict], {
-      counts: counts(edges, { unplacedList: { items: [{ origin, reason: "missingTimestamp", message: null }], total: 1 } }),
+      counts: counts(edges, { unplacedList: { items: [unplacedItem(origin)], total: 1 } }),
     });
     expect(model.row).toBeNull();
     expect(model.open).toEqual({ disabled: "unverified" });
@@ -1281,7 +1285,7 @@ describe("what the dock does not claim", () => {
       [1, "How many entries have no usable time is not known"],
       [7, "7 entries have no usable time and appear in no window."],
     ] as const)("checks the unplaced total %i against two preview entries", (total, message) => {
-      const items = [2, 3].map((n) => ({ origin: eventItem(n, t).origin, message: "", reason: "missingTimestamp" as const }));
+      const items = [2, 3].map((n) => unplacedItem(eventItem(n, t).origin));
       const { empty } = withUnplaced({ items, total });
       expect(empty?.absolute).toBe(false);
       expect(empty?.text).toContain(message);
