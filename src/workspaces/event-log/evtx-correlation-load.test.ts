@@ -7,6 +7,7 @@
  */
 import { requireFixture } from "../../test-utils/require-fixture";
 import { describe, expect, it, vi } from "vitest";
+import { InvalidCommandResponseError } from "../../lib/commands";
 import type {
   EventLogAnalysisEdgePage,
   EventLogAnalysisSessionStatus,
@@ -628,6 +629,19 @@ describe("loadLinkedItems", () => {
     expect(loaded).toMatchObject({
       items: [original, duplicate, last, session.items[2]], notFoundIds: ["absent"],
       pendingIds: [], complete: true,
+    });
+  });
+
+  it("does not retry a malformed origin reply", async () => {
+    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
+    const message = "Invalid event-log analysis response: originPage continuation";
+    session.failOrigins.set(0, new InvalidCommandResponseError(message));
+    const loaded = await fromSession(session, ["item-5", "absent"]);
+    expect.soft(session.originCalls).toHaveLength(1);
+    expect.soft(session.sleeps).toEqual([]);
+    expect(loaded).toMatchObject({
+      complete: false, stoppedBy: "error", error: message, checkedIds: 0,
+      items: [], notFoundIds: [], pendingIds: ["item-5", "absent"],
     });
   });
 

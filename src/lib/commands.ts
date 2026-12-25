@@ -2318,7 +2318,7 @@ function analysisCount(value: unknown, path: string): number {
 function analysisPageSerializedBytes(value: unknown): number {
   const count = analysisCount(value, "page.serializedBytes");
   if (count === 0 || count > EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
-    throw new Error(
+    throw new InvalidCommandResponseError(
       "Invalid event-log analysis response: page.serializedBytes",
     );
   }
@@ -2541,11 +2541,16 @@ function decodeEventLogAnalysisTimelineOrigins(
     notFoundIds.some((id) => typeof id !== "string" || id.length === 0) ||
     page.items.length + notFoundIds.length > EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE
   ) {
-    throw new Error("Invalid event-log analysis response: originPage results");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage results");
   }
-  const items = assertUnifiedTimelineShape({
-    items: page.items, unplaced: [], edges: [], coverageGaps: [],
-  }).items;
+  let items: EventLogAnalysisTimelineOrigins["items"];
+  try {
+    items = assertUnifiedTimelineShape({
+      items: page.items, unplaced: [], edges: [], coverageGaps: [],
+    }).items;
+  } catch {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage.items");
+  }
   const nextOffset = page.nextOffset === null
     ? null
     : analysisCount(page.nextOffset, "originPage.nextOffset");
@@ -2557,7 +2562,7 @@ function decodeEventLogAnalysisTimelineOrigins(
     (nextOffset === null) !== (omittedBy === null) ||
     (nextOffset === null && nextOccurrenceOffset !== 0)
   ) {
-    throw new Error("Invalid event-log analysis response: originPage continuation");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage continuation");
   }
   return {
     sessionId: analysisSessionId(page.sessionId, "originPage.sessionId"),

@@ -2832,6 +2832,33 @@ describe("event-log analysis window and edge IPC boundary", () => {
     });
   });
 
+  it.each([
+    ["results", { notFoundIds: [""] }],
+    ["continuation", { nextOccurrenceOffset: 1 }],
+  ] as const)("classifies invalid origin %s as a malformed reply", async (part, override) => {
+    const item = eventItem(100, 11);
+    vi.mocked(invoke).mockResolvedValueOnce({
+      sessionId: "analysis-session", revision: 4, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+      items: [item], notFoundIds: [], serializedBytes: 2_048, ...override,
+    });
+    const pending = queryEventLogAnalysisTimelineOrigins("analysis-session", 4, [item.origin.stableId], 0, 0);
+    await expect(pending).rejects.toThrow(`Invalid event-log analysis response: originPage ${part}`);
+    await expect(pending).rejects.toBeInstanceOf(InvalidCommandResponseError);
+  });
+
+  it.each(["item", "byte count"])("does not treat a malformed origin %s as a transport error", async (part) => {
+    const item = eventItem(100, 11);
+    vi.mocked(invoke).mockResolvedValueOnce({
+      sessionId: "analysis-session", revision: 4, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null, notFoundIds: [],
+      items: part === "item" ? [{ ...item, severity: "invalid" }] : [item],
+      serializedBytes: part === "byte count" ? 0 : 2_048,
+    });
+    await expect(queryEventLogAnalysisTimelineOrigins("analysis-session", 4, [item.origin.stableId], 0, 0))
+      .rejects.toBeInstanceOf(InvalidCommandResponseError);
+  });
+
   const windowReply = {
     sessionId: "analysis-session",
     revision: 4,

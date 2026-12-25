@@ -122,7 +122,9 @@ async function withRetry<T>(
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
       if (isCancelled()) throw new CorrelationLoadCancelled();
-      if (attempt >= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT) throw error;
+      if (error instanceof InvalidCommandResponseError || attempt >= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT) {
+        throw error;
+      }
       await sleep(100 * 2 ** attempt);
     }
   }
