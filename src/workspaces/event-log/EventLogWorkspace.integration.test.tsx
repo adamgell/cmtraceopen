@@ -487,6 +487,64 @@ describe("EventLogWorkspace text-log wiring", () => {
     vi.useRealTimers();
   });
 
+  it("updates analysis source membership with unchanged events and preserves acquisition gaps", async () => {
+    vi.useFakeTimers();
+    seed([RECORD]);
+    const app = textLog("C:/logs/AppIntent.log", 1);
+    const other = textLog("C:/logs/Other.log", 2);
+    const gap = { source: "Security", kind: "accessDenied" as const, reason: "Access is denied (5)" };
+    useLogStore.setState({ entries: [app, other], sourceOpenMode: "merged" });
+    useEvtxStore.setState({ coverageDetails: [gap] });
+    const { setFilterSearch, setQuickFilter, quickFilter } = useEvtxStore.getState();
+    const check = async (entries: LogEntry[], records: EvtxRecord[] = [RECORD]) => {
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect.soft(mocks.buildAnalysis).toHaveBeenLastCalledWith(
+        expect.objectContaining({ entries, records, coverageGaps: [gap] }),
+      );
+    };
+    setFilterSearch("id:42");
+    const view = render(<EventLogWorkspace />);
+    await check([app, other]);
+    const applied = "id:42 OR source:APPINTENT.log";
+    act(() => setFilterSearch(applied));
+    await check([app]);
+    act(() => setFilterSearch("source:Other.log level:"));
+    await check([app]);
+    fireEvent.click(view.getByRole("button", { name: `Remove Search: ${applied}` }));
+    await check([app, other]);
+    act(() => setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "hide", query: "source:AppIntent.log" }));
+    await check([other]);
+    act(() => setQuickFilter({ ...quickFilter, mode: "fieldQuery", query: "source:" }));
+    await check([other]);
+    act(() => {
+      setQuickFilter(quickFilter);
+      setFilterSearch("source:AppIntent.log");
+    });
+    await check([app], []);
+    act(() => setFilterSearch("source:no-such-log"));
+    await check([], []);
+    act(() => setFilterSearch('source:no-such-log OR "line 2"'));
+    await check([other], []);
+    act(() => setFilterSearch("source:AppIntent.log id:42"));
+    await check([], []);
+    act(() => setFilterSearch("source:.log -source:Other.log"));
+    await check([app], []);
+  });
+
+  it.each(["single-file", "aggregate-folder"] as const)("applies analysis source labels after %s scope", async (mode) => {
+    seed([RECORD]);
+    const retired = { ...textLog(LOG_A, 1), retiredSource: { path: "C:/logs/AppIntent.log", identity: "old" } };
+    useLogStore.setState({
+      sourceOpenMode: mode,
+      activeSource: mode === "single-file" ? { kind: "file", path: LOG_A } : { kind: "folder", path: "C:/logs" },
+      entries: [retired, textLog(LOG_A, 2), textLog("C:/other/AppIntent.log", 3)],
+    });
+    useEvtxStore.getState().setFilterSearch("source:AppIntent.log");
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+    expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual([retired]);
+  });
+
   it("builds a new session with the entries of a text log opened after mount", async () => {
     seed([RECORD]);
     openTextLog(LOG_A, 2);

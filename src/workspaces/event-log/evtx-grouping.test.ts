@@ -37,6 +37,15 @@ describe("buildGroupedRows", () => {
     expect(rows.every((r) => r.kind === "record")).toBe(true);
   });
 
+  it("groups archive lines separately from genuine Event ID zero", () => {
+    const log = record({ id: 1, originKind: "log", eventRecordId: 42, eventId: 0 });
+    const event = record({ id: 2, originKind: "event", eventId: 0 });
+    const headers = (input: EvtxRecord[]) => groups(buildGroupedRows(input, ["eventId"], new Set()))
+      .map(({ label, count }) => [label, count]);
+    expect.soft(headers([log])).toEqual([["(no Event ID)", 1]]);
+    expect(headers([log, event])).toEqual([["(no Event ID)", 1], ["0", 1]]);
+  });
+
   it("emits a header per distinct value with its record count", () => {
     const rows = buildGroupedRows(
       [

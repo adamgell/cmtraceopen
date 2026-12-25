@@ -345,7 +345,11 @@ function liveCoverageSource(machine: string | null | undefined, channel: string)
 }
 
 function liveQueryFailure(machine: string | null, channel: string, message: string): EvtxCoverageGap {
-  return { ...liveCoverageSource(machine, channel), kind: "record", reason: `not read (${message})` };
+  return {
+    ...liveCoverageSource(machine, channel),
+    kind: "record",
+    reason: `query failed (${message})`,
+  };
 }
 
 type TailCoverageOwner = {
@@ -1540,6 +1544,22 @@ function coverageDetailBelongsToChannel(
   return coverageBelongsToChannel(detail.source, channel, null);
 }
 
+// A selected channel can have a read failure reported by another channel's watch.
+// Keep that evidence until the request actually retries the affected channel.
+function selectedUnreadGaps(state: EvtxState, retried: readonly string[]): EvtxCoverageGap[] {
+  const { remoteMachine } = state;
+  const unread = new Set(state.selectedChannels);
+  for (const channel of retried) unread.delete(channel);
+  const sources = new Set([...unread].map((channel) => liveCoverageSource(remoteMachine, channel).source));
+  return mergeStructuredCoverageGaps(state.coverageDetails, state.tailCoverageGaps).filter((gap) =>
+    !gap.kind.startsWith("tail") &&
+    (gap.remoteMachine ?? null) === remoteMachine &&
+    sources.has(gap.source) &&
+    (gap.unreadChannel === undefined ||
+      gap.source === liveCoverageSource(remoteMachine, gap.unreadChannel).source)
+  );
+}
+
 function mergeSourceCoverage(
   details: EvtxCoverageGap[],
   coverage: readonly EventLogSourceCoverage[] = [],
@@ -2394,25 +2414,25 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
         }
       }
       const refreshChannels = [...replay];
-      set((s) => ({
-        records: s.records.filter((record) => !refreshChannels.includes(record.channel)),
-        loadedChannels: new Set(
-          [...s.loadedChannels].filter((channel) => !refreshChannels.includes(channel))
-        ),
+      const retainedGaps = selectedUnreadGaps(state, refreshChannels);
+      set({
+        records: [],
+        loadedChannels: new Set<string>(),
         sourceManifest: null,
-        coverageGaps: s.coverageGaps.filter(
-          (gap) =>
-            !refreshChannels.some((channel) =>
-              coverageBelongsToChannel(gap, channel, s.remoteMachine)
-            )
+        coverageGaps: mergeCoverageGaps(
+          state.coverageGaps.filter((gap) => !refreshChannels.some((channel) =>
+            coverageBelongsToChannel(gap, channel, state.remoteMachine)
+          )),
+          retainedGaps.map(formatCoverageGap)
         ),
-        coverageDetails: s.coverageDetails.filter(
-          (detail) =>
-            !refreshChannels.some((channel) =>
-              coverageDetailBelongsToChannel(detail, channel, s.remoteMachine)
-            )
+        coverageDetails: mergeStructuredCoverageGaps(
+          state.coverageDetails.filter((detail) => !refreshChannels.some((channel) =>
+            coverageDetailBelongsToChannel(detail, channel, state.remoteMachine)
+          )),
+          retainedGaps
         ),
-      }));
+        tailCoverageGaps: state.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
+      });
       if (!isCurrentRequest(requestId)) return;
       if (get().loadGeneration !== generation) {
         deferRefreshForSourceOpen(get().loadGeneration, refreshChannels);
@@ -2458,7 +2478,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     const remoteMachine = state.remoteMachine;
     captureSelectedRecord(get().records, get().selectedRecordId);
     invalidateAllStreamedRecords(requestId);
-    // Only a committed full refresh replaces the rows and retires their coverage.
+    const retainedGaps = selectedUnreadGaps(current, loaded);
     retiringTailCoverage.clear();
     set({
       records: [],
@@ -2468,8 +2488,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadGeneration: generation,
       isLoading: true,
       loadError: mode === preserveSourceOpenError ? state.loadError : null,
-      coverageGaps: [],
-      coverageDetails: [],
+      coverageGaps: retainedGaps.map(formatCoverageGap),
+      coverageDetails: retainedGaps,
       tailCoverageGaps: current.tailCoverageGaps.filter((gap) => gap.kind === "tailStop"),
       archiveMembers: [],
     });
@@ -3919,7 +3939,9 @@ export async function cancelActiveLoad(): Promise<void> {
   if (waitingForClear?.requestId === activeRequestId) {
     const restored = settledCriteria(waitingForClear.criteria, false);
     automaticLoad = null;
-    if (beginRequest() === null) return;
+    const liveQuery = activeLiveQueryRequestId === activeRequestId;
+    if (beginRequest(liveQuery ? "liveQuery" : undefined) === null) return;
+    activeLiveQueryRequestId = null;
     useEvtxStore.setState({ ...restored, isLoading: false, loadingChannel: null, loadingProgress: null });
     return;
   }
