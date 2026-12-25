@@ -450,20 +450,25 @@ function isEvtxFieldResponse(value: unknown): boolean {
   );
 }
 
+function isEventRecordIdResponse(value: unknown, text: unknown): boolean {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return false;
+  if (text == null) return Number.isSafeInteger(value);
+  if (typeof text !== "string" || text.length > 20) return false;
+  const exactId = parseU64Text(text);
+  return exactId !== null && exactId.toString() === text && Number(exactId) === value;
+}
+
 function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
   if (
     !isCommandRecord(value) ||
-    !isFiniteCommandNumber(value.id) ||
-    !isFiniteCommandNumber(value.eventRecordId) ||
-    !(
-      value.eventRecordIdText === undefined ||
-      isNullableCommandString(value.eventRecordIdText)
-    ) ||
+    !isNonNegativeCommandCount(value.id) ||
+    !isEventRecordIdResponse(value.eventRecordId, value.eventRecordIdText) ||
     typeof value.timestamp !== "string" ||
     !(value.timestampEpoch === null || isFiniteCommandNumber(value.timestampEpoch)) ||
     typeof value.provider !== "string" ||
     typeof value.channel !== "string" ||
-    !isFiniteCommandNumber(value.eventId) ||
+    !isNonNegativeCommandCount(value.eventId) ||
+    value.eventId > 0xffff_ffff ||
     !(
       value.level === "Critical" ||
       value.level === "Error" ||
@@ -1493,19 +1498,10 @@ function isTailCoverage(value: unknown): value is EvtxCoverageGap[] {
 }
 
 function isEventLogTailRecord(value: unknown): value is EvtxRecord {
-  if (
-    !isEvtxRecordResponse(value) || !isNonNegativeCommandCount(value.id) ||
-    !isNonNegativeCommandCount(value.eventId) || value.eventId > 0xffff_ffff ||
-    (value.timestampEpoch !== null && !Number.isSafeInteger(value.timestampEpoch)) ||
-    !Number.isInteger(value.eventRecordId) || value.eventRecordId < 0
-  ) {
-    return false;
-  }
-  if (value.eventRecordIdText == null) return Number.isSafeInteger(value.eventRecordId);
-  if (value.eventRecordIdText.length > 20) return false;
-  const exactId = parseU64Text(value.eventRecordIdText);
-  return exactId !== null && exactId.toString() === value.eventRecordIdText &&
-    Number(exactId) === value.eventRecordId;
+  return (
+    isEvtxRecordResponse(value) &&
+    (value.timestampEpoch === null || Number.isSafeInteger(value.timestampEpoch))
+  );
 }
 
 // The sender can only replay a loss after that send failed. Sibling diagnostics
