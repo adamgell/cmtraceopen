@@ -149,9 +149,8 @@ export function EvtxInsightsRail({
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
-  // The session's scope is stored WITH the summary, so the scope line states the scope the shown
-  // numbers were built from, never the new count beside old numbers. It is the workspace's scope
-  // for that session, not the store's records now: the loaded count is read once, at the publish.
+  // Hidden arrivals can change the loaded count without changing the visible records.
+  // Keep the displayed summary’s latest scope while its replacement is pending.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
     archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord> | undefined;
@@ -159,13 +158,26 @@ export function EvtxInsightsRail({
     scope: ScopeDisclosureInput | null;
     coverageInput: readonly string[] | null;
   } | null>(null);
-  if (summary && lastBuildRef.current?.summary !== summary) {
+  const previous = lastBuildRef.current;
+  if (summary && previous?.summary !== summary) {
     lastBuildRef.current = {
       summary,
       archiveEvidenceRecords,
       records,
       scope,
       coverageInput: summaryCoverageInput,
+    };
+  } else if (
+    summary &&
+    !pending &&
+    previous?.records === records &&
+    previous?.scope &&
+    scope &&
+    previous.scope.loadedCount !== scope.loadedCount
+  ) {
+    lastBuildRef.current = {
+      ...previous,
+      scope: { ...previous.scope, loadedCount: scope.loadedCount },
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
