@@ -666,14 +666,16 @@ function LevelMixCard({
   total,
   sizes,
   visuals,
+  stale,
 }: {
   levelMix: LevelMixEntry[];
   total: number;
   sizes: RailSizes;
   visuals: EvtxVisualTokens;
+  stale: boolean;
 }) {
   return (
-    <RailCard title="Level mix" sizes={sizes}>
+    <RailCard title="Level mix" sizes={sizes} stale={stale}>
       <div
         role="img"
         aria-label={levelMix.map((entry) => `${entry.level} ${entry.count}`).join(", ")}
@@ -755,12 +757,14 @@ function TopEventIdsCard({
   visuals,
   onFilter,
   activeEventId,
+  stale,
 }: {
   topEventIds: TopEventId[];
   sizes: RailSizes;
   visuals: EvtxVisualTokens;
   onFilter?: (eventId: number) => void;
   activeEventId: number | null;
+  stale: boolean;
 }) {
   const styles = useTopEventIdStyles();
   const max = topEventIds[0]?.count ?? 1;
@@ -797,7 +801,7 @@ function TopEventIdsCard({
     </>
   );
   return (
-    <RailCard title="Top event IDs" sizes={sizes} caption={onFilter ? "click to filter" : undefined}>
+    <RailCard title="Top event IDs" sizes={sizes} stale={stale} caption={onFilter ? "click to filter" : undefined}>
       <ul style={{ display: "grid", gap: "4px", margin: 0, padding: 0, listStyle: "none" }}>
         {topEventIds.map((entry) => {
           const pressed = onFilter !== undefined && entry.eventId === activeEventId;
@@ -1097,10 +1101,13 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   );
   const engineBounded = useMemo(() => (summary ? summaryIsBounded(summary) : false), [summary]);
 
+  // A first build has current records. A refresh retains the previous diagnosis and its rows.
+  const staleRecords = updating && summary !== null;
   const recordCards = recordSummary && (
     <>
       {recordSummary.levelMix.length > 0 && (
         <LevelMixCard
+          stale={staleRecords}
           levelMix={recordSummary.levelMix}
           total={recordSummary.total}
           sizes={sizes}
@@ -1112,7 +1119,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
           topEventIds={recordSummary.topEventIds}
           sizes={sizes}
           visuals={visuals}
-          onFilter={onFilterToEventId}
+          stale={staleRecords}
+          onFilter={staleRecords ? undefined : onFilterToEventId}
           activeEventId={activeEventId}
         />
       )}
