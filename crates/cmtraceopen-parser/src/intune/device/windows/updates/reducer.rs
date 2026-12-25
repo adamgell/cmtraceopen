@@ -875,6 +875,17 @@ fn build_transaction(
             state = UpdateTransactionState::InsufficientEvidence;
         }
     }
+    // An unplaced opposing outcome may have followed the dated install result.
+    if observations.iter().any(|reading| {
+        matches!(
+            (state, reading.event_id),
+            (UpdateTransactionState::Installed, Some(20))
+                | (UpdateTransactionState::InstallFailed, Some(19))
+        ) && reading.is_update_client_evidence()
+            && context_instant(&reading.context).is_none()
+    }) {
+        state = UpdateTransactionState::InsufficientEvidence;
+    }
     let error = terminal_error(observations, state);
     let readings_are_placed = observations
         .iter()

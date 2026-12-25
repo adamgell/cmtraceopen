@@ -1713,6 +1713,44 @@ fn install_with_later_capped_failure() -> UpdateEvidenceBundle {
 }
 
 #[test]
+fn unplaced_conflicting_install_outcomes_cannot_confirm_a_terminal_state() {
+    use UpdateTransactionState::{InstallFailed, Installed, InsufficientEvidence};
+
+    for (unplaced, same_result, expected) in [
+        (1, false, InsufficientEvidence),
+        (0, false, InsufficientEvidence),
+        (1, true, Installed),
+        (0, true, InstallFailed),
+    ] {
+        let mut bundle = install_with_later_capped_failure();
+        bundle.events[1].context.access_state = IntuneAccessState::Available;
+        bundle.events[1].activity_id = Some("{aaaaaaaa-0000-0000-0000-000000000001}".into());
+        bundle.events[unplaced].context.source_timestamp = None;
+        if same_result {
+            bundle.events[unplaced].event_id = bundle.events[1 - unplaced].event_id;
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            assert_eq!(snapshot.update_chain.transactions.len(), 1);
+            let tx = &snapshot.update_chain.transactions[0];
+            assert_eq!(tx.evidence.len(), 2);
+            assert_eq!(
+                tx.state, expected,
+                "unplaced={unplaced}, same_result={same_result}"
+            );
+            if !same_result {
+                assert!(tx.error.is_none());
+                assert!(!snapshot.findings.iter().any(|f| {
+                    f.finding_id.contains("/installed/")
+                        || f.finding_id.contains("/install-failed/")
+                }));
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
 fn a_later_capped_install_failure_blocks_only_the_matching_success() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
