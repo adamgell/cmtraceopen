@@ -361,7 +361,7 @@ describe("selectedRecordRowId", () => {
     const original = eventItem(1, T0).origin;
     if (original.kind !== "event") throw new Error("expected an event origin");
     const twin = { ...original, stableId: "copy" };
-    const unplaced: UnplacedItem = { origin: twin, reason: "missingTimestamp", message: null };
+    const unplaced: UnplacedItem = { origin: twin, reason: "missingTimestamp", message: "message 1" };
     const snapshot = pair({
       unplacedList: { items: [unplaced], total: 1 },
       scan: { state: "incomplete", stoppedBy: "budget" },
@@ -391,7 +391,7 @@ describe("selectedRecordRowId", () => {
     const origin = eventItem(1, T0).origin;
     const snapshot = pair({
       items: [eventItem(2, T0 + 6_000)],
-      unplacedList: { items: [{ origin, reason: "missingTimestamp", message: null }], total: 1 },
+      unplacedList: { items: [{ origin, reason: "missingTimestamp", message: "message 1" }], total: 1 },
     });
     const origins = new Map(snapshot.origins);
     origins.set(timelineOriginId(origin), origin);
@@ -614,7 +614,7 @@ describe("the Not placed card", () => {
   const unplaced = (n: number): UnplacedItem => ({
     reason: "missingTimestamp",
     origin: logItem(n, 0).origin,
-    message: null,
+    message: `log line ${n}`,
   });
 
   it("is absent when there is no run, and when the engine counted none", () => {

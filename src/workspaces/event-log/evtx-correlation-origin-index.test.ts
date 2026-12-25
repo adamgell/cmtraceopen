@@ -2062,7 +2062,7 @@ describe("originsNaming: the origins of a list of entries that name one record (
     const second = originOf(selected, { provider: "Other" });
     for (const order of [[first, second], [second, first]]) {
       const lookup = originLookup([], order.map((origin) => ({
-        origin, reason: "missingTimestamp" as const, message: null,
+        origin, reason: "missingTimestamp" as const, message: selected.message,
       })));
       expect(lookup.size).toBe(1);
       expect(originsNaming(selected, lookup.values())).toEqual(new Set());
