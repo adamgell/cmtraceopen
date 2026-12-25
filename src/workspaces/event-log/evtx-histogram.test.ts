@@ -561,8 +561,8 @@ describe("text", () => {
     );
   });
 
-  it("writes thousands with separators", () => {
-    expect(describeCounts(bucket({ Information: 12345 }))).toContain("12,345 info");
+  it("uses the local number format for thousands", () => {
+    expect(describeCounts(bucket({ Information: 12345 }))).toContain(`${(12345).toLocaleString()} info`);
   });
 
   it("gives a bucket across a DST change its own zone", () => {
@@ -622,7 +622,9 @@ describe("text", () => {
 
   it("writes the untimed and coverage notes, singular for one", () => {
     expect(describeUntimed(1)).toBe("1 event without a timestamp is not charted.");
-    expect(describeUntimed(2500)).toBe("2,500 events without a timestamp are not charted.");
+    expect(describeUntimed(2500)).toBe(
+      `${(2500).toLocaleString()} events without a timestamp are not charted.`,
+    );
     expect(describeCoverage(1)).toContain("1 gap in this view");
     expect(describeCoverage(3)).toContain("3 gaps in this view");
   });

@@ -374,6 +374,7 @@ describe("EvtxHistogram", () => {
     // The whole string is still carried by the slider's value text.
     fireEvent.focus(screen.getByRole("slider", { name: "Time range" }));
     const text = requireFixture(requireFixture(container.querySelector("[data-evtx-cursor-text]")).textContent);
+    expect(text.trim()).not.toBe("");
     expect(screen.getByRole("slider", { name: "Time range" }).getAttribute("aria-valuetext")).toContain(text);
   });
 
