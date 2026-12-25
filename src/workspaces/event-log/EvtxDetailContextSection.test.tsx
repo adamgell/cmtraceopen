@@ -210,6 +210,44 @@ describe("when the section reads its window", () => {
     expect(section()).toHaveTextContent("The search stopped at ±2 min because the next read could exceed its memory limit.");
   });
 
+  it("keeps validated rows when the five-minute continuation fails", async () => {
+    const { deps, queryWindow, queryTimelinePage } = makeDeps();
+    const nearby = around();
+    const start = t - DETAIL_CONTEXT_HALF_WIDTH_MS;
+    const prefix = [eventItem(5, start), eventItem(6, start + 1)];
+    const totalItems = prefix.length + nearby.length;
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) => {
+      if (startMs === start) {
+        return {
+          ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, prefix),
+          totalItems,
+          windowItems: totalItems,
+          omittedItems: nearby.length,
+          nextOffset: prefix.length,
+        };
+      }
+      return {
+        ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, nearby),
+        offset: prefix.length,
+        totalItems,
+      };
+    });
+    queryTimelinePage.mockRejectedValue(new Error("timeline down"));
+
+    render(tree({ deps }));
+
+    await waitFor(() => expect(section()).toHaveTextContent("timeline down"));
+    expect(queryTimelinePage).toHaveBeenCalledWith(STATUS.sessionId, prefix.length, nearby.length);
+    const context = within(section());
+    const rows = context.getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual(
+      nearby.map((item) => item.message),
+    );
+    expect(rows[1]).toHaveAttribute("aria-current", "true");
+    expect(context.getByText("4 entries within ±2 min")).toBeInTheDocument();
+    expect(context.queryByText(/^(?:\d+ nearest of )?\d+ entries within ±5 min$/)).not.toBeInTheDocument();
+  });
+
   it("reads the whole ±5 min when the narrower windows hold fewer than 12 entries", async () => {
     const { deps, queryWindow } = makeDeps();
     render(tree({ deps }));

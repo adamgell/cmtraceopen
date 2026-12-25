@@ -471,6 +471,9 @@ export function windowNotice(
     if (window.stoppedBy === "callLimit") {
       return `The search stopped at ${windowWidthLabel(window.halfWidthMs)} because it reached its call limit.`;
     }
+    if (window.stoppedBy === "error") {
+      return `The search stopped at ${windowWidthLabel(window.halfWidthMs)} because a wider read failed${window.error === null ? "" : ` (${window.error})`}.`;
+    }
     return window.stoppedBy === "budget"
       ? `The search stopped at ${windowWidthLabel(window.halfWidthMs)} because the next read could exceed its memory limit.`
       : null;

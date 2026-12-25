@@ -668,17 +668,23 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     setRetryNonce((nonce) => nonce + 1);
   }, []);
 
-  // Keep the latest loaded count with the model while a replacement scan runs.
-  const displayed = run.detail ?? run.counts;
-  if (
-    displayed &&
-    displayed.builtFor === key &&
-    displayed.scope &&
-    scope &&
-    displayed.scope.loadedCount !== scope.loadedCount
-  ) {
-    const updated = { ...displayed, scope };
-    setRun(run.detail ? { ...run, detail: updated } : { ...run, counts: updated });
+  // A hidden arrival updates the loaded count only for snapshots of the current session.
+  const loadedCount = scope?.loadedCount;
+  const refreshLoadedCount = (snapshot: ModelState | null): ModelState | null => {
+    if (
+      !snapshot?.scope ||
+      snapshot.builtFor !== key ||
+      loadedCount === undefined ||
+      snapshot.scope.loadedCount === loadedCount
+    ) {
+      return snapshot;
+    }
+    return { ...snapshot, scope: { ...snapshot.scope, loadedCount } };
+  };
+  const detail = refreshLoadedCount(run.detail);
+  const counts = refreshLoadedCount(run.counts);
+  if (detail !== run.detail || counts !== run.counts) {
+    setRun({ ...run, detail, counts });
   }
 
   return useMemo<EvtxCorrelationData>(() => {
