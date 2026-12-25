@@ -539,12 +539,9 @@ export const NOT_IN_TIMELINE_NOTE =
 export const NOT_READ_NOTE =
   "The read of this window stopped before this event was found, so whether it is among the entries, and what it is linked to, are not known.";
 
-/**
- * Several entries of the window each match the selected event, so which one it is cannot be told.
- * They are named by count and left out of the context, since each of them could be the event.
- */
+/** Several entries match the event or share an ID that prevents a unique identification. */
 export function ambiguousEventNote(candidates: number): string {
-  return `${count(candidates)} entries of this window match this event, so which one it is cannot be told. They are not drawn as context, and no link is shown.`;
+  return `The timeline cannot identify a unique entry for this event among ${count(candidates)} entries in this window. They are not drawn as context, and no link is shown.`;
 }
 
 /**
@@ -637,8 +634,9 @@ export function nearbyReason(reason: NearbyReason): string {
   }
 }
 
-/** The line after the dock's plot when a cap left entries, sources or connectors undrawn. */
+/** What the dock withheld because of identity conflicts or drawing limits. */
 export function dockOmissionNotice(input: {
+  conflictingMarkers: number;
   omittedMarkers: number;
   omittedNearby: number;
   omittedConnectors: number;
@@ -646,6 +644,11 @@ export function dockOmissionNotice(input: {
   omittedSourceEntries: number;
 }): string | null {
   const parts: string[] = [];
+  if (input.conflictingMarkers > 0) {
+    parts.push(
+      `${count(input.conflictingMarkers)} ${input.conflictingMarkers === 1 ? "marker not drawn because distinct events share its ID" : "markers not drawn because distinct events share their IDs"}`,
+    );
+  }
   if (input.omittedSources > 0) {
     parts.push(
       `${count(input.omittedSources)} more ${input.omittedSources === 1 ? "source" : "sources"} not drawn (${count(input.omittedSourceEntries)} ${input.omittedSourceEntries === 1 ? "entry" : "entries"})`,
@@ -685,6 +688,6 @@ export function openDisabledText(reason: OpenDisabled): string {
     case "notInChain":
       return "Not in a loaded chain.";
     case "ambiguous":
-      return "More than one entry matches this event.";
+      return "The timeline entry for this event is ambiguous.";
   }
 }

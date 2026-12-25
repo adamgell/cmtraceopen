@@ -68,6 +68,7 @@ import {
   isUnmatchableEvent,
   itemsByOriginId,
   logOriginNamesRecord,
+  originLookup,
   resolveOriginRecords,
 } from "./evtx-correlation-origin-index";
 import {
@@ -329,32 +330,40 @@ export function buildDockModel(input: DockModelInput): DockModel {
   const paired = counts !== null && counts.builtFor === window.sessionKey;
   const pairedCounts = paired ? counts : null;
   const updating = pairedCounts !== null && pairedCounts.updating;
+  // A stable ID may cover several event joins. Match before choosing a display representative.
+  const unmatchable = isUnmatchableEvent(record);
+  const naming = unmatchable ? new Set<string>() : originsNaming(record, window.items);
+  const conflicts = new Set<string>();
+  let candidates = naming.size;
+  for (const [id, origins] of originLookup(window.items, [])) {
+    if (!Array.isArray(origins)) continue;
+    conflicts.add(id);
+    if (naming.size === 1 && naming.has(id)) candidates = origins.length;
+  }
   const byId = itemsByOriginId(window.items);
   const items = [...byId.values()];
-
-  // ---- the selected event, in the window ----
-  const unmatchable = isUnmatchableEvent(record);
-  const naming = unmatchable ? new Set<string>() : originsNaming(record, items);
   const selected: DockSelected = unmatchable
     ? { status: "unmatchable" }
-    : naming.size === 1
+    : candidates === 1
       ? { status: "found", originId: [...naming][0] as string }
-      : naming.size > 1
-        ? { status: "ambiguous", candidates: naming.size }
+      : candidates > 1
+        ? { status: "ambiguous", candidates }
         : window.complete
           ? { status: "notInTimeline" }
           : { status: "notRead" };
   const originId = selected.status === "found" ? selected.originId : null;
   // An entry's link to the selected event can be said only when the event is identified.
   const identified = selected.status === "found" || selected.status === "notInTimeline";
-  // What may be drawn: nothing when the event cannot be told from the entries, and not the entries
-  // that could each be the event when several name it.
+  // Withhold shared IDs from both members and context so a click cannot target one provider.
   const drawItems =
     selected.status === "unmatchable"
       ? []
-      : selected.status === "ambiguous"
-        ? items.filter((item) => !naming.has(timelineOriginId(item.origin)))
-        : items;
+      : conflicts.size === 0 && selected.status !== "ambiguous"
+        ? items
+        : items.filter(({ origin }) => {
+            const id = timelineOriginId(origin);
+            return !conflicts.has(id) && (selected.status !== "ambiguous" || !naming.has(id));
+          });
 
   // ---- its rows, from the uncapped index of the SAME session ----
   const rows =
@@ -381,8 +390,9 @@ export function buildDockModel(input: DockModelInput): DockModel {
     entriesInLane.set(key, (entriesInLane.get(key) ?? 0) + 1);
   }
   const selectedLane = originId === null ? null : laneKeyOf((byId.get(originId) as TimelineItem).origin);
+  const resolvedMembers = [...readMembers].filter((id) => !conflicts.has(id));
   const memberLanes = new Set(
-    [...readMembers].map((id) => laneKeyOf((byId.get(id) as TimelineItem).origin)),
+    resolvedMembers.map((id) => laneKeyOf((byId.get(id) as TimelineItem).origin)),
   );
   const priority = (key: string) => (key === selectedLane ? 0 : memberLanes.has(key) ? 1 : 2);
   const chosenLanes = new Set(
@@ -465,7 +475,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
   // ---- the summary of the row ----
   const keys = row === null ? null : keyHeader(row.keys);
   const lanesByKey = new Map(allLaneInfos.map((lane) => [lane.key, lane]));
-  const memberItems = [...readMembers].sort(byTime);
+  const memberItems = resolvedMembers.sort(byTime);
   const steps: DockStep[] = memberItems.slice(0, DOCK_STEP_CAP).map((id) => {
     const item = byId.get(id) as TimelineItem;
     return {
@@ -482,9 +492,9 @@ export function buildDockModel(input: DockModelInput): DockModel {
       : {
           id: row.id,
           strength: row.strength,
-          // The title is the model's own (D19) only when every entry of the row was read.
+          // Only derive a title when every member has an unambiguous item in the window.
           title:
-            notShown === 0
+            memberItems.length === rowMembers.length
               ? (derivedTitle(rowMembers, byId) ??
                 partialChainTitle(row.memberCount, readMembers.size, window.complete))
               : partialChainTitle(row.memberCount, readMembers.size, window.complete),
@@ -551,6 +561,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
   }
   push(
     dockOmissionNotice({
+      conflictingMarkers: conflicts.size,
       omittedMarkers: plot.omittedMarkers,
       omittedNearby: context.length - drawnContext.length + plot.omittedNearby,
       omittedConnectors: plot.omittedConnectors,
@@ -564,7 +575,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
     selectedLane === null ? true : laneKeyOf(item.origin) !== selectedLane,
   );
   const empty =
-    window.complete && !hasOtherSource
+    window.complete && conflicts.size === 0 && !hasOtherSource
       ? emptyWindowText({
           halfWidthMs: window.halfWidthMs,
           narrowed: scopeNarrowed,
@@ -580,7 +591,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
         })
       : null;
 
-  const moreSteps = Math.max(0, readMembers.size - steps.length);
+  const moreSteps = memberItems.length - steps.length;
   const moreNearby = Math.max(0, allContextCount - nearby.length);
 
   const open: DockReady["open"] = updating
