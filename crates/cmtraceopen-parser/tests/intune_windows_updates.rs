@@ -3245,29 +3245,39 @@ fn policy_export_protects_setting_id_beside_a_valid_uri() {
 
 #[test]
 fn policy_export_protects_a_private_uri_in_the_conflict_and_finding_id() {
-    let mut bundle = privacy_setting_reports();
-    let node = "./Device/Vendor/MSFT/Policy/Config/Update/DeferQualityUpdatesPeriodInDays/fixture.owner@example.invalid";
-    for report in &mut bundle.setting_reports {
-        report.setting_uri = Some(node.into());
+    for (node, private) in [
+        (
+            "./Device/Vendor/MSFT/Policy/Config/Update/DeferQualityUpdatesPeriodInDays/fixture.owner@example.invalid",
+            "fixture.owner",
+        ),
+        (
+            "./Device/Vendor/MSFT/Policy/Config/Update/PRIVATE-SRV01",
+            "PRIVATE-SRV01",
+        ),
+    ] {
+        let mut bundle = privacy_setting_reports();
+        for report in &mut bundle.setting_reports {
+            report.setting_uri = Some(node.into());
+        }
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.policy_chain.conflicts[0].node, node);
+        assert!(snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with(node)));
+        let exported = redacted_export_projection(&snapshot).unwrap();
+        assert_eq!(exported.policy_chain.state, PolicyChainState::Conflicted);
+        let conflict = &exported.policy_chain.conflicts[0];
+        assert_eq!(conflict.evidence.len(), 2);
+        let id = format!("{POLICY_FINDING_PREFIX}/conflict/{}", conflict.node);
+        assert!(exported
+            .findings
+            .iter()
+            .any(|f| f.finding_id == id && f.evidence == conflict.evidence));
+        assert!(!serde_json::to_string(&exported)
+            .unwrap()
+            .contains(private));
     }
-    let snapshot = analyze_update_bundle(&bundle);
-    assert_eq!(snapshot.policy_chain.conflicts[0].node, node);
-    assert!(snapshot
-        .findings
-        .iter()
-        .any(|f| f.finding_id.ends_with(node)));
-    let exported = redacted_export_projection(&snapshot).unwrap();
-    assert_eq!(exported.policy_chain.state, PolicyChainState::Conflicted);
-    let conflict = &exported.policy_chain.conflicts[0];
-    assert_eq!(conflict.evidence.len(), 2);
-    let id = format!("{POLICY_FINDING_PREFIX}/conflict/{}", conflict.node);
-    assert!(exported
-        .findings
-        .iter()
-        .any(|f| f.finding_id == id && f.evidence == conflict.evidence));
-    assert!(!serde_json::to_string(&exported)
-        .unwrap()
-        .contains("fixture.owner"));
 }
 
 #[test]

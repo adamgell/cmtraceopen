@@ -163,12 +163,22 @@ fn update_policy_key(key: &str) -> bool {
     .any(|known| key.trim_start_matches('\\').eq_ignore_ascii_case(known))
 }
 
+fn known_update_setting(name: &str) -> bool {
+    known_update_value(name)
+        || [
+            "DeferQualityUpdatesPeriodInDays",
+            "ConfigureDeadlineForQualityUpdates",
+        ]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
 fn public_policy_location(value: &str) -> bool {
-    if plain_reference(value) {
+    if value.eq_ignore_ascii_case("Update") || known_update_setting(value) {
         return true;
     }
     if let Some((area, name)) = value.rsplit_once('/') {
-        return plain_reference(name)
+        return known_update_setting(name)
             && [
                 "Update",
                 "./Device/Vendor/MSFT/Policy/Config/Update",
