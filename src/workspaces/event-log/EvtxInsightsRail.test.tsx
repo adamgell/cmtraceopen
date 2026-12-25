@@ -364,6 +364,48 @@ describe("EvtxInsightsRail", () => {
       expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     });
 
+    const firstBatch = [{ ...RECORD, id: 2, eventRecordId: 102, eventId: 1001 }];
+
+    function mountLoadingRail() {
+      useEvtxStore.setState({ sourceMode: "live", isLoading: true, records: firstBatch, selectedRecordId: null });
+      return render(<EvtxInsightsRail summary={null} records={firstBatch} pending />);
+    }
+
+    it("keeps Details when Application arrives before the selected System event on refresh", () => {
+      const selected = { ...RECORD, channel: "System" };
+      useEvtxStore.setState({ sourceMode: "live", records: [selected], selectedRecordId: selected.id });
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      const initial = render(<EvtxInsightsRail summary={SUMMARY} records={[selected]} />);
+      expect(tab("Event 1000")).toHaveAttribute("aria-selected", "true");
+      initial.unmount();
+      const { rerender } = mountLoadingRail();
+      expect.soft(tab("Details")).toHaveAttribute("aria-selected", "true");
+      const records = [...firstBatch, { ...selected, id: 3 }];
+      act(() => useEvtxStore.setState({ records, selectedRecordId: 3, isLoading: false }));
+      rerender(<EvtxInsightsRail summary={SUMMARY} records={records} />);
+      expect(tab("Event 1000")).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("region", { name: "Event log details" })).toBeVisible();
+    });
+
+    it("normalizes saved Details only when loading finishes without a selection", () => {
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      mountLoadingRail();
+      expect(tab("Details")).toHaveAttribute("aria-selected", "true");
+      act(() => useEvtxStore.setState({ isLoading: false }));
+      expect(tab("Insights")).toHaveAttribute("aria-selected", "true");
+      expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    });
+
+    it("respects an explicit return to empty Details during loading", () => {
+      useEvtxLayoutStore.setState({ railTab: "details" });
+      mountLoadingRail();
+      fireEvent.click(tab("Insights"));
+      fireEvent.click(tab("Details"));
+      act(() => useEvtxStore.setState({ isLoading: false }));
+      expect(tab("Details")).toHaveAttribute("aria-selected", "true");
+      expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+    });
+
     it("restores the Insights scroll offset after the rail is hidden and shown again", () => {
       render(<EvtxInsightsRail summary={withGap} records={[RECORD]} />);
       const panel = document.getElementById(evtxRailPanelId("insights")) as HTMLElement;
@@ -391,6 +433,32 @@ describe("EvtxInsightsRail", () => {
       expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent(
         "Scoped to 3 visible events",
       );
+    });
+
+    it("keeps partial refresh counts out of the previous diagnosis", () => {
+      vi.useFakeTimers();
+      try {
+        useEvtxStore.setState({ sourceMode: "live" });
+        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
+        const partial = [...firstBatch, { ...RECORD, id: 3, eventRecordId: 103, eventId: 1001 }];
+        act(() => useEvtxStore.setState({ isLoading: true, records: partial }));
+        for (const records of [partial, []]) {
+          rerender(<EvtxInsightsRail summary={null} records={records} pending />);
+          act(() => void vi.advanceTimersByTime(75));
+          expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent("Scoped to 1 visible event");
+          expect.soft(screen.getByRole("region", { name: "Level mix" })).toHaveTextContent("Error 1");
+          expect.soft(screen.getByRole("region", { name: "Top event IDs" })).not.toHaveTextContent("1001");
+        }
+        const complete = [...partial, RECORD];
+        act(() => useEvtxStore.setState({ isLoading: false, records: complete }));
+        rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={complete} />);
+        act(() => void vi.advanceTimersByTime(75));
+        expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent("Scoped to 3 visible events");
+        expect(screen.getByRole("region", { name: "Level mix" })).toHaveTextContent("Error 3");
+        expect(screen.getByRole("region", { name: "Top event IDs" })).toHaveTextContent("1001");
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("suppresses the Details callout while a rebuild is pending", () => {
