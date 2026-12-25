@@ -458,12 +458,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       items: page?.unplacedPreview ?? [],
       total: knownTotal(page?.totalUnplaced),
     };
+    const unplacedListComplete =
+      unplacedList.total !== null &&
+      unplacedList.items.length === unplacedList.total &&
+      unplacedList.total === status.totalUnplaced;
     const unplacedEvidence = (scanComplete: boolean): UnplacedEvidence => ({
       scanComplete,
-      unplacedListComplete:
-        unplacedList.total !== null &&
-        unplacedList.items.length === unplacedList.total &&
-        unplacedList.total === status.totalUnplaced,
+      unplacedListComplete,
       unplacedIds: new Set(unplacedList.items.map((entry) => timelineOriginId(entry.origin))),
     });
 
@@ -518,7 +519,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             model,
             hasItems: false,
             itemsById: NO_ITEMS,
-            origins: originLookup([], unplacedList.items),
+            // An unscanned placed origin may share an ID with a previewed unplaced origin.
+            origins: null,
             edges: edgeState(loadedEdges),
             gaps,
             scope,
@@ -619,7 +621,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           model: full,
           hasItems: true,
           itemsById,
-          origins: originLookup(itemsById.values(), resolvedUnplaced),
+          origins: unplacedListComplete ? originLookup(resolvedItems, resolvedUnplaced) : null,
           edges: edgeState(loadedEdges),
           gaps: counts.gaps,
           scope,
@@ -666,7 +668,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       model: primary?.model ?? null,
       hasItems: primary?.hasItems ?? false,
       itemsById: primary?.itemsById ?? NO_ITEMS,
-      origins: primary?.origins ?? NO_ORIGINS,
+      origins: primary === null ? NO_ORIGINS : primary.origins,
       edges: primary?.edges ?? NO_EDGES,
       gaps: primary?.gaps ?? UNKNOWN_CORRELATION_GAPS,
       scope: primary?.scope ?? null,

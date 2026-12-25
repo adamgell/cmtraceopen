@@ -8,8 +8,9 @@
  * histogram and no diagnosis. Escape is spent here with `preventDefault`, so the workspace's own
  * Escape handler, which clears that criterion, does not also run.
  *
- * Paint, in document order: the wash, the bars, then the handles (`data-evtx-layer`, like the
- * histogram's brush). The wash is behind the bars because over them a bar measures 1.80 to 3.38:1 in
+ * Document order is wash, bars, then handles (`data-evtx-layer`, like the histogram's brush).
+ * All bars paint above the handle strokes so even a 3 px span stays visible. The bars
+ * ignore pointer events. The wash is behind the bars because over them a bar measures 1.80 to 3.38:1 in
  * every theme; its opacity is solved from the token map (`overviewBandOpacity`), so every bar keeps
  * 3:1 on it (Adam's criterion on #840). The selected chain's bar is solid; the others are drawn at
  * 40% in their FILL only, with a full-opacity 1 px outline, because a bar faded as a whole misses
@@ -240,10 +241,17 @@ export function EvtxCorrelationOverview({
           marginLeft: `min(0px, calc(${100 - fractions.left * 100}% - ${BAND_MIN_DRAWN_PX}px))`,
         };
 
-  const msAt = (clientX: number): number | null => {
+  const msAt = (clientX: number, drag?: BandDrag): number | null => {
     const rect = boxRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return null;
-    return fractionToMs((clientX - rect.left) / rect.width, domain);
+    const fraction = (clientX - rect.left) / rect.width;
+    const ms = fractionToMs(fraction, domain);
+    if (!drag || (fraction >= 0 && fraction <= 1)) return ms;
+    // Outside the strip, bring the moving edge to the boundary even when the
+    // minimum drawn width put the grab point outside the actual time window.
+    const start = drag.part === "start" || (drag.part === "body" && fraction < 0);
+    const edge = start ? drag.origin.startMs : drag.origin.endMs;
+    return drag.grabMs + (ms - edge);
   };
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
@@ -266,7 +274,7 @@ export function EvtxCorrelationOverview({
     const release = event.type === "pointerup";
     if (release || event.buttons === 0) dragRef.current = null;
     if (!release && event.buttons === 0) return;
-    const ms = msAt(event.clientX);
+    const ms = msAt(event.clientX, current.drag);
     if (ms === null || ms === current.lastMs) return;
     current.lastMs = ms;
     onWindowChange(dragBand(current.drag, ms, domain));
@@ -361,9 +369,11 @@ export function EvtxCorrelationOverview({
                   left: `${bar.left * 100}%`,
                   width: `${bar.width * 100}%`,
                   minWidth: `${BAR_MIN_DRAWN_PX}px`,
+                  marginLeft: `min(0px, calc(${100 - bar.left * 100}% - ${BAR_MIN_DRAWN_PX}px))`,
                   top: `${rowTop(bar.row)}px`,
                   height: `${OVERVIEW_BAR_HEIGHT_PX}px`,
                   border: `1px solid ${color}`,
+                  zIndex: 1,
                 }}
               >
                 <span

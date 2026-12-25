@@ -43,7 +43,12 @@ function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
 export function EvtxTimeline({
   nowEpoch,
   bodyRef,
-}: { nowEpoch?: number; bodyRef?: React.Ref<HTMLDivElement> } = {}) {
+  selectionRecords,
+}: {
+  nowEpoch?: number;
+  bodyRef?: React.Ref<HTMLDivElement>;
+  selectionRecords?: readonly EvtxRecord[];
+} = {}) {
   const [liveNowEpoch, setLiveNowEpoch] = useState(() => Date.now());
   useEffect(() => {
     if (nowEpoch !== undefined) return;
@@ -200,14 +205,15 @@ export function EvtxTimeline({
   }, []);
 
 
-  // A collapsed Table group can contain a selection made in Grouped or Correlation.
-  // Clear only when the record is filtered out or no longer loaded.
+  // Selection follows the active view's records, including collapsed groups. Timeline keeps
+  // unbrushed events selectable while this grid stays mounted with its brushed rows.
+  const selectionScope = selectionRecords ?? filteredRecords;
   useEffect(() => {
     if (selectedRecordId === null || rowIndexByRecordId.has(selectedRecordId)) return;
-    if (!filteredRecords.some((record) => record.id === selectedRecordId)) {
+    if (!selectionScope.some((record) => record.id === selectedRecordId)) {
       setSelectedRecordId(null);
     }
-  }, [filteredRecords, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
+  }, [selectionScope, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,

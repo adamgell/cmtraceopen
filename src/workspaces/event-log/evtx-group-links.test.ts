@@ -58,6 +58,16 @@ it.each([
   expect(await links(records, items)).toEqual(new Set(collision ? [] : [1, 2]));
 });
 
+it.each([[false, false], [false, true], [true, false], [true, true]] as const)(
+  "checks grouped event ID absence on row=%s and origin=%s", async (rowMissing, originMissing) => {
+    const record = { ...recordFor(1), eventId: 0, eventIdMissing: rowMissing };
+    const item = eventItem(1, T0 + 1_000);
+    Object.assign(item.origin, { eventId: 0 }, originMissing ? { eventIdMissing: true } : {});
+    const actual = await links([record, recordFor(2)], [item, eventItem(2, T0 + 2_000)]);
+    expect(actual).toEqual(new Set(rowMissing === originMissing ? [1, 2] : []));
+  },
+);
+
 it("keeps the unique native link in either record order when the transport key is shared", async () => {
   const long = { ...recordFor(1), sourceLabel, computer };
   const literal = { ...recordFor(1), id: 3, sourceLabel: transport.source, computer: transport.machine };

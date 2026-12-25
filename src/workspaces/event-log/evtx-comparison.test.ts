@@ -210,6 +210,20 @@ describe("createAggregator", () => {
     expect(outsideWindowRecords).toBe(0);
   });
 
+  it("keeps a missing Event ID in comparison counts without creating a zero identity", () => {
+    const prior = priorFor();
+    const aggregator = createAggregator(prior, visibility());
+    const fields = { timestampEpoch: prior.fromMs + HOUR, provider: "A", eventId: 0 };
+    aggregator.add([record({ ...fields, eventIdMissing: true, level: "Error" })]);
+    const { counts } = aggregator.finish();
+    expect(counts.total).toBe(1);
+    expect(counts.levels.Error).toBe(1);
+    expect(counts.channels.get("System")).toBe(1);
+    expect.soft(counts.distinctEvents.size).toBe(0);
+    aggregator.add([record(fields)]);
+    expect([...aggregator.finish().counts.distinctEvents]).toEqual([eventIdentityKey("A", 0)]);
+  });
+
   describe("archived text-log lines", () => {
     it("count in the totals and levels the Charts tiles count, but are no event identity and no channel", () => {
       const prior = priorFor();

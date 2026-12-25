@@ -73,6 +73,19 @@ describe("assertUnifiedTimelineShape", () => {
     origin: eventOrigin,
   };
 
+  it("preserves a missing Event ID through timeline decoding and labels", () => {
+    const zero = { ...eventOrigin, eventId: 0 };
+    const items = [
+      { ...item, origin: zero },
+      { ...item, origin: { ...zero, eventIdMissing: true } },
+    ];
+    const [known, missing] = assertUnifiedTimelineShape({ ...timeline(), items }).items;
+    expect(originLabel(known.origin)).toBe("Admin (0)");
+    expect(originDetail(known.origin)).toContain("event 0");
+    expect(originLabel(missing.origin)).toBe("Admin (no event ID)");
+    expect(originDetail(missing.origin)).toContain("(no event ID)");
+  });
+
   it("preserves true, false and omitted messageProjected values", () => {
     const items = [
       { ...item, messageProjected: true },
