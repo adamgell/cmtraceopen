@@ -60,6 +60,13 @@ describe("sanitizeCriteria", () => {
     });
   });
 
+  it("keeps the first occurrence of each grouping field in order", () => {
+    const criteria = sanitizeCriteria({
+      afterLoad: { groupBy: ["provider", "level", "provider", "level"] },
+    });
+    expect(criteria.afterLoad.groupBy).toEqual(["provider", "level"]);
+  });
+
   it("drops unrecognised levels and group fields rather than trusting the file", () => {
     // Import files are hand-edited and shared; an unknown value must not widen a filter.
     const criteria = sanitizeCriteria({

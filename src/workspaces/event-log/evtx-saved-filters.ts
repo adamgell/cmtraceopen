@@ -112,7 +112,7 @@ export function sanitizeCriteria(input: unknown): EvtxFilterCriteria {
       search: typeof onLoad.search === "string" ? onLoad.search : "",
       quickFilter: sanitizeQuickFilter(onLoad.quickFilter),
     },
-    afterLoad: { groupBy },
+    afterLoad: { groupBy: [...new Set(groupBy)] },
   };
 }
 
