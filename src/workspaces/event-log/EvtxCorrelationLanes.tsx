@@ -21,14 +21,13 @@
  *
  * Colors come from the visual tokens and the theme; text sizes from the log list font size.
  */
-import { Fragment, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-components";
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useRailTextColors } from "./evtx-rail-text";
-import { EvtxCorrelationTicks } from "./EvtxCorrelationTicks";
-import type { EvtxTimeZoneMode } from "./evtx-time";
-import { tickLabels, type ChainPlot, type PlotConnector, type PlotLane, type PlotMarker } from "./evtx-correlation-view-model";
+import { formatClock, type EvtxTimeZoneMode } from "./evtx-time";
+import type { ChainPlot, PlotConnector, PlotLane, PlotMarker } from "./evtx-correlation-view-model";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 
 /** Spec 8.11: markers are 14 px; the lane label column is 184 px. */
@@ -279,6 +278,20 @@ export function EvtxCorrelationLanes({
     [plot.lanes],
   );
 
+  const axisRef = useRef<HTMLDivElement>(null);
+  const [axisWidth, setAxisWidth] = useState(0);
+  const hasWindow = plot.window !== null;
+  useLayoutEffect(() => {
+    const axis = axisRef.current;
+    if (!axis) return;
+    const measure = () => setAxisWidth(axis.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(axis);
+    return () => observer.disconnect();
+  }, [hasWindow]);
+
   if (plot.window === null) {
     return (
       <figure
@@ -331,9 +344,17 @@ export function EvtxCorrelationLanes({
   };
 
   const trackHeight = Math.max(1, plot.lanes.length) * laneHeight;
-  // With seconds always: a lane window can be as narrow as 10 s. The day (and year) join the label
-  // when the window crosses midnight or is not in this year, so one clock never names two days.
-  const axisLabels = tickLabels(plot.ticks, timeZoneMode, { withSeconds: true });
+  const tickLast = plot.ticks.length - 1;
+  // Allow 5 em for HH:mm:ss and 8 px between labels. Endpoints face inward,
+  // so a centered neighbour needs another half clock of clearance.
+  const clockWidth = 5 * sizes.tick;
+  const spacing = 1.5 * clockWidth + 8;
+  const showTick = (index: number) => {
+    if (axisWidth === 0 || index === 0) return true;
+    if (index === tickLast) return axisWidth >= 2 * clockWidth + 8;
+    if (index === tickLast / 2) return axisWidth >= 2 * spacing;
+    return axisWidth >= tickLast * spacing;
+  };
 
   return (
     <figure
@@ -465,8 +486,31 @@ export function EvtxCorrelationLanes({
               );
             })}
           </div>
-          <div data-axis="" style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}>
-            <EvtxCorrelationTicks labels={axisLabels} size={sizes.tick} color={cardSecondary} />
+          <div
+            aria-hidden="true"
+            ref={axisRef}
+            data-axis=""
+            style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}
+          >
+            {plot.ticks.map((tick, index) => showTick(index) && (
+              <span
+                key={index}
+                style={{
+                  position: "absolute",
+                  left: pct(tickLast <= 0 ? 0 : index / tickLast),
+                  transform: index === 0 ? "none" : index === tickLast ? "translateX(-100%)" : "translateX(-50%)",
+                  fontSize: `${sizes.tick}px`,
+                  fontFamily: tokens.fontFamilyNumeric,
+                  color: cardSecondary,
+                  whiteSpace: "nowrap",
+                  maxWidth: "100%",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {formatClock(tick, timeZoneMode, true)}
+              </span>
+            ))}
           </div>
         </div>
       </div>
