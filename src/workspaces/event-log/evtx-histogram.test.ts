@@ -114,6 +114,32 @@ const KATHMANDU = syntheticZone(() => 345, [345]);
 
 const deltas = (edges: readonly number[]) => edges.slice(1).map((edge, index) => edge - edges[index]);
 
+describe("early calendar years", () => {
+  for (const mode of ["utc", "local"] as const) {
+    const clock = zoneClockFor(mode);
+
+    it.each([0, 1, 42, 99])(`preserves year %i on the ${mode} clock`, (year) => {
+      const parts = { year, month: 1, day: year === 0 ? 29 : 28, hours: 12, minutes: 34, seconds: 56 };
+      const instant = clock.instant(parts);
+      // Verify the conversion before asking the chart to align a one-second bucket.
+      expect(clock.wall(instant)).toEqual(parts);
+      const { edges } = chooseBuckets(instant, instant, clock);
+      expect(edges[0]).toBeLessThanOrEqual(instant);
+      expect(edges[edges.length - 1]).toBeGreaterThan(instant);
+      expect(edges.length).toBeLessThanOrEqual(MAX_BUCKETS + 1);
+    });
+
+    it(`normalizes a day overflowing year 99 on the ${mode} clock`, () => {
+      const parts = { year: 99, month: 11, day: 32, hours: 12, minutes: 0, seconds: 0 };
+      expect(clock.wall(clock.instant(parts))).toEqual({ ...parts, year: 100, month: 0, day: 1 });
+      const start = clock.instant({ ...parts, day: 31 });
+      const end = clock.instant(parts);
+      const edges = bucketEdges(start, end, DAY, clock);
+      expect(edges.map((edge) => clock.wall(edge).year)).toEqual([99, 100, 100]);
+    });
+  }
+});
+
 describe("the width ladder", () => {
   it("rises, and holds every rung the spec lists", () => {
     expect([...HISTOGRAM_INTERVALS_MS]).toEqual([...HISTOGRAM_INTERVALS_MS].sort((a, b) => a - b));
