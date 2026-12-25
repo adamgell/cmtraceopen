@@ -412,7 +412,7 @@ function fixedColumnValue(
       }
       return formatEventTime(record.timestampEpoch, timeZone, record.timestamp);
     case "eventId":
-      return String(record.eventId);
+      return record.originKind === "log" ? "" : String(record.eventId);
     case "recordId":
       return record.eventRecordIdText ?? (record.eventRecordId == null ? "" : String(record.eventRecordId));
     case "channel":
