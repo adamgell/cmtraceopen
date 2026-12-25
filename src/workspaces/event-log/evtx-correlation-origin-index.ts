@@ -71,7 +71,8 @@ export function itemsByOriginId(
 
 /** Timeline origins by the origin id the edges name them with. */
 type LookupOrigin = TimelineOrigin | EventOrigin[];
-export type OriginLookup = ReadonlyMap<string, LookupOrigin>;
+/** Null when omitted unplaced origins could share any of the observed IDs. */
+export type OriginLookup = ReadonlyMap<string, LookupOrigin> | null;
 
 /**
  * Every origin the session gave us, by id: the placed items AND the unplaced ones. The engine
@@ -367,7 +368,7 @@ export function scopeForChain(
   let noUsableIdentity = 0;
   let unresolved = 0;
   for (const memberId of new Set([...chain.memberIds, ...chain.unresolvedMemberIds])) {
-    const origin = origins.get(memberId);
+    const origin = origins?.get(memberId);
     if (origin === undefined) {
       unresolved += 1;
       continue;
@@ -499,7 +500,7 @@ export function linkCountsByRecord(
   let unloadedOrigins = 0;
   for (const [originId, partners] of partnerCounts) {
     if (partners <= 0) continue;
-    const origin = origins.get(originId);
+    const origin = origins?.get(originId);
     if (origin === undefined) {
       unmatchedOrigins += 1;
       continue;
@@ -519,7 +520,7 @@ export function linkCountsByRecord(
   // An origin the engine's gaps name was not correlated: its records are unknown, edge or no edge.
   let unattributedGapOrigins = 0;
   for (const gapOriginId of options.gaps.originIds) {
-    const origin = origins.get(gapOriginId);
+    const origin = origins?.get(gapOriginId);
     if (origin === undefined) {
       unattributedGapOrigins += 1;
       continue;
@@ -549,6 +550,7 @@ export function linkCountsByRecord(
     unloadedOrigins,
     unattributedGapOrigins,
     complete:
+      origins !== null &&
       options.edgeInputComplete &&
       options.scanComplete &&
       unmatchedOrigins === 0 &&

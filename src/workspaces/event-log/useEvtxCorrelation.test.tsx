@@ -435,7 +435,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     await waitFor(() => expect(result.current.stage).toBe("ready"));
     expect(result.current.model?.chains[0]?.title).toBe("101 · failed");
     expect(result.current.itemsById.get("item-1")).toEqual(failure);
-    expect(result.current.origins.get("item-1")).toEqual(failure.origin);
+    expect(result.current.origins?.get("item-1")).toEqual(failure.origin);
   });
 
   it("looks up the endpoints across a large timeline", async () => {
@@ -538,7 +538,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.model?.chains[0]?.memberIds).toEqual(["item-5"]);
     expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1200"]);
     expect([...result.current.itemsById.keys()]).toEqual(["item-5"]);
-    expect([...result.current.origins.keys()]).toEqual(["item-5"]);
+    expect([...requireFixture(result.current.origins).keys()]).toEqual(["item-5"]);
     expect(result.current.unplaced.scanComplete).toBe(false);
   });
 
@@ -736,8 +736,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
     // Revision 2's list has 5 unplaced origins; revision 1's model must not be read against it.
     expect(result.current.unplaced).toBe(shown);
     expect(result.current.unplaced.unplacedIds.size).toBe(2);
-    expect(result.current.origins.size).toBeGreaterThan(0);
-    expect([...result.current.origins.keys()].filter((id) => id.startsWith("item-1000"))).toHaveLength(2);
+    expect(result.current.origins?.size).toBeGreaterThan(0);
+    expect([...requireFixture(result.current.origins).keys()].filter((id) => id.startsWith("item-1000"))).toHaveLength(2);
 
     act(() => two.originGate?.open());
     await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
@@ -808,7 +808,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(result.current.scan.state).toBe("complete");
       expect(result.current.gaps).not.toMatchObject({ sourceLoadFailed: true });
       expect(result.current.gaps.originIds).toEqual(new Set(["item-0", "item-1"]));
-      expect(result.current.origins.has("item-1")).toBe(true);
+      expect(result.current.origins?.has("item-1")).toBe(true);
       expect(session.originCalls).toHaveLength(2);
       expect(requireFixture(session.originCalls[1]).originIds).toEqual(expect.arrayContaining(["item-0", "item-1"]));
       expect(result.current.linkPartners.get("item-2")).toBe(1);
@@ -868,7 +868,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(session.originCalls).toEqual([
         { originIds: ["item-5", "item-2400", "item-1200"], offset: 0, occurrenceOffset: 0 },
       ]);
-      expect(result.current.origins.has("item-1200")).toBe(true);
+      expect(result.current.origins?.has("item-1200")).toBe(true);
       expect(result.current.itemsById.has("item-1200")).toBe(true);
       // And the chain is unaffected by the extra item.
       expect(result.current.model?.counts.exact).toBe(1);
@@ -954,9 +954,9 @@ describe("items (the Correlation view and the Chains tab)", () => {
     await waitFor(() => expect(result.current.stage).toBe("ready"));
     const unplacedIds = [...result.current.unplaced.unplacedIds];
     expect(unplacedIds).toHaveLength(3);
-    for (const id of unplacedIds) expect(result.current.origins.has(id)).toBe(true);
+    for (const id of unplacedIds) expect(result.current.origins?.has(id)).toBe(true);
     // And the placed items' origins, for the members that were read.
-    expect(result.current.origins.has("item-1")).toBe(true);
+    expect(result.current.origins?.has("item-1")).toBe(true);
   });
 
   it.each([2, Number.NaN])("cannot prove the unplaced list complete with page total %s", async (totalUnplaced) => {
