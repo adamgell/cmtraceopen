@@ -1,3 +1,4 @@
+import { requireFixture } from "../../test-utils/require-fixture";
 import { tokens } from "@fluentui/react-components";
 import { describe, expect, it } from "vitest";
 import { contrastRatio } from "../../lib/color-contrast";
@@ -277,7 +278,7 @@ describe("the wash opacity", () => {
   );
 
   it("would fail in high contrast at the spec's 60%: Error 1.01:1 and Critical 1.25:1", () => {
-    const palette = brushPaletteFor(themes.find((theme) => theme.id === "high-contrast")!);
+    const palette = brushPaletteFor(requireFixture(themes.find((theme) => theme.id === "high-contrast")));
     const wash = compositeOver(palette.surface, palette.fill, 0.6);
     expect(wash).toBe("#108d99");
     const [verbose, , , error, critical] = palette.bars.map((bar) => contrastRatio(bar, wash));
@@ -346,7 +347,7 @@ describe("the deviations from spec 8.5 and 6.1", () => {
   });
 
   it("is needed: the spec's colorNeutralForeground3 border misses 3:1 on the 60% wash in dracula", () => {
-    const dracula = themes.find((theme) => theme.id === "dracula")!;
+    const dracula = requireFixture(themes.find((theme) => theme.id === "dracula"));
     const palette = brushPaletteFor(dracula);
     const wash = compositeOver(palette.surface, palette.fill, 0.6);
     const foreground3 = resolved(dracula, tokens.colorNeutralForeground3);
@@ -373,7 +374,7 @@ describe("the deviations from spec 8.5 and 6.1", () => {
 
   it("is needed: the spec's colorNeutralForeground3 text misses 4.5:1 in solarized-dark and dracula", () => {
     for (const id of ["solarized-dark", "dracula"]) {
-      const theme = themes.find((candidate) => candidate.id === id)!;
+      const theme = requireFixture(themes.find((candidate) => candidate.id === id));
       const surface = resolved(theme, tokens.colorNeutralBackground1);
       expect(contrastRatio(resolved(theme, tokens.colorNeutralForeground3), surface)).toBeLessThan(4.5);
     }

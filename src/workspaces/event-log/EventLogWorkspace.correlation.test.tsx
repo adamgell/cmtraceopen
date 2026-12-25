@@ -294,6 +294,18 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(notice).not.toHaveTextContent("Text logs are not scoped.");
   });
 
+  it("keeps all three histogram events while correlation uses the two brushed events", async () => {
+    useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 3_000 });
+    render(<EventLogWorkspace />);
+    fireEvent.click(tab("Correlation"));
+    await waitFor(() => expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 3 }));
+    expect(lastRailScope()).toBe(lastHookCall().scope);
+    const histogram = screen.getByRole("figure", { name: /^Events per / });
+    const rows = within(histogram).getAllByRole("row").slice(1);
+    const total = rows.reduce((sum, row) => sum + Number(requireFixture(within(row).getAllByRole("cell").pop()).textContent), 0);
+    expect(total).toBe(3);
+  });
+
   it("counts the hidden event as loaded, so the session is narrowed (visible < loaded)", async () => {
     await buildPendingWithAHiddenAppend();
     expect(lastHookCall().scope).toEqual(SESSION_SCOPE);
