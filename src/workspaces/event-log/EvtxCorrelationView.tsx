@@ -863,7 +863,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       : "Wait for the entries of this chain to be read.";
 
   return (
-    <div data-testid="correlation-view" aria-busy={data.updating || reading || undefined} style={rootStyle}>
+    <div data-testid="correlation-view" style={rootStyle}>
       {announcer}
       <div
         style={{
@@ -899,6 +899,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           <div
             ref={listRef}
             role="listbox"
+            aria-busy={data.updating || reading || undefined}
             tabIndex={0}
             aria-label={
               unplacedPresent
