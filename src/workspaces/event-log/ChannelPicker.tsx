@@ -14,7 +14,7 @@ import { ChannelClearControls, ChannelClearDialog } from "./ChannelClearControls
 import { useChannelClear } from "./use-channel-clear";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
-import { cancelActiveLoad, channelCanHoldEvents, isEventLogSourceClearing, useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, channelCanHoldEvents, eligibleSelectedChannels, isEventLogSourceClearing, useEvtxStore } from "./evtx-store";
 import {
   countChannelLeaves,
   sortedChannelChildren,
@@ -203,11 +203,15 @@ export function ChannelPicker() {
   const channelFilterRef = useRef<HTMLInputElement | null>(null);
   const clearingSource = useEvtxStore(isEventLogSourceClearing);
   const channels = useEvtxStore((s) => s.channels);
-  const selectedChannels = useEvtxStore((s) => s.selectedChannels);
+  const requestedChannels = useEvtxStore((s) => s.selectedChannels);
   const toggleChannel = useEvtxStore((s) => s.toggleChannel);
   const selectAllChannels = useEvtxStore((s) => s.selectAllChannels);
   const deselectAllChannels = useEvtxStore((s) => s.deselectAllChannels);
   const sourceMode = useEvtxStore((s) => s.sourceMode);
+  const selectedChannels = useMemo(
+    () => eligibleSelectedChannels({ sourceMode, channels, selectedChannels: requestedChannels }),
+    [sourceMode, channels, requestedChannels],
+  );
   const loadedChannels = useEvtxStore((s) => s.loadedChannels);
   const loadSelectedChannels = useEvtxStore((s) => s.loadSelectedChannels);
   const refreshLoadedChannels = useEvtxStore((s) => s.refreshLoadedChannels);

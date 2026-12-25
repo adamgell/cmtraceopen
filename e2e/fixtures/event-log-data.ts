@@ -33,7 +33,7 @@
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed for the full dataset, time brush, both resizes and finding scope. Regenerate with
+ *    are committed for the full dataset, brush, both resizes, finding and Enrollment triage. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
@@ -494,6 +494,13 @@ export interface EngineReplies {
 
 /** Preserve append order, record identities and the unread Security source in every scope. */
 export function captureInputs(parseResult: EvtxParseResult) {
+  // Build the expected subset independently of the query that the view applies.
+  const triage = parseResult.records.filter(({ channel, provider, eventId, level }) =>
+    (channel === CHANNELS.dm.name && (eventId === 75 || eventId === 76)) ||
+    (channel === CHANNELS.aad.name && ["Critical", "Error", "Warning"].includes(level)) ||
+    (channel === CHANNELS.sys.name && provider === "Microsoft-Windows-DNS-Client" && eventId === 1014),
+  );
+  if (triage.length !== 177) throw new Error(`Unexpected triage record count: ${triage.length}`);
   const start = Date.UTC(2026, 9, 6, 15, 40);
   const end = Date.UTC(2026, 9, 6, 16);
   const interval = 20 * 60 * 1000;
@@ -515,6 +522,7 @@ export function captureInputs(parseResult: EvtxParseResult) {
     { name: "resize-start", records: resizeStart },
     { name: "resize-end", records: resizeEnd },
     { name: "finding", records: finding },
+    { name: "triage", records: triage },
   ].map(({ name, records }) => {
     const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
     return {

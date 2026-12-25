@@ -799,10 +799,15 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   const reading = data.nextScan?.state === "running" || data.stage === "scanning";
   const progress = data.nextScan?.progress ?? scan.progress;
+  const gapNotice = coverageGapNotice(gaps) ?? (
+    model.chains.length === 0 && gaps.originIds.size > 0
+      ? "Coverage gaps mean some entries may not have been correlated."
+      : null
+  );
   const notices = [
     edgeInputNotice({ edgeInputComplete: model.edgeInputComplete, unloadedEdgeCount: model.unloadedEdgeCount }),
     edgeErrorNotice(edges.error),
-    coverageGapNotice(gaps),
+    gapNotice,
     scanNotice(scan),
     visibleLoss(loss, lossFacts),
     ...(scope === null ? [] : [scope.strengthNote, scope.textLogNote]),
@@ -853,7 +858,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         </div>
         {model.chains.length === 0 && (
           <div style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
-            {model.edgeInputComplete
+            {model.edgeInputComplete && gapNotice === null
               ? "No correlation chains were found in this session."
               : "No chains were found among the edges that were loaded."}
           </div>
