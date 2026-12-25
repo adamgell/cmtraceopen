@@ -623,6 +623,8 @@ test.describe("event-logs screenshots", () => {
   test("event-logs insights lower cards", async ({ page }) => {
     const panel = page.locator("#evtx-rail-panel-insights");
     await expect(panel).toBeVisible();
+    const levelMix = panel.getByRole("region", { name: "Level mix" });
+    await expect(levelMix).toBeVisible();
     await panel.evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });
@@ -630,8 +632,7 @@ test.describe("event-logs screenshots", () => {
     expect(Math.round(rail?.width ?? 0)).toBe(340);
     const channels = await page.locator('[data-evtx-region="channels"] > *').first().boundingBox();
     expect(Math.round(channels?.width ?? 0)).toBe(250);
-    const levelMix = page.getByRole("region", { name: "Level mix" });
-    await expect(levelMix).toBeVisible();
+    await expect(levelMix).toBeInViewport({ ratio: 1 });
     await captureScreenshot(page, "event-logs-insights.png", { ready: levelMix });
   });
 

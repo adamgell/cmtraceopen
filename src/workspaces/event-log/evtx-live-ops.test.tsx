@@ -4071,7 +4071,7 @@ describe("event-log live operations", () => {
       });
     batch(0, [tailRecord(20), tailRecord(30)]);
     const selected = useEvtxStore.getState().records.find((record) => record.eventRecordId === 30);
-    if (!selected) throw new Error("Expected event record 30 in the first tail batch");
+    if (!selected) throw new Error("Expected event record 30 in the first live-tail batch");
     selectRecordAndShowDetails(selected.id);
 
     // The user goes back to Insights and hides the rail; a batch then sorts a record before it.
