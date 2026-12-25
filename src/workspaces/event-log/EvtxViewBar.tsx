@@ -8,6 +8,7 @@
  */
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -18,6 +19,7 @@ import {
   Button,
   Dropdown,
   Menu,
+  MenuDivider,
   MenuItem,
   MenuList,
   MenuPopover,
@@ -26,12 +28,18 @@ import {
   Popover,
   PopoverSurface,
   PopoverTrigger,
+  Toast,
+  ToastBody,
+  Toaster,
+  ToastTitle,
+  ToastTrigger,
   ToggleButton,
   Tooltip,
   makeStyles,
   mergeClasses,
   shorthands,
   tokens,
+  useToastController,
 } from "@fluentui/react-components";
 import {
   ArrowDown16Regular,
@@ -55,6 +63,8 @@ import {
   retainedInsertionStrings,
   type EvtxColumnId,
 } from "./evtx-columns";
+import { EvtxExportSubsetDialog } from "./EvtxExportSubsetDialog";
+import { planEvtxSubsetSources, type EvtxSubsetPlan } from "./evtx-subset-sources";
 import { useEvtxActiveTextColor } from "./evtx-active-state";
 import { LAYOUT_TAB_STATES, twoToneFocusInside } from "./evtx-bar-states";
 import { EVTX_EXPORT_FORMATS } from "./evtx-export";
@@ -76,6 +86,7 @@ import {
 } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
 import { streamEventLogExport } from "./event-export-session";
+import type { EvtxRecord } from "./types";
 
 const VIEW_ICONS: Record<EvtxViewId, FluentIcon> = {
   table: TableSimple20Regular,
@@ -162,6 +173,36 @@ const useStyles = makeStyles({
 const GROUP_FIELDS: EvtxGroupField[] = ["eventId", "provider", "channel", "level", "day"];
 const NO_GROUPING = "__none__";
 const EXPORT_TITLE = "Export the events currently shown, using the same filters as the list";
+const SUBSET_TITLE =
+  "Copy the events currently shown into new .evtx files. The files are not redacted.";
+// Spec 8.17: shown as the reason while the item is disabled for a remote source.
+const SUBSET_REMOTE_REASON = "Not available for remote sources.";
+
+/**
+ * The records the list shows, in the order it shows them. Every export reads this, so a file can
+ * never quietly differ from the view.
+ */
+function visibleRecordsInListOrder(
+  state: ReturnType<typeof useEvtxStore.getState>,
+  nowEpoch: number,
+): EvtxRecord[] {
+  return sortRecords(
+    selectVisibleRecords({
+      records: state.records,
+      selectedChannels: state.selectedChannels,
+      filterLevels: state.filterLevels,
+      filterEventIds: state.filterEventIds,
+      filterSearch: state.filterSearch,
+      quickFilter: state.quickFilter,
+      timeWindow: state.timeWindow,
+      visibleColumns: state.columnConfig.order,
+      timeZoneMode: state.timeZoneMode,
+      nowEpoch,
+    }),
+    state.sortField,
+    state.sortDirection,
+  );
+}
 
 interface EvtxViewBarProps {
   /** The workspace clock snapshot, so an export selects the same records the list shows. */
@@ -256,6 +297,66 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
   // before the dialog opens and cleared in `finally`, so it covers the dialog and the session
   // together, and a thrown dialog error cannot leave it set.
   const exportPendingRef = useRef(false);
+
+  // EVTX subset (spec 8.17). Windows only, and not for a remote source until remote export is
+  // verified. Capture the plan once so filtering or tail updates cannot change the selection.
+  const currentPlatform = useUiStore((s) => s.currentPlatform);
+  const remoteMachine = useEvtxStore((s) => s.remoteMachine);
+  const subsetSupported = currentPlatform === "windows";
+  const subsetBlockedByRemote = remoteMachine !== null;
+  const [subsetPlan, setSubsetPlan] = useState<EvtxSubsetPlan | null>(null);
+  const subsetToasterId = useId();
+  const { dispatchToast, dismissAllToasts } = useToastController(subsetToasterId);
+  const clearExportFeedback = () => {
+    dismissAllToasts();
+    setExportState(null);
+    setExportError(null);
+  };
+  const openSubsetDialog = () => {
+    clearExportFeedback();
+    const state = useEvtxStore.getState();
+    const visible = visibleRecordsInListOrder(state, nowEpoch);
+    if (visible.length === 0) {
+      setExportState("Nothing to export");
+      announce("Nothing to export");
+      return;
+    }
+    setSubsetPlan(planEvtxSubsetSources(visible, state.records));
+  };
+  const closeSubsetDialog = (fileSummaries?: string[]) => {
+    setSubsetPlan(null);
+    if (fileSummaries?.length) {
+      dispatchToast(
+        <Toast>
+          <ToastTitle action={
+            <ToastTrigger disableButtonEnhancement>
+              <Button
+                appearance="subtle"
+                size="small"
+                icon={<Dismiss12Regular />}
+                aria-label="Dismiss export summary"
+                onClick={() => exportTriggerRef.current?.focus()}
+              />
+            </ToastTrigger>
+          }>
+            EVTX subset export
+          </ToastTitle>
+          <ToastBody>
+            <ul
+              aria-label="Exported files"
+              tabIndex={0}
+              style={{ margin: 0, paddingLeft: "18px", maxHeight: "40vh", overflowY: "auto", overflowWrap: "anywhere" }}
+            >
+              {fileSummaries.map((line) => <li key={line}>{line}</li>)}
+            </ul>
+          </ToastBody>
+        </Toast>,
+        { timeout: -1, position: "bottom-end" },
+      );
+    }
+    // The menu item that opened the dialog is gone, so focus would otherwise fall to the page.
+    requestAnimationFrame(() => exportTriggerRef.current?.focus());
+  };
   useEffect(
     () => () => {
       exportAbortRef.current?.abort();
@@ -267,26 +368,9 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
   // differ from the view.
   const exportVisible = async (format: (typeof EVTX_EXPORT_FORMATS)[number]) => {
     if (exportPendingRef.current) return;
-    // A new attempt supersedes an old failure line, including attempts that end early.
-    setExportError(null);
+    clearExportFeedback();
     const state = useEvtxStore.getState();
-    const visibleColumns = state.columnConfig.order;
-    const exportRecords = sortRecords(
-      selectVisibleRecords({
-        records: state.records,
-        selectedChannels: state.selectedChannels,
-        filterLevels: state.filterLevels,
-        filterEventIds: state.filterEventIds,
-        filterSearch: state.filterSearch,
-        quickFilter: state.quickFilter,
-        timeWindow: state.timeWindow,
-        visibleColumns,
-        timeZoneMode: state.timeZoneMode,
-        nowEpoch,
-      }),
-      state.sortField,
-      state.sortDirection,
-    );
+    const exportRecords = visibleRecordsInListOrder(state, nowEpoch);
     if (exportRecords.length === 0) {
       setExportState("Nothing to export");
       announce("Nothing to export");
@@ -673,6 +757,27 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
                   {format.label}
                 </MenuItem>
               ))}
+              {subsetSupported && (
+                <>
+                  <MenuDivider />
+                  {subsetBlockedByRemote ? (
+                    // A disabled MenuItem stays focusable (Fluent maps `disabled` to
+                    // disabledFocusable), so the tooltip shows on keyboard focus too and supplies the
+                    // item's accessible description, as it does for the disabled panel toggles.
+                    <Tooltip
+                      content={SUBSET_REMOTE_REASON}
+                      relationship="description"
+                      positioning="after"
+                    >
+                      <MenuItem disabled>{"EVTX subset…"}</MenuItem>
+                    </Tooltip>
+                  ) : (
+                    <MenuItem title={SUBSET_TITLE} onClick={openSubsetDialog}>
+                      {"EVTX subset…"}
+                    </MenuItem>
+                  )}
+                </>
+              )}
             </MenuList>
           </MenuPopover>
         </Menu>
@@ -714,6 +819,15 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
             }}
           />
         </div>
+      )}
+      {/* The dialog already announces the outcome. Keep the toast and report export region quiet. */}
+      <Toaster toasterId={subsetToasterId} announce={() => undefined} />
+      {subsetPlan !== null && (
+        <EvtxExportSubsetDialog
+          plan={subsetPlan}
+          onClose={closeSubsetDialog}
+          onFinished={setExportState}
+        />
       )}
     </>
   );
