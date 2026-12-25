@@ -259,6 +259,35 @@ describe("the lanes and markers", () => {
     };
     afterEach(() => vi.useRealTimers());
 
+    it.each([
+      [70, [0]],
+      [180, [0, 4]],
+      [300, [0, 2, 4]],
+      [640, [0, 1, 2, 3, 4]],
+    ] as const)("fits large clocks on a %i px lane axis without moving ticks", (width, indices) => {
+      pinNow("2026-10-16T12:00:00Z");
+      const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+      try {
+        const plot = exactPlot();
+        draw(plot, { sizes: correlationSizes(20) });
+        expect(axis()).toEqual(indices.map((index) => formatClock(plot.ticks[index]!, "utc", true)));
+      } finally {
+        measured.mockRestore();
+      }
+    });
+
+    it("keeps both dates, years and seconds on a narrow historical lane", () => {
+      pinNow("2026-10-16T12:00:00Z");
+      const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(420);
+      try {
+        const startMs = Date.UTC(2025, 9, 6, 23, 59, 50);
+        draw(exactPlot({ window: { startMs, endMs: startMs + 20_000 } }), { sizes: correlationSizes(20) });
+        expect(axis()).toEqual(["Oct 6 2025 23:59:50", "Oct 7 2025 00:00:10"]);
+      } finally {
+        measured.mockRestore();
+      }
+    });
+
     it("draws five axis ticks in the chosen time zone", () => {
       pinNow("2026-10-16T12:00:00Z");
       const plot = exactPlot();
