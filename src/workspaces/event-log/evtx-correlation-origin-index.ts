@@ -301,6 +301,7 @@ function resolveLookupOrigin(
   const buckets: ProviderBuckets | undefined = candidates.length > 1 ? new Map() : undefined;
   let records: Set<EvtxRecord> | undefined;
   let unresolvedInput = false;
+  let removedInput = false;
   for (const candidate of candidates) {
     const resolution = resolveEventOrigin(candidate, index, buckets);
     if (resolution.kind !== "matches") {
@@ -314,11 +315,12 @@ function resolveLookupOrigin(
       continue;
     }
     if (candidates.length === 1) return resolution;
+    if (candidate.inputOrdinal !== undefined && resolution.records.length === 0) removedInput = true;
     records ??= new Set<EvtxRecord>();
     for (const record of resolution.records) records.add(record);
   }
-  // A contradictory candidate cannot turn the remaining candidate into a unique match.
-  if (unresolvedInput) {
+  // A contradictory or removed input cannot make the remaining candidate a unique match.
+  if (unresolvedInput || (removedInput && records?.size === 1)) {
     if (records) for (const record of records) unknownRecords?.add(record);
     return { kind: "unresolvedInput" };
   }

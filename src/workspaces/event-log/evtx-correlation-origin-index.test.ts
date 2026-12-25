@@ -1084,6 +1084,26 @@ describe("linkCountsByRecord", () => {
     }
   });
 
+  it("does not assign a shared origin to the remaining twin after one input slot is removed", () => {
+    const { source: first } = fixturePair(1);
+    const twin = { ...first, id: 2 };
+    const loaded = [twin];
+    const index = indexOf(loaded, [first, twin]);
+    const removed = originOf(first, { stableId: rid(1), inputOrdinal: 0 });
+    const present = { ...removed, inputOrdinal: 1 };
+    const chain = { memberIds: [rid(1)], unresolvedMemberIds: [] };
+    const solo = scopeForChain(chain, originLookup([itemOf(removed)], []), index, { edgeInputComplete: true });
+    expect(solo.counts.notLoaded).toBe(1);
+    for (const [placed, unplaced] of [[removed, present], [present, removed]] as const) {
+      const origins = originLookup([itemOf(placed)], [{ origin: unplaced, reason: "missingTimestamp" }]);
+      const scope = scopeForChain(chain, origins, index, { edgeInputComplete: true });
+      expect.soft(scope.references).toEqual([]);
+      expect.soft(scope.counts.unresolved).toBe(1);
+      const result = linkCountsByRecord(new Map([[rid(1), 1]]), origins, index, complete(loaded));
+      expect.soft(recordLinkStatus(result, twin)).toEqual({ kind: "unknown" });
+    }
+  });
+
   it("keeps a placed join unresolved when an identical unplaced join contradicts its input slot", () => {
     const a = fixturePair(1);
     const placed = originOf(a.source, { stableId: rid(1), inputOrdinal: 0 });
