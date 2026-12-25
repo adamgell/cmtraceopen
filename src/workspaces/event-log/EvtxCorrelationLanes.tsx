@@ -169,35 +169,73 @@ function MarkerGlyph({
   );
 }
 
-/** Where a marker's label sits, in fractions of the track: it ends where its neighbour begins. */
-function labelBox(
-  marker: PlotMarker,
-  ordered: readonly PlotMarker[],
-): { left: number; width: number; rightAligned: boolean } {
-  const index = ordered.findIndex((entry) => entry.id === marker.id);
-  if (marker.placement.pinned === "after") {
-    const previous = ordered[index - 1]?.placement.x ?? 0;
-    return { left: previous, width: Math.max(0, marker.placement.x - previous), rightAligned: true };
+interface MarkerCentre {
+  x: number;
+  y: number;
+}
+
+function layoutLanes(plot: ChainPlot, width: number, rowHeight: number) {
+  const centres = new Map<string, MarkerCentre>();
+  let trackHeight = 0;
+  const lanes = plot.lanes.map((lane: PlotLane) => {
+    const sorted = [...lane.markers].sort(
+      (a, b) => a.placement.x - b.placement.x || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
+    // Equal-sized targets free their rows in x order. Only the oldest row can be
+    // first to fit. Advance a cursor so even a whole lane of ties takes one pass.
+    const pending: { x: number; top: number; row: PlotMarker[] }[] = [];
+    let head = 0;
+    let height = 0;
+    const entries = sorted.map((marker) => {
+      const x = marker.placement.x;
+      const first = pending[head];
+      const reuse = first !== undefined && x > first.x &&
+        (width === 0 || (x - first.x) * width >= CORRELATION_MARKER_HIT_PX);
+      const row: PlotMarker[] = reuse ? first.row : [];
+      const top = reuse ? first.top : height;
+      if (reuse) head += 1;
+      else height += rowHeight;
+      pending.push({ x, top, row });
+      const index = row.push(marker) - 1;
+      centres.set(marker.id, { x, y: trackHeight + top + CORRELATION_MARKER_HIT_PX / 2 });
+      return { marker, top, row, index };
+    });
+    const top = trackHeight;
+    trackHeight += height;
+    return { lane, top, height, entries };
+  });
+  return { lanes, centres, trackHeight: Math.max(rowHeight, trackHeight) };
+}
+
+/** Face inward and split the gap where two labels face each other. */
+function labelBox(marker: PlotMarker, row: readonly PlotMarker[], index: number) {
+  const x = marker.placement.x;
+  if (x > 0.5) {
+    const previous = row[index - 1]?.placement.x;
+    const left = previous === undefined ? 0 : previous <= 0.5 ? (previous + x) / 2 : previous;
+    return { left, width: x - left, rightAligned: true };
   }
-  const next = ordered[index + 1]?.placement.x ?? 1;
-  return {
-    left: marker.placement.x,
-    width: Math.max(0, next - marker.placement.x),
-    rightAligned: false,
-  };
+  const next = row[index + 1]?.placement.x;
+  const right = next === undefined ? 1 : next > 0.5 ? (x + next) / 2 : next;
+  return { left: x, width: right - x, rightAligned: false };
 }
 
 function MarkerLabel({
   marker,
+  top,
   box,
+  stackedWidth,
   sizes,
   color,
 }: {
   marker: PlotMarker;
-  box: { left: number; width: number; rightAligned: boolean };
+  top: number;
+  box: ReturnType<typeof labelBox>;
+  stackedWidth: number;
   sizes: CorrelationSizes;
   color: string;
 }) {
+  const gutter = Math.min(12, stackedWidth * box.width / 2);
   const pinned = marker.placement.pinned;
   const text = pinned !== null ? (marker.pinLabel ?? marker.entry) : marker.entry;
   return (
@@ -206,11 +244,14 @@ function MarkerLabel({
       data-marker-label=""
       style={{
         position: "absolute",
-        top: `${CORRELATION_MARKER_HIT_PX}px`,
+        top: `${top + CORRELATION_MARKER_HIT_PX}px`,
         ...(box.rightAligned
           ? { right: pct(1 - (box.left + box.width)), textAlign: "right" }
           : { left: pct(box.left) }),
         width: pct(box.width),
+        boxSizing: gutter > 0 ? "border-box" : undefined,
+        paddingInlineStart: gutter > 0 && !box.rightAligned ? gutter : undefined,
+        paddingInlineEnd: gutter > 0 && box.rightAligned ? gutter : undefined,
         overflow: "hidden",
         whiteSpace: "nowrap",
         textOverflow: "ellipsis",
@@ -231,31 +272,25 @@ function MarkerLabel({
 
 function ConnectorLine({
   connector,
-  plot,
-  laneIndexByKey,
-  laneHeight,
+  centres,
   visuals,
 }: {
   connector: PlotConnector;
-  plot: ChainPlot;
-  laneIndexByKey: ReadonlyMap<string, number>;
-  laneHeight: number;
+  centres: ReadonlyMap<string, MarkerCentre>;
   visuals: EvtxVisualTokens;
 }) {
-  const left = plot.members.find((marker) => marker.id === connector.left);
-  const right = plot.members.find((marker) => marker.id === connector.right);
+  const left = centres.get(connector.left);
+  const right = centres.get(connector.right);
   if (left === undefined || right === undefined) return null;
-  const centreY = (marker: PlotMarker) =>
-    (laneIndexByKey.get(marker.laneKey) ?? 0) * laneHeight + CORRELATION_MARKER_HIT_PX / 2;
   const style = CONNECTOR_STYLES[connector.strength];
   return (
     <line
       data-connector=""
       data-strength={connector.strength}
-      x1={pct(left.placement.x)}
-      y1={centreY(left)}
-      x2={pct(right.placement.x)}
-      y2={centreY(right)}
+      x1={pct(left.x)}
+      y1={left.y}
+      x2={pct(right.x)}
+      y2={right.y}
       strokeWidth={style.width}
       strokeDasharray={style.dash}
       strokeLinecap="butt"
@@ -298,7 +333,7 @@ export function EvtxCorrelationLanes({
   const visuals = useEvtxVisualTokens();
   const { cardSecondary } = useRailTextColors();
   const geometry = geometryFor(variant, sizes);
-  const { laneHeight } = geometry;
+  const { laneHeight: rowHeight } = geometry;
   const ordered = useMemo(() => [...plot.members, ...plot.nearby], [plot.members, plot.nearby]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
@@ -306,13 +341,17 @@ export function EvtxCorrelationLanes({
     focusedId !== null && ordered.some((marker) => marker.id === focusedId)
       ? focusedId
       : (ordered[0]?.id ?? null);
-  const laneIndexByKey = useMemo(
-    () => new Map(plot.lanes.map((lane, index) => [lane.key, index])),
-    [plot.lanes],
+  const orderById = useMemo(
+    () => new Map(ordered.map((marker, index) => [marker.id, index])),
+    [ordered],
   );
 
   const axisRef = useRef<HTMLDivElement>(null);
   const [axisWidth, setAxisWidth] = useState(0);
+  const { lanes, centres, trackHeight } = useMemo(
+    () => layoutLanes(plot, axisWidth, rowHeight),
+    [plot, axisWidth, rowHeight],
+  );
   const hasWindow = plot.window !== null;
   useLayoutEffect(() => {
     const axis = axisRef.current;
@@ -376,7 +415,6 @@ export function EvtxCorrelationLanes({
     }
   };
 
-  const trackHeight = Math.max(1, plot.lanes.length) * laneHeight;
   // With seconds always: a lane window can be as narrow as 10 s. The day (and year) join the label
   // when the window crosses midnight or is not in this year, so one clock never names two days.
   const labels = tickLabels(plot.ticks, timeZoneMode, { withSeconds: true });
@@ -411,13 +449,13 @@ export function EvtxCorrelationLanes({
     >
       <div style={{ display: "flex" }}>
         <div style={{ width: `${geometry.labelColumnPx}px`, flexShrink: 0 }}>
-          {plot.lanes.map((lane: PlotLane) => (
+          {lanes.map(({ lane, height }) => (
             <div
               key={lane.key}
               title={lane.detail}
               data-lane-label=""
               style={{
-                height: `${laneHeight}px`,
+                height: `${height}px`,
                 boxSizing: "border-box",
                 paddingTop: `${CORRELATION_MARKER_HIT_PX / 2 - geometry.laneLabelSize / 2 - 1}px`,
                 paddingRight: "8px",
@@ -435,7 +473,7 @@ export function EvtxCorrelationLanes({
         </div>
         <div style={{ flex: 1, minWidth: 0, padding: "0 12px" }}>
           <div style={{ position: "relative", height: `${trackHeight}px` }}>
-            {plot.lanes.map((lane, index) => (
+            {lanes.map(({ lane, top }) => (
               <div
                 key={lane.key}
                 aria-hidden="true"
@@ -443,7 +481,7 @@ export function EvtxCorrelationLanes({
                   position: "absolute",
                   left: 0,
                   right: 0,
-                  top: `${index * laneHeight + CORRELATION_MARKER_HIT_PX / 2}px`,
+                  top: `${top + CORRELATION_MARKER_HIT_PX / 2}px`,
                   borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
                 }}
               />
@@ -472,17 +510,12 @@ export function EvtxCorrelationLanes({
                 <ConnectorLine
                   key={`${connector.left}|${connector.right}|${connector.strength}`}
                   connector={connector}
-                  plot={plot}
-                  laneIndexByKey={laneIndexByKey}
-                  laneHeight={laneHeight}
+                  centres={centres}
                   visuals={visuals}
                 />
               ))}
             </svg>
-            {plot.lanes.map((lane, laneIndex) => {
-              const inLane = [...lane.markers].sort(
-                (a, b) => a.placement.x - b.placement.x || (a.id < b.id ? -1 : 1),
-              );
+            {lanes.map(({ lane, top: laneTop, height, entries }) => {
               return (
                 <div
                   key={lane.key}
@@ -491,12 +524,13 @@ export function EvtxCorrelationLanes({
                     position: "absolute",
                     left: 0,
                     right: 0,
-                    top: `${laneIndex * laneHeight}px`,
-                    height: `${laneHeight}px`,
+                    top: `${laneTop}px`,
+                    height: `${height}px`,
                   }}
                 >
-                  {inLane.map((marker) => {
-                    const orderIndex = ordered.findIndex((entry) => entry.id === marker.id);
+                  {entries.map(({ marker, top, row, index }) => {
+                    const orderIndex = orderById.get(marker.id);
+                    if (orderIndex === undefined) throw new Error("Displayed marker missing from keyboard order");
                     return (
                       <Fragment key={marker.id}>
                         <button
@@ -517,7 +551,7 @@ export function EvtxCorrelationLanes({
                           title={markerName(marker)}
                           style={{
                             left: `calc(${pct(marker.placement.x)} - ${CORRELATION_MARKER_HIT_PX / 2}px)`,
-                            top: 0,
+                            top,
                           }}
                           onFocus={() => setFocusedId(marker.id)}
                           onClick={() => onActivate?.(marker)}
@@ -528,7 +562,9 @@ export function EvtxCorrelationLanes({
                         {geometry.markerLabels && (
                           <MarkerLabel
                             marker={marker}
-                            box={labelBox(marker, inLane)}
+                            top={top}
+                            box={labelBox(marker, row, index)}
+                            stackedWidth={height > rowHeight ? axisWidth : 0}
                             sizes={sizes}
                             color={cardSecondary}
                           />

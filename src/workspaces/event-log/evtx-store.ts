@@ -1201,6 +1201,17 @@ export function channelCanHoldEvents(channel: EvtxChannelInfo): boolean {
   }
 }
 
+/** A saved view retains missing channels for disclosure. Only eligible channels can be picked or loaded. */
+export function eligibleSelectedChannels(
+  state: Pick<EvtxState, "sourceMode" | "channels" | "selectedChannels">
+): ReadonlySet<string> {
+  if (state.sourceMode !== "live") return state.selectedChannels;
+  const eligible = new Set(state.selectedChannels);
+  for (const channel of state.channels) {
+    if (!channelCanHoldEvents(channel)) eligible.delete(channel.name);
+  }
+  return eligible;
+}
 
 /**
  * Builds the filter handed to the backend, which compiles it to XPath.
@@ -1475,6 +1486,8 @@ interface EvtxState {
   archiveMembers: EvtxArchiveMember[];
   filterLevels: Set<EvtxLevel>;
   filterEventIds: string;
+  /** Applying a saved filter or view replaces the draft even when the committed IDs are unchanged. */
+  eventIdsDraftReset: number;
   /**
    * The search applied to the records: the last text the search box held that parsed as a field
    * query (spec 8.3: a query that does not parse is not applied). Every view, count, chip and
@@ -1800,6 +1813,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   channelReadThrough: new Map<string, ChannelReadRecord>(),
   filterLevels: new Set<EvtxLevel>(EVTX_LEVELS),
   filterEventIds: "",
+  eventIdsDraftReset: 0,
   filterSearch: "",
   filterSearchDraft: null,
   quickFilter: { ...DEFAULT_QUICK_FILTER },
@@ -2565,7 +2579,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   loadSelectedChannels: async () => {
     const state = get();
     if (state.sourceMode === "live" && isEventLogSourceClearing(state)) return;
-    const unloaded = [...state.selectedChannels].filter(
+    const unloaded = [...eligibleSelectedChannels(state)].filter(
       (channel) => !state.loadedChannels.has(channel)
     );
     if (unloaded.length === 0) return;
@@ -3274,6 +3288,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     set({
       filterLevels: new Set(criteria.levels),
       filterEventIds: criteria.eventIds,
+      eventIdsDraftReset: get().eventIdsDraftReset + 1,
       timeWindow: criteria.timeWindow,
       ...(criteria.selectedChannels
         ? { selectedChannels: new Set(criteria.selectedChannels) }
@@ -3383,6 +3398,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
       loadGeneration,
       filterLevels: new Set<EvtxLevel>(EVTX_LEVELS),
       filterEventIds: "",
+      eventIdsDraftReset: get().eventIdsDraftReset + 1,
       filterSearch: "",
       filterSearchDraft: null,
       timeZoneMode: "local",
