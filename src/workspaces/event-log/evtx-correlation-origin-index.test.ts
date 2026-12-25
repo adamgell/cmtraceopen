@@ -857,10 +857,35 @@ describe("linkCountsByRecord", () => {
     expect(both.counts.get(c.source)).toBe(2);
   });
 
-  it.each([
-    ["the edges are not all loaded", { edgeInputComplete: false, scanComplete: true }],
-    ["the scan did not finish", { edgeInputComplete: true, scanComplete: false }],
-  ])("is not complete when %s, so a record with no count is unknown and a count is a floor", (_why, flags) => {
+  it("withholds every link status when a missing edge could veto a pair", () => {
+    const pairs = [1, 2, 5].map(fixturePair);
+    const loaded = pairs.map((pair) => pair.source);
+    const items = pairs.map((pair) => pair.item);
+    const edges = fixtureEdges("exactPair");
+    const veto = syntheticEdge("veto", rid(1), rid(2), "ambiguous", {
+      coverage: { state: "gap", gap: { source: "s", reason: "two candidates" } },
+    });
+    const input = { items, totalTimelineEdges: edges.length + 1, findings: [] };
+    const preview = buildCorrelationChains({ ...input, timelineEdges: edges });
+    const full = buildCorrelationChains({ ...input, timelineEdges: [...edges, veto] });
+    const partners = linkPartnerCounts(preview.linkedPairs);
+    expect(partners.get(rid(1))).toBe(1);
+    expect(full.linkedPairs).toHaveLength(0);
+
+    const result = linkCountsByRecord(
+      partners,
+      originLookup(items, []),
+      indexOf(loaded),
+      { ...complete(loaded), edgeInputComplete: preview.edgeInputComplete },
+    );
+    expect(result.complete).toBe(false);
+    for (const source of loaded) {
+      expect(recordLinkStatus(result, source)).toEqual({ kind: "unknown" });
+    }
+  });
+
+  it("keeps a count as a floor and an uncounted record unknown when only the scan is incomplete", () => {
+    const flags = { edgeInputComplete: true, scanComplete: false };
     const a = fixturePair(1);
     const b = fixturePair(2);
     const quiet = fixturePair(5);
