@@ -10,7 +10,7 @@ use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_copy_priority,
     event_origin_base_id, event_record_fields, event_record_reuse_gap, from_log_entry,
-    has_reused_event_record_numbers, is_transport_projected, merge, origin_sort_cmp,
+    has_reused_event_record_numbers, is_transport_projected, merge_projected, origin_sort_cmp,
     retained_omissions, timeline_rows, TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem,
     TimelineOmission, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
     MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
@@ -1255,7 +1255,7 @@ impl TimelineBuilder {
             }
         }
 
-        let mut timeline = merge(placed, unplaced);
+        let mut timeline = merge_projected(placed, unplaced);
         refresh_correlations_with_limit(
             &mut timeline,
             MAX_TIMELINE_CORRELATION_ORIGINS,
