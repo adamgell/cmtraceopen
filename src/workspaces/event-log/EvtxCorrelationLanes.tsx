@@ -144,6 +144,8 @@ function MarkerGlyph({ marker, visuals }: { marker: PlotMarker; visuals: EvtxVis
 interface MarkerCentre {
   x: number;
   y: number;
+  laneKey: string;
+  columnOrder: number;
 }
 
 function layoutLanes(plot: ChainPlot, width: number, rowHeight: number) {
@@ -169,8 +171,17 @@ function layoutLanes(plot: ChainPlot, width: number, rowHeight: number) {
       else height += rowHeight;
       pending.push({ x, top, row });
       const index = row.push(marker) - 1;
-      centres.set(marker.id, { x, y: trackHeight + top + CORRELATION_MARKER_HIT_PX / 2 });
       return { marker, top, row, index };
+    });
+    // Reused rows can put markers at the same x in a different order from their IDs.
+    const byColumn = [...entries].sort((a, b) => a.marker.placement.x - b.marker.placement.x || a.top - b.top);
+    byColumn.forEach(({ marker, top }, columnOrder) => {
+      centres.set(marker.id, {
+        x: marker.placement.x,
+        y: trackHeight + top + CORRELATION_MARKER_HIT_PX / 2,
+        laneKey: lane.key,
+        columnOrder,
+      });
     });
     const top = trackHeight;
     trackHeight += height;
@@ -245,33 +256,35 @@ function MarkerLabel({
 function ConnectorLine({
   connector,
   centres,
+  axisWidth,
   visuals,
 }: {
   connector: PlotConnector;
   centres: ReadonlyMap<string, MarkerCentre>;
+  axisWidth: number;
   visuals: EvtxVisualTokens;
 }) {
   const left = centres.get(connector.left);
   const right = centres.get(connector.right);
   if (left === undefined || right === undefined) return null;
   const style = CONNECTOR_STYLES[connector.strength];
-  return (
-    <line
-      data-connector=""
-      data-strength={connector.strength}
-      x1={pct(left.x)}
-      y1={left.y}
-      x2={pct(right.x)}
-      y2={right.y}
-      strokeWidth={style.width}
-      strokeDasharray={style.dash}
-      strokeLinecap="butt"
-      style={{
-        stroke: visuals.strengths[connector.strength].border,
-        vectorEffect: "non-scaling-stroke",
-      }}
-    />
-  );
+  const stroke = {
+    "data-connector": "",
+    "data-strength": connector.strength,
+    strokeWidth: style.width,
+    strokeDasharray: style.dash,
+    strokeLinecap: "butt",
+    style: { stroke: visuals.strengths[connector.strength].border, vectorEffect: "non-scaling-stroke" },
+  } as const;
+  if (axisWidth > 0 && left.laneKey === right.laneKey && left.x === right.x &&
+      Math.abs(left.columnOrder - right.columnOrder) > 1) {
+    const x = left.x * axisWidth;
+    // Bow 16 px at the midpoint, away from the inward-facing captions.
+    const controlX = x + (left.x <= 0.5 ? -32 : 32);
+    const d = `M ${x} ${left.y} Q ${controlX} ${(left.y + right.y) / 2} ${x} ${right.y}`;
+    return <path {...stroke} fill="none" d={d} />;
+  }
+  return <line {...stroke} x1={pct(left.x)} y1={left.y} x2={pct(right.x)} y2={right.y} />;
 }
 
 export interface EvtxCorrelationLanesProps {
@@ -463,6 +476,7 @@ export function EvtxCorrelationLanes({
                   key={`${connector.left}|${connector.right}|${connector.strength}`}
                   connector={connector}
                   centres={centres}
+                  axisWidth={axisWidth}
                   visuals={visuals}
                 />
               ))}
