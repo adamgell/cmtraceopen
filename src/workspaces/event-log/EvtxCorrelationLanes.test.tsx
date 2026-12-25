@@ -256,6 +256,23 @@ describe("the lanes and markers", () => {
     expect(CORRELATION_LANE_LABEL_PX).toBe(184);
   });
 
+  it.each([
+    [70, [0]],
+    [180, [0, 4]],
+    [300, [0, 2, 4]],
+    [640, [0, 1, 2, 3, 4]],
+  ] as const)("fits large clocks on a %i px lane axis without moving ticks", (width, indices) => {
+    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+    try {
+      const plot = exactPlot();
+      draw(plot, { sizes: correlationSizes(20) });
+      const clocks = Array.from(document.querySelectorAll("[data-axis] > span"), (node) => node.textContent);
+      expect(clocks).toEqual(indices.map((index) => formatClock(plot.ticks[index]!, "utc", true)));
+    } finally {
+      measured.mockRestore();
+    }
+  });
+
   it("draws five axis ticks in the chosen time zone", () => {
     const plot = exactPlot();
     draw(plot);
