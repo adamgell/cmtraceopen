@@ -58,8 +58,8 @@ import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
-import { hasConfirmedEmptyEventFile } from "./evtx-channel-stats";
 import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
+import { hasConfirmedEmptyEventFile } from "./evtx-channel-stats";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
@@ -89,7 +89,7 @@ const EvtxCorrelationView = lazy(() => import("./EvtxCorrelationView"));
 
 // The chart library stays out of the initial bundle (spec 8.10).
 const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
-const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
+
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
@@ -343,7 +343,6 @@ export function EventLogWorkspace() {
       nowEpoch,
     ],
   );
-  // One input for every pass over the records, so the chip row's count cannot read another set.
   const visibleInput = useMemo<VisibleRecordsInput>(
     () => ({ ...contextInput, timeRange }),
     [contextInput, timeRange],
@@ -812,7 +811,7 @@ export function EventLogWorkspace() {
   ) : (
     <EvtxChartsView
       key={loadGeneration}
-      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
+      records={isLoading ? NO_EVENTS : visibleRecords}
       chains={chartsViewChains}
       hideRules={chartHideRules}
       channelOrder={chartChannelOrder}
@@ -932,6 +931,7 @@ export function EventLogWorkspace() {
           untimedHiddenCount={untimedHiddenCount}
           untimedLogCount={logStoreLoading ? 0 : untimedTextLogCount}
         />
+        {/* Keep the chart on the unbrushed context while the analysis uses the visible set. */}
         {(isLoading || readState === "events" || confirmedEmptyFile) && (
           <EvtxHistogram records={isLoading || confirmedEmptyFile ? NO_EVENTS : contextRecords} loading={isLoading} />
         )}

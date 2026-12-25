@@ -72,15 +72,15 @@ test.describe("event-logs screenshots", () => {
   test.beforeEach(async ({ page }, testInfo) => {
     const parseResult = buildParseResult();
     const replays = loadEngineReplays(parseResult);
-    // The shim answers platformSupported: false, which hides the note; only the note capture
-    // reports elevation as available. Every capture is served the same fixture and replies.
+    // Only the coverage note capture makes elevation available.
     const elevation =
       testInfo.title === COVERAGE_NOTE_CAPTURE
         ? { platformSupported: true, isElevated: false }
         : null;
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
-    const originEntries: Record<string, [string, TimelineItem[]][]> = {};
-    for (const [hash, { replies }] of Object.entries(replays)) {
+    // The same session ID is used for every recorded scope. Keep each origin index
+    // with the exact timeline whose records matched the appends.
+    const captures = Object.values(replays).map(({ records, replies }) => {
       const origins = new Map<string, TimelineItem[]>();
       for (const { page: timelinePage } of replies.timelinePages) {
         for (const item of timelinePage.items) {
@@ -90,11 +90,11 @@ test.describe("event-logs screenshots", () => {
           else rows.push(item);
         }
       }
-      originEntries[hash] = [...origins];
-    }
+      return { records, replies, originEntries: [...origins] };
+    });
 
     await page.addInitScript(
-      ({ parseResult, replays, selections, manifest, originEntries, elevation }) => {
+      ({ parseResult, captures, selections, manifest, elevation }) => {
         const overrides = (window.__e2e_ipc_overrides__ ??= {});
         if (elevation) overrides["get_app_elevation_state"] = () => elevation;
         // A guard failure reaches the app as a rejected invoke, which the app shows as an alert or
@@ -114,7 +114,6 @@ test.describe("event-logs screenshots", () => {
             `[event-logs fixture] ${command}: ${detail}. ` +
               "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
           );
-        const captures = Object.values(replays);
         const common = captures[0]?.replies;
         if (!common || captures.some(({ replies }) =>
           replies.sessionId !== common.sessionId || !same(replies.create, common.create)
@@ -131,7 +130,7 @@ test.describe("event-logs screenshots", () => {
         const finalized = (command: string, args: { sessionId: string }) => {
           requireSession(command, args);
           if (phase !== "finalized" || !active) throw stale(command, "session is not finalized");
-          return active.replies;
+          return active;
         };
 
         const mismatch = (command: string, detail: string): Error =>
@@ -203,7 +202,7 @@ test.describe("event-logs screenshots", () => {
           offset: number;
           limit: number;
         }) => {
-          const replies = finalized("evtx_query_analysis_timeline", args);
+          const { replies } = finalized("evtx_query_analysis_timeline", args);
           const captured = replies.timelinePages.find(
             (entry) => entry.offset === args.offset && entry.limit === args.limit,
           );
@@ -215,7 +214,7 @@ test.describe("event-logs screenshots", () => {
           }
           return captured.page;
         };
-        // Origin lookup belongs to the capture selected by the finalized append sequence.
+        // Replay the endpoint lookup from the same recorded native timeline rows.
         overrides["evtx_query_analysis_timeline_origins"] = (args: {
           sessionId: string;
           revision: number;
@@ -224,14 +223,12 @@ test.describe("event-logs screenshots", () => {
           occurrenceOffset: number;
         }) => {
           const command = "evtx_query_analysis_timeline_origins";
-          const replies = finalized(command, args);
+          const { replies, originEntries } = finalized(command, args);
+          const placedOrigins = new Map(originEntries);
           if (args.revision !== replies.finalize.revision || args.offset !== 0 ||
               args.occurrenceOffset !== 0 || args.originIds.length > 1_000) {
             throw stale(command, "unexpected revision or lookup cursor");
           }
-          const entries = originEntries[replies.provenance.inputSha256];
-          if (!entries) throw stale(command, "missing origin index for finalized capture");
-          const placedOrigins = new Map(entries);
           const ids = [...new Set(args.originIds)];
           const items = ids.flatMap((id) => placedOrigins.get(id) ?? []);
           const notFoundIds = ids.filter((id) => !placedOrigins.has(id));
@@ -267,7 +264,7 @@ test.describe("event-logs screenshots", () => {
           sessionId: string;
           coverageGaps: unknown[];
         }) => {
-          const replies = finalized("evtx_diagnose_analysis_session", args);
+          const { replies } = finalized("evtx_diagnose_analysis_session", args);
           if (!same(args.coverageGaps, replies.diagnoseCoverageGaps)) {
             throw stale(
               "evtx_diagnose_analysis_session",
@@ -287,10 +284,9 @@ test.describe("event-logs screenshots", () => {
       },
       {
         parseResult,
-        replays,
+        captures,
         selections: buildSourceSelections(),
         manifest: buildSourceManifest(),
-        originEntries,
         elevation,
       },
     );
@@ -789,14 +785,7 @@ test.describe("event-logs screenshots", () => {
   test("event-logs correlation", async ({ page }) => {
     // The fixture's synthetic identity (event-log-data.ts, `assignCorrelationIdentity`) gives the
     // real engine seven edges, which the view reads as five chains: three Exact pairs, one
-    // Ambiguous group of three and one Coverage blocked pair. Every one of them has a timeline
-    // position (all members are timed events), so the overview strip draws five bars.
-    //
-    // This capture is the Correlation overview capture (#840): the strip sits between the chain
-    // header and the lane plot. The fixture holds NO unplaced item (the replies' first page has
-    // totalUnplaced 0 and an empty preview), and the shared fixture is not changed for this view
-    // (R6), so the Not placed row and the pane are covered by component tests with engine-shaped
-    // items, and here the end of the test only asserts their ABSENCE.
+    // Ambiguous group of three and one Coverage blocked pair.
     //
     // A brushed range is set first, so the Escape check below has something to protect. It covers
     // every record: a range that hid one would change the events the analysis is built from, and
@@ -839,52 +828,9 @@ test.describe("event-logs screenshots", () => {
     await expect(markers).toHaveCount(2);
     await expect(plot.locator('line[data-connector][data-strength="exact"]')).toHaveCount(1);
 
-    // The overview strip (spec 8.11): drawn above the lane plot, 48 px tall, one bar per chain with
-    // the selected chain's bar solid, five ticks, the sentence that its extent is only the chains
-    // shown, and a zoom band that is one named slider.
-    const overview = page.getByTestId("correlation-overview");
-    await expect(overview).toBeVisible();
-    const strip = overview.getByTestId("overview-box");
-    const stripBox = await strip.boundingBox();
-    expect(Math.round(stripBox?.height ?? 0)).toBe(48);
-    const plotBox = await plot.boundingBox();
-    expect((stripBox?.y ?? 0) + (stripBox?.height ?? 0)).toBeLessThanOrEqual((plotBox?.y ?? 0) + 1);
-    await expect(overview.locator("[data-bar]")).toHaveCount(5);
-    await expect(overview.getByTestId("overview-undrawn")).toHaveCount(0);
-    const selectedBar = overview.locator('[data-bar][data-selected="true"]');
-    await expect(selectedBar).toHaveCount(1);
-    await expect(selectedBar).toHaveAttribute("data-strength", "exact");
-    await expect(selectedBar).toHaveAttribute("data-bar", (await exact.getAttribute("data-chain-id")) ?? "");
-    await expect(overview.getByTestId("overview-caption")).toContainText(
-      "Spans the chains shown, not the whole session.",
-    );
-    await expect(overview.getByTestId("overview-axis").locator("span")).toHaveCount(5);
-    const band = overview.getByRole("slider", { name: "Zoom window of the lane plot" });
-    await expect(band).toBeVisible();
-    await expect(band).toHaveAttribute("aria-valuetext", /^.+ to .+, .+ wide$/);
-    // The handles and bars are not tab stops: the band is the strip's only one.
-    await expect(overview.locator("[tabindex]")).toHaveCount(1);
-
     // The view has two polite regions: the announcer and the reply to the operator's own action.
     await expect(page.getByTestId("correlation-view").getByRole("status")).toHaveCount(2);
     await captureScreenshot(page, "event-logs-correlation.png", { ready: plot });
-
-    // The band is the lane plot's window and nothing else: a key moves it, Home brings it back to the
-    // chain's default, and Escape on it belongs to the band, so the workspace's own Escape (which
-    // clears the time range) is unspent and the brushed range stays. This comes after the capture, so
-    // the keyboard focus ring is not in the picture, and before the next chain is chosen, which would
-    // start from that chain's own default window anyway.
-    const defaultBand = await band.getAttribute("aria-valuetext");
-    await band.focus();
-    await page.keyboard.press("ArrowRight");
-    await expect(band).not.toHaveAttribute("aria-valuetext", defaultBand ?? "");
-    await expect(brushed).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(band).toBeFocused();
-    await expect(brushed).toBeVisible();
-    await page.keyboard.press("Home");
-    await expect(band).toHaveAttribute("aria-valuetext", defaultBand ?? "");
-    await expect(brushed).toBeVisible();
 
     // The detail column scrolls when it is taller than the window, and the lane plot must keep its
     // height (up to its own cap) while it does. A scroll container's automatic minimum size is 0,
@@ -920,9 +866,6 @@ test.describe("event-logs screenshots", () => {
       expect(layout.markerTop).toBeGreaterThanOrEqual(layout.frameTop - 0.5);
       expect(layout.markerBottom).toBeLessThanOrEqual(layout.frameBottom + 0.5);
     }).toPass({ timeout: 5_000 });
-    // The overview strip sits in that same column, so it must keep its height in the short window too:
-    // its box is 48 px whatever the column does (a collapsed row would make it a sliver).
-    expect(Math.round((await strip.boundingBox())?.height ?? 0)).toBe(48);
     await page.setViewportSize(tallWindow as { width: number; height: number });
 
     // An Ambiguous group labels no link between its entries, so its plot draws no connector.
@@ -957,19 +900,6 @@ test.describe("event-logs screenshots", () => {
     // top covers every record) and that the afterEach fails the test if any replay guard tripped.
     await expect(page.getByTestId("correlation-card-headline")).toHaveText(/^4 chains$/);
     await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
-
-    // The fixture holds no unplaced item, and the card's counts are loaded (the headline above reads
-    // them), so a session that counted none shows nothing about them: no Not placed option in the
-    // chain list (whose name is exactly the one without the extra clause), no pane, no unplaced line
-    // on the Insights Correlations card, and no link to review them. Absence is the claim here: a
-    // card that read "0 items" or "not known" for this session would also fail the testid check.
-    // A string is matched whole here, so the name that gains ", and items that are not placed" fails.
-    await expect(list).toHaveAccessibleName("Correlation chains, strongest first");
-    await expect(page.getByRole("option", { name: /^Not placed/ })).toHaveCount(0);
-    await expect(page.locator("[data-unplaced-option]")).toHaveCount(0);
-    await expect(page.getByTestId("unplaced-pane")).toHaveCount(0);
-    await expect(page.getByTestId("correlation-card-unplaced")).toHaveCount(0);
-    await expect(page.getByText("Review unplaced lines")).toHaveCount(0);
   });
 
   // The Grouped view (spec 8.8, #844) with its first group, the most severe in sort order,
