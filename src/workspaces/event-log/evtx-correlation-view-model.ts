@@ -988,22 +988,23 @@ export function listedRows(
   return { rows: model.chains, pastCapId: null };
 }
 
-/** Distinct partners of each placed member by link strength, for a marker's accessible name. */
+/** Distinct partners by strength and the identifier kinds on each member's own links. */
 export function memberLinkSummary(
   chain: Pick<CorrelationChain, "edges">,
-): Map<string, { exact: number; candidate: number }> {
-  const partners = new Map<string, { exact: Set<string>; candidate: Set<string> }>();
-  const add = (id: string, other: string, strength: "exact" | "candidate") => {
-    const entry = partners.get(id) ?? { exact: new Set<string>(), candidate: new Set<string>() };
+): Map<string, { exact: number; candidate: number; kinds: string[] }> {
+  const partners = new Map<string, { exact: Set<string>; candidate: Set<string>; kinds: Set<string> }>();
+  const add = (id: string, other: string, strength: "exact" | "candidate", keys: readonly TimelineCorrelationKey[]) => {
+    const entry = partners.get(id) ?? { exact: new Set<string>(), candidate: new Set<string>(), kinds: new Set<string>() };
     entry[strength].add(other);
+    for (const key of keys) entry.kinds.add(key.kind);
     partners.set(id, entry);
   };
   for (const edge of chain.edges) {
     if (edge.right === null || !isLinkingStrength(edge.strength)) continue;
-    add(edge.left, edge.right, edge.strength);
-    add(edge.right, edge.left, edge.strength);
+    add(edge.left, edge.right, edge.strength, edge.keys);
+    add(edge.right, edge.left, edge.strength, edge.keys);
   }
   return new Map(
-    [...partners].map(([id, entry]) => [id, { exact: entry.exact.size, candidate: entry.candidate.size }]),
+    [...partners].map(([id, entry]) => [id, { exact: entry.exact.size, candidate: entry.candidate.size, kinds: [...entry.kinds] }]),
   );
 }
