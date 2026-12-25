@@ -580,8 +580,8 @@ function OverviewBlock({
           scopeLogCount > 0 &&
           loadedCount !== undefined &&
           scopeCount < loadedCount && (
-          // Event-only filters leave independently opened logs intact. A time range clips both,
-          // so the rail omits this comparison for a brushed diagnosis.
+          // Event filters leave independently opened logs intact. A time range or source
+          // query also filters the logs, so the rail omits this comparison in those cases.
           <div style={{ fontSize: `${sizes.caption}px`, color: railText.secondary }}>
             Text logs are not scoped.
           </div>
