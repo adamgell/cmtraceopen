@@ -849,6 +849,7 @@ fn build_transaction(
     UpdateTransaction {
         key,
         state,
+        restart_outcome: latest_restart_outcome(observations),
         phases,
         error,
         title,
@@ -928,30 +929,42 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
         state = next;
     }
     // A later install does not establish that a pending restart completed.
-    // Resolve the client's restart readings in their own chronological order.
-    if latest.is_none() || state == UpdateTransactionState::Installed {
-        let mut restarts = observations.iter().rev().filter(|observation| {
-            observation.is_update_client_evidence()
-                && observation.phase == UpdatePhase::Reboot
-                && matches!(
-                    observation.outcome,
-                    UpdateOutcome::Pending | UpdateOutcome::Succeeded
-                )
-        });
-        if let Some(last) = restarts.next() {
-            let at = context_instant(&last.context);
-            if restarts
-                .take_while(|restart| context_instant(&restart.context) == at)
-                .any(|restart| restart.outcome != last.outcome)
-            {
-                return UpdateTransactionState::InsufficientEvidence;
-            }
-            if last.outcome == UpdateOutcome::Pending {
-                return UpdateTransactionState::RebootPending;
-            }
+    if latest.is_none()
+        || matches!(
+            state,
+            UpdateTransactionState::Installed | UpdateTransactionState::RebootPending
+        )
+    {
+        match latest_restart_outcome(observations) {
+            Some(UpdateOutcome::Unknown) => return UpdateTransactionState::InsufficientEvidence,
+            Some(UpdateOutcome::Pending) => return UpdateTransactionState::RebootPending,
+            _ => {}
         }
     }
     state
+}
+
+/// Resolve client restart readings while their timestamps are still available.
+fn latest_restart_outcome(observations: &[UpdateObservation]) -> Option<UpdateOutcome> {
+    let mut restarts = observations.iter().rev().filter(|observation| {
+        observation.is_update_client_evidence()
+            && observation.phase == UpdatePhase::Reboot
+            && matches!(
+                observation.outcome,
+                UpdateOutcome::Pending | UpdateOutcome::Succeeded
+            )
+    });
+    let last = restarts.next()?;
+    let at = context_instant(&last.context);
+    // An undated opponent may follow any dated reading. Only a strictly
+    // earlier, placed opponent is superseded by the latest reading.
+    if restarts.any(|restart| {
+        let other = context_instant(&restart.context);
+        restart.outcome != last.outcome && (other.is_none() || other == at)
+    }) {
+        return Some(UpdateOutcome::Unknown);
+    }
+    Some(last.outcome)
 }
 
 /// The error belonging to the terminal state, not merely the last error seen.
@@ -1146,7 +1159,7 @@ fn reboot_pending_flag(
     if signals.reboot_pending.is_some()
         || transactions
             .iter()
-            .any(|transaction| transaction.state == UpdateTransactionState::RebootPending)
+            .any(|transaction| transaction.restart_outcome == Some(UpdateOutcome::Pending))
     {
         return Some(true);
     }
@@ -1158,7 +1171,8 @@ fn reboot_pending_flag(
         || client_capture_is_incomplete(coverage)
         || transactions.iter().any(|transaction| {
             !transaction.evidence.is_empty()
-                && transaction.state == UpdateTransactionState::InsufficientEvidence
+                && (transaction.state == UpdateTransactionState::InsufficientEvidence
+                    || transaction.restart_outcome == Some(UpdateOutcome::Unknown))
         })
     {
         return None;

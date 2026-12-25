@@ -616,6 +616,10 @@ pub struct UpdatePhaseRecord {
 pub struct UpdateTransaction {
     pub key: UpdateKey,
     pub state: UpdateTransactionState,
+    /// Latest client restart reading, independent of the installation outcome.
+    /// None means no reading. Unknown means the latest readings disagree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_outcome: Option<UpdateOutcome>,
     pub phases: Vec<UpdatePhaseRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<IntuneErrorCode>,

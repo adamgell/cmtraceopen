@@ -581,42 +581,47 @@ fn push_deferral(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFinding>) {
 }
 
 fn push_reboot_pending(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFinding>) {
-    let pending = transactions_in_state(snapshot, UpdateTransactionState::RebootPending);
-    let mut evidence: Vec<IntuneEvidenceRef> = pending
-        .iter()
-        .flat_map(|transaction| transaction.evidence.iter().cloned())
-        .collect();
-    if evidence.is_empty() {
-        evidence = client_evidence(snapshot, UpdatePhase::Reboot, UpdateOutcome::Pending);
-    }
-    if evidence.is_empty() || snapshot.update_chain.reboot_pending != Some(true) {
+    if snapshot.update_chain.reboot_pending != Some(true) {
         return;
     }
-
-    // The claim is only as good as the readings that make it. A pending reading
-    // nobody can place in time, or one sitting in a transaction whose ordering is
-    // contradictory, reports a restart without saying when -- which is a
-    // Medium-confidence statement, not a High one. The question is asked of every
-    // contributing reading, keyed or not: asking it only of the device-level
-    // readings left the common case -- a pending reading that joined a
-    // transaction -- unanswered.
-    let unkeyed_are_placed = snapshot
-        .update_chain
-        .unkeyed_observations
-        .iter()
-        .filter(|observation| {
-            observation.is_update_client_evidence()
-                && observation.phase == UpdatePhase::Reboot
-                && observation.outcome == UpdateOutcome::Pending
-        })
-        .all(|observation| super::reducer::context_instant(&observation.context).is_some());
-    let transactions_are_placed = pending
-        .iter()
-        .all(|transaction| transaction.readings_are_placed);
-    let contradicted = pending
-        .iter()
-        .any(|transaction| transaction.order_contradiction);
-    let confidence = if unkeyed_are_placed && transactions_are_placed && !contradicted {
+    let mut evidence = Vec::new();
+    let mut high_confidence = true;
+    for observation in &snapshot.update_chain.unkeyed_observations {
+        if observation.is_update_client_evidence()
+            && observation.phase == UpdatePhase::Reboot
+            && observation.outcome == UpdateOutcome::Pending
+        {
+            evidence.push(observation.context.evidence_ref.clone());
+            high_confidence &= super::reducer::context_instant(&observation.context).is_some();
+        }
+    }
+    for transaction in &snapshot.update_chain.transactions {
+        if transaction.restart_outcome != Some(UpdateOutcome::Pending) {
+            continue;
+        }
+        high_confidence &= transaction.readings_are_placed
+            && !transaction.order_contradiction
+            && transaction.state != UpdateTransactionState::InsufficientEvidence;
+        // A completed restart closes the preceding requirement. The reducer
+        // has already resolved ties and unplaced opponents before this pass.
+        for record in transaction.phases.iter().rev() {
+            if record.supplemental.is_some() {
+                continue;
+            }
+            if record.phase == UpdatePhase::Reboot && record.outcome == UpdateOutcome::Succeeded {
+                break;
+            }
+            if transaction.state == UpdateTransactionState::RebootPending
+                || (record.phase == UpdatePhase::Reboot && record.outcome == UpdateOutcome::Pending)
+            {
+                evidence.push(record.evidence.clone());
+            }
+        }
+    }
+    if evidence.is_empty() {
+        return;
+    }
+    let confidence = if high_confidence {
         IntuneFindingConfidence::High
     } else {
         IntuneFindingConfidence::Medium
@@ -627,7 +632,7 @@ fn push_reboot_pending(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFindi
         IntuneFindingSeverity::Warning,
         confidence,
         "A restart is required to finish installing an update",
-        "The update client reported that a restart is required. The update is staged but not complete, so a service-side report of 'installed' would be premature."
+        "The update client reported that a restart is required. Check the restart requirement alongside the latest installation result."
             .to_owned(),
         &[
             "Confirm the restart deadline and grace period on the assigned update ring",

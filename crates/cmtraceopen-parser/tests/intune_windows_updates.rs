@@ -2251,6 +2251,150 @@ fn a_later_install_does_not_confirm_an_earlier_pending_restart_completed() {
     }
 }
 #[test]
+fn a_later_failure_or_deferral_does_not_complete_a_pending_restart() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_DEFERRAL_REASON;
+
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for (id, state, signal) in [
+        (20, UpdateTransactionState::InstallFailed, "install-failed"),
+        (43, UpdateTransactionState::Deferred, "deferred"),
+    ] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        bundle
+            .events
+            .retain(|event| matches!(event.event_id, 19 | 21));
+        let [install, restart] = bundle.events.as_mut_slice() else {
+            panic!("the fixture supplies one install and one restart");
+        };
+        assert_eq!((install.event_id, restart.event_id), (19, 21));
+        std::mem::swap(
+            &mut install.context.source_timestamp,
+            &mut restart.context.source_timestamp,
+        );
+        install.event_id = id;
+        let evidence = format!("wu-{id}");
+        install.context.evidence_ref.evidence_id = evidence.clone();
+        if id == 43 {
+            install.named_data.push(IntuneNamedValue {
+                name: NAMED_DEFERRAL_REASON.into(),
+                value: "ActiveHoursHold".into(),
+            });
+        }
+
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("both events identify the same update");
+            };
+            assert_eq!(tx.state, state);
+            let finding = format!("{UPDATE_FINDING_PREFIX}/{signal}/{}", tx.key.label());
+            assert!(cited_evidence(&snapshot, &finding).contains(&evidence));
+            assert_eq!(snapshot.update_chain.reboot_pending, Some(true), "{signal}");
+            assert!(
+                cited_evidence(&snapshot, "intune/windows/updates/update/reboot-pending")
+                    .iter()
+                    .any(|id| id == "wu-21")
+            );
+            bundle.events.reverse();
+        }
+    }
+}
+
+fn pending_then_completed_restart() -> UpdateEvidenceBundle {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE,
+    };
+
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    bundle.events.reverse();
+    let [pending, completed] = bundle.events.as_mut_slice() else {
+        panic!("the fixture supplies one restart and one install");
+    };
+    assert_eq!((pending.event_id, completed.event_id), (21, 19));
+    std::mem::swap(
+        &mut pending.context.source_timestamp,
+        &mut completed.context.source_timestamp,
+    );
+    // The versionless adapter can explicitly report a completed restart.
+    completed.event_id = 9999;
+    completed.event_version = None;
+    completed.context.evidence_ref.evidence_id = "wu-9999".into();
+    for (name, value) in [
+        (NAMED_ADAPTER_PHASE, "reboot"),
+        (NAMED_ADAPTER_OUTCOME, "succeeded"),
+    ] {
+        completed.named_data.push(IntuneNamedValue {
+            name: name.into(),
+            value: value.into(),
+        });
+    }
+    bundle
+}
+
+#[test]
+fn restart_history_requires_a_strictly_later_completion() {
+    use cmtraceopen_parser::intune::device::windows::updates::UpdateOutcome;
+
+    let mut bundle = pending_then_completed_restart();
+    let earlier = bundle.events[0].context.source_timestamp.take();
+    let tied = bundle.events[1].context.source_timestamp.clone();
+    for (at, outcome, flag) in [
+        (earlier, UpdateOutcome::Succeeded, Some(false)),
+        (tied, UpdateOutcome::Unknown, None),
+        (None, UpdateOutcome::Unknown, None),
+    ] {
+        bundle.events[0].context.source_timestamp = at;
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("both readings identify the same update");
+            };
+            assert_eq!(tx.restart_outcome, Some(outcome));
+            assert_eq!(snapshot.update_chain.reboot_pending, flag);
+            assert!(reboot_confidence(&snapshot).is_none());
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn restart_history_cites_only_the_reopened_requirement_after_a_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_TITLE;
+
+    let mut bundle = pending_then_completed_restart();
+    let reopened = bundle.events[0].clone();
+    let mut failure = bundle.events[1].clone();
+    failure.event_id = 20;
+    failure.named_data.retain(|v| v.name == NAMED_UPDATE_TITLE);
+    for (mut event, id, at) in [
+        (reopened, "wu-21-b", "2026-07-31T01:17:00Z"),
+        (failure, "wu-20", "2026-07-31T01:18:00Z"),
+    ] {
+        event.context.evidence_ref.evidence_id = id.into();
+        let time = event.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = at.into();
+        time.normalized_utc = Some(at.into());
+        bundle.events.push(event);
+    }
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.state, UpdateChainState::InstallFailed);
+        assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+        assert_eq!(
+            cited_evidence(&snapshot, "intune/windows/updates/update/reboot-pending"),
+            vec!["wu-21-b"]
+        );
+        bundle.events.reverse();
+    }
+}
+
+#[test]
 fn simultaneous_install_success_keeps_the_pending_restart_signal() {
     let scenario = "reboot-pending";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
