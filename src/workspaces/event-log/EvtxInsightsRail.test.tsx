@@ -510,11 +510,13 @@ describe("EvtxInsightsRail", () => {
     ] as const)("uses the current visible rows for %s before the cards update", (name, expectedId) => {
       vi.useFakeTimers();
       try {
+        const start = RECORD.timestampEpoch;
+        if (start === null) throw new Error("Expected a timestamp for the navigation fixture");
         const records = Array.from({ length: 5 }, (_, id) => ({
           ...RECORD,
           id,
           eventRecordId: RECORD.eventRecordId + id,
-          timestampEpoch: RECORD.timestampEpoch! + id * 1000,
+          timestampEpoch: start + id * 1000,
         }));
         useEvtxStore.setState({ records, selectedRecordId: 2, timeWindow: "all" });
         useEvtxLayoutStore.setState({ railTab: "details" });

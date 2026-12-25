@@ -208,7 +208,7 @@ function evidenceLabel(evidence: DiagnosisEvidence, includeOrigin = false): stri
 }
 
 function evidenceText(evidence: DiagnosisEvidence[]): string {
-  return evidence.map((item) => evidenceLabel(item)).join("; ");
+  return evidence.map((item) => evidenceLabel(item, true)).join("; ");
 }
 
 interface RailSizes {

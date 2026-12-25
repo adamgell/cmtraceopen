@@ -217,10 +217,10 @@ function matchesWithTokens(evidence: string, raw: string): boolean {
  * the same token rule. Evidence without the suffix is never matched against a long value as if it
  * were bounded.
  */
-export function redactedValueMatches(evidenceValue: string, recordValue: string): boolean {
+export function redactedValueMatches(evidenceValue: string, recordValue: string, foldAscii = false): boolean {
   const truncated = TRUNCATED_SUFFIX.exec(evidenceValue);
   if (!truncated) return matchesWithTokens(evidenceValue, recordValue);
-  const bounded = boundUtf8WithDigest(recordValue, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+  const bounded = boundUtf8WithDigest(recordValue, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
   const boundedSuffix = TRUNCATED_SUFFIX.exec(bounded);
   if (!boundedSuffix || boundedSuffix[1] !== truncated[1]) return false;
   return matchesWithTokens(
@@ -258,11 +258,17 @@ export function evidenceMatchesRecord(
   } else if (value.recordId === 0 || String(value.recordId) !== own) {
     return false;
   }
-  if (!redactedValueMatches(value.provider, record.provider)) return false;
-  if (value.channel && !redactedValueMatches(value.channel, record.channel)) return false;
-  if (value.machine && !redactedValueMatches(value.machine, record.computer)) return false;
-  if (value.source && !redactedValueMatches(value.source, record.sourceLabel)) return false;
-  return true;
+  // projectRecordForAnalysis folds ASCII for these three digests, but not for the source.
+  if (!redactedValueMatches(value.provider, record.provider, true)) return false;
+  if (value.channel && !redactedValueMatches(value.channel, record.channel, true)) return false;
+  if (value.machine && !redactedValueMatches(value.machine, record.computer, true)) return false;
+  if (value.source === "Remote: [redacted]") {
+    // Mirror diagnosis.rs redacted_remote_source_label only for this source field.
+    if (!record.sourceLabel.startsWith("Remote: ")) return false;
+    const machine = record.sourceLabel.slice("Remote: ".length);
+    return machine.length > 0 && !/^\p{White_Space}|\p{White_Space}$|[\/\\\p{Cc}]/u.test(machine);
+  }
+  return !value.source || redactedValueMatches(value.source, record.sourceLabel);
 }
 
 /**

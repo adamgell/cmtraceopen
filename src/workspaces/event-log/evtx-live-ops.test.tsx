@@ -4063,14 +4063,15 @@ describe("event-log live operations", () => {
 
   it("does not reopen a closed rail when a live tail batch renumbers the selection", async () => {
     await useEvtxStore.getState().startLiveTail();
-    const handler = listeners.get("evtx-tail-batch");
-    const requestId = useEvtxStore.getState().tailRequestId;
+    const handler = requiredListener("evtx-tail-batch");
+    const requestId = requiredTailId();
     const batch = (sequence: number, records: EvtxRecord[]) =>
-      handler?.({
+      handler({
         payload: { requestId, channel: "Application", sequence, mode: "subscription", records, coverageGaps: [] },
       });
     batch(0, [tailRecord(20), tailRecord(30)]);
-    const selected = useEvtxStore.getState().records.find((record) => record.eventRecordId === 30)!;
+    const selected = useEvtxStore.getState().records.find((record) => record.eventRecordId === 30);
+    if (!selected) throw new Error("Expected event record 30 in the first tail batch");
     selectRecordAndShowDetails(selected.id);
 
     // The user goes back to Insights and hides the rail; a batch then sorts a record before it.

@@ -282,19 +282,35 @@ describe("findingForRecord", () => {
     const live = findingWith(evidence({ machine: HOST, source: `Remote: ${HOST}` }));
     expect(findingForRecord([live], remote, [remote])).toBe(live);
   });
-  it("matches when the provider and channel were digest-bounded in transit", () => {
-    const longProvider = `Microsoft-Windows-${"Very".repeat(80)}-Provider`;
-    const longChannel = `${longProvider}/Admin`;
-    const rec = record(1, { provider: longProvider, channel: longChannel });
-    const bound = (value: string) =>
-      boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-    const finding = findingWith(
-      evidence({ provider: bound(longProvider), channel: bound(longChannel) }),
-    );
-    expect(findingForRecord([finding], rec, [rec])).toBe(finding);
-    // Another record whose long provider differs does not match, though the prefix is shared.
-    const other = record(1, { provider: `${longProvider}-b`, channel: longChannel });
-    expect(findingForRecord([finding], other, [other])).toBeNull();
+  it("matches the native masked remote route without exposing or guessing the host", () => {
+    const remote = record(1, { computer: "LAB-PC-07", sourceLabel: "Remote: LAB-PC-07" });
+    const ref = evidence({ machine: HOST, source: "Remote: [redacted]" });
+    const finding = findingWith(ref);
+    const excluded = ["a.evtx", "Live", "Remote: ", "Remote:  LAB-PC-07", "Remote: LAB-PC-07 ",
+      "Remote: folder/System.evtx", "Remote: folder\\System.evtx", "Remote: LAB\nPC"]
+      .map((sourceLabel, i) => ({ ...remote, id: i + 10, sourceLabel }));
+    const loaded = [remote, ...excluded];
+    expect(findingForRecord([finding], remote, loaded)).toBe(finding);
+    expect(scopeForFinding(finding, buildEvidenceIndex(loaded), false).records).toEqual([remote]);
+    expect(eventEvidenceLabel(ref.value, true)).not.toContain("LAB-PC-07");
+    expect(redactedValueMatches("[redacted]", remote.computer)).toBe(false);
+    const twin = { ...remote, id: 2, computer: "LAB-PC-08", sourceLabel: "Remote: LAB-PC-08" };
+    expect(findingForRecord([finding], remote, [remote, twin])).toBeNull();
+    expect(scopeForFinding(finding, buildEvidenceIndex([remote, twin]), false).counts.ambiguous).toBe(1);
+  });
+  it("matches the producer's field-specific digest modes for oversized event identities", () => {
+    const long = `Microsoft-Windows-${"Very".repeat(80)}`;
+    const row = record(1, { provider: `${long}-Provider`, channel: `${long}/Admin`, computer: `${long}-PC`, sourceLabel: `${long}.evtx` });
+    const bound = (value: string, foldAscii: boolean) =>
+      boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
+    const ref = evidence({ provider: bound(row.provider, true), channel: bound(row.channel, true),
+      machine: bound(row.computer, true), source: bound(row.sourceLabel, false) });
+    const finding = findingWith(ref);
+    expect(findingForRecord([finding], row, [row])).toBe(finding);
+    for (const key of ["provider", "channel", "computer", "sourceLabel"] as const) {
+      expect(evidenceMatchesRecord(ref.value, { ...row, [key]: `${row[key]}-other` })).toBe(false);
+    }
+    expect(evidenceMatchesRecord({ ...ref.value, source: bound(row.sourceLabel, true) }, row)).toBe(false);
   });
   it("rejects a different raw machine or source around a token", () => {
     const wrong = findingWith(evidence({ machine: "PC-2" }));
