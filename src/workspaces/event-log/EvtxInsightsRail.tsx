@@ -51,6 +51,11 @@ interface EvtxInsightsRailProps {
   pending?: boolean;
   /** Why the last diagnosis build failed. */
   error?: string | null;
+  /**
+   * The shared keys of the gaps `summary` was built from, by input ordinal (`coverageInputKeys`).
+   * Retained with the summary, so the panel claims only gaps of the summary it shows.
+   */
+  summaryCoverageInput?: readonly string[] | null;
 }
 
 /** Tabs the rail can show today, in order. Phase 10c adds "chains" between the two. */
@@ -79,8 +84,8 @@ export function quickFilterAfterEventIdClick(
   shown: EvtxQuickFilter,
   eventId: number,
 ): EvtxQuickFilter {
-  if (soleQuickFilterEventId(applied) === eventId) return { ...applied, query: "" };
-  return { ...shown, mode: "eventIds", action: "show", query: String(eventId) };
+  const query = soleQuickFilterEventId(applied) === eventId ? "" : String(eventId);
+  return { ...shown, mode: "eventIds", action: "show", query };
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
@@ -110,6 +115,7 @@ export function EvtxInsightsRail({
   sourceScoped = false,
   pending = false,
   error = null,
+  summaryCoverageInput = null,
 }: EvtxInsightsRailProps) {
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
@@ -151,6 +157,7 @@ export function EvtxInsightsRail({
     scopeTextCount: number;
     scopeLogCount: number;
     loadedCount: number | undefined;
+    coverageInput: readonly string[] | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     const { sourceMode, loadedChannels, timeRange } = useEvtxStore.getState();
@@ -179,6 +186,7 @@ export function EvtxInsightsRail({
       scopeTextCount,
       scopeLogCount,
       loadedCount: timeRange !== null || sourceScoped ? undefined : loadedCount,
+      coverageInput: summaryCoverageInput,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
@@ -188,9 +196,10 @@ export function EvtxInsightsRail({
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
   const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
-  // Keep a retained diagnosis and its cards together. The live Details series
-  // and initial diagnosis still follow the throttled input independently.
-  const cardRecords = insightsActive ? (pending && shown ? shown.records : debouncedRecords) : NO_RECORDS;
+  // Publish a completed diagnosis and its cards together even if the throttle still holds older
+  // rows. Retain that snapshot during a refresh. Other live batches follow the throttle.
+  const useSnapshot = shown && (pending || shown.records === records);
+  const cardRecords = insightsActive ? (useSnapshot ? shown.records : debouncedRecords) : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -305,11 +314,15 @@ export function EvtxInsightsRail({
           updating={pending}
           error={error}
           scopeCount={shown?.scopeCount ?? null}
+          // The panel is on screen only while the rail is shown on the tab that renders it (a
+          // persisted tab this build lacks renders Insights, so it counts as Insights here).
+          visible={insightsActive}
+          coverageInput={shown?.coverageInput ?? null}
           scopeTextCount={shown?.scopeTextCount ?? 0}
           scopeLogCount={shown?.scopeLogCount ?? 0}
           loadedCount={shown?.loadedCount}
           onFilterToFinding={filterToFinding}
-          onFilterToEventId={filterToEventId}
+          onFilterToEventId={cardRecords === records ? filterToEventId : undefined}
           activeEventId={activeEventId}
         />
       </div>
