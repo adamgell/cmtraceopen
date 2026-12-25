@@ -293,7 +293,8 @@ export function EvtxInsightsRail({
           visible={insightsActive}
           coverageInput={shown?.coverageInput ?? null}
           onFilterToFinding={filterToFinding}
-          onFilterToEventId={cardRecords === records ? filterToEventId : undefined}
+          onFilterToEventId={filterToEventId}
+          recordsPending={cardRecords !== records}
           activeEventId={activeEventId}
         />
       </div>
