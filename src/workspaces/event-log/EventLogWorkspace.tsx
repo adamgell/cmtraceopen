@@ -25,7 +25,6 @@ import { SourcePicker } from "./SourcePicker";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxFilterChips } from "./EvtxFilterChips";
-import { EvtxHistogram } from "./EvtxHistogram";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
@@ -59,7 +58,6 @@ import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
-import { hasConfirmedEmptyEventFile } from "./evtx-channel-stats";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
@@ -82,11 +80,9 @@ import {
 
 // The chart library stays out of the initial bundle (spec 8.10).
 const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
-
+const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
-
-const NO_EVENTS: EvtxRecord[] = [];
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
 
@@ -319,8 +315,8 @@ export function EventLogWorkspace() {
     () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
     [sourceMode, records, timeWindow],
   );
-  // The histogram retains the record scope and all filters except the brush itself.
-  const contextInput = useMemo<VisibleRecordsInput>(
+  // One input for every pass over the records, so the chip row's count cannot read another set.
+  const visibleInput = useMemo<VisibleRecordsInput>(
     () => ({
       records,
       selectedChannels,
@@ -332,7 +328,7 @@ export function EventLogWorkspace() {
       visibleColumns: columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange: null,
+      timeRange,
       scopeRecords: recordScope?.records ?? null,
     }),
     [
@@ -345,19 +341,12 @@ export function EventLogWorkspace() {
       columnOrder,
       timeZoneMode,
       timeWindow,
+      timeRange,
       recordScope,
       nowEpoch,
     ],
   );
-  const visibleInput = useMemo<VisibleRecordsInput>(
-    () => ({ ...contextInput, timeRange }),
-    [contextInput, timeRange],
-  );
-  const contextRecords = useMemo(() => selectVisibleRecords(contextInput), [contextInput]);
-  const visibleRecords = useMemo(
-    () => (timeRange === null ? contextRecords : selectVisibleRecords(visibleInput)),
-    [timeRange, contextRecords, visibleInput],
-  );
+  const visibleRecords = useMemo(() => selectVisibleRecords(visibleInput), [visibleInput]);
   // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
   const untimedHiddenCount = useMemo(
     () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
@@ -425,10 +414,6 @@ export function EventLogWorkspace() {
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
   const archiveMembers = useEvtxStore((s) => s.archiveMembers);
-  const confirmedEmptyFile = useMemo(
-    () => sourceMode === "files" && readState !== "events" && hasConfirmedEmptyEventFile(channels, coverageDetails),
-    [sourceMode, readState, channels, coverageDetails],
-  );
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const diagnosisCoverageGaps = useMemo(
@@ -771,7 +756,7 @@ export function EventLogWorkspace() {
   ) : (
     <EvtxChartsView
       key={loadGeneration}
-      records={isLoading ? NO_EVENTS : visibleRecords}
+      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
       chains={chartsViewChains}
       hideRules={chartHideRules}
       channelOrder={chartChannelOrder}
@@ -890,10 +875,6 @@ export function EventLogWorkspace() {
         untimedHiddenCount={untimedHiddenCount}
         untimedLogCount={logStoreLoading ? 0 : untimedLogCount}
       />
-      {/* Spec 5.1 order: chip row, histogram, body. It charts the context, not the brushed set. */}
-      {(isLoading || readState === "events" || confirmedEmptyFile) && (
-        <EvtxHistogram records={isLoading || confirmedEmptyFile ? NO_EVENTS : contextRecords} loading={isLoading} />
-      )}
       {/* The gaps no other surface shows (evtx-coverage-claims.tsx): the rail claims what its
           coverage note and its coverage disclosure render, while they are on screen. */}
       <EvtxCoverageBanner />

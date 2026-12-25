@@ -29,12 +29,7 @@ import type { EvtxQuickFilter, EvtxRecordScope, EvtxRecordScopeKind, EvtxTimeRan
 import { describeScopeCounts, formatCount } from "./evtx-insights-data";
 import { readStateFor } from "./evtx-status-summary";
 import { retainedTailChannels, useEvtxStore } from "./evtx-store";
-import {
-  formatTimeRange,
-  timeRangeNeedsYear,
-  timeRangeZoneSuffix,
-  type EvtxTimeZoneMode,
-} from "./evtx-time";
+import { formatTimeRange, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
@@ -89,8 +84,6 @@ export interface EvtxFilterChipInput {
   timeZoneMode?: EvtxTimeZoneMode;
   /** How many grid rows the range hides only because they have no usable timestamp. */
   untimedHiddenCount?: number;
-  /** The clock the range's years are compared with (its current year); the real one when omitted. */
-  nowMs?: number;
 }
 
 /** "4624,4625  4634" becomes "4624, 4625, 4634", the way the chip and the removal label read it. */
@@ -143,12 +136,10 @@ export function buildFilterChips(input: EvtxFilterChipInput): EvtxFilterChip[] {
   if (input.timeRange) {
     const { startMs, endMs } = input.timeRange;
     const mode = input.timeZoneMode ?? "local";
-    // The year is named when the range is not in the current year, spans two years, or is a year
-    // long, so a range brushed on a multi-year chart reads as the chart's own labels do.
-    const withYear = timeRangeNeedsYear(startMs, endMs, mode, input.nowMs ?? Date.now());
-    const label = `Time: brushed ${formatTimeRange(startMs, endMs, mode, withYear)}`;
+    const label = `Time: brushed ${formatTimeRange(startMs, endMs, mode)}`;
     const untimed = input.untimedHiddenCount ?? 0;
-    const lines = [label + timeRangeZoneSuffix(startMs, endMs, mode)];
+    const startZone = timeZoneLabel(mode, startMs);
+    const lines = [startZone === timeZoneLabel(mode, endMs) ? `${label} (${startZone})` : label];
     if (untimed > 0) {
       lines.push(
         `${formatCount(untimed)} ${untimed === 1 ? "row without a timestamp is" : "rows without a timestamp are"} hidden by this range`,
