@@ -530,7 +530,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       const loadedEvidenceIndex = () => loadedOriginIndex(inputs);
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
-      const resolution = resolveOriginRecords(item.origin, loadedEvidenceIndex());
+      const origin = item.origin.kind === "event" ? origins?.get(marker.id) : item.origin;
+      if (origin === undefined || Array.isArray(origin)) {
+        reply("This entry cannot be matched to a unique origin, so no record is selected.");
+        return;
+      }
+      const resolution = resolveOriginRecords(origin, loadedEvidenceIndex());
       if (resolution.kind === "notEvent") {
         reply("A text-log line is not an event record, so there is no record to select.");
       } else if (resolution.kind === "noUsableIdentity") {
@@ -546,7 +551,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [data.updating, hasItems, itemsById, reply],
+    [data.updating, hasItems, itemsById, origins, reply],
   );
 
   const filterToChain = () => {
