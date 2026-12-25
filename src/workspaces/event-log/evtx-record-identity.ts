@@ -9,6 +9,7 @@ function eventParts(record: EvtxRecord) {
     record.timestampEpoch,
     record.provider,
     record.eventId,
+    record.eventDescriptorMissing ?? false,
     record.level,
     record.computer,
     record.message,

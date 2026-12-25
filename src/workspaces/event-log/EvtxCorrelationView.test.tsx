@@ -5,8 +5,10 @@
  * real chain model and handed to the view through its provider, so the hook is not under test here
  * (useEvtxCorrelation.test.tsx has it).
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { deferred } from "../../test-utils/deferred";
 import { tokens } from "@fluentui/react-components";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -159,26 +161,26 @@ describe("the chain list (spec 8.11)", () => {
     show(data);
     const listbox = screen.getByRole("listbox", { name: "Correlation chains, strongest first" });
     expect(listbox).toBeInTheDocument();
-    expect(rowTitles()).toEqual(data.model!.chains.map((chain) => chain.id));
+    expect(rowTitles()).toEqual(requireFixture(data.model).chains.map((chain) => chain.id));
     const strengths = rows().map((row) => row.querySelector("[data-strength-badge]")?.getAttribute("data-strength-badge"));
-    expect(strengths).toEqual(data.model!.chains.map((chain) => chain.strength));
+    expect(strengths).toEqual(requireFixture(data.model).chains.map((chain) => chain.strength));
     expect(strengths).toEqual([...strengths].sort((a, b) => order(a) - order(b)));
     expect(screen.getByText(/Chains . strongest first/i)).toBeInTheDocument();
   });
 
   it("does not re-sort what the model ordered", () => {
     const data = mixedData();
-    const reversedTitles = [...data.model!.chains].map((chain) => chain.title).sort().reverse();
+    const reversedTitles = [...requireFixture(data.model).chains].map((chain) => chain.title).sort().reverse();
     show(data);
     const shown = rows().map((row) => row.getAttribute("data-chain-id"));
-    expect(shown).toEqual(data.model!.chains.map((chain) => chain.id));
+    expect(shown).toEqual(requireFixture(data.model).chains.map((chain) => chain.id));
     // The model's order is by strength, which is not the alphabetical order of the titles.
-    expect(data.model!.chains.map((chain) => chain.title)).not.toEqual(reversedTitles);
+    expect(requireFixture(data.model).chains.map((chain) => chain.title)).not.toEqual(reversedTitles);
   });
 
   it("shows each row's badge, entry count from ALL members, title and span", () => {
     show(pairData());
-    const row = rows()[0]!;
+    const row = requireFixture(rows()[0]);
     expect(within(row).getByText("Exact")).toBeInTheDocument();
     expect(within(row).getByText("2 entries")).toBeInTheDocument();
     expect(within(row).getByText("101 · first failed")).toBeInTheDocument();
@@ -193,21 +195,21 @@ describe("the chain list (spec 8.11)", () => {
     const names = rows().map((row) => row.getAttribute("aria-label"));
     expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining("Untitled chain"), expect.stringContaining("Untitled chain")]);
     expect(new Set(names).size).toBe(2);
-    const [first, second] = data.model!.chains;
+    const [first, second] = requireFixture(data.model).chains;
     expect(names).toEqual([
-      `Exact, Untitled chain ${first!.id}, 2 entries, partial`,
-      `Exact, Untitled chain ${second!.id}, 2 entries, partial`,
+      `Exact, Untitled chain ${requireFixture(first).id}, 2 entries, partial`,
+      `Exact, Untitled chain ${requireFixture(second).id}, 2 entries, partial`,
     ]);
     // The accessible name is what a screen reader reads, and what getByRole finds.
-    expect(screen.getByRole("option", { name: names[1]! })).toBe(rows()[1]);
+    expect(screen.getByRole("option", { name: requireFixture(names[1]) })).toBe(rows()[1]);
   });
 
   it("names a titled option by its title, and a partial one as partial", () => {
     show(pairData());
-    expect(rows()[0]!.getAttribute("aria-label")).toBe("Exact, 101 · first failed, 2 entries");
+    expect(requireFixture(rows()[0]).getAttribute("aria-label")).toBe("Exact, 101 · first failed, 2 entries");
     cleanup();
     show(makeData({ items: [eventItem(1, T0)], edges: fixtureEdges("exactPair") }));
-    expect(rows()[0]!.getAttribute("aria-label")).toBe("Exact, 101 · message 1, 2 entries, partial");
+    expect(requireFixture(rows()[0]).getAttribute("aria-label")).toBe("Exact, 101 · message 1, 2 entries, partial");
   });
 
   it("selects the first chain by default and writes it to the transient store", async () => {
@@ -215,23 +217,23 @@ describe("the chain list (spec 8.11)", () => {
     show(data);
     expect(rows()[0]).toHaveAttribute("aria-selected", "true");
     expect(rows().filter((row) => row.getAttribute("aria-selected") === "true")).toHaveLength(1);
-    await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(data.model!.chains[0]!.id));
+    await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(requireFixture(data.model?.chains[0]).id));
   });
 
   it("honours a chain selected from outside the view", () => {
     const data = mixedData();
-    const wanted = data.model!.chains[2]!.id;
+    const wanted = requireFixture(data.model?.chains[2]).id;
     useEvtxCorrelationStore.setState({ selectedChainId: wanted });
     show(data);
     expect(rows()[2]).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", rows()[2]!.id);
+    expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", requireFixture(rows()[2]).id);
   });
 
   it("selects on click and moves the selection with the arrow keys, Home and End", () => {
     const data = mixedData();
     show(data);
-    const ids = data.model!.chains.map((chain) => chain.id);
-    fireEvent.click(rows()[1]!);
+    const ids = requireFixture(data.model).chains.map((chain) => chain.id);
+    fireEvent.click(requireFixture(rows()[1]));
     expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(ids[1]);
     const listbox = screen.getByRole("listbox");
     fireEvent.keyDown(listbox, { key: "ArrowDown" });
@@ -413,10 +415,10 @@ describe("the chain list (spec 8.11)", () => {
     // Member 2's item was never read: it is unresolved, not absent.
     const edges = fixtureEdges("exactPair");
     show(makeData({ items: [eventItem(1, T0)], edges }));
-    const row = rows()[0]!;
+    const row = requireFixture(rows()[0]);
     expect(within(row).getByText("2 entries (partial)")).toBeInTheDocument();
     expect(screen.getByTestId("partial-notice")).toHaveTextContent(
-      "1 of 2 entries have no loaded timeline position, so they are not drawn on the plot.",
+      "1 of 2 entries has no loaded timeline position, so it is not drawn on the plot.",
     );
   });
 
@@ -425,7 +427,7 @@ describe("the chain list (spec 8.11)", () => {
     const proven = { scanComplete: true, unplacedListComplete: true, unplacedIds: new Set([rid(2)]) };
     show(makeData({ items: [eventItem(1, T0)], edges, unplaced: proven }));
     expect(screen.getByTestId("partial-notice")).toHaveTextContent(
-      "1 of 2 entries carry no timestamp, so they are not placed on the plot.",
+      "1 of 2 entries carries no timestamp, so it is not placed on the plot.",
     );
     cleanup();
     show(makeData({ items: [eventItem(1, T0)], edges, unplaced: { ...proven, scanComplete: false } }));
@@ -454,7 +456,7 @@ describe("the selected chain's header and plot", () => {
     const value = header.querySelector("span") as HTMLElement;
     expect(value.title).toBe("S-1-5-21-1111111111-2222222222-3333333333-1001");
     expect(value.textContent).toContain("…");
-    expect(value.textContent!.length).toBeLessThanOrEqual(12);
+    expect(requireFixture(value.textContent).length).toBeLessThanOrEqual(12);
   });
 
   it("draws the plot with a legend and one connector for a backed exact edge", () => {
@@ -486,8 +488,8 @@ describe("the selected chain's header and plot", () => {
 
   it("gives an ambiguous row markers and no connector, headed as not a link", () => {
     const data = mixedData();
-    const ambiguous = data.model!.chains.findIndex((chain) => chain.strength === "ambiguous");
-    useEvtxCorrelationStore.setState({ selectedChainId: data.model!.chains[ambiguous]!.id });
+    const ambiguous = requireFixture(data.model).chains.findIndex((chain) => chain.strength === "ambiguous");
+    useEvtxCorrelationStore.setState({ selectedChainId: requireFixture(requireFixture(data.model).chains[ambiguous]).id });
     show(data);
     expect(document.querySelectorAll("line[data-connector]")).toHaveLength(0);
     expect(document.querySelectorAll("[data-marker]").length).toBeGreaterThan(0);
@@ -497,7 +499,7 @@ describe("the selected chain's header and plot", () => {
 
   it("names each marker by lane, entry, level, time, message, and how it is linked", () => {
     show(pairData());
-    const first = document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`)!;
+    const first = requireFixture(document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`));
     expect(first.getAttribute("aria-label")).toBe(
       "System, 101 · System, Error, 2026-10-06 10:20:00.000, first failed, linked by ActivityId (exact)",
     );
@@ -602,6 +604,39 @@ describe("the notices", () => {
     expect(retry).toHaveBeenCalledTimes(1);
   });
 
+  it("offers a manual Retry when a continuation was rejected without a transport failure", () => {
+    const retry = vi.fn();
+    const gaps = { ...classifyCoverageGaps([{ source: rid(1) }], 2), sourcePageRejected: true };
+    const { update } = show(pairData({ gaps, retry }));
+    expect(screen.getByTestId("correlation-notices")).not.toHaveTextContent("after repeated attempts");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(pairData({ retry }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("explains failed gap sources and offers Retry after an otherwise complete read", () => {
+    const retry = vi.fn();
+    const gaps = { ...classifyCoverageGaps([{ source: rid(1) }], 2), sourceLoadFailed: true };
+    const { update } = show(pairData({ gaps, retry }));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(/could not load (all )?(coverage )?gap sources/i);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(pairData({ retry }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByTestId("correlation-notices")).toBeNull();
+  });
+
+  it.each([
+    ["missing metadata", UNAVAILABLE_CORRELATION.gaps],
+    ["a global limit", classifyCoverageGaps([{ source: "correlation" }], 2)],
+    ["an empty prefix", classifyCoverageGaps([], 2)],
+  ] as const)("offers no gap source Retry for %s", (_reason, gaps) => {
+    show(pairData({ gaps }));
+    expect(screen.getByTestId("correlation-notices")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
   it("shows no Retry when nothing failed", () => {
     show(pairData());
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
@@ -658,8 +693,8 @@ describe("the evidence and the sequence", () => {
     show(pairData());
     const entries = Array.from(document.querySelectorAll<HTMLElement>("[data-sequence-entry]"));
     expect(entries.map((li) => li.getAttribute("data-sequence-entry"))).toEqual([rid(1), rid(2)]);
-    expect(entries[0]!.textContent).toContain("2026-10-06 10:20:00.000");
-    expect(entries[1]!.textContent).toContain("+6 s");
+    expect(requireFixture(entries[0]).textContent).toContain("2026-10-06 10:20:00.000");
+    expect(requireFixture(entries[1]).textContent).toContain("+6 s");
     expect(screen.getByText("Ordered by recorded time. Order is not evidence of cause.")).toBeInTheDocument();
   });
 
@@ -734,7 +769,7 @@ describe("Filter table to chain (acceptance 6 to 8)", () => {
     seedStore([recordFor(1), recordFor(2)]);
     show(pairData());
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
-    const scope = useEvtxStore.getState().recordScope!;
+    const scope = requireFixture(useEvtxStore.getState().recordScope);
     expect(scope.references).toBeDefined();
     // One member's record leaves: the scope keeps its other reference and counts the one that left.
     act(() => useEvtxStore.setState({ records: [recordFor(1)] }));
@@ -823,7 +858,7 @@ describe("Copy as text", () => {
     show(pairData());
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
-    const text = vi.mocked(writeText).mock.calls[0]![0];
+    const text = requireFixture(vi.mocked(writeText).mock.calls[0])[0];
     expect(text).toContain("Exact: 101 · first failed");
     expect(text).toContain("Sequence (ordered by recorded time; order is not evidence of cause)");
     await waitFor(() => expect(status()).toHaveTextContent("Copied the chain as text."));
@@ -835,7 +870,7 @@ describe("Copy as text", () => {
     show(pairData({ totalEdges: 30, scope: { visibleCount: 3, loadedCount: 9, textLogCount: 0 } }));
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(writeText).toHaveBeenCalled());
-    const text = vi.mocked(writeText).mock.calls[0]![0];
+    const text = requireFixture(vi.mocked(writeText).mock.calls[0])[0];
     expect(text).toContain("computed over the 3 events visible");
     expect(text).toContain("Correlation details are paged and bounded");
   });
@@ -851,6 +886,24 @@ describe("Copy as text", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     expect(vi.mocked(writeText).mock.calls[0]?.[0]).toContain(warning);
+  });
+
+  it.each(["success", "failure"])("ignores a late clipboard %s after selecting another chain", async (outcome) => {
+    const copy = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(copy.promise);
+    show(mixedData());
+    const original = useEvtxCorrelationStore.getState().selectedChainId;
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(useEvtxCorrelationStore.getState().selectedChainId).not.toBe(original);
+    await act(async () => {
+      if (outcome === "success") copy.resolve(undefined);
+      else copy.reject(new Error("clipboard denied"));
+      await copy.promise.catch(() => undefined);
+    });
+    expect(status()).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("correlation-action-alert")).toBeNull();
   });
 
   it("reports a failed copy visibly", async () => {
@@ -880,7 +933,7 @@ describe("the evidence index (P8)", () => {
     show(pairData());
     act(() => useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] }));
     expect(indexBuilds).not.toHaveBeenCalled();
-    fireEvent.click(document.querySelector(`[data-marker="${rid(2)}"]`)!);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
     expect(indexBuilds).toHaveBeenCalledTimes(1);
     // Record 2 arrived after the view was shown, and the click finds it.
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
@@ -1012,7 +1065,7 @@ describe("selecting an entry's record from the plot", () => {
     useEvtxLayoutStore.setState({ railTab: "insights" });
     render(<div hidden><EvtxTimeline nowEpoch={T0} /></div>);
     show(pairData());
-    fireEvent.click(document.querySelector(`[data-marker="${rid(2)}"]`)!);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
@@ -1035,11 +1088,11 @@ describe("selecting an entry's record from the plot", () => {
   it("selects nothing and says why when no loaded record matches, or several do", () => {
     seedStore([]);
     show(pairData());
-    fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     expect(status()).toHaveTextContent("No loaded event matches this entry, so no record is selected.");
     act(() => seedStore([recordFor(1), { ...recordFor(1), id: 77 }]));
-    fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     expect(status()).toHaveTextContent("2 loaded events match this entry, so none is selected.");
   });
@@ -1047,7 +1100,7 @@ describe("selecting an entry's record from the plot", () => {
   it("moves focus back to the chain list on Escape, without clearing a time range", () => {
     useEvtxStore.setState({ timeRange: { startMs: T0, endMs: T0 + 10_000 } });
     show(pairData());
-    const marker = document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`)!;
+    const marker = requireFixture(document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`));
     marker.focus();
     const notCancelled = fireEvent.keyDown(marker, { key: "Escape" });
     expect(notCancelled).toBe(false);
@@ -1164,12 +1217,35 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expect(useEvtxCorrelationStore.getState().selectedChainId).toBe("elsewhere");
   });
 
+  it.each([true, false])("withdraws the lost-selection notice when the original chain returns (updating=%s)", (updating) => {
+    vi.useFakeTimers();
+    const view = show(mixedData());
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    const original = useEvtxCorrelationStore.getState().selectedChainId;
+    expect(original).toBeTruthy();
+    view.update(mixedData({ edges: fixtureEdges("pairAndGroupDisjoint"), updating }));
+    expect(rowTitles()).not.toContain(original);
+    const retained = useEvtxCorrelationStore.getState().selectedChainId;
+    if (updating) {
+      expect(retained).toBe(original);
+    } else {
+      expect(retained).not.toBe(original);
+      expect(screen.getByTestId("correlation-notices")).toHaveTextContent("no longer present");
+    }
+    view.update(mixedData({ builtFor: "restored:1" }));
+    expect(rowTitles()).toContain(original);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(retained);
+    expect.soft(screen.queryByText(/^The chain that was selected is no longer present/)).toBeNull();
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).not.toHaveTextContent("no longer present");
+  });
+
   it("replaces a selection that is gone once the model is current, and says so", async () => {
     useEvtxCorrelationStore.setState({ selectedChainId: "gone" });
     const data = pairData();
     show(data);
     expect(rows()[0]).toHaveAttribute("aria-selected", "true");
-    await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(data.model!.chains[0]!.id));
+    await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(requireFixture(data.model?.chains[0]).id));
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
       "The chain that was selected is no longer present. Another chain is shown.",
     );
@@ -1252,10 +1328,10 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
       // The badge on its own fill is 1.00:1 against the selection fill, which is why it is not used there.
       expect(contrastRatio(r(visuals.strengths.exact.background), r(visuals.selection.background))).toBeLessThan(1.1);
       show(mixedData());
-      const selected = rows()[0]!;
+      const selected = requireFixture(rows()[0]);
       expect(selected.style.color).toBe(visuals.selection.foreground);
       expect(selected.style.backgroundColor).toBe(visuals.selection.background);
-      const badge = selected.querySelector<HTMLElement>("[data-strength-badge]")!;
+      const badge = requireFixture(selected.querySelector<HTMLElement>("[data-strength-badge]"));
       expect(badge.getAttribute("data-strength-badge")).toBe("exact");
       expect(badge.style.backgroundColor).toBe(tokens.colorNeutralBackground1);
       expect(badge.style.color).toBe(visuals.strengths.exact.foreground);
@@ -1275,7 +1351,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
       const unselected = rows().filter((row) => row.getAttribute("aria-selected") === "false");
       expect(unselected.length).toBeGreaterThan(0);
       for (const row of unselected) {
-        const badge = row.querySelector<HTMLElement>("[data-strength-badge]")!;
+        const badge = requireFixture(row.querySelector<HTMLElement>("[data-strength-badge]"));
         const strength = badge.getAttribute("data-strength-badge") as keyof typeof visuals.strengths;
         const asPainted = (color: string) => {
           const probe = document.createElement("span");
@@ -1298,15 +1374,15 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
       show(pairData());
       const entries = Array.from(document.querySelectorAll<HTMLElement>("[data-sequence-entry]"));
       const word = (entry: HTMLElement, text: string) =>
-        Array.from(entry.querySelectorAll<HTMLElement>("span")).find((span) => span.textContent?.trim() === text)!;
+        requireFixture(Array.from(entry.querySelectorAll<HTMLElement>("span")).find((span) => span.textContent?.trim() === text));
       // The browser reads a hex color back as rgb(), so the token is read back the same way.
       const asPainted = (color: string) => {
         const probe = document.createElement("span");
         probe.style.color = color;
         return probe.style.color;
       };
-      expect(word(entries[0]!, "Error").style.color).toBe(asPainted(visuals.levels.Error.textColor));
-      expect(word(entries[1]!, "Information").style.color).toBe(asPainted(visuals.levels.Information.textColor));
+      expect(word(requireFixture(entries[0]), "Error").style.color).toBe(asPainted(visuals.levels.Error.textColor));
+      expect(word(requireFixture(entries[1]), "Information").style.color).toBe(asPainted(visuals.levels.Information.textColor));
     });
 
     it("reads the list's titles and captions at 4.5:1 on the list surface", () => {
@@ -1315,7 +1391,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
       atLeast("caption and eyebrow", rail.secondary, tokens.colorNeutralBackground2, 4.5);
       atLeast("detail caption", rail.cardSecondary, tokens.colorNeutralBackground1, 4.5);
       show(mixedData());
-      const unselected = rows().find((row) => row.getAttribute("aria-selected") === "false")!;
+      const unselected = requireFixture(rows().find((row) => row.getAttribute("aria-selected") === "false"));
       expect(unselected.style.color).toBe(rail.primary);
     });
   },

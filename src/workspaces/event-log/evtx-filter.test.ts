@@ -83,6 +83,23 @@ const visible = (
   });
 
 describe("Event ID selectors", () => {
+  it("keeps archived text out of the Show all target for a genuine Windows Event 0", () => {
+    const event = record({ originKind: "event", eventId: 0 });
+    const text = record({ originKind: "log", id: 2, eventId: 0 });
+    const rows = [event, text];
+    expect(selectVisibleRecords({
+      ...NO_TRANSIENT,
+      records: rows,
+      selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(["Information"]),
+      filterEventIds: "0",
+      filterSearch: "",
+    })).toEqual([event]);
+    expect(visible(quick({ mode: "eventIds", query: "0" }), rows)).toEqual([event]);
+    expect(visible(quick({ mode: "eventIds", query: "0", action: "hide" }), rows)).toEqual([text]);
+    expect(visible(quick(), rows)).toEqual(rows);
+  });
+
   it("requires an ID for singles and both endpoints for ranges", () => {
     expectTypeOf<{ kind: "single" }>().not.toExtend<EvtxEventIdSelector>();
     expectTypeOf<{ kind: "range"; high: number }>().not.toExtend<EvtxEventIdSelector>();
@@ -266,6 +283,11 @@ describe("quick filter semantics", () => {
   it("does not constrain an empty quick filter", () => {
     expect(visible(quick())).toHaveLength(1);
   });
+  it.each(["multipleStrings", "allStrings"] as const)("hides only nonempty %s terms", (mode) => {
+    expect(visible(quick({ mode, query: ", ;\r\n ;\t,", action: "hide" }))).toHaveLength(1);
+    expect(visible(quick({ mode, query: ", Boot ;", action: "hide" }))).toHaveLength(0);
+  });
+
   it("rejects separator-only all-strings queries", () => {
     expect(visible(quick({ mode: "allStrings", query: ",,,; ;" }))).toHaveLength(0);
   });
@@ -923,6 +945,25 @@ describe("source: matches the grid record's source label", () => {
       filterEventIds: "",
       filterSearch: query,
     }).map((entry) => entry.id);
+
+  it.each(["search", "quick"])("keeps archive line metadata out of Windows fields in %s", (mode) => {
+    const eventData = [{ name: "Line", value: "42" }];
+    const log = { ...archiveText, eventId: 0, eventRecordId: 42, eventRecordIdText: "42", eventData };
+    const event = { ...evtxFile, eventId: 0, eventData };
+    const find = (query: string) => selectVisibleRecords({
+      ...NO_TRANSIENT,
+      records: [log, event], selectedChannels: new Set([log.channel, event.channel]),
+      filterLevels: new Set(EVTX_LEVELS), filterEventIds: "",
+      filterSearch: mode === "search" ? query : "",
+      quickFilter: mode === "quick" ? quick({ mode: "fieldQuery", query }) : undefined,
+    });
+    expect(find('source:"evidence.zip::logs/AppIntent.log"')).toEqual([log]);
+    expect(find("channel:System data.Line:42 id:0")).toEqual([event]);
+    expect.soft(find("channel:AppIntent.log")).toEqual([]);
+    expect.soft(find("-channel:AppIntent.log")).toEqual([log, event]);
+    expect.soft(find("data.Line:42")).toEqual([event]);
+    expect.soft(find("-data.Line:42")).toEqual([log]);
+  });
 
   it("matches each kind of label by substring", () => {
     expect(matching("source:System.evtx")).toEqual([21]);
