@@ -222,9 +222,7 @@ fn missing_record_digest(record: &EvtxRecord) -> String {
         feed(epoch.to_string().as_bytes());
     }
     feed(b"|");
-    if !record.event_id_missing {
-        feed(record.event_id.to_string().as_bytes());
-    }
+    feed(record.event_id.to_string().as_bytes());
     feed(b"|");
     feed(record.provider.as_bytes());
     feed(b"|");
@@ -384,8 +382,10 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         timestamp_epoch,
         provider,
         channel,
+        event_channel,
+        computer_missing,
+        event_descriptor_missing,
         event_id,
-        event_id_missing,
         level,
         computer,
         message,
@@ -417,7 +417,10 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
             timestamp_epoch,
             provider,
             channel,
-            (!*event_id_missing).then_some(*event_id),
+            event_channel,
+            computer_missing,
+            event_descriptor_missing,
+            event_id,
             level,
             computer,
             event_data,
@@ -488,7 +491,6 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         process_start_time: record.process_start_time.clone(),
         identity_conflicts,
         event_id: record.event_id,
-        event_id_missing: record.event_id_missing,
         record_id: record.event_record_id,
         record_id_text: record_id_text(record),
         compacted_identities: Default::default(),
@@ -1358,8 +1360,10 @@ mod tests {
                 .to_string(),
             channel: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
                 .to_string(),
+            event_channel: None,
+            computer_missing: false,
+            event_descriptor_missing: false,
             event_id: 76,
-            event_id_missing: false,
             level,
             computer: "TESTHOST-01".to_string(),
             message: message.to_string(),
@@ -1631,6 +1635,25 @@ mod tests {
         assert!(ids[0].starts_with("source5:a/b#c|machine11:TESTHOST-01|channel5:d/e#f|missing"));
         assert!(ids.iter().all(|id| id.len() < 128));
         assert!(ids.iter().all(|id| !id.contains("secret")));
+    }
+
+    #[test]
+    fn forwarded_events_from_different_original_channels_are_not_copies() {
+        let mut first = record(1_000, "same", EvtxLevel::Information);
+        first.channel = "ForwardedEvents".into();
+        first.event_channel = Some("System".into());
+        let mut second = first.clone();
+        second.event_channel = Some("Security".into());
+        let timeline = build(&[], &[first, second]);
+        assert_eq!(timeline.items.len(), 2);
+        assert!(timeline.items.iter().all(|item| matches!(
+            &item.origin,
+            TimelineOrigin::Event {
+                observation_digest: Some(_),
+                duplicate_of: None,
+                ..
+            }
+        )));
     }
 
     #[test]

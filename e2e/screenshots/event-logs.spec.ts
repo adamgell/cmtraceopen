@@ -25,8 +25,9 @@
  *
  * These captures are the baseline of the CURRENT Event Logs UI.
  */
-import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
-import { assertNoHostPaths } from "../fixtures/host-path-guard";
+import type { Locator } from "@playwright/test";
+import { compareEventTimes } from "../../src/workspaces/event-log/evtx-time";
+import { captureElementScreenshot, captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
   EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
@@ -34,6 +35,15 @@ import {
   buildSourceSelections,
   loadEngineReplays,
 } from "../fixtures/event-log-data";
+
+function columnBounds(cells: Locator) {
+  return cells.evaluateAll((elements) =>
+    elements.map((element) => {
+      const { x, width } = element.getBoundingClientRect();
+      return { x, width };
+    }),
+  );
+}
 
 // Timestamps render in local time; pin the zone and locale so the PNGs do not depend on the host.
 test.use({ timezoneId: "UTC", locale: "en-US" });
@@ -298,9 +308,108 @@ test.describe("event-logs screenshots", () => {
     const mainBox = await page.locator('[data-evtx-region="main"]').boundingBox();
     expect((histogramBox?.y ?? 0) + (histogramBox?.height ?? 0)).toBeLessThanOrEqual((mainBox?.y ?? 0) + 1);
     const grid = page.getByRole("grid", { name: timelineGridName });
-    await captureScreenshot(page, "event-logs-table.png", {
-      ready: grid.getByRole("row").filter({ has: page.getByRole("gridcell") }).first(),
+    const header = grid.getByRole("row").first();
+    await expect(header).toHaveAttribute("aria-rowindex", "1");
+    await expect(header).toBeInViewport({ ratio: 1 });
+    await expect(header.getByRole("columnheader", { name: "Links" })).toBeVisible();
+    await expect(header.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+    const firstRecord = grid.getByRole("rowgroup").getByRole("row").first();
+    await expect(firstRecord).toHaveAttribute("aria-rowindex", "2");
+    await expect(firstRecord).toBeInViewport({ ratio: 1 });
+    await captureScreenshot(page, "event-logs-table.png", { ready: firstRecord });
+  });
+
+  test("event-logs table keeps its header aligned and accessible", async ({ page }) => {
+    const grid = page.getByRole("grid", { name: timelineGridName });
+    const header = grid.getByRole("row").first();
+    const scroller = grid.getByRole("rowgroup");
+    const firstRecord = scroller.getByRole("row").first();
+    const columnHeaders = header.getByRole("columnheader");
+    const cells = firstRecord.getByRole("gridcell");
+    const timeHeader = header.getByRole("columnheader", { name: "Event Time" });
+
+    await expect(header).toHaveAttribute("aria-rowindex", "1");
+    await expect(firstRecord).toHaveAttribute("aria-rowindex", "2");
+    await expect(timeHeader).toHaveAttribute("aria-sort", "descending");
+    await expect(firstRecord.getByText("1098", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: /^More filters/ }).click();
+    const filters = page.getByRole("dialog", { name: "More filters" });
+    await filters.getByRole("button", { name: "Change sort direction to ascending" }).click();
+    await page.keyboard.press("Escape");
+    await expect(filters).toHaveCount(0);
+    await expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
+    const earliest = buildParseResult().records[0];
+    await expect(firstRecord.getByText(String(earliest.eventId), { exact: true })).toBeVisible();
+    await expect.poll(() => columnBounds(columnHeaders)).toEqual(await columnBounds(cells));
+
+    await page.evaluate(async () => {
+      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
+      useEvtxStore.setState(({ columnConfig }) => ({
+        columnConfig: { ...columnConfig, widths: { ...columnConfig.widths, provider: 1200 } },
+      }));
     });
+    const provider = header.getByRole("columnheader", { name: "Provider" });
+    await expect.poll(() => provider.evaluate((el) => el.getBoundingClientRect().width)).toBe(1200);
+    await expect
+      .poll(() => scroller.evaluate((el) => el.scrollWidth - el.clientWidth))
+      .toBeGreaterThan(0);
+    const scrollLeft = await scroller.evaluate((el) => {
+      el.scrollLeft = el.scrollWidth;
+      return el.scrollLeft;
+    });
+    expect(scrollLeft).toBeGreaterThan(0);
+    await expect.poll(() => columnBounds(columnHeaders)).toEqual(await columnBounds(cells));
+
+    const scrolledHeader = await columnBounds(columnHeaders);
+    for (const description of [
+      header.getByRole("columnheader", { name: "Description" }),
+      firstRecord.getByRole("gridcell", { name: /^Description:/ }),
+    ]) {
+      expect(await description.evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(120);
+      await expect(description).toBeInViewport({ ratio: 1 });
+    }
+    await expect(header.getByRole("columnheader", { name: "Links" })).toBeInViewport({ ratio: 1 });
+
+    const search = page.getByRole("textbox", { name: "Search events" });
+    await search.fill("no match in the replay fixture");
+    await expect(search).toBeFocused();
+    await expect(page.getByText("No records match the current filters.")).toBeVisible();
+    const emptyGrid = page.getByRole("grid", { name: "Event log timeline - 0 records" });
+    await expect(emptyGrid).toHaveAttribute("aria-rowcount", "1");
+    const emptyHeader = emptyGrid.getByRole("row");
+    const emptyColumns = emptyHeader.getByRole("columnheader");
+    await expect(emptyHeader).toHaveAttribute("aria-rowindex", "1");
+    await expect(emptyHeader.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
+      "aria-sort",
+      "ascending",
+    );
+    await expect.poll(() => columnBounds(emptyColumns)).toEqual(scrolledHeader);
+    await expect(emptyHeader.getByRole("columnheader", { name: "Links" })).toBeInViewport({
+      ratio: 1,
+    });
+
+    const emptyScroller = emptyGrid.getByRole("rowgroup");
+    await expect(emptyScroller.getByRole("row")).toHaveCount(0);
+    await expect(emptyScroller).toHaveAttribute("tabindex", "0");
+    expect(await emptyScroller.evaluate((el) => el.scrollLeft)).toBe(scrollLeft);
+    const wheelDelta = Math.floor(scrollLeft / 2);
+    await emptyScroller.hover();
+    await page.mouse.wheel(-wheelDelta, 0);
+    await expect.poll(() => emptyScroller.evaluate((el) => el.scrollLeft)).toBe(scrollLeft - wheelDelta);
+    const shiftedHeader = scrolledHeader.map(({ x, width }) => ({ x: x + wheelDelta, width }));
+    await expect.poll(() => columnBounds(emptyColumns)).toEqual(shiftedHeader);
+    await expect(search).toBeFocused();
+
+    await search.clear();
+    await expect(search).toBeFocused();
+    await expect(firstRecord).toHaveAttribute("aria-rowindex", "2");
+    await expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
+    await expect(grid).toHaveAttribute("aria-rowcount", String(buildParseResult().records.length + 1));
+    expect(await scroller.evaluate((el) => el.scrollLeft)).toBe(scrollLeft - wheelDelta);
+    await expect.poll(() => columnBounds(columnHeaders)).toEqual(await columnBounds(cells));
   });
 
   test("event-logs histogram resizes both applied edges", async ({ page }) => {
@@ -405,255 +514,231 @@ test.describe("event-logs screenshots", () => {
   });
 
   test("event-logs selected record", async ({ page }) => {
-    // Select a record that IS finding evidence, so the Details callout shows: the DeviceManagement
-    // 404 at record 89131, the first piece of evidence of the top finding. The engine's evidence is
-    // the redacted display projection (machine as a [host:...] token, source as the file path), and
-    // the callout matches on event ID, provider, channel and record ID, so this record matches
-    // uniquely. A real row click drives it into Details: newest first, this record is row 1026 of
-    // 1331, below the fold of a virtualized list, so scroll it into the rendered window first (the
-    // way the Phase 2 capture did), then click it.
+    // DeviceManagement 404, record 89131, is evidence for the top finding.
     const grid = page.getByRole("grid", { name: timelineGridName });
-    await grid.evaluate((el) => {
-      // Rows are not a fixed height (the level badge column varies), so scale by the list's own
-      // height: a few rows above row 1026 of 1331.
-      el.scrollTop = Math.floor((el.scrollHeight * 1022) / 1331);
-    });
-    const row = grid
-      .getByRole("row")
-      .filter({ hasText: "15:43:23" })
-      .filter({ hasText: "MDM Configurati" })
-      .first();
-    await expect(row).toBeVisible();
+    const scroller = grid.getByRole("rowgroup");
+    const newestFirst = [...buildParseResult().records].sort(
+      (a, b) => compareEventTimes(b.timestampEpoch, a.timestampEpoch),
+    );
+    const targetIndex = newestFirst.findIndex(
+      (record) => record.eventId === 404 && record.eventRecordId === 89131,
+    );
+    expect(targetIndex, "the fixture holds the finding evidence").toBeGreaterThanOrEqual(0);
+    const rowHeight = await scroller.getByRole("row").first().evaluate((el) => el.getBoundingClientRect().height);
+    await scroller.evaluate((el, top) => {
+      el.scrollTop = top;
+    }, Math.max(0, targetIndex - 1) * rowHeight);
+    const row = scroller.getByRole("row").filter({ hasText: "15:43:23" }).filter({ hasText: "MDM Configurati" });
+    await row.scrollIntoViewIfNeeded();
     await row.click();
-    const detail = page.getByRole("region", { name: "Event log details" });
-    await expect(detail).toContainText("Command failure status");
-    await expect(detail.getByRole("button", { name: /Part of finding/ })).toBeVisible();
-    await captureScreenshot(page, "event-logs-selected.png", {
-      ready: detail,
+    const details = page.getByRole("region", { name: "Event log details" });
+    await expect(details).toContainText("Command failure status");
+    await expect(details.getByRole("button", { name: /Part of finding/ })).toBeVisible();
+    await expect(details).toBeInViewport({ ratio: 1 });
+    await expect(row).toHaveAttribute("aria-selected", "true");
+    await expect(scroller.locator('[role="row"][aria-selected="true"]')).toHaveCount(1);
+    await expect(row).toBeInViewport({ ratio: 1 });
+    await expect(page.locator("[data-evtx-table-header]")).toBeInViewport({ ratio: 1 });
+    await captureScreenshot(page, "event-logs-selected.png", { ready: details });
+  });
+
+  // The table's states in one frame include the Error and Warning tints, plain rows, the
+  // selected row and quick-filter highlights (spec 8.7). Every fixture timestamp contains
+  // 2026, so highlighting the year preserves the complete input to the captured analysis.
+  // Select the row after the first "Installation failed." so the Error tint stays visible.
+  test("event-logs table states", async ({ page }) => {
+    // Tall enough for the unified-timeline pane, the Details pane and about twenty grid rows.
+    await page.setViewportSize({ width: 1440, height: 1500 });
+    await page.getByRole("button", { name: /^More filters/ }).click();
+    const filters = page.getByRole("dialog", { name: "More filters" });
+    await filters.getByRole("textbox", { name: "Quick filter query" }).fill("2026");
+    await page.keyboard.press("Escape");
+    await expect(filters).toHaveCount(0);
+    const grid = page.getByRole("grid", { name: /^Event log timeline - \d+ records$/ });
+    const scroller = grid.getByRole("rowgroup");
+    await expect(grid).toHaveAttribute("aria-label", timelineGridName);
+
+    const settle = () =>
+      page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+    const rowHeight = await scroller
+      .getByRole("row")
+      .first()
+      .evaluate((el) => el.getBoundingClientRect().height);
+    const scrollTo = async (top: number) => {
+      await scroller.evaluate((el, y) => {
+        el.scrollTop = y;
+      }, top);
+      await settle();
+    };
+
+    // Page down until the virtualized Error row renders, then read its position in the grid.
+    const errorRow = scroller.getByRole("row").filter({ hasText: "Installation failed." }).first();
+    const scrollHeight = await scroller.evaluate((el) => el.scrollHeight);
+    let found = false;
+    for (let top = 0; top <= scrollHeight && !found; top += 10 * rowHeight) {
+      await scrollTo(top);
+      found = (await errorRow.count()) > 0;
+    }
+    expect(found, "the filtered list holds the Installation failed. row").toBe(true);
+    const errorIndex = Number(await errorRow.getAttribute("data-index"));
+
+    await grid.locator(`[role="row"][data-index="${errorIndex + 1}"]`).click();
+    await expect(page.getByRole("region", { name: "Event log details" })).toBeVisible();
+    await scrollTo(Math.max(0, errorIndex - 5) * rowHeight);
+
+    // Count only record rows fully inside the scrolling body.
+    const rows = await scroller.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return Array.from(el.querySelectorAll<HTMLElement>('[role="row"]'))
+        .filter((row) => {
+          const r = row.getBoundingClientRect();
+          return r.top >= box.top && r.bottom <= box.bottom;
+        })
+        .map((row) => ({
+          level: row.querySelector("[data-evtx-level-cell]")?.getAttribute("aria-label") ?? "",
+          selected: row.getAttribute("aria-selected") === "true",
+          marks: row.querySelectorAll("mark").length,
+        }));
     });
+    const unselected = (level: string) =>
+      rows.some((row) => !row.selected && row.level === level);
+    expect(unselected("Level: Error"), JSON.stringify(rows)).toBe(true);
+    expect(unselected("Level: Warning"), JSON.stringify(rows)).toBe(true);
+    expect(unselected("Level: Information"), JSON.stringify(rows)).toBe(true);
+    expect(rows.filter((row) => row.selected), JSON.stringify(rows)).toHaveLength(1);
+    expect(rows.some((row) => row.marks > 0), JSON.stringify(rows)).toBe(true);
+
+    await expect(grid).toBeInViewport({ ratio: 1 });
+    const clip = await grid.boundingBox();
+    if (!clip) throw new Error("The event grid has no visible bounds.");
+    await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
+    await captureScreenshot(page, "event-logs-table-states.png", { ready: grid, clip });
   });
 
   test("event-logs insights lower cards", async ({ page }) => {
-    // The finding cards fill the top of the rail; scroll the panel to its end so the coverage
-    // disclosure, level mix and top event IDs are reviewable. The correlation summary card does
-    // not appear here: this fixture yields no correlation edges, so it waits for Phase 10's
-    // fixture edges (#839).
     const panel = page.locator("#evtx-rail-panel-insights");
     await expect(panel).toBeVisible();
+    const levelMix = panel.getByRole("region", { name: "Level mix" });
+    await expect(levelMix).toBeVisible();
     await panel.evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });
     const rail = await page.locator('[data-evtx-region="rail"]').boundingBox();
-    // The rail is 340 px wide at its default (spec 5.2).
     expect(Math.round(rail?.width ?? 0)).toBe(340);
-    // And the channel pane is 250 px including its 1 px border (spec 5.2).
-    // Measure the pane itself (the wrapper's child), not the wrapper around it.
     const channels = await page.locator('[data-evtx-region="channels"] > *').first().boundingBox();
     expect(Math.round(channels?.width ?? 0)).toBe(250);
-    await expect(page.getByRole("region", { name: "Level mix" })).toBeVisible();
-    await captureScreenshot(page, "event-logs-insights.png", {
-      ready: page.getByRole("region", { name: "Level mix" }),
-    });
+    await expect(levelMix).toBeInViewport({ ratio: 1 });
+    await captureScreenshot(page, "event-logs-insights.png", { ready: levelMix });
   });
 
-  /**
-   * The Timeline view's lane stack, read in the page: where each lane is, where the one Critical
-   * event's dot is drawn, and the colour the theme gives Critical. The fixture has 14 providers, so
-   * the lanes are the top 12 and "Other (2 lanes)"; the Critical event (Kernel-Power 41) is one of the
-   * three events in Other.
-   */
-  async function readTimeline(page: import("@playwright/test").Page) {
-    return page.evaluate(async () => {
-      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
-      const { useUiStore } = await import("/src/stores/ui-store.ts");
-      const { getThemeById } = await import("/src/lib/themes/index.ts");
-      const { buildSwimlanes } = await import("/src/workspaces/event-log/evtx-swimlanes.ts");
-      const { swimlaneColors, xOfFraction, PLOT_INSET_PX } = await import(
-        "/src/workspaces/event-log/evtx-swimlane-canvas.ts"
-      );
-      const scene = buildSwimlanes(useEvtxStore.getState().records, "provider", "utc");
-      const laneIndex = scene.lanes.findIndex((lane: { levelCounts: { Critical: number } }) => lane.levelCounts.Critical > 0);
-      const lane = scene.lanes[laneIndex];
-      const dot = Array.from(lane.levels as Uint8Array).findIndex((slot) => slot === 4);
-      const plot = document.querySelector<HTMLElement>('[data-evtx-layer="marks"]')!.parentElement!;
-      const canvas = document.querySelector<HTMLCanvasElement>('[data-evtx-layer="marks"]')!;
-      const laneHeight = document.querySelector<HTMLElement>("[data-evtx-lane]")!.getBoundingClientRect().height;
-      const rect = plot.getBoundingClientRect();
-      const themeId = useUiStore.getState().themeId;
-      const hex = swimlaneColors(getThemeById(themeId)).dots.Critical;
-      return {
-        themeId,
-        laneIndex,
-        laneCount: scene.lanes.length,
-        laneHeight,
-        criticalCss: {
-          // On the canvas, which starts PLOT_INSET_PX left of the plot.
-          canvasX: xOfFraction(lane.fractions[dot], rect.width),
-          canvasY: laneIndex * laneHeight + laneHeight / 2,
-          insetPx: PLOT_INSET_PX,
-        },
-        rgb: [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16)),
-        dpr: window.devicePixelRatio,
-        canvasWidth: canvas.width,
-        canvasCssWidth: canvas.getBoundingClientRect().width,
-      };
-    });
-  }
+  test("event-logs chart labels align with the cells at narrow width", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.getByRole("tab", { name: "Charts" }).click();
+    const view = page.getByTestId("evtx-charts-view");
+    const heat = view.getByRole("figure", { name: /^Activity by hour/ });
+    await expect(heat.getByRole("table")).toBeVisible();
+    await expect.poll(() => view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    const cell = await heat.locator("[data-cell]").first().boundingBox();
+    const label = await heat.getByText("00", { exact: true }).boundingBox();
+    if (!cell || !label) throw new Error("Expected the first heat map cell and its hour label");
+    expect(Math.abs(cell.x - label.x)).toBeLessThanOrEqual(1);
+  });
 
-  /** The canvas pixel (device pixels) at a point given in the canvas's CSS pixels. */
-  async function pixelAt(page: import("@playwright/test").Page, cssX: number, cssY: number) {
-    return page.evaluate(
-      ({ cssX, cssY }) => {
-        const canvas = document.querySelector<HTMLCanvasElement>('[data-evtx-layer="marks"]')!;
-        const scale = canvas.width / canvas.getBoundingClientRect().width;
-        const data = canvas.getContext("2d")!.getImageData(Math.round(cssX * scale), Math.round(cssY * scale), 1, 1).data;
-        return [data[0], data[1], data[2], data[3]];
-      },
-      { cssX, cssY },
+  test("event-logs charts view", async ({ page }) => {
+    await page.getByRole("tab", { name: "Charts" }).click();
+    await expect(page.getByRole("figure", { name: /^Events by channel/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    // Chart data is throttled; wait for the settled KPI grid and all four figures.
+    await expect(page.getByTestId("evtx-charts-view").getByRole("figure")).toHaveCount(4);
+    await expect(page.getByTestId("kpi-value-events")).not.toHaveText("0");
+    // Files open at All time, which has no previous period: Compare is offered, disabled, with the
+    // reason beside it and no delta anywhere on the tiles.
+    await expect(
+      page.getByRole("button", { name: "Compare with previous period" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await expect(page.getByTestId("comparison-disabled-reason")).toHaveText(
+      "All time has no previous period.",
     );
-  }
-
-  test("event-logs timeline", async ({ page }) => {
-    await page.getByRole("tab", { name: "Timeline" }).click();
-    const figure = page.locator('[data-evtx-region="swimlanes"]');
-    await expect(figure).toBeVisible();
-    // Lazy-loaded: wait for the canvas to be painted, not just mounted.
-    await expect(figure.locator('canvas[data-evtx-layer="marks"]')).toBeVisible();
-    await expect(figure).toHaveAccessibleName(/^Events by provider over .+ \(UTC\+00:00\), one lane per provider$/);
-
-    // Twelve lanes by name and one for the rest (spec 8.9), in the fixture's 14 providers.
-    const labels = figure.locator("[data-evtx-lane]");
-    await expect(labels).toHaveCount(13);
-    await expect(labels.last()).toContainText("Other (2 lanes)");
-    // Lane geometry (spec 8.9): 36 px tall at the default size, a 172 px label with 8 px of padding.
-    const first = await labels.first().boundingBox();
-    expect(Math.abs((first?.height ?? 0) - 36)).toBeLessThanOrEqual(2);
-    expect(Math.abs((first?.width ?? 0) - 180)).toBeLessThanOrEqual(2);
-    // The charts share one screen: the histogram above, the lanes in the body.
-    const histogramBox = await page.locator('[data-evtx-region="histogram"]').boundingBox();
-    const figureBox = await figure.boundingBox();
-    expect((histogramBox?.y ?? 0) + (histogramBox?.height ?? 0)).toBeLessThanOrEqual((figureBox?.y ?? 0) + 1);
-
-    // Real pixels (jsdom has none): the Critical event's dot is painted in the theme's Critical
-    // colour at its centre, and a theme switch repaints it without a reload.
-    const before = await readTimeline(page);
-    expect(before.dpr).toBe(2);
-    expect(before.canvasWidth).toBe(Math.round(before.canvasCssWidth * 2));
-    const centre = before.criticalCss;
-    const lightPixel = await pixelAt(page, centre.canvasX, centre.canvasY);
-    expect(lightPixel.slice(0, 3)).toEqual(before.rgb);
-    expect(lightPixel[3]).toBe(255);
-    await page.evaluate(async () => {
-      const { useUiStore } = await import("/src/stores/ui-store.ts");
-      useUiStore.getState().setThemeId("dark");
-    });
-    await expect.poll(async () => (await readTimeline(page)).themeId).toBe("dark");
-    const after = await readTimeline(page);
-    expect(after.rgb).not.toEqual(before.rgb);
-    await expect
-      .poll(async () => (await pixelAt(page, centre.canvasX, centre.canvasY)).slice(0, 3))
-      .toEqual(after.rgb);
-    await page.evaluate(async () => {
-      const { useUiStore } = await import("/src/stores/ui-store.ts");
-      useUiStore.getState().setThemeId("light");
-    });
-    await expect
-      .poll(async () => (await pixelAt(page, centre.canvasX, centre.canvasY)).slice(0, 3))
-      .toEqual(before.rgb);
-
-    // No brush here: it would hand the analysis pump a subset the captured engine replies cannot
-    // answer (see the stale-capture guard above).
-    await captureScreenshot(page, "event-logs-timeline.png", {
-      ready: figure.locator('canvas[data-evtx-layer="marks"]'),
-    });
-  });
-
-  test("event-logs timeline keeps long tooltips visible and edge marks clickable", async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.getByRole("tab", { name: "Timeline" }).click();
-    const figure = page.locator('[data-evtx-region="swimlanes"]');
-    const canvas = figure.locator('canvas[data-evtx-layer="marks"]');
-    await expect(canvas).toBeVisible();
-    const scroller = figure.locator("[data-evtx-swimlane-scroller]");
-    const tip = figure.locator("[data-evtx-tooltip]");
-    const dot = await page.evaluate(async () => {
-      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
-      const { buildSwimlanes } = await import("/src/workspaces/event-log/evtx-swimlanes.ts");
-      const scene = buildSwimlanes(useEvtxStore.getState().records, "provider", "utc");
-      for (const lane of scene.lanes) {
-        const index = lane.records.findIndex((r: { eventRecordId: number; eventId: number }) =>
-          r.eventRecordId === 89131 && r.eventId === 404);
-        if (index >= 0) return { lane: scene.lanes.indexOf(lane), fraction: lane.fractions[index] };
+    await expect(page.getByText(/vs prior/)).toHaveCount(0);
+    const view = page.getByTestId("evtx-charts-view");
+    await captureScreenshot(page, "event-logs-charts.png", { ready: view });
+    // The element scrolls inside the shell; grow it to its content so one capture shows everything.
+    await view.evaluate((el) => {
+      el.style.overflow = "visible";
+      for (let parent = el.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        parent.style.overflow = "visible";
+        parent.style.height = "auto";
+        parent.style.maxHeight = "none";
       }
-      throw new Error("Missing MDM 404 fixture record 89131");
     });
-    for (const edge of ["top", "bottom"]) {
-      await page.mouse.move(0, 0);
-      const point = await scroller.evaluate((el, { dot, edge }) => {
-        const plot = el.querySelector('[data-evtx-layer="marks"]')!.parentElement!;
-        const height = el.querySelector("[data-evtx-lane]")!.getBoundingClientRect().height;
-        const y = (dot.lane + 0.5) * height;
-        el.scrollTop = y - (edge === "top" ? height / 2 : el.clientHeight - height / 2);
-        const rect = plot.getBoundingClientRect();
-        return { x: rect.left + dot.fraction * Math.round(rect.width), y: rect.top + y, scroll: el.scrollTop };
-      }, { dot, edge });
-      await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(point.scroll);
-      await page.mouse.move(point.x, point.y);
-      await expect(tip).toContainText("15:43:23");
-      await expect(tip).toContainText("404 · Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin");
-      await expect(tip).toHaveCSS("pointer-events", "none");
-      await expect(tip).toBeInViewport({ ratio: 1 });
-      expect(await tip.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true);
-      expect(await scroller.evaluate((el) => el.scrollTop)).toBe(point.scroll);
-    }
-    // At this size Security-SPP has a dot whose painted edge reaches into the left inset.
-    const label = figure.locator("[data-evtx-lane]").filter({ hasText: "Microsoft-Windows-Security-SPP" });
-    await label.scrollIntoViewIfNeeded();
-    const row = await label.boundingBox();
-    const plot = await figure.getByRole("slider").boundingBox();
-    if (!row || !plot) throw new Error("Missing plotted Security-SPP lane");
-    await page.mouse.click(plot.x - 2, row.y + row.height / 2);
-    await expect(page.getByRole("region", { name: "Event log details" })).toContainText("Microsoft-Windows-Security-SPP");
-    await expect(page.getByText(/^Time: brushed/)).toHaveCount(0);
-    await assertNoHostPaths(page, "event-logs timeline inset");
+    await captureElementScreenshot(page, "event-logs-charts-view.png", view);
+  });
+  test("event-logs charts compare unavailable", async ({ page }) => {
+    await page.getByRole("tab", { name: "Charts" }).click();
+    await expect(page.getByRole("figure", { name: /^Events by channel/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    // A fresh file capture hides the time window at All time. Set 30 days through the store
+    // to model an active saved filter. This includes the entire 24-hour capture, so the visible
+    // rows and recorded analysis replies are unchanged.
+    await page.evaluate(async () => {
+      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
+      useEvtxStore.getState().setTimeWindow("30d");
+    });
+    await expect(page.getByTestId("kpi-value-events")).not.toHaveText("0");
+
+    // The words are the comparison's own, rendered whole: ask it what it says for the loaded
+    // records, from the same instant the grid is measured from.
+    const expected = await page.evaluate(async () => {
+      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
+      const { filesWindowAnchor, resolveFilesPrior } = await import(
+        "/src/workspaces/event-log/evtx-comparison.ts"
+      );
+      const state = useEvtxStore.getState();
+      const resolved = resolveFilesPrior(
+        state.records,
+        state.selectedChannels,
+        state.timeWindow,
+        filesWindowAnchor(state.records, Date.now()),
+      );
+      return resolved.status === "unavailable"
+        ? { reason: resolved.reason, detail: resolved.detail }
+        : null;
+    });
+    if (!expected) throw new Error("Expected a refusal for the incomplete prior period");
+    expect(expected.reason).toBe("priorPeriodNotSpanned");
+    expect(expected.detail).toMatch(/^The loaded files do not cover the previous period\./);
+
+    const reason = page.getByTestId("comparison-disabled-reason");
+    await expect(reason).toHaveText(expected.detail);
+    await expect(
+      page.getByRole("button", { name: "Compare with previous period" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await expect(page.getByText(/vs prior/)).toHaveCount(0);
+    await captureScreenshot(page, "event-logs-charts-compare-unavailable.png", { ready: reason });
   });
 
-  test("event-logs timeline dot click", async ({ page }) => {
-    await page.getByRole("tab", { name: "Timeline" }).click();
-    const figure = page.locator('[data-evtx-region="swimlanes"]');
-    await expect(figure.locator('canvas[data-evtx-layer="marks"]')).toBeVisible();
-    // The Critical event's dot is in the last lane, which may be below the fold of the lane stack.
-    const scroller = figure.locator("[data-evtx-swimlane-scroller]");
-    await scroller.evaluate((el) => {
-      el.scrollTop = el.scrollHeight;
-    });
-    const dot = await page.evaluate(async () => {
-      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
-      const { buildSwimlanes } = await import("/src/workspaces/event-log/evtx-swimlanes.ts");
-      const scene = buildSwimlanes(useEvtxStore.getState().records, "provider", "utc");
-      const laneIndex = scene.lanes.findIndex((lane: { levelCounts: { Critical: number } }) => lane.levelCounts.Critical > 0);
-      const lane = scene.lanes[laneIndex];
-      const index = Array.from(lane.levels as Uint8Array).findIndex((slot) => slot === 4);
-      const plot = document.querySelector<HTMLElement>('[data-evtx-layer="marks"]')!.parentElement!;
-      const rect = plot.getBoundingClientRect();
-      const laneHeight = document.querySelector<HTMLElement>("[data-evtx-lane]")!.getBoundingClientRect().height;
-      // The canvas is drawn on the rounded width of the plot, and the click is tested on it.
-      return {
-        x: rect.left + lane.fractions[index] * Math.round(rect.width),
-        y: rect.top + laneIndex * laneHeight + laneHeight / 2,
-      };
-    });
-    // Real clicks on the 45 degree line through the dot, where a round dot and any other shape part
-    // company (a diamond of the same width reaches only 3.5 px along it). The dot is a 10 px circle, so
-    // its rim is 5 px from the centre and the hit reaches 4 px past it: 9.2 px out is a miss and 8.8 px
-    // out is a hit. A hit selects the record and opens Details; neither sets a time range.
-    const along = (distance: number) => distance * Math.SQRT1_2;
-    const detail = page.getByRole("region", { name: "Event log details" });
-    await page.mouse.click(dot.x + along(9.2), dot.y + along(9.2));
-    await expect(detail).toHaveCount(0);
-    await page.mouse.click(dot.x + along(8.8), dot.y + along(8.8));
-    await expect(detail).toContainText("rebooted without cleanly shutting down");
-    await expect(page.getByText(/^Time: brushed/)).toHaveCount(0);
-    await assertNoHostPaths(page, "event-logs timeline dot click");
+  // The Grouped view (spec 8.8, #844) with its first group, the most severe in sort order,
+  // expanded: the summary rows, the trend sparklines, the group's newest events and its Show all
+  // action. The fixture has no correlation edges, so no event carries the Linked badge.
+  test("event-logs grouped view", async ({ page }) => {
+    await page.getByRole("tab", { name: "Grouped" }).click();
+    const grouped = page.getByRole("grid", { name: /^Grouped events, [\d,]+ groups by Event ID$/ });
+    await expect(grouped).toBeVisible();
+    // The fixture is a file set, so the time window is All and the trend spans the loaded events.
+    await expect(grouped.getByRole("columnheader", { name: "All loaded trend" })).toBeVisible();
+
+    const first = grouped.getByRole("button", { name: /^Event ID \d+, / }).first();
+    await first.click();
+    await expect(first).toHaveAttribute("aria-expanded", "true");
+    await expect(grouped.getByRole("button", { name: /^Show all [\d,]+ in table$/ })).toBeVisible();
+
+    await captureScreenshot(page, "event-logs-grouped.png", { ready: grouped });
   });
 });
