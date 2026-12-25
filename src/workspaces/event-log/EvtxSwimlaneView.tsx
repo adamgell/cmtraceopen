@@ -31,7 +31,7 @@ import { Dropdown, Option, makeStyles, mergeClasses, tokens } from "@fluentui/re
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
-import { countCoverageGapMessages } from "./evtx-coverage";
+import { useCoverageEntries } from "./evtx-coverage-claims";
 import {
   HISTOGRAM_LEVEL_LABELS,
   HISTOGRAM_STACK_ORDER,
@@ -412,9 +412,8 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const themeId = useUiStore((s) => s.themeId);
   const metrics = useMemo(() => getLogListMetrics(listFontSize), [listFontSize]);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
-  const legacyGaps = useEvtxStore((s) => s.coverageGaps);
+  const coverageEntries = useCoverageEntries();
   const structuredGaps = useEvtxStore((s) => s.coverageDetails);
-  const tailGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const sourceMode = useEvtxStore((s) => s.sourceMode);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
 
@@ -465,8 +464,8 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   // the two figures show one wash and every non-exempt dot keeps 3:1 on it.
   const washOpacity = useMemo(() => solveBrushOpacity(brushPaletteFor(theme)), [theme]);
   const gapCount = useMemo(
-    () => countCoverageGapMessages(legacyGaps, tailGaps, structuredGaps),
-    [legacyGaps, tailGaps, structuredGaps],
+    () => coverageEntries.filter((entry) => entry.group !== "polling").length,
+    [coverageEntries],
   );
 
   const storeRecords = useEvtxStore((s) => s.records);

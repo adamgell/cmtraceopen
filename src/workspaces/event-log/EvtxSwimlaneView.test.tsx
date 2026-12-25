@@ -714,9 +714,27 @@ describe("EvtxSwimlaneView", () => {
     });
 
     it("counts a gap named in two lists once, as the histogram does", () => {
-      seed({ coverageGaps: ["Security: access denied"], tailCoverageGaps: [{ source: "Security", kind: "accessDenied", reason: "access denied" }] });
+      seed({ coverageGaps: ["  Security: access denied  "], tailCoverageGaps: [{ source: "Security", kind: "accessDenied", reason: "access denied" }] });
       render(<EvtxSwimlaneView records={sample()} loading={false} />);
       expect(screen.getByText(describeCoverage(1))).toBeInTheDocument();
+    });
+    it("excludes a mirrored polling fallback from the gap count", () => {
+      seed({
+        coverageGaps: ["  System: using polling  "],
+        tailCoverageGaps: [{ source: "System", kind: "tailPollingFallback", reason: "using polling" }],
+      });
+      render(<EvtxSwimlaneView records={sample()} loading={false} />);
+      expect(screen.queryByText(/Counts cover loaded events only/)).toBeNull();
+    });
+
+    it("counts a mirrored omission summary once alongside an independent error", () => {
+      const reason = "3 additional live tail diagnostics were coalesced";
+      seed({
+        coverageGaps: [`System: ${reason}`, "System: read interrupted"],
+        tailCoverageGaps: [{ source: "System", kind: "tailDiagnosticsCoalesced", coalescedCount: "3", reason }],
+      });
+      render(<EvtxSwimlaneView records={sample()} loading={false} />);
+      expect(screen.getByText(describeCoverage(2))).toBeInTheDocument();
     });
 
     it("shows the throttled set, and not 'no events', while the first events are still arriving", () => {
