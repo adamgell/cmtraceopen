@@ -493,7 +493,7 @@ describe("scopeForChain", () => {
     const untimed = fixturePair(2);
     const scope = scopeForChain(
       { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] },
-      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp" }]),
+      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp", message: untimed.item.message }]),
       indexOf([a.source, untimed.source]),
       { edgeInputComplete: true },
     );
@@ -507,7 +507,7 @@ describe("scopeForChain", () => {
     const untimed = fixturePair(2);
     const scope = scopeForChain(
       { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] },
-      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp" }]),
+      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp", message: untimed.item.message }]),
       indexOf([a.source]),
       { edgeInputComplete: true },
     );
@@ -644,7 +644,7 @@ describe("originLookup", () => {
   it("holds the placed items' origins and the unplaced origins by id", () => {
     const placed = fixturePair(1);
     const unplaced = fixturePair(2);
-    const lookup = originLookup([placed.item], [{ origin: unplaced.item.origin, reason: "missingTimestamp" }]);
+    const lookup = originLookup([placed.item], [{ origin: unplaced.item.origin, reason: "missingTimestamp", message: unplaced.item.message }]);
     expect([...lookup.keys()].sort()).toEqual([rid(1), rid(2)]);
     expect(lookup.get(rid(2))).toBe(unplaced.item.origin);
   });
@@ -654,6 +654,7 @@ describe("originLookup", () => {
     const twin = {
       origin: originOf(placed.source, { stableId: rid(1), processId: 17 }),
       reason: "missingTimestamp" as const,
+      message: placed.item.message,
     };
     expect(originLookup([placed.item], [twin]).get(rid(1))).toBe(placed.item.origin);
   });
@@ -990,7 +991,7 @@ describe("linkCountsByRecord", () => {
     const index = indexOf(loaded);
     for (const candidates of [[first, second], [second, first]]) {
       const origins = originLookup([a.item], candidates.map((row) => ({
-        origin: originOf(row, { stableId: rid(2) }), reason: "missingTimestamp" as const,
+        origin: originOf(row, { stableId: rid(2) }), reason: "missingTimestamp" as const, message: row.message,
       })));
       const scope = scopeForChain(
         { memberIds: [], unresolvedMemberIds: [rid(2)] }, origins, index, { edgeInputComplete: true },
@@ -1059,7 +1060,7 @@ describe("linkCountsByRecord", () => {
     const loaded = [a.source, untimed.source];
     const result = linkCountsByRecord(
       linkPartnerCounts([{ left: rid(1), right: rid(2) }]),
-      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp" }]),
+      originLookup([a.item], [{ origin: untimed.item.origin, reason: "missingTimestamp", message: untimed.item.message }]),
       indexOf(loaded),
       complete(loaded),
     );
@@ -1091,7 +1092,7 @@ describe("linkCountsByRecord", () => {
         const index = indexOf(loaded);
         const placed = itemOf(originOf(first, { stableId: rid(2) }));
         const unplacedPreview = [{
-          origin: originOf(second, { stableId: rid(2) }), reason: "missingTimestamp" as const,
+          origin: originOf(second, { stableId: rid(2) }), reason: "missingTimestamp" as const, message: second.message,
         }];
         const origins = originLookup([placed], unplacedPreview);
         const gaps = classifyCoverageGaps([gapOn(rid(2))], 1);
@@ -1270,7 +1271,7 @@ describe("linkCountsByRecord", () => {
       const gaps = classifyCoverageGaps([gapOn(rid(7))], 1);
       const result = linkCountsByRecord(
         partners,
-        originLookup([linked.item, partner.item], [{ origin: untimed.item.origin, reason: "missingTimestamp" }]),
+        originLookup([linked.item, partner.item], [{ origin: untimed.item.origin, reason: "missingTimestamp", message: untimed.item.message }]),
         indexOf(all),
         complete(all, gaps),
       );
