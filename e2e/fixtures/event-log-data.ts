@@ -1,12 +1,3 @@
-function brushedEntries() {
-  const { startMs, endMs } = BRUSHED_TIME_RANGE;
-  const entries = buildBrushTextLogs().filter(({ timestamp }) =>
-    timestamp !== null && timestamp >= startMs && timestamp < endMs
-  );
-  if (entries.length !== 1) throw new Error("Expected one brushed text entry");
-  return entries;
-}
-
 /**
  * Synthetic Event Logs dataset for the screenshot harness.
  *
@@ -42,13 +33,12 @@ function brushedEntries() {
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed for the full dataset, time brush, both resizes and finding scope. Regenerate with
+ *    are committed for the full dataset, brush, both resizes, finding and Enrollment triage. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import type { LogEntry } from "../../src/types/log";
 import type {
   DiagnosisSummary,
   EventLogSourceManifest,
@@ -69,12 +59,6 @@ const COMPUTER = "CONTOSO-PC01";
 /** Mockup day starts 10:20:00 UTC on 2026-10-06; `s` is seconds after that. */
 const BASE_EPOCH_MS = Date.UTC(2026, 9, 6, 10, 20, 0);
 const END = 86400;
-export const BRUSHED_TIME_RANGE = {
-  startMs: BASE_EPOCH_MS + 13 * 20 * 60_000,
-  endMs: BASE_EPOCH_MS + 14 * 20 * 60_000,
-};
-/** The event used by the selected-record capture, with one actionable finding in the full session. */
-export const SCOPED_FINDING_RECORD_ID = 89131;
 
 /**
  * The instant a capture is taken at: the end of the mockup day, just after its last event. The
@@ -451,27 +435,6 @@ export function buildParseResult(): EvtxParseResult {
   };
 }
 
-/** Synthetic log lines that exercise both boundaries and the missing-time disclosure. */
-export function buildBrushTextLogs(): LogEntry[] {
-  const path = `${EVENT_LOG_FIXTURE_DIR}\\Timeline.log`;
-  const { startMs, endMs } = BRUSHED_TIME_RANGE;
-  return [startMs - 1, startMs, endMs, null].map((timestamp, index) => ({
-    id: index + 1,
-    lineNumber: index + 1,
-    message: `Event Logs text fixture line ${index + 1}`,
-    component: "Event Logs fixture",
-    timestamp,
-    timestampDisplay: timestamp === null ? null : new Date(timestamp).toISOString(),
-    severity: "Info",
-    thread: null,
-    threadDisplay: null,
-    sourceFile: path,
-    format: "Plain",
-    filePath: path,
-    timezoneOffset: 0,
-  }));
-}
-
 /**
  * Exactly what the capture feeds the engine, and what the spec expects the UI to send: the records
  * as appended, the diagnose coverage gaps, and the chunk and page sizes.
@@ -479,7 +442,6 @@ export function buildBrushTextLogs(): LogEntry[] {
 export function engineInput(parseResult: EvtxParseResult, scope: string) {
   return {
     records: parseResult.records,
-    entries: scope === "brush-text" ? brushedEntries() : [],
     coverageGaps: parseResult.coverageGaps ?? [],
     chunkRecordLimit: ENGINE_CHUNK_RECORD_LIMIT,
     pageSize: ENGINE_PAGE_SIZE,
@@ -511,7 +473,6 @@ export interface EngineReplies {
   sessionId: string;
   /** Number of records in each `evtx_append_analysis_chunk` call, in call order. */
   appendChunkRecordCounts: number[];
-  appendChunkEntryCounts: number[];
   /** The gaps passed to `evtx_diagnose_analysis_session`. */
   diagnoseCoverageGaps: EvtxCoverageGap[];
   create: EventLogAnalysisSessionStatus;
@@ -533,6 +494,13 @@ export interface EngineReplies {
 
 /** Preserve append order, record identities and the unread Security source in every scope. */
 export function captureInputs(parseResult: EvtxParseResult) {
+  // Build the expected subset independently of the query that the view applies.
+  const triage = parseResult.records.filter(({ channel, provider, eventId, level }) =>
+    (channel === CHANNELS.dm.name && (eventId === 75 || eventId === 76)) ||
+    (channel === CHANNELS.aad.name && ["Critical", "Error", "Warning"].includes(level)) ||
+    (channel === CHANNELS.sys.name && provider === "Microsoft-Windows-DNS-Client" && eventId === 1014),
+  );
+  if (triage.length !== 177) throw new Error(`Unexpected triage record count: ${triage.length}`);
   const start = Date.UTC(2026, 9, 6, 15, 40);
   const end = Date.UTC(2026, 9, 6, 16);
   const interval = 20 * 60 * 1000;
@@ -554,7 +522,7 @@ export function captureInputs(parseResult: EvtxParseResult) {
     { name: "resize-start", records: resizeStart },
     { name: "resize-end", records: resizeEnd },
     { name: "finding", records: finding },
-    { name: "brush-text", records: range(BRUSHED_TIME_RANGE.startMs, BRUSHED_TIME_RANGE.endMs) },
+    { name: "triage", records: triage },
   ].map(({ name, records }) => {
     const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
     return {
@@ -587,11 +555,8 @@ interface FixtureRecordRef {
  *   record the "Correlation dock" capture selects: the "Auto MDM Enroll: Failed" (76) of the
  *   dataset's first Exact pair, whose 72 comes 6 s before it.
  * - `selectedContext`: +/-300 s (the Details context list, #843) around the record the "selected
- *   record" capture selects: the DeviceManagement 404 at record 89131. The Details tab reads it
- *   when that record is selected, and the dock's widest setting reads it too.
- * - `dockContext`: +/-300 s around the dock's record (DM 76, record 91915). Selecting that record
- *   opens Details, whose Context section reads this window while the dock reads its own `dock`
- *   window around the same record, so a dock user's selection asks for both.
+ *   record" capture selects: the DeviceManagement 404 at record 89131. Nothing asks for it yet;
+ *   it is captured here so the Details context's capture needs no second Rust change.
  */
 const TIMELINE_WINDOW_REQUESTS: readonly {
   name: string;
@@ -604,7 +569,6 @@ const TIMELINE_WINDOW_REQUESTS: readonly {
     record: { channel: "dm", eventId: 404, eventRecordId: 89131 },
     halfWidthMs: 300_000,
   },
-  { name: "dockContext", record: { channel: "dm", eventId: 76, eventRecordId: 91915 }, halfWidthMs: 300_000 },
 ];
 
 /**
@@ -634,28 +598,24 @@ export function timelineWindowRecord(parseResult: EvtxParseResult, windowName: s
 
 /** The window requests with their centers and bounds filled in from the dataset's own records. */
 export function timelineWindowRequests(parseResult: EvtxParseResult) {
-  const newest = parseResult.records[parseResult.records.length - 1];
-  if (newest?.eventId !== 1098) throw new Error("Unexpected newest viewport selection");
-  const requests = [...TIMELINE_WINDOW_REQUESTS, { name: "viewportContext", halfWidthMs: 300_000 }];
-  return requests.flatMap(({ name, halfWidthMs }) => {
-    const centerMs = (name === "viewportContext" ? newest : timelineWindowRecord(parseResult, name)).timestampEpoch;
+  return TIMELINE_WINDOW_REQUESTS.map(({ name, halfWidthMs }) => {
+    const centerMs = timelineWindowRecord(parseResult, name).timestampEpoch;
     if (centerMs === null || !Number.isFinite(centerMs)) {
       throw new Error(`[event-logs fixture] window "${name}" needs a finite center`);
     }
-    const widths = name === "dock" ? [halfWidthMs] : [5_000, 30_000, 120_000, halfWidthMs];
-    return widths.map((width) => ({
-      name: width === halfWidthMs ? name : `${name}-${width}`,
+    return {
+      name,
       centerMs,
-      halfWidthMs: width,
-      startMs: centerMs - width,
-      endMs: centerMs + width,
+      halfWidthMs,
+      startMs: centerMs - halfWidthMs,
+      endMs: centerMs + halfWidthMs,
       limit: ENGINE_WINDOW_LIMIT,
-    }));
+    };
   });
 }
 
 export function loadEngineReplays(parseResult: EvtxParseResult) {
-  const replays: Record<string, { name: string; input: ReturnType<typeof engineInput>; records: EvtxRecord[]; replies: EngineReplies }> = {};
+  const replays: Record<string, { records: EvtxRecord[]; replies: EngineReplies }> = {};
   for (const { name, parseResult: scoped, repliesPath } of captureInputs(parseResult)) {
     const replies = JSON.parse(readFileSync(repliesPath, "utf8")) as EngineReplies;
     const hash = engineInputSha256(scoped, name);
@@ -663,7 +623,7 @@ export function loadEngineReplays(parseResult: EvtxParseResult) {
       throw new Error(`Stale ${name} engine replies. Regenerate the Event Logs fixtures.`);
     }
     if (replays[hash]) throw new Error(`Duplicate engine input for ${name}`);
-    replays[hash] = { name, input: engineInput(scoped, name), records: scoped.records, replies };
+    replays[hash] = { records: scoped.records, replies };
   }
   return replays;
 }
