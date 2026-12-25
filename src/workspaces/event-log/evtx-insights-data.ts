@@ -200,15 +200,25 @@ const REDACTION_TOKEN = /\[[a-z]+:[0-9a-f]{16}\]/g;
 /** The suffix `boundUtf8WithDigest` writes on a value it bounded. */
 const TRUNCATED_SUFFIX = /\u2026\[truncated:([0-9a-f]{16})\]$/;
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** `evidence` with each redaction token a non-empty wildcard and the rest literal, anchored. */
+/** Anchor both ends and consume each interior literal at its first possible position.
+ * Each token needs at least one character. Taking the earliest match leaves the
+ * most room for later tokens and avoids backtracking on repeated literals.
+ */
 function matchesWithTokens(evidence: string, raw: string): boolean {
-  if (!evidence.match(REDACTION_TOKEN)) return evidence === raw;
-  const segments = evidence.split(REDACTION_TOKEN).map(escapeRegExp);
-  return new RegExp(`^${segments.join(".+")}$`, "s").test(raw);
+  const parts = evidence.split(REDACTION_TOKEN);
+  if (parts.length === 1) return evidence === raw;
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  if (!raw.startsWith(first) || !raw.endsWith(last)) return false;
+  const end = raw.length - last.length;
+  let cursor = first.length;
+  for (let i = 1; i < parts.length - 1; i++) {
+    if (cursor >= end) return false;
+    const at = raw.indexOf(parts[i], cursor + 1);
+    if (at < 0) return false;
+    cursor = at + parts[i].length;
+  }
+  return cursor < end;
 }
 
 /**
@@ -224,10 +234,10 @@ function matchesWithTokens(evidence: string, raw: string): boolean {
  * the same token rule. Evidence without the suffix is never matched against a long value as if it
  * were bounded.
  */
-export function redactedValueMatches(evidenceValue: string, recordValue: string): boolean {
+export function redactedValueMatches(evidenceValue: string, recordValue: string, foldAscii = false): boolean {
   const truncated = TRUNCATED_SUFFIX.exec(evidenceValue);
   if (!truncated) return matchesWithTokens(evidenceValue, recordValue);
-  const bounded = boundUtf8WithDigest(recordValue, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+  const bounded = boundUtf8WithDigest(recordValue, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
   const boundedSuffix = TRUNCATED_SUFFIX.exec(bounded);
   if (!boundedSuffix || boundedSuffix[1] !== truncated[1]) return false;
   return matchesWithTokens(
@@ -265,11 +275,17 @@ export function evidenceMatchesRecord(
   } else if (value.recordId === 0 || String(value.recordId) !== own) {
     return false;
   }
-  if (!redactedValueMatches(value.provider, record.provider)) return false;
-  if (value.channel && !redactedValueMatches(value.channel, record.channel)) return false;
-  if (value.machine && !redactedValueMatches(value.machine, record.computer)) return false;
-  if (value.source && !redactedValueMatches(value.source, record.sourceLabel)) return false;
-  return true;
+  // projectRecordForAnalysis folds ASCII for these three digests, but not for the source.
+  if (!redactedValueMatches(value.provider, record.provider, true)) return false;
+  if (value.channel && !redactedValueMatches(value.channel, record.channel, true)) return false;
+  if (value.machine && !redactedValueMatches(value.machine, record.computer, true)) return false;
+  if (value.source === "Remote: [redacted]") {
+    // Mirror diagnosis.rs redacted_remote_source_label only for this source field.
+    if (!record.sourceLabel.startsWith("Remote: ")) return false;
+    const machine = record.sourceLabel.slice("Remote: ".length);
+    return machine.length > 0 && !/^\p{White_Space}|\p{White_Space}$|[\/\\\p{Cc}]/u.test(machine);
+  }
+  return !value.source || redactedValueMatches(value.source, record.sourceLabel);
 }
 
 /**
@@ -295,14 +311,6 @@ export function findingForRecord(
   }
   return null;
 }
-
-/**
- * How many evidence references the engine keeps on a finding: `MAX_DIAGNOSIS_NESTED_ROWS` in
- * src-tauri/src/event_log/analysis_session.rs (line 47), applied to every finding's evidence by
- * `compact_finding` (line 1033). A finding with this many references may have been cut short.
- * Mirrored here; nothing in the TypeScript tests can see the Rust value change.
- */
-export const DIAGNOSIS_NESTED_ROW_CAP = 4;
 
 /**
  * The source of the coverage gap the engine adds when it bounded its response
@@ -413,7 +421,7 @@ export function scopeForFinding(
     references.push(matches);
     for (const record of matches) records.add(record);
   }
-  const bounded = engineBounded || finding.evidence.length >= DIAGNOSIS_NESTED_ROW_CAP;
+  const bounded = engineBounded || finding.evidenceOmitted > 0;
   return {
     records: [...records],
     references,

@@ -13,7 +13,7 @@
 import {
   buildChannelTree,
   isEvtxMemberName,
-  orderChannelNames,
+  channelColorIndices,
   textLogChannelNames,
   type ChannelTree,
   type ChannelTreeNode,
@@ -421,6 +421,20 @@ function filePathOf(channel: EvtxChannelInfo): string | null {
   return typeof source === "object" && "file" in source ? source.file.path : null;
 }
 
+/** A zero-row EVTX can have an empty marker and a later recovery error for the same path. */
+export function hasConfirmedEmptyEventFile(
+  channels: readonly EvtxChannelInfo[],
+  details: readonly EvtxCoverageGap[],
+): boolean {
+  const bySource = indexGaps(details);
+  return channels.some((channel) => {
+    const path = filePathOf(channel);
+    if (channel.eventCount !== 0 || path === null || evtxStem(path) === null) return false;
+    const gaps = bySource.get(path);
+    return gaps !== undefined && gaps.some((gap) => gap.kind === "empty") && !gaps.some(isIncomplete);
+  });
+}
+
 interface ListedChannel {
   channel: EvtxChannelInfo;
   /** The live source name or each file path the channel came from. */
@@ -574,11 +588,9 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
   const unopenedNames = new Set(unopened.map((channel) => channel.name));
 
   const tree = buildChannelTree(allChannels);
-  const order = new Map(
-    [
-      ...orderChannelNames(listedChannels.map((channel) => channel.name)),
-      ...orderChannelNames(unopened.map((channel) => channel.name)),
-    ].map((name, position) => [name, position] as const),
+  const order = channelColorIndices(
+    listedChannels.map((channel) => channel.name),
+    unopened.map((channel) => channel.name),
   );
   const rows = new Map<string, ChannelRowModel>();
   let readCount = 0;

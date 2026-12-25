@@ -7,7 +7,17 @@ export interface EvtxRecord {
   /** Null when the source cannot establish an absolute instant. Zero is a valid instant. */
   timestampEpoch: number | null;
   provider: string;
+  /**
+   * The log the record was read from: the queried channel, or for an `.evtx` file the event's own
+   * channel. For a collector log such as ForwardedEvents this is the collector.
+   */
   channel: string;
+  /** The event's own `System/Channel`; absent or null when the XML names none. */
+  eventChannel?: string | null;
+  /** True when the parser supplied the display placeholder for a missing System/Computer. */
+  computerMissing?: boolean;
+  /** True when a missing provider or event ID was replaced for display. */
+  eventDescriptorMissing?: boolean;
   eventId: number;
   /** True when System/EventID was absent or invalid. Zero is a valid ID. */
   eventIdMissing?: boolean;

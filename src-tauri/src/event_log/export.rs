@@ -605,6 +605,9 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
         timestamp_epoch: record.timestamp_epoch,
         provider: redact_export_text(&record.provider),
         channel: redact_export_text(&record.channel),
+        event_channel: record.event_channel.as_deref().map(redact_export_text),
+        computer_missing: record.computer_missing,
+        event_descriptor_missing: record.event_descriptor_missing,
         event_id: record.event_id,
         event_id_missing: record.event_id_missing,
         level: record.level,
@@ -1315,6 +1318,9 @@ mod tests {
             timestamp_epoch: Some(1_786_276_800_000),
             provider: "ESENT".into(),
             channel: "Application".into(),
+            event_channel: None,
+            computer_missing: false,
+            event_descriptor_missing: false,
             event_id: 326,
             event_id_missing: false,
             level: EvtxLevel::Error,
@@ -1974,6 +1980,26 @@ mod tests {
             serde_json::from_value(json).expect("a trimmed payload deserializes");
         assert_eq!(records[0].raw_xml, "");
         assert!(records[0].event_data.is_empty());
+    }
+
+    #[test]
+    fn the_events_own_channel_is_redacted_like_the_channel() {
+        let mut original = record("safe");
+        original.channel = "Pwd=hunter2".into();
+        original.event_channel = Some("Pwd=hunter2".into());
+        let redacted = redact_record(&original);
+        assert!(
+            !redacted.channel.contains("hunter2"),
+            "{}",
+            redacted.channel
+        );
+        assert_eq!(
+            redacted.event_channel.as_deref(),
+            Some(redacted.channel.as_str())
+        );
+        // A record that names no channel of its own stays that way.
+        original.event_channel = None;
+        assert_eq!(redact_record(&original).event_channel, None);
     }
 
     #[test]

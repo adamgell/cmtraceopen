@@ -517,8 +517,8 @@ export function buildAxisTicks(histogram: EvtxHistogram, mode: EvtxTimeZoneMode)
   const { domain } = histogram;
   if (count < 1 || domain === null) return [];
   const withSeconds = histogram.intervalMs < MINUTE;
-  const crossesDays =
-    eventDateKey(domain.startMs, mode) !== eventDateKey(Math.max(domain.startMs, domain.endMs - 1), mode);
+  // The final tick labels the edge itself, even when the last event predates midnight.
+  const crossesDays = eventDateKey(domain.startMs, mode) !== eventDateKey(domain.endMs, mode);
   const ticks: AxisTick[] = [];
   const seen = new Set<number>();
   for (let step = 0; step < AXIS_TICKS; step += 1) {
