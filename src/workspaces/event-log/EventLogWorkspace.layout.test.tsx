@@ -27,8 +27,14 @@ vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({
   EvtxTimeline: () => <div data-testid="records-table">records</div>,
 }));
-vi.mock("./EvtxDetailPane", () => ({ EvtxDetailPane: () => null }));
-vi.mock("./EventDiagnosisPanel", () => ({ EventDiagnosisPanel: () => null }));
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  invoke: vi.fn().mockResolvedValue([]),
+}));
+vi.mock("./EventDiagnosisPanel", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./EventDiagnosisPanel")>()),
+  EventDiagnosisPanel: () => <section aria-label="Operational diagnosis" />,
+}));
 vi.mock("./UnifiedTimelineView", () => ({
   UnifiedTimelineView: () => <div data-testid="unified-timeline" />,
 }));
@@ -40,9 +46,12 @@ import { EvtxViewBar } from "./EvtxViewBar";
 import { requireElement, stubGroupedViewport, stubLayout } from "./evtx-test-dom";
 import {
   EVTX_LAYOUT_STORAGE_KEY,
+  EVTX_LAYOUT_VERSION,
+  EVTX_VIEW_PANEL_ID,
   sanitizeLayout,
   useEvtxLayoutStore,
 } from "./evtx-layout-store";
+import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import type { EvtxRecord } from "./types";
@@ -87,14 +96,14 @@ describe("EventLogWorkspace three-column shell", () => {
 
   afterEach(cleanup);
 
-  it("renders the view bar, channel pane and main view, with the rail and dock hidden", () => {
+  it("renders the view bar, channel pane, main view and the Insights rail, with the dock hidden", () => {
     render(<EventLogWorkspace />);
     expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
     expect(screen.getByTestId("channel-picker")).toBeVisible();
-    expect(screen.getByRole("tabpanel")).toContainElement(screen.getByTestId("records-table"));
-    // The regions exist so Phase 4 and 11 only enable the toggle, but nothing shows by default.
-    expect(region("rail")).not.toBeNull();
-    expect(region("rail")).not.toBeVisible();
+    expect(screen.getByRole("tabpanel", { name: "Table" })).toContainElement(
+      screen.getByTestId("records-table"),
+    );
+    expect(region("rail")).toBeVisible();
     expect(region("rail")).toHaveStyle({ width: "340px" });
     expect(region("dock")).not.toBeNull();
     expect(region("dock")).not.toBeVisible();
@@ -275,7 +284,7 @@ describe("EventLogWorkspace three-column shell", () => {
     localStorage.setItem(
       EVTX_LAYOUT_STORAGE_KEY,
       JSON.stringify({
-        version: 1,
+        version: EVTX_LAYOUT_VERSION,
         state: {
           activeView: "charts",
           panels: { channels: false, insights: true, dock: true },
@@ -292,14 +301,14 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(region("channels")).not.toBeVisible();
     expect(region("rail")).toHaveStyle({ width: "400px" });
     expect(region("dock")).toHaveStyle({ height: "250px" });
-    // Panels with no content yet stay off even if storage says otherwise.
-    expect(region("rail")).not.toBeVisible();
+    // The dock has no content yet, so it stays hidden whatever the envelope says.
+    expect(region("rail")).toBeVisible();
     expect(region("dock")).not.toBeVisible();
   });
 
   it("links the layout tabs and the tabpanel in both directions", () => {
     render(<EventLogWorkspace />);
-    const panel = screen.getByRole("tabpanel");
+    const panel = document.getElementById(EVTX_VIEW_PANEL_ID) as HTMLElement;
     for (const name of ["Table", "Charts"]) {
       fireEvent.click(screen.getByRole("tab", { name }));
       const tab = screen.getByRole("tab", { name });
@@ -308,12 +317,84 @@ describe("EventLogWorkspace three-column shell", () => {
     }
   });
 
+  it.each(["click", "Enter", " "])("opens Details on grouped event activation with %j, including reactivation", (key) => {
+    onTestFinished(stubGroupedViewport(400));
+    const hidden = { panels: { channels: true, insights: false, dock: false }, railTab: "insights" as const };
+    useEvtxLayoutStore.setState(hidden);
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
+
+    const activate = () => {
+      expect(region("rail")).not.toBeVisible();
+      const row = requireElement(
+        document.querySelector<HTMLElement>('[data-evtx-grouped-row="item"]'),
+        "the expanded event row",
+      );
+      if (key === "click") fireEvent.click(row);
+      else fireEvent.keyDown(row, { key });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+      expect(region("rail")).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Event 42" })).toHaveAttribute("aria-selected", "true");
+    };
+    activate();
+    act(() => useEvtxLayoutStore.setState(hidden));
+    activate();
+  });
+
+  it("navigates Details through expanded Grouped events in display order", () => {
+    onTestFinished(stubGroupedViewport(1000));
+    // Event 1 is older than the eight expanded items. Group 99 is opened first but sorts last.
+    const records = [42, 42, 42, 42, 42, 42, 42, 42, 42, 99, 99].map((eventId, index) => {
+      const id = index + 1;
+      const timestampEpoch = Date.parse(RECORD.timestamp) + id * 1000;
+      return {
+        ...RECORD, id, eventRecordId: 100 + id, eventId, timestampEpoch,
+        timestamp: new Date(timestampEpoch).toISOString(), message: `Example event ${id}`,
+      };
+    });
+    useEvtxStore.setState({ records, sortField: "time", sortDirection: "asc" });
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+    const toggle = (id: number) =>
+      fireEvent.click(grid.getByRole("button", { name: new RegExp(`^Event ID ${id},`) }));
+    toggle(99);
+    toggle(42);
+    const order = () => grid.getAllByTestId("evtx-grouped-item-message").map((row) => row.textContent);
+    const expected = [9, 8, 7, 6, 5, 4, 3, 2, 11, 10];
+    expect(order()).toEqual(expected.map((id) => `Example event ${id}`));
+    const nav = (name: string) =>
+      within(screen.getByRole("region", { name: "Event log details" })).getByRole("button", { name });
+    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[0]);
+    expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
+    for (const id of expected.slice(1)) {
+      fireEvent.click(nav("Next event"));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(id);
+    }
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+    for (const id of expected.slice(0, -1).reverse()) {
+      fireEvent.click(nav("Previous event"));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(id);
+    }
+    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[7]);
+    toggle(99);
+    expect(order()).toEqual(expected.slice(0, 8).map((id) => `Example event ${id}`));
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(nav("Previous event"));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    toggle(42);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
+    expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", () => {
     // jsdom does no layout; the virtualized list needs a viewport height to render rows.
     onTestFinished(stubGroupedViewport(400));
     render(<EventLogWorkspace />);
     fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
-    const panel = screen.getByRole("tabpanel");
+    const panel = screen.getByRole("tabpanel", { name: "Grouped" });
     const grouped = within(panel).getByRole("grid", { name: /^Grouped events, 1 group by Event ID$/ });
     expect(grouped).toBeVisible();
     expect(screen.getByTestId("records-table")).not.toBeVisible();
@@ -396,6 +477,36 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(useEvtxStore.getState().filterSearch).toBe("kept");
     expect(screen.getByTestId("records-table")).toBe(table);
     expect(table).toBeVisible();
+  });
+
+  it("mounts the Insights rail in the rail region and no longer renders the old card or bottom pane", () => {
+    render(<EventLogWorkspace />);
+
+    const rail = region("rail");
+    expect(rail).not.toBeNull();
+    expect(within(rail as HTMLElement).getByRole("tablist", { name: "Rail tabs" })).toBeInTheDocument();
+    // The diagnosis lives in the rail only: once, and not above the body.
+    const diagnosis = screen.getAllByLabelText("Operational diagnosis");
+    expect(diagnosis).toHaveLength(1);
+    expect(rail).toContainElement(diagnosis[0]);
+    // No selection, no details pane; with one, the pane is in the rail and not under the grid.
+    expect(screen.queryByRole("region", { name: "Event log details" })).toBeNull();
+    act(() => selectRecordAndShowDetails(RECORD.id));
+    const detail = screen.getByRole("region", { name: "Event log details" });
+    expect(rail).toContainElement(detail);
+    expect(region("main")).not.toContainElement(detail);
+  });
+
+  it("selecting a record switches the rail to Details and shows a hidden rail", () => {
+    useEvtxLayoutStore.setState({ panels: { channels: true, insights: false, dock: false } });
+    render(<EventLogWorkspace />);
+    expect(region("rail")).not.toBeVisible();
+
+    act(() => selectRecordAndShowDetails(RECORD.id));
+
+    expect(region("rail")).toBeVisible();
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+    expect(screen.getByRole("tab", { name: "Event 42" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("shows the Loading view fallback inside the tabpanel while a lazy view loads, with the tablist mounted", async () => {
