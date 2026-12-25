@@ -529,7 +529,8 @@ export function EvtxCorrelationLanes({
                   }}
                 >
                   {entries.map(({ marker, top, row, index }) => {
-                    const orderIndex = orderById.get(marker.id)!;
+                    const orderIndex = orderById.get(marker.id);
+                    if (orderIndex === undefined) throw new Error("Displayed marker missing from keyboard order");
                     return (
                       <Fragment key={marker.id}>
                         <button
