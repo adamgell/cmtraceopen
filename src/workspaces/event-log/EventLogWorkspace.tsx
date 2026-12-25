@@ -16,6 +16,7 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
+import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -61,7 +62,8 @@ import {
   type VisibleRecordsInput,
 } from "./evtx-filter";
 import { clipLogEntriesToTimeRange, scopeLogEntries } from "./unified-timeline";
-import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { hasConfirmedEmptyEventFile } from "./evtx-channel-stats";
@@ -501,10 +503,12 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosis, setDiagnosis] = useState<{
-    summary: DiagnosisSummary;
-    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord>;
-  } | null>(null);
+  const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
+  // The shared keys of the gaps `diagnosis` was built from (its snapshot's input), by the ordinal
+  // the engine echoes on each row, set and cleared with it, so the rail claims only gaps of that
+  // summary whose rows it lists, never a gap that arrived since.
+  const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
+    useState<readonly string[] | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
@@ -633,6 +637,7 @@ export function EventLogWorkspace() {
     }
 
     setDiagnosis(null);
+    setDiagnosisCoverageInput(null);
     setDiagnosisError(null);
     setAnalysis(null);
     setLinks(undefined);
@@ -686,16 +691,8 @@ export function EventLogWorkspace() {
       const snapshot = pump.pending;
       pump.pending = null;
       pump.running = true;
-      // The grid can reassign IDs while the async builder sends chunks. Freeze the archive IDs
-      // for transport and keep their original objects so findings can check current membership.
-      const archiveEvidenceRecords = new Map<number, EvtxRecord>();
-      const analysisInputRecords = snapshot.records.map((record) => {
-        if (record.originKind !== "log") return record;
-        archiveEvidenceRecords.set(record.id, record);
-        return { ...record };
-      });
       void buildEventLogAnalysisSession({
-        records: analysisInputRecords,
+        records: snapshot.records,
         entries: snapshot.entries,
         coverageGaps: snapshot.coverageGaps,
         cancelled: () =>
@@ -744,7 +741,10 @@ export function EventLogWorkspace() {
               ...(snapshot.textLogsScoped ? { textLogsScoped: true } : {}),
             },
           });
-          setDiagnosis({ summary: result.diagnosis, archiveEvidenceRecords });
+          setDiagnosis(result.diagnosis);
+          setDiagnosisCoverageInput(
+            coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
+          );
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -759,6 +759,7 @@ export function EventLogWorkspace() {
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
           setDiagnosis(null);
+          setDiagnosisCoverageInput(null);
           setDiagnosisError(
             `Operational diagnosis could not be built: ${message}`,
           );
@@ -933,8 +934,18 @@ export function EventLogWorkspace() {
     correlation: { keepAlive: false, render: () => <EvtxCorrelationView /> },
   };
 
+  // The one polite live region for newly reported gaps, whichever surface shows them. It is the
+  // first child of every branch below, so it stays mounted through the picker and the spinner and
+  // is already in place when a load's first gaps arrive.
+  const announcer = <EvtxCoverageBanner variant="announcer" />;
+
   if (!hasData && !isLoading) {
-    return <SourcePicker />;
+    return (
+      <>
+        {announcer}
+        <SourcePicker />
+      </>
+    );
   }
 
   const loadErrorAlert = (loadError || clearError) && (
@@ -952,30 +963,33 @@ export function EventLogWorkspace() {
 
   if (isLoading && records.length === 0 && !firstLoadDone) {
     return (
-      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-        {loadErrorAlert}
-        <div
-          style={{
-            flex: 1,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: tokens.spacingVerticalS,
-          }}
-        >
-          <Spinner label="Loading event logs..." />
-          {sourceMode === "live" && channels.length > 0 && (
-            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
-              Stop load
-            </Button>
-          )}
+      <>
+        {announcer}
+        <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+          {loadErrorAlert}
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: tokens.spacingVerticalS,
+            }}
+          >
+            <Spinner label="Loading event logs..." />
+            {sourceMode === "live" && channels.length > 0 && (
+              <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+                Stop load
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      </>
     );
   }
 
-  return (
+  const workspace = (
     <EvtxAnalysisSessionProvider value={analysisStatus}>
       <EvtxCorrelationProvider value={correlation}>
         <div
@@ -1158,13 +1172,13 @@ export function EventLogWorkspace() {
               {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
               <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
                 <EvtxInsightsRail
-                  summary={diagnosis?.summary ?? null}
+                  summary={diagnosis}
                   records={analysisRecords}
-                  archiveEvidenceRecords={diagnosis?.archiveEvidenceRecords}
                   navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
                   pending={timelinePending}
                   error={diagnosisError}
                   scope={analysisScope}
+                  summaryCoverageInput={diagnosisCoverageInput}
                 />
               </div>
             </aside>
@@ -1172,5 +1186,12 @@ export function EventLogWorkspace() {
         </div>
       </EvtxCorrelationProvider>
     </EvtxAnalysisSessionProvider>
+  );
+
+  return (
+    <>
+      {announcer}
+      <CoverageClaimsProvider>{workspace}</CoverageClaimsProvider>
+    </>
   );
 }

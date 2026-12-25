@@ -36,14 +36,11 @@ import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
-import { showArchiveRecord } from "./evtx-select-record";
 
 interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
-  /** Original grid rows keyed by the IDs sent in this diagnosis request. */
-  archiveEvidenceRecords?: ReadonlyMap<number, EvtxRecord>;
   /** The active view can restrict navigation to its expanded rows. */
   navigationRecords?: readonly EvtxRecord[];
   /** A diagnosis build is under way; `summary` is null meanwhile. */
@@ -51,11 +48,11 @@ interface EvtxInsightsRailProps {
   /** Why the last diagnosis build failed. */
   error?: string | null;
   /**
-   * What the session `summary` came from was built from: the visible, loaded and text-log counts,
-   * read once when the session was published. The workspace gives the Correlation view the same
-   * object, so the two surfaces state one scope for one session. Null when there is none.
+   * The session scope shared with the Correlation view, captured when the session was published.
    */
   scope?: ScopeDisclosureInput | null;
+  /** The gap keys for the same diagnosis, in input ordinal order. */
+  summaryCoverageInput?: readonly string[] | null;
 }
 
 /** Tabs the rail can show today, in order. Phase 10c adds "chains" between the two. */
@@ -84,8 +81,8 @@ export function quickFilterAfterEventIdClick(
   shown: EvtxQuickFilter,
   eventId: number,
 ): EvtxQuickFilter {
-  if (soleQuickFilterEventId(applied) === eventId) return { ...applied, query: "" };
-  return { ...shown, mode: "eventIds", action: "show", query: String(eventId) };
+  const query = soleQuickFilterEventId(applied) === eventId ? "" : String(eventId);
+  return { ...shown, mode: "eventIds", action: "show", query };
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
@@ -110,11 +107,11 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 export function EvtxInsightsRail({
   summary,
   records,
-  archiveEvidenceRecords,
   navigationRecords = records,
   pending = false,
   error = null,
   scope = null,
+  summaryCoverageInput = null,
 }: EvtxInsightsRailProps) {
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
@@ -153,38 +150,29 @@ export function EvtxInsightsRail({
   // for that session, not the store's records now: the loaded count is read once, at the publish.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
-    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord> | undefined;
     records: readonly EvtxRecord[];
     scope: ScopeDisclosureInput | null;
+    coverageInput: readonly string[] | null;
   } | null>(null);
   if (summary && lastBuildRef.current?.summary !== summary) {
     lastBuildRef.current = {
       summary,
-      archiveEvidenceRecords,
       records,
       scope,
+      coverageInput: summaryCoverageInput,
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
-  const shownArchiveEvidenceRecords = shown?.archiveEvidenceRecords;
 
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
   const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
-  // Keep a retained diagnosis and its cards together. The live Details series
-  // and initial diagnosis still follow the throttled input independently.
-  const cardRecords = insightsActive ? (pending && shown ? shown.records : debouncedRecords) : NO_RECORDS;
-  const hasArchiveEvidence = useMemo(() => shownSummary?.findings.some((finding) =>
-    finding.evidence.some((item) => item.kind === "textLog" && item.value.archiveRecordId !== undefined)
-  ) ?? false, [shownSummary]);
-  const archiveNavigation = useMemo(
-    () => insightsActive && hasArchiveEvidence
-      ? { inputRecordsById: shownArchiveEvidenceRecords, records: storeRecords, show: showArchiveRecord }
-      : undefined,
-    [insightsActive, hasArchiveEvidence, storeRecords, shownArchiveEvidenceRecords],
-  );
+  // Publish a completed diagnosis and its cards together even if the throttle still holds older
+  // rows. Retain that snapshot during a refresh. Other live batches follow the throttle.
+  const useSnapshot = shown && (pending || shown.records === records);
+  const cardRecords = insightsActive ? (useSnapshot ? shown.records : debouncedRecords) : NO_RECORDS;
 
   // A finding from the previous build is not evidence for the records now shown, so the Details
   // callout waits for the new build.
@@ -296,15 +284,16 @@ export function EvtxInsightsRail({
         <EventDiagnosisPanel
           summary={shownSummary}
           records={cardRecords.length > 0 ? cardRecords : undefined}
-          archiveNavigation={archiveNavigation}
           updating={pending}
           error={error}
           scopeCount={shown?.scope?.visibleCount ?? null}
           scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
           scopeLogCount={shown?.scope?.textLogCount ?? 0}
           loadedCount={shown?.scope?.textLogsScoped ? undefined : shown?.scope?.loadedCount}
+          visible={insightsActive}
+          coverageInput={shown?.coverageInput ?? null}
           onFilterToFinding={filterToFinding}
-          onFilterToEventId={filterToEventId}
+          onFilterToEventId={cardRecords === records ? filterToEventId : undefined}
           activeEventId={activeEventId}
         />
       </div>
