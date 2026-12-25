@@ -371,12 +371,12 @@ describe("the link icon marks a DIRECT Exact or Candidate edge between the entry
   });
 
   it.each([20, 21])("withholds links through timed ID %i when an unplaced provider shares it", (id) => {
-    const { origin } = eventItem(id, t + (id - 20) * 1_000);
+    const { origin, message } = eventItem(id, t + (id - 20) * 1_000);
     if (origin.kind !== "event") throw new Error("Expected event fixture");
     const preview = (provider: string) => ready({
       counts: countsFor([exactTo(21), exactTo(22)], {
         unplacedList: {
-          items: [{ origin: { ...origin, provider }, reason: "missingTimestamp", message: null }],
+          items: [{ origin: { ...origin, provider }, reason: "missingTimestamp", message }],
           total: 1,
         },
       }),
