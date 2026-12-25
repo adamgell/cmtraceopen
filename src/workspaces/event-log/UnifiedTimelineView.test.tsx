@@ -1,5 +1,5 @@
 import { tokens } from "@fluentui/react-components";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -21,8 +21,9 @@ import {
   timelinePageCacheSegment,
   timelinePageCacheItem,
   timelineRetentionWindowForRange,
-  UnifiedTimelineView,
-} from "./UnifiedTimelineView";
+  useUnifiedTimelinePaging,
+} from "./useUnifiedTimelinePaging";
+import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import source from "./UnifiedTimelineView.tsx?raw";
 import {
   UNIFIED_TIMELINE_STRIP_HEIGHT_PX,
@@ -154,6 +155,35 @@ function timelinePage(
     coverageGapSources: { sources: [], totalSources: 0 },
   };
 }
+
+it("pages a visible gap, retries it and retains both rows without a timeline view", async () => {
+  const props = timelineSessionProps(timeline, 2);
+  const next = timelinePage(props.status, 1);
+  props.loadPage.mockRejectedValue(new Error("persistent paging failure"));
+  const { result, rerender } = renderHook(
+    (lastVirtualIndex: number) => useUnifiedTimelinePaging({ ...props, firstVirtualIndex: 0, lastVirtualIndex }),
+    { initialProps: 0 },
+  );
+  expect(result.current.itemAt(0)).toBe(timeline.items[0]);
+  expect(props.loadPage).not.toHaveBeenCalled();
+
+  rerender(1);
+  await waitFor(() => expect(result.current.failedPage).toEqual({ offset: 1, message: "persistent paging failure" }));
+  expect(props.loadPage).toHaveBeenCalledTimes(3);
+  expect(props.loadPage).toHaveBeenLastCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
+  expect(result.current.itemAt(0)).toBe(timeline.items[0]);
+  expect(result.current.itemAt(1)).toBeUndefined();
+
+  props.loadPage.mockResolvedValueOnce(next);
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.itemAt(1)).toBe(next.items[0]));
+  expect(result.current.failedPage).toBeNull();
+  rerender(0);
+  rerender(1);
+  expect(result.current.itemAt(0)).toBe(timeline.items[0]);
+  expect(result.current.itemAt(1)).toBe(next.items[0]);
+  expect(props.loadPage).toHaveBeenCalledTimes(4);
+});
 
 describe("UnifiedTimelineView", () => {
   beforeEach(() => {

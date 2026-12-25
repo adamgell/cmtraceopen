@@ -175,7 +175,7 @@ export function EvtxDetailPane({
   );
   const sameId = useMemo(
     () =>
-      record && isWindowsEvent(record) && visibleRecords.length > 0
+      record && isWindowsEvent(record) && !record.eventIdMissing && visibleRecords.length > 0
         ? buildSameIdSeries(visibleRecords, record)
         : null,
     [record, visibleRecords],

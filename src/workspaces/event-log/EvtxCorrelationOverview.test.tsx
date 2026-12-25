@@ -319,6 +319,45 @@ describe("what it draws", () => {
   });
 });
 
+describe("the right edge of a 24-hour overview", () => {
+  // Each instant gets five seconds of padding on either side.
+  const day = [chain("A", "exact", 5, 5), chain("Z", "exact", 86_395, 86_395)];
+
+  it("pans a 10 s window to the end when dragging the centre of its 12 px band past the strip", () => {
+    const { box } = mount({ chains: day, window: win(0, 10) });
+    const body = box.querySelector<HTMLElement>("[data-part='body']")!;
+    expect(body.style.minWidth).toBe("12px");
+    down(body, LEFT + 6);
+    move(box, LEFT + WIDTH + 12);
+    expect(lastWindow()).toEqual(win(86_390, 86_400));
+  });
+
+  it.each(["Z", "A"])("keeps the final instant's full 3 px bar inside the strip and above the end stroke with %s selected", (selectedId) => {
+    const { box } = mount({ chains: day, selectedId, window: win(86_390, 86_400) });
+    const bar = box.querySelector<HTMLElement>("[data-bar='Z']")!;
+    const left = (86_395 / 86_400) * 100;
+    expect(parseFloat(bar.style.left)).toBeCloseTo(left, 4);
+    expect(bar.style.minWidth).toBe("3px");
+    const expected = document.createElement("div").style;
+    expected.marginLeft = `min(0px, calc(${100 - left}% - 3px))`;
+    expect(expected.marginLeft).not.toBe("");
+    expect(bar.style.marginLeft).toBe(expected.marginLeft);
+    expect(bar.dataset.selected).toBe(String(selectedId === "Z"));
+    expect(layer("wash")[0]!.style.minWidth).toBe("12px");
+    const edges = layer("edge");
+    expect(edges.map((edge) => edge.dataset.evtxEdge)).toEqual(["start", "end"]);
+    for (const edge of edges) {
+      const target = getComputedStyle(edge.parentElement!);
+      expect(target.width).toBe("12px");
+      expect(target.pointerEvents).toBe("auto");
+    }
+    expect(getComputedStyle(bar).pointerEvents).toBe("none");
+    // The end stroke occupies the last 2 px and follows the bar in document order.
+    const level = (node: HTMLElement) => Number(getComputedStyle(node).zIndex) || 0;
+    expect(level(bar)).toBeGreaterThan(level(edges[1]!));
+  });
+});
+
 describe("the slider", () => {
   it("is one named slider whose value text is the band's two ends and width", () => {
     const window = win(0, 300);

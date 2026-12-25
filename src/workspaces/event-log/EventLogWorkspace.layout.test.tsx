@@ -37,6 +37,9 @@ vi.mock("./EventDiagnosisPanel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./EventDiagnosisPanel")>()),
   EventDiagnosisPanel: () => <section aria-label="Operational diagnosis" />,
 }));
+vi.mock("./EvtxSwimlaneView", () => ({
+  EvtxSwimlaneView: () => <div data-testid="timeline-swimlanes" />,
+}));
 vi.mock("./UnifiedTimelineView", () => ({
   UnifiedTimelineView: () => <div data-testid="unified-timeline" />,
 }));
@@ -682,13 +685,13 @@ describe("EventLogWorkspace three-column shell", () => {
     }
   });
 
-  it("shows a placeholder for Timeline behind the same tablist", () => {
+  it("loads the Timeline swimlanes behind the same tablist", async () => {
     render(<EventLogWorkspace />);
     fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
     expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Timeline" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText("Timeline view")).toBeVisible();
-    expect(screen.getAllByText(/Not implemented in this phase/).length).toBeGreaterThan(0);
+    const panel = screen.getByRole("tabpanel", { name: "Timeline" });
+    expect(await within(panel).findByTestId("timeline-swimlanes")).toBeVisible();
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 

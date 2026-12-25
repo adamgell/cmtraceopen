@@ -3,8 +3,8 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvalidCommandResponseError } from "../../lib/commands";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
-import { linkCountsByRecord, recordLinkStatus } from "./evtx-correlation-origin-index";
-import { eventItem, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
+import { linkCountsByRecord, recordLinkStatus, scopeForChain } from "./evtx-correlation-origin-index";
+import { eventItem, fixtureEdges, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
 import { buildEvidenceIndex } from "./evtx-insights-data";
 import { useEvtxCorrelation } from "./useEvtxCorrelation";
 
@@ -180,6 +180,66 @@ describe("paged correlation gap sources", () => {
 });
 
 describe("structural correlation coverage", () => {
+  it.each([
+    [false, 2, 2], [true, 2, 2], [false, 1, 2], [true, 1, 2], [false, 1, 1],
+  ] as const)("keeps record links unknown before all origins are read (needItems=%s, page=%i, status=%i)", async (needItems, totalUnplaced, statusTotal) => {
+    const items = [eventItem(1, T0 + 1_000)];
+    if (statusTotal === 1) {
+      const twin = eventItem(2, T0 + 2_000);
+      if (twin.origin.kind !== "event") throw new Error("expected event");
+      items.push({ ...twin, origin: { ...twin.origin, provider: "Other" } });
+    }
+    const { props } = session(items.length, 0, {
+      items,
+      totalEdges: 1,
+      edgesPreview: fixtureEdges("exactPair"),
+      totalUnplaced,
+      unplacedPreview: [{ origin: eventItem(2, T0).origin, message: "", reason: "missingTimestamp" }],
+      coverageGapSources: { sources: [], totalSources: 0 },
+    });
+    const status = { ...props.status, totalEdges: 1, totalUnplaced: statusTotal };
+    const { result } = renderHook(() => useEvtxCorrelation({ ...props, status, needItems }));
+    await waitFor(() => expect(result.current.stage).toBe(needItems ? "ready" : "edgesOnly"));
+    const { edges, scan, origins, linkPartners, gaps } = result.current;
+    expect(edges.complete).toBe(true);
+    expect(scan.state).toBe(needItems ? "complete" : "idle");
+    const omitted = { ...recordFor(needItems ? 1 : 2), id: 3, provider: "Other" };
+    const records = [recordFor(1), recordFor(2), omitted];
+    const index = linkCountsByRecord(linkPartners, origins, buildEvidenceIndex(records), {
+      records, edgeInputComplete: edges.complete, scanComplete: scan.state === "complete", gaps,
+    });
+    expect(records.map((record) => recordLinkStatus(index, record).kind)).toEqual(["unknown", "unknown", "unknown"]);
+    expect(linkPartners.get(rid(1))).toBe(1);
+    if (needItems) expect(result.current.itemsById.has(rid(1))).toBe(true);
+    const scope = scopeForChain(
+      { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] }, origins, buildEvidenceIndex(records),
+      { edgeInputComplete: edges.complete },
+    );
+    expect(scope.records).toEqual([]);
+    expect(scope.counts).toMatchObject({ unresolved: 2 });
+  });
+
+  it("keeps absence unknown without edges when an unplaced origin is omitted", async () => {
+    const { props, records } = session(1, 0, {
+      totalUnplaced: 1, coverageGapSources: { sources: [], totalSources: 0 },
+    });
+    const status = { ...props.status, totalUnplaced: 1 };
+    expect(await linkStatuses({ props: { ...props, status }, records })).toEqual(["unknown"]);
+  });
+
+  it("marks both providers sharing a placed gap ID and leaves a quiet record clear", async () => {
+    const first = eventItem(1, T0);
+    if (first.origin.kind !== "event") throw new Error("expected event");
+    const second = { ...first, origin: { ...first.origin, provider: "Other" } };
+    const { props } = session(3, 1, {
+      items: [first, second, eventItem(3, T0 + 3_000)],
+      coverageGapsPreview: [{ source: rid(1), reason: "gap" }],
+      coverageGapSources: { sources: [{ source: rid(1) }], totalSources: 1 },
+    });
+    const record = recordFor(1);
+    const records = [record, { ...record, id: 2, provider: "Other" }, recordFor(3)];
+    expect(await linkStatuses({ props, records })).toEqual(["unknown", "unknown", "none"]);
+  });
   it("marks only the 257 members of an oversized exact ActivityId group unknown", async () => {
     const sources = Array.from({ length: 257 }, (_, i) => ({ source: rid(i + 1) }));
     const statuses = await linkStatuses(session(258, sources.length, {

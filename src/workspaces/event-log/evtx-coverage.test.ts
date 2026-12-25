@@ -578,12 +578,17 @@ describe("typed tail coverage", () => {
     }
   });
 
-  it("keeps a successful polling fallback out of diagnosis gaps", () => {
-    expect(mergeDiagnosisCoverageGaps([], [], [], [{
-      kind: "tailPollingFallback",
+  it("keeps a successful polling fallback and its mirrored line out of diagnosis gaps", () => {
+    const polling = {
+      kind: "tailPollingFallback" as const,
       source: "Application",
       reason: "using polling after subscription was unsupported",
-    }])).toEqual([]);
+    };
+    expect(mergeDiagnosisCoverageGaps([], [], [], [polling])).toEqual([]);
+    const mirror = `  ${formatCoverageGap(polling)}  `;
+    expect(mergeDiagnosisCoverageGaps([], [], [mirror], [polling])).toEqual([]);
+    expect(mergeDiagnosisCoverageGaps([], [], [mirror, "System: read failed"], [polling]))
+      .toEqual(mergeDiagnosisCoverageGaps([], [], ["System: read failed"], []));
   });
 
   it("keeps typed refusals and prioritizes omission totals in bounded diagnosis", () => {

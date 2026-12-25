@@ -186,6 +186,9 @@ pub struct EvtxRecord {
     /// Absolute milliseconds when known. A real Unix epoch timestamp is Some(0).
     pub timestamp_epoch: Option<i64>,
     pub provider: String,
+    /// True when a Windows event lacked both a manifest provider name and a classic source name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_missing: bool,
     /// The log the record was read from: the channel that was queried, or for an `.evtx` file the
     /// event's own channel. A collector log such as ForwardedEvents holds events from other logs,
     /// so for those this is the collector, and `event_channel` names where the event came from.
@@ -194,6 +197,9 @@ pub struct EvtxRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_channel: Option<String>,
     pub event_id: u32,
+    /// System/EventID was absent or could not be parsed. Zero itself is valid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_id_missing: bool,
     pub level: EvtxLevel,
     pub computer: String,
     /// True when the parser supplied the display placeholder for an absent System/Computer.
