@@ -494,6 +494,26 @@ describe("EvtxDetailPane rail extras", () => {
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
   });
 
+  it("navigates grouped events even if the same group is collapsed in Table", () => {
+    const rows = [rec(1, { provider: "Q" }), rec(3, { provider: "Q" })];
+    useEvtxStore.setState({
+      records: rows,
+      selectedRecordId: 1,
+      groupBy: ["provider"],
+      collapsedGroups: new Set(["/provider=Q"]),
+    });
+    useEvtxLayoutStore.getState().setActiveView("grouped");
+    render(<EvtxDetailPane visibleRecords={rows} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Next event" }));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(3);
+    fireEvent.click(screen.getByRole("button", { name: "Previous event" }));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+
+    act(() => useEvtxLayoutStore.getState().setActiveView("table"));
+    expect(screen.getByRole("button", { name: "Next event" })).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("walks the rendered rows: grouped, with the records of a collapsed group skipped", () => {
     // Providers by time: P0 (0), Q (1), P0 (2), Q (3). Grouped by provider: P0 [0, 2], Q [1, 3].
     const mixed = [

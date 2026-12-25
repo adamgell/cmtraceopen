@@ -316,12 +316,37 @@ describe("EventLogWorkspace three-column shell", () => {
     }
   });
 
+  it.each(["click", "Enter", " "])("opens Details on grouped event activation with %j, including reactivation", (key) => {
+    onTestFinished(stubGroupedViewport(400));
+    const hidden = { panels: { channels: true, insights: false, dock: false }, railTab: "insights" as const };
+    useEvtxLayoutStore.setState(hidden);
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
+
+    const activate = () => {
+      expect(region("rail")).not.toBeVisible();
+      const row = requireElement(
+        document.querySelector<HTMLElement>('[data-evtx-grouped-row="item"]'),
+        "the expanded event row",
+      );
+      if (key === "click") fireEvent.click(row);
+      else fireEvent.keyDown(row, { key });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+      expect(region("rail")).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Event 42" })).toHaveAttribute("aria-selected", "true");
+    };
+    activate();
+    act(() => useEvtxLayoutStore.setState(hidden));
+    activate();
+  });
+
   it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", () => {
     // jsdom does no layout; the virtualized list needs a viewport height to render rows.
     onTestFinished(stubGroupedViewport(400));
     render(<EventLogWorkspace />);
     fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
-    const panel = screen.getByRole("tabpanel");
+    const panel = screen.getByRole("tabpanel", { name: "Grouped" });
     const grouped = within(panel).getByRole("grid", { name: /^Grouped events, 1 group by Event ID$/ });
     expect(grouped).toBeVisible();
     expect(screen.getByTestId("records-table")).not.toBeVisible();

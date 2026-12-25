@@ -53,6 +53,7 @@ import {
   type TrendBin,
 } from "./evtx-group-summaries";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { groupedLoadReads, useEvtxStore } from "./evtx-store";
 import { formatEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
@@ -1005,7 +1006,6 @@ export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds }: EvtxGrou
   );
   const showLoadedEventId = useEvtxStore((s) => s.showLoadedEventId);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
-  const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
   const setActiveView = useEvtxLayoutStore((s) => s.setActiveView);
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const metrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
@@ -1098,7 +1098,7 @@ export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds }: EvtxGrou
       onShowAll={showAll}
       linkedRecordIds={settled.records === records ? linkedRecordIds : undefined}
       selectedRecordId={selectedRecordId}
-      onSelectRecord={setSelectedRecordId}
+      onSelectRecord={selectRecordAndShowDetails}
     />
   );
 }
