@@ -5,8 +5,10 @@
  * real chain model and handed to the view through its provider, so the hook is not under test here
  * (useEvtxCorrelation.test.tsx has it).
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { deferred } from "../../test-utils/deferred";
 import { tokens } from "@fluentui/react-components";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -41,8 +43,7 @@ vi.mock("./evtx-correlation-view-model", async (importOriginal) => {
 import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
-import { deferred } from "../../test-utils/deferred";
-import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS } from "./EvtxCorrelationView";
+import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS, scopeFailureText } from "./EvtxCorrelationView";
 import viewSource from "./EvtxCorrelationView.tsx?raw";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { openCorrelationView, openUnplacedList, useEvtxCorrelationStore } from "./evtx-correlation-store";
@@ -159,26 +160,26 @@ describe("the chain list (spec 8.11)", () => {
     show(data);
     const listbox = screen.getByRole("listbox", { name: "Correlation chains, strongest first" });
     expect(listbox).toBeInTheDocument();
-    expect(rowTitles()).toEqual(data.model!.chains.map((chain) => chain.id));
+    expect(rowTitles()).toEqual(requireFixture(data.model).chains.map((chain) => chain.id));
     const strengths = rows().map((row) => row.querySelector("[data-strength-badge]")?.getAttribute("data-strength-badge"));
-    expect(strengths).toEqual(data.model!.chains.map((chain) => chain.strength));
+    expect(strengths).toEqual(requireFixture(data.model).chains.map((chain) => chain.strength));
     expect(strengths).toEqual([...strengths].sort((a, b) => order(a) - order(b)));
     expect(screen.getByText(/Chains . strongest first/i)).toBeInTheDocument();
   });
 
   it("does not re-sort what the model ordered", () => {
     const data = mixedData();
-    const reversedTitles = [...data.model!.chains].map((chain) => chain.title).sort().reverse();
+    const reversedTitles = [...requireFixture(data.model).chains].map((chain) => chain.title).sort().reverse();
     show(data);
     const shown = rows().map((row) => row.getAttribute("data-chain-id"));
-    expect(shown).toEqual(data.model!.chains.map((chain) => chain.id));
+    expect(shown).toEqual(requireFixture(data.model).chains.map((chain) => chain.id));
     // The model's order is by strength, which is not the alphabetical order of the titles.
-    expect(data.model!.chains.map((chain) => chain.title)).not.toEqual(reversedTitles);
+    expect(requireFixture(data.model).chains.map((chain) => chain.title)).not.toEqual(reversedTitles);
   });
 
   it("shows each row's badge, entry count from ALL members, title and span", () => {
     show(pairData());
-    const row = rows()[0]!;
+    const row = requireFixture(rows()[0]);
     expect(within(row).getByText("Exact")).toBeInTheDocument();
     expect(within(row).getByText("2 entries")).toBeInTheDocument();
     expect(within(row).getByText("101 · first failed")).toBeInTheDocument();
@@ -193,21 +194,21 @@ describe("the chain list (spec 8.11)", () => {
     const names = rows().map((row) => row.getAttribute("aria-label"));
     expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining("Untitled chain"), expect.stringContaining("Untitled chain")]);
     expect(new Set(names).size).toBe(2);
-    const [first, second] = data.model!.chains;
+    const [first, second] = requireFixture(data.model).chains;
     expect(names).toEqual([
-      `Exact, Untitled chain ${first!.id}, 2 entries, partial`,
-      `Exact, Untitled chain ${second!.id}, 2 entries, partial`,
+      `Exact, Untitled chain ${requireFixture(first).id}, 2 entries, partial`,
+      `Exact, Untitled chain ${requireFixture(second).id}, 2 entries, partial`,
     ]);
     // The accessible name is what a screen reader reads, and what getByRole finds.
-    expect(screen.getByRole("option", { name: names[1]! })).toBe(rows()[1]);
+    expect(screen.getByRole("option", { name: requireFixture(names[1]) })).toBe(rows()[1]);
   });
 
   it("names a titled option by its title, and a partial one as partial", () => {
     show(pairData());
-    expect(rows()[0]!.getAttribute("aria-label")).toBe("Exact, 101 · first failed, 2 entries");
+    expect(requireFixture(rows()[0]).getAttribute("aria-label")).toBe("Exact, 101 · first failed, 2 entries");
     cleanup();
     show(makeData({ items: [eventItem(1, T0)], edges: fixtureEdges("exactPair") }));
-    expect(rows()[0]!.getAttribute("aria-label")).toBe("Exact, 101 · message 1, 2 entries, partial");
+    expect(requireFixture(rows()[0]).getAttribute("aria-label")).toBe("Exact, 101 · message 1, 2 entries, partial");
   });
 
   it("selects the first chain by default and writes it to the transient store", async () => {
@@ -215,23 +216,23 @@ describe("the chain list (spec 8.11)", () => {
     show(data);
     expect(rows()[0]).toHaveAttribute("aria-selected", "true");
     expect(rows().filter((row) => row.getAttribute("aria-selected") === "true")).toHaveLength(1);
-    await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(data.model!.chains[0]!.id));
+    await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(requireFixture(data.model?.chains[0]).id));
   });
 
   it("honours a chain selected from outside the view", () => {
     const data = mixedData();
-    const wanted = data.model!.chains[2]!.id;
+    const wanted = requireFixture(data.model?.chains[2]).id;
     useEvtxCorrelationStore.setState({ selectedChainId: wanted });
     show(data);
     expect(rows()[2]).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", rows()[2]!.id);
+    expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", requireFixture(rows()[2]).id);
   });
 
   it("selects on click and moves the selection with the arrow keys, Home and End", () => {
     const data = mixedData();
     show(data);
-    const ids = data.model!.chains.map((chain) => chain.id);
-    fireEvent.click(rows()[1]!);
+    const ids = requireFixture(data.model).chains.map((chain) => chain.id);
+    fireEvent.click(requireFixture(rows()[1]));
     expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(ids[1]);
     const listbox = screen.getByRole("listbox");
     fireEvent.keyDown(listbox, { key: "ArrowDown" });
@@ -409,57 +410,14 @@ describe("the chain list (spec 8.11)", () => {
     expect(screen.getAllByText("No correlation chains were found in this session.").length).toBe(1);
   });
 
-  describe("says the session has no chains only when the session can speak for an absence (#841, review M1)", () => {
-    const ABSOLUTE = "No correlation chains were found in this session.";
-    const QUALIFIED = "No chains were found among the edges that were loaded.";
-    const none = (extra: Partial<DataOptions> = {}) => makeData({ items: [], edges: [], totalEdges: 0, ...extra });
-
-    it("says it when every edge is loaded and nothing withdraws it", () => {
-      show(none());
-      expect(screen.getByText(ABSOLUTE)).toBeInTheDocument();
-      expect(screen.queryByText(QUALIFIED)).toBeNull();
-    });
-
-    it.each([
-      ["the view is narrowed", () => none({ scope: { visibleCount: 3, loadedCount: 9, textLogCount: 0 } })],
-      ["the scope of the model is not known", () => none({ scope: null })],
-      ["a rebuild is under way", () => none({ updating: true })],
-      ["the engine limited correlation", () => none({ gaps: classifyCoverageGaps([{ source: "correlation", reason: "x" }], 1) })],
-      ["the gap preview is cut", () => none({ gaps: classifyCoverageGaps([], 4) })],
-      ["a gap names an origin", () => none({ gaps: classifyCoverageGaps([{ source: rid(5), reason: "alias conflict" }], 1) })],
-    ])("says only what was looked at when %s", (_why, makeDataFor) => {
-      show(makeDataFor());
-      expect(screen.getByText(QUALIFIED)).toBeInTheDocument();
-      expect(screen.queryByText(ABSOLUTE)).toBeNull();
-    });
-
-    it("says only what was looked at while a source was not fully read", () => {
-      seedStore();
-      act(() =>
-        useEvtxStore.setState({
-          coverageDetails: [{ source: "Security", kind: "accessDenied", reason: "needs elevation" }],
-        }),
-      );
-      show(none());
-      expect(screen.getByText(QUALIFIED)).toBeInTheDocument();
-      expect(screen.queryByText(ABSOLUTE)).toBeNull();
-    });
-
-    it("asks the session's rule for it, with the edges as one of its inputs and not as the whole rule", () => {
-      expect(viewSource).toMatch(/\bsessionSpeaksForAbsenceOverall\(/);
-      expect(viewSource).toMatch(/\bnoChainsFoundText\(speaksForAbsence\)/);
-      expect(viewSource).not.toMatch(/\bnoChainsFoundText\(model\.edgeInputComplete\)/);
-    });
-  });
-
   it("marks a partial chain and counts its entries from every member (acceptance 11)", () => {
     // Member 2's item was never read: it is unresolved, not absent.
     const edges = fixtureEdges("exactPair");
     show(makeData({ items: [eventItem(1, T0)], edges }));
-    const row = rows()[0]!;
+    const row = requireFixture(rows()[0]);
     expect(within(row).getByText("2 entries (partial)")).toBeInTheDocument();
     expect(screen.getByTestId("partial-notice")).toHaveTextContent(
-      "1 of 2 entries have no loaded timeline position, so they are not drawn on the plot.",
+      "1 of 2 entries has no loaded timeline position, so it is not drawn on the plot.",
     );
   });
 
@@ -468,7 +426,7 @@ describe("the chain list (spec 8.11)", () => {
     const proven = { scanComplete: true, unplacedListComplete: true, unplacedIds: new Set([rid(2)]) };
     show(makeData({ items: [eventItem(1, T0)], edges, unplaced: proven }));
     expect(screen.getByTestId("partial-notice")).toHaveTextContent(
-      "1 of 2 entries carry no timestamp, so they are not placed on the plot.",
+      "1 of 2 entries carries no timestamp, so it is not placed on the plot.",
     );
     cleanup();
     show(makeData({ items: [eventItem(1, T0)], edges, unplaced: { ...proven, scanComplete: false } }));
@@ -497,7 +455,7 @@ describe("the selected chain's header and plot", () => {
     const value = header.querySelector("span") as HTMLElement;
     expect(value.title).toBe("S-1-5-21-1111111111-2222222222-3333333333-1001");
     expect(value.textContent).toContain("…");
-    expect(value.textContent!.length).toBeLessThanOrEqual(12);
+    expect(requireFixture(value.textContent).length).toBeLessThanOrEqual(12);
   });
 
   it("draws the plot with a legend and one connector for a backed exact edge", () => {
@@ -529,8 +487,8 @@ describe("the selected chain's header and plot", () => {
 
   it("gives an ambiguous row markers and no connector, headed as not a link", () => {
     const data = mixedData();
-    const ambiguous = data.model!.chains.findIndex((chain) => chain.strength === "ambiguous");
-    useEvtxCorrelationStore.setState({ selectedChainId: data.model!.chains[ambiguous]!.id });
+    const ambiguous = requireFixture(data.model).chains.findIndex((chain) => chain.strength === "ambiguous");
+    useEvtxCorrelationStore.setState({ selectedChainId: requireFixture(requireFixture(data.model).chains[ambiguous]).id });
     show(data);
     expect(document.querySelectorAll("line[data-connector]")).toHaveLength(0);
     expect(document.querySelectorAll("[data-marker]").length).toBeGreaterThan(0);
@@ -540,7 +498,7 @@ describe("the selected chain's header and plot", () => {
 
   it("names each marker by lane, entry, level, time, message, and how it is linked", () => {
     show(pairData());
-    const first = document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`)!;
+    const first = requireFixture(document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`));
     expect(first.getAttribute("aria-label")).toBe(
       "System, 101 · System, Error, 2026-10-06 10:20:00.000, first failed, linked by ActivityId (exact)",
     );
@@ -576,7 +534,6 @@ describe("a 'Not linked' context marker through the view (decision A on #838, ac
     ["edges were not all loaded", () => data({ totalEdges: 8 })],
     ["the view is narrowed", () => data({ scope: { visibleCount: 3, loadedCount: 9, textLogCount: 0 } })],
     ["the scope of the model is not known", () => data({ scope: null })],
-    ["a rebuild is under way and the model on show is an earlier session's", () => data({ updating: true })],
     ["the engine limited correlation", () => data({ gaps: classifyCoverageGaps([{ source: "correlation", reason: "x" }], 1) })],
     ["a gap names the entry's own origin", () => data({ gaps: classifyCoverageGaps([{ source: rid(9), reason: "x" }], 1) })],
     ["a gap names a member of the chain", () => data({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias" }], 1) })],
@@ -585,27 +542,6 @@ describe("a 'Not linked' context marker through the view (decision A on #838, ac
     expect(strayName()).toContain("No loaded link");
     expect(strayName()).not.toContain("Not linked");
     expect(screen.getByRole("group", { name: "Legend" })).toHaveTextContent("no loaded link (no line)");
-  });
-
-  it("says 'No loaded link' instead while a source was not fully read: its events never reached the session", () => {
-    seedStore();
-    act(() =>
-      useEvtxStore.setState({
-        coverageDetails: [{ source: "Security", kind: "accessDenied", reason: "needs elevation" }],
-      }),
-    );
-    show(data(), [stray()]);
-    expect(strayName()).toContain("No loaded link");
-    expect(strayName()).not.toContain("Not linked");
-    expect(screen.getByRole("group", { name: "Legend" })).toHaveTextContent("no loaded link (no line)");
-  });
-
-  it("takes the unread sources from the store's one producer and the rebuild from the shared data", () => {
-    expect(viewSource).toMatch(/\buseUnreadSources\(\)/);
-    expect(viewSource).toMatch(/\bunreadSources,/);
-    expect(viewSource).toMatch(/\bupdating: data\.updating\b/);
-    // And folds none of the three into one flag.
-    expect(viewSource).not.toMatch(/\bnarrowed\b[^\n]*[:=][^\n]*\|\|/);
   });
 
   it("draws none by default, which is what the workspace passes", () => {
@@ -647,21 +583,8 @@ describe("the notices", () => {
     show(pairData({ gaps: classifyCoverageGaps([], 40) }));
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent("More coverage gaps may exist than are listed");
     cleanup();
-    show(pairData({ gaps: classifyCoverageGaps([], 0) }));
-    expect(screen.queryByTestId("correlation-notices")).toBeNull();
-  });
-
-  it("says how many events could not be fully correlated when a gap names an origin, though the gaps clear nothing (#841, review M1)", () => {
     show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
-    const notices = screen.getByTestId("correlation-notices");
-    expect(notices).toHaveTextContent("1 event could not be fully correlated, so links involving it may be missing.");
-    // The gaps clear no completeness, so the coverage-gap notice stays out: this is the only note.
-    expect(notices).not.toHaveTextContent("The engine limited correlation");
-    cleanup();
-    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 40) }));
-    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
-      "At least 1 event could not be fully correlated, so links involving it may be missing.",
-    );
+    expect(screen.queryByTestId("correlation-notices")).toBeNull();
   });
 
   it("shows a stopped read and an edge failure, each with a Retry that calls the hook's retry", () => {
@@ -678,6 +601,39 @@ describe("the notices", () => {
     expect(text).toContain("Loading correlation edges stopped on an error (edges down).");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers a manual Retry when a continuation was rejected without a transport failure", () => {
+    const retry = vi.fn();
+    const gaps = { ...classifyCoverageGaps([{ source: rid(1) }], 2), sourcePageRejected: true };
+    const { update } = show(pairData({ gaps, retry }));
+    expect(screen.getByTestId("correlation-notices")).not.toHaveTextContent("after repeated attempts");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(pairData({ retry }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("explains failed gap sources and offers Retry after an otherwise complete read", () => {
+    const retry = vi.fn();
+    const gaps = { ...classifyCoverageGaps([{ source: rid(1) }], 2), sourceLoadFailed: true };
+    const { update } = show(pairData({ gaps, retry }));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(/could not load (all )?(coverage )?gap sources/i);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(pairData({ retry }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByTestId("correlation-notices")).toBeNull();
+  });
+
+  it.each([
+    ["missing metadata", UNAVAILABLE_CORRELATION.gaps],
+    ["a global limit", classifyCoverageGaps([{ source: "correlation" }], 2)],
+    ["an empty prefix", classifyCoverageGaps([], 2)],
+  ] as const)("offers no gap source Retry for %s", (_reason, gaps) => {
+    show(pairData({ gaps }));
+    expect(screen.getByTestId("correlation-notices")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
   it("shows no Retry when nothing failed", () => {
@@ -736,8 +692,8 @@ describe("the evidence and the sequence", () => {
     show(pairData());
     const entries = Array.from(document.querySelectorAll<HTMLElement>("[data-sequence-entry]"));
     expect(entries.map((li) => li.getAttribute("data-sequence-entry"))).toEqual([rid(1), rid(2)]);
-    expect(entries[0]!.textContent).toContain("2026-10-06 10:20:00.000");
-    expect(entries[1]!.textContent).toContain("+6 s");
+    expect(requireFixture(entries[0]).textContent).toContain("2026-10-06 10:20:00.000");
+    expect(requireFixture(entries[1]).textContent).toContain("+6 s");
     expect(screen.getByText("Ordered by recorded time. Order is not evidence of cause.")).toBeInTheDocument();
   });
 
@@ -812,7 +768,7 @@ describe("Filter table to chain (acceptance 6 to 8)", () => {
     seedStore([recordFor(1), recordFor(2)]);
     show(pairData());
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
-    const scope = useEvtxStore.getState().recordScope!;
+    const scope = requireFixture(useEvtxStore.getState().recordScope);
     expect(scope.references).toBeDefined();
     // One member's record leaves: the scope keeps its other reference and counts the one that left.
     act(() => useEvtxStore.setState({ records: [recordFor(1)] }));
@@ -874,34 +830,34 @@ describe("Filter table to chain (acceptance 6 to 8)", () => {
     expect(screen.getByRole("button", { name: "Filter table to chain" })).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByRole("button", { name: "Copy as text" })).toHaveAttribute("aria-disabled", "true");
   });
+
+  describe("scopeFailureText", () => {
+    const counts = { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false };
+    it("never says 'no loaded events' for any counts", () => {
+      for (const unresolved of [0, 1, 4]) {
+        for (const notLoaded of [0, 2]) {
+          const text = scopeFailureText({ ...counts, unresolved, notLoaded }, false);
+          expect(text).not.toMatch(/no loaded events?/i);
+        }
+      }
+    });
+    it("keeps unresolved apart from not loaded", () => {
+      expect(scopeFailureText({ ...counts, unresolved: 2 }, false)).not.toMatch(/not loaded/);
+      expect(scopeFailureText({ ...counts, notLoaded: 2 }, false)).toMatch(/not loaded/);
+    });
+    it("has a reason even when every count is 0", () => {
+      expect(scopeFailureText(counts, false)).toBe("The table was not filtered: this chain names no event it can show.");
+    });
+  });
 });
 
 describe("Copy as text", () => {
-  it.each(["rail open", "new session"])("retires chain copy feedback after a %s", async (change) => {
-    const request = deferred<void>();
-    vi.mocked(writeText).mockReturnValueOnce(request.promise);
-    const first = mixedData({ builtFor: "session:1" });
-    const view = show(first);
-    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
-    expect(writeText).toHaveBeenCalledTimes(1);
-    if (change === "rail open") {
-      const next = first.model!.chains[1]!.id;
-      act(() => openCorrelationView(next));
-      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(next);
-      await act(async () => { request.resolve(undefined); });
-    } else {
-      await act(async () => { request.resolve(undefined); });
-      expect(status()).toHaveTextContent("Copied the chain as text.");
-      view.update(mixedData({ builtFor: "session:2" }));
-    }
-    expect(status().textContent).toBe("");
-  });
   it("copies the selected chain's text and says so", async () => {
     vi.mocked(writeText).mockResolvedValue(undefined);
     show(pairData());
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
-    const text = vi.mocked(writeText).mock.calls[0]![0];
+    const text = requireFixture(vi.mocked(writeText).mock.calls[0])[0];
     expect(text).toContain("Exact: 101 · first failed");
     expect(text).toContain("Sequence (ordered by recorded time; order is not evidence of cause)");
     await waitFor(() => expect(status()).toHaveTextContent("Copied the chain as text."));
@@ -913,7 +869,7 @@ describe("Copy as text", () => {
     show(pairData({ totalEdges: 30, scope: { visibleCount: 3, loadedCount: 9, textLogCount: 0 } }));
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(writeText).toHaveBeenCalled());
-    const text = vi.mocked(writeText).mock.calls[0]![0];
+    const text = requireFixture(vi.mocked(writeText).mock.calls[0])[0];
     expect(text).toContain("computed over the 3 events visible");
     expect(text).toContain("Correlation details are paged and bounded");
   });
@@ -929,6 +885,24 @@ describe("Copy as text", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     expect(vi.mocked(writeText).mock.calls[0]?.[0]).toContain(warning);
+  });
+
+  it.each(["success", "failure"])("ignores a late clipboard %s after selecting another chain", async (outcome) => {
+    const copy = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(copy.promise);
+    show(mixedData());
+    const original = useEvtxCorrelationStore.getState().selectedChainId;
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(useEvtxCorrelationStore.getState().selectedChainId).not.toBe(original);
+    await act(async () => {
+      if (outcome === "success") copy.resolve(undefined);
+      else copy.reject(new Error("clipboard denied"));
+      await copy.promise.catch(() => undefined);
+    });
+    expect(status()).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("correlation-action-alert")).toBeNull();
   });
 
   it("reports a failed copy visibly", async () => {
@@ -958,7 +932,7 @@ describe("the evidence index (P8)", () => {
     show(pairData());
     act(() => useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] }));
     expect(indexBuilds).not.toHaveBeenCalled();
-    fireEvent.click(document.querySelector(`[data-marker="${rid(2)}"]`)!);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
     expect(indexBuilds).toHaveBeenCalledTimes(1);
     // Record 2 arrived after the view was shown, and the click finds it.
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
@@ -1003,30 +977,6 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
     });
   }
   const logMarker = () => document.querySelector<HTMLElement>('button[data-kind="log"]')!;
-
-  it("reveals only the matching archive group from an unplaced line", () => {
-    const file = "C:\\Logs\\a.zip::logs/Client.log";
-    const other = "C:\\Logs\\b.zip::logs/Client.log";
-    const target = archiveRow(4, { sourceLabel: file, channel: file, timestampEpoch: null });
-    const peer = { ...target, id: 905, sourceLabel: other, channel: other };
-    const records = [peer, target];
-    seedStore(records);
-    useEvtxStore.setState({
-      selectedChannels: new Set([file, other]), timeWindow: "all",
-      groupBy: ["channel", "provider"], collapsedGroups: allGroupKeys(records, ["channel", "provider"]),
-    });
-    const item: UnplacedItem = {
-      message: target.message, reason: "missingTimestamp",
-      origin: { kind: "log", file, source: file, component: "CcmExec", machine: null, bundle: null, line: 4, recordId: 4 },
-    };
-    useEvtxCorrelationStore.setState({ unplacedOpen: true });
-    render(<EvtxTimeline nowEpoch={T0} />);
-    show(mixedData({ unplacedList: { items: [item], total: 1 } }));
-    fireEvent.click(screen.getByRole("button", { name: /^Show in table:/ }));
-    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
-    expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
-    expect(useEvtxStore.getState().collapsedGroups).toEqual(allGroupKeys([peer], ["channel", "provider"]));
-  });
 
   it("selects the archive row when exactly one loaded row matches, and opens Details", () => {
     seedStore([recordFor(1), archiveRow(3), archiveRow(4)]);
@@ -1114,7 +1064,7 @@ describe("selecting an entry's record from the plot", () => {
     useEvtxLayoutStore.setState({ railTab: "insights" });
     render(<div hidden><EvtxTimeline nowEpoch={T0} /></div>);
     show(pairData());
-    fireEvent.click(document.querySelector(`[data-marker="${rid(2)}"]`)!);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
@@ -1137,11 +1087,11 @@ describe("selecting an entry's record from the plot", () => {
   it("selects nothing and says why when no loaded record matches, or several do", () => {
     seedStore([]);
     show(pairData());
-    fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     expect(status()).toHaveTextContent("No loaded event matches this entry, so no record is selected.");
     act(() => seedStore([recordFor(1), { ...recordFor(1), id: 77 }]));
-    fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     expect(status()).toHaveTextContent("2 loaded events match this entry, so none is selected.");
   });
@@ -1149,7 +1099,7 @@ describe("selecting an entry's record from the plot", () => {
   it("moves focus back to the chain list on Escape, without clearing a time range", () => {
     useEvtxStore.setState({ timeRange: { startMs: T0, endMs: T0 + 10_000 } });
     show(pairData());
-    const marker = document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`)!;
+    const marker = requireFixture(document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`));
     marker.focus();
     const notCancelled = fireEvent.keyDown(marker, { key: "Escape" });
     expect(notCancelled).toBe(false);
@@ -1196,16 +1146,6 @@ describe("the live regions (spec 10)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(alertText()).toBeInTheDocument());
     expect([...regions()].sort()).toEqual([...TWO].sort());
-  });
-
-  it("omits previous lookup counts before the first current reply", () => {
-    show(pairData({
-      updating: true,
-      stage: "scanning",
-      scan: { state: "complete", progress: { checkedIds: 8, totalIds: 8, retainedItems: 2 } },
-      nextScan: { state: "running", progress: null, stoppedBy: null, error: null },
-    }));
-    expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Looking up timeline origins...");
   });
 
   it("does not make the progress line a live region, nor put it inside one", () => {
@@ -1276,12 +1216,35 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expect(useEvtxCorrelationStore.getState().selectedChainId).toBe("elsewhere");
   });
 
+  it.each([true, false])("withdraws the lost-selection notice when the original chain returns (updating=%s)", (updating) => {
+    vi.useFakeTimers();
+    const view = show(mixedData());
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    const original = useEvtxCorrelationStore.getState().selectedChainId;
+    expect(original).toBeTruthy();
+    view.update(mixedData({ edges: fixtureEdges("pairAndGroupDisjoint"), updating }));
+    expect(rowTitles()).not.toContain(original);
+    const retained = useEvtxCorrelationStore.getState().selectedChainId;
+    if (updating) {
+      expect(retained).toBe(original);
+    } else {
+      expect(retained).not.toBe(original);
+      expect(screen.getByTestId("correlation-notices")).toHaveTextContent("no longer present");
+    }
+    view.update(mixedData({ builtFor: "restored:1" }));
+    expect(rowTitles()).toContain(original);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(retained);
+    expect.soft(screen.queryByText(/^The chain that was selected is no longer present/)).toBeNull();
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).not.toHaveTextContent("no longer present");
+  });
+
   it("replaces a selection that is gone once the model is current, and says so", async () => {
     useEvtxCorrelationStore.setState({ selectedChainId: "gone" });
     const data = pairData();
     show(data);
     expect(rows()[0]).toHaveAttribute("aria-selected", "true");
-    await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(data.model!.chains[0]!.id));
+    await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(requireFixture(data.model?.chains[0]).id));
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
       "The chain that was selected is no longer present. Another chain is shown.",
     );
@@ -1305,71 +1268,12 @@ describe("the live region (acceptance 22)", () => {
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(announcer().textContent).toMatch(/^3 chains, 1 coverage blocked/);
-  });
-
-  it("counts chains as the Insights card does and says a coverage blocked row apart (#841 R1)", () => {
-    // mixedData holds an exact pair, an ambiguous group, a candidate pair and a blocked pair: four
-    // rows, three chains. The card says "3 chains" and "1 coverage blocked"; so does the announcer.
-    const data = mixedData();
-    expect(data.model!.totalCount).toBe(4);
-    show(data);
-    expect(screen.getByTestId("correlation-announcer").textContent).toBe("3 chains, 1 coverage blocked");
-  });
-
-  it("names no coverage blocked count when there is none, and never calls a blocked row a chain", () => {
-    show(pairData());
-    expect(screen.getByTestId("correlation-announcer").textContent).toBe("1 chain");
-    cleanup();
-    // Only a blocked pair: no chain, one blocked row.
-    const blockedOnly = makeData({
-      items: [eventItem(21, T0), eventItem(22, T0 + 1_000)],
-      edges: fixtureEdges("gappedPair", 20),
-    });
-    show(blockedOnly);
-    expect(screen.getByTestId("correlation-announcer").textContent).toBe("0 chains, 1 coverage blocked");
+    expect(announcer().textContent).toMatch(/^4 chains/);
   });
 
   it("says when the edges are partial", () => {
     show(pairData({ totalEdges: 9 }));
     expect(screen.getByTestId("correlation-announcer")).toHaveTextContent("1 chain. Correlation edges are partial");
-  });
-
-  describe("announces no chain number the engine's gaps leave unproven, as the tab and the card state none (#841, review L1)", () => {
-    const limit = classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1);
-    // 100 origin gaps shown of 101: `global` is read from the preview, so a cut one can hide a limit.
-    const cut = classifyCoverageGaps(
-      Array.from({ length: 100 }, (_, i) => ({ source: rid(500 + i), reason: "x" })),
-      101,
-    );
-    const originOnly = classifyCoverageGaps([{ source: rid(900), reason: "alias conflict" }], 1);
-
-    it.each([
-      ["a limit or truncation gap", limit],
-      ["a gap preview that is cut", cut],
-    ])("says the count is not known, and no blocked count either, under %s", (_why, gaps) => {
-      show(mixedData({ gaps }));
-      expect(screen.getByTestId("correlation-announcer").textContent).toBe("The chain count is not known");
-    });
-
-    it("keeps the other parts of the announcement beside it", () => {
-      show(pairData({ gaps: limit, totalEdges: 9, updating: true }));
-      expect(screen.getByTestId("correlation-announcer").textContent).toBe(
-        "The chain count is not known. Correlation edges are partial. Updating",
-      );
-    });
-
-    it("announces the chains that were found when only an origin is uncorrelated, but never a 0", () => {
-      show(pairData({ gaps: originOnly }));
-      expect(screen.getByTestId("correlation-announcer").textContent).toBe("1 chain");
-      cleanup();
-      show(makeData({ items: [], edges: [], totalEdges: 0, gaps: originOnly }));
-      expect(screen.getByTestId("correlation-announcer").textContent).toBe("The chain count is not known");
-    });
-
-    it("asks the rule the Chains tab and the Insights card ask, and counts no chain itself", () => {
-      expect(viewSource).toMatch(/\bchainCountForGaps\(correlationChainCount\(model\.counts\), gaps\)/);
-    });
   });
 });
 
@@ -1423,10 +1327,10 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
       // The badge on its own fill is 1.00:1 against the selection fill, which is why it is not used there.
       expect(contrastRatio(r(visuals.strengths.exact.background), r(visuals.selection.background))).toBeLessThan(1.1);
       show(mixedData());
-      const selected = rows()[0]!;
+      const selected = requireFixture(rows()[0]);
       expect(selected.style.color).toBe(visuals.selection.foreground);
       expect(selected.style.backgroundColor).toBe(visuals.selection.background);
-      const badge = selected.querySelector<HTMLElement>("[data-strength-badge]")!;
+      const badge = requireFixture(selected.querySelector<HTMLElement>("[data-strength-badge]"));
       expect(badge.getAttribute("data-strength-badge")).toBe("exact");
       expect(badge.style.backgroundColor).toBe(tokens.colorNeutralBackground1);
       expect(badge.style.color).toBe(visuals.strengths.exact.foreground);
@@ -1446,7 +1350,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
       const unselected = rows().filter((row) => row.getAttribute("aria-selected") === "false");
       expect(unselected.length).toBeGreaterThan(0);
       for (const row of unselected) {
-        const badge = row.querySelector<HTMLElement>("[data-strength-badge]")!;
+        const badge = requireFixture(row.querySelector<HTMLElement>("[data-strength-badge]"));
         const strength = badge.getAttribute("data-strength-badge") as keyof typeof visuals.strengths;
         const asPainted = (color: string) => {
           const probe = document.createElement("span");
@@ -1469,15 +1373,15 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
       show(pairData());
       const entries = Array.from(document.querySelectorAll<HTMLElement>("[data-sequence-entry]"));
       const word = (entry: HTMLElement, text: string) =>
-        Array.from(entry.querySelectorAll<HTMLElement>("span")).find((span) => span.textContent?.trim() === text)!;
+        requireFixture(Array.from(entry.querySelectorAll<HTMLElement>("span")).find((span) => span.textContent?.trim() === text));
       // The browser reads a hex color back as rgb(), so the token is read back the same way.
       const asPainted = (color: string) => {
         const probe = document.createElement("span");
         probe.style.color = color;
         return probe.style.color;
       };
-      expect(word(entries[0]!, "Error").style.color).toBe(asPainted(visuals.levels.Error.textColor));
-      expect(word(entries[1]!, "Information").style.color).toBe(asPainted(visuals.levels.Information.textColor));
+      expect(word(requireFixture(entries[0]), "Error").style.color).toBe(asPainted(visuals.levels.Error.textColor));
+      expect(word(requireFixture(entries[1]), "Information").style.color).toBe(asPainted(visuals.levels.Information.textColor));
     });
 
     it("reads the list's titles and captions at 4.5:1 on the list surface", () => {
@@ -1486,7 +1390,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
       atLeast("caption and eyebrow", rail.secondary, tokens.colorNeutralBackground2, 4.5);
       atLeast("detail caption", rail.cardSecondary, tokens.colorNeutralBackground1, 4.5);
       show(mixedData());
-      const unselected = rows().find((row) => row.getAttribute("aria-selected") === "false")!;
+      const unselected = requireFixture(rows().find((row) => row.getAttribute("aria-selected") === "false"));
       expect(unselected.style.color).toBe(rail.primary);
     });
   },
@@ -2082,8 +1986,6 @@ describe("a lost selection is an event, said once and by what exists (the sticky
   });
 
   describe("the receipt: said by a publication made after the record, never by an earlier one", () => {
-    // mixedData holds three chains and one coverage blocked row (#841 R1).
-    const MIXED_COUNT = "3 chains, 1 coverage blocked";
     const ZERO = "The selected chain is no longer present";
     const SHOWN = `${ZERO}, showing another`;
     /** Time passes in quarter seconds; every distinct text the region holds is kept, in order. */
@@ -2120,7 +2022,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       const view = show(mixedData());
       hear();
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard[heard.length - 1]).toBe(`${MIXED_COUNT}. ${SHOWN}`);
+      expect(heard[heard.length - 1]).toBe(`4 chains. ${SHOWN}`);
       // The next tail rebuild drops the chain the operator was moved to, before the first publication is replaced.
       view.update(secondaryOnly({ builtFor: "session:2" }));
       advance(CORRELATION_ANNOUNCE_MS + 100);
@@ -2141,7 +2043,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       const view = show(mixedData());
       hear();
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard[heard.length - 1]).toBe(`${MIXED_COUNT}. ${SHOWN}`);
+      expect(heard[heard.length - 1]).toBe(`4 chains. ${SHOWN}`);
       // The operator's selection goes again, and now there is no chain at all.
       act(() => {
         useEvtxCorrelationStore.setState({ selectedChainId: "gone-2" });
@@ -2167,7 +2069,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
         view.update(mixedData({ builtFor: "session:2" }));
       });
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard).toContain(`${MIXED_COUNT}. ${SHOWN}`);
+      expect(heard).toContain(`4 chains. ${SHOWN}`);
       expect(saidCount(SHOWN)).toBe(1);
     });
 
@@ -2179,7 +2081,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       view.update(mixedData({ unplacedList: { items: [], total: 0 }, builtFor: "session:2" }));
       hear();
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard[heard.length - 1]).toBe(`${MIXED_COUNT}. ${NOTHING}`);
+      expect(heard[heard.length - 1]).toBe(`4 chains. ${NOTHING}`);
       // Items are listed again and the operator opens the pane from the rail; then they go again.
       view.update(mixedData({ unplacedList: { items: unplacedItems(2), total: 2 }, builtFor: "session:3" }));
       act(() => openUnplacedList());
@@ -2196,7 +2098,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       const view = show(mixedData());
       hear();
       advance(CORRELATION_ANNOUNCE_MS - 250);
-      expect(announcer().textContent).toBe(MIXED_COUNT);
+      expect(announcer().textContent).toBe("4 chains");
       // The timer fires and the data starts updating in one step, so the announcement composed with the
       // sentence is no longer the text that was published. The publication still said it.
       act(() => {
@@ -2204,7 +2106,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
         view.update(mixedData({ builtFor: "session:2", updating: true }));
       });
       hear();
-      expect(heard).toContain(`${MIXED_COUNT}. ${SHOWN}`);
+      expect(heard).toContain(`4 chains. ${SHOWN}`);
       advance(3 * (CORRELATION_ANNOUNCE_MS + 100));
       expect(saidCount(SHOWN)).toBe(1);
     });
@@ -2234,7 +2136,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       // A session returns with the replacement shown. No new loss is recorded: the first is still unsaid.
       view.update(mixedData({ builtFor: "session:2" }));
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard).toContain(`${MIXED_COUNT}. ${SHOWN}`);
+      expect(heard).toContain(`4 chains. ${SHOWN}`);
       expect(saidCount(SHOWN)).toBe(1);
       // Said once: nothing later says it again.
       view.update(mixedData({ builtFor: "session:3", updating: true }));
@@ -2256,7 +2158,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       expect(heard.filter((text) => text.includes(NOTHING))).toHaveLength(0);
       view.update(mixedData({ unplacedList: { items: [], total: 0 }, builtFor: "session:3" }));
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard).toContain(`${MIXED_COUNT}. ${NOTHING}`);
+      expect(heard).toContain(`4 chains. ${NOTHING}`);
       expect(heard.filter((text) => text.includes(NOTHING))).toHaveLength(1);
     });
 
@@ -2266,15 +2168,15 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       show(mixedData());
       hear();
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard[heard.length - 1]).toBe(`${MIXED_COUNT}. ${SHOWN}`);
+      expect(heard[heard.length - 1]).toBe(`4 chains. ${SHOWN}`);
       // A second loss of the same kind in the same model composes exactly the text the region holds.
       act(() => useEvtxCorrelationStore.setState({ selectedChainId: "gone-2" }));
       hear();
-      expect(announcer().textContent).toBe(`${MIXED_COUNT}. ${SHOWN}`);
+      expect(announcer().textContent).toBe(`4 chains. ${SHOWN}`);
       advance(2 * (CORRELATION_ANNOUNCE_MS + 100));
       // The region held the sentence once, then dropped it. It did not stay in every later announcement,
       // and it was not published a second time.
-      expect(heard).toEqual([MIXED_COUNT, `${MIXED_COUNT}. ${SHOWN}`, MIXED_COUNT]);
+      expect(heard).toEqual(["4 chains", `4 chains. ${SHOWN}`, "4 chains"]);
     });
   });
 

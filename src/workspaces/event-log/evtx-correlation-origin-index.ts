@@ -38,7 +38,6 @@ import { bundleOfSource } from "./evtx-collector-bundle";
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
 import {
-  buildEvidenceIndex,
   engineRecordIdentity,
   engineTimelineRecordIdentity,
   recordsForOriginIdentity,
@@ -70,25 +69,18 @@ export function itemsByOriginId(
   return byId;
 }
 
-/**
- * The entries `itemsByOriginId` leaves out: each one whose origin id an earlier entry of `items`
- * already has, in the order read. A surface that counts the entries read but shows each origin once
- * uses it to say how many it left out, and where they are in time; the first of an origin is the
- * one `itemsByOriginId` keeps, by position, so an entry that is the same object twice counts once.
- */
-export function repeatedItems(items: readonly TimelineItem[]): TimelineItem[] {
-  const seen = new Set<string>();
-  const repeats: TimelineItem[] = [];
-  for (const item of items) {
-    const id = timelineOriginId(item.origin);
-    if (seen.has(id)) repeats.push(item);
-    else seen.add(id);
-  }
-  return repeats;
+/** Omitted occurrences in read order. Keep each representative exactly once, even for repeated references. */
+export function repeatedItems(
+  items: readonly TimelineItem[],
+  representatives = itemsByOriginId(items),
+): TimelineItem[] {
+  const kept = new Set(representatives.values());
+  return items.filter((item) => !kept.delete(item));
 }
 
 /** Timeline origins by the origin id the edges name them with. */
-export type OriginLookup = ReadonlyMap<string, TimelineOrigin>;
+type LookupOrigin = TimelineOrigin | EventOrigin[];
+export type OriginLookup = ReadonlyMap<string, LookupOrigin>;
 
 /**
  * Every origin the session gave us, by id: the placed items AND the unplaced ones. The engine
@@ -99,11 +91,17 @@ export type OriginLookup = ReadonlyMap<string, TimelineOrigin>;
 export function originLookup(
   items: Iterable<TimelineItem>,
   unplaced: readonly UnplacedItem[],
-): Map<string, TimelineOrigin> {
-  const byId = new Map<string, TimelineOrigin>();
-  for (const entry of unplaced) {
-    const id = timelineOriginId(entry.origin);
-    if (!byId.has(id)) byId.set(id, entry.origin);
+): Map<string, LookupOrigin> {
+  const byId = new Map<string, LookupOrigin>();
+  for (const { origin } of unplaced) {
+    const id = timelineOriginId(origin);
+    const existing = byId.get(id);
+    if (existing === undefined) byId.set(id, origin);
+    else if (origin.kind === "event") {
+      // The engine's stable ID omits provider and event ID. Keep every candidate.
+      if (Array.isArray(existing)) existing.push(origin);
+      else if (existing.kind === "event") byId.set(id, [existing, origin]);
+    }
   }
   for (const item of items) byId.set(timelineOriginId(item.origin), item.origin);
   return byId;
@@ -277,24 +275,25 @@ export function soleRecordForOrigin(
     : null;
 }
 
-/**
- * The origin ids, among `items`, that name `record`: the join read in the other direction than the
- * engine gives it. An event record is tested against an index of that one record with the origin
- * join's own matchers; an archive text row (`originKind` "log") with the strict log matcher. An id is
- * never rebuilt from the record. Several ids are several entries that cannot be told apart (an
- * identical entry read twice), and none is picked among them.
- */
-export function originsNaming(record: EvtxRecord, items: Iterable<TimelineItem | TimelineOrigin>): Set<string> {
-  const found = new Set<string>();
-  const index = record.originKind === "log" ? null : buildEvidenceIndex([record]);
-  for (const item of items) {
-    const origin = "origin" in item ? item.origin : item;
-    const matches = index === null
-      ? logOriginNamesRecord(origin, record)
-      : soleRecordForOrigin(origin, index) === record;
-    if (matches) found.add(timelineOriginId(origin));
+function resolveLookupOrigin(
+  origin: LookupOrigin,
+  index: EvidenceIndex,
+  unknownLanes?: Map<string, EventOrigin>,
+): OriginResolution {
+  if (!Array.isArray(origin) && origin.kind !== "event") return { kind: "notEvent" };
+  const candidates = Array.isArray(origin) ? origin : [origin];
+  let records: Set<EvtxRecord> | undefined;
+  for (const candidate of candidates) {
+    const resolution = resolveOriginRecords(candidate, index);
+    if (resolution.kind !== "matches") {
+      unknownLanes?.set(`${candidate.source}\u0000${candidate.channel}`, candidate);
+      continue;
+    }
+    if (candidates.length === 1) return resolution;
+    records ??= new Set<EvtxRecord>();
+    for (const record of resolution.records) records.add(record);
   }
-  return found;
+  return records ? { kind: "matches", records: [...records] } : { kind: "noUsableIdentity" };
 }
 
 export interface ChainScope {
@@ -345,7 +344,7 @@ export function scopeForChain(
       unresolved += 1;
       continue;
     }
-    const resolution = resolveOriginRecords(origin, index);
+    const resolution = resolveLookupOrigin(origin, index);
     if (resolution.kind === "notEvent") continue;
     if (resolution.kind === "noUsableIdentity") {
       noUsableIdentity += 1;
@@ -473,13 +472,8 @@ export function linkCountsByRecord(
       unmatchedOrigins += 1;
       continue;
     }
-    // A text-log origin is not a record: it changes nothing about any record.
-    if (origin.kind !== "event") continue;
-    const resolution = resolveOriginRecords(origin, index);
-    if (resolution.kind !== "matches") {
-      unknownLanes.set(`${origin.source}\u0000${origin.channel}`, origin);
-      continue;
-    }
+    const resolution = resolveLookupOrigin(origin, index, unknownLanes);
+    if (resolution.kind !== "matches") continue;
     if (resolution.records.length === 0) {
       unloadedOrigins += 1;
     } else if (resolution.records.length > 1) {
@@ -498,12 +492,8 @@ export function linkCountsByRecord(
       unattributedGapOrigins += 1;
       continue;
     }
-    if (origin.kind !== "event") continue;
-    const resolution = resolveOriginRecords(origin, index);
-    if (resolution.kind !== "matches") {
-      unknownLanes.set(`${origin.source}\u0000${origin.channel}`, origin);
-      continue;
-    }
+    const resolution = resolveLookupOrigin(origin, index, unknownLanes);
+    if (resolution.kind !== "matches") continue;
     for (const record of resolution.records) unknownRecords.add(record);
   }
   if (unknownLanes.size > 0) {

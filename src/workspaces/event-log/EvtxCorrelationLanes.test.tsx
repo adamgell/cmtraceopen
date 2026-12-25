@@ -5,6 +5,7 @@
  * output (`__fixtures__/correlation-edges.json`) drives the shapes; synthetic edges cover the
  * mixed chain the engine cannot yet produce.
  */
+import { requireFixture } from "../../test-utils/require-fixture";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tokens } from "@fluentui/react-components";
@@ -13,6 +14,7 @@ import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 import {
+  CONNECTOR_STYLES,
   CORRELATION_LANE_LABEL_PX,
   CORRELATION_MARKER_HIT_PX,
   CORRELATION_MARKER_PX,
@@ -20,13 +22,11 @@ import {
   EvtxCorrelationLanes,
   PINNED_FILL_OPACITY,
 } from "./EvtxCorrelationLanes";
-import { CONNECTOR_STYLES } from "./EvtxCorrelationLegendParts";
 import { correlationSizes } from "./evtx-correlation-sizes";
 import { buildCorrelationChains, type CorrelationChain } from "./evtx-correlation-chains";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { pickRailTextColors } from "./evtx-rail-text";
 import { buildChainPlot, type ChainPlot, type PlotMarker } from "./evtx-correlation-view-model";
-import { COMPLETE_VIEW } from "./evtx-correlation-test-fixtures";
 import { formatClock } from "./evtx-time";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import lanesSource from "./EvtxCorrelationLanes.tsx?raw";
@@ -40,6 +40,7 @@ import {
 
 const rid = (n: number) => `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`;
 const T0 = Date.UTC(2026, 9, 6, 10, 20, 0);
+const VIEW = { edgeInputComplete: true, narrowed: false, gaps: classifyCoverageGaps([], 0) };
 const SIZES = correlationSizes(14);
 
 function fixtureEdges(name: string): TimelineCorrelationEdge[] {
@@ -158,7 +159,7 @@ const exactPlot = (extra: { nearby?: TimelineItem[]; window?: { startMs: number;
   buildChainPlot({
     chain: chainOf(fixtureEdges("exactPair"), pair()),
     itemsById: mapOf(pair()),
-    ...COMPLETE_VIEW,
+    ...VIEW,
     ...extra,
   });
 
@@ -174,8 +175,8 @@ describe("the lanes and markers", () => {
     const plot = buildChainPlot({
       chain: chainOf(fixtureEdges("exactPair"), pair()),
       itemsById: mapOf(items),
-      ...COMPLETE_VIEW,
-      nearby: [...logs, items[3]!],
+      ...VIEW,
+      nearby: [...logs, requireFixture(items[3])],
     });
     draw(plot);
     expect(screen.getByRole("figure", { name: "Lane plot for test chain" })).toBeInTheDocument();
@@ -193,7 +194,7 @@ describe("the lanes and markers", () => {
     const plot = buildChainPlot({
       chain: chainOf(fixtureEdges("exactPair"), []),
       itemsById: new Map(),
-      ...COMPLETE_VIEW,
+      ...VIEW,
     });
     draw(plot);
     expect(screen.getByRole("figure")).toHaveTextContent(
@@ -219,9 +220,9 @@ describe("the lanes and markers", () => {
     const items = [eventItem(1, T0), logItem("C:\\Logs\\A.log", 1, T0 + 1_000)];
     const plot = buildChainPlot({
       chain: chainOf(fixtureEdges("exactPair"), pair()),
-      itemsById: mapOf([...pair(), items[1]!]),
-      ...COMPLETE_VIEW,
-      nearby: [items[1]!],
+      itemsById: mapOf([...pair(), requireFixture(items[1])]),
+      ...VIEW,
+      nearby: [requireFixture(items[1])],
     });
     draw(plot);
     const glyph = (selector: string) =>
@@ -306,11 +307,11 @@ describe("the lanes and markers", () => {
 
 describe("connectors (acceptance 3 and 4)", () => {
   it("draws an exact connector 2.5 px solid with a non-scaling stroke in the exact color", () => {
-    const visuals = buildEvtxVisualTokens(getAllThemes()[0]!);
+    const visuals = buildEvtxVisualTokens(requireFixture(getAllThemes()[0]));
     draw(exactPlot());
     const lines = document.querySelectorAll<SVGLineElement>("line[data-connector]");
     expect(lines).toHaveLength(1);
-    const line = lines[0]!;
+    const line = requireFixture(lines[0]);
     expect(line.getAttribute("data-strength")).toBe("exact");
     expect(line.getAttribute("stroke-width")).toBe("2.5");
     expect(line.getAttribute("stroke-dasharray")).toBeNull();
@@ -327,13 +328,13 @@ describe("connectors (acceptance 3 and 4)", () => {
     ];
     const chain = chainOf(edges, items);
     expect(chain.strength).toBe("candidate");
-    draw(buildChainPlot({ chain, itemsById: mapOf(items), ...COMPLETE_VIEW }));
+    draw(buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW }));
     const lines = Array.from(document.querySelectorAll<SVGLineElement>("line[data-connector]"));
     expect(lines.map((line) => line.getAttribute("data-strength")).sort()).toEqual(["candidate", "exact"]);
-    const candidate = lines.find((line) => line.getAttribute("data-strength") === "candidate")!;
+    const candidate = requireFixture(lines.find((line) => line.getAttribute("data-strength") === "candidate"));
     expect(candidate.getAttribute("stroke-width")).toBe("1.5");
     expect(candidate.getAttribute("stroke-dasharray")).toBe("5 4");
-    const exact = lines.find((line) => line.getAttribute("data-strength") === "exact")!;
+    const exact = requireFixture(lines.find((line) => line.getAttribute("data-strength") === "exact"));
     expect(exact.getAttribute("stroke-width")).toBe("2.5");
     expect(exact.getAttribute("stroke-dasharray")).toBeNull();
     expect(exact.style.stroke).not.toBe(candidate.style.stroke);
@@ -353,7 +354,7 @@ describe("connectors (acceptance 3 and 4)", () => {
     });
     const chain = chainOf(edges, items);
     expect(["ambiguous", "coverageBlocked"]).toContain(chain.strength);
-    draw(buildChainPlot({ chain, itemsById: mapOf(items), ...COMPLETE_VIEW }));
+    draw(buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW }));
     expect(document.querySelectorAll("line[data-connector]")).toHaveLength(0);
     expect(document.querySelectorAll('[data-role="member"]').length).toBeGreaterThan(0);
   });
@@ -361,25 +362,25 @@ describe("connectors (acceptance 3 and 4)", () => {
   it("draws no connector for an edge whose evidence is missing", () => {
     const items = pair();
     const edge = { ...synthetic("e1", rid(1), rid(2)), evidence: [] };
-    draw(buildChainPlot({ chain: chainOf([edge], items), itemsById: mapOf(items), ...COMPLETE_VIEW }));
+    draw(buildChainPlot({ chain: chainOf([edge], items), itemsById: mapOf(items), ...VIEW }));
     expect(document.querySelectorAll("line[data-connector]")).toHaveLength(0);
   });
 });
 
 describe("a 'Not linked' marker (acceptance 2, decision A on #838)", () => {
   const stray = () => eventItem(9, T0 + 3_000, "warning");
-  const withStray = (gaps = COMPLETE_VIEW.gaps) =>
+  const withStray = (gaps = VIEW.gaps) =>
     buildChainPlot({
       chain: chainOf(fixtureEdges("exactPair"), pair()),
       itemsById: mapOf([...pair(), stray()]),
-      ...COMPLETE_VIEW,
+      ...VIEW,
       gaps,
       nearby: [stray()],
     });
 
   it("is drawn with a dotted outline, no fill and no connector, labelled by the plot", () => {
     draw(withStray());
-    const marker = document.querySelector<HTMLElement>('[data-role="nearby"]')!;
+    const marker = requireFixture(document.querySelector<HTMLElement>('[data-role="nearby"]'));
     expect(marker).not.toBeNull();
     expect(marker.getAttribute("aria-label")).toBe("109 · System, Warning, Not linked");
     const glyph = marker.firstElementChild as HTMLElement;
@@ -424,7 +425,7 @@ describe("a 'Not linked' marker (acceptance 2, decision A on #838)", () => {
       (node) => node.style.border.includes("dotted"),
     );
     expect(swatch).toBeDefined();
-    expect(swatch!.style.border).toContain("1px dotted");
+    expect(requireFixture(swatch).style.border).toContain("1px dotted");
   });
 });
 
@@ -434,8 +435,8 @@ describe("a pinned entry (acceptance 14, ruling 15)", () => {
 
   it("is pinned at the edge with an arrow and how far outside the window it is", () => {
     draw(exactPlot({ window }));
-    const before = document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`)!;
-    const after = document.querySelector<HTMLElement>(`[data-marker="${rid(2)}"]`)!;
+    const before = requireFixture(document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`));
+    const after = requireFixture(document.querySelector<HTMLElement>(`[data-marker="${rid(2)}"]`));
     expect(before.getAttribute("data-pinned")).toBe("before");
     expect(after.getAttribute("data-pinned")).toBe("after");
     const labels = Array.from(document.querySelectorAll("[data-marker-label]"));
@@ -448,9 +449,9 @@ describe("a pinned entry (acceptance 14, ruling 15)", () => {
 
   it("fades the fill alone: the ring and the label stay at full strength", () => {
     draw(exactPlot({ window }));
-    const pinned = document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`)!;
+    const pinned = requireFixture(document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`));
     const ring = pinned.firstElementChild as HTMLElement;
-    const fill = pinned.querySelector<HTMLElement>("[data-marker-fill]")!;
+    const fill = requireFixture(pinned.querySelector<HTMLElement>("[data-marker-fill]"));
     expect(fill.style.opacity).toBe(String(PINNED_FILL_OPACITY));
     expect(ring.style.opacity).toBe("");
     expect(ring.style.boxShadow).toContain("0 0 0 3px");
@@ -473,14 +474,14 @@ describe("keyboard", () => {
   const three = () => {
     const items = [eventItem(1, T0), eventItem(2, T0 + 2_000), eventItem(3, T0 + 4_000)];
     const edges = [synthetic("e1", rid(1), rid(2)), synthetic("e2", rid(2), rid(3))];
-    return buildChainPlot({ chain: chainOf(edges, items), itemsById: mapOf(items), ...COMPLETE_VIEW });
+    return buildChainPlot({ chain: chainOf(edges, items), itemsById: mapOf(items), ...VIEW });
   };
   const buttons = () => Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-marker]"));
 
   it("is one tab stop: the first marker, then whichever has focus", () => {
     draw(three());
     expect(buttons().map((b) => b.tabIndex)).toEqual([0, -1, -1]);
-    fireEvent.focus(buttons()[2]!);
+    fireEvent.focus(requireFixture(buttons()[2]));
     expect(buttons().map((b) => b.tabIndex)).toEqual([-1, -1, 0]);
   });
 
@@ -508,16 +509,16 @@ describe("keyboard", () => {
     const [a] = buttons();
     // A browser turns Enter (on keydown) and Space (on keyup) on a button into this click; jsdom
     // does not, so the click is what it dispatches.
-    fireEvent.click(a!);
+    fireEvent.click(requireFixture(a));
     expect(onActivate).toHaveBeenCalledTimes(1);
     expect(onActivate.mock.calls[0]?.[0].id).toBe(rid(1));
     // The component must not swallow the keys that make the browser dispatch it.
-    expect(fireEvent.keyDown(a!, { key: "Enter" })).toBe(true);
-    expect(fireEvent.keyDown(a!, { key: " " })).toBe(true);
-    expect(fireEvent.keyUp(a!, { key: " " })).toBe(true);
-    expect(fireEvent.keyUp(a!, { key: "Enter" })).toBe(true);
-    expect(a!.tagName).toBe("BUTTON");
-    expect(a!.getAttribute("type")).toBe("button");
+    expect(fireEvent.keyDown(requireFixture(a), { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(requireFixture(a), { key: " " })).toBe(true);
+    expect(fireEvent.keyUp(requireFixture(a), { key: " " })).toBe(true);
+    expect(fireEvent.keyUp(requireFixture(a), { key: "Enter" })).toBe(true);
+    expect(requireFixture(a).tagName).toBe("BUTTON");
+    expect(requireFixture(a).getAttribute("type")).toBe("button");
   });
 
   it("hands Escape to the view and prevents the default, so the workspace does not clear the time range", () => {
@@ -525,7 +526,7 @@ describe("keyboard", () => {
     draw(three(), { onEscape });
     const workspaceEscape = vi.fn();
     window.addEventListener("keydown", workspaceEscape);
-    const notCancelled = fireEvent.keyDown(buttons()[0]!, { key: "Escape" });
+    const notCancelled = fireEvent.keyDown(requireFixture(buttons()[0]), { key: "Escape" });
     window.removeEventListener("keydown", workspaceEscape);
     expect(onEscape).toHaveBeenCalledTimes(1);
     expect(notCancelled).toBe(false);
@@ -535,9 +536,9 @@ describe("keyboard", () => {
   it("prevents the default of the keys it handles so the page does not scroll", () => {
     draw(three());
     for (const key of ["ArrowRight", "ArrowLeft", "Home", "End"]) {
-      expect(fireEvent.keyDown(buttons()[1]!, { key }), key).toBe(false);
+      expect(fireEvent.keyDown(requireFixture(buttons()[1]), { key }), key).toBe(false);
     }
-    expect(fireEvent.keyDown(buttons()[1]!, { key: "a" })).toBe(true);
+    expect(fireEvent.keyDown(requireFixture(buttons()[1]), { key: "a" })).toBe(true);
   });
 });
 
@@ -554,7 +555,7 @@ const dockPlot = () => {
   return buildChainPlot({
     chain: chainOf(fixtureEdges("exactPair"), pair()),
     itemsById: mapOf(items),
-    ...COMPLETE_VIEW,
+    ...VIEW,
     window: { startMs: T0 - 75_000, endMs: T0 + 75_000 },
     nearby: items.slice(2),
   });
@@ -738,7 +739,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
         buildChainPlot({
           chain,
           itemsById: mapOf([...items, eventItem(9, T0 + 3_000)]),
-          ...COMPLETE_VIEW,
+          ...VIEW,
           nearby: [eventItem(9, T0 + 3_000)],
         }),
       );
@@ -752,9 +753,9 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
         exact: visuals.strengths.exact.border,
         candidate: visuals.strengths.candidate.border,
       });
-      const error = document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`)!;
+      const error = requireFixture(document.querySelector<HTMLElement>(`[data-marker="${rid(1)}"]`));
       expect(error.firstElementChild?.getAttribute("style")).toContain(visuals.levels.Error.dotColor);
-      const nearby = document.querySelector<HTMLElement>('[data-role="nearby"]')!;
+      const nearby = requireFixture(document.querySelector<HTMLElement>('[data-role="nearby"]'));
       expect((nearby.firstElementChild as HTMLElement).style.border).toContain(visuals.strengths.notCausal.border);
     });
 
