@@ -360,7 +360,8 @@ export function EvtxInsightsRail({
           scopeLogCount={shown?.scopeLogCount ?? 0}
           loadedCount={shown?.loadedCount}
           onFilterToFinding={filterToFinding}
-          onFilterToEventId={cardRecords === records ? filterToEventId : undefined}
+          onFilterToEventId={filterToEventId}
+          recordsPending={cardRecords !== records}
           activeEventId={activeEventId}
         />
       </div>
