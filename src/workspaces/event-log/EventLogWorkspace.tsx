@@ -45,7 +45,7 @@ import {
   type EvtxViewId,
 } from "./evtx-layout-store";
 import { filesWindowAnchor } from "./evtx-comparison";
-import { selectVisibleRecords } from "./evtx-filter";
+import { selectAnalysisLogEntries, selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
@@ -189,10 +189,7 @@ interface EventLogAnalysisPump {
   publishedSessionId: string | null;
 }
 
-function hasSameRecordMembership(
-  left: readonly EvtxRecord[],
-  right: readonly EvtxRecord[],
-): boolean {
+function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
   return (
     left === right ||
     (left.length === right.length &&
@@ -200,7 +197,7 @@ function hasSameRecordMembership(
   );
 }
 
-function useStableRecordMembership(records: EvtxRecord[]): EvtxRecord[] {
+function useStableRecordMembership<T>(records: T[]): T[] {
   const [stableRecords, setStableRecords] = useState(records);
   const stableMembership = hasSameRecordMembership(stableRecords, records);
 
@@ -278,6 +275,11 @@ export function EventLogWorkspace() {
     ],
   );
   const analysisRecords = useStableRecordMembership(visibleRecords);
+  const filteredEntries = useMemo(
+    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
+    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
+  );
+  const analysisEntries = useStableRecordMembership(filteredEntries);
 
   // The global status bar shows the grid's own counts (spec 8.14), so the workspace publishes a
   // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
@@ -376,7 +378,7 @@ export function EventLogWorkspace() {
   const [groupedRecords, setGroupedRecords] = useState<readonly EvtxRecord[]>([]);
   const groupedAnalysis = activeView === "grouped" && !isLoading && !logStoreLoading && analysis &&
     analysis.snapshot.records === analysisRecords &&
-    analysis.snapshot.entries === scopedLogEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
+    analysis.snapshot.entries === analysisEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
     ? analysis : null;
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
@@ -466,7 +468,7 @@ export function EventLogWorkspace() {
 
     if (
       analysisRecords.length === 0 &&
-      scopedLogEntries.length === 0 &&
+      analysisEntries.length === 0 &&
       diagnosisCoverageGaps.length === 0
     ) {
       setTimelinePending(false);
@@ -479,7 +481,7 @@ export function EventLogWorkspace() {
       generation: useEvtxStore.getState().loadGeneration,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
-      entries: scopedLogEntries,
+      entries: analysisEntries,
       coverageGaps: diagnosisCoverageGaps,
     };
 
@@ -553,7 +555,7 @@ export function EventLogWorkspace() {
   }, [
     analysisRecords,
     diagnosisCoverageGaps,
-    scopedLogEntries,
+    analysisEntries,
     isLoading,
     logStoreLoading,
   ]);
