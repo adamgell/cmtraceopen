@@ -234,7 +234,7 @@ describe("the selected event, found in the window", () => {
     });
 
     const withUnplaced = (origin: TimelineItem["origin"], total = 1) => counts(fixtureEdges("exactPair"), {
-      unplacedList: { items: [{ origin, reason: "missingTimestamp" }], total },
+      unplacedList: { items: [{ origin, reason: "missingTimestamp", message: null }], total },
     });
 
     it.each([[1, 1], [2, 1], [1, 2], [2, 2]] as const)(
@@ -1054,7 +1054,7 @@ describe("context: the other entries of the window, by time and no more", () => 
     const origin = { ...conflict.origin, provider: `${conflict.origin.provider}-other` };
     const edges = [...exactPair(), synthetic("o", rid(9), rid(10)), synthetic("c", rid(11), rid(12))];
     const model = build([eventItem(9, t + 3_000), eventItem(10, t + 4_000), conflict, eventItem(12, t + 6_000)], {
-      counts: counts(edges, { unplacedList: { items: [{ origin, reason: "missingTimestamp" }], total: 1 } }),
+      counts: counts(edges, { unplacedList: { items: [{ origin, reason: "missingTimestamp", message: null }], total: 1 } }),
     });
     expect(model.plot.connectors).toHaveLength(1);
     for (const n of [9, 10, 11, 12]) {
@@ -1071,7 +1071,7 @@ describe("context: the other entries of the window, by time and no more", () => 
     const origin = { ...conflict.origin, provider: `${conflict.origin.provider}-other` };
     const edges = [synthetic("e2", rid(1), rid(2)), synthetic("e3", rid(1), rid(3))];
     const model = build([conflict], {
-      counts: counts(edges, { unplacedList: { items: [{ origin, reason: "missingTimestamp" }], total: 1 } }),
+      counts: counts(edges, { unplacedList: { items: [{ origin, reason: "missingTimestamp", message: null }], total: 1 } }),
     });
     expect(model.row).toBeNull();
     expect(model.open).toEqual({ disabled: "unverified" });

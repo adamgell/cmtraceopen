@@ -59,6 +59,7 @@ import {
 import {
   compareByDistance,
   readWindowFacts,
+  unverifiedLinks,
   type DockModelInput,
   type DockSelected,
   type WindowRead,
@@ -297,6 +298,9 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   const chosen = selectedItem === null ? chosenOthers : [selectedItem, ...chosenOthers];
 
   // ---- which of them share a direct Exact or Candidate edge with the event ----
+  const unverified = unverifiedLinks(chosen, pairedCounts);
+  const canLink = (id: string) =>
+    originId !== null && unverified !== null && !unverified.has(originId) && !unverified.has(id);
   const rowsOfEvent =
     pairedCounts !== null && originId !== null ? (pairedCounts.model.rowsByMember.get(originId) ?? []) : [];
   const partners = originId === null ? new Map<string, DirectLink>() : directLinks(rowsOfEvent, originId);
@@ -308,7 +312,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
       const id = idOf(item);
       const isSelected = id === originId;
       const offsetMs = item.timestampMs - center;
-      const partner = partners.get(id);
+      const partner = canLink(id) ? partners.get(id) : undefined;
       const lane = lanes.get(laneKeyOf(item.origin));
       return {
         id,
@@ -392,7 +396,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
         gaps: pairedCounts.gaps,
         memberIds: [originId as string, ...rowsOfEvent.flatMap((row) => [...row.memberIds, ...row.unresolvedMemberIds])],
       }) &&
-      !listedOthers.some((row) => pairedCounts.gaps.originIds.has(row.id));
+      !listedOthers.some((row) => !canLink(row.id) || pairedCounts.gaps.originIds.has(row.id));
     if (!speaks) push(missingLinks(subject));
   }
 

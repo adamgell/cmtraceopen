@@ -370,6 +370,41 @@ describe("the link icon marks a DIRECT Exact or Candidate edge between the entry
     expect(model.legend).toBe(LINK_LEGEND_TEXT);
   });
 
+  it.each([20, 21])("withholds links through timed ID %i when an unplaced provider shares it", (id) => {
+    const { origin } = eventItem(id, t + (id - 20) * 1_000);
+    if (origin.kind !== "event") throw new Error("Expected event fixture");
+    const preview = (provider: string) => ready({
+      counts: countsFor([exactTo(21), exactTo(22)], {
+        unplacedList: {
+          items: [{ origin: { ...origin, provider }, reason: "missingTimestamp", message: null }],
+          total: 1,
+        },
+      }),
+    });
+    expect(linkOf(preview(origin.provider), 21)?.strength).toBe("exact");
+    const model = preview("Other");
+    expect(model.selected).toEqual({ status: "found", originId: rid(20) });
+    expect.soft(linkOf(model, 21)).toBeNull();
+    expect.soft(linkOf(model, 22)).toEqual(id === 20 ? null : expect.objectContaining({ strength: "exact" }));
+    expect.soft(model.notices).toContain(LINKS_MAY_BE_MISSING_TEXT);
+  });
+
+  it.each([
+    { total: null, complete: true },
+    { total: 1, complete: true },
+    { total: 0, complete: false },
+  ])("keeps timed context without attributing links when the untimed preview is uncertain (%o)", ({ total, complete }) => {
+    const model = ready({ counts: {
+      ...countsFor([exactTo(21)]),
+      unplacedList: { items: [], total },
+      unplacedListComplete: complete,
+    } });
+    expect(model.rows.find((row) => row.isSelected)?.id).toBe(rid(20));
+    expect.soft(linkOf(model, 21)).toBeNull();
+    expect.soft(model.legend).toBeNull();
+    expect.soft(model.notices).toContain(LINKS_MAY_BE_MISSING_TEXT);
+  });
+
   it("never borrows a shared endpoint's ActivityId evidence from another pair", () => {
     const supported = exactTo(22);
     const unsupported = { ...exactTo(21), key: supported.key, evidence: [] };
