@@ -17,6 +17,7 @@ const { EvtxDetailPane } = await import("./EvtxDetailPane");
 const { useEvtxStore } = await import("./evtx-store");
 const { sanitizeLayout, useEvtxLayoutStore } = await import("./evtx-layout-store");
 const { useMarkerStore } = await import("../../stores/marker-store");
+const { evtxMarkerFileKey } = await import("./evtx-marker-adapter");
 const { useUiStore } = await import("../../stores/ui-store");
 
 const RECORD: EvtxRecord = {
@@ -49,7 +50,7 @@ describe("EvtxDetailPane correlation identity", () => {
     });
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:Application.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 
@@ -115,7 +116,7 @@ describe("EvtxDetailPane error codes", () => {
     });
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:Application.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 
@@ -279,7 +280,7 @@ describe("EvtxDetailPane rail layout", () => {
     useEvtxLayoutStore.setState(sanitizeLayout({ railTab: "details" }));
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:Application.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 
@@ -430,7 +431,7 @@ describe("EvtxDetailPane rail extras", () => {
     useEvtxLayoutStore.setState(sanitizeLayout({ railTab: "details" }));
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:Application.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 
@@ -580,6 +581,20 @@ describe("EvtxDetailPane rail extras", () => {
     expect(screen.getByRole("region", { name: "Event log details" })).not.toHaveTextContent(
       "1970-01-01 00:00:00.000",
     );
+  });
+
+  it("withholds Same ID for a missing Event ID and shows one occurrence for genuine zero", () => {
+    const rows = [
+      rec(0, { eventId: 0, message: "" }),
+      rec(1, { eventId: 0, eventIdMissing: true, message: "" }),
+    ];
+    useEvtxStore.setState({ records: rows, selectedRecordId: 1 });
+    render(<EvtxDetailPane visibleRecords={rows} />);
+    expect.soft(screen.queryByText("(no event ID)")).toBeInTheDocument();
+    expect.soft(screen.queryByRole("group", { name: "Same ID" })).toBeNull();
+    act(() => useEvtxStore.getState().setSelectedRecordId(0));
+    expect(screen.getByText("Event 0")).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Same ID" })).toHaveTextContent(/(?:^|\D)1 occurrence\b/);
   });
 
   it("counts same ID and provider occurrences, never binning a record without a timestamp", () => {

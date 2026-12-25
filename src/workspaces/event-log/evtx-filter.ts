@@ -20,6 +20,7 @@ import {
   discoverMappedProperties,
   type EvtxColumnId,
 } from "./evtx-columns";
+import { isEvtxFileName } from "./evtx-channel-order";
 import { compareEventTimes, eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
 import {
   parseFieldQuery,
@@ -111,6 +112,16 @@ export function levelsAfterToggle(
   return next.size === 0 ? new Set(EVTX_LEVELS) : next;
 }
 
+export const MISSING_EVENT_ID = "(no event ID)";
+
+export function eventIdLabel(record: EvtxRecord): string {
+  return record.eventIdMissing ? MISSING_EVENT_ID : String(record.eventId);
+}
+
+export function compareEventIds(a: EvtxRecord, b: EvtxRecord): number {
+  return Number(!!a.eventIdMissing) - Number(!!b.eventIdMissing) || a.eventId - b.eventId;
+}
+
 export function sortRecords(
   records: readonly EvtxRecord[],
   field: EvtxSortField,
@@ -123,7 +134,7 @@ export function sortRecords(
         comparison = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
         break;
       case "eventId":
-        comparison = a.eventId - b.eventId;
+        comparison = compareEventIds(a, b);
         break;
       case "level":
         comparison = EVTX_LEVEL_RANK[a.level] - EVTX_LEVEL_RANK[b.level];
@@ -408,7 +419,7 @@ export function parseEventIdSelectors(raw: string): EvtxEventIdSelectorParseResu
   return { selectors, invalid };
 }
 function eventIdMatchesSelectors(record: EvtxFilterRecord, parsed: EvtxEventIdSelectorParseResult): boolean {
-  if (!isEventRecord(record)) return false;
+  if (!isEventRecord(record) || record.eventIdMissing) return false;
   const { eventId } = record;
   return !parsed.invalid && parsed.selectors.some((selector) =>
     selector.kind === "single"
@@ -970,6 +981,20 @@ export interface EvtxRecordRow {
 
 export type EvtxRow = EvtxGroupRow | EvtxRecordRow;
 
+/** Display names shared by the Grouped and Timeline views. */
+export function eventNameLabel(record: EvtxRecord, field: "provider" | "channel"): string {
+  const name = record[field];
+  const placeholder = `(no ${field})`;
+  if (!name || (field === "provider" && record.providerMissing)) return placeholder;
+  if (name === "Unknown") {
+    // A live subscription can itself be named Unknown, independently of System/Channel.
+    if (field === "channel" && record.eventChannel == null && isEventRecord(record) &&
+        !record.sourceLabel.startsWith("Remote: ") && isEvtxFileName(record.sourceLabel)) return placeholder;
+  }
+  // Labels also serve as group keys. Escape the quote prefix so quoted names stay distinct.
+  return name === placeholder || name.startsWith('"') ? JSON.stringify(name) : name;
+}
+
 function groupValue(
   record: EvtxRecord,
   field: EvtxGroupField,
@@ -979,11 +1004,10 @@ function groupValue(
     case "level":
       return record.level;
     case "provider":
-      return record.provider || "(no provider)";
     case "channel":
-      return record.channel || "(no channel)";
+      return eventNameLabel(record, field);
     case "eventId":
-      return isEventRecord(record) ? String(record.eventId) : "(no Event ID)";
+      return isEventRecord(record) ? eventIdLabel(record) : "(no Event ID)";
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.

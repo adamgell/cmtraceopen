@@ -102,6 +102,7 @@ export type TimelineOrigin =
       processStartTime?: string | null;
       identityConflicts?: string[];
       eventId: number;
+      eventIdMissing?: boolean;
       /** Lossless decimal EventRecordID, when supplied by the backend. */
       recordIdText?: string | null;
       /** EventRecordID, scoped to the event channel. */
@@ -287,6 +288,10 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
   if (kind !== "event")
     throw new Error(`Invalid unified timeline: ${path}.kind`);
 
+  const eventIdMissing = origin.eventIdMissing;
+  if (eventIdMissing !== undefined && typeof eventIdMissing !== "boolean") {
+    throw new Error(`Invalid unified timeline: ${path}.eventIdMissing`);
+  }
   const identityConflicts = origin.identityConflicts;
   const decodedIdentityConflicts =
     identityConflicts === undefined
@@ -336,6 +341,7 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
       ? {}
       : { identityConflicts: decodedIdentityConflicts }),
     eventId: timelineInteger(origin.eventId, `${path}.eventId`),
+    ...(eventIdMissing ? { eventIdMissing } : {}),
     recordId: timelineInteger(origin.recordId, `${path}.recordId`),
     ...(recordIdText === undefined ? {} : { recordIdText }),
   };
@@ -507,7 +513,7 @@ export function originLabel(origin: TimelineOrigin): string {
   // The leaf of the channel path, since the Microsoft-Windows- prefix is on nearly every channel
   // and carries no distinguishing information in a narrow column.
   const leaf = origin.channel.split("/").pop() || origin.channel;
-  return `${leaf} (${origin.eventId})`;
+  return `${leaf} (${origin.eventIdMissing ? "no event ID" : origin.eventId})`;
 }
 
 /** Compact machine/source context shown beside the stable source label. */
@@ -560,7 +566,8 @@ export function originDetail(origin: TimelineOrigin): string {
       : Number.isSafeInteger(origin.recordId)
         ? String(origin.recordId)
         : "unavailable (see stable identity)");
-  return `${origin.channel} / ${origin.provider} / event ${origin.eventId} / record ${record} / ${provenance}`;
+  const event = origin.eventIdMissing ? "(no event ID)" : `event ${origin.eventId}`;
+  return `${origin.channel} / ${origin.provider} / ${event} / record ${record} / ${provenance}`;
 }
 
 /** Human-readable summary of what could not be placed.

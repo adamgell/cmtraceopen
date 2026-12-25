@@ -19,12 +19,9 @@ export const DEFAULT_EVTX_QUICK_FILTER: EvtxQuickFilter = {
   highlight: true,
 };
 
-/**
- * Marker files are still persisted by the existing line-marker store. This prefix keeps EVTX
- * markers out of a text-log file's namespace while retaining the established load/save seam.
- */
+/** Keep markers with different event identity formats in separate files. */
 export function evtxMarkerFileKey(sourceLabel: string): string {
-  return `event-log:${sourceLabel}`;
+  return `event-log-v2:${sourceLabel}`;
 }
 
 /**
