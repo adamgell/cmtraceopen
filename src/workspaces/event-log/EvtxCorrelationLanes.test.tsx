@@ -369,6 +369,35 @@ describe("the lanes and markers", () => {
 });
 
 describe("connectors (acceptance 3 and 4)", () => {
+  it.each(["before", "after"])("routes the outer candidate around the middle marker pinned %s the window", (side) => {
+    const items = [eventItem(1, T0), eventItem(2, T0 + 2_000), eventItem(3, T0 + 4_000)];
+    const chain = chainOf(fixtureEdges("secondaryGroup3"), items);
+    const startMs = side === "before" ? T0 + 5_000 : T0 - 2_000;
+    const window = { startMs, endMs: startMs + 1_000 };
+    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(400);
+    try {
+      draw(buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW, window }));
+    } finally {
+      measured.mockRestore();
+    }
+
+    const y = (n: number) => parseFloat(requireFixture(document.querySelector<HTMLElement>(
+      `button[data-marker="${rid(n)}"][data-pinned="${side}"]`,
+    )).style.top) + 12;
+    const lines = Array.from(document.querySelectorAll("line[data-connector]"));
+    expect(lines.map((line) => [Number(line.getAttribute("y1")), Number(line.getAttribute("y2"))])).toEqual([
+      [y(1), y(2)], [y(2), y(3)],
+    ]);
+    expect(document.querySelectorAll("[data-connector]")).toHaveLength(3);
+    const path = requireFixture(document.querySelector('path[data-connector][data-strength="candidate"]'));
+    expect(path.getAttribute("stroke-dasharray")).toBe("5 4");
+    expect(path.getAttribute("fill")).toBe("none");
+    const x = side === "before" ? 0 : 400;
+    // A quadratic reaches half the control point's offset at the middle marker.
+    const controlX = side === "before" ? -32 : 432;
+    expect(path.getAttribute("d")).toBe(`M ${x} ${y(1)} Q ${controlX} ${y(2)} ${x} ${y(3)}`);
+  });
+
   it("draws an exact connector 2.5 px solid with a non-scaling stroke in the exact color", () => {
     const visuals = buildEvtxVisualTokens(requireFixture(getAllThemes()[0]));
     draw(exactPlot());

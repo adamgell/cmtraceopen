@@ -240,10 +240,17 @@ export function EvtxCorrelationOverview({
           marginLeft: `min(0px, calc(${100 - fractions.left * 100}% - ${BAND_MIN_DRAWN_PX}px))`,
         };
 
-  const msAt = (clientX: number): number | null => {
+  const msAt = (clientX: number, drag?: BandDrag): number | null => {
     const rect = boxRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return null;
-    return fractionToMs((clientX - rect.left) / rect.width, domain);
+    const fraction = (clientX - rect.left) / rect.width;
+    const ms = fractionToMs(fraction, domain);
+    if (!drag || (fraction >= 0 && fraction <= 1)) return ms;
+    // Outside the strip, bring the moving edge to the boundary even when the
+    // minimum drawn width put the grab point outside the actual time window.
+    const start = drag.part === "start" || (drag.part === "body" && fraction < 0);
+    const edge = start ? drag.origin.startMs : drag.origin.endMs;
+    return drag.grabMs + (ms - edge);
   };
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
@@ -266,7 +273,7 @@ export function EvtxCorrelationOverview({
     const release = event.type === "pointerup";
     if (release || event.buttons === 0) dragRef.current = null;
     if (!release && event.buttons === 0) return;
-    const ms = msAt(event.clientX);
+    const ms = msAt(event.clientX, current.drag);
     if (ms === null || ms === current.lastMs) return;
     current.lastMs = ms;
     onWindowChange(dragBand(current.drag, ms, domain));
@@ -361,6 +368,7 @@ export function EvtxCorrelationOverview({
                   left: `${bar.left * 100}%`,
                   width: `${bar.width * 100}%`,
                   minWidth: `${BAR_MIN_DRAWN_PX}px`,
+                  marginLeft: `min(0px, calc(${100 - bar.left * 100}% - ${BAR_MIN_DRAWN_PX}px))`,
                   top: `${rowTop(bar.row)}px`,
                   height: `${OVERVIEW_BAR_HEIGHT_PX}px`,
                   border: `1px solid ${color}`,
