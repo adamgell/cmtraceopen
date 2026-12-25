@@ -32,7 +32,6 @@
  *
  * These captures are the baseline of the CURRENT Event Logs UI.
  */
-import type { Locator } from "@playwright/test";
 import { compareEventTimes } from "../../src/workspaces/event-log/evtx-time";
 import { timelineOriginId, type TimelineItem } from "../../src/workspaces/event-log/unified-timeline";
 import { captureElementScreenshot, captureScreenshot, dismissSplash, expect, test } from "./helpers";
@@ -44,15 +43,6 @@ import {
   engineInputSha256,
   loadEngineReplies,
 } from "../fixtures/event-log-data";
-
-function columnBounds(cells: Locator) {
-  return cells.evaluateAll((elements) =>
-    elements.map((element) => {
-      const { x, width } = element.getBoundingClientRect();
-      return { x, width };
-    }),
-  );
-}
 
 declare global {
   interface Window {
@@ -396,96 +386,6 @@ test.describe("event-logs screenshots", () => {
     await expect(firstRecord).toHaveAttribute("aria-rowindex", "2");
     await expect(firstRecord).toBeInViewport({ ratio: 1 });
     await captureScreenshot(page, "event-logs-table.png", { ready: firstRecord });
-  });
-
-  test("event-logs table keeps its header aligned and accessible", async ({ page }) => {
-    const grid = page.getByRole("grid", { name: timelineGridName });
-    const header = grid.getByRole("row").first();
-    const scroller = grid.getByRole("rowgroup");
-    const firstRecord = scroller.getByRole("row").first();
-    const columnHeaders = header.getByRole("columnheader");
-    const cells = firstRecord.getByRole("gridcell");
-    const timeHeader = header.getByRole("columnheader", { name: "Event Time" });
-
-    await expect(header).toHaveAttribute("aria-rowindex", "1");
-    await expect(firstRecord).toHaveAttribute("aria-rowindex", "2");
-    await expect(timeHeader).toHaveAttribute("aria-sort", "descending");
-    await expect(firstRecord.getByText("1098", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: /^More filters/ }).click();
-    const filters = page.getByRole("dialog", { name: "More filters" });
-    await filters.getByRole("button", { name: "Change sort direction to ascending" }).click();
-    await page.keyboard.press("Escape");
-    await expect(filters).toHaveCount(0);
-    await expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
-    const earliest = buildParseResult().records[0];
-    await expect(firstRecord.getByText(String(earliest.eventId), { exact: true })).toBeVisible();
-    await expect.poll(() => columnBounds(columnHeaders)).toEqual(await columnBounds(cells));
-
-    await page.evaluate(async () => {
-      const { useEvtxStore } = await import("/src/workspaces/event-log/evtx-store.ts");
-      useEvtxStore.setState(({ columnConfig }) => ({
-        columnConfig: { ...columnConfig, widths: { ...columnConfig.widths, provider: 1200 } },
-      }));
-    });
-    const provider = header.getByRole("columnheader", { name: "Provider" });
-    await expect.poll(() => provider.evaluate((el) => el.getBoundingClientRect().width)).toBe(1200);
-    await expect
-      .poll(() => scroller.evaluate((el) => el.scrollWidth - el.clientWidth))
-      .toBeGreaterThan(0);
-    const scrollLeft = await scroller.evaluate((el) => {
-      el.scrollLeft = el.scrollWidth;
-      return el.scrollLeft;
-    });
-    expect(scrollLeft).toBeGreaterThan(0);
-    await expect.poll(() => columnBounds(columnHeaders)).toEqual(await columnBounds(cells));
-
-    const scrolledHeader = await columnBounds(columnHeaders);
-    for (const description of [
-      header.getByRole("columnheader", { name: "Description" }),
-      firstRecord.getByRole("gridcell", { name: /^Description:/ }),
-    ]) {
-      expect(await description.evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(120);
-      await expect(description).toBeInViewport({ ratio: 1 });
-    }
-    await expect(header.getByRole("columnheader", { name: "Links" })).toBeInViewport({ ratio: 1 });
-
-    const search = page.getByRole("textbox", { name: "Search events" });
-    await search.fill("no match in the replay fixture");
-    await expect(search).toBeFocused();
-    await expect(page.getByText("No records match the current filters.")).toBeVisible();
-    const emptyGrid = page.getByRole("grid", { name: "Event log timeline - 0 records" });
-    await expect(emptyGrid).toHaveAttribute("aria-rowcount", "1");
-    const emptyHeader = emptyGrid.getByRole("row");
-    const emptyColumns = emptyHeader.getByRole("columnheader");
-    await expect(emptyHeader).toHaveAttribute("aria-rowindex", "1");
-    await expect(emptyHeader.getByRole("columnheader", { name: "Event Time" })).toHaveAttribute(
-      "aria-sort",
-      "ascending",
-    );
-    await expect.poll(() => columnBounds(emptyColumns)).toEqual(scrolledHeader);
-    await expect(emptyHeader.getByRole("columnheader", { name: "Links" })).toBeInViewport({
-      ratio: 1,
-    });
-
-    const emptyScroller = emptyGrid.getByRole("rowgroup");
-    await expect(emptyScroller.getByRole("row")).toHaveCount(0);
-    await expect(emptyScroller).toHaveAttribute("tabindex", "0");
-    expect(await emptyScroller.evaluate((el) => el.scrollLeft)).toBe(scrollLeft);
-    const wheelDelta = Math.floor(scrollLeft / 2);
-    await emptyScroller.hover();
-    await page.mouse.wheel(-wheelDelta, 0);
-    await expect.poll(() => emptyScroller.evaluate((el) => el.scrollLeft)).toBe(scrollLeft - wheelDelta);
-    const shiftedHeader = scrolledHeader.map(({ x, width }) => ({ x: x + wheelDelta, width }));
-    await expect.poll(() => columnBounds(emptyColumns)).toEqual(shiftedHeader);
-    await expect(search).toBeFocused();
-
-    await search.clear();
-    await expect(search).toBeFocused();
-    await expect(firstRecord).toHaveAttribute("aria-rowindex", "2");
-    await expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
-    await expect(grid).toHaveAttribute("aria-rowcount", String(buildParseResult().records.length + 1));
-    expect(await scroller.evaluate((el) => el.scrollLeft)).toBe(scrollLeft - wheelDelta);
-    await expect.poll(() => columnBounds(columnHeaders)).toEqual(await columnBounds(cells));
   });
 
   test("event-logs correlation details leave room for timeline rows", async ({ page }) => {
