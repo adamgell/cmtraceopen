@@ -309,13 +309,15 @@ function isDisplayCompactionOf(compacted: string, raw: string): boolean | null {
   const limit = ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES;
   const found = ENGINE_DISPLAY_SUFFIX.exec(compacted);
   if (!found) return null;
-  // The engine leaves short text untouched, even when the suffix is literal.
-  if (compacted === raw) return raw.length <= limit && utf8Fingerprint(raw, 0).byteLength <= limit;
+  // A literal suffix survives when the text still fits after profile redaction.
+  const projected = projectProfilePaths(raw);
+  if (compacted === raw || compacted === projected) {
+    return compacted.length <= limit && utf8Fingerprint(compacted, 0).byteLength <= limit;
+  }
   const length = Number(found[1]);
   const budget = limit - found[0].length;
   if (!Number.isSafeInteger(length) || length <= limit || found.index > budget) return false;
   const prefix = compacted.slice(0, found.index);
-  const projected = projectProfilePaths(raw);
   const fingerprint = utf8Fingerprint(projected, budget);
   return fingerprint.byteLength === length
     && fingerprint.firstLaneDigest === found[2]
