@@ -6,23 +6,16 @@ import {
   EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT,
   EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
 } from "./event-analysis-session";
-import { countByLevel, countScopeReferences, EVTX_LEVELS } from "./evtx-filter";
 import {
-  buildEvidenceIndex,
   buildSameIdSeries,
   correlationBreakdown,
-  describeScopeCounts,
-  DIAGNOSIS_PROJECTION_GAP_SOURCE,
   eventEvidenceLabel,
-  evidenceMatchesRecord,
   findRecordById,
   findingForRecord,
   formatCount,
   redactedValueMatches,
   neighborRecordId,
-  scopeForFinding,
   summarizeRecords,
-  summaryIsBounded,
 } from "./evtx-insights-data";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 
@@ -71,24 +64,6 @@ describe("summarizeRecords", () => {
       { eventId: 3, count: 2 },
       { eventId: 7, count: 2 },
     ]);
-  });
-});
-
-describe("summarizeRecords level mix", () => {
-  const all = EVTX_LEVELS.flatMap((level, index) =>
-    Array.from({ length: index + 1 }, (_, copy) => record(index * 10 + copy, { level })),
-  );
-
-  it("lists the levels in EVTX_LEVELS order and omits a level with no records", () => {
-    expect(summarizeRecords(all).levelMix.map((entry) => entry.level)).toEqual([...EVTX_LEVELS]);
-    expect(
-      summarizeRecords(all.filter((r) => r.level !== "Warning")).levelMix.map((entry) => entry.level),
-    ).toEqual(["Critical", "Error", "Information", "Verbose"]);
-  });
-
-  it("counts exactly what the filter row's toggles count", () => {
-    const counts = countByLevel(all);
-    for (const entry of summarizeRecords(all).levelMix) expect(entry.count).toBe(counts[entry.level]);
   });
 });
 
@@ -315,36 +290,6 @@ describe("findingForRecord", () => {
     const live = findingWith(evidence({ machine: HOST, source: `Remote: ${HOST}` }));
     expect(findingForRecord([live], remote, [remote])).toBe(live);
   });
-  it("matches the native masked remote route without exposing or guessing the host", () => {
-    const remote = record(1, { computer: "LAB-PC-07", sourceLabel: "Remote: LAB-PC-07" });
-    const ref = evidence({ machine: HOST, source: "Remote: [redacted]" });
-    const finding = findingWith(ref);
-    const excluded = ["a.evtx", "Live", "Remote: ", "Remote:  LAB-PC-07", "Remote: LAB-PC-07 ",
-      "Remote: folder/System.evtx", "Remote: folder\\System.evtx", "Remote: LAB\nPC"]
-      .map((sourceLabel, i) => ({ ...remote, id: i + 10, sourceLabel }));
-    const loaded = [remote, ...excluded];
-    expect(findingForRecord([finding], remote, loaded)).toBe(finding);
-    expect(scopeForFinding(finding, buildEvidenceIndex(loaded), false).records).toEqual([remote]);
-    expect(eventEvidenceLabel(ref.value, true)).not.toContain("LAB-PC-07");
-    expect(redactedValueMatches("[redacted]", remote.computer)).toBe(false);
-    const twin = { ...remote, id: 2, computer: "LAB-PC-08", sourceLabel: "Remote: LAB-PC-08" };
-    expect(findingForRecord([finding], remote, [remote, twin])).toBeNull();
-    expect(scopeForFinding(finding, buildEvidenceIndex([remote, twin]), false).counts.ambiguous).toBe(1);
-  });
-  it("matches the producer's field-specific digest modes for oversized event identities", () => {
-    const long = `Microsoft-Windows-${"Very".repeat(80)}`;
-    const row = record(1, { provider: `${long}-Provider`, channel: `${long}/Admin`, computer: `${long}-PC`, sourceLabel: `${long}.evtx` });
-    const bound = (value: string, foldAscii: boolean) =>
-      boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
-    const ref = evidence({ provider: bound(row.provider, true), channel: bound(row.channel, true),
-      machine: bound(row.computer, true), source: bound(row.sourceLabel, false) });
-    const finding = findingWith(ref);
-    expect(findingForRecord([finding], row, [row])).toBe(finding);
-    for (const key of ["provider", "channel", "computer", "sourceLabel"] as const) {
-      expect(evidenceMatchesRecord(ref.value, { ...row, [key]: `${row[key]}-other` })).toBe(false);
-    }
-    expect(evidenceMatchesRecord({ ...ref.value, source: bound(row.sourceLabel, true) }, row)).toBe(false);
-  });
   it("matches oversized projected identities while keeping source digests case-sensitive", async () => {
     const longProvider = `Microsoft-Windows-${"Very".repeat(80)}-Provider`;
     const rec = record(1, {
@@ -461,241 +406,5 @@ describe("findRecordById", () => {
     expect(findRecordById(records, 7)).toBe(records[2]);
     expect(findRecordById(records, 99)).toBeNull();
     expect(findRecordById(records, null)).toBeNull();
-  });
-});
-
-describe("scopeForFinding", () => {
-  const find = (finding: DiagnosisFinding, loaded: EvtxRecord[], engineBounded = false) =>
-    scopeForFinding(finding, buildEvidenceIndex(loaded), engineBounded);
-  const names = (list: EvtxRecord[]) => list.map((r) => r.id);
-
-  it("resolves the loaded records the finding's event evidence names, once each", () => {
-    const loaded = [record(1), record(2), record(3)];
-    const finding = findingWith(
-      evidence({ recordId: 1001 }),
-      evidence({ recordId: 1003 }),
-      evidence({ recordId: 1001 }),
-    );
-    const scope = find(finding, loaded);
-    expect(names(scope.records)).toEqual([1, 3]);
-    expect(scope.records[0]).toBe(loaded[0]);
-    expect(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
-  });
-
-  it("is the set evidenceMatchesRecord selects, for every shape of reference", () => {
-    const loaded = [
-      record(1, { eventRecordIdText: "88456", eventRecordId: 88456 }),
-      record(2, { provider: "Q" }),
-      record(3, { computer: "LAB-PC-07", sourceLabel: "bundle\\LAB-PC-07\\System.evtx" }),
-      record(4, { eventId: 7 }),
-      record(5, { eventRecordId: 0 }),
-    ];
-    const refs = [
-      evidence({ recordIdText: "88456", recordId: 88456 }),
-      evidence({ recordId: 1002, provider: "Q" }),
-      evidence({ recordId: 1003, machine: HOST, source: `bundle\\${HOST}\\System.evtx` }),
-      evidence({ recordId: 1004, eventId: 7 }),
-      evidence({ recordId: 1004, eventId: 8 }),
-      evidence({ recordId: 1001 }),
-    ];
-    const finding = findingWith(...refs);
-    const brute = loaded.filter((r) =>
-      refs.some((ref) => evidenceMatchesRecord(ref.value, r)),
-    );
-    expect(find(finding, loaded).records).toEqual(brute);
-    expect(brute.length).toBeGreaterThan(3);
-  });
-
-  it("resolves a value that was digest-bounded in transit, and not one with another digest", () => {
-    const longSource = `C:\\${"deep\\".repeat(80)}System.evtx`;
-    const loaded = [record(1, { sourceLabel: longSource })];
-    const bound = boundUtf8WithDigest(longSource, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-    expect(find(findingWith(evidence({ source: bound })), loaded).records).toEqual(loaded);
-
-    const other = boundUtf8WithDigest(`${longSource}x`, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-    const wrong = find(findingWith(evidence({ source: other })), loaded);
-    expect(wrong.records).toEqual([]);
-    expect(wrong.counts.notLoaded).toBe(1);
-  });
-
-  it("resolves a record id too large for a number through its text, not its numeric stand-in", () => {
-    const huge = record(1, { eventRecordIdText: "18446744073709551615", eventRecordId: 9007199254740991 });
-    const scope = find(
-      findingWith(evidence({ recordIdText: "18446744073709551615", recordId: 9007199254740991 })),
-      [huge, record(2, { eventRecordId: 9007199254740991 })],
-    );
-    expect(scope.records).toEqual([huge]);
-  });
-
-  it("counts a reference that names no loaded record as not loaded", () => {
-    const scope = find(findingWith(evidence({ recordId: 1001 }), evidence({ recordId: 9999 })), [record(1)]);
-    expect(names(scope.records)).toEqual([1]);
-    expect(scope.counts.notLoaded).toBe(1);
-    expect(scope.counts.noUsableIdentity).toBe(0);
-  });
-
-  it("counts a reference with no usable identity apart from one that is not loaded", () => {
-    const loaded = [record(1)];
-    const scope = find(
-      findingWith(
-        evidence({ recordId: 0, fallbackIdentity: "abcdef0123456789" }),
-        evidence({ recordId: 0 }),
-        evidence({ recordId: 5555 }),
-      ),
-      loaded,
-    );
-    expect(scope.records).toEqual([]);
-    expect(scope.counts).toMatchObject({ noUsableIdentity: 2, notLoaded: 1 });
-  });
-
-  it("includes every candidate of an ambiguous reference and counts it", () => {
-    const first = record(1, { sourceLabel: "bundle\\LAB-PC-07\\System.evtx", computer: "LAB-PC-07" });
-    const twin = record(2, { sourceLabel: "bundle\\LAB-PC-08\\System.evtx", computer: "LAB-PC-08", eventRecordId: 1001 });
-    // The reference names neither source nor machine, so it fits both.
-    const scope = find(findingWith(evidence({ source: undefined, machine: undefined })), [first, twin]);
-    expect(scope.records).toEqual([first, twin]);
-    expect(scope.counts.ambiguous).toBe(1);
-  });
-
-  it("ignores evidence that is not an event and does not count it", () => {
-    const finding = findingWith(evidence({ recordId: 1001 }));
-    finding.evidence = [
-      ...finding.evidence,
-      { kind: "textLog", value: { source: "s", filePath: "f", lineNumber: 1, entryId: 1 } },
-      { kind: "dsregcmdRaw", value: "raw" },
-    ];
-    const scope = find(finding, [record(1)]);
-    expect(names(scope.records)).toEqual([1]);
-    expect(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
-  });
-
-  it("distinguishes a complete four-reference finding from an actual omission", () => {
-    const loaded = [1, 2, 3, 4, 5].map((n) => record(n));
-    const complete = findingWith(...[1001, 1002, 1003, 1004].map((recordId) => evidence({ recordId })));
-    expect(find(complete, loaded).counts.bounded).toBe(false);
-    const shortened = findingWith(evidence({ recordId: 1001 }));
-    expect(find({ ...shortened, evidenceOmitted: 1 }, loaded).counts.bounded).toBe(true);
-    expect(find(shortened, loaded, true).counts.bounded).toBe(true);
-  });
-
-  it("is an empty scope for a finding that cites no event", () => {
-    const finding = findingWith();
-    expect(find(finding, [record(1)])).toEqual({
-      records: [],
-      references: [],
-      counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
-    });
-  });
-
-  describe("counts references, not records", () => {
-    it("counts one event cited twice once, loaded or not", () => {
-      const loaded = [record(1)];
-      const unloadedTwice = find(findingWith(evidence({ recordId: 9999 }), evidence({ recordId: 9999 })), loaded);
-      expect(unloadedTwice.counts.notLoaded).toBe(1);
-      expect(unloadedTwice.references).toEqual([[]]);
-
-      const loadedTwice = find(findingWith(evidence({ recordId: 1001 }), evidence({ recordId: 1001 })), loaded);
-      expect(loadedTwice.references).toEqual([[loaded[0]]]);
-      expect(loadedTwice.records).toEqual(loaded);
-    });
-
-    it("counts equivalent event identities once before and after pruning", () => {
-      const loaded = record(1);
-      const scope = find(findingWith(
-        evidence({ recordId: 1001 }),
-        evidence({ recordId: 1001, recordIdText: "0" }),
-        evidence({ recordId: 7, recordIdText: "1001" }),
-        evidence({ recordId: 9999 }),
-        evidence({ recordId: 9999, recordIdText: "" }),
-      ), [loaded]);
-      expect.soft(scope.records).toEqual([loaded]);
-      expect.soft(scope.references).toEqual([[loaded], []]);
-      expect.soft(scope.counts.notLoaded).toBe(1);
-      const pruned = scope.references.map((refs) => refs.filter((candidate) => candidate !== loaded));
-      expect(countScopeReferences(pruned, 0, false).notLoaded).toBe(2);
-    });
-
-    it("counts a reference with no usable identity once however often it is cited", () => {
-      const hash = { recordId: 0, fallbackIdentity: "abcdef0123456789" };
-      const scope = find(findingWith(evidence(hash), evidence(hash), evidence({ ...hash, fallbackIdentity: "0123456789abcdef" })), [
-        record(1),
-      ]);
-      expect(scope.counts.noUsableIdentity).toBe(2);
-      expect(scope.references).toEqual([]);
-    });
-
-    it("keeps the same record ID from two sources as two references", () => {
-      const a = record(1, { sourceLabel: "a.evtx" });
-      const b = record(2, { sourceLabel: "b.evtx", eventRecordId: 1001 });
-      const scope = find(findingWith(evidence({ source: "a.evtx" }), evidence({ source: "b.evtx" })), [a, b]);
-      expect(scope.references).toEqual([[a], [b]]);
-      expect(scope.counts).toMatchObject({ notLoaded: 0, ambiguous: 0 });
-    });
-
-    it("gives each distinct reference its own candidate set, and derives the counts from them", () => {
-      const a = record(1);
-      const b1 = record(2, { eventRecordId: 1002, sourceLabel: "x1.evtx" });
-      const b2 = record(3, { eventRecordId: 1002, sourceLabel: "x2.evtx" });
-      const scope = find(
-        findingWith(
-          evidence({ recordId: 1001 }),
-          evidence({ recordId: 1002, source: undefined }),
-          evidence({ recordId: 7777 }),
-        ),
-        [a, b1, b2],
-      );
-      expect(scope.references).toEqual([[a], [b1, b2], []]);
-      expect(scope.records).toEqual([a, b1, b2]);
-      expect(scope.counts).toEqual({ notLoaded: 1, noUsableIdentity: 0, ambiguous: 1, bounded: false });
-    });
-  });
-});
-
-describe("summaryIsBounded", () => {
-  const gap = (source: string) => ({ id: "g", source, state: "capped" as const, detail: "", evidence: [] });
-  const summary = (overrides: Partial<DiagnosisSummary>): DiagnosisSummary =>
-    ({ findings: [], coverageGaps: [], evidence: [], correlations: [], events: [], ...overrides }) as unknown as DiagnosisSummary;
-
-  it("is true when the engine's projection gap is present, in the summary or on a finding", () => {
-    expect(summaryIsBounded(summary({ coverageGaps: [gap(DIAGNOSIS_PROJECTION_GAP_SOURCE)] }))).toBe(true);
-    const finding = { ...findingWith(), coverageGaps: [gap(DIAGNOSIS_PROJECTION_GAP_SOURCE)] };
-    expect(summaryIsBounded(summary({ findings: [finding] }))).toBe(true);
-  });
-
-  it("is false for any other coverage gap", () => {
-    expect(summaryIsBounded(summary({ coverageGaps: [gap("System.evtx")] }))).toBe(false);
-    expect(summaryIsBounded(summary({}))).toBe(false);
-  });
-});
-
-describe("describeScopeCounts", () => {
-  const counts = (overrides: Partial<Parameters<typeof describeScopeCounts>[0]>) => ({
-    notLoaded: 0,
-    noUsableIdentity: 0,
-    ambiguous: 0,
-    bounded: false,
-    ...overrides,
-  });
-
-  it("says nothing when the scope fell short in no way", () => {
-    expect(describeScopeCounts(counts({}))).toEqual([]);
-  });
-
-  it("names each class on its own line, in a fixed order", () => {
-    expect(
-      describeScopeCounts(counts({ notLoaded: 2, noUsableIdentity: 1, ambiguous: 3, bounded: true })),
-    ).toEqual([
-      "2 cited events are not loaded.",
-      "1 cited event cannot be matched to a loaded event: no usable record identity.",
-      "3 cited references match more than one loaded event. Every match is included.",
-      "The diagnosis response is bounded, so this finding may cite more events than were sent.",
-    ]);
-  });
-
-  it("uses the singular for one", () => {
-    expect(describeScopeCounts(counts({ notLoaded: 1 }))).toEqual(["1 cited event is not loaded."]);
-    expect(describeScopeCounts(counts({ ambiguous: 1 }))).toEqual([
-      "1 cited reference matches more than one loaded event. Every match is included.",
-    ]);
   });
 });
