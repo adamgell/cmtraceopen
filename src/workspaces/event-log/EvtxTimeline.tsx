@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { tokens, useMergedRefs } from "@fluentui/react-components";
+import { tokens } from "@fluentui/react-components";
 import {
   LOG_UI_FONT_FAMILY,
   getLogListMetrics,
@@ -42,8 +42,11 @@ function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
 }
 export function EvtxTimeline({
   nowEpoch,
-  bodyRef,
-}: { nowEpoch?: number; bodyRef?: React.Ref<HTMLDivElement> } = {}) {
+  selectionRecords,
+}: {
+  nowEpoch?: number;
+  selectionRecords?: readonly EvtxRecord[];
+} = {}) {
   const [liveNowEpoch, setLiveNowEpoch] = useState(() => Date.now());
   useEffect(() => {
     if (nowEpoch !== undefined) return;
@@ -127,7 +130,6 @@ export function EvtxTimeline({
 
   const hasMatches = sortedRecords.length > 0;
   const parentRef = useRef<HTMLDivElement>(null);
-  const scrollerRef = useMergedRefs(parentRef, bodyRef);
   const headerRef = useRef<HTMLDivElement>(null);
   const rowElementsRef = useRef(new Set<HTMLElement>());
   const previousUiRowKeysRef = useRef<readonly string[]>([]);
@@ -200,14 +202,15 @@ export function EvtxTimeline({
   }, []);
 
 
-  // A collapsed Table group can contain a selection made in Grouped or Correlation.
-  // Clear only when the record is filtered out or no longer loaded.
+  // Selection follows the active view's records, including collapsed groups. Timeline keeps
+  // unbrushed events selectable while this grid stays mounted with its brushed rows.
+  const selectionScope = selectionRecords ?? filteredRecords;
   useEffect(() => {
     if (selectedRecordId === null || rowIndexByRecordId.has(selectedRecordId)) return;
-    if (!filteredRecords.some((record) => record.id === selectedRecordId)) {
+    if (!selectionScope.some((record) => record.id === selectedRecordId)) {
       setSelectedRecordId(null);
     }
-  }, [filteredRecords, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
+  }, [selectionScope, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
@@ -381,7 +384,7 @@ export function EvtxTimeline({
 
   const scroller = (
     <div
-      ref={scrollerRef}
+      ref={parentRef}
       role="rowgroup"
       tabIndex={hasMatches ? undefined : 0}
       // Classic scrollbars can give a clipped header a smaller scroll range than the body.
