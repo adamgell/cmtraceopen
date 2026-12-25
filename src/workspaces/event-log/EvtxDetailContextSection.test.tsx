@@ -180,7 +180,7 @@ describe("when the section reads its window", () => {
     expect(queryTimelinePage).not.toHaveBeenCalled();
   });
 
-  it("withdraws a narrow result while another record at the same instant is loading", async () => {
+  it.each([false, true])("withdraws a narrow result while another record at the same instant is loading (reused ID %s)", async (reusedId) => {
     const { deps, queryWindow } = makeDeps();
     const items = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t));
     queryWindow.mockImplementationOnce(async (sessionId, startMs, endMs) =>
@@ -190,7 +190,8 @@ describe("when the section reads its window", () => {
     const view = render(tree({ deps }));
     await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
 
-    view.rerender(tree({ deps, selectedRecord: { ...recordFor(21), timestampEpoch: t } }));
+    const next = recordFor(21);
+    view.rerender(tree({ deps, selectedRecord: { ...next, id: reusedId ? record.id : next.id, timestampEpoch: t } }));
     await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(2));
     expect(within(section()).queryAllByRole("listitem")).toEqual([]);
     expect(section()).toHaveTextContent(READING_WINDOW_TEXT);

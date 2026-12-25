@@ -1153,6 +1153,7 @@ describe("what the dock does not claim", () => {
 
   it.each([
     ["the view is narrowed", { scope: { visibleCount: 1, loadedCount: 9, textLogCount: 0 } }, false, /Events hidden by the current filters/],
+    ["only open text logs are scoped", { scope: { visibleCount: 1, loadedCount: 1, textLogCount: 0, textLogsScoped: true } }, false, /No other visible sources/],
     ["the scope is not known", { scope: null }, false, /Events hidden by the current filters/],
     ["a source was not fully read", {}, true, /Some sources were not fully read/],
   ] as [string, CountsOptions, boolean, RegExp][])("qualifies the claim when %s", (_why, extra, unread, text) => {

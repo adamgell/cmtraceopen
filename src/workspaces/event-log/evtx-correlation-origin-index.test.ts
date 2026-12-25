@@ -966,7 +966,7 @@ describe("linkCountsByRecord", () => {
     const index = indexOf(loaded);
     for (const candidates of [[first, second], [second, first]]) {
       const origins = originLookup([a.item], candidates.map((row) => ({
-        origin: originOf(row, { stableId: rid(2) }), reason: "missingTimestamp" as const,
+        origin: originOf(row, { stableId: rid(2) }), reason: "missingTimestamp" as const, message: null,
       })));
       const scope = scopeForChain(
         { memberIds: [], unresolvedMemberIds: [rid(2)] }, origins, index, { edgeInputComplete: true },

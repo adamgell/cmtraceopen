@@ -435,7 +435,10 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
       : selected.status === "ambiguous"
         ? items.filter((item) => !naming.has(timelineOriginId(item.origin)))
         : items;
-  const scopeNarrowed = pairedCounts === null ? true : scopeDisclosure(pairedCounts.scope) !== null;
+  const scopeNarrowed =
+    pairedCounts === null ||
+    pairedCounts.scope?.textLogsScoped === true ||
+    scopeDisclosure(pairedCounts.scope) !== null;
   return {
     kind: "read",
     record,

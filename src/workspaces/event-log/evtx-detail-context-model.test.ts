@@ -1016,6 +1016,7 @@ describe("an empty list, and the absence claim", () => {
 
   it.each([
     ["the scope is narrowed", { counts: countsFor([], { scope: { visibleCount: 1, loadedCount: 9, textLogCount: 0 } }) }],
+    ["only open text logs are scoped", { counts: countsFor([], { scope: { visibleCount: 1, loadedCount: 1, textLogCount: 0, textLogsScoped: true } }) }],
     ["the scope is not known", { counts: countsFor([], { scope: null }) }],
     ["a source was not fully read", { unreadSources: true }],
     ["the pair is an earlier session's", { counts: countsFor([], { updating: true }) }],

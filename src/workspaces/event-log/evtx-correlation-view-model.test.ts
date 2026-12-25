@@ -47,6 +47,7 @@ import {
   isProvenUnplaced,
   listedRows,
   partitionUnplaced,
+  sessionSpeaksForAbsence,
 } from "./evtx-correlation-view-model";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { TIME_RANGE_SEPARATOR } from "./evtx-time";
@@ -437,26 +438,19 @@ describe("evidenceForEdge", () => {
   ];
 
   it("takes the rows of the edge's two endpoints for a key the edge carries", () => {
-    const rows = evidenceForEdge(
-      { evidence },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge({ evidence, left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] });
     expect(rows).toEqual([evidence[0], evidence[1]]);
   });
 
   it("reads the related-activity alias as the activity id, as the engine does", () => {
-    const rows = evidenceForEdge(
-      { evidence: [requireFixture(evidence[1])] },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge({
+      evidence: [requireFixture(evidence[1])], left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }],
+    });
     expect(rows).toHaveLength(1);
   });
 
   it("leaves out another edge's row on a shared endpoint, a third entry's row, and a different key kind with the same value", () => {
-    const rows = evidenceForEdge(
-      { evidence },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge({ evidence, left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] });
     expect(rows).not.toContain(evidence[2]); // b's sessionId=y belongs to the edge b-c
     expect(rows).not.toContain(evidence[4]); // z is no endpoint
     expect(rows).not.toContain(evidence[5]); // sessionId=x is not the activityId key
@@ -464,7 +458,7 @@ describe("evidenceForEdge", () => {
 
   it("is empty for an edge with no second endpoint", () => {
     expect(
-      evidenceForEdge({ evidence }, { left: "a", right: null, keys: [{ kind: "activityId", value: "x" }] }),
+      evidenceForEdge({ evidence, left: "a", right: null, keys: [{ kind: "activityId", value: "x" }] }),
     ).toEqual([]);
   });
 });
@@ -1293,11 +1287,11 @@ describe("memberLinkSummary", () => {
   it("counts distinct exact and candidate partners and ignores edges that are not links", () => {
     const summary = memberLinkSummary({
       edges: [
-        { left: "a", right: "b", strength: "exact", keys: [] },
-        { left: "a", right: "c", strength: "candidate", keys: [] },
-        { left: "a", right: "d", strength: "ambiguous", keys: [] },
-        { left: "b", right: "a", strength: "exact", keys: [] },
-        { left: "e", right: null, strength: "exact", keys: [] },
+        { left: "a", right: "b", strength: "exact", keys: [], evidence: [] },
+        { left: "a", right: "c", strength: "candidate", keys: [], evidence: [] },
+        { left: "a", right: "d", strength: "ambiguous", keys: [], evidence: [] },
+        { left: "b", right: "a", strength: "exact", keys: [], evidence: [] },
+        { left: "e", right: null, strength: "exact", keys: [], evidence: [] },
       ],
     });
     expect(summary.get("a")).toEqual({ exact: 1, candidate: 1 });
@@ -1305,5 +1299,72 @@ describe("memberLinkSummary", () => {
     expect(summary.get("c")).toEqual({ exact: 0, candidate: 1 });
     expect(summary.has("d")).toBe(false);
     expect(summary.has("e")).toBe(false);
+  });
+});
+
+/**
+ * "The session can speak for an absent link" is one predicate (#843): the plot's "Not linked" label
+ * reads it, and so does the Details context list when it decides whether a missing link icon needs
+ * a caveat. Each of the four conditions is pinned alone.
+ */
+describe("sessionSpeaksForAbsence", () => {
+  const clear = classifyCoverageGaps([], 0);
+  const speaks = {
+    edgeInputComplete: true,
+    narrowed: false,
+    gaps: clear,
+    memberIds: [rid(1), rid(2)],
+  };
+
+  it("holds when every edge is loaded, nothing is narrowed, no gap clears completeness and none names a member", () => {
+    expect(sessionSpeaksForAbsence(speaks)).toBe(true);
+    expect(sessionSpeaksForAbsence({ ...speaks, memberIds: [] })).toBe(true);
+  });
+
+  it("does not hold when an edge was not loaded", () => {
+    expect(sessionSpeaksForAbsence({ ...speaks, edgeInputComplete: false })).toBe(false);
+  });
+
+  it("does not hold for a narrowed view", () => {
+    expect(sessionSpeaksForAbsence({ ...speaks, narrowed: true })).toBe(false);
+  });
+
+  it("does not hold when a limit or truncation gap exists", () => {
+    const limit = classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1);
+    expect(limit.global).toBe(true);
+    expect(sessionSpeaksForAbsence({ ...speaks, gaps: limit })).toBe(false);
+  });
+
+  it("does not hold when the preview does not show every gap, or the gap count is not known", () => {
+    expect(sessionSpeaksForAbsence({ ...speaks, gaps: classifyCoverageGaps([], 3) })).toBe(false);
+    expect(sessionSpeaksForAbsence({ ...speaks, gaps: classifyCoverageGaps([], null) })).toBe(false);
+  });
+
+  it("does not hold when a gap names any member, placed or not, for every member's key may be lost", () => {
+    const named = classifyCoverageGaps([{ source: rid(2), reason: "x" }], 1);
+    expect(sessionSpeaksForAbsence({ ...speaks, gaps: named })).toBe(false);
+    // A gap that names an origin that is not a member does not bear on the members.
+    const other = classifyCoverageGaps([{ source: rid(70), reason: "x" }], 1);
+    expect(sessionSpeaksForAbsence({ ...speaks, gaps: other })).toBe(true);
+  });
+
+  it("takes the members from any iterable", () => {
+    const named = classifyCoverageGaps([{ source: rid(2), reason: "x" }], 1);
+    expect(sessionSpeaksForAbsence({ ...speaks, gaps: named, memberIds: new Set([rid(2)]) })).toBe(false);
+    expect(sessionSpeaksForAbsence({ ...speaks, gaps: named, memberIds: new Set([rid(1)]) })).toBe(true);
+  });
+
+  it("is the rule the plot's 'Not linked' label follows", () => {
+    const T0 = Date.UTC(2026, 9, 6, 10, 20, 0);
+    const items = [eventItem(1, T0), eventItem(2, T0 + 6_000)];
+    const chain = chainOf(fixtureEdges("exactPair"), items);
+    const labelWith = (view: Partial<typeof VIEW>) =>
+      buildChainPlot({ ...VIEW, ...view, chain, itemsById: mapOf(items), nearby: [eventItem(9, T0 + 3_000)] })
+        .nearby[0]?.linkLabel;
+    expect(labelWith({})).toBe(NOT_LINKED_LABEL);
+    expect(labelWith({ edgeInputComplete: false })).toBe(NO_LOADED_LINK_LABEL);
+    expect(labelWith({ narrowed: true })).toBe(NO_LOADED_LINK_LABEL);
+    expect(labelWith({ gaps: classifyCoverageGaps([{ source: "correlation", reason: "x" }], 1) })).toBe(NO_LOADED_LINK_LABEL);
+    expect(labelWith({ gaps: classifyCoverageGaps([{ source: rid(2), reason: "x" }], 1) })).toBe(NO_LOADED_LINK_LABEL);
   });
 });

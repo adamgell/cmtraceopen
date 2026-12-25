@@ -24,6 +24,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
+import type { EvtxRecord } from "./types";
 import { CorrelationLoadCancelled, messageOf, sessionKeyOf } from "./evtx-correlation-load";
 import {
   DEFAULT_CORRELATION_WINDOW_DEPS,
@@ -43,7 +44,7 @@ interface UseEvtxCorrelationWindowOptions {
   /** The selected event's instant, or null when there is nothing to read around (none, or untimed). */
   centerMs: number | null;
   halfWidthMs: number;
-  widening?: CorrelationWindowWidening & { selectionId: number };
+  widening?: CorrelationWindowWidening & { selection: EvtxRecord };
   /** The surface is shown and expanded. A collapsed or hidden one reads nothing. */
   active: boolean;
   selectionSettleMs?: number;
@@ -63,12 +64,12 @@ interface EvtxCorrelationWindowState {
 interface CorrelationWindowRead {
   window: LoadedCorrelationWindow;
   requestedWidthMs: number;
-  selectionId: number | null;
+  selection: EvtxRecord | null;
 }
 
 export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOptions): EvtxCorrelationWindowState {
   const { status, centerMs, halfWidthMs, active } = options;
-  const selectionId = options.widening?.selectionId ?? null;
+  const selection = options.widening?.selection ?? null;
   const selectionSettleMs = options.selectionSettleMs ?? CORRELATION_SELECTION_SETTLE_MS;
   const sessionSettleMs = options.sessionSettleMs ?? CORRELATION_SETTLE_MS;
   const key = sessionKeyOf(status);
@@ -105,7 +106,7 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
       !retrying &&
       previous !== null &&
       previous.requestedWidthMs === halfWidthMs &&
-      previous.selectionId === selectionId &&
+      previous.selection === selection &&
       previous.window.windowItems !== null &&
       previous.window.stoppedBy !== "error" &&
       previous.window.sessionKey === key &&
@@ -133,7 +134,7 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
           widening: wideningRef.current,
         });
         if (cancelled()) return;
-        const completed = { window: result, requestedWidthMs: halfWidthMs, selectionId };
+        const completed = { window: result, requestedWidthMs: halfWidthMs, selection };
         readRef.current = completed;
         setRead(completed);
         setReading(false);
@@ -156,7 +157,7 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
           calls: 0,
         };
         readRef.current = null;
-        setRead({ window: failed, requestedWidthMs: halfWidthMs, selectionId });
+        setRead({ window: failed, requestedWidthMs: halfWidthMs, selection });
         setReading(false);
       }
     })();
@@ -164,12 +165,12 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
     // `status` is read through its key: a new object for the same session and revision is the same
     // session, and the settle constants and deps are read when the request starts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, key, centerMs, halfWidthMs, selectionId, retryNonce]);
+  }, [active, key, centerMs, halfWidthMs, selection, retryNonce]);
 
   const retry = useCallback(() => {
     retryRef.current = true;
     setRetryNonce((nonce) => nonce + 1);
   }, []);
 
-  return { window: read?.selectionId === selectionId ? read.window : null, reading, retry };
+  return { window: read?.selection === selection ? read.window : null, reading, retry };
 }
