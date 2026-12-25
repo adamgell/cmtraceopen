@@ -466,6 +466,34 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(chain?.title).toBe("103 · message 3");
   });
 
+  it("excludes a shared placed and unplaced ID from unplaced proof", async () => {
+    const session = new FakeSession({ itemCount: 4, pairs: [[1, 3]], unplacedCount: 2 });
+    const first = itemAt(1);
+    if (first.origin.kind !== "event") throw new Error("expected event");
+    const page = session.page();
+    const other = { ...first.origin, provider: "Other" };
+    const props = session.props({
+      needItems: true,
+      initialPage: {
+        ...page,
+        unplacedPreview: page.unplacedPreview.map((entry, index) => ({
+          ...entry,
+          origin: index === 0 ? other : itemAt(20).origin,
+        })),
+      },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+
+    expect(result.current.origins?.get("item-1")).toHaveLength(2);
+    expect(result.current.itemsById.has("item-1")).toBe(false);
+    const { unplaced } = result.current;
+    expect(unplaced.scanComplete).toBe(true);
+    expect(unplaced.unplacedListComplete).toBe(true);
+    expect(unplaced.unplacedIds.has("item-1")).toBe(false);
+    expect(unplaced.unplacedIds.has("item-20")).toBe(true);
+  });
+
   it("looks up the endpoints across a large timeline", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200], [2_400, 7]] });
     const props = session.props({ needItems: true });
