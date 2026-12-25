@@ -195,8 +195,6 @@ function visibleRecordsInListOrder(
       filterSearch: state.filterSearch,
       quickFilter: state.quickFilter,
       timeWindow: state.timeWindow,
-      timeRange: state.timeRange,
-      scopeRecords: state.recordScope?.records ?? null,
       visibleColumns: state.columnConfig.order,
       timeZoneMode: state.timeZoneMode,
       nowEpoch,

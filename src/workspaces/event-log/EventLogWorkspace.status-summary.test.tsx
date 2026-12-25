@@ -166,8 +166,6 @@ describe("EventLogWorkspace status summary", () => {
       visibleColumns: state.columnConfig.order,
       timeZoneMode: state.timeZoneMode,
       timeWindow: state.timeWindow,
-      timeRange: state.timeRange,
-      scopeRecords: state.recordScope?.records ?? null,
     });
     expect(gridRows).toHaveLength(1);
     expect(visibleSummary()?.events).toMatchObject({
