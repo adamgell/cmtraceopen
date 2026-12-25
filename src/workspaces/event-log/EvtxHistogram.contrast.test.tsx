@@ -1,3 +1,4 @@
+import { requireFixture } from "../../test-utils/require-fixture";
 import { tokens } from "@fluentui/react-components";
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -70,7 +71,7 @@ function toHex(color: string): string {
 
 /** The resolved colour of a `var(--token)` the component wrote, or the plain colour. */
 function resolved(value: string, themeId: string): string {
-  const theme = themes.find((candidate) => candidate.id === themeId)!;
+  const theme = requireFixture(themes.find((candidate) => candidate.id === themeId));
   return toHex(resolveToken(value, theme));
 }
 
@@ -92,14 +93,14 @@ interface PaintModel {
 function paintModel(container: HTMLElement, themeId: string, order?: string[]): PaintModel {
   const surface = resolved(tokens.colorNeutralBackground1, themeId);
   const layers = [...container.querySelectorAll<HTMLElement>("[data-evtx-layer]")];
-  const documentOrder = layers.map((layer) => layer.dataset.evtxLayer!);
+  const documentOrder = layers.map((layer) => requireFixture(layer.dataset.evtxLayer));
   const sequence = order ?? documentOrder;
-  const washLayer = layers.find((layer) => layer.dataset.evtxLayer === "wash")!;
+  const washLayer = requireFixture(layers.find((layer) => layer.dataset.evtxLayer === "wash"));
   const opacity = Number(washLayer.style.opacity);
   const fill = resolved(washLayer.style.backgroundColor, themeId);
   const barColors = new Map<string, string>();
   for (const segment of container.querySelectorAll<HTMLElement>("[data-evtx-level]")) {
-    barColors.set(segment.dataset.evtxLevel!, toHex(segment.style.backgroundColor));
+    barColors.set(requireFixture(segment.dataset.evtxLevel), toHex(segment.style.backgroundColor));
   }
   const bars: Record<string, number> = {};
   for (const [level, color] of barColors) {
@@ -119,7 +120,7 @@ function paintModel(container: HTMLElement, themeId: string, order?: string[]): 
   const edges = layers
     .filter((layer) => layer.dataset.evtxLayer === "edge")
     .map((layer) => {
-      const color = resolved(/var\([^)]*\)/.exec(layer.style.borderLeft)![0], themeId);
+      const color = resolved(requireFixture(/var\([^)]*\)/.exec(layer.style.borderLeft))[0], themeId);
       return { onSurface: contrastRatio(color, surface), onWash: contrastRatio(color, wash) };
     });
   return { order: documentOrder, bars, edges, opacity };
@@ -157,7 +158,7 @@ describe("the brushed range keeps every level bar at 3:1 (issue #835, Adam's cri
     "draws the wash at the opacity solved from the token map in %s",
     (themeId) => {
       const { container } = renderBrushed(themeId);
-      const theme = themes.find((candidate) => candidate.id === themeId)!;
+      const theme = requireFixture(themes.find((candidate) => candidate.id === themeId));
       expect(paintModel(container, themeId).opacity).toBe(solveBrushOpacity(brushPaletteFor(theme)));
     },
   );
@@ -202,8 +203,8 @@ describe("the brushed range keeps every level bar at 3:1 (issue #835, Adam's cri
 
   it("paints the wash behind the bars in the document, not by a z-index that could be changed alone", () => {
     const { container } = renderBrushed("light");
-    const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
-    const bars = container.querySelector<HTMLElement>('[data-evtx-layer="bars"]')!;
+    const wash = requireFixture(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'));
+    const bars = requireFixture(container.querySelector<HTMLElement>('[data-evtx-layer="bars"]'));
     expect(wash.compareDocumentPosition(bars) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(wash.style.zIndex).toBe("");
     expect(bars.style.zIndex).toBe("");
@@ -211,7 +212,7 @@ describe("the brushed range keeps every level bar at 3:1 (issue #835, Adam's cri
 
   it("names the brush colours by token: the wash, and the borders on colorNeutralStrokeAccessible", () => {
     const { container } = renderBrushed("light");
-    const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
+    const wash = requireFixture(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'));
     expect(wash.style.backgroundColor).toBe("var(--colorNeutralBackground1Selected)");
     for (const edge of container.querySelectorAll<HTMLElement>('[data-evtx-layer="edge"]')) {
       expect(edge.style.borderLeft).toContain("var(--colorNeutralStrokeAccessible)");
