@@ -548,6 +548,26 @@ export function buildAxisTicks(histogram: EvtxHistogram, mode: EvtxTimeZoneMode)
   return ticks;
 }
 
+export function fitAxisTicks(ticks: AxisTick[], width: number, fontSize: number): AxisTick[] {
+  if (width <= 0 || ticks.length === 0) return ticks;
+  // Keep the bucket edges fixed. Endpoints face inward while interior labels are centered.
+  const labelWidth = Math.max(...ticks.map((tick) => tick.label.length)) * fontSize * 0.625;
+  if (width < labelWidth) return [];
+  if (ticks.length === 1 || width < 2 * labelWidth + 8) return [ticks[0]];
+  const last = ticks.length - 1;
+  for (let step = 1; step < last; step++) {
+    if (last % step !== 0) continue;
+    const subset = ticks.filter((_, index) => index % step === 0);
+    const fits = subset.every((tick, i) => {
+      if (i === 0) return true;
+      const gap = (tick.fraction - subset[i - 1].fraction) * width;
+      return gap >= labelWidth * (i === 1 || i === subset.length - 1 ? 1.5 : 1) + 8;
+    });
+    if (fits) return subset;
+  }
+  return [ticks[0], ticks[last]];
+}
+
 /** The caption for records the chart cannot place. */
 export function describeUntimed(untimed: number): string {
   return untimed === 1

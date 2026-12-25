@@ -39,6 +39,7 @@ import {
   buildAxisTicks,
   describeCoverage,
   describeUntimed,
+  fitAxisTicks,
 } from "./evtx-histogram";
 import { brushPaletteFor, solveBrushOpacity } from "./evtx-histogram-brush";
 import {
@@ -238,7 +239,7 @@ const useStyles = makeStyles({
     width: `${LABEL_WIDTH_PX}px`,
     paddingRight: `${LABEL_PAD_PX}px`,
     textAlign: "right",
-    whiteSpace: "nowrap",
+    overflowWrap: "anywhere",
     fontFamily: tokens.fontFamilyNumeric,
     fontVariantNumeric: "tabular-nums",
   },
@@ -508,10 +509,13 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
   const smallPx = Math.max(10, fontSize - 3);
   const axisHeight = Math.max(16, Math.round(axisPx * 1.5));
   const captionLine = Math.round(smallPx * 1.4);
-  const ticks = useMemo(() => buildAxisTicks(view.axis, timeZoneMode), [view, timeZoneMode]);
+  const [plotWidth, setPlotWidth] = useState(0);
+  const ticks = useMemo(
+    () => fitAxisTicks(buildAxisTicks(view.axis, timeZoneMode), plotWidth, axisPx),
+    [view.axis, timeZoneMode, plotWidth, axisPx],
+  );
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [plotWidth, setPlotWidth] = useState(0);
   useLayoutEffect(() => setHover(null), [busy, view, plotWidth, laneHeight]);
   const dpr = useDevicePixelRatio();
   const forced = useMediaMatch(FORCED_COLORS_QUERY);
@@ -991,13 +995,13 @@ export function EvtxSwimlaneView({ records, loading }: EvtxSwimlaneViewProps) {
       <div
         aria-hidden="true"
         className={styles.axisRow}
-        style={{ height: `${axisHeight}px`, fontSize: `${axisPx}px`, lineHeight: `${axisHeight}px`, color: TEXT_COLOR }}
+        style={{ minHeight: `${axisHeight}px`, fontSize: `${axisPx}px`, lineHeight: `${axisHeight}px`, color: TEXT_COLOR }}
       >
         <span className={styles.zone} data-evtx-zone>
           {zone}
         </span>
         <div className={styles.plotArea}>
-          <div className={styles.axis}>
+          <div className={styles.axis} style={{ width: plotWidth }}>
             {ready &&
               ticks.map((tick) => (
                 <span

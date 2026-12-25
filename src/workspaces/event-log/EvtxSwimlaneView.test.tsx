@@ -324,6 +324,26 @@ describe("EvtxSwimlaneView", () => {
     ]);
   });
 
+  it.each([100, 200, 400, 1800])("fits historical dates on a %i px swimlane plot at the largest font", (width) => {
+    useUiStore.setState({ logListFontSize: 20 });
+    rectSpy.mockImplementation(
+      () => ({ left: LEFT, top: 0, right: LEFT + width, bottom: 100, width, height: 100, x: LEFT, y: 0, toJSON: () => ({}) }) as DOMRect,
+    );
+    const records = [
+      rec({ timestampEpoch: Date.UTC(2024, 2, 3, 10) }),
+      rec({ timestampEpoch: Date.UTC(2024, 8, 1, 10), level: "Error" }),
+    ];
+    const labels = buildAxisTicks(buildHistogram(records, "utc"), "utc").map((tick) => tick.label);
+    expect(labels).toHaveLength(7);
+    expect(labels[0]).toContain("2024");
+    const { container } = render(<EvtxSwimlaneView records={records} loading={false} />);
+    const ticks = Array.from(container.querySelectorAll("[data-evtx-tick]"), (tick) => tick.textContent);
+    if (width === 100) expect(ticks).toEqual([]);
+    else if (width === 200) expect(ticks).toEqual([labels[0]]);
+    else if (width === 400) expect(ticks).toEqual([labels[0], labels[6]]);
+    else expect(ticks).toEqual(labels);
+  });
+
   it("shares the histogram's axis: the same ticks, and the zone beside the lanes", () => {
     const records = sample();
     const { container } = render(<EvtxSwimlaneView records={records} loading={false} />);

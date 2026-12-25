@@ -36,6 +36,7 @@ import {
   describeCoverage,
   describeFigure,
   describeUntimed,
+  fitAxisTicks,
   fitScale,
   type EvtxHistogram as HistogramData,
 } from "./evtx-histogram";
@@ -235,26 +236,6 @@ interface EvtxHistogramProps {
   records: readonly EvtxRecord[];
   /** A load is running: the records are being replaced and nothing can be said about them. */
   loading: boolean;
-}
-
-function fitAxisTicks(ticks: ReturnType<typeof buildAxisTicks>, width: number, fontSize: number) {
-  if (width <= 0 || ticks.length === 0) return ticks;
-  // Keep the bucket edges fixed. Endpoints face inward while interior labels are centered.
-  const labelWidth = Math.max(...ticks.map((tick) => tick.label.length)) * fontSize * 0.625;
-  if (width < labelWidth) return [];
-  if (ticks.length === 1 || width < 2 * labelWidth + 8) return [ticks[0]];
-  const last = ticks.length - 1;
-  for (let step = 1; step < last; step++) {
-    if (last % step !== 0) continue;
-    const subset = ticks.filter((_, index) => index % step === 0);
-    const fits = subset.every((tick, i) => {
-      if (i === 0) return true;
-      const gap = (tick.fraction - subset[i - 1].fraction) * width;
-      return gap >= labelWidth * (i === 1 || i === subset.length - 1 ? 1.5 : 1) + 8;
-    });
-    if (fits) return subset;
-  }
-  return [ticks[0], ticks[last]];
 }
 
 export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
