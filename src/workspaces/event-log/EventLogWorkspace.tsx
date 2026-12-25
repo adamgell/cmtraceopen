@@ -521,6 +521,15 @@ export function EventLogWorkspace() {
   } | null>(null);
   const analysisStatus = analysis?.status ?? null;
   const initialTimelinePage = analysis?.page ?? null;
+  // Keep the latest hidden arrivals in the published scope while a replacement is pending.
+  if (
+    analysis &&
+    sourceMode === "live" &&
+    analysis.snapshot.records === analysisRecords &&
+    analysis.scope.loadedCount !== records.length
+  ) {
+    setAnalysis({ ...analysis, scope: { ...analysis.scope, loadedCount: records.length } });
+  }
   const analysisScope = analysis?.scope ?? null;
   const [timelinePending, setTimelinePending] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
@@ -714,7 +723,7 @@ export function EventLogWorkspace() {
             sessionId: result.status.sessionId,
             revision: result.status.revision,
           });
-          // Visible counts belong to the session. Loaded counts include arrivals during the build.
+          // Visible counts belong to the session. Hidden live arrivals can update the loaded count after publication.
           const current = useEvtxStore.getState();
           let visibleTextCount = 0;
           let loadedCount = current.records.length;
