@@ -1522,6 +1522,37 @@ describe("an origin the engine compacted (a record that reached the engine whole
     expect(recordLinkStatus(result, requireFixture(loaded[1]))).toEqual({ kind: "linked", count: 1, atLeast: false });
   });
 
+  it.each([
+    { machines: ["HOST-A"], expected: [true, false, false] },
+    { machines: ["HOST-A", "HOST-B"], expected: [true, true, false] },
+    { machines: [null], expected: [true, true, true] },
+  ])("limits missing record IDs to compatible machines for $machines", ({ machines, expected }) => {
+    const rows = [
+      record(8, { computer: "HOST-A" }),
+      record(9, { computer: "HOST-B" }),
+      record(10, { computer: "HOST-C" }),
+    ];
+    const origins = machines.map((machine) =>
+      itemOf(engineOriginOf(rows[0], { recordId: 0, recordIdText: null, stableId: rid(7), machine })),
+    );
+    const partner = fixturePair(1);
+    for (const reverse of [false, true]) {
+      const loaded = [...rows, partner.source];
+      const items = [...origins, partner.item];
+      if (reverse) {
+        loaded.reverse();
+        items.reverse();
+      }
+      const result = linkCountsByRecord(
+        linkPartnerCounts([{ left: rid(7), right: rid(1) }]),
+        originLookup(items, []),
+        indexOf(loaded),
+        { records: loaded, edgeInputComplete: true, scanComplete: true, gaps: CLEAR_GAPS },
+      );
+      expect(rows.map((row) => result.unknownRecords.has(row))).toEqual(expected);
+    }
+  });
+
   it("marks the records of a lane unknown when an origin there has no usable identity, with a long source and channel", () => {
     const label = vectorText("bundle-path-276");
     const channel = vectorText("ascii-257");

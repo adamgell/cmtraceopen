@@ -238,7 +238,10 @@ export function makeData(options: DataOptions): EvtxCorrelationData {
   }
   const list = options.unplacedList === undefined ? EMPTY_UNPLACED_LIST : options.unplacedList;
   const hasItems = options.hasItems ?? true;
-  const items = hasItems ? options.items : [];
+  const allItems = hasItems ? options.items : [];
+  const origins = originLookup(allItems, list.items);
+  const items = allItems.filter(({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))));
+  const unplacedListComplete = options.unplaced?.unplacedListComplete ?? (list.total !== null && list.items.length === list.total);
   const model = buildCorrelationChains({
     items,
     timelineEdges: options.edges,
@@ -253,7 +256,7 @@ export function makeData(options: DataOptions): EvtxCorrelationData {
     model,
     hasItems,
     itemsById,
-    origins: originLookup(itemsById.values(), []),
+    origins: !hasItems || !unplacedListComplete ? null : origins,
     edges: {
       loaded: options.edges.length,
       totalEdges: knownEdgeTotal(options.totalEdges ?? options.edges.length),
@@ -270,7 +273,7 @@ export function makeData(options: DataOptions): EvtxCorrelationData {
     // contradiction (a complete list with an unknown count) has to say so with `unplaced`.
     unplaced: {
       scanComplete: true,
-      unplacedListComplete: list.total !== null && list.items.length === list.total,
+      unplacedListComplete,
       unplacedIds: new Set(list.items.map((item) => timelineOriginId(item.origin))),
       ...options.unplaced,
     },
