@@ -7,7 +7,6 @@ import {
   buildSameIdSeries,
   correlationBreakdown,
   describeScopeCounts,
-  DIAGNOSIS_NESTED_ROW_CAP,
   DIAGNOSIS_PROJECTION_GAP_SOURCE,
   eventEvidenceLabel,
   evidenceMatchesRecord,
@@ -505,12 +504,13 @@ describe("scopeForFinding", () => {
     expect(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
   });
 
-  it("marks the scope bounded at the engine's evidence cap, and when the response was bounded", () => {
-    const refs = (n: number) => Array.from({ length: n }, (_, i) => evidence({ recordId: 1001 + i }));
+  it("distinguishes a complete four-reference finding from an actual omission", () => {
     const loaded = [1, 2, 3, 4, 5].map((n) => record(n));
-    expect(find(findingWith(...refs(DIAGNOSIS_NESTED_ROW_CAP - 1)), loaded).counts.bounded).toBe(false);
-    expect(find(findingWith(...refs(DIAGNOSIS_NESTED_ROW_CAP)), loaded).counts.bounded).toBe(true);
-    expect(find(findingWith(...refs(1)), loaded, true).counts.bounded).toBe(true);
+    const complete = findingWith(...[1001, 1002, 1003, 1004].map((recordId) => evidence({ recordId })));
+    expect(find(complete, loaded).counts.bounded).toBe(false);
+    const shortened = findingWith(evidence({ recordId: 1001 }));
+    expect(find({ ...shortened, evidenceOmitted: 1 }, loaded).counts.bounded).toBe(true);
+    expect(find(shortened, loaded, true).counts.bounded).toBe(true);
   });
 
   it("is an empty scope for a finding that cites no event", () => {
