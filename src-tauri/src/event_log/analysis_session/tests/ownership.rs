@@ -1,6 +1,90 @@
 use super::*;
 
 #[test]
+fn unplaced_service_preview_redacts_complete_addresses_and_marks_transport_omission() {
+    let prefix = format!("Service stopped. {}", " ".repeat(8134));
+    let address = "CaseyProbe@example.test";
+    let full = format!("{prefix}{address}\nThe service wrote another diagnostic line.");
+    let short = format!("Service stopped. {address}");
+    // The transport keeps the digest but never a partial account.
+    let clipped = "Message omitted by the analysis transport limit …[truncated:027f87c77529574b]";
+    assert!(full.len() > 8_192);
+    assert!(clipped.len() < 8_192);
+
+    let untimed = |id, message: &str| {
+        let mut event = record(id, 0, message);
+        event.timestamp.clear();
+        event.timestamp_epoch = None;
+        event.channel = "System".into();
+        event.provider = "Service Control Manager".into();
+        event.event_id = 7036;
+        event
+    };
+    let projected = |id, original: &str, sent: &str| {
+        let mut event = untimed(id, original);
+        let original_bytes =
+            serde_json::to_vec(&event).unwrap().len() + 8 * 1024 * 1024 + "<Event></Event>".len();
+        event.message = sent.to_owned();
+        EventLogAnalysisRecordInput {
+            record: event,
+            original_serialized_bytes: Some(original_bytes as u64),
+            message_omitted: sent != original,
+        }
+    };
+    let wire = serde_json::to_value([
+        EventLogAnalysisRecordInput::complete(untimed(7, &full)),
+        projected(8, &short, &short),
+        projected(9, &full, clipped),
+    ])
+    .unwrap();
+    assert!(wire[0]["originalSerializedBytes"].is_null());
+    for index in [1, 2] {
+        assert!(wire[index]["originalSerializedBytes"].as_u64().unwrap() > 8 * 1024 * 1024);
+    }
+    assert_eq!(wire[2]["record"]["message"].as_str(), Some(clipped));
+
+    assert!(wire[1].get("messageOmitted").is_none());
+    assert_eq!(wire[2]["messageOmitted"], true);
+    let mut invalid = wire.clone();
+    invalid[2]["record"]["message"] = serde_json::json!("CaseyProbe");
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    assert!(session
+        .append_inputs(serde_json::from_value(invalid).unwrap(), Vec::new())
+        .is_err());
+    session
+        .append_inputs(serde_json::from_value(wire).unwrap(), Vec::new())
+        .unwrap();
+    session.finalize().unwrap();
+    let page = serde_json::to_value(session.page(0, 1).unwrap()).unwrap();
+    assert_eq!(page["totalUnplaced"].as_u64(), Some(3));
+    let rows = page["unplacedPreview"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for id in [7_u64, 8, 9] {
+        let row = rows
+            .iter()
+            .find(|row| row["origin"]["recordId"].as_u64() == Some(id))
+            .expect("unplaced origin retained");
+        let id_text = id.to_string();
+        assert_eq!(
+            row["origin"]["recordIdText"].as_str(),
+            Some(id_text.as_str())
+        );
+        assert_eq!(row["reason"].as_str(), Some("missingTimestamp"));
+        let message = row["message"].as_str().unwrap();
+        assert!(!message.is_empty());
+        assert!(
+            !message.contains("CaseyProbe"),
+            "account text survived for record {id}"
+        );
+        assert_eq!(row["messageProjected"].as_bool() == Some(true), id == 9);
+        if id != 9 {
+            assert!(message.starts_with("Service stopped."));
+            assert!(message.contains("[upn:"));
+        }
+    }
+}
+
+#[test]
 fn unplaced_preview_bounds_both_messages_without_losing_navigation() {
     let lead = "Enrollment failed for ";
     let upn = "jane.doe@long-identity.fixture.redaction-boundary.example.invalid";

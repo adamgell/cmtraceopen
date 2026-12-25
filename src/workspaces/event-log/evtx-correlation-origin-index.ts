@@ -472,6 +472,7 @@ export function linkCountsByRecord(
   }
   if (unknownLanes.size > 0) {
     for (const record of options.records) {
+      if (record.originKind === "log") continue;
       for (const origin of unknownLanes.values()) {
         if (
           timelineTextMatches(origin.source, record.sourceLabel) &&

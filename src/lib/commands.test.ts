@@ -1683,6 +1683,52 @@ describe("event-log manifest commands", () => {
     },
   );
 
+  it.each([
+    ["unsafe row ID", { id: Number.MAX_SAFE_INTEGER + 1 }],
+    ["event ID above u32", { eventId: 0x1_0000_0000 }],
+    ["unsafe record ID without exact text", { eventRecordId: Number.MAX_SAFE_INTEGER + 1 }],
+    ["noncanonical record ID text", { eventRecordIdText: "0042" }],
+    ["mismatched record ID text", { eventRecordIdText: "43" }],
+    ["record ID above u64", {
+      eventRecordId: Number("18446744073709551616"),
+      eventRecordIdText: "18446744073709551616",
+    }],
+  ] as const)("rejects invalid parse event identity (%s)", async (_label, identity) => {
+    invokeMock.mockResolvedValueOnce({
+      records: [{ ...validEventRecord, ...identity }],
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      totalRecords: 1,
+      parseErrors: 0,
+      errorMessages: [],
+    });
+
+    await expect(parseEventLogManifest({ entries: [], coverage: [] })).rejects.toThrow(
+      "Command 'evtx_parse_manifest' returned an invalid response.",
+    );
+  });
+
+  it("preserves distinct exact u64 parse event identities with the same numeric projection", async () => {
+    const records = ["18446744073709551614", "18446744073709551615"].map(
+      (eventRecordIdText, index) => ({
+        ...validEventRecord,
+        id: index + 1,
+        eventRecordId: Number(eventRecordIdText),
+        eventRecordIdText,
+      }),
+    );
+    expect(new Set(records.map(({ eventRecordId }) => eventRecordId)).size).toBe(1);
+    const result = {
+      records,
+      channels: [{ name: "Application", eventCount: 2, sourceType: "live" }],
+      totalRecords: 2,
+      parseErrors: 0,
+      errorMessages: [],
+    };
+    invokeMock.mockResolvedValueOnce(result);
+
+    await expect(parseEventLogManifest({ entries: [], coverage: [] })).resolves.toEqual(result);
+  });
+
   it.each([[42], [true], [[]], [{ value: "42" }]])(
     "rejects malformed eventRecordIdText type %s",
     async (eventRecordIdText) => {

@@ -13,6 +13,7 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
+import { placedEpochMs } from "./evtx-chart-data";
 import { EVENT_LOG_TIMELINE_PAGE_SIZE } from "./evtx-timeline-paging";
 import type { DiagnosisSummary, EvtxCoverageGap, EvtxRecord } from "./types";
 
@@ -347,6 +348,20 @@ function projectEntryForAnalysis(entry: LogEntry): LogEntry {
   };
 }
 
+function omitClippedUnplacedMessage(
+  original: string,
+  projected: { message: string },
+  mayBeUnplaced: boolean,
+): boolean {
+  if (!mayBeUnplaced || projected.message === original) return false;
+  // A clipped account can lose its domain before native redaction sees it.
+  const start = projected.message.lastIndexOf("…[truncated:");
+  if (start === -1) throw new Error("Missing analysis message digest.");
+  const marker = projected.message.slice(start);
+  projected.message = `Message omitted by the analysis transport limit ${marker}`;
+  return true;
+}
+
 function analysisRecordInput(record: EvtxRecord): {
   input: EventLogAnalysisRecordInput;
   serializedBytes: number;
@@ -368,11 +383,16 @@ function analysisRecordInput(record: EvtxRecord): {
     return { input, serializedBytes: inputBytes };
   }
 
+  const projected = projectRecordForAnalysis(record);
+  const messageOmitted = omitClippedUnplacedMessage(
+    record.message,
+    projected,
+    placedEpochMs(projected) === null,
+  );
   input = {
-    record: eventLogAnalysisRecordForTransport(
-      projectRecordForAnalysis(record),
-    ),
+    record: eventLogAnalysisRecordForTransport(projected),
     originalSerializedBytes,
+    ...(messageOmitted ? { messageOmitted: true } : {}),
   };
   inputBytes = serializedBytes(input);
   if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
@@ -407,9 +427,12 @@ function analysisEntryInput(displayEntry: LogEntry): {
     return { input, serializedBytes: inputBytes };
   }
 
+  const projected = projectEntryForAnalysis(entry);
+  const messageOmitted = omitClippedUnplacedMessage(entry.message, projected, entry.timestamp === null);
   input = {
-    entry: projectEntryForAnalysis(entry),
+    entry: projected,
     originalSerializedBytes,
+    ...(messageOmitted ? { messageOmitted: true } : {}),
   };
   inputBytes = serializedBytes(input);
   if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {

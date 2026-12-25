@@ -1040,7 +1040,16 @@ impl TimelineBuilder {
         Some(projected)
     }
 
-    fn retain_or_project_message(&mut self, item: &mut TimelineItem, original_message: &str) {
+    fn retain_or_project_message(
+        &mut self,
+        item: &mut TimelineItem,
+        original_message: &str,
+        message_omitted: bool,
+    ) {
+        if message_omitted {
+            item.message_projected = true;
+            return;
+        }
         if let Some(placeholder) =
             self.message_placeholder(item.message.len(), original_message.len(), original_message)
         {
@@ -1049,7 +1058,16 @@ impl TimelineBuilder {
         }
     }
 
-    fn retain_unplaced_message(&mut self, item: &mut UnplacedItem, original_bytes: usize) {
+    fn retain_unplaced_message(
+        &mut self,
+        item: &mut UnplacedItem,
+        original_bytes: usize,
+        message_omitted: bool,
+    ) {
+        if message_omitted {
+            item.message_projected = true;
+            return;
+        }
         if let Some(placeholder) =
             self.message_placeholder(item.message.len(), original_bytes, &item.message)
         {
@@ -1059,12 +1077,16 @@ impl TimelineBuilder {
     }
 
     pub(crate) fn push_log_entry(&mut self, entry: &LogEntry) {
+        self.push_analysis_log_entry(entry, false);
+    }
+
+    pub(crate) fn push_analysis_log_entry(&mut self, entry: &LogEntry, message_omitted: bool) {
         match from_log_entry(entry) {
             Ok(mut item) => {
                 if compact_timeline_item(&mut item) {
                     self.bounded_projection_item_count += 1;
                 }
-                self.retain_or_project_message(&mut item, &entry.message);
+                self.retain_or_project_message(&mut item, &entry.message, message_omitted);
                 self.placed_log_count += 1;
                 self.log_placed.push(item);
             }
@@ -1073,17 +1095,22 @@ impl TimelineBuilder {
                     self.bounded_projection_item_count += 1;
                 }
                 self.unplaced_count += 1;
-                self.retain_unplaced_message(&mut item, entry.message.len());
+                self.retain_unplaced_message(&mut item, entry.message.len(), message_omitted);
                 self.log_unplaced.push(*item);
             }
         }
     }
 
     pub(crate) fn push_event_record(&mut self, record: &EvtxRecord) {
-        self.push_analysis_record(record, false);
+        self.push_analysis_record(record, false, false);
     }
 
-    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
+    pub(crate) fn push_analysis_record(
+        &mut self,
+        record: &EvtxRecord,
+        projected: bool,
+        message_omitted: bool,
+    ) {
         let mut origin = origin_of(record, 0);
         let projected = projected || is_transport_projected(&origin);
         let transport_projected = match &mut origin {
@@ -1106,7 +1133,7 @@ impl TimelineBuilder {
                 if origin_was_compacted || message_was_compacted || item_was_compacted {
                     self.bounded_projection_item_count += 1;
                 }
-                self.retain_or_project_message(&mut item, &record.message);
+                self.retain_or_project_message(&mut item, &record.message, message_omitted);
                 match record.origin_kind {
                     EvtxOriginKind::Event => self.placed_event_count += 1,
                     EvtxOriginKind::Log => self.placed_log_count += 1,
@@ -1119,7 +1146,7 @@ impl TimelineBuilder {
                     self.bounded_projection_item_count += 1;
                 }
                 self.unplaced_count += 1;
-                self.retain_unplaced_message(&mut item, record.message.len());
+                self.retain_unplaced_message(&mut item, record.message.len(), message_omitted);
                 PendingEventItem::Unplaced(*item)
             }
         };

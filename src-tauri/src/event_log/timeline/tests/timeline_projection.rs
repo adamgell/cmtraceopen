@@ -21,7 +21,7 @@ fn assert_unplaced_conflicts(count: usize, compacted: usize) {
         }
     }
     let mut builder = TimelineBuilder::default();
-    builder.push_analysis_record(&projected, true);
+    builder.push_analysis_record(&projected, true, false);
     builder.push_event_record(&record(1_000, "Z", EvtxLevel::Information));
     builder.push_event_record(&record(1_000, "zz", EvtxLevel::Error));
     let timeline = builder.finish();
@@ -76,8 +76,8 @@ fn unplaced_projection_keeps_numbered_ids_when_only_the_error_is_projected() {
     let error = record(None, "zz", EvtxLevel::Error);
     let ids = |project_error: bool| {
         let mut builder = TimelineBuilder::default();
-        builder.push_analysis_record(&info, false);
-        builder.push_analysis_record(&error, project_error);
+        builder.push_analysis_record(&info, false, false);
+        builder.push_analysis_record(&error, project_error, false);
         let mut ids = std::collections::BTreeMap::new();
         for row in builder.finish().unplaced {
             assert_eq!(
@@ -106,7 +106,7 @@ fn unplaced_preview_pressure_cannot_swap_numbered_observation_ids() {
                 ..TimelineBuilder::default()
             };
             for row in rows {
-                builder.push_analysis_record(row, projected);
+                builder.push_analysis_record(row, projected, false);
             }
             let timeline = builder.finish();
             assert_eq!(timeline.unplaced.len(), 1);
@@ -279,7 +279,7 @@ fn projected_missing_event_id_stays_distinct_from_zero() {
     missing.event_id_missing = true;
     let project = |row: &EvtxRecord| {
         let mut builder = TimelineBuilder::default();
-        builder.push_analysis_record(row, true);
+        builder.push_analysis_record(row, true, false);
         builder.finish().items.remove(0).origin
     };
     let known = project(&zero);
@@ -308,7 +308,7 @@ fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
         let mut builder = TimelineBuilder::default();
         for chunk in rows.chunks(chunk_size) {
             for row in chunk {
-                builder.push_analysis_record(row, true);
+                builder.push_analysis_record(row, true, false);
             }
         }
         let timeline = builder.finish();

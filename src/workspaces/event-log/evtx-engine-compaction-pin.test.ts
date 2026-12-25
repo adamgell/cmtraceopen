@@ -271,7 +271,7 @@ fn compact_identity_field(value: &mut String, fold_ascii: bool) -> bool {
   it("compacts an event origin after origin_of has normalized it, not before", () => {
     expect(squash(itemText(timelineSource, "pub(crate) fn push_event_record("))).toBe(squash(`
     pub(crate) fn push_event_record(&mut self, record: &EvtxRecord) {
-        self.push_analysis_record(record, false);
+        self.push_analysis_record(record, false, false);
     }
     `));
     const push = squash(itemText(timelineSource, "pub(crate) fn push_analysis_record("));
@@ -402,14 +402,18 @@ fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjecti
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_analysis_record(&record, true);
+                        .push_analysis_record(&record, true, message_omitted);
                     continue;
                 }
             }
             self.builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_analysis_record(&record, original_serialized_bytes.is_some());
+                .push_analysis_record(
+                    &record,
+                    original_serialized_bytes.is_some(),
+                    message_omitted,
+                );
     `));
   });
 });
