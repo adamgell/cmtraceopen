@@ -669,6 +669,25 @@ describe("scopeForFinding", () => {
     expect(find(finding, [original]).records).toEqual([original]);
     const altered = record(1, { sourceLabel: sourceLabel.replace(".evtx", ".evty") });
     expect(find(finding, [altered]).records).toEqual([]);
+
+    // Keep the projected byte length and visible prefix, but change the hidden tail.
+    // A wildcard alone would consume everything up to the copied suffix.
+    const suffix = source.slice(source.lastIndexOf("...["));
+    const stale = record(1, { sourceLabel: sourceLabel.slice(0, -suffix.length) + suffix });
+    expect(redactedValueMatches(source, stale.sourceLabel)).toBe(true);
+    expect(findingForRecord([finding], stale, [stale])).toBeNull();
+    expect(find(finding, [stale]).counts.notLoaded).toBe(1);
+  });
+
+  it("links a short masked profile path ending in a literal display suffix", () => {
+    const sourceLabel = "C:\\Users\\alice\\capture.evtx...[1 bytes; digest=deadbeef]";
+    const source = sourceLabel.replace("alice", "[user:508b2abb65a03907]");
+    const finding = findingWith(evidence({ source }));
+    const original = record(1, { sourceLabel });
+    const scope = find(finding, [original]);
+    expect.soft(findingForRecord([finding], original, [original])).toBe(finding);
+    expect.soft(scope.records).toEqual([original]);
+    expect(scope.counts.notLoaded).toBe(0);
   });
 
   it("is the set evidenceMatchesRecord selects, for every shape of reference", () => {

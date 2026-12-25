@@ -85,6 +85,7 @@ const READING_EDGES_TEXT = "Reading correlation edges...";
 interface ActionMessage {
   kind: "reply" | "failure";
   text: string;
+  repeat?: string;
 }
 /** Message heads in the Sequence list; the full message is in the copied text. */
 const MESSAGE_HEAD_CHARS = 140;
@@ -428,16 +429,33 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // What the last action said: a reply to something the operator did (a marker that selected
   // nothing, a copy that worked), or a failure of it (a table that was not filtered, a copy that
   // failed). It is shown under the plot and is never kept for another chain.
-  const [actionMessage, setActionMessage] = useState<ActionMessage | null>(null);
-  const reply = useCallback((text: string) => setActionMessage({ kind: "reply", text }), []);
-  const fail = useCallback((text: string) => setActionMessage({ kind: "failure", text }), []);
+  const [actionMessage, setMessage] = useState<ActionMessage | null>(null);
   const copyRequest = useRef(0);
+  const setActionMessage = useCallback((next: ActionMessage | null) => {
+    copyRequest.current += 1;
+    setMessage((current) =>
+      next && current?.kind === next.kind && current.text === next.text
+        ? { kind: next.kind, text: "", repeat: next.text }
+        : next,
+    );
+  }, []);
+  const reply = useCallback((text: string) => setActionMessage({ kind: "reply", text }), [setActionMessage]);
+  const fail = useCallback((text: string) => setActionMessage({ kind: "failure", text }), [setActionMessage]);
+  // Let the mounted live region commit the removal before restoring identical text in a later task.
+  useLayoutEffect(() => {
+    if (!actionMessage?.repeat) return;
+    const { kind, repeat } = actionMessage;
+    const timer = window.setTimeout(() => {
+      setMessage((current) => current === actionMessage ? { kind, text: repeat } : current);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [actionMessage]);
   useLayoutEffect(() => {
     setShowAllSequence(false);
     setShowAllWhy(false);
   }, [chain?.id]);
   useLayoutEffect(() => {
-    setActionMessage(null);
+    setMessage(null);
     return () => { copyRequest.current += 1; };
   }, [chain]);
   const pickChain = useCallback(
@@ -556,7 +574,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [data.updating, data.inputRecords, hasItems, itemsById, origins, reply],
+    [data.updating, data.inputRecords, hasItems, itemsById, origins, reply, setActionMessage],
   );
 
   const filterToChain = () => {
@@ -594,6 +612,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       unplaced,
     });
     const request = ++copyRequest.current;
+    setMessage((current) => current?.repeat ? null : current);
     try {
       await writeText(text);
       if (request === copyRequest.current) reply("Copied the chain as text.");

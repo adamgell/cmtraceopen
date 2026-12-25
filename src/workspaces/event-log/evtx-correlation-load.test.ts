@@ -210,6 +210,49 @@ describe("edgeEndpointIds", () => {
 });
 
 describe("loadAnalysisEdges", () => {
+  const edgeByteLimit = 24 * 1024 * 1024;
+
+  it("stops at the edge byte budget even when the preview holds every edge", async () => {
+    const session = new FakeSession({ itemCount: 2, edgeCount: 1 });
+    session.edges[0] = { ...edgeAt(0), id: "é".repeat(edgeByteLimit / 2) };
+    const loaded = await loadAnalysisEdges({
+      status: session.status(), initialPage: session.page(0, 1000),
+      isCancelled: never, deps: session.deps(),
+    });
+    expect(loaded.edges.length).toBe(0);
+    expect(loaded).toMatchObject({ complete: false, totalEdges: 1 });
+    expect(loaded.error).toMatch(/budget|limit/i);
+    expect(session.edgeCalls).toEqual([]);
+  });
+
+  it.each([
+    { overBy: 0, total: 5, kept: 5 },
+    { overBy: 1, total: 6, kept: 3 },
+  ])("counts the UTF-8 preview and prior pages when a page ends $overBy bytes past the edge byte budget", async ({ overBy, total, kept }) => {
+    const session = new FakeSession({ itemCount: 12, edgeCount: total, previewEdges: 1 });
+    session.edges[0] = { ...edgeAt(0), id: "é" };
+    const initialPage = session.page(0, 1000);
+    const previewBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
+    const pageLimit = 8 * 1024 * 1024;
+    for (const call of [0, 1]) {
+      session.failEdges.set(call, (page) => ({
+        ...page, edges: page.edges.slice(0, 1), nextOffset: page.offset + 1,
+        serializedBytes: pageLimit,
+      }));
+    }
+    session.failEdges.set(2, (page) => ({
+      ...page, edges: page.edges.slice(0, 2), nextOffset: total === 5 ? null : 5,
+      serializedBytes: edgeByteLimit - 2 * pageLimit - previewBytes + overBy,
+    }));
+    const loaded = await loadAnalysisEdges({
+      status: session.status(), initialPage, isCancelled: never, deps: session.deps(),
+    });
+    expect(session.edgeCalls.map(({ offset }) => offset)).toEqual([1, 2, 3]);
+    expect(loaded.edges).toEqual(session.edges.slice(0, kept));
+    expect(loaded).toMatchObject({ totalEdges: total, complete: kept === total });
+    expect(loaded.error).toEqual(overBy ? expect.stringMatching(/budget|limit/i) : null);
+  });
+
   it("makes no call when the preview holds every edge the same reply counts", async () => {
     const session = new FakeSession({ itemCount: 10, edgeCount: 4 });
     const loaded = await loadAnalysisEdges({
