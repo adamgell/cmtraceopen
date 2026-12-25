@@ -380,6 +380,7 @@ export function EventLogWorkspace() {
   });
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
+  const [groupedRecords, setGroupedRecords] = useState<readonly EvtxRecord[]>([]);
   const groupedAnalysis = activeView === "grouped" && !isLoading && !logStoreLoading && analysis &&
     analysis.snapshot.records === analysisRecords &&
     analysis.snapshot.entries === scopedLogEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
@@ -706,6 +707,7 @@ export function EventLogWorkspace() {
           records={visibleRecords}
           nowEpoch={nowEpoch}
           linkedRecordIds={linkedRecordIds}
+          onNavigationChange={setGroupedRecords}
         />
       ),
     },
@@ -927,6 +929,7 @@ export function EventLogWorkspace() {
             <EvtxInsightsRail
               summary={diagnosis}
               records={analysisRecords}
+              navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
               scopeLogCount={scopedLogEntries.length}
               pending={timelinePending}
               error={diagnosisError}
