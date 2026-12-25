@@ -29,6 +29,8 @@ import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { EvtxViewBar } from "./EvtxViewBar";
+import { EvtxGroupedView } from "./EvtxGroupedView";
+import { groupedLinkedRecordIds } from "./evtx-group-links";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
@@ -42,13 +44,20 @@ import {
   useEvtxLayoutStore,
   type EvtxViewId,
 } from "./evtx-layout-store";
+import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
+  selectAnalysisLogEntries,
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
 import { clipLogEntriesToTimeRange, scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { chartWindowLabel } from "./evtx-chart-data";
+import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
+import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -73,6 +82,10 @@ import { EvtxCorrelationProvider, useEvtxCorrelation } from "./useEvtxCorrelatio
 // The view is lazy (spec 11); the hook and the provider above it are not, because the Insights
 // card and later the status bar read the same shared data whether or not this view is open.
 const EvtxCorrelationView = lazy(() => import("./EvtxCorrelationView"));
+
+// The chart library stays out of the initial bundle (spec 8.10).
+const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
+const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
@@ -177,7 +190,7 @@ interface EventLogAnalysisSnapshot {
   records: EvtxRecord[];
   entries: LogEntry[];
   coverageGaps: EvtxCoverageGap[];
-  textLogsTimeScoped: boolean;
+  textLogsScoped: boolean;
 }
 
 interface EventLogAnalysisPump {
@@ -223,10 +236,7 @@ function useClearTimeRangeOnEscape(): void {
   }, []);
 }
 
-function hasSameRecordMembership(
-  left: readonly EvtxRecord[],
-  right: readonly EvtxRecord[],
-): boolean {
+function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
   return (
     left === right ||
     (left.length === right.length &&
@@ -234,7 +244,7 @@ function hasSameRecordMembership(
   );
 }
 
-function useStableRecordMembership(records: EvtxRecord[]): EvtxRecord[] {
+function useStableRecordMembership<T>(records: T[]): T[] {
   const [stableRecords, setStableRecords] = useState(records);
   const stableMembership = hasSameRecordMembership(stableRecords, records);
 
@@ -279,16 +289,24 @@ export function EventLogWorkspace() {
   const filterSearch = useEvtxStore((s) => s.filterSearch);
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeRange = useEvtxStore((s) => s.timeRange);
-  const { entries: analysisLogEntries, untimedCount: untimedTextLogCount } = useMemo(
-    () => clipLogEntriesToTimeRange(scopedLogEntries, timeRange),
-    [scopedLogEntries, timeRange],
-  );
-  const textLogsTimeScoped = timeRange !== null && scopedLogEntries.length > 0;
   const recordScope = useEvtxStore((s) => s.recordScope);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  // Inspecting the current records does not move their time-window boundary.
-  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
+  const { entries: filteredEntries, sourceScoped } = useMemo(
+    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
+    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
+  );
+  const { entries: analysisLogEntries, untimedCount: untimedTextLogCount } = useMemo(
+    () => clipLogEntriesToTimeRange(filteredEntries, timeRange),
+    [filteredEntries, timeRange],
+  );
+  const analysisEntries = useStableRecordMembership(analysisLogEntries);
+  const textLogsScoped = scopedLogEntries.length > 0 && (sourceScoped || timeRange !== null);
+  // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
+  const nowEpoch = useMemo(
+    () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
+    [sourceMode, records, timeWindow],
+  );
   // One input for every pass over the records, so the chip row's count cannot read another set.
   const visibleInput = useMemo<VisibleRecordsInput>(
     () => ({
@@ -320,10 +338,8 @@ export function EventLogWorkspace() {
       nowEpoch,
     ],
   );
-  const visibleRecords = useMemo(
-    () => (isLoading ? [] : selectVisibleRecords(visibleInput)),
-    [isLoading, visibleInput],
-  );
+  const visibleRecords = useMemo(() => selectVisibleRecords(visibleInput), [visibleInput]);
+  // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
   const untimedHiddenCount = useMemo(
     () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
     [isLoading, visibleInput],
@@ -334,8 +350,8 @@ export function EventLogWorkspace() {
   // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
   // keyed by the store's load generation, which every new load, refresh, source change and reset
   // bumps, so the bar never shows it against another source. Nothing is published while a query
-  // runs (`visibleRecords` is empty then) or when the read produced nothing (a refused or failed
-  // load): "0 events, 0 errors" would read as a clean result, and those counts are unknown. The
+  // runs or when the read produced nothing (a refused or failed load). Empty counts would
+  // suggest a clean result while the totals are still unknown. The
   // summary is cleared on unmount.
   const loadGeneration = useEvtxStore((s) => s.loadGeneration);
   const loadedChannels = useEvtxStore((s) => s.loadedChannels);
@@ -389,7 +405,7 @@ export function EventLogWorkspace() {
   const channels = useEvtxStore((s) => s.channels);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
-  const archiveMemberCount = useEvtxStore((s) => s.archiveMembers.length);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const diagnosisCoverageGaps = useMemo(
@@ -405,14 +421,15 @@ export function EventLogWorkspace() {
 
   const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
-  const [analysisStatus, setAnalysisStatus] =
-    useState<EventLogAnalysisSessionStatus | null>(null);
-  const [initialTimelinePage, setInitialTimelinePage] =
-    useState<EventLogAnalysisTimelinePage | null>(null);
-  // What the published session was built from, set in the same batch as its status and page so
-  // the correlation hook stores it with the models it builds from them.
-  const [analysisScope, setAnalysisScope] = useState<ScopeDisclosureInput | null>(null);
-  const [sessionRecords, setSessionRecords] = useState<readonly EvtxRecord[]>([]);
+  const [analysis, setAnalysis] = useState<{
+    snapshot: EventLogAnalysisSnapshot;
+    status: EventLogAnalysisSessionStatus;
+    page: EventLogAnalysisTimelinePage;
+    scope: ScopeDisclosureInput;
+  } | null>(null);
+  const analysisStatus = analysis?.status ?? null;
+  const initialTimelinePage = analysis?.page ?? null;
+  const analysisScope = analysis?.scope ?? null;
   const [timelinePending, setTimelinePending] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
   const analysisPumpRef = useRef<EventLogAnalysisPump>({
@@ -425,6 +442,29 @@ export function EventLogWorkspace() {
   });
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
+  const [groupedRecords, setGroupedRecords] = useState<readonly EvtxRecord[]>([]);
+  const groupedAnalysis = activeView === "grouped" && !isLoading && !logStoreLoading && analysis &&
+    analysis.snapshot.records === analysisRecords &&
+    analysis.snapshot.entries === analysisEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
+    ? analysis : null;
+  const [links, setLinks] = useState<{
+    status: EventLogAnalysisSessionStatus;
+    ids: ReadonlySet<number>;
+  }>();
+  useEffect(() => {
+    if (!groupedAnalysis || links?.status === groupedAnalysis.status) return;
+    const { snapshot, status, page } = groupedAnalysis;
+    let cancelled = false;
+    void groupedLinkedRecordIds(snapshot.records, status, page, () => cancelled)
+      .then((ids) => {
+        if (!cancelled && ids) setLinks({ status, ids });
+      })
+      .catch(() => {
+        // A failed continuation leaves the link index unknown. Never publish a prefix.
+      });
+    return () => { cancelled = true; };
+  }, [groupedAnalysis, links?.status]);
+  const linkedRecordIds = links?.status === groupedAnalysis?.status ? links?.ids : undefined;
   const panels = useEvtxLayoutStore((s) => s.panels);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
@@ -480,10 +520,8 @@ export function EventLogWorkspace() {
 
     setDiagnosis(null);
     setDiagnosisError(null);
-    setAnalysisStatus(null);
-    setInitialTimelinePage(null);
-    setAnalysisScope(null);
-    setSessionRecords([]);
+    setAnalysis(null);
+    setLinks(undefined);
     setTimelineError(null);
     // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
     // ones through evtx-status-summary once it has built the chain model; until the new session
@@ -497,7 +535,7 @@ export function EventLogWorkspace() {
 
     if (
       analysisRecords.length === 0 &&
-      analysisLogEntries.length === 0 &&
+      analysisEntries.length === 0 &&
       diagnosisCoverageGaps.length === 0
     ) {
       setTimelinePending(false);
@@ -510,9 +548,9 @@ export function EventLogWorkspace() {
       generation: useEvtxStore.getState().loadGeneration,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
-      entries: analysisLogEntries,
+      entries: analysisEntries,
       coverageGaps: diagnosisCoverageGaps,
-      textLogsTimeScoped,
+      textLogsScoped,
     };
 
     function schedule(): void {
@@ -554,14 +592,7 @@ export function EventLogWorkspace() {
             sessionId: result.status.sessionId,
             revision: result.status.revision,
           });
-          setAnalysisStatus(result.status);
-          setInitialTimelinePage(result.initialPage);
-          setSessionRecords(snapshot.records);
-          // The one scope of this session, for the Correlation view and the Insights rail alike.
-          // visible and the text logs are what the session was BUILT from (the snapshot); loaded is
-          // what the store holds NOW, at the publish, in the same batch as the status and the page:
-          // an event the filter hides that arrived during the build is loaded, and the session
-          // was not built from it, which is exactly what makes the view narrowed.
+          // Visible counts belong to the session. Loaded counts include arrivals during the build.
           const current = useEvtxStore.getState();
           let visibleTextCount = 0;
           let loadedCount = current.records.length;
@@ -579,12 +610,17 @@ export function EventLogWorkspace() {
             loadedChannelCount: current.loadedChannels.size,
             records: current.records,
           }) === "events";
-          setAnalysisScope({
-            visibleCount: eventsRead ? visibleEvents : null,
-            loadedCount,
-            ...(visibleTextCount > 0 ? { visibleTextCount } : {}),
-            textLogCount: snapshot.entries.length,
-            ...(snapshot.textLogsTimeScoped ? { textLogsTimeScoped: true } : {}),
+          setAnalysis({
+            snapshot,
+            status: result.status,
+            page: result.initialPage,
+            scope: {
+              visibleCount: eventsRead ? visibleEvents : null,
+              loadedCount,
+              ...(visibleTextCount > 0 ? { visibleTextCount } : {}),
+              textLogCount: snapshot.entries.length,
+              ...(snapshot.textLogsScoped ? { textLogsScoped: true } : {}),
+            },
           });
           setDiagnosis(result.diagnosis);
           setTimelinePending(false);
@@ -616,8 +652,8 @@ export function EventLogWorkspace() {
   }, [
     analysisRecords,
     diagnosisCoverageGaps,
-    analysisLogEntries,
-    textLogsTimeScoped,
+    analysisEntries,
+    textLogsScoped,
     isLoading,
     logStoreLoading,
   ]);
@@ -632,7 +668,6 @@ export function EventLogWorkspace() {
     initialPage: initialTimelinePage,
     pending: timelinePending,
     scope: analysisScope,
-    inputRecords: sessionRecords,
     needItems: activeView === "correlation",
   });
 
@@ -673,7 +708,7 @@ export function EventLogWorkspace() {
     (sourceMode !== null &&
       (records.length > 0 ||
         channels.length > 0 ||
-        archiveMemberCount > 0 ||
+        archiveMembers.length > 0 ||
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 
@@ -710,15 +745,77 @@ export function EventLogWorkspace() {
     </>
   );
 
+  const visualTokens = useEvtxVisualTokens();
+  const logListFontSize = useUiStore((s) => s.logListFontSize);
+  const chartMetrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
+  const chartChannelOrder = useMemo(() => {
+    if (activeView !== "charts") return [];
+    const names = channels.map((channel) => channel.name);
+    const textLogs = textLogChannelNames(records, { channels: names, archiveMembers });
+    return orderChannelNames(names.filter((name) => !textLogs.has(name)));
+  }, [activeView, channels, records, archiveMembers]);
+  const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
+  const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
+  const chartsViewChains = useMemo(() => {
+    if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
+        analysisStatus === null || initialTimelinePage === null ||
+        initialTimelinePage.sessionId !== analysisStatus.sessionId ||
+        initialTimelinePage.revision !== analysisStatus.revision) return null;
+    return buildCorrelationChains({
+      items: initialTimelinePage.items,
+      timelineEdges: initialTimelinePage.edgesPreview,
+      totalTimelineEdges: initialTimelinePage.totalEdges,
+      findings: [],
+    });
+  }, [activeView, isLoading, logStoreLoading, timelinePending, timelineError, analysisStatus, initialTimelinePage]);
+  const renderChartsView = () => readState !== "events" ? (
+    <div
+      role="status"
+      style={{ padding: 24, fontSize: chartMetrics.fontSize, color: tokens.colorNeutralForeground3 }}
+    >
+      {isLoading
+        ? "Loading events..."
+        : readState === "textLogsOnly"
+          ? "No Windows events were read. Only text logs were loaded."
+          : sourceMode === "live" && records.length > 0
+            ? "Event counts are unknown. The read was incomplete. View partial results in Table."
+            : "Event counts are unknown. No Windows event data is available."}
+    </div>
+  ) : (
+    <EvtxChartsView
+      key={loadGeneration}
+      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
+      chains={chartsViewChains}
+      hideRules={chartHideRules}
+      channelOrder={chartChannelOrder}
+      timeZoneMode={timeZoneMode}
+      loadedChannelCount={loadedChannelCount}
+      textLogCount={textLogSourceCount}
+      loading={isLoading}
+      windowLabel={chartWindowLabel(timeWindow)}
+      comparison={chartComparison}
+      metrics={chartMetrics}
+      visualTokens={visualTokens}
+    />
+  );
+
   const views: Record<EvtxViewId, EvtxViewEntry> = {
     table: { keepAlive: true, render: renderTableView },
-    grouped: { keepAlive: false, render: () => <ViewPlaceholder view="grouped" /> },
-    timeline: { keepAlive: false, render: () => <ViewPlaceholder view="timeline" /> },
-    charts: { keepAlive: false, render: () => <ViewPlaceholder view="charts" /> },
-    correlation: {
+    grouped: {
       keepAlive: false,
-      render: () => <EvtxCorrelationView />,
+      render: () => (
+        <EvtxGroupedView
+          key={sourceKey}
+          records={visibleRecords}
+          nowEpoch={nowEpoch}
+          linkedRecordIds={linkedRecordIds}
+          onNavigationChange={setGroupedRecords}
+        />
+      ),
     },
+    timeline: { keepAlive: false, render: () => <ViewPlaceholder view="timeline" /> },
+    charts: { keepAlive: false, render: renderChartsView },
+    correlation: { keepAlive: false, render: () => <EvtxCorrelationView /> },
   };
 
   if (!hasData && !isLoading) {
@@ -925,6 +1022,7 @@ export function EventLogWorkspace() {
               <EvtxInsightsRail
                 summary={diagnosis}
                 records={analysisRecords}
+                navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
                 pending={timelinePending}
                 error={diagnosisError}
                 scope={analysisScope}
