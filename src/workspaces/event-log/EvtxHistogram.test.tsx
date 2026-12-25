@@ -230,7 +230,7 @@ describe("EvtxHistogram", () => {
     expect(requireFixture(ticks[0].parentElement).style.color).toBe("var(--colorNeutralForeground2)");
   });
 
-  it.each([400, 1800])("fits historical dates on a %i px axis at the largest font", (width) => {
+  it.each([100, 200, 400, 1800])("fits historical dates on a %i px axis at the largest font", (width) => {
     const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
     try {
       useUiStore.setState({ logListFontSize: 20 });
@@ -240,7 +240,10 @@ describe("EvtxHistogram", () => {
       const ticks = Array.from(container.querySelectorAll("[data-evtx-tick]"), (tick) => tick.textContent);
       const labels = expected.map((tick) => tick.label);
       expect(labels).toHaveLength(7);
-      expect(ticks).toEqual(width === 400 ? [labels[0], labels[6]] : labels);
+      if (width === 100) expect(ticks).toEqual([]);
+      else if (width === 200) expect(ticks).toEqual([labels[0]]);
+      else if (width === 400) expect(ticks).toEqual([labels[0], labels[6]]);
+      else expect(ticks).toEqual(labels);
     } finally {
       measured.mockRestore();
     }
