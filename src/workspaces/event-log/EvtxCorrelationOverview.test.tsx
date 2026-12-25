@@ -332,8 +332,8 @@ describe("the right edge of a 24-hour overview", () => {
     expect(lastWindow()).toEqual(win(86_390, 86_400));
   });
 
-  it("keeps the final instant's full 3 px bar inside the strip and above the end stroke", () => {
-    const { box } = mount({ chains: day, selectedId: "Z", window: win(86_390, 86_400) });
+  it.each(["Z", "A"])("keeps the final instant's full 3 px bar inside the strip and above the end stroke with %s selected", (selectedId) => {
+    const { box } = mount({ chains: day, selectedId, window: win(86_390, 86_400) });
     const bar = box.querySelector<HTMLElement>("[data-bar='Z']")!;
     const left = (86_395 / 86_400) * 100;
     expect(parseFloat(bar.style.left)).toBeCloseTo(left, 4);
@@ -342,7 +342,7 @@ describe("the right edge of a 24-hour overview", () => {
     expected.marginLeft = `min(0px, calc(${100 - left}% - 3px))`;
     expect(expected.marginLeft).not.toBe("");
     expect(bar.style.marginLeft).toBe(expected.marginLeft);
-    expect(bar.dataset.selected).toBe("true");
+    expect(bar.dataset.selected).toBe(String(selectedId === "Z"));
     expect(layer("wash")[0]!.style.minWidth).toBe("12px");
     const edges = layer("edge");
     expect(edges.map((edge) => edge.dataset.evtxEdge)).toEqual(["start", "end"]);

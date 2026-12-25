@@ -1321,7 +1321,7 @@ describe("the unplaced list (Phase 10b)", () => {
     expect(result.current.counts?.unplacedList).toEqual({ items: [], total: null });
     expect(result.current.unplaced.unplacedIds.size).toBe(0);
     expect(result.current.unplaced.unplacedListComplete).toBe(false);
-    expect(result.current.origins.size).toBe(0);
+    expect(result.current.origins).toBeNull();
   });
 
   it("carries the first reply's preview and its own count, on the model and on the counts", async () => {
