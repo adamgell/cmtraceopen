@@ -1,4 +1,5 @@
 import {
+  lazy,
   useCallback,
   useMemo,
   useRef,
@@ -23,7 +24,6 @@ import { SourcePicker } from "./SourcePicker";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxFilterChips } from "./EvtxFilterChips";
-import { EvtxHistogram } from "./EvtxHistogram";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
@@ -44,11 +44,16 @@ import {
 } from "./evtx-layout-store";
 import {
   countHiddenForWantOfTimestamp,
+  selectAnalysisLogEntries,
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { chartWindowLabel } from "./evtx-chart-data";
+import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
+import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -67,9 +72,11 @@ import {
   EventLogAnalysisCancelled,
 } from "./event-analysis-session";
 
-const DIAGNOSIS_DEBOUNCE_MS = 75;
+// The chart library stays out of the initial bundle (spec 8.10).
+const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
+const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
 
-const NO_EVENTS: EvtxRecord[] = [];
+const DIAGNOSIS_DEBOUNCE_MS = 75;
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
 
@@ -217,10 +224,7 @@ function useClearTimeRangeOnEscape(): void {
   }, []);
 }
 
-function hasSameRecordMembership(
-  left: readonly EvtxRecord[],
-  right: readonly EvtxRecord[],
-): boolean {
+function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
   return (
     left === right ||
     (left.length === right.length &&
@@ -228,7 +232,7 @@ function hasSameRecordMembership(
   );
 }
 
-function useStableRecordMembership(records: EvtxRecord[]): EvtxRecord[] {
+function useStableRecordMembership<T>(records: T[]): T[] {
   const [stableRecords, setStableRecords] = useState(records);
   const stableMembership = hasSameRecordMembership(stableRecords, records);
 
@@ -273,13 +277,20 @@ export function EventLogWorkspace() {
   const filterSearch = useEvtxStore((s) => s.filterSearch);
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeRange = useEvtxStore((s) => s.timeRange);
+  const recordScope = useEvtxStore((s) => s.recordScope);
+  const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
+  const columnOrder = useEvtxStore((s) => s.columnConfig.order);
+  const { entries: filteredEntries, sourceScoped } = useMemo(
+    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
+    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
+  );
   const { analysisLogEntries, untimedLogCount } = useMemo(() => {
-    if (timeRange === null || scopedLogEntries.length === 0) {
-      return { analysisLogEntries: scopedLogEntries, untimedLogCount: 0 };
+    if (timeRange === null || filteredEntries.length === 0) {
+      return { analysisLogEntries: filteredEntries, untimedLogCount: 0 };
     }
     const analysisLogEntries: LogEntry[] = [];
     let untimedLogCount = 0;
-    for (const entry of scopedLogEntries) {
+    for (const entry of filteredEntries) {
       // A merge timestamp can come from a neighbouring line. Only the line's own clock places it.
       const { timestamp } = entry;
       if (timestamp === null || !Number.isFinite(timestamp)) {
@@ -289,14 +300,14 @@ export function EventLogWorkspace() {
       }
     }
     return { analysisLogEntries, untimedLogCount };
-  }, [scopedLogEntries, timeRange]);
-  const recordScope = useEvtxStore((s) => s.recordScope);
-  const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
-  const columnOrder = useEvtxStore((s) => s.columnConfig.order);
+  }, [filteredEntries, timeRange]);
+  const analysisEntries = useStableRecordMembership(analysisLogEntries);
+  // Even if every line matches, a source or time filter changes the diagnosis scope.
+  const logsScoped = analysisEntries.length > 0 && (sourceScoped || timeRange !== null);
   // Inspecting the current records does not move their time-window boundary.
   const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
-  // The histogram retains the record scope and all filters except the brush itself.
-  const contextInput = useMemo<VisibleRecordsInput>(
+  // One input for every pass over the records, so the chip row's count cannot read another set.
+  const visibleInput = useMemo<VisibleRecordsInput>(
     () => ({
       records,
       selectedChannels,
@@ -308,7 +319,7 @@ export function EventLogWorkspace() {
       visibleColumns: columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange: null,
+      timeRange,
       scopeRecords: recordScope?.records ?? null,
     }),
     [
@@ -321,26 +332,12 @@ export function EventLogWorkspace() {
       columnOrder,
       timeZoneMode,
       timeWindow,
+      timeRange,
       recordScope,
       nowEpoch,
     ],
   );
-  // One input for every pass over the records, so the chip row's count cannot read another set.
-  const visibleInput = useMemo<VisibleRecordsInput>(
-    () => ({ ...contextInput, timeRange }),
-    [contextInput, timeRange],
-  );
-  const contextRecords = useMemo(
-    () => (isLoading ? NO_EVENTS : selectVisibleRecords(contextInput)),
-    [isLoading, contextInput],
-  );
-  // Without a range the visible set IS the context, so there is one pass and one array; with one it
-  // is a pass of its own, by the same selector the grid and the export use.
-  const visibleRecords = useMemo(
-    () =>
-      isLoading ? NO_EVENTS : timeRange === null ? contextRecords : selectVisibleRecords(visibleInput),
-    [isLoading, timeRange, contextRecords, visibleInput],
-  );
+  const visibleRecords = useMemo(() => selectVisibleRecords(visibleInput), [visibleInput]);
   // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
   const untimedHiddenCount = useMemo(
     () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
@@ -352,8 +349,8 @@ export function EventLogWorkspace() {
   // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
   // keyed by the store's load generation, which every new load, refresh, source change and reset
   // bumps, so the bar never shows it against another source. Nothing is published while a query
-  // runs (`visibleRecords` is empty then) or when the read produced nothing (a refused or failed
-  // load): "0 events, 0 errors" would read as a clean result, and those counts are unknown. The
+  // runs or when the read produced nothing (a refused or failed load). Empty counts would
+  // suggest a clean result while the totals are still unknown. The
   // summary is cleared on unmount.
   const loadGeneration = useEvtxStore((s) => s.loadGeneration);
   const loadedChannels = useEvtxStore((s) => s.loadedChannels);
@@ -407,7 +404,7 @@ export function EventLogWorkspace() {
   const channels = useEvtxStore((s) => s.channels);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
-  const archiveMemberCount = useEvtxStore((s) => s.archiveMembers.length);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const diagnosisCoverageGaps = useMemo(
@@ -509,7 +506,7 @@ export function EventLogWorkspace() {
 
     if (
       analysisRecords.length === 0 &&
-      analysisLogEntries.length === 0 &&
+      analysisEntries.length === 0 &&
       diagnosisCoverageGaps.length === 0
     ) {
       setTimelinePending(false);
@@ -522,7 +519,7 @@ export function EventLogWorkspace() {
       generation: useEvtxStore.getState().loadGeneration,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
-      entries: analysisLogEntries,
+      entries: analysisEntries,
       coverageGaps: diagnosisCoverageGaps,
     };
 
@@ -597,7 +594,8 @@ export function EventLogWorkspace() {
   }, [
     analysisRecords,
     diagnosisCoverageGaps,
-    analysisLogEntries,
+    analysisEntries,
+    logsScoped,
     isLoading,
     logStoreLoading,
   ]);
@@ -639,7 +637,7 @@ export function EventLogWorkspace() {
     (sourceMode !== null &&
       (records.length > 0 ||
         channels.length > 0 ||
-        archiveMemberCount > 0 ||
+        archiveMembers.length > 0 ||
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 
@@ -675,11 +673,63 @@ export function EventLogWorkspace() {
     </>
   );
 
+  const visualTokens = useEvtxVisualTokens();
+  const logListFontSize = useUiStore((s) => s.logListFontSize);
+  const chartMetrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
+  const chartChannelOrder = useMemo(() => {
+    if (activeView !== "charts") return [];
+    const names = channels.map((channel) => channel.name);
+    const textLogs = textLogChannelNames(records, { channels: names, archiveMembers });
+    return orderChannelNames(names.filter((name) => !textLogs.has(name)));
+  }, [activeView, channels, records, archiveMembers]);
+  const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
+  const chartsViewChains = useMemo(() => {
+    if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
+        analysisStatus === null || initialTimelinePage === null ||
+        initialTimelinePage.sessionId !== analysisStatus.sessionId ||
+        initialTimelinePage.revision !== analysisStatus.revision) return null;
+    return buildCorrelationChains({
+      items: initialTimelinePage.items,
+      timelineEdges: initialTimelinePage.edgesPreview,
+      totalTimelineEdges: initialTimelinePage.totalEdges,
+      findings: [],
+    });
+  }, [activeView, isLoading, logStoreLoading, timelinePending, timelineError, analysisStatus, initialTimelinePage]);
+  const renderChartsView = () => readState !== "events" ? (
+    <div
+      role="status"
+      style={{ padding: 24, fontSize: chartMetrics.fontSize, color: tokens.colorNeutralForeground3 }}
+    >
+      {isLoading
+        ? "Loading events..."
+        : readState === "textLogsOnly"
+          ? "No Windows events were read. Only text logs were loaded."
+          : sourceMode === "live" && records.length > 0
+            ? "Event counts are unknown. The read was incomplete. View partial results in Table."
+            : "Event counts are unknown. No Windows event data is available."}
+    </div>
+  ) : (
+    <EvtxChartsView
+      key={loadGeneration}
+      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
+      chains={chartsViewChains}
+      hideRules={chartHideRules}
+      channelOrder={chartChannelOrder}
+      timeZoneMode={timeZoneMode}
+      loadedChannelCount={loadedChannelCount}
+      textLogCount={textLogSourceCount}
+      loading={isLoading}
+      windowLabel={chartWindowLabel(timeWindow)}
+      metrics={chartMetrics}
+      visualTokens={visualTokens}
+    />
+  );
+
   const views: Record<EvtxViewId, EvtxViewEntry> = {
     table: { keepAlive: true, render: renderTableView },
     grouped: { keepAlive: false, render: () => <ViewPlaceholder view="grouped" /> },
     timeline: { keepAlive: false, render: () => <ViewPlaceholder view="timeline" /> },
-    charts: { keepAlive: false, render: () => <ViewPlaceholder view="charts" /> },
+    charts: { keepAlive: false, render: renderChartsView },
     correlation: { keepAlive: false, render: () => <ViewPlaceholder view="correlation" /> },
   };
 
@@ -755,8 +805,6 @@ export function EventLogWorkspace() {
         untimedHiddenCount={untimedHiddenCount}
         untimedLogCount={logStoreLoading ? 0 : untimedLogCount}
       />
-      {/* Spec 5.1 order: chip row, histogram, body. It charts the context, not the brushed set. */}
-      <EvtxHistogram records={contextRecords} loading={isLoading} />
       <EvtxCoverageBanner />
 
       {timelineError && (
@@ -888,7 +936,8 @@ export function EventLogWorkspace() {
             <EvtxInsightsRail
               summary={diagnosis}
               records={analysisRecords}
-              scopeLogCount={analysisLogEntries.length}
+              scopeLogCount={analysisEntries.length}
+              sourceScoped={sourceScoped}
               pending={timelinePending}
               error={diagnosisError}
             />
