@@ -5,7 +5,8 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { EVENT_LOG_ANALYSIS_PAGE_SIZE } from "./event-analysis-session";
+import { CORRELATION_EDGE_PAGE_SIZE } from "./evtx-correlation-load";
+import { EVENT_LOG_TIMELINE_PAGE_SIZE } from "./evtx-timeline-paging";
 import { linkedTimelinePairs, timelineLinkObservation } from "./evtx-correlation-chains";
 import { parseU64Text } from "./evtx-coverage";
 import type { EvtxRecord } from "./types";
@@ -53,7 +54,7 @@ async function loadPairs(
   const observations = first.edgesPreview.map(timelineLinkObservation);
   if (observations.length > status.totalEdges) return undefined;
   while (observations.length < status.totalEdges) {
-    const next = await queryEventLogAnalysisEdges(status.sessionId, observations.length, EVENT_LOG_ANALYSIS_PAGE_SIZE);
+    const next = await queryEventLogAnalysisEdges(status.sessionId, observations.length, CORRELATION_EDGE_PAGE_SIZE);
     if (cancelled() || !validPage(next, status, observations.length)) return undefined;
     observations.push(...next.edges.map(timelineLinkObservation));
   }
@@ -125,7 +126,7 @@ export async function groupedLinkedRecordIds(
     }
     const offset = page.nextOffset;
     if (offset === null) break;
-    page = await queryEventLogAnalysisTimeline(status.sessionId, offset, EVENT_LOG_ANALYSIS_PAGE_SIZE);
+    page = await queryEventLogAnalysisTimeline(status.sessionId, offset, EVENT_LOG_TIMELINE_PAGE_SIZE);
     if (cancelled() || !validPage(page, status, offset)) return undefined;
   }
   if (placedEvents !== status.eventItems) return undefined;

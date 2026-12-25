@@ -455,7 +455,10 @@ describe("EvtxInsightsRail", () => {
       vi.useFakeTimers();
       try {
         useEvtxStore.setState({ sourceMode: "live" });
-        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
+        const { rerender } = render(
+          <EvtxInsightsRail summary={SUMMARY} records={[RECORD]}
+            scope={{ visibleCount: 1, loadedCount: 1, textLogCount: 0 }} />,
+        );
         const partial = [...firstBatch, { ...RECORD, id: 3, eventRecordId: 103, eventId: 1001 }];
         act(() => useEvtxStore.setState({ isLoading: true, records: partial }));
         for (const records of [partial, []]) {
@@ -467,7 +470,10 @@ describe("EvtxInsightsRail", () => {
         }
         const complete = [...partial, RECORD];
         act(() => useEvtxStore.setState({ isLoading: false, records: complete }));
-        rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={complete} />);
+        rerender(
+          <EvtxInsightsRail summary={{ ...SUMMARY }} records={complete}
+            scope={{ visibleCount: 3, loadedCount: 3, textLogCount: 0 }} />,
+        );
         act(() => void vi.advanceTimersByTime(75));
         expect(screen.getByLabelText("Operational diagnosis")).toHaveTextContent("Scoped to 3 visible events");
         expect(screen.getByRole("region", { name: "Level mix" })).toHaveTextContent("Error 3");
