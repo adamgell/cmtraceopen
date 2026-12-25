@@ -548,6 +548,11 @@ describe("keyboard", () => {
   };
   const buttons = () => Array.from(document.querySelectorAll<HTMLButtonElement>("button[data-marker]"));
 
+  it("reports a displayed marker missing from keyboard order", () => {
+    const plot = exactPlot();
+    expect(() => draw({ ...plot, members: plot.members.slice(1) })).toThrow(/marker.*keyboard order/i);
+  });
+
   it("is one tab stop: the first marker, then whichever has focus", () => {
     draw(three());
     expect(buttons().map((b) => b.tabIndex)).toEqual([0, -1, -1]);
