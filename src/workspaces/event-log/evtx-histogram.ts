@@ -155,9 +155,12 @@ export const LOCAL_CLOCK: ZoneClock = {
     };
   },
   instant: (p) => {
+    // Normalize overflow before applying the zone. Set the requested time first so
+    // the epoch's local hour cannot fall in a gap and push the target date forward.
+    const wall = UTC_CLOCK.wall(UTC_CLOCK.instant(p));
     const date = new Date(0);
-    date.setFullYear(p.year, p.month, p.day);
-    return date.setHours(p.hours, p.minutes, p.seconds, 0);
+    date.setHours(wall.hours, wall.minutes, wall.seconds, 0);
+    return date.setFullYear(wall.year, wall.month, wall.day);
   },
 };
 

@@ -140,6 +140,22 @@ describe("early calendar years", () => {
   }
 });
 
+it("keeps the requested day when a late DST gap crosses midnight", () => {
+  vi.stubEnv("TZ", "Atlantic/Azores");
+  try {
+    const clock = zoneClockFor("local");
+    const parts = { year: 1916, month: 5, day: 17, hours: 12, minutes: 0, seconds: 0 };
+    // June 17 skipped 23:00, the local time at the Unix epoch in this zone.
+    const skippedHour = new Date(1916, 5, 17, 23);
+    expect(skippedHour.getDate()).toBe(18);
+    expect(clock.wall(clock.instant(parts))).toEqual(parts);
+    expect(clock.instant({ ...parts, hours: 23 })).toBe(skippedHour.getTime());
+    expect(clock.instant({ ...parts, hours: 36 })).toBe(new Date(1916, 5, 18, 12).getTime());
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 describe("the width ladder", () => {
   it("rises, and holds every rung the spec lists", () => {
     expect([...HISTOGRAM_INTERVALS_MS]).toEqual([...HISTOGRAM_INTERVALS_MS].sort((a, b) => a - b));
