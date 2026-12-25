@@ -149,6 +149,9 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
   it.each([
     ["exactPair", "source filtered", 2],
     ["exactPair", "complete", 2],
+    ["exactPair", "matching input", 2],
+    ["exactPair", "wrong input", 0],
+    ["exactPair", "missing input", 0],
     ["secondaryPair", "complete", 2],
     ["gappedPair", "complete", 0],
     ["exactPair", "partial", 0],
@@ -214,10 +217,13 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     const status = { ...result.status, totalEdges: mode === "partial" ? 2 : 1,
       totalCoverageGaps: coverageGaps.length,
       totalUnplaced: mode === "impossible event count" ? 100 : records.length - placed + logs.length };
-    const items = records.map(r => ({
+    const items = records.map((r, position) => ({
       timestampMs: r.timestampEpoch, severity: "info", message: r.message,
       origin: {
         kind: "event", source: r.sourceLabel, machine: r.computer || null, channel: r.channel,
+        ...(mode === "matching input" ? { inputOrdinal: position } : {}),
+        ...(position === 0 && mode === "wrong input" ? { inputOrdinal: 1 } : {}),
+        ...(position === 0 && mode === "missing input" ? { inputOrdinal: records.length } : {}),
         stableId: `source4:Live|machine${r.computer.length}:${r.computer}|channel6:System|record${r.eventRecordId}`,
         recordId: r.eventRecordId, eventId: r.eventId, provider: r.provider, processId: null, bundle: null,
       },
