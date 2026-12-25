@@ -908,6 +908,48 @@ it("names only the identifiers evidenced at each marker in a mixed chain", () =>
 
 describe("Copy as text", () => {
   it.each([
+    { outcome: "success", region: status, message: "Copied the chain as text." },
+    { outcome: "failure", region: alertText, message: "Copy failed: clipboard denied" },
+  ])("announces a repeated clipboard $outcome in the mounted live region", async ({ outcome, region, message }) => {
+    if (outcome === "success") vi.mocked(writeText).mockResolvedValueOnce(undefined);
+    else vi.mocked(writeText).mockRejectedValueOnce(new Error("clipboard denied"));
+    show(mixedData());
+    const button = screen.getByRole("button", { name: "Copy as text" });
+    fireEvent.click(button);
+    await waitFor(() => expect(region()).toHaveTextContent(message));
+    const mounted = region();
+    const repeat = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(repeat.promise);
+    fireEvent.click(button);
+    expect(writeText).toHaveBeenCalledTimes(2);
+
+    const changes: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        record.removedNodes.forEach((node) => changes.push(`removed ${node.textContent}`));
+        record.addedNodes.forEach((node) => changes.push(`added ${node.textContent}`));
+      }
+    });
+    observer.observe(mounted, { childList: true, subtree: true });
+    try {
+      await act(async () => {
+        if (outcome === "success") repeat.resolve(undefined);
+        else repeat.reject(new Error("clipboard denied"));
+        await repeat.promise.catch(() => undefined);
+      });
+      await waitFor(() => expect(changes).toEqual([`removed ${message}`, `added ${message}`]));
+      expect(region()).toBe(mounted);
+      expect(mounted).toHaveTextContent(message);
+    } finally {
+      observer.disconnect();
+    }
+
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(status()).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("correlation-action-alert")).toBeNull();
+  });
+
+  it.each([
     { timing: "settled", outcome: "success" },
     { timing: "settled", outcome: "failure" },
     { timing: "late", outcome: "success" },

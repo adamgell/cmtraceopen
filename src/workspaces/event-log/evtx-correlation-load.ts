@@ -20,8 +20,8 @@
  * - Cancellation is checked before every call and after every reply.
  * - A failed page is retried as the unified timeline retries (`EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT` more tries,
  *   100 ms doubling), then the load stops with what it has and says it is incomplete.
- * - What was kept is bounded (`EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT` by default). Past the bound the
- *   load stops and reports `stoppedBy: "budget"`.
+ * - Retained data is bounded by `EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT` by default. Exceeding it
+ *   stops the load with an edge paging error or `stoppedBy: "budget"` for linked items.
  */
 import {
   InvalidCommandResponseError,
@@ -266,14 +266,18 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     return { edges: [], totalEdges: null, complete: false, error: null };
   }
   const deps = { ...DEFAULT_CORRELATION_LOAD_DEPS, ...input.deps };
-  const edges: TimelineCorrelationEdge[] = [...initialPage.edgesPreview];
+  const edges: TimelineCorrelationEdge[] = [];
   let total = knownTotal(initialPage.totalEdges);
   const result = (error: string | null): LoadedEdges => ({
     edges,
     totalEdges: total,
-    complete: total !== null && edges.length === total,
+    complete: error === null && total !== null && edges.length === total,
     error,
   });
+  const budgetError = "The correlation edges exceeded the timeline byte budget.";
+  let retainedBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
+  if (retainedBytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return result(budgetError);
+  edges.push(...initialPage.edgesPreview);
   if (total === null || edges.length >= total) return result(null);
 
   let offset = edges.length;
@@ -291,6 +295,10 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     }
     const problem = replyProblem(page, status, offset);
     if (problem !== null) return result(problem);
+    if (retainedBytes + page.serializedBytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) {
+      return result(budgetError);
+    }
+    retainedBytes += page.serializedBytes;
     edges.push(...page.edges);
     total = knownTotal(page.totalEdges);
     if (page.nextOffset === null) break;
