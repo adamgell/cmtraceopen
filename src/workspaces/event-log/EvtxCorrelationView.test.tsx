@@ -719,6 +719,39 @@ describe("Filter table to chain (acceptance 6 to 8)", () => {
 });
 
 describe("Copy as text", () => {
+  it.each([
+    {
+      scenario: "mixed candidate chain",
+      edges: [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryPair", 1)],
+      expected: "At least one pair in this chain of 3 entries has a candidate link. The chain remains unconfirmed.",
+      overclaim: "A secondary identifier matches across 3 entries",
+    },
+    {
+      scenario: "overlapping groups",
+      edges: fixtureEdges("sharedMember"),
+      expected: "Different identifiers group these 5 entries. No single link between two of them is established.",
+      overclaim: "5 entries share more than one identifier value",
+    },
+    {
+      scenario: "partially loaded overlapping groups",
+      edges: fixtureEdges("sharedMember").slice(0, 2),
+      totalEdges: fixtureEdges("sharedMember").length,
+      expected: "The ambiguous group of 5 entries includes ActivityId x. No single link between two of them is established.",
+      overclaim: "5 entries share ActivityId x",
+    },
+  ])("limits the explanation to the evidence for $scenario on screen and in copied text", async ({ edges, totalEdges, expected, overclaim }) => {
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000));
+    show(makeData({ items, edges, totalEdges }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const text = requireFixture(vi.mocked(writeText).mock.calls[0])[0];
+    expect(text).not.toContain(overclaim);
+    expect(text).toContain(expected);
+    expect(screen.getByText(expected)).toBeVisible();
+    expect(screen.queryByText(overclaim, { exact: false })).toBeNull();
+  });
+
   it("copies the selected chain's text and says so", async () => {
     vi.mocked(writeText).mockResolvedValue(undefined);
     show(pairData());
