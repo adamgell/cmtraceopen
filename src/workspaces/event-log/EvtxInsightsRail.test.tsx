@@ -895,22 +895,35 @@ describe("EvtxInsightsRail filter actions", () => {
       }
     });
 
-    it("keeps keyboard focus while filtering to an ID and restores its action on completion", () => {
+    it.each([
+      { id: 1000, name: "Event ID 1000, 3 events" },
+      { id: 2000, name: "Event ID 2000, 1 event" },
+    ])("keeps keyboard focus while applying and clearing ID $id", ({ id, name }) => {
       const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
-      const button = row("Event ID 1000, 3 events");
+      const button = row(name);
       button.focus();
       fireEvent.click(button);
-      const filtered = loaded.filter((record) => record.eventId === 1000);
+      const filtered = loaded.filter((record) => record.eventId === id);
       rerender(<EvtxInsightsRail summary={null} records={filtered} pending />);
       expect(button).toHaveFocus();
       expect(button).toHaveAttribute("aria-disabled", "true");
       fireEvent.click(button);
-      expect(quick().query).toBe("1000");
+      expect(quick().query).toBe(String(id));
       rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={filtered} />);
       expect(button).toHaveFocus();
       expect(button).not.toHaveAttribute("aria-disabled");
       fireEvent.click(button);
       expect(quick().query).toBe("");
+      rerender(<EvtxInsightsRail summary={null} records={loaded} pending />);
+      expect(button).toHaveFocus();
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(button);
+      expect(quick().query).toBe("");
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={loaded} />);
+      expect(row(name)).toBe(button);
+      expect(button).toHaveFocus();
+      expect(button).toHaveAttribute("aria-pressed", "false");
+      expect(button).not.toHaveAttribute("aria-disabled");
     });
 
     it("applies the ID as an Event IDs quick filter that shows matches, without a query", async () => {
