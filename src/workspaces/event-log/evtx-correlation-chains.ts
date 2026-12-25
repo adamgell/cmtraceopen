@@ -191,6 +191,11 @@ export interface CorrelationChainModel {
   ignoredRelationCount: number;
 }
 
+/** Charts counts only actual links. Ambiguous chains have no confirmed pair. */
+export function linkingChainCount(counts: Readonly<Record<CorrelationChainStrength, number>>): number {
+  return counts.exact + counts.candidate;
+}
+
 /**
  * How many chains a session has, for every surface that says "{n} chains" (the Insights card, the
  * Chains tab, the Correlation view's announcement): the exact, candidate and ambiguous rows. A
@@ -198,7 +203,7 @@ export interface CorrelationChainModel {
  * ruling 1). Takes the model's own `counts`, so the three surfaces cannot count it differently.
  */
 export function correlationChainCount(counts: Readonly<Record<CorrelationChainStrength, number>>): number {
-  return counts.exact + counts.candidate + counts.ambiguous;
+  return linkingChainCount(counts) + counts.ambiguous;
 }
 
 /**

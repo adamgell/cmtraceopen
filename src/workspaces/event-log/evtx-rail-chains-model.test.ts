@@ -452,6 +452,7 @@ describe("the empty states", () => {
   const WITHDRAWN = [
     ["an edge that was never loaded", { totalEdges: 7 }, {}, noChainsFoundText(false)],
     ["a narrowed view", { scope: { visibleCount: 3, loadedCount: 9, textLogCount: 0 } }, {}, NO_CHAINS_QUALIFIED_TEXT],
+    ["only open text logs are scoped", { scope: { visibleCount: 3, loadedCount: 3, textLogCount: 0, textLogsScoped: true } }, {}, NO_CHAINS_QUALIFIED_TEXT],
     ["a scope that is not known", { scope: null }, {}, NO_CHAINS_QUALIFIED_TEXT],
     ["a limit gap", { gaps: classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1) }, {}, NO_CHAINS_QUALIFIED_TEXT],
     ["a gap preview that is cut", { gaps: classifyCoverageGaps([], 4) }, {}, NO_CHAINS_QUALIFIED_TEXT],

@@ -76,6 +76,8 @@ export interface ScopeDisclosureInput {
   visibleCount: number | null;
   /** Archived text rows in the record grid, separate from open log entries. */
   visibleTextCount?: number;
+  /** The session omits one or more loaded archive text rows. */
+  archivedTextScoped?: true;
   /** Events loaded. */
   loadedCount: number;
   /** Text-log entries in the session. */
@@ -99,18 +101,32 @@ export const SCOPE_NOT_KNOWN_NOTICE =
   "The events this model was built from are not known here, so events outside them may make an Exact link ambiguous.";
 
 /**
- * The disclosure for a narrowed view (decision 10): links and strengths are computed over the
- * visible events only, so an event outside the view can make an Exact link ambiguous. It uses the
- * rail's condition, visible < loaded, and the rail's text-log sentence. Null when nothing is
- * narrowed, because then there is nothing the events were left out of. When the scope is not
- * known (`input` null) the disclosure says so: an unknown scope is never read as no narrowing.
+ * Links and strengths use only visible events and log entries. A source or time filter can
+ * restrict the text logs even when all events remain visible. Unknown scope is never read as
+ * unrestricted.
  */
 export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclosure | null {
-  if (input === null || input.visibleCount === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: null };
-  if (!(input.visibleCount < input.loadedCount)) return null;
+  if (input === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: null };
+  const notes: string[] = [];
+  if (input.visibleCount === null) {
+    notes.push(SCOPE_NOT_KNOWN_NOTICE);
+  } else if (input.visibleCount < input.loadedCount) {
+    notes.push(`Links and strengths are computed over the ${events(input.visibleCount)} visible.`);
+  }
+  if (input.archivedTextScoped) notes.push("This analysis excludes some archived text rows.");
+  if (input.textLogsScoped) notes.push("Text logs are limited by the current source or time range.");
+  if (notes.length === 0) return null;
+  if (input.visibleCount !== null) {
+    notes.push(input.archivedTextScoped || input.textLogsScoped
+      ? "Entries outside that scope can make an Exact link ambiguous."
+      : "Events outside the view can make an Exact link ambiguous.");
+  }
+  const unscopedLogs = input.visibleCount !== null && input.textLogCount > 0 && !input.textLogsScoped;
   return {
-    strengthNote: `Links and strengths are computed over the ${events(input.visibleCount)} visible. Events outside the view can make an Exact link ambiguous.`,
-    textLogNote: input.textLogCount > 0 && !input.textLogsScoped ? "Text logs are not scoped." : null,
+    strengthNote: notes.join(" "),
+    textLogNote: unscopedLogs
+      ? input.archivedTextScoped ? "Open text logs are not scoped." : "Text logs are not scoped."
+      : null,
   };
 }
 

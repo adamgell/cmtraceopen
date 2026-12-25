@@ -126,6 +126,10 @@ describe("the chain count has one definition", () => {
     expect(HAND_WRITTEN_SUM.test(sources[THE_DEFINITION]!)).toBe(true);
   });
 
+  it("uses the shared count of linking chains for the Charts KPI", () => {
+    expect(sources["evtx-chart-data.ts"]).toMatch(/\blinkingChainCount\(/);
+  });
+
   it.each(COUNTING_SURFACES)("is called by %s", (file) => {
     expect(sources[file], file).toMatch(/\bcorrelationChainCount\(/);
   });

@@ -1988,6 +1988,19 @@ describe("originsNaming: the origins of a list of entries that name one record (
     expect(originsNaming(record(3), items)).toEqual(new Set());
   });
 
+  it("does not name a selected row from conflicting untimed origins with the same stable ID", () => {
+    const selected = record(1, { timestampEpoch: null });
+    const first = originOf(selected);
+    const second = originOf(selected, { provider: "Other" });
+    for (const order of [[first, second], [second, first]]) {
+      const lookup = originLookup([], order.map((origin) => ({
+        origin, reason: "missingTimestamp" as const, message: null,
+      })));
+      expect(lookup.size).toBe(1);
+      expect(originsNaming(selected, lookup.values())).toEqual(new Set());
+    }
+  });
+
   it("names every origin that names it: identical entries read twice are several, and none is picked", () => {
     const one = record(1);
     const items = [

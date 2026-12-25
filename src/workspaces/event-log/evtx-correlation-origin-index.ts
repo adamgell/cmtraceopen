@@ -38,6 +38,7 @@ import { bundleOfSource } from "./evtx-collector-bundle";
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
 import {
+  buildEvidenceIndex,
   engineRecordIdentity,
   engineTimelineRecordIdentity,
   recordsForOriginIdentity,
@@ -273,6 +274,28 @@ export function soleRecordForOrigin(
   return resolution.kind === "matches" && resolution.records.length === 1
     ? (resolution.records[0] as EvtxRecord)
     : null;
+}
+
+/**
+ * The origin ids, among `items`, that name `record`: the join read in the other direction than the
+ * engine gives it. An event record is tested against an index of that one record with the origin
+ * join's own matchers; an archive text row (`originKind` "log") with the strict log matcher. An id is
+ * never rebuilt from the record. Several ids are several entries that cannot be told apart (an
+ * identical entry read twice), and none is picked among them.
+ */
+export function originsNaming(record: EvtxRecord, items: Iterable<TimelineItem | LookupOrigin>): Set<string> {
+  const found = new Set<string>();
+  const index = record.originKind === "log" ? null : buildEvidenceIndex([record]);
+  for (const item of items) {
+    // A shared ID with several unplaced candidates cannot identify one selected row.
+    if (Array.isArray(item)) continue;
+    const origin = "origin" in item ? item.origin : item;
+    const matches = index === null
+      ? logOriginNamesRecord(origin, record)
+      : soleRecordForOrigin(origin, index) === record;
+    if (matches) found.add(timelineOriginId(origin));
+  }
+  return found;
 }
 
 function resolveLookupOrigin(

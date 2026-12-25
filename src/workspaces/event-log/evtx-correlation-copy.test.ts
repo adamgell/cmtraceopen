@@ -269,6 +269,13 @@ describe("scopeDisclosure (decision 10)", () => {
     expect(disclosure?.textLogNote).toBeNull();
   });
 
+  it("explains a source or time filter even when every event is visible and no text entries remain", () => {
+    const disclosure = scopeDisclosure({ visibleCount: 3, loadedCount: 3, textLogCount: 0, textLogsScoped: true });
+    expect(disclosure?.strengthNote).toContain("Text logs are limited by the current source or time range.");
+    expect(disclosure?.strengthNote).toContain("Exact link ambiguous");
+    expect(disclosure?.textLogNote).toBeNull();
+  });
+
   it("is narrowed by even one event", () => {
     expect(scopeDisclosure({ visibleCount: 4, loadedCount: 5, textLogCount: 0 })).not.toBeNull();
   });

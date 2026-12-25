@@ -743,6 +743,7 @@ export function EventLogWorkspace() {
               visibleCount: eventsRead ? visibleEvents : null,
               loadedCount,
               ...(visibleTextCount > 0 ? { visibleTextCount } : {}),
+              ...(current.records.length - loadedCount > visibleTextCount ? { archivedTextScoped: true } : {}),
               textLogCount: snapshot.entries.length,
               ...(snapshot.textLogsScoped ? { textLogsScoped: true } : {}),
             },
