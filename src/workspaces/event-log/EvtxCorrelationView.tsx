@@ -388,6 +388,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const showUnplaced = useEvtxCorrelationStore((s) => s.showUnplaced);
   const openedCount = useEvtxCorrelationStore((s) => s.openedCount);
   const listRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const lastFocused = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    const removed = lastFocused.current;
+    if (removed === null || removed.isConnected) return;
+    lastFocused.current = null;
+    const { activeElement, body } = removed.ownerDocument;
+    if (activeElement !== null && activeElement !== body) return;
+    (listRef.current ?? viewRef.current)?.focus({ preventScroll: true });
+  });
   const palette = useMemo<Palette>(
     () => ({
       sizes,
@@ -407,10 +417,14 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     () => (model === null ? NO_LISTED_ROWS : listedRows(model, selectedChainId)),
     [model, selectedChainId],
   );
-  const reconciled = useMemo(
-    () => reconcileSelection(listed.rows, selectedChainId),
-    [listed, selectedChainId],
-  );
+  const reconciled = useMemo(() => {
+    const selection = reconcileSelection(listed.rows, selectedChainId);
+    // A partial edge set cannot prove that the selected chain is gone.
+    if (selection.lost && model?.edgeInputComplete === false) {
+      return { selectedId: selectedChainId, lost: false };
+    }
+    return selection;
+  }, [listed, model, selectedChainId]);
   const chain = useMemo(
     () => listed.rows.find((row) => row.id === reconciled.selectedId) ?? null,
     [listed, reconciled.selectedId],
@@ -793,7 +807,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   if (model === null) {
     return (
-      <div data-testid="correlation-view" style={rootStyle}>
+      <div ref={viewRef} role="region" aria-label="Correlation" tabIndex={-1} data-testid="correlation-view" style={rootStyle}>
         {announcer}
         {data.error !== null ? (
           <div
@@ -843,7 +857,18 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   });
 
   return (
-    <div data-testid="correlation-view" style={rootStyle}>
+    <div
+      ref={viewRef}
+      role="region"
+      aria-label="Correlation"
+      tabIndex={-1}
+      data-testid="correlation-view"
+      style={rootStyle}
+      onFocusCapture={(event) => { lastFocused.current = event.target; }}
+      onBlurCapture={(event) => {
+        if (event.relatedTarget !== null) lastFocused.current = null;
+      }}
+    >
       {announcer}
       <div
         style={{

@@ -1077,7 +1077,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
       });
       await waitFor(() => expect(result.current.stage).toBe("ready"));
       two.originGate = gate();
-      rerender(two.props({ needItems: true, scope: scope(7) }));
+      const replacement = two.props({ needItems: true, scope: scope(7) });
+      rerender(replacement);
       await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
       // The full model on show, and everything read beside it, is revision 1's.
       expect(result.current.updating).toBe(true);
@@ -1089,8 +1090,18 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(result.current.counts?.gaps.originIds.size).toBe(0);
       expect(result.current.counts?.gaps.previewCut).toBe(false);
       expect(result.current.counts?.scope).toEqual(scope(7));
+
+      // An arrival outside the brush increases the loaded count without changing revision 2.
+      const scopeAfterArrival = { ...scope(7), loadedCount: 11 };
+      rerender({ ...replacement, scope: scopeAfterArrival });
+      expect(result.current.builtFor).toBe(`${one.id}:1`);
+      expect(result.current.scope).toEqual(scope(3));
+      expect.soft(result.current.counts?.scope).toEqual(scopeAfterArrival);
+
       act(() => two.originGate?.open());
       await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
+      expect(result.current.scope).toEqual(scopeAfterArrival);
+      expect(result.current.counts?.scope).toEqual(scopeAfterArrival);
     });
 
     it("keep an earlier session's own gaps and scope, marked updating, while the next is loaded", async () => {

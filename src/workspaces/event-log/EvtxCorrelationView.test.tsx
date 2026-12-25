@@ -2586,6 +2586,85 @@ describe("a lost selection is an event, said once and by what exists (the sticky
     const notice = () => screen.queryByTestId("correlation-notices")?.textContent ?? "";
     const GONE_VISIBLE = "The chain that was selected is no longer present.";
 
+    it("keeps an opened chain through incomplete replacement edges", () => {
+      vi.useFakeTimers();
+      const edges = [synthetic("first", rid(1), rid(2)), synthetic("second", rid(3), rid(4))];
+      const items = [1, 2, 3].map((id) => eventItem(id, T0 + id * 1_000));
+      const unplaced: UnplacedItem = {
+        origin: eventItem(4, T0).origin,
+        message: "",
+        reason: "missingTimestamp",
+      };
+      const unplacedList = { items: [unplaced], total: 1 };
+      const full = (builtFor: string) => makeData({ items, edges, unplacedList, builtFor });
+      const replacement = (builtFor: string, totalEdges: number) =>
+        makeData({ items: items.slice(0, 2), edges: edges.slice(0, 1), unplacedList, builtFor, totalEdges });
+      const initial = full("session:1");
+      const firstId = initial.model!.rowsByMember.get(rid(1))![0]!.id;
+      const openedId = initial.model!.rowsByMember.get(rid(4))![0]!.id;
+      const optionFor = (id: string) =>
+        screen.getAllByRole("option").find((option) => option.getAttribute("data-chain-id") === id)!;
+
+      useEvtxCorrelationStore.getState().openChain(openedId);
+      const view = show(initial);
+      const copyButton = () => screen.getByRole("button", { name: "Copy as text" });
+      expect(optionFor(openedId)).toHaveAttribute("aria-selected", "true");
+      copyButton().focus();
+      view.update({ ...initial, updating: true });
+      expect(copyButton()).toHaveFocus();
+      view.update(replacement("session:2", 2));
+      settle();
+      const listbox = screen.getByRole("listbox");
+      expect(screen.queryByRole("button", { name: "Copy as text" })).toBeNull();
+      expect(listbox).toHaveFocus();
+      expect(listbox).not.toHaveAttribute("aria-activedescendant");
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(openedId);
+      expect(notice()).not.toContain(GONE_VISIBLE);
+      expect(announcer()).not.toHaveTextContent(CHAIN_GONE);
+
+      view.update(zeroChains({ builtFor: "session:2", totalEdges: 2 }));
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.getByRole("region", { name: "Correlation" })).toHaveFocus();
+
+      view.update(full("session:2"));
+      expect(optionFor(openedId)).toHaveAttribute("aria-selected", "true");
+      const remountedListbox = screen.getByRole("listbox");
+      remountedListbox.focus();
+
+      view.update(replacement("session:3", 2));
+      fireEvent.keyDown(remountedListbox, { key: "ArrowDown" });
+      expect(remountedListbox).toHaveFocus();
+      expect(remountedListbox).toHaveAttribute("aria-activedescendant", optionFor(firstId).id);
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(firstId);
+      view.update(full("session:3"));
+      expect(optionFor(firstId)).toHaveAttribute("aria-selected", "true");
+
+      fireEvent.click(optionFor(openedId));
+      view.update(replacement("session:4", 1));
+      settle();
+      expect(optionFor(firstId)).toHaveAttribute("aria-selected", "true");
+      expect(notice()).toContain(GONE_VISIBLE);
+      expect(announcer()).toHaveTextContent(CHAIN_GONE);
+
+      view.update(full("session:5"));
+      fireEvent.click(optionFor(openedId));
+      copyButton().focus();
+      expect(copyButton()).toHaveFocus();
+      view.update(zeroChains({ builtFor: "session:6", totalEdges: 2 }));
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.getByTestId("correlation-view")).toHaveFocus();
+
+      view.update(full("session:6"));
+      const outside = render(<button type="button">Unrelated control</button>).getByRole("button", {
+        name: "Unrelated control",
+      });
+      copyButton().focus();
+      outside.focus();
+      expect(outside).toHaveFocus();
+      view.update(replacement("session:7", 2));
+      expect(outside).toHaveFocus();
+    });
+
     it("names no other chain when there are none, and is said once, not again after a later model or update", () => {
       vi.useFakeTimers();
       useEvtxCorrelationStore.setState({ selectedChainId: "gone" });

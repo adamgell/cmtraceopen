@@ -162,16 +162,15 @@ export async function loadCorrelationWindow(
     calls += window.calls;
     retainedBytes += window.retainedBytes;
     const result = { ...window, calls, retainedBytes };
-    // A capped prefix can split a tie or omit rows even after passing the center.
-    if (lastComplete && !window.complete &&
-        (window.stoppedBy === "budget" || window.stoppedBy === "callLimit")) {
+    // A validated wider prefix can split a tie or omit centered rows even after passing the center.
+    if (lastComplete && !window.complete && window.windowItems !== null && window.stoppedBy !== null) {
       let covered = 0;
       for (const item of window.items) {
         if (item.timestampMs > lastComplete.endMs) break;
         if (item.timestampMs >= lastComplete.startMs) covered += 1;
       }
       if (covered < lastComplete.items.length) {
-        return { ...lastComplete, calls, retainedBytes, stoppedBy: window.stoppedBy };
+        return { ...lastComplete, calls, retainedBytes, stoppedBy: window.stoppedBy, error: window.error };
       }
     }
     if (!window.complete || halfWidthMs === input.halfWidthMs || widening.hasEnough(window)) return result;
