@@ -24,7 +24,7 @@
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed for the full dataset and Enrollment triage. Regenerate with
+ *    are committed for the full dataset, time brush, both resizes and finding scope. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
@@ -365,16 +365,27 @@ export interface EngineReplies {
 
 /** Preserve append order, record identities and the unread Security source in every scope. */
 export function captureInputs(parseResult: EvtxParseResult) {
-  // Build the expected subset independently of the query that the view applies.
-  const triage = parseResult.records.filter(({ channel, provider, eventId, level }) =>
-    (channel === CHANNELS.dm.name && (eventId === 75 || eventId === 76)) ||
-    (channel === CHANNELS.aad.name && ["Critical", "Error", "Warning"].includes(level)) ||
-    (channel === CHANNELS.sys.name && provider === "Microsoft-Windows-DNS-Client" && eventId === 1014),
+  const start = Date.UTC(2026, 9, 6, 15, 40);
+  const end = Date.UTC(2026, 9, 6, 16);
+  const interval = 20 * 60 * 1000;
+  const range = (from: number, to: number) => parseResult.records.filter(
+    ({ timestampEpoch }) => timestampEpoch != null && timestampEpoch >= from && timestampEpoch < to,
   );
-  if (triage.length !== 177) throw new Error(`Unexpected triage record count: ${triage.length}`);
+  const brush = range(start, end);
+  const resizeStart = range(start - interval, end);
+  const resizeEnd = range(start - interval, end + interval);
+  const finding = parseResult.records.filter(
+    (record) => record.provider === DM_PROVIDER && record.eventId === 404 && record.eventRecordId === 89131,
+  );
+  if (brush.length !== 23 || resizeStart.length !== 44 || resizeEnd.length !== 62 || finding.length !== 1) {
+    throw new Error(`Unexpected scope counts: ${brush.length}, ${resizeStart.length}, ${resizeEnd.length}, ${finding.length}`);
+  }
   return [
     { name: "full", records: parseResult.records },
-    { name: "triage", records: triage },
+    { name: "brush", records: brush },
+    { name: "resize-start", records: resizeStart },
+    { name: "resize-end", records: resizeEnd },
+    { name: "finding", records: finding },
   ].map(({ name, records }) => {
     const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
     return {
