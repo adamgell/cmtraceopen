@@ -905,7 +905,7 @@ export function EventLogWorkspace() {
               summary={diagnosis}
               records={analysisRecords}
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
-              scopeLogCount={scopedLogEntries.length}
+              scopeLogCount={analysisEntries.length}
               pending={timelinePending}
               error={diagnosisError}
             />
