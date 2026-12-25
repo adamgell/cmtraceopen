@@ -112,8 +112,12 @@ export function originLookup(
     placed.set(key, previous === undefined ? item : preferItem(previous, item));
   }
   for (const { origin } of placed.values()) add(origin);
+  const unplacedKeys = new Set<string>();
   for (const { origin } of unplaced) {
-    if (!placed.has(joinKey(origin))) add(origin);
+    const key = joinKey(origin);
+    if (placed.has(key) || unplacedKeys.has(key)) continue;
+    unplacedKeys.add(key);
+    add(origin);
   }
   return byId;
 }
@@ -441,7 +445,7 @@ export interface RecordLinkCounts {
    * is not known either. Any record might be theirs.
    */
   unmatchedOrigins: number;
-  /** Linked origins that name more than one loaded record. */
+  /** Linked origins with a loaded match and multiple distinct joins or loaded records. */
   ambiguousOrigins: number;
   /** Linked origins with a usable identity that name no loaded record. Their records are not here. */
   unloadedOrigins: number;
@@ -497,7 +501,7 @@ export function linkCountsByRecord(
     if (resolution.kind !== "matches") continue;
     if (resolution.records.length === 0) {
       unloadedOrigins += 1;
-    } else if (resolution.records.length > 1) {
+    } else if (Array.isArray(origin) || resolution.records.length > 1) {
       ambiguousOrigins += 1;
       for (const record of resolution.records) unknownRecords.add(record);
     } else if (options.edgeInputComplete) {
