@@ -333,7 +333,7 @@ describe("the Correlation view in the workspace", () => {
 
   it("states no narrowing while every loaded event is visible, and the scope of the session that was narrowed", async () => {
     await openView();
-    await screen.findByRole("figure");
+    await within(screen.getByTestId("correlation-view")).findByRole("figure", { name: /^Lane plot for / });
     expect(screen.queryByTestId("correlation-notices")).toBeNull();
     // A level filter hides one of the three loaded events: the next session is built from two.
     act(() => useEvtxStore.setState({ filterLevels: new Set(["Information"]) }));
@@ -356,7 +356,7 @@ describe("the Correlation view in the workspace", () => {
       useEvtxStore.setState({ filterLevels: new Set(["Information"]) });
     });
     await openView();
-    await screen.findByRole("figure");
+    await within(screen.getByTestId("correlation-view")).findByRole("figure", { name: /^Lane plot for / });
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
       "Links and strengths are computed over the 2 events visible.",
     );
@@ -390,7 +390,7 @@ describe("the Correlation view in the workspace", () => {
 
   it("filters the table to the chain, switches to Table and moves focus to the Table tab", async () => {
     await openView();
-    await screen.findByRole("figure");
+    await within(screen.getByTestId("correlation-view")).findByRole("figure", { name: /^Lane plot for / });
     await waitFor(() => expect(screen.getByRole("button", { name: "Filter table to chain" })).not.toHaveAttribute("aria-disabled", "true"));
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     const scope = useEvtxStore.getState().recordScope;
@@ -409,7 +409,7 @@ describe("the Correlation view in the workspace", () => {
 
   it("keeps an active time range when Escape is pressed on a plot marker, and still clears it elsewhere", async () => {
     await openView();
-    await screen.findByRole("figure");
+    await within(screen.getByTestId("correlation-view")).findByRole("figure", { name: /^Lane plot for / });
     act(() => useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 60_000 }));
     const marker = requireFixture(document.querySelector<HTMLElement>("button[data-marker]"));
     marker.focus();
