@@ -348,10 +348,11 @@ export function mergeDiagnosisCoverageGaps(
     kind: gap.kind,
     reason: gap.reason,
   }));
-  const tailGaps = tailCoverageGaps.filter((gap) => gap.kind !== "tailPollingFallback");
+  // Match display copies before excluding successful polling from diagnosis.
   const formattedCoverageGaps = new Set(
-    [...coverageDetails, ...typedManifestGaps, ...tailGaps].map((gap) => formatCoverageGap(gap).trim())
+    [...coverageDetails, ...typedManifestGaps, ...tailCoverageGaps].map((gap) => formatCoverageGap(gap).trim())
   );
+  const tailGaps = tailCoverageGaps.filter((gap) => gap.kind !== "tailPollingFallback");
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
     .map((gap) => legacyCoverageGap(gap, LEGACY_GAP_SOURCE));
