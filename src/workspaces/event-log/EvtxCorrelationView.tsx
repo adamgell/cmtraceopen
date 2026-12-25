@@ -525,9 +525,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   );
 
   const activateMarker = useCallback(
-    (marker: PlotMarker, inputs: readonly EvtxRecord[]) => {
+    (marker: PlotMarker) => {
       if (data.updating || !hasItems) return;
-      const loadedEvidenceIndex = () => loadedOriginIndex(inputs);
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
       const origin = item.origin.kind === "event" ? origins?.get(marker.id) : item.origin;
@@ -535,7 +534,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply("This entry cannot be matched to a unique origin, so no record is selected.");
         return;
       }
-      const resolution = resolveOriginRecords(origin, loadedEvidenceIndex());
+      const resolution = resolveOriginRecords(origin, loadedOriginIndex(data.inputRecords));
       if (resolution.kind === "notEvent") {
         reply("A text-log line is not an event record, so there is no record to select.");
       } else if (resolution.kind === "noUsableIdentity") {
@@ -551,7 +550,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [data.updating, hasItems, itemsById, origins, reply],
+    [data.updating, data.inputRecords, hasItems, itemsById, origins, reply],
   );
 
   const filterToChain = () => {
@@ -834,7 +833,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                   sizes={sizes}
                   label={`Lane plot for ${chainAccessibleName(chain)}: ${chain.memberCount.toLocaleString()} entries across ${plot.lanes.length.toLocaleString()} sources. Sequence lists the same entries in order.`}
                   markerName={markerName}
-                  onActivate={(marker) => activateMarker(marker, data.inputRecords)}
+                  onActivate={activateMarker}
                   onEscape={() => listRef.current?.focus()}
                 />
                 {plotNotice !== null && (
