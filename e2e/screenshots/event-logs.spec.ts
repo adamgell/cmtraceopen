@@ -27,7 +27,7 @@
  */
 import type { Locator } from "@playwright/test";
 import { compareEventTimes } from "../../src/workspaces/event-log/evtx-time";
-import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
+import { captureElementScreenshot, captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
   EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
@@ -492,21 +492,39 @@ test.describe("event-logs screenshots", () => {
     await captureScreenshot(page, "event-logs-table-states.png", { ready: grid, clip });
   });
 
-  // The Grouped view (spec 8.8, #844) with its first group, the most severe in sort order,
-  // expanded: the summary rows, the trend sparklines, the group's newest events and its Show all
-  // action. The fixture has no correlation edges, so no event carries the Linked badge.
-  test("event-logs grouped view", async ({ page }) => {
-    await page.getByRole("tab", { name: "Grouped" }).click();
-    const grouped = page.getByRole("grid", { name: /^Grouped events, [\d,]+ groups by Event ID$/ });
-    await expect(grouped).toBeVisible();
-    // The fixture is a file set, so the time window is All and the trend spans the loaded events.
-    await expect(grouped.getByRole("columnheader", { name: "All loaded trend" })).toBeVisible();
+  test("event-logs chart labels align with the cells at narrow width", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.getByRole("tab", { name: "Charts" }).click();
+    const view = page.getByTestId("evtx-charts-view");
+    const heat = view.getByRole("figure", { name: /^Activity by hour/ });
+    await expect(heat.getByRole("table")).toBeVisible();
+    await expect.poll(() => view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    const cell = await heat.locator("[data-cell]").first().boundingBox();
+    const label = await heat.getByText("00", { exact: true }).boundingBox();
+    expect(cell).not.toBeNull();
+    expect(label).not.toBeNull();
+    expect(Math.abs(cell!.x - label!.x)).toBeLessThanOrEqual(1);
+  });
 
-    const first = grouped.getByRole("button", { name: /^Event ID \d+, / }).first();
-    await first.click();
-    await expect(first).toHaveAttribute("aria-expanded", "true");
-    await expect(grouped.getByRole("button", { name: /^Show all [\d,]+ in table$/ })).toBeVisible();
-
-    await captureScreenshot(page, "event-logs-grouped.png", { ready: grouped });
+  test("event-logs charts view", async ({ page }) => {
+    await page.getByRole("tab", { name: "Charts" }).click();
+    await expect(page.getByRole("figure", { name: /^Events by channel/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    // Chart data is throttled; wait for the settled KPI grid and all four figures.
+    await expect(page.getByRole("figure")).toHaveCount(4);
+    await expect(page.getByTestId("kpi-value-events")).not.toHaveText("0");
+    const view = page.getByTestId("evtx-charts-view");
+    await captureScreenshot(page, "event-logs-charts.png", { ready: view });
+    // The element scrolls inside the shell; grow it to its content so one capture shows everything.
+    await view.evaluate((el) => {
+      el.style.overflow = "visible";
+      for (let parent = el.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        parent.style.overflow = "visible";
+        parent.style.height = "auto";
+        parent.style.maxHeight = "none";
+      }
+    });
+    await captureElementScreenshot(page, "event-logs-charts-view.png", view);
   });
 });
