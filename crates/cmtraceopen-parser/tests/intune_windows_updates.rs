@@ -1651,6 +1651,147 @@ fn single_install_event_cannot_establish_installation_when_the_record_is_capped(
         .any(|f| f.finding_id.contains("/installed/")));
 }
 
+fn install_with_later_capped_failure() -> UpdateEvidenceBundle {
+    let mut bundle = single_install_event();
+    bundle.events[0].activity_id = Some("{bbbbbbbb-0000-0000-0000-000000000002}".into());
+    let mut failure = bundle.events[0].clone();
+    failure.event_id = 20;
+    failure.context.evidence_ref.evidence_id = "wu-20".into();
+    failure.context.access_state = IntuneAccessState::Capped;
+    let time = failure.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T01:16:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    bundle.events.push(failure);
+    bundle
+}
+
+#[test]
+fn a_later_capped_install_failure_blocks_only_the_matching_success() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    let bundle = install_with_later_capped_failure();
+    let capped = bundle.events[1].context.evidence_ref.clone();
+
+    let mut unrelated = bundle.clone();
+    unrelated.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_GUID)
+        .unwrap()
+        .value = "{cccccccc-0000-0000-0000-000000000003}".into();
+
+    let mut retry = bundle.clone();
+    let time = retry.events[1].context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T01:14:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    let mut revised = bundle.clone();
+    revised.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_REVISION)
+        .unwrap()
+        .value = "2".into();
+    let mut unsupported = bundle.clone();
+    unsupported.events[1].event_version = Some(255);
+    for mut control in [unrelated, retry, revised, unsupported] {
+        for _ in 0..2 {
+            assert_eq!(
+                analyze_update_bundle(&control).update_chain.state,
+                UpdateChainState::Installed
+            );
+            control.events.reverse();
+        }
+    }
+
+    let mut tied = bundle.clone();
+    tied.events[1].context.source_timestamp = bundle.events[0].context.source_timestamp.clone();
+    let mut undated = bundle.clone();
+    undated.events[1].context.source_timestamp = None;
+    let mut blocked = [bundle, tied, undated];
+    for _ in 0..2 {
+        let snapshots = blocked.each_ref().map(analyze_update_bundle);
+        assert_eq!(
+            snapshots.each_ref().map(|s| s.update_chain.state),
+            [UpdateChainState::InsufficientEvidence; 3],
+            "later, tied and undated failures"
+        );
+        for snapshot in snapshots {
+            assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+            assert_eq!(
+                snapshot.update_chain.transactions[0].state,
+                UpdateTransactionState::InsufficientEvidence
+            );
+            assert!(!snapshot.findings.iter().any(|finding| {
+                finding.finding_id.contains("/installed/")
+                    || finding.finding_id.contains("/install-failed/")
+            }));
+        }
+        for input in &mut blocked {
+            input.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_revisionless_install_cannot_hide_a_capped_failure_for_an_explicit_revision() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    let mut bundle = install_with_later_capped_failure();
+    let mut second = bundle.events[0].clone();
+    second.context.evidence_ref.evidence_id = "wu-19-rev2".into();
+    second
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_REVISION)
+        .unwrap()
+        .value = "2".into();
+    let mut partial = bundle.events[0].clone();
+    partial.context.evidence_ref.evidence_id = "wu-19-no-revision".into();
+    partial
+        .named_data
+        .retain(|v| v.name != NAMED_UPDATE_REVISION);
+    bundle.events.extend([second, partial]);
+
+    let mut without_kb = bundle.clone();
+    let first = &mut without_kb.events[0];
+    first.message = None;
+    first
+        .named_data
+        .retain(|v| v.name == NAMED_UPDATE_GUID || v.name == NAMED_UPDATE_REVISION);
+
+    for mut bundle in [bundle, without_kb] {
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            for (revision, expected) in [
+                ("1", UpdateTransactionState::InsufficientEvidence),
+                ("2", UpdateTransactionState::Installed),
+            ] {
+                let tx = snapshot
+                    .update_chain
+                    .transactions
+                    .iter()
+                    .find(|tx| tx.key.revision.as_deref() == Some(revision))
+                    .expect("each explicit revision keeps its own transaction");
+                assert_eq!(tx.state, expected, "revision {revision}");
+                let id = format!("{UPDATE_FINDING_PREFIX}/installed/{}", tx.key.label());
+                assert_eq!(
+                    snapshot
+                        .findings
+                        .iter()
+                        .any(|finding| finding.finding_id == id),
+                    expected == UpdateTransactionState::Installed,
+                    "revision {revision}"
+                );
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
 #[test]
 fn client_template_versions_preserve_supported_install_events() {
     let scenario = "policy-applied-update-installed-no-observed-restart";

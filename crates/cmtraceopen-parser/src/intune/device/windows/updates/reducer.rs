@@ -35,6 +35,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     let mut unknown_providers = BTreeSet::new();
     let mut unmapped_ids = BTreeSet::new();
     let mut client_record_gap = false;
+    let mut excluded_install_failures = Vec::new();
 
     for event in &bundle.events {
         let is_client = event
@@ -42,6 +43,13 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
             .eq_ignore_ascii_case(WINDOWS_UPDATE_CLIENT_PROVIDER);
         if !record_can_be_read(&event.context) {
             client_record_gap |= is_client;
+            // A recognized install failure can block success without becoming
+            // a reading. Event 20 uses the client template, never adapter hints.
+            if is_client && event.event_id == 20 {
+                if let Some(failure) = super::sources::classify_update_client_event(event) {
+                    excluded_install_failures.push((failure.key, context_instant(&event.context)));
+                }
+            }
             exclude_unreadable(&mut input_coverage, &event.context);
             continue;
         }
@@ -149,6 +157,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     let update_chain = build_update_chain(
         bundle,
         update_observations,
+        excluded_install_failures,
         input_coverage.extraction_profile_unsupported || client_record_gap,
     );
     let linkage = link_chains(&policy_chain);
@@ -628,6 +637,7 @@ fn client_identities(observations: &[UpdateObservation]) -> BTreeMap<UpdateKey, 
 fn build_update_chain(
     bundle: &UpdateEvidenceBundle,
     observations: Vec<UpdateObservation>,
+    excluded_install_failures: Vec<(UpdateKey, Option<RecordedInstant>)>,
     client_input_incomplete: bool,
 ) -> UpdateChain {
     let identities = client_identities(&observations);
@@ -649,6 +659,34 @@ fn build_update_chain(
             })
             .clone()
     };
+    // Resolve against readable clients only. An excluded record cannot donate
+    // an identity, join by a message KB alone, or choose between revisions.
+    let mut blockers: BTreeMap<UpdateKey, Vec<_>> = BTreeMap::new();
+    for (failure, at) in excluded_install_failures {
+        if failure.update_id.is_none() {
+            continue;
+        }
+        // A revisionless reading cannot obscure an explicit revision match.
+        let exact = failure.revision.as_ref().and_then(|revision| {
+            if let Some(full) = clients.get(&failure).filter(|key| key.kb_article.is_some()) {
+                // The only other compatible key at this revision lacks a KB.
+                let mut partial = full.clone();
+                partial.kb_article = None;
+                return (!clients.contains(&partial)).then(|| full.clone());
+            }
+            let mut candidates = clients.iter().filter(|key| {
+                key.update_id.is_some()
+                    && key.revision.as_ref() == Some(revision)
+                    && key.joins(&failure)
+            });
+            let first = candidates.next()?;
+            candidates.next().is_none().then(|| first.clone())
+        });
+        if let Some(key) = exact.or_else(|| target(&failure).filter(|key| key.update_id.is_some()))
+        {
+            blockers.entry(key).or_default().push(at);
+        }
+    }
     let mut reports: BTreeMap<UpdateKey, Vec<&UpdateServiceReport>> = BTreeMap::new();
     let mut unmatched_reports = Vec::new();
     for report in &bundle.service_reports {
@@ -686,7 +724,8 @@ fn build_update_chain(
         .into_iter()
         .map(|(key, group)| {
             let matched = reports.get(&key).map(Vec::as_slice).unwrap_or_default();
-            build_transaction(key, &group, matched)
+            let failures = blockers.get(&key).map(Vec::as_slice).unwrap_or_default();
+            build_transaction(key, &group, matched, failures)
         })
         .collect();
     transactions.sort_by_key(|transaction| transaction.key.label());
@@ -789,6 +828,7 @@ fn build_transaction(
     key: UpdateKey,
     observations: &[UpdateObservation],
     service_reports: &[&UpdateServiceReport],
+    excluded_failures: &[Option<RecordedInstant>],
 ) -> UpdateTransaction {
     let phases: Vec<UpdatePhaseRecord> = observations
         .iter()
@@ -812,7 +852,21 @@ fn build_transaction(
     sort_evidence(&mut evidence);
     sort_evidence(&mut corroborating);
 
-    let state = transaction_state(observations);
+    let mut state = transaction_state(observations);
+    if state == UpdateTransactionState::Installed && !excluded_failures.is_empty() {
+        // Only a strictly later, placed install success resolves a possible
+        // failure. Ties and missing times cannot establish a successful retry.
+        let installed = observations
+            .iter()
+            .rev()
+            .find(|reading| reading.is_update_client_evidence() && reading.event_id == Some(19))
+            .and_then(|reading| context_instant(&reading.context));
+        if excluded_failures.iter().any(
+            |at| !matches!((at, &installed), (Some(failed), Some(success)) if failed < success),
+        ) {
+            state = UpdateTransactionState::InsufficientEvidence;
+        }
+    }
     let error = terminal_error(observations, state);
     let readings_are_placed = observations
         .iter()
