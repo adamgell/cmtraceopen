@@ -470,6 +470,17 @@ describe("the notices", () => {
     expect(retry).toHaveBeenCalledTimes(1);
   });
 
+  it("offers a manual Retry when a continuation was rejected without a transport failure", () => {
+    const retry = vi.fn();
+    const gaps = { ...classifyCoverageGaps([{ source: rid(1) }], 2), sourcePageRejected: true };
+    const { update } = show(pairData({ gaps, retry }));
+    expect(screen.getByTestId("correlation-notices")).not.toHaveTextContent("after repeated attempts");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(pairData({ retry }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
   it("explains failed gap sources and offers Retry after an otherwise complete read", () => {
     const retry = vi.fn();
     const gaps = { ...classifyCoverageGaps([{ source: rid(1) }], 2), sourceLoadFailed: true };

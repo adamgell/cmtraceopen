@@ -66,6 +66,8 @@ export interface CorrelationGaps {
   previewCut: boolean;
   /** The continuation request exhausted its retries. The known prefix remains incomplete. */
   sourceLoadFailed?: boolean;
+  /** The initial source list was usable, but a later reply was malformed. */
+  sourcePageRejected?: boolean;
 }
 
 /**

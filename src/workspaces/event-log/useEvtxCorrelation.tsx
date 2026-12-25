@@ -381,9 +381,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         cache.detail = undefined;
       }
       const gaps = cache.counts?.gaps;
-      // Retry an incomplete continuation on request even when the response was malformed.
-      const retrySources = gaps !== undefined && gaps !== UNKNOWN_CORRELATION_GAPS &&
-        gaps.previewCut && !gaps.global && (initialPage.coverageGapSources?.sources.length ?? 0) > 0;
+      const retrySources = gaps && !gaps.global && (gaps.sourceLoadFailed || gaps.sourcePageRejected);
       if (cache.detail?.scan.state === "incomplete" || retrySources) {
         cache.detail = undefined;
       }
@@ -485,11 +483,18 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             counts.gaps.previewCut && !counts.gaps.global) {
           const evidence = await loadGapSources(status, first, deps, cancelled, settleMs);
           if (cancelled()) return;
-          const recovered = evidence === "failed"
-            ? { ...gaps, sourceLoadFailed: true }
-            : evidence === null
-              ? gaps
-              : readCorrelationGaps(status, { ...initialPage, coverageGapSources: evidence });
+          let recovered = gaps;
+          if (evidence === "failed") {
+            recovered = { ...gaps, sourceLoadFailed: true };
+          } else if (evidence === "rejected") {
+            recovered = { ...gaps, sourcePageRejected: true };
+          } else if (evidence !== null) {
+            // The prefix was valid. A contradictory later page can be requested again.
+            const combined = readCorrelationGaps(status, { ...initialPage, coverageGapSources: evidence });
+            recovered = combined === UNKNOWN_CORRELATION_GAPS
+              ? { ...gaps, sourcePageRejected: true }
+              : combined;
+          }
           counts = { ...counts, gaps: recovered };
           cache.counts = counts;
           update({ counts });

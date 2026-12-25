@@ -76,6 +76,26 @@ describe("paged correlation gap sources", () => {
     });
   }
 
+  it("preserves the usable prefix when a later page contradicts the gap preview", async () => {
+    const { props } = session(3, 2, {
+      coverageGapsPreview: [1, 2].map((i) => ({ source: rid(i), reason: "gap" })),
+      coverageGapSources: { sources: [{ source: rid(1) }], totalSources: 2 },
+    });
+    let calls = 0;
+    const queryGapSources = vi.fn(async (sessionId: string, revision: number, offset: number) => ({
+      sessionId, revision, offset, totalSources: 2, sources: [{ source: rid(++calls === 1 ? 3 : 2) }],
+    }));
+    const input = { ...props, deps: { ...props.deps, queryGapSources } };
+    const { result } = renderHook(() => useEvtxCorrelation(input));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(queryGapSources).toHaveBeenCalledTimes(1);
+    expect(result.current.gaps).toMatchObject({ previewCut: true, sourcePageRejected: true });
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.gaps.previewCut).toBe(false));
+    expect(result.current.gaps.originIds).toEqual(new Set([rid(1), rid(2)]));
+    expect(queryGapSources).toHaveBeenCalledTimes(2);
+  });
+
   it("rechecks malformed gap sources only on manual retry after a complete item scan", async () => {
     const { props } = truncated(2);
     const queryGapSources = vi.fn(async (sessionId: string, revision: number, offset: number) => ({
@@ -106,6 +126,7 @@ describe("paged correlation gap sources", () => {
     expect(queryGapSources).toHaveBeenCalledTimes(1);
     expect(result.current.gaps.previewCut).toBe(true);
     expect(result.current.gaps).not.toMatchObject({ sourceLoadFailed: true });
+    expect(result.current.gaps).toMatchObject({ sourcePageRejected: true });
     expect(result.current.error).toBeNull();
   });
 
