@@ -155,8 +155,11 @@ import {
 import { useMarkerStore } from "../../stores/marker-store";
 import { useUiStore } from "../../stores/ui-store";
 import { deferred } from "../../test-utils/deferred";
-import { EVTX_LEVELS } from "./evtx-filter";
 import { sourceKeyOf, useEvtxStore } from "./evtx-store";
+import { useSavedFilterStore } from "./evtx-filter-store";
+import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { ALL_LEVELS, sanitizeCriteria } from "./evtx-saved-filters";
+import { DEFAULT_QUICK_FILTER, EVTX_LEVELS } from "./evtx-filter";
 import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
 import { EventLogWorkspace } from "./EventLogWorkspace";
 import { ChannelPicker } from "./ChannelPicker";
@@ -1423,7 +1426,44 @@ describe("EventLogWorkspace fixtures", () => {
     expect(invoke).not.toHaveBeenCalledWith("evtx_export_records", expect.anything());
   });
 
-  it("advances relative time windows when the loaded records refresh", async () => {
+  // A saved capture is measured from its own end (owner ruling b), so its window does not follow the
+  // clock. A live source is, and the window advances when the records refresh.
+  it("advances relative time windows of a live source when the loaded records refresh", async () => {
+    vi.useFakeTimers();
+    const nowEpoch = Date.parse("2026-08-18T13:00:00.000Z");
+    vi.setSystemTime(nowEpoch);
+    try {
+      seedEventLog();
+      useEvtxStore.setState({
+        records: [
+          {
+            ...RECORD,
+            timestamp: "2026-08-18T12:00:00.001Z",
+            timestampEpoch: nowEpoch - 60 * 60 * 1000 + 1,
+          },
+        ],
+        sourceMode: "live",
+        timeWindow: "1h",
+      });
+      render(<EventLogWorkspace />);
+      expect(recordGridRows(document.body).length).toBeGreaterThan(0);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+        await Promise.resolve();
+      });
+      expect(recordGridRows(document.body).length).toBeGreaterThan(0);
+
+      act(() =>
+        useEvtxStore.setState((state) => ({ records: [...state.records] })),
+      );
+      expect(recordGridRows(document.body)).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not advance the relative window of a saved capture with the clock", async () => {
     vi.useFakeTimers();
     const nowEpoch = Date.parse("2026-08-18T13:00:00.000Z");
     vi.setSystemTime(nowEpoch);
@@ -1444,15 +1484,12 @@ describe("EventLogWorkspace fixtures", () => {
       expect(recordGridRows(document.body).length).toBeGreaterThan(0);
 
       await act(async () => {
-        vi.advanceTimersByTime(30_000);
+        vi.advanceTimersByTime(3 * 60 * 60 * 1000);
         await Promise.resolve();
       });
+      act(() => useEvtxStore.setState((state) => ({ records: [...state.records] })));
+      // Three hours later the capture's last hour is still its last hour.
       expect(recordGridRows(document.body).length).toBeGreaterThan(0);
-
-      act(() =>
-        useEvtxStore.setState((state) => ({ records: [...state.records] })),
-      );
-      expect(recordGridRows(document.body)).toHaveLength(0);
     } finally {
       vi.useRealTimers();
     }
@@ -2214,4 +2251,107 @@ describe("Event Log Viewer preview badge", () => {
 
     expect(screen.getByText("Preview")).toBeInTheDocument();
   });
+});
+
+// A saved filter can activate a time window on a file capture. The filter bar then exposes it.
+describe("a saved filter's window in files mode", () => {
+  const HOUR = 60 * 60 * 1000;
+  const END = Date.parse("2026-08-10T12:00:00.000Z");
+  const at = (id: number, epoch: number, level: EvtxRecord["level"] = "Information"): EvtxRecord => ({
+    ...RECORD,
+    id,
+    eventRecordId: 100 + id,
+    timestampEpoch: epoch,
+    timestamp: new Date(epoch).toISOString(),
+    level,
+  });
+
+  beforeEach(() => {
+    configureInvoke();
+    localStorage.clear();
+    useEvtxStore.getState().reset();
+    useSavedFilterStore.setState({ savedFilters: [] });
+    useEvtxLayoutStore.setState({ ...sanitizeLayout(undefined), activeView: "charts" });
+    resetVirtualizerState();
+    useUiStore.getState().resetLogAccessibilityPreferences();
+  });
+
+  afterEach(() => {
+    cleanup();
+    useSavedFilterStore.setState({ savedFilters: [] });
+  });
+
+  it("reaches the comparison: Compare becomes available and is measured from the capture's end", async () => {
+    // A capture of one channel that spans the previous 24 h of its own end and reaches it, far from
+    // the clock now: a comparison measured from the clock could not cover it.
+    useEvtxStore.setState({
+      records: [
+        at(1, END - 48 * HOUR, "Error"),
+        at(2, END - 30 * HOUR),
+        at(3, END - 24 * HOUR - 1),
+        at(4, END - 2 * HOUR, "Error"),
+        at(5, END),
+      ],
+      channels: [{ name: "Application", eventCount: 5, sourceType: { file: { path: "sample.evtx" } } }],
+      selectedChannels: new Set(["Application"]),
+      loadedChannels: new Set<string>(),
+      sourceMode: "files",
+      timeWindow: "all",
+      timeZoneMode: "utc",
+      isLoading: false,
+    });
+    useSavedFilterStore.getState().save(
+      "Last day",
+      sanitizeCriteria({
+        beforeLoad: {
+          levels: [...ALL_LEVELS],
+          eventIds: "",
+          timeWindow: "24h",
+          selectedChannels: ["Application"],
+        },
+        onLoad: { search: "", quickFilter: DEFAULT_QUICK_FILTER },
+        afterLoad: { groupBy: [] },
+      }),
+    );
+    render(<EventLogWorkspace />);
+
+    // A fresh files load is at All time: Compare is offered, disabled, and the window control is
+    // not shown for a saved capture.
+    const compare = await screen.findByRole(
+      "button",
+      { name: "Compare with previous period" },
+      { timeout: 10_000 },
+    );
+    expect(compare).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByTestId("comparison-disabled-reason")).toHaveTextContent(
+      "All time has no previous period.",
+    );
+    expect(screen.queryByRole("combobox", { name: "Time window" })).toBeNull();
+
+    // Apply the saved filter through the filter bar's own Saved list.
+    fireEvent.click(screen.getByRole("button", { name: /^More filters/ }));
+    const dialog = await screen.findByRole("dialog", { name: "More filters" });
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Saved filters" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Last day" }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+
+    await waitFor(() => expect(useEvtxStore.getState().timeWindow).toBe("24h"));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Compare with previous period" })).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    // The saved window is visible so the operator can change or clear it.
+    const timeWindow = screen.getByRole("combobox", { name: "Time window" });
+    expect(timeWindow).toBeEnabled();
+    expect(timeWindow).toHaveTextContent(/^Last 24 hours/);
+
+    fireEvent.click(screen.getByRole("button", { name: "Compare with previous period" }));
+    // The previous 24 h before the capture's last 24 h, from the capture's end and not the clock.
+    expect(
+      await screen.findByText(
+        "Comparing with 2026-08-08 12:00:00.000 to 2026-08-09 11:59:59.999 (UTC)",
+        {},
+        { timeout: 10_000 },
+      ),
+    ).toBeInTheDocument();
+  }, 30_000);
 });
