@@ -1751,6 +1751,63 @@ fn unplaced_conflicting_install_outcomes_cannot_confirm_a_terminal_state() {
 }
 
 #[test]
+fn later_install_success_must_link_to_every_earlier_failure() {
+    let same = "BBBBBBBB-0000-0000-0000-000000000002";
+    let other = "{aaaaaaaa-0000-0000-0000-000000000001}";
+    for readable in [false, true] {
+        for (activity, add_linked_failure, cleared) in [
+            (Some(same), false, true),
+            (Some(other), false, false),
+            (None, false, false),
+            (Some("malformed"), false, false),
+            (Some("{00000000-0000-0000-0000-000000000000}"), false, false),
+            (Some(other), true, false),
+            (Some(same), true, true),
+        ] {
+            let mut bundle = install_with_later_capped_failure();
+            let failure = &mut bundle.events[1];
+            let time = failure.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = "2026-07-31T01:14:00Z".into();
+            time.normalized_utc = Some(time.raw_text.clone());
+            failure.activity_id = activity.map(str::to_owned);
+            if readable {
+                failure.context.access_state = IntuneAccessState::Available;
+            }
+            if add_linked_failure {
+                let mut peer = failure.clone();
+                peer.context.evidence_ref.evidence_id = "wu-20-peer".into();
+                peer.activity_id = Some(same.into());
+                bundle.events.push(peer);
+            }
+            for _ in 0..2 {
+                let snapshot = analyze_update_bundle(&bundle);
+                let tx = &snapshot.update_chain.transactions[0];
+                let expected = if cleared {
+                    UpdateTransactionState::Installed
+                } else {
+                    UpdateTransactionState::InsufficientEvidence
+                };
+                assert_eq!(
+                    tx.state, expected,
+                    "readable={readable}, activity={activity:?}, add_linked_failure={add_linked_failure}"
+                );
+                assert!(tx.error.is_none());
+                if readable {
+                    assert_eq!(tx.evidence.len(), bundle.events.len());
+                }
+                if !cleared {
+                    assert!(!snapshot
+                        .findings
+                        .iter()
+                        .any(|f| f.finding_id.contains("/installed/")));
+                }
+                bundle.events.reverse();
+            }
+        }
+    }
+}
+
+#[test]
 fn a_later_capped_install_failure_blocks_only_the_matching_success() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
@@ -2437,6 +2494,19 @@ fn simultaneous_install_conflict_requires_a_later_decisive_reading() {
     success.context.evidence_ref.evidence_id = "wu-18".into();
     success.context.source_timestamp = later;
     bundle.events.push(success);
+    let unlinked = analyze_update_bundle(&bundle);
+    let tx = &unlinked.update_chain.transactions[0];
+    assert_eq!(tx.evidence.len(), 4);
+    assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+    assert!(tx.error.is_none());
+    assert!(!unlinked
+        .findings
+        .iter()
+        .any(|f| f.finding_id.contains("/installed/")));
+
+    for event in &mut bundle.events {
+        event.activity_id = Some("{bbbbbbbb-0000-0000-0000-000000000002}".into());
+    }
     let resolved = analyze_update_bundle(&bundle);
     let tx = &resolved.update_chain.transactions[0];
     assert_eq!(tx.evidence.len(), 4);

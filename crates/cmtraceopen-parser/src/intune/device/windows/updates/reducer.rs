@@ -47,7 +47,13 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
             // a reading. Event 20 uses the client template, never adapter hints.
             if is_client && event.event_id == 20 {
                 if let Some(failure) = super::sources::classify_update_client_event(event) {
-                    excluded_install_failures.push((failure.key, context_instant(&event.context)));
+                    excluded_install_failures.push((
+                        failure.key,
+                        InstallFailure {
+                            at: context_instant(&event.context),
+                            activity_id: failure.activity_id,
+                        },
+                    ));
                 }
             }
             exclude_unreadable(&mut input_coverage, &event.context);
@@ -645,7 +651,7 @@ fn client_identities(observations: &[UpdateObservation]) -> BTreeMap<UpdateKey, 
 fn build_update_chain(
     bundle: &UpdateEvidenceBundle,
     observations: Vec<UpdateObservation>,
-    excluded_install_failures: Vec<(UpdateKey, Option<RecordedInstant>)>,
+    excluded_install_failures: Vec<(UpdateKey, InstallFailure)>,
     client_input_incomplete: bool,
 ) -> UpdateChain {
     let identities = client_identities(&observations);
@@ -670,7 +676,7 @@ fn build_update_chain(
     // Resolve against readable clients only. An excluded record cannot donate
     // an identity, join by a message KB alone, or choose between revisions.
     let mut blockers: BTreeMap<UpdateKey, Vec<_>> = BTreeMap::new();
-    for (failure, at) in excluded_install_failures {
+    for (failure, blocker) in excluded_install_failures {
         if failure.update_id.is_none() {
             continue;
         }
@@ -692,7 +698,7 @@ fn build_update_chain(
         });
         if let Some(key) = exact.or_else(|| target(&failure).filter(|key| key.update_id.is_some()))
         {
-            blockers.entry(key).or_default().push(at);
+            blockers.entry(key).or_default().push(blocker);
         }
     }
     let mut reports: BTreeMap<UpdateKey, Vec<&UpdateServiceReport>> = BTreeMap::new();
@@ -832,11 +838,70 @@ fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
     signals
 }
 
+struct InstallFailure {
+    at: Option<RecordedInstant>,
+    activity_id: Option<String>,
+}
+
+fn install_failures_cleared(
+    observations: &[UpdateObservation],
+    excluded_failures: &[InstallFailure],
+) -> bool {
+    let excluded = excluded_failures
+        .iter()
+        .map(|failure| (failure.at, failure.activity_id.as_deref()));
+    let readable = observations
+        .iter()
+        .filter(|reading| reading.is_update_client_evidence() && reading.event_id == Some(20))
+        .map(|reading| {
+            (
+                context_instant(&reading.context),
+                reading.activity_id.as_deref(),
+            )
+        });
+
+    // A success after the latest failure in an activity clears all earlier failures there.
+    let mut pending = BTreeMap::<String, RecordedInstant>::new();
+    for (at, activity) in excluded.chain(readable) {
+        let (Some(at), Some(id)) = (at, activity.and_then(super::sources::nonzero_guid_body))
+        else {
+            return false;
+        };
+        pending
+            .entry(id.to_ascii_lowercase())
+            .and_modify(|latest| *latest = (*latest).max(at))
+            .or_insert(at);
+    }
+
+    for reading in observations {
+        if pending.is_empty() {
+            return true;
+        }
+        if !reading.is_update_client_evidence() || reading.event_id != Some(19) {
+            continue;
+        }
+        let (Some(at), Some(id)) = (
+            context_instant(&reading.context),
+            reading
+                .activity_id
+                .as_deref()
+                .and_then(super::sources::nonzero_guid_body),
+        ) else {
+            continue;
+        };
+        let key = id.to_ascii_lowercase();
+        if pending.get(&key).is_some_and(|latest| at > *latest) {
+            pending.remove(&key);
+        }
+    }
+    pending.is_empty()
+}
+
 fn build_transaction(
     key: UpdateKey,
     observations: &[UpdateObservation],
     service_reports: &[&UpdateServiceReport],
-    excluded_failures: &[Option<RecordedInstant>],
+    excluded_failures: &[InstallFailure],
 ) -> UpdateTransaction {
     let phases: Vec<UpdatePhaseRecord> = observations
         .iter()
@@ -861,29 +926,18 @@ fn build_transaction(
     sort_evidence(&mut corroborating);
 
     let mut state = transaction_state(observations);
-    if state == UpdateTransactionState::Installed && !excluded_failures.is_empty() {
-        // Only a strictly later, placed install success resolves a possible
-        // failure. Ties and missing times cannot establish a successful retry.
-        let installed = observations
-            .iter()
-            .rev()
-            .find(|reading| reading.is_update_client_evidence() && reading.event_id == Some(19))
-            .and_then(|reading| context_instant(&reading.context));
-        if excluded_failures.iter().any(
-            |at| !matches!((at, &installed), (Some(failed), Some(success)) if failed < success),
-        ) {
-            state = UpdateTransactionState::InsufficientEvidence;
+    let unresolved = match state {
+        UpdateTransactionState::Installed => {
+            !install_failures_cleared(observations, excluded_failures)
         }
-    }
-    // An unplaced opposing outcome may have followed the dated install result.
-    if observations.iter().any(|reading| {
-        matches!(
-            (state, reading.event_id),
-            (UpdateTransactionState::Installed, Some(20))
-                | (UpdateTransactionState::InstallFailed, Some(19))
-        ) && reading.is_update_client_evidence()
-            && context_instant(&reading.context).is_none()
-    }) {
+        UpdateTransactionState::InstallFailed => observations.iter().any(|reading| {
+            reading.is_update_client_evidence()
+                && reading.event_id == Some(19)
+                && context_instant(&reading.context).is_none()
+        }),
+        _ => false,
+    };
+    if unresolved {
         state = UpdateTransactionState::InsufficientEvidence;
     }
     let error = terminal_error(observations, state);
