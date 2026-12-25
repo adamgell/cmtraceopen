@@ -121,6 +121,10 @@ function itemOf(origin: TimelineOrigin, timestampMs = 1_000): TimelineItem {
   return { timestampMs, severity: "info", message: "m", origin };
 }
 
+function unplacedOf(origin: TimelineOrigin, message: string) {
+  return { origin, reason: "missingTimestamp" as const, message };
+}
+
 /** The engine reported no coverage gap and the preview shows all of them (none). */
 const CLEAR_GAPS = classifyCoverageGaps([], 0);
 const FAN_OUT = "exact UserId identity group exceeds the 256-member correlation limit";
@@ -255,7 +259,7 @@ describe("resolveOriginRecords: the strict field join", () => {
     const origin = originOf(record(42), { inputOrdinal: 0 });
     const timeline = assertUnifiedTimelineShape({
       items: [itemOf(origin)],
-      unplaced: [{ origin: { ...origin, inputOrdinal: 2 }, reason: "missingTimestamp" }],
+      unplaced: [unplacedOf({ ...origin, inputOrdinal: 2 }, "m")],
       edges: [], coverageGaps: [],
     });
     expect(timeline.items[0]?.origin).toMatchObject({ inputOrdinal: 0 });
@@ -834,7 +838,7 @@ describe("linkCountsByRecord", () => {
     const index = indexOf(loaded, inputs);
     const origin = originOf(removed);
     const id = timelineOriginId(origin);
-    const origins = originLookup([], [{ origin, reason: "missingTimestamp" }]);
+    const origins = originLookup([], [unplacedOf(origin, removed.message)]);
 
     expect(soleRecordForOrigin(originOf(other, { inputOrdinal: 0 }), index)).toBe(other);
     expect(soleRecordForOrigin(originOf(other), index)).toBe(other);
@@ -1068,7 +1072,7 @@ describe("linkCountsByRecord", () => {
     const second = { ...first, inputOrdinal: 1 };
     const loaded = [a.source, { ...a.source, id: 2 }];
     const index = indexOf(loaded, loaded);
-    const unplaced = { origin: second, reason: "missingTimestamp" as const };
+    const unplaced = unplacedOf(second, a.source.message);
     for (const origins of [
       originLookup([itemOf(first), itemOf(second)], []),
       originLookup([itemOf(first)], [unplaced]),
@@ -1095,7 +1099,7 @@ describe("linkCountsByRecord", () => {
     const solo = scopeForChain(chain, originLookup([itemOf(removed)], []), index, { edgeInputComplete: true });
     expect(solo.counts.notLoaded).toBe(1);
     for (const [placed, unplaced] of [[removed, present], [present, removed]] as const) {
-      const origins = originLookup([itemOf(placed)], [{ origin: unplaced, reason: "missingTimestamp" }]);
+      const origins = originLookup([itemOf(placed)], [unplacedOf(unplaced, first.message)]);
       const scope = scopeForChain(chain, origins, index, { edgeInputComplete: true });
       expect.soft(scope.references).toEqual([]);
       expect.soft(scope.counts.unresolved).toBe(1);
@@ -1110,7 +1114,7 @@ describe("linkCountsByRecord", () => {
     const loaded = [a.source, fixturePair(2).source];
     const index = indexOf(loaded, loaded);
     const origins = originLookup([itemOf(placed)], [
-      { origin: { ...placed, inputOrdinal: 1 }, reason: "missingTimestamp" },
+      unplacedOf({ ...placed, inputOrdinal: 1 }, a.source.message),
     ]);
     const scope = scopeForChain(
       { memberIds: [rid(1)], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
@@ -1128,9 +1132,9 @@ describe("linkCountsByRecord", () => {
     const loaded = [a.source, first, second];
     const index = indexOf(loaded, loaded);
     for (const candidates of [[first, second], [second, first]]) {
-      const origins = originLookup([a.item], candidates.map((row) => ({
-        origin: originOf(row, { stableId: rid(2), inputOrdinal: 1 }), reason: "missingTimestamp" as const,
-      })));
+      const origins = originLookup([a.item], candidates.map((row) =>
+        unplacedOf(originOf(row, { stableId: rid(2), inputOrdinal: 1 }), row.message),
+      ));
       const scope = scopeForChain(
         { memberIds: [rid(2)], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
       );
