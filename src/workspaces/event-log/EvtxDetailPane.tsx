@@ -38,11 +38,11 @@ import {
   findRecordById,
   findingForRecord,
   formatCount,
-  hasUsableTimestamp,
   isWindowsEvent,
   neighborRecordId,
   recordDetailsLabel,
 } from "./evtx-insights-data";
+import { hasUsableTimestamp } from "./evtx-filter";
 import { formatEventTime } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { EVTX_TIME_WINDOW_LABELS, type DiagnosisFinding, type EvtxRecord } from "./types";

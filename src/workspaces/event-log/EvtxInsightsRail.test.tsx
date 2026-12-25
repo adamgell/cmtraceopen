@@ -1,21 +1,38 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
+const indexBuilds = vi.hoisted(() => ({ count: 0 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+// The real index builder, counted: how often the rail asks the panel to index the records.
+vi.mock("./evtx-insights-data", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./evtx-insights-data")>();
+  return {
+    ...actual,
+    buildEvidenceIndex: (...args: Parameters<typeof actual.buildEvidenceIndex>) => {
+      indexBuilds.count += 1;
+      return actual.buildEvidenceIndex(...args);
+    },
+  };
+});
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
 }));
 
-import { EvtxInsightsRail } from "./EvtxInsightsRail";
+import {
+  EvtxInsightsRail,
+  quickFilterAfterEventIdClick,
+  soleQuickFilterEventId,
+} from "./EvtxInsightsRail";
+import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
 import { evtxRailPanelId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { useMarkerStore } from "../../stores/marker-store";
 import type { DiagnosisSummary, EvtxRecord } from "./types";
 
-const RECORD: EvtxRecord & { timestampEpoch: number } = {
+const RECORD: EvtxRecord = {
   id: 1,
   eventRecordId: 101,
   timestamp: "2026-08-18T12:00:00Z",
@@ -194,6 +211,30 @@ describe("EvtxInsightsRail", () => {
     };
     const mixed = [RECORD, text];
 
+    it("shows only the Windows event when Top event IDs selects zero", () => {
+      const event = { ...RECORD, eventId: 0 };
+      const log = { ...text, eventId: 0 };
+      const records = [event, log];
+      useEvtxStore.setState({
+        sourceMode: "files",
+        records,
+        selectedChannels: new Set(records.map((row) => row.channel)),
+        timeWindow: "all",
+      });
+      render(<EvtxInsightsRail summary={SUMMARY} records={records} />);
+      const button = screen.getByRole("button", { name: "Event ID 0, 1 event" });
+      const visible = () => {
+        const state = useEvtxStore.getState();
+        return selectVisibleRecords({ ...state, scopeRecords: state.recordScope?.records ?? null });
+      };
+      expect(visible()).toEqual(records);
+      fireEvent.click(button);
+      expect(useEvtxStore.getState().quickFilter).toMatchObject({ mode: "eventIds", query: "0", action: "show" });
+      expect(visible()).toEqual([event]);
+      fireEvent.click(button);
+      expect(visible()).toEqual(records);
+    });
+
     it.each([
       ["log", "Jul 29 09:15:32", "Log entry", "Jul 29 09:15:32"],
       ["log", "", "Log entry", "Time unavailable"],
@@ -228,7 +269,7 @@ describe("EvtxInsightsRail", () => {
       const ids = screen.getByRole("region", { name: "Top event IDs" });
       const row = within(ids).getByRole("listitem");
       expect(row).toHaveAttribute("data-event-id", "1000");
-      expect(row.lastElementChild).toHaveTextContent(/^1$/);
+      expect(within(row).getByRole("button", { name: "Event ID 1000, 1 event" })).toBeVisible();
     });
 
     it("keeps the diagnosis scope for events, archived text and open logs until a rebuild completes", () => {
@@ -537,11 +578,13 @@ describe("EvtxInsightsRail", () => {
     ] as const)("uses the current visible rows for %s before the cards update", (name, expectedId) => {
       vi.useFakeTimers();
       try {
+        const start = RECORD.timestampEpoch;
+        if (start === null) throw new Error("Expected a timestamp for the navigation fixture");
         const records = Array.from({ length: 5 }, (_, id) => ({
           ...RECORD,
           id,
           eventRecordId: RECORD.eventRecordId + id,
-          timestampEpoch: RECORD.timestampEpoch + id * 1000,
+          timestampEpoch: start + id * 1000,
         }));
         useEvtxStore.setState({ records, selectedRecordId: 2, timeWindow: "all" });
         useEvtxLayoutStore.setState({ railTab: "details" });
@@ -615,5 +658,337 @@ describe("EvtxInsightsRail", () => {
       act(() => useEvtxLayoutStore.getState().setPanel("insights", true));
       expect(screen.getByRole("region", { name: "Level mix" })).toBeInTheDocument();
     });
+  });
+});
+
+/**
+ * Phase 6a (#834): the rail wires the panel's two actions to the stores. These use the real stores
+ * and the real layout, with only the Tauri bridge mocked.
+ */
+describe("EvtxInsightsRail filter actions", () => {
+  const loaded: EvtxRecord[] = [1, 2, 3, 4].map((n) => ({
+    ...RECORD,
+    id: n,
+    eventRecordId: n,
+    eventId: n <= 3 ? 1000 : 2000,
+    timestampEpoch: n * 1000,
+  }));
+  const eventRef = (recordId: number) => ({
+    kind: "event" as const,
+    value: { source: "sample.evtx", provider: "Example Provider", eventId: 1000, recordId },
+  });
+  const citing = (title: string, ...recordIds: number[]): DiagnosisSummary => ({
+    ...SUMMARY,
+    findings: [{ ...SUMMARY.findings[0], title, evidence: recordIds.map(eventRef) }],
+  });
+  const queries = () => invoke.mock.calls.filter(([name]) => name === "evtx_query_channels");
+
+  beforeEach(() => {
+    invoke.mockReset();
+    invoke.mockResolvedValue(null);
+    localStorage.clear();
+    useEvtxLayoutStore.setState(sanitizeLayout(undefined));
+    useEvtxStore.getState().reset();
+    useEvtxStore.setState({
+      records: loaded,
+      sourceMode: "live",
+      channels: [{ name: "Application", eventCount: 4, sourceType: "live" }],
+      loadedChannels: new Set(["Application"]),
+      selectedChannels: new Set(["Application"]),
+    });
+    useMarkerStore.setState({ markersByFile: new Map(), loadingFiles: new Set(["event-log:sample.evtx"]) });
+  });
+  afterEach(cleanup);
+
+  describe("Filter to {n} events", () => {
+    it("scopes the view to the events the finding names, keeps its title, and shows the Table", () => {
+      useEvtxLayoutStore.getState().setActiveView("grouped");
+      render(<EvtxInsightsRail summary={citing("Enrollment failed", 1, 3)} records={loaded} />);
+
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 2 events/ }));
+
+      const scope = useEvtxStore.getState().recordScope;
+      expect(scope).toMatchObject({ kind: "finding", title: "Enrollment failed" });
+      expect([...(scope?.records ?? [])]).toEqual([loaded[0], loaded[2]]);
+      expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+      expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    });
+
+    it("sends no query: a record scope is local to the loaded events", async () => {
+      render(<EvtxInsightsRail summary={citing("Enrollment failed", 1)} records={loaded} />);
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 1 event/ }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(queries()).toHaveLength(0);
+      expect(useEvtxStore.getState().isLoading).toBe(false);
+    });
+
+    it("keeps the finding's title in the scope when a rebuilt diagnosis drops the finding", () => {
+      const { rerender } = render(
+        <EvtxInsightsRail summary={citing("Enrollment failed", 1, 2)} records={loaded} />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 2 events/ }));
+      // The scoped rebuild finds nothing actionable.
+      rerender(
+        <EvtxInsightsRail
+          summary={{ ...SUMMARY, findings: [], overview: { ...SUMMARY.overview, actionableFindingCount: 0 } }}
+          records={[loaded[0], loaded[1]]}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: /Filter to/ })).toBeNull();
+      expect(useEvtxStore.getState().recordScope?.title).toBe("Enrollment failed");
+    });
+
+    it("does not switch views when the store refuses the scope", () => {
+      useEvtxLayoutStore.getState().setActiveView("grouped");
+      render(<EvtxInsightsRail summary={citing("Enrollment failed", 1)} records={loaded} />);
+      act(() => useEvtxStore.setState({ isLoading: true }));
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 1 event/ }));
+      expect(useEvtxStore.getState().recordScope).toBeNull();
+      expect(useEvtxLayoutStore.getState().activeView).toBe("grouped");
+    });
+
+    it("keeps what each cited event named, so a later change to the records is counted by event", async () => {
+      // A cites one event in System; B cites one that two events in Application both match.
+      const a = { ...RECORD, id: 1, eventRecordId: 11, channel: "System", sourceLabel: "System.evtx" };
+      const b1 = { ...RECORD, id: 2, eventRecordId: 12, sourceLabel: "x1.evtx" };
+      const b2 = { ...RECORD, id: 3, eventRecordId: 12, sourceLabel: "x2.evtx" };
+      const both = [a, b1, b2];
+      const ref = (recordId: number) => ({
+        kind: "event" as const,
+        value: { provider: "Example Provider", eventId: 1000, recordId, source: undefined as unknown as string },
+      });
+      useEvtxStore.setState({
+        records: both,
+        channels: [
+          { name: "Application", eventCount: 2, sourceType: "live" },
+          { name: "System", eventCount: 1, sourceType: "live" },
+        ],
+        loadedChannels: new Set(["Application", "System"]),
+        selectedChannels: new Set(["Application", "System"]),
+      });
+      invoke.mockImplementation(async (name: string, args?: Record<string, unknown>) =>
+        name === "evtx_clear_channel" ? { channel: args?.channel, result: { status: "cleared" } } : null,
+      );
+      const summary: DiagnosisSummary = {
+        ...SUMMARY,
+        findings: [{ ...SUMMARY.findings[0], evidence: [ref(11), ref(12)] }],
+      };
+      render(<EvtxInsightsRail summary={summary} records={both} />);
+
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 3 events/ }));
+      const scope = useEvtxStore.getState().recordScope;
+      expect(scope?.references).toEqual([[a], [b1, b2]]);
+      expect(scope?.counts).toMatchObject({ notLoaded: 0, ambiguous: 1 });
+
+      await act(async () => {
+        await useEvtxStore.getState().clearChannel("Application", true);
+      });
+      const after = useEvtxStore.getState().recordScope;
+      expect([...(after?.records ?? [])]).toEqual([a]);
+      // One cited event is gone, not two records; and it no longer matches several.
+      expect(after?.counts).toMatchObject({ notLoaded: 1, ambiguous: 0 });
+    });
+
+    it("replaces a scope that was already set", () => {
+      render(<EvtxInsightsRail summary={citing("Enrollment failed", 2)} records={loaded} />);
+      act(() => {
+        useEvtxStore.getState().setRecordScope({
+          kind: "finding",
+          title: "Older",
+          records: new Set([loaded[3]]),
+          counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+        });
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 1 event/ }));
+      expect(useEvtxStore.getState().recordScope?.title).toBe("Enrollment failed");
+      expect([...(useEvtxStore.getState().recordScope?.records ?? [])]).toEqual([loaded[1]]);
+    });
+  });
+
+  describe("cost", () => {
+    beforeEach(() => {
+      indexBuilds.count = 0;
+    });
+
+    it("indexes the records once for a diagnosis that cites events, not once per rail render", () => {
+      render(<EvtxInsightsRail summary={citing("Enrollment failed", 1, 2)} records={loaded} />);
+      expect(indexBuilds.count).toBe(1);
+
+      // The rail re-renders on a selection, a quick filter and a scope; none of them is new evidence.
+      act(() => useEvtxStore.setState({ selectedRecordId: 2 }));
+      act(() => useEvtxStore.setState({ selectedRecordId: 3 }));
+      act(() => {
+        useEvtxStore.getState().setQuickFilter({ ...DEFAULT_QUICK_FILTER, query: "x" });
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 2 events/ }));
+      expect(indexBuilds.count).toBe(1);
+    });
+
+    it("indexes again when the records change, after the rail's 75 ms throttle", async () => {
+      const summary = citing("Enrollment failed", 1);
+      const { rerender } = render(<EvtxInsightsRail summary={summary} records={loaded} />);
+      rerender(<EvtxInsightsRail summary={summary} records={[...loaded]} />);
+      await waitFor(() => expect(indexBuilds.count).toBe(2));
+    });
+
+    it("builds no index for a diagnosis whose findings cite no event", () => {
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
+      act(() => useEvtxStore.setState({ selectedRecordId: 2 }));
+      expect(indexBuilds.count).toBe(0);
+    });
+  });
+
+  describe("Top event IDs", () => {
+    const row = (name: string) => screen.getByRole("button", { name });
+    const quick = () => useEvtxStore.getState().quickFilter;
+
+    it("applies the ID as an Event IDs quick filter that shows matches, without a query", async () => {
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
+      fireEvent.click(row("Event ID 1000, 3 events"));
+
+      expect(quick()).toMatchObject({ mode: "eventIds", action: "show", query: "1000" });
+      expect(useEvtxStore.getState().quickFilterDraft).toBeNull();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(queries()).toHaveLength(0);
+      expect(useEvtxStore.getState().isLoading).toBe(false);
+    });
+
+    it("presses the row of the ID it applied, and clears the filter on a second click", () => {
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
+      fireEvent.click(row("Event ID 1000, 3 events"));
+      expect(row("Event ID 1000, 3 events")).toHaveAttribute("aria-pressed", "true");
+      expect(row("Event ID 2000, 1 event")).toHaveAttribute("aria-pressed", "false");
+
+      fireEvent.click(row("Event ID 1000, 3 events"));
+      expect(quick().query).toBe("");
+      expect(quick().mode).toBe("eventIds");
+      expect(row("Event ID 1000, 3 events")).toHaveAttribute("aria-pressed", "false");
+    });
+
+    it("replaces the quick filter that was there, keeping its scope, case and highlight settings", () => {
+      act(() => {
+        useEvtxStore.getState().setQuickFilter({
+          ...DEFAULT_QUICK_FILTER,
+          mode: "allWords",
+          action: "hide",
+          query: "noise words",
+          scope: "visibleColumns",
+          caseSensitive: true,
+          highlight: false,
+        });
+      });
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
+      fireEvent.click(row("Event ID 2000, 1 event"));
+      expect(quick()).toEqual({
+        mode: "eventIds",
+        action: "show",
+        query: "2000",
+        scope: "visibleColumns",
+        caseSensitive: true,
+        highlight: false,
+      });
+    });
+
+    it("discards a quick filter that was typed but not applied, and shows the ID instead", () => {
+      act(() => {
+        useEvtxStore.getState().setQuickFilter({ ...DEFAULT_QUICK_FILTER, mode: "fieldQuery", query: "level:erro" });
+      });
+      expect(useEvtxStore.getState().quickFilterDraft?.query).toBe("level:erro");
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
+      fireEvent.click(row("Event ID 1000, 3 events"));
+      expect(useEvtxStore.getState().quickFilterDraft).toBeNull();
+      expect(quick()).toMatchObject({ mode: "eventIds", query: "1000" });
+    });
+  });
+
+  describe("text logs", () => {
+    const panelText = () => screen.getByLabelText("Operational diagnosis");
+
+    it("says they are not scoped when the visible events are fewer than the loaded ones", () => {
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scopeLogCount={2} />);
+      expect(panelText()).toHaveTextContent("Scoped to 2 visible events");
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+    });
+
+    it("says nothing when every loaded event is visible, text logs or not", () => {
+      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} scopeLogCount={2} />);
+      expect(panelText()).toHaveTextContent("Scoped to 4 visible events");
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+    });
+
+    it("keeps the open-log scope warning tied to the completed diagnosis across a brush change", () => {
+      const narrowed = [loaded[1]];
+      const { rerender } = render(
+        <EvtxInsightsRail summary={SUMMARY} records={narrowed} scopeLogCount={2} />,
+      );
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      act(() => useEvtxStore.setState({ timeRange: { startMs: 2000, endMs: 3000 } }));
+      rerender(<EvtxInsightsRail summary={null} records={narrowed} scopeLogCount={1} pending />);
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      const brushed = { ...SUMMARY };
+      rerender(<EvtxInsightsRail summary={brushed} records={narrowed} scopeLogCount={1} />);
+      expect(panelText()).toHaveTextContent("Scoped to 1 visible event, 1 open log entry");
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+      act(() => useEvtxStore.setState({ timeRange: null }));
+      rerender(<EvtxInsightsRail summary={null} records={narrowed} scopeLogCount={2} pending />);
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={narrowed} scopeLogCount={2} />);
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+    });
+
+    it("states, with the build it came from, what the session held and how many events were loaded", () => {
+      const { rerender } = render(
+        <EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scopeLogCount={2} />,
+      );
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      // The counts belong to the build, as the scope count does: new counts with the same summary do
+      // not rewrite what that build was given.
+      act(() => useEvtxStore.setState({ records: loaded.slice(0, 2) }));
+      rerender(<EvtxInsightsRail summary={SUMMARY} records={loaded.slice(0, 2)} scopeLogCount={0} />);
+      expect(panelText()).toHaveTextContent("Text logs are not scoped.");
+      // A new build is made with what is true now: two events loaded, two visible, so nothing narrowed.
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={loaded.slice(0, 2)} scopeLogCount={2} />);
+      expect(panelText()).not.toHaveTextContent("Text logs are not scoped.");
+    });
+  });
+});
+
+describe("soleQuickFilterEventId and quickFilterAfterEventIdClick", () => {
+  const filter = (overrides: Partial<EvtxQuickFilter>): EvtxQuickFilter => ({
+    ...DEFAULT_QUICK_FILTER,
+    ...overrides,
+  });
+
+  it("names the one ID an Event IDs show filter has, and no other", () => {
+    expect(soleQuickFilterEventId(filter({ mode: "eventIds", query: "4624" }))).toBe(4624);
+    expect(soleQuickFilterEventId(filter({ mode: "eventIds", query: " 4624 " }))).toBe(4624);
+    for (const query of ["4624,4625", "4620-4630", "4624 x", "", "abc"]) {
+      expect(soleQuickFilterEventId(filter({ mode: "eventIds", query })), query).toBeNull();
+    }
+    expect(soleQuickFilterEventId(filter({ mode: "eventIds", query: "4624", action: "hide" }))).toBeNull();
+    expect(soleQuickFilterEventId(filter({ mode: "oneString", query: "4624" }))).toBeNull();
+  });
+
+  it("replaces the filter with the ID, keeping the settings, and clears only the query on a repeat", () => {
+    const shown = filter({ mode: "multipleWords", action: "hide", query: "noise", caseSensitive: true });
+    expect(quickFilterAfterEventIdClick(shown, shown, 7036)).toEqual({
+      ...shown,
+      mode: "eventIds",
+      action: "show",
+      query: "7036",
+    });
+    const applied = filter({ mode: "eventIds", query: "7036", caseSensitive: true });
+    expect(quickFilterAfterEventIdClick(applied, applied, 7036)).toEqual({ ...applied, query: "" });
+    expect(quickFilterAfterEventIdClick(applied, applied, 7040)).toMatchObject({ query: "7040" });
+  });
+
+  it("takes the settings from the filter being edited when it differs from the applied one", () => {
+    const applied = filter({ mode: "eventIds", query: "1", highlight: true });
+    const shown = filter({ mode: "fieldQuery", query: "level:erro", highlight: false });
+    expect(quickFilterAfterEventIdClick(applied, shown, 2)).toMatchObject({ query: "2", highlight: false });
   });
 });
