@@ -266,9 +266,22 @@ describe("event-viewer shared font metrics", () => {
 
     render(<EventLogWorkspace />);
 
-    expect(screen.getByText("1 archive member in this view")).toBeVisible();
-    expect(screen.getByText("Archive member provenance (1)")).toBeVisible();
-    expect(screen.getByText("bundle.zip::inventory: directory inventory only")).toBeInTheDocument();
+    const heading = "Archive member provenance (1)";
+    const member = "bundle.zip::inventory: directory inventory only";
+    expect(screen.getByText(heading)).toBeVisible();
+    expect(screen.getByText(member)).toBeInTheDocument();
+    expect(document.querySelector("[data-coverage-banner]")).toBeNull();
+
+    act(() => useEvtxLayoutStore.getState().setPanel("insights", false));
+    try {
+      const banner = screen.getByText("1 archive member in this view").closest<HTMLElement>("[data-coverage-banner]");
+      expect(banner).toBeVisible();
+      expect(within(banner!).getByText(heading)).toBeVisible();
+      expect(within(banner!).getByText(member)).toBeInTheDocument();
+    } finally {
+      act(() => useEvtxLayoutStore.getState().setPanel("insights", true));
+    }
+    expect(document.querySelector("[data-coverage-banner]")).toBeNull();
   });
 
   it("keeps table swatches in channel pane order through filtering and excludes archived text", () => {
