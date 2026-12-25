@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { lazy } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
@@ -37,7 +37,7 @@ import { useLogStore } from "../../stores/log-store";
 import { EventLogWorkspace, EvtxViewHost, type EvtxViewEntry } from "./EventLogWorkspace";
 import { CHART_DATA_THROTTLE_MS } from "./EvtxChartsView";
 import { EvtxViewBar } from "./EvtxViewBar";
-import { requireElement, stubLayout } from "./evtx-test-dom";
+import { requireElement, stubGroupedViewport, stubLayout } from "./evtx-test-dom";
 import {
   EVTX_LAYOUT_STORAGE_KEY,
   sanitizeLayout,
@@ -308,9 +308,66 @@ describe("EventLogWorkspace three-column shell", () => {
     }
   });
 
+  it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", () => {
+    // jsdom does no layout; the virtualized list needs a viewport height to render rows.
+    onTestFinished(stubGroupedViewport(400));
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+    const panel = screen.getByRole("tabpanel");
+    const grouped = within(panel).getByRole("grid", { name: /^Grouped events, 1 group by Event ID$/ });
+    expect(grouped).toBeVisible();
+    expect(screen.getByTestId("records-table")).not.toBeVisible();
+    expect(screen.queryByText("Grouped view")).toBeNull();
+
+    fireEvent.click(within(grouped).getByRole("button", { name: /^Event ID 42,/ }));
+    // Selecting an expanded event selects the record for every view (spec 9).
+    const event = requireElement(
+      grouped.querySelector<HTMLElement>('[data-evtx-grouped-row="item"]'),
+      "the expanded event row",
+    );
+    fireEvent.click(event);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+    expect(event).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(within(grouped).getByRole("button", { name: "Show all 1 in table" }));
+    expect(useEvtxStore.getState().filterEventIds).toBe("42");
+    expect(screen.getByRole("tab", { name: "Table" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("records-table")).toBeVisible();
+    // The selection made in the Grouped view is still the selection in the table.
+    expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+  });
+
+  it.each([RECORD.sourceLabel, "replacement.evtx"])("drops expanded Grouped rows immediately when a new load replaces the source (%s)", (sourceLabel) => {
+    useEvtxStore.setState({ sourcePaths: [RECORD.sourceLabel] });
+    onTestFinished(stubGroupedViewport(400));
+    vi.useFakeTimers();
+    try {
+      render(<EventLogWorkspace />);
+      fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
+      fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
+      const previous = screen.getByTestId("evtx-grouped-item-message");
+      expect(previous).toBeVisible();
+      expect(screen.getByRole("button", { name: "Show all 1 in table" })).toBeVisible();
+
+      // A new capture can reuse the old numeric row ID before the debounce fires.
+      const replacement = { ...RECORD, eventId: 1000, eventRecordId: 102, sourceLabel };
+      act(() => useEvtxStore.setState((state) => ({
+        loadGeneration: state.loadGeneration + 1,
+        sourcePaths: [replacement.sourceLabel],
+        records: [replacement],
+      })));
+
+      expect.soft(previous).not.toBeInTheDocument();
+      expect.soft(screen.queryByRole("button", { name: /^Show all / })).toBeNull();
+      expect.soft(screen.queryByRole("button", { name: /^Event ID 42,/ })).toBeNull();
+      expect(screen.getByRole("button", { name: /^Event ID 1000,/ })).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows a placeholder for views that are not built yet, behind the same tablist", () => {
     render(<EventLogWorkspace />);
-    for (const name of ["Grouped", "Timeline", "Correlation"]) {
+    for (const name of ["Timeline", "Correlation"]) {
       fireEvent.click(screen.getByRole("tab", { name }));
       expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
       expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");

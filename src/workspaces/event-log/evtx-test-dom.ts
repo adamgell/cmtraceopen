@@ -55,3 +55,24 @@ export function stubLayout(initialWidths: Record<string, number | "style">, init
     },
   });
 }
+
+/** Give the grouped virtualizer a viewport in jsdom without changing row measurements. */
+export function stubGroupedViewport(height: number): () => void {
+  const proto = Element.prototype;
+  const originalHeight = Object.getOwnPropertyDescriptor(proto, "clientHeight");
+  const originalWidth = Object.getOwnPropertyDescriptor(proto, "clientWidth");
+  if (!originalHeight?.get || !originalWidth?.get) throw new Error("Missing DOM viewport getters");
+  const viewport = (size: number, original: () => number) => ({
+    configurable: true,
+    get(this: Element) {
+      return this.hasAttribute("data-evtx-grouped-scroller") ? size : original.call(this);
+    },
+  });
+  Object.defineProperties(proto, {
+    clientHeight: viewport(height, originalHeight.get),
+    clientWidth: viewport(1200, originalWidth.get),
+  });
+  return () => {
+    Object.defineProperties(proto, { clientHeight: originalHeight, clientWidth: originalWidth });
+  };
+}

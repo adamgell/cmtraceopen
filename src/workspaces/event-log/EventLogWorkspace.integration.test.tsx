@@ -1,5 +1,8 @@
-import { act, cleanup, render, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import fixture from "./__fixtures__/correlation-edges.json";
+import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { stubGroupedViewport } from "./evtx-test-dom";
 
 import { deferred } from "../../test-utils/deferred";
 
@@ -11,14 +14,17 @@ const mocks = vi.hoisted(() => ({
   buildAnalysis: vi.fn(),
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
+  queryEdges: vi.fn(),
 }));
 
 vi.mock("../../lib/commands", () => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
+  queryEventLogAnalysisEdges: mocks.queryEdges,
 }));
 vi.mock("./event-analysis-session", () => ({
   buildEventLogAnalysisSession: mocks.buildAnalysis,
+  EVENT_LOG_ANALYSIS_PAGE_SIZE: 1_000,
   EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
 
@@ -125,11 +131,187 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     mocks.buildAnalysis.mockReset().mockResolvedValue(analysisResult());
     mocks.closeAnalysis.mockReset().mockResolvedValue(undefined);
     mocks.queryTimeline.mockReset();
+    mocks.queryEdges.mockReset().mockRejectedValue(new Error("Edge page unavailable"));
   });
 
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+  });
+
+  it.each([
+    ["exactPair", "complete", 2],
+    ["secondaryPair", "complete", 2],
+    ["gappedPair", "complete", 0],
+    ["exactPair", "partial", 0],
+    ["exactPair", "stale", 0],
+    ["exactPair", "collision", 0],
+    ["exactPair", "unplaced log", 2],
+    ["exactPair", "unplaced event", 2],
+    ["exactPair", "missing machine", 2],
+    ["exactPair", "101 unplaced logs", 2],
+    ["exactPair", "all unplaced", 2],
+    ["exactPair", "omitted endpoint", 0],
+    ["exactPair", "101 unplaced events", 2],
+    ["exactPair", "impossible event count", 0],
+  ] as const)("marks Linked only for current resolved grouped members (%s, %s)", async (name, mode, expected) => {
+    vi.useFakeTimers();
+    onTestFinished(stubGroupedViewport(400));
+    const previous = useEvtxLayoutStore.getState().activeView;
+    onTestFinished(() => { useEvtxLayoutStore.setState({ activeView: previous }); });
+    useEvtxLayoutStore.setState({ activeView: "grouped" });
+    const records: EvtxRecord[] = [1, 2, 1].map((eventRecordId, i) => ({
+      ...RECORD, id: 41 + i, eventRecordId, channel: "System", sourceLabel: "Live",
+      computer: i === 2 && mode !== "collision" ? "DESKTOP-02" : "DESKTOP-01",
+      timestampEpoch: Date.parse(RECORD.timestamp),
+    }));
+    if (mode === "missing machine") records[2].computer = "";
+    if (mode === "unplaced event") {
+      records[2].timestamp = "";
+      records[2].timestampEpoch = null;
+    }
+    if (mode === "all unplaced") {
+      for (const record of records) {
+        record.timestamp = "";
+        record.timestampEpoch = null;
+      }
+    }
+    const extraEvents = mode === "101 unplaced events" || mode === "impossible event count";
+    if (extraEvents) records.pop();
+    if (mode === "omitted endpoint") {
+      records[1].timestamp = "";
+      records[1].timestampEpoch = null;
+    }
+    if (mode === "omitted endpoint" || extraEvents) {
+      records.unshift(...Array.from({ length: extraEvents ? 101 : 100 }, (_, i) => ({
+        ...records[1], id: 100 + i, eventRecordId: 100 + i, computer: "DESKTOP-00", eventId: 43,
+        timestamp: "", timestampEpoch: null,
+      })));
+    }
+    const logCount = mode === "101 unplaced logs" ? 101 : mode === "unplaced log" ? 1 : 0;
+    const logs = Array.from({ length: logCount }, (_, i) => ({ ...textLog(LOG_A, i + 1), timestamp: null }));
+    if (logs.length) useLogStore.setState({ entries: logs });
+    seed(records);
+    useEvtxStore.setState({
+      selectedChannels: new Set(["System"]), loadedChannels: new Set(["System"]),
+      channels: [{ name: "System", eventCount: records.length, sourceType: "live" }], sourceMode: "live",
+    });
+    const { edges, coverageGaps } = fixture.scenarios[name];
+    const placed = records.filter(r => r.timestampEpoch !== null).length;
+    const result = analysisResult("grouped", placed);
+    const status = { ...result.status, totalEdges: mode === "partial" ? 2 : 1,
+      totalCoverageGaps: coverageGaps.length,
+      totalUnplaced: mode === "impossible event count" ? 100 : records.length - placed + logs.length };
+    const items = records.map(r => ({
+      timestampMs: r.timestampEpoch, severity: "info", message: r.message,
+      origin: {
+        kind: "event", source: r.sourceLabel, machine: r.computer || null, channel: r.channel,
+        stableId: `source4:Live|machine${r.computer.length}:${r.computer}|channel6:System|record${r.eventRecordId}`,
+        recordId: r.eventRecordId, eventId: r.eventId, provider: r.provider, processId: null, bundle: null,
+      },
+    }));
+    const unplacedPreview = [
+      ...items.filter(item => item.timestampMs === null).map(({ origin }) => ({ reason: "missingTimestamp", origin })),
+      ...logs.map(log => ({ reason: "missingTimestamp", origin: { kind: "log", file: LOG_A, source: LOG_A,
+        line: log.lineNumber, recordId: log.id, component: null, machine: null, bundle: null } })),
+    ].slice(0, 100);
+    mocks.buildAnalysis.mockResolvedValueOnce({
+      ...result, status,
+      initialPage: { ...result.initialPage, ...status, revision: mode === "stale" ? 2 : 1,
+        items: items.filter(item => item.timestampMs !== null), unplacedPreview, edgesPreview: edges, coverageGapsPreview: coverageGaps },
+    });
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByTestId("evtx-grouped-item-message")).toHaveLength(extraEvents ? 2 : 3);
+    expect(screen.queryAllByText("Linked")).toHaveLength(expected);
+    if (name === "exactPair" && mode === "complete") {
+      act(() => { useEvtxStore.getState().beginSourceOpen().finish(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+      expect(screen.queryAllByText("Linked")).toHaveLength(2);
+    }
+    act(() => useEvtxStore.setState({ records: records.map(r => ({ ...r, computer: "TEST-PC" })) }));
+    expect(screen.queryAllByText("Linked")).toHaveLength(0);
+  });
+
+  it.each([
+    ["complete", 8], ["veto", 6], ["wrong revision", 0], ["superseded", 0],
+    ["endpoint conflict", 6],
+  ] as const)("marks Linked after all grouped pages settle (%s)", async (mode, expected) => {
+    vi.useFakeTimers();
+    onTestFinished(stubGroupedViewport(500));
+    const previous = useEvtxLayoutStore.getState().activeView;
+    onTestFinished(() => { useEvtxLayoutStore.setState({ activeView: previous }); });
+    useEvtxLayoutStore.setState({ activeView: "grouped" });
+    const stable = (n: number) => `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`;
+    const records = Array.from({ length: 1_002 }, (_, i) => ({
+      ...RECORD, id: 2_000 + i, eventRecordId: i + 1, channel: "System", sourceLabel: "Live",
+      computer: "DESKTOP-01", timestampEpoch: Date.parse(RECORD.timestamp) + i,
+      activityId: i < 800 ? null : `x${Math.floor((i - 800) / 2)}`,
+    }));
+    seed(records);
+    useEvtxStore.setState({
+      selectedChannels: new Set(["System"]), loadedChannels: new Set(["System"]),
+      channels: [{ name: "System", eventCount: records.length, sourceType: "live" }], sourceMode: "live",
+    });
+    const items = records.map(r => ({
+      timestampMs: r.timestampEpoch, severity: "info", message: r.message,
+      origin: {
+        kind: "event", source: r.sourceLabel, machine: r.computer, channel: r.channel,
+        stableId: stable(r.eventRecordId), recordId: r.eventRecordId, activityId: r.activityId,
+        identityConflicts: mode === "endpoint conflict" && r.eventRecordId === 1_001 ? ["activityId"] : [],
+        eventId: r.eventId, provider: r.provider, processId: null, bundle: null,
+      },
+    }));
+    // The newest pair falls beyond both the first item page and the chain render cap.
+    const pair = (i: number, blocked = false) => {
+      const base = (blocked ? fixture.scenarios.gappedPair : fixture.scenarios.exactPair).edges[0];
+      const fromId = stable(801 + 2 * i);
+      const toId = stable(802 + 2 * i);
+      const value = `x${i}`;
+      return { ...base, id: `${base.id}-${i}-${blocked}`, fromId, toId,
+        key: { ...base.key, value },
+        evidence: base.evidence.map((e, j) => ({ ...e, originId: j === 0 ? fromId : toId, value })),
+      };
+    };
+    const edges = Array.from({ length: 101 }, (_, i) => pair(i));
+    if (mode === "veto") edges.push(pair(99, true));
+    const result = analysisResult("paged", records.length);
+    const status = { ...result.status, totalEdges: edges.length };
+    const page = { ...result.initialPage, ...status };
+    mocks.buildAnalysis.mockResolvedValueOnce({ ...result, status, initialPage: {
+      ...page, items: items.slice(0, 1_000), nextOffset: 1_000, edgesPreview: edges.slice(0, 100),
+    } });
+    mocks.queryTimeline.mockImplementation(async (_session: string, offset: number) => ({
+      ...page, offset, items: items.slice(offset, offset + 1),
+      nextOffset: offset + 1 < items.length ? offset + 1 : null,
+    }));
+    const release = deferred<void>();
+    mocks.queryEdges.mockImplementation(async (_session: string, offset: number, limit: number) => {
+      await release.promise;
+      const end = Math.min(offset + limit, edges.length, offset === 0 ? 100 : offset + 1);
+      return { sessionId: status.sessionId, revision: mode === "wrong revision" ? 2 : 1,
+        offset, nextOffset: end < edges.length ? end : null, totalEdges: edges.length,
+        edges: edges.slice(offset, end), serializedBytes: 1_024 };
+    });
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(screen.getAllByTestId("evtx-grouped-item-message")).toHaveLength(8);
+    expect(screen.queryByText("Linked")).toBeNull();
+    if (mode === "superseded") {
+      act(() => { useEvtxStore.setState({ records: records.map(r => ({ ...r, computer: "TEST-PC" })) }); });
+    }
+    await act(async () => { release.resolve(undefined); await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.queryAllByText("Linked")).toHaveLength(expected);
+    expect(mocks.queryEdges).toHaveBeenCalled();
+    if (mode === "endpoint conflict") {
+      const rows = screen.getAllByTestId("evtx-grouped-item-message");
+      expect(rows.map(row => row.closest('[role="row"]')?.textContent?.includes("Linked")))
+        .toEqual([false, false, true, true, true, true, true, true]);
+    }
   });
 
   it("passes the currently visible snapshot to one analysis session", async () => {
