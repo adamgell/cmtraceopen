@@ -230,6 +230,19 @@ describe("EvtxHistogram", () => {
     expect(requireFixture(ticks[0].parentElement).style.color).toBe("var(--colorNeutralForeground2)");
   });
 
+  it("counts delivery gaps from distinct watch generations", () => {
+    const first = {
+      source: "Application",
+      kind: "tailDelivery" as const,
+      reason: "live tail batch 0 was not delivered",
+      tailSequence: 0,
+      tailWatchGeneration: 1,
+    };
+    seed({ tailCoverageGaps: [first, { ...first, tailWatchGeneration: 2 }] });
+    render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
+    expect(screen.getByText(describeCoverage(2))).toBeInTheDocument();
+  });
+
   it.each([100, 200, 400, 1800])("fits historical dates on a %i px axis at the largest font", (width) => {
     const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
     try {

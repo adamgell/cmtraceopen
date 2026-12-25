@@ -1282,7 +1282,7 @@ describe("EvtxViewStrip Import views...", () => {
     );
   });
 
-  it("takes in nothing a hostile file asks for: no transient criteria, no built-in, no id", async () => {
+  it("keeps valid panel flags while excluding hostile IDs, built-in status and transient criteria", async () => {
     const hostile = {
       name: "Hostile",
       id: ENROLLMENT_TRIAGE_ID,
@@ -1302,7 +1302,7 @@ describe("EvtxViewStrip Import views...", () => {
     const views = useEvtxViewStore.getState().views;
     expect(views.map((v) => v.name)).toEqual(["Hostile", "Proto"]);
     expect(views.every((v) => v.id !== ENROLLMENT_TRIAGE_ID)).toBe(true);
-    expect(views[0].layout?.panels.dock).toBe(false);
+    expect(views[0]?.layout).toEqual({ activeView: "table", panels: { channels: true, insights: true, dock: true } });
     expect(JSON.stringify(views)).not.toMatch(TRANSIENT);
     expect(JSON.stringify(views)).not.toMatch(/builtIn|polluted/);
     expect(localStorage.getItem(EVTX_VIEWS_STORAGE_KEY)).not.toMatch(TRANSIENT);
