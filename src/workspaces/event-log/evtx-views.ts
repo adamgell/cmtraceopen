@@ -390,8 +390,13 @@ export interface EvtxViewExport {
   views: EvtxViewBody[];
 }
 
+function exceedsViewFileLimit(text: string): boolean {
+  return text.length > MAX_VIEW_FILE_LENGTH || utf8.encode(text).byteLength > MAX_VIEW_FILE_LENGTH;
+}
+
 /** The file: name, criteria and layout of each view. Ids are per machine and are not written. */
 export function buildViewExport(views: readonly EvtxViewBody[]): string {
+  if (views.length > MAX_CUSTOM_VIEWS) throw new Error(`A file can contain at most ${MAX_CUSTOM_VIEWS} views.`);
   const payload: EvtxViewExport = {
     schema: SAVED_VIEW_SCHEMA,
     views: views.map((view) => {
@@ -400,7 +405,9 @@ export function buildViewExport(views: readonly EvtxViewBody[]): string {
       return body;
     }),
   };
-  return JSON.stringify(payload, null, 2);
+  const text = JSON.stringify(payload, null, 2);
+  if (exceedsViewFileLimit(text)) throw new Error("The view file is larger than 1 MiB.");
+  return text;
 }
 
 export type EvtxViewImportFailure = "too-large" | "not-json" | "unsupported-schema" | "not-a-view-file";
@@ -414,7 +421,7 @@ export type EvtxViewImportResult =
  * than this build's is refused, never converted.
  */
 export function parseViewExport(text: string): EvtxViewImportResult {
-  if (text.length > MAX_VIEW_FILE_LENGTH || utf8.encode(text).byteLength > MAX_VIEW_FILE_LENGTH) {
+  if (exceedsViewFileLimit(text)) {
     return { ok: false, reason: "too-large" };
   }
   let parsed: unknown;
@@ -430,8 +437,8 @@ export function parseViewExport(text: string): EvtxViewImportResult {
 
   const views: EvtxViewBody[] = [];
   let skipped = 0;
-  parsed.views.forEach((entry, index) => {
-    const body = index < MAX_CUSTOM_VIEWS ? sanitizeViewBody(entry) : null;
+  parsed.views.forEach((entry) => {
+    const body = views.length < MAX_CUSTOM_VIEWS ? sanitizeViewBody(entry) : null;
     if (body) views.push(body);
     else skipped += 1;
   });

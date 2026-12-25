@@ -843,6 +843,28 @@ describe("export and import", () => {
     expect(result).toEqual({ ok: true, views, skipped: 0 });
   });
 
+  it.each<[string, number]>([["x", 63_000], ["界", 21_000]])("rejects an oversized export of individually valid views (%s)", (character, count) => {
+    const batch = Array.from({ length: 17 }, (_, i) => {
+      const view = body({ name: `View ${i}` });
+      view.criteria.onLoad.search = character.repeat(count);
+      return view;
+    });
+    expect(batch.every((view) => sanitizeViewBody(view) !== null)).toBe(true);
+    expect(new TextEncoder().encode(JSON.stringify({ schema: SAVED_VIEW_SCHEMA, views: batch })).byteLength).toBeGreaterThan(MAX_VIEW_FILE_LENGTH);
+    expect(() => buildViewExport(batch)).toThrow(/1 MB|1 MiB/);
+  });
+
+  it("refuses to export more views than a file can round-trip", () => {
+    const batch = Array.from({ length: MAX_CUSTOM_VIEWS + 1 }, (_, i) => body({ name: `View ${i}` }));
+    expect(() => buildViewExport(batch)).toThrow(/32/);
+  });
+
+  it("does not spend the import limit on malformed entries", () => {
+    const valid = body({ name: "After invalid entries" });
+    const file = JSON.stringify({ schema: SAVED_VIEW_SCHEMA, views: [...Array(MAX_CUSTOM_VIEWS).fill(null), valid] });
+    expect(parseViewExport(file)).toEqual({ ok: true, views: [valid], skipped: MAX_CUSTOM_VIEWS });
+  });
+
   it("round-trips the built-in as an ordinary view", () => {
     const [triage] = EVTX_BUILT_IN_VIEWS;
     const result = parseViewExport(buildViewExport([triage]));

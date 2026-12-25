@@ -104,7 +104,9 @@ test("string columns survive narrower records, hiding and layout restoration", a
   await expect(page.getByRole("gridcell", { name: "String 2: Empty", exact: true })).toHaveCount(2);
   await toggleString(2);
   await expect(page.getByRole("gridcell", { name: /^String 2:/ })).toHaveCount(0);
-  await testInfo.attach("string-column-and-short-record", { body: await page.screenshot(), contentType: "image/png" });
+  if (!process.env.CI) {
+    await testInfo.attach("string-column-and-short-record", { body: await page.screenshot(), contentType: "image/png" });
+  }
 
   // Exercise the actual visible-column quick filter against the enabled string.
   const moreFilters = page.getByRole("button", { name: /^More filters · \d+$/ });
