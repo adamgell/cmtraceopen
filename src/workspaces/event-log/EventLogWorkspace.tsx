@@ -37,7 +37,6 @@ import { groupedLinkedRecordIds } from "./evtx-group-links";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
-  EVTX_VIEW_LABELS,
   EVTX_VIEW_PANEL_ID,
   evtxViewTabId,
   MAX_RAIL_WIDTH,
@@ -124,10 +123,6 @@ const DOCK_SLOTS: Record<"correlation", () => ReactNode> = {
 
 const EVTX_RAIL_ID = "evtx-insights-rail";
 const EVTX_DOCK_ID = "evtx-correlation-dock";
-
-function ViewPlaceholder({ view }: { view: EvtxViewId }) {
-  return <RegionPlaceholder title={`${EVTX_VIEW_LABELS[view]} view`} />;
-}
 
 function RegionPlaceholder({ title, loading }: { title: string; loading?: boolean }) {
   const f = useUiStore((s) => s.logListFontSize);

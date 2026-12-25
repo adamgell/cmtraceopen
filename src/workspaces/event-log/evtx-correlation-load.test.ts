@@ -7,7 +7,7 @@
  */
 import { requireFixture } from "../../test-utils/require-fixture";
 import { describe, expect, it, vi } from "vitest";
-import { InvalidCommandResponseError } from "../../lib/commands";
+import { EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE, InvalidCommandResponseError } from "../../lib/commands";
 import type {
   EventLogAnalysisEdgePage,
   EventLogAnalysisSessionStatus,
@@ -128,6 +128,7 @@ class FakeSession {
   }
 
   deps(): CorrelationLoadDeps {
+    let indexed: Map<string, TimelineItem> | undefined;
     return {
       queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
         const call = this.originCalls.length;
@@ -135,7 +136,7 @@ class FakeSession {
         const tamper = this.failOrigins.get(call);
         if (tamper instanceof Error) throw tamper;
         expect([sessionId, revision]).toEqual([SESSION, this.revision]);
-        const byId = new Map(this.items.map((item) => [timelineOriginId(item.origin), item]));
+        const byId = indexed ??= new Map(this.items.map((item) => [timelineOriginId(item.origin), item]));
         const requested = ids.slice(offset);
         const items = requested.flatMap((id) => {
           const item = byId.get(id);
@@ -591,6 +592,43 @@ describe("loadLinkedItems", () => {
       items: [session.items[3], session.items[7]],
       notFoundIds: ["absent"], pendingIds: [], complete: true, checkedIds: 3,
     });
+  });
+
+  it.each([2_000, 25_000, 50_000])("resolves 25,000 compact edges with %i distinct endpoints at the batch floor", async (distinct) => {
+    const session = new FakeSession({ itemCount: 100_000, edgeCount: 0, previewEdges: 0 });
+    const half = distinct / 2;
+    const id = (n: number) => n === distinct - 1 ? "absent" : `item-${2 * n}`;
+    for (let i = 0; i < 25_000; i++) {
+      const left = i % half;
+      const right = half + (left + Math.floor(i / half)) % half;
+      session.edges.push(edgeAt(i, id(left), id(right)));
+    }
+    const deps = session.deps();
+    const input = {
+      status: session.status(), initialPage: session.page(0, EVENT_LOG_TIMELINE_PAGE_SIZE),
+      isCancelled: never, deps,
+    };
+    const edges = await loadAnalysisEdges(input);
+    expect(edges.complete).toBe(true);
+    expect(session.edgeCalls).toHaveLength(Math.ceil(25_000 / CORRELATION_EDGE_PAGE_SIZE));
+    const wantedIds = edgeEndpointIds(edges.edges);
+    expect(wantedIds.size).toBe(distinct);
+    const loaded = await loadLinkedItems({
+      ...input, wantedIds,
+      deps: { ...deps, queryOriginItems: async (...args) => {
+        const page = await deps.queryOriginItems(...args);
+        page.serializedBytes = new TextEncoder().encode(JSON.stringify(page)).length;
+        return page;
+      } },
+    });
+    expect(session.originCalls).toHaveLength(Math.ceil(distinct / EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE));
+    expect(session.originCalls.every(({ ids }) => ids.length <= EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE)).toBe(true);
+    expect(loaded.items).toHaveLength(distinct - 1);
+    expect(loaded).toMatchObject({
+      checkedIds: distinct, totalIds: distinct, notFoundIds: ["absent"], pendingIds: [],
+      complete: true, stoppedBy: null, error: null,
+    });
+    expect(loaded.retainedBytes).toBeLessThanOrEqual(24 * 1024 * 1024);
   });
 
   it("batches distinct origin IDs and reports progress against the requested total", async () => {

@@ -34,6 +34,7 @@ import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
 import {
+  ENGINE_TIMELINE_IDENTITY_TEXT_BYTES,
   engineRecordIdentity,
   recordsForOriginIdentity,
   timelineTextMatches,
@@ -72,24 +73,42 @@ export type OriginLookup = ReadonlyMap<string, LookupOrigin>;
  * Every origin the session gave us, by id: the placed items AND the unplaced ones. The engine
  * correlates unplaced origins too (an event with no parseable timestamp can share an ActivityId
  * with a timed one), so a member that has no item can still be an unplaced origin whose record is
- * loaded. A placed item wins over an unplaced one with the same id.
+ * loaded. A placed item takes precedence only for equivalent record joins.
  */
 export function originLookup(
   items: Iterable<TimelineItem>,
   unplaced: readonly UnplacedItem[],
 ): Map<string, LookupOrigin> {
   const byId = new Map<string, LookupOrigin>();
-  for (const { origin } of unplaced) {
+  const add = (origin: TimelineOrigin) => {
     const id = timelineOriginId(origin);
     const existing = byId.get(id);
     if (existing === undefined) byId.set(id, origin);
     else if (origin.kind === "event") {
-      // The engine's stable ID omits provider and event ID. Keep every candidate.
       if (Array.isArray(existing)) existing.push(origin);
       else if (existing.kind === "event") byId.set(id, [existing, origin]);
     }
+  };
+
+  // The stable ID omits provider and event ID. Collapse only occurrences
+  // that resolve by the same fields, using the chain's preferred item.
+  const joinKey = (origin: TimelineOrigin) => {
+    const id = timelineOriginId(origin);
+    return origin.kind === "event"
+      ? JSON.stringify([id, origin.eventIdMissing ? null : origin.eventId, originIdentityText(origin),
+          origin.provider, origin.channel, origin.source, origin.machine])
+      : JSON.stringify([id]);
+  };
+  const placed = new Map<string, TimelineItem>();
+  for (const item of items) {
+    const key = joinKey(item.origin);
+    const previous = placed.get(key);
+    placed.set(key, previous === undefined ? item : preferItem(previous, item));
   }
-  for (const item of items) byId.set(timelineOriginId(item.origin), item.origin);
+  for (const { origin } of placed.values()) add(origin);
+  for (const { origin } of unplaced) {
+    if (!placed.has(joinKey(origin))) add(origin);
+  }
   return byId;
 }
 
@@ -184,7 +203,7 @@ export function resolveOriginRecords(
   if (identity === null) return { kind: "noUsableIdentity" };
   return {
     kind: "matches",
-    records: recordsForOriginIdentity(index, origin.eventId, identity).filter((record) =>
+    records: recordsForOriginIdentity(index, origin.eventIdMissing ? null : origin.eventId, identity).filter((record) =>
       fieldsAgree(origin, record),
     ),
   };
@@ -206,20 +225,43 @@ function resolveLookupOrigin(
   index: EvidenceIndex,
   unknownLanes?: Map<string, EventOrigin>,
 ): OriginResolution {
-  if (!Array.isArray(origin) && origin.kind !== "event") return { kind: "notEvent" };
-  const candidates = Array.isArray(origin) ? origin : [origin];
-  let records: Set<EvtxRecord> | undefined;
-  for (const candidate of candidates) {
-    const resolution = resolveOriginRecords(candidate, index);
-    if (resolution.kind !== "matches") {
+  if (!Array.isArray(origin)) {
+    const result = resolveOriginRecords(origin, index);
+    if (origin.kind === "event" && result.kind === "noUsableIdentity") {
+      unknownLanes?.set(`${origin.source}\u0000${origin.channel}`, origin);
+    }
+    return result;
+  }
+
+  // Each event/record identity can have many providers. Read its evidence
+  // bucket once and still check every join field on potential matches.
+  const buckets = new Map<string, Map<string, EvtxRecord[]>>();
+  const providerKey = (name: string) => boundUtf8WithDigest(name, ENGINE_TIMELINE_IDENTITY_TEXT_BYTES, true);
+  const records = new Set<EvtxRecord>();
+  for (const candidate of origin) {
+    const identity = originIdentityText(candidate);
+    if (identity === null) {
       unknownLanes?.set(`${candidate.source}\u0000${candidate.channel}`, candidate);
       continue;
     }
-    if (candidates.length === 1) return resolution;
-    records ??= new Set<EvtxRecord>();
-    for (const record of resolution.records) records.add(record);
+    const eventId = candidate.eventIdMissing ? null : candidate.eventId;
+    const key = JSON.stringify([eventId, identity]);
+    let providers = buckets.get(key);
+    if (providers === undefined) {
+      providers = new Map<string, EvtxRecord[]>();
+      buckets.set(key, providers);
+      for (const row of recordsForOriginIdentity(index, eventId, identity)) {
+        const provider = providerKey(row.provider);
+        const rows = providers.get(provider);
+        if (rows) rows.push(row);
+        else providers.set(provider, [row]);
+      }
+    }
+    for (const row of providers.get(providerKey(candidate.provider)) ?? []) {
+      if (fieldsAgree(candidate, row)) records.add(row);
+    }
   }
-  return records ? { kind: "matches", records: [...records] } : { kind: "noUsableIdentity" };
+  return buckets.size > 0 ? { kind: "matches", records: [...records] } : { kind: "noUsableIdentity" };
 }
 
 export interface ChainScope {

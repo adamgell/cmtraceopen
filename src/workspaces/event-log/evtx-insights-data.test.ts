@@ -26,6 +26,7 @@ import {
   summarizeRecords,
   summaryIsBounded,
 } from "./evtx-insights-data";
+import { soleRecordForOrigin } from "./evtx-correlation-origin-index";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 
 vi.mock("../../lib/commands", async (importOriginal) => ({
@@ -70,7 +71,18 @@ describe("summarizeRecords", () => {
     const ref = evidence({ eventId: 0 });
     expect(evidenceMatchesRecord(ref.value, zero)).toBe(true);
     expect.soft(evidenceMatchesRecord(ref.value, missing)).toBe(false);
-    expect(scopeForFinding(findingWith(ref), buildEvidenceIndex(rows), false).records).toEqual([zero]);
+    const index = buildEvidenceIndex(rows);
+    expect(scopeForFinding(findingWith(ref), index, false).records).toEqual([zero]);
+    const origin = {
+      kind: "event" as const, stableId: "shared", source: zero.sourceLabel, machine: zero.computer,
+      provider: zero.provider, channel: zero.channel, bundle: null, processId: null,
+      eventId: 0, recordId: zero.eventRecordId,
+    };
+    expect(soleRecordForOrigin(origin, index)).toBe(zero);
+    const missingOrigin = { ...origin, eventIdMissing: true };
+    expect(soleRecordForOrigin(missingOrigin, index)).toBe(missing);
+    expect(soleRecordForOrigin(missingOrigin, buildEvidenceIndex([zero]))).toBeNull();
+    expect(soleRecordForOrigin(origin, buildEvidenceIndex([missing]))).toBeNull();
   });
 
   it("counts levels most severe first and ranks IDs by count then ID", () => {
