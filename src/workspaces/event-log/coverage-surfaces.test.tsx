@@ -22,6 +22,7 @@ import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { coverageInputKeys, formatCoverageGap, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { sanitizeLayout, useEvtxLayoutStore, type EvtxRailTabId } from "./evtx-layout-store";
+import { evtxMarkerFileKey } from "./evtx-marker-adapter";
 import { useEvtxStore } from "./evtx-store";
 import { resetElevationCoordinatorForTests } from "../../lib/elevation";
 import { useMarkerStore } from "../../stores/marker-store";
@@ -353,7 +354,7 @@ describe("every current load gap is visible on exactly one rendered surface", ()
     useEvtxStore.getState().reset();
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:sample.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 

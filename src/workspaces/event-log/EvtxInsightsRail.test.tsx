@@ -27,6 +27,7 @@ import {
 } from "./EvtxInsightsRail";
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
 import { evtxRailPanelId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { evtxMarkerFileKey } from "./evtx-marker-adapter";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { useMarkerStore } from "../../stores/marker-store";
@@ -91,7 +92,7 @@ describe("EvtxInsightsRail", () => {
     useEvtxStore.setState({ records: [RECORD] });
     useMarkerStore.setState({
       markersByFile: new Map(),
-      loadingFiles: new Set(["event-log:sample.evtx"]),
+      loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]),
     });
   });
 
@@ -718,7 +719,7 @@ describe("EvtxInsightsRail filter actions", () => {
       loadedChannels: new Set(["Application"]),
       selectedChannels: new Set(["Application"]),
     });
-    useMarkerStore.setState({ markersByFile: new Map(), loadingFiles: new Set(["event-log:sample.evtx"]) });
+    useMarkerStore.setState({ markersByFile: new Map(), loadingFiles: new Set([evtxMarkerFileKey(RECORD.sourceLabel)]) });
   });
   afterEach(cleanup);
 

@@ -144,8 +144,6 @@ export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
     );
   }
   const delivery = gap.kind === "tailDelivery" || gap.kind === "tailReceiptMissing";
-  const tailOnly = delivery || gap.kind === "tailStart" || gap.kind === "tailStop" ||
-    gap.kind === "tailPollingFallback";
   const generation = gap.tailWatchGeneration;
   const first = gap.tailSequence;
   const last = gap.tailLastSequence;
@@ -183,12 +181,17 @@ export function isCoverageGap(value: unknown): value is EvtxCoverageGap {
     (excluded === undefined ||
       (gap.kind === "tailDelivery" && generation !== undefined && first !== undefined &&
         last === undefined && Number.isSafeInteger(excluded) && excluded > 0)) &&
-    (gap.unreadChannel === undefined ||
-      (!tailOnly && typeof gap.unreadChannel === "string" && gap.unreadChannel.trim().length > 0)) &&
     (gap.chunkId === undefined ||
       (typeof gap.chunkId === "number" && Number.isSafeInteger(gap.chunkId) && gap.chunkId >= 0)) &&
     recordIdIsValid &&
     (gap.eventRecordIdText === undefined || recordIdText !== null) &&
+    (gap.unreadChannel === undefined ||
+      (typeof gap.unreadChannel === "string" &&
+        gap.unreadChannel.trim().length > 0 &&
+        (gap.kind === "file" || gap.kind === "record" || gap.kind === "accessDenied") &&
+        gap.chunkId === undefined &&
+        gap.eventRecordId === undefined &&
+        gap.eventRecordIdText === undefined)) &&
     providerMessageIsValid
   );
 }

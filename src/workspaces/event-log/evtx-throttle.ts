@@ -8,19 +8,26 @@ import type { EvtxRecord } from "./types";
 export const DERIVATION_THROTTLE_MS = 75;
 const NO_RECORDS: readonly EvtxRecord[] = [];
 
-export function useThrottledRecords(records: readonly EvtxRecord[], delayMs: number): readonly EvtxRecord[] {
+export function useThrottledRecords(
+  records: readonly EvtxRecord[],
+  delayMs: number,
+  revision = 0,
+): readonly EvtxRecord[] {
   const reset = records.length === 0;
-  return useThrottledValue(reset ? NO_RECORDS : records, delayMs, reset);
+  return useThrottledValue(reset ? NO_RECORDS : records, delayMs, reset, revision);
 }
 
-/** Publish on a fixed interval so steady traffic cannot starve updates. Reset clears pending work. */
-export function useThrottledValue<T>(value: T, delayMs: number, reset = false): T {
+/** Publish on a fixed interval. Reset or a new source revision cancels pending work. */
+export function useThrottledValue<T>(value: T, delayMs: number, reset = false, revision = 0): T {
+  const previousRevision = useRef(revision);
   const [published, setPublished] = useState(() => value);
   const latestRef = useRef(value);
   const timerRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     latestRef.current = value;
-    if (reset) {
+    const changed = previousRevision.current !== revision;
+    previousRevision.current = revision;
+    if (reset || changed) {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = null;
       if (!Object.is(published, value)) setPublished(() => value);
@@ -31,7 +38,7 @@ export function useThrottledValue<T>(value: T, delayMs: number, reset = false): 
       timerRef.current = null;
       setPublished(() => latestRef.current);
     }, delayMs);
-  }, [value, published, delayMs, reset]);
+  }, [value, published, delayMs, reset, revision]);
   useLayoutEffect(
     () => () => {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
