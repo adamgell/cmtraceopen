@@ -1080,16 +1080,16 @@ describe("memberLinkSummary", () => {
   it("counts distinct exact and candidate partners and ignores edges that are not links", () => {
     const summary = memberLinkSummary({
       edges: [
-        { left: "a", right: "b", strength: "exact", keys: [] },
-        { left: "a", right: "c", strength: "candidate", keys: [] },
-        { left: "a", right: "d", strength: "ambiguous", keys: [] },
-        { left: "b", right: "a", strength: "exact", keys: [] },
+        { left: "a", right: "b", strength: "exact", keys: [{ kind: "activityId", value: "x" }] },
+        { left: "a", right: "c", strength: "candidate", keys: [{ kind: "secondary", value: "s" }] },
+        { left: "a", right: "d", strength: "ambiguous", keys: [{ kind: "userId", value: "u" }] },
+        { left: "b", right: "a", strength: "exact", keys: [{ kind: "activityId", value: "x" }] },
         { left: "e", right: null, strength: "exact", keys: [] },
       ],
     });
-    expect(summary.get("a")).toEqual({ exact: 1, candidate: 1 });
-    expect(summary.get("b")).toEqual({ exact: 1, candidate: 0 });
-    expect(summary.get("c")).toEqual({ exact: 0, candidate: 1 });
+    expect(summary.get("a")).toEqual({ exact: 1, candidate: 1, kinds: ["activityId", "secondary"] });
+    expect(summary.get("b")).toEqual({ exact: 1, candidate: 0, kinds: ["activityId"] });
+    expect(summary.get("c")).toEqual({ exact: 0, candidate: 1, kinds: ["secondary"] });
     expect(summary.has("d")).toBe(false);
     expect(summary.has("e")).toBe(false);
   });
