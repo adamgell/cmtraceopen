@@ -54,10 +54,23 @@ declare global {
 // Timestamps render in local time; pin the zone and locale so the PNGs do not depend on the host.
 test.use({ timezoneId: "UTC", locale: "en-US" });
 
+/**
+ * The one capture that shows the Insights coverage note (spec 8.13 item 2, Phase 4b #831).
+ *
+ * Its data is the fixture as every capture gets it, which already carries the backend's files-mode
+ * refusal exactly as parser.rs emits it: the manifest's `AccessDenied { path, reason: "source
+ * metadata access was denied" }` for Security.evtx, mirrored in the parse result's `coverageGaps`
+ * and `errorMessages` (see buildSourceManifest and buildParseResult). Only the elevation answer
+ * differs, so the replayed diagnosis and its strict checks are the ones every capture uses. The
+ * capture shows one note, "Security.evtx not read. Findings may be incomplete."; the mockup's live
+ * wording ("Security channel not read.") is covered by the unit tests in EvtxCoverageBanner.test.tsx.
+ */
+const COVERAGE_NOTE_CAPTURE = "event-logs coverage note";
+
 test.describe("event-logs screenshots", () => {
   let timelineGridName: string;
 
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page }, testInfo) => {
     const parseResult = buildParseResult();
     const replies = loadEngineReplies();
     if (engineInputSha256(parseResult) !== replies.provenance.inputSha256) {
@@ -66,6 +79,12 @@ test.describe("event-logs screenshots", () => {
           "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
       );
     }
+    // The shim answers platformSupported: false, which hides the note; only the note capture
+    // reports elevation as available. Every capture is served the same fixture and replies.
+    const elevation =
+      testInfo.title === COVERAGE_NOTE_CAPTURE
+        ? { platformSupported: true, isElevated: false }
+        : null;
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
     const origins = new Map<string, TimelineItem[]>();
     for (const { page: timelinePage } of replies.timelinePages) {
@@ -78,8 +97,9 @@ test.describe("event-logs screenshots", () => {
     }
 
     await page.addInitScript(
-      ({ parseResult, replies, selections, manifest, originEntries }) => {
+      ({ parseResult, replies, selections, manifest, originEntries, elevation }) => {
         const overrides = (window.__e2e_ipc_overrides__ ??= {});
+        if (elevation) overrides["get_app_elevation_state"] = () => elevation;
         // A guard failure reaches the app as a rejected invoke, which the app shows as an alert or
         // only as a notice, depending on the caller, and which no test step need be looking at. So
         // every guard error is also kept here, in the order it was raised, and the afterEach below
@@ -265,6 +285,7 @@ test.describe("event-logs screenshots", () => {
         selections: buildSourceSelections(),
         manifest: buildSourceManifest(),
         originEntries: [...origins],
+        elevation,
       },
     );
 
@@ -296,7 +317,7 @@ test.describe("event-logs screenshots", () => {
     // region mounted for the Add log source report, so only an alert with text is an error.
     const alert = page.getByRole("alert").filter({ hasText: /\S/ });
     await expect(
-      page.getByLabel("Operational diagnosis").or(alert).first(),
+      page.getByLabel("Operational diagnosis", { exact: true }).or(alert).first(),
     ).toBeVisible({ timeout: 15_000 });
     if ((await alert.count()) > 0) {
       throw new Error(
@@ -311,7 +332,7 @@ test.describe("event-logs screenshots", () => {
     await expect(page.getByRole("grid", { name: timelineGridName })).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByLabel("Operational diagnosis")).toBeVisible({
+    await expect(page.getByLabel("Operational diagnosis", { exact: true })).toBeVisible({
       timeout: 15_000,
     });
     await expect(page.getByTitle("Windows event", { exact: true }).first()).toBeVisible({
@@ -772,5 +793,20 @@ test.describe("event-logs screenshots", () => {
     await expect(grouped.getByRole("button", { name: /^Show all [\d,]+ in table$/ })).toBeVisible();
 
     await captureScreenshot(page, "event-logs-grouped.png", { ready: grouped });
+  });
+
+  test(COVERAGE_NOTE_CAPTURE, async ({ page }) => {
+    // The rail on its Insights tab, so the note shows and the grid banner does not: exactly one
+    // note, for the fixture's unreadable Security.evtx.
+    const note = page.getByText("Security.evtx not read. Findings may be incomplete.");
+    await expect(note).toBeVisible();
+    await expect(page.locator("[data-coverage-note]")).toHaveCount(1);
+    await expect(page.getByText(/channel not read/)).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Elevate to read Security.evtx", exact: true }),
+    ).toBeVisible();
+    await expect(page.locator("[data-coverage-banner]")).toHaveCount(0);
+    await note.scrollIntoViewIfNeeded();
+    await captureScreenshot(page, "event-logs-coverage-note.png", { ready: note });
   });
 });

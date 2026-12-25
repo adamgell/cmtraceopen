@@ -20,7 +20,17 @@
  * Deferred, with the phase that owns each (that phase's change must touch this file):
  * - "Review unplaced lines": Phase 10b (unplaced list).
  * - "{n} nearby, not linked": Phase 10c (Chains tab data).
- * - The coverage note with its Elevate action: Phase 4b.
+ *
+ * The coverage note (item 2) comes from the loaded sources rather than the diagnosis, so it shows
+ * while a first build is pending and after one failed; `EvtxCoverageBanner` owns it. One keyed
+ * mount point in both branches keeps it mounted when the first summary lands.
+ *
+ * Coverage claims (evtx-coverage-claims.tsx): while the panel is on screen and its coverage
+ * disclosure renders, it claims the store gaps whose rows the disclosure lists, joined through the
+ * input ordinals the engine echoes on each row (`inputIndices`) to the shown summary's input keys
+ * (`coverageInput`). The join holds after the engine's redacted display projection rewrites a
+ * row's text. It claims only what it names: a row past the render cap is counted, not listed, and
+ * a gap that arrived after the summary has no row, so the grid banner names both.
  */
 import { memo, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
@@ -32,6 +42,9 @@ import {
 import { ArrowRight12Regular } from "@fluentui/react-icons";
 import { LOG_MONOSPACE_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
+import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
+import { useCoverageClaim } from "./evtx-coverage-claims";
+import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useRailTextColors } from "./evtx-rail-text";
 import { edgeInputNotice } from "./evtx-correlation-copy";
@@ -110,6 +123,10 @@ interface EventDiagnosisPanelProps {
    * A null event count means the source did not establish an event count.
    */
   scopeCount?: number | null;
+  /** The panel is on screen (the rail is shown on its Insights panel). */
+  visible?: boolean;
+  /** The shared keys of the gaps `summary` was built from, by input ordinal. */
+  coverageInput?: readonly string[] | null;
   /** Visible archived text rows in the same diagnosis build. */
   scopeTextCount?: number;
   /** Separately opened log entries included in the same diagnosis build. */
@@ -124,9 +141,14 @@ interface EventDiagnosisPanelProps {
   activeEventId?: number | null;
 }
 
+/** The note's one mount point across the pending and summary branches. */
+const COVERAGE_NOTE_KEY = "coverage-note";
+
 interface GroupedCoverageGap {
   gap: DiagnosisCoverageGap;
   occurrences: number;
+  /** The input ordinals of every row grouped here, so a listed group names all of them. */
+  inputIndices: number[];
 }
 
 /** Actionable means every class except `coverageGap`, matching `actionableFindingCount`. */
@@ -150,8 +172,9 @@ function groupCoverageGaps(gaps: DiagnosisCoverageGap[]): GroupedCoverageGap[] {
     const existing = grouped.get(key);
     if (existing) {
       existing.occurrences += 1;
+      existing.inputIndices.push(...(gap.inputIndices ?? []));
     } else {
-      grouped.set(key, { gap, occurrences: 1 });
+      grouped.set(key, { gap, occurrences: 1, inputIndices: [...(gap.inputIndices ?? [])] });
     }
   }
   return [...grouped.values()];
@@ -649,14 +672,16 @@ function LevelMixCard({
   total,
   sizes,
   visuals,
+  stale,
 }: {
   levelMix: LevelMixEntry[];
   total: number;
   sizes: RailSizes;
   visuals: EvtxVisualTokens;
+  stale: boolean;
 }) {
   return (
-    <RailCard title="Level mix" sizes={sizes}>
+    <RailCard title="Level mix" sizes={sizes} stale={stale}>
       <div
         role="img"
         aria-label={levelMix.map((entry) => `${entry.level} ${entry.count}`).join(", ")}
@@ -738,12 +763,14 @@ function TopEventIdsCard({
   visuals,
   onFilter,
   activeEventId,
+  stale,
 }: {
   topEventIds: TopEventId[];
   sizes: RailSizes;
   visuals: EvtxVisualTokens;
   onFilter?: (eventId: number) => void;
   activeEventId: number | null;
+  stale: boolean;
 }) {
   const styles = useTopEventIdStyles();
   const max = topEventIds[0]?.count ?? 1;
@@ -780,7 +807,7 @@ function TopEventIdsCard({
     </>
   );
   return (
-    <RailCard title="Top event IDs" sizes={sizes} caption={onFilter ? "click to filter" : undefined}>
+    <RailCard title="Top event IDs" sizes={sizes} stale={stale} caption={onFilter ? "click to filter" : undefined}>
       <ul style={{ display: "grid", gap: "4px", margin: 0, padding: 0, listStyle: "none" }}>
         {topEventIds.map((entry) => {
           const pressed = onFilter !== undefined && entry.eventId === activeEventId;
@@ -1008,6 +1035,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   updating = false,
   error = null,
   scopeCount,
+  visible = true,
+  coverageInput = null,
   scopeTextCount,
   scopeLogCount = 0,
   loadedCount,
@@ -1015,6 +1044,27 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   onFilterToEventId,
   activeEventId = null,
 }: EventDiagnosisPanelProps) {
+  // The coverage rows the disclosure lists (grouped, capped at DETAIL_RENDER_CAP).
+  const coverageGaps = useMemo(
+    () =>
+      summary
+        ? capCoverageSection(summary.coverageGaps, summary.overview.coverageGapCount)
+        : null,
+    [summary],
+  );
+  const disclosesCoverage =
+    visible && summary !== null && summary.overview.coverageGapCount > 0;
+  const coverageClaim = useMemo(
+    () =>
+      disclosesCoverage && coverageGaps && coverageInput !== null
+        ? {
+            keys: listedCoverageKeys(coverageInput, coverageGaps.items),
+            archiveProvenance: false,
+          }
+        : null,
+    [disclosesCoverage, coverageInput, coverageGaps],
+  );
+  useCoverageClaim(coverageClaim);
   const sizes = useRailSizes();
   const railText = useRailTextColors();
   const visuals = useEvtxVisualTokens();
@@ -1049,10 +1099,13 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   );
   const engineBounded = useMemo(() => (summary ? summaryIsBounded(summary) : false), [summary]);
 
+  // A first build has current records. A refresh retains the previous diagnosis and its rows.
+  const staleRecords = updating && summary !== null;
   const recordCards = recordSummary && (
     <>
       {recordSummary.levelMix.length > 0 && (
         <LevelMixCard
+          stale={staleRecords}
           levelMix={recordSummary.levelMix}
           total={recordSummary.total}
           sizes={sizes}
@@ -1064,7 +1117,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
           topEventIds={recordSummary.topEventIds}
           sizes={sizes}
           visuals={visuals}
-          onFilter={onFilterToEventId}
+          stale={staleRecords}
+          onFilter={staleRecords ? undefined : onFilterToEventId}
           activeEventId={activeEventId}
         />
       )}
@@ -1090,6 +1144,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
         >
           {message}
         </div>
+        <EvtxCoverageBanner key={COVERAGE_NOTE_KEY} variant="rail" visible={visible} />
         {recordCards}
       </section>
     );
@@ -1098,10 +1153,6 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   const actionable = sortFindings(actionableFindings(summary.findings));
   const findings = capSection(actionable, summary.overview.actionableFindingCount);
   const includeOrigin = evidenceSpansSources(findings.items);
-  const coverageGaps = capCoverageSection(
-    summary.coverageGaps,
-    summary.overview.coverageGapCount,
-  );
   const events = capSection(
     summary.events.filter((event) => event.errorTokens.length > 0),
     summary.overview.errorTokenEventCount,
@@ -1160,7 +1211,9 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
         </>
       )}
 
-      {summary.overview.coverageGapCount > 0 && (
+      <EvtxCoverageBanner key={COVERAGE_NOTE_KEY} variant="rail" visible={visible} />
+
+      {coverageGaps !== null && summary.overview.coverageGapCount > 0 && (
         <Disclosure
           label={`Coverage gaps (${formatCount(summary.overview.coverageGapCount)})`}
           open={coverageOpen}
