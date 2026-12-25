@@ -44,13 +44,15 @@ import {
   type EvtxRailTabId,
   type EvtxViewId,
 } from "./evtx-layout-store";
-import { selectAnalysisLogEntries, selectVisibleRecords } from "./evtx-filter";
+import { filesWindowAnchor } from "./evtx-comparison";
+import { selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
 import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { chartWindowLabel } from "./evtx-chart-data";
 import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import { useEvtxChartComparison } from "./useEvtxChartComparison";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -199,7 +201,10 @@ interface EventLogAnalysisPump {
   publishedSessionId: string | null;
 }
 
-function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
+function hasSameRecordMembership(
+  left: readonly EvtxRecord[],
+  right: readonly EvtxRecord[],
+): boolean {
   return (
     left === right ||
     (left.length === right.length &&
@@ -207,7 +212,7 @@ function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): bo
   );
 }
 
-function useStableRecordMembership<T>(records: T[]): T[] {
+function useStableRecordMembership(records: EvtxRecord[]): EvtxRecord[] {
   const [stableRecords, setStableRecords] = useState(records);
   const stableMembership = hasSameRecordMembership(stableRecords, records);
 
@@ -252,8 +257,11 @@ export function EventLogWorkspace() {
   const quickFilter = useEvtxStore((s) => s.quickFilter);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  // Inspecting the current records does not move their time-window boundary.
-  const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
+  // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
+  const nowEpoch = useMemo(
+    () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
+    [sourceMode, records, timeWindow],
+  );
   const visibleRecords = useMemo(
     () =>
       isLoading
@@ -285,11 +293,6 @@ export function EventLogWorkspace() {
     ],
   );
   const analysisRecords = useStableRecordMembership(visibleRecords);
-  const filteredEntries = useMemo(
-    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
-    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
-  );
-  const analysisEntries = useStableRecordMembership(filteredEntries);
 
   // The global status bar shows the grid's own counts (spec 8.14), so the workspace publishes a
   // summary of `visibleRecords` above instead of the bar running a second pass. The summary is
@@ -493,7 +496,7 @@ export function EventLogWorkspace() {
 
     if (
       analysisRecords.length === 0 &&
-      analysisEntries.length === 0 &&
+      scopedLogEntries.length === 0 &&
       diagnosisCoverageGaps.length === 0
     ) {
       setTimelinePending(false);
@@ -506,7 +509,7 @@ export function EventLogWorkspace() {
       generation: useEvtxStore.getState().loadGeneration,
       readyAt: Date.now() + DIAGNOSIS_DEBOUNCE_MS,
       records: analysisRecords,
-      entries: analysisEntries,
+      entries: scopedLogEntries,
       coverageGaps: diagnosisCoverageGaps,
     };
 
@@ -581,7 +584,7 @@ export function EventLogWorkspace() {
   }, [
     analysisRecords,
     diagnosisCoverageGaps,
-    analysisEntries,
+    scopedLogEntries,
     isLoading,
     logStoreLoading,
   ]);
@@ -704,6 +707,7 @@ export function EventLogWorkspace() {
     return orderChannelNames(names.filter((name) => !textLogs.has(name)));
   }, [activeView, channels, records, archiveMembers]);
   const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
+  const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
   const chartsViewChains = useMemo(() => {
     if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
         analysisStatus === null || initialTimelinePage === null ||
@@ -741,6 +745,7 @@ export function EventLogWorkspace() {
       textLogCount={textLogSourceCount}
       loading={isLoading}
       windowLabel={chartWindowLabel(timeWindow)}
+      comparison={chartComparison}
       metrics={chartMetrics}
       visualTokens={visualTokens}
     />
