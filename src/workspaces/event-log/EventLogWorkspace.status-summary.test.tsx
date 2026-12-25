@@ -4,7 +4,7 @@
  * read, and cleared on unmount. It also names the analysis session on screen for the correlation
  * counts. The last tests render the real grid beside the real StatusBar.
  */
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -295,7 +295,8 @@ describe("EventLogWorkspace status summary", () => {
 
       act(() => useEvtxStore.setState({ loadedChannels: new Set(["Application"]) }));
       expect(visibleSummary()?.events).toMatchObject({ visible: 0, loaded: 0, channels: 1 });
-      expect(await screen.findByText(/No events to chart/)).toBeVisible();
+      const charts = within(screen.getByRole("tabpanel", { name: "Charts" }));
+      expect(await charts.findByText(/No events to chart/)).toBeVisible();
       expect(screen.queryByText(/Event counts are unknown/i)).toBeNull();
     });
 
@@ -367,7 +368,8 @@ describe("EventLogWorkspace status summary", () => {
       expect(await screen.findByTestId("kpi-value-events")).toHaveTextContent(/^2$/);
       expect(screen.getByTestId("kpi-value-errors")).toHaveTextContent(/^1$/);
       act(() => useEvtxStore.setState({ filterSearch: "no such message" }));
-      expect(await screen.findByText(/No events to chart/)).toBeVisible();
+      const charts = within(screen.getByRole("tabpanel", { name: "Charts" }));
+      expect(await charts.findByText(/No events to chart/)).toBeVisible();
     });
   });
 

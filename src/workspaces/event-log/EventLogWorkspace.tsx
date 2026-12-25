@@ -24,6 +24,7 @@ import { SourcePicker } from "./SourcePicker";
 import { ChannelPicker } from "./ChannelPicker";
 import { EvtxFilterBar } from "./EvtxFilterBar";
 import { EvtxFilterChips } from "./EvtxFilterChips";
+import { EvtxHistogram } from "./EvtxHistogram";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
@@ -74,9 +75,11 @@ import {
 
 // The chart library stays out of the initial bundle (spec 8.10).
 const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
-const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
+
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
+
+const NO_EVENTS: EvtxRecord[] = [];
 
 const NOT_IMPLEMENTED = "Not implemented in this phase";
 
@@ -306,8 +309,8 @@ export function EventLogWorkspace() {
   const logsScoped = analysisEntries.length > 0 && (sourceScoped || timeRange !== null);
   // Inspecting the current records does not move their time-window boundary.
   const nowEpoch = useMemo(() => Date.now(), [records, timeWindow]);
-  // One input for every pass over the records, so the chip row's count cannot read another set.
-  const visibleInput = useMemo<VisibleRecordsInput>(
+  // The histogram retains the record scope and all filters except the brush itself.
+  const contextInput = useMemo<VisibleRecordsInput>(
     () => ({
       records,
       selectedChannels,
@@ -319,7 +322,7 @@ export function EventLogWorkspace() {
       visibleColumns: columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange,
+      timeRange: null,
       scopeRecords: recordScope?.records ?? null,
     }),
     [
@@ -332,12 +335,19 @@ export function EventLogWorkspace() {
       columnOrder,
       timeZoneMode,
       timeWindow,
-      timeRange,
       recordScope,
       nowEpoch,
     ],
   );
-  const visibleRecords = useMemo(() => selectVisibleRecords(visibleInput), [visibleInput]);
+  const visibleInput = useMemo<VisibleRecordsInput>(
+    () => ({ ...contextInput, timeRange }),
+    [contextInput, timeRange],
+  );
+  const contextRecords = useMemo(() => selectVisibleRecords(contextInput), [contextInput]);
+  const visibleRecords = useMemo(
+    () => (timeRange === null ? contextRecords : selectVisibleRecords(visibleInput)),
+    [timeRange, contextRecords, visibleInput],
+  );
   // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
   const untimedHiddenCount = useMemo(
     () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
@@ -711,7 +721,7 @@ export function EventLogWorkspace() {
   ) : (
     <EvtxChartsView
       key={loadGeneration}
-      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
+      records={isLoading ? NO_EVENTS : visibleRecords}
       chains={chartsViewChains}
       hideRules={chartHideRules}
       channelOrder={chartChannelOrder}
@@ -805,6 +815,10 @@ export function EventLogWorkspace() {
         untimedHiddenCount={untimedHiddenCount}
         untimedLogCount={logStoreLoading ? 0 : untimedLogCount}
       />
+      {/* Spec 5.1 order: chip row, histogram, body. It charts the context, not the brushed set. */}
+      {(isLoading || readState !== "nothing") && (
+        <EvtxHistogram records={isLoading ? NO_EVENTS : contextRecords} loading={isLoading} />
+      )}
       <EvtxCoverageBanner />
 
       {timelineError && (
