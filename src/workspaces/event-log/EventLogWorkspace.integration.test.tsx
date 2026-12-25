@@ -36,10 +36,7 @@ vi.mock("./EvtxViewBar", () => ({ EvtxViewBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({ EvtxTimeline: () => null }));
 vi.mock("./EvtxInsightsRail", () => ({
-  EvtxInsightsRail: (props: unknown) => {
-    mocks.rail(props);
-    return null;
-  },
+  EvtxInsightsRail: (props: unknown) => mocks.rail(props) ?? null,
 }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 
@@ -137,6 +134,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     mocks.closeAnalysis.mockReset().mockResolvedValue(undefined);
     mocks.queryTimeline.mockReset();
     mocks.queryEdges.mockReset().mockRejectedValue(new Error("Edge page unavailable"));
+    mocks.rail.mockReset();
   });
 
   afterEach(() => {
@@ -355,6 +353,222 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     expect(mocks.buildAnalysis).toHaveBeenCalledWith(
       expect.objectContaining({ records: [RECORD] }),
     );
+  });
+
+  describe("the text logs the session is given", () => {
+    const logEntry = (n: number) => textLog(LOG_A, n);
+    const lastRailProps = () =>
+      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as { scopeLogCount?: number };
+
+    it("reports only the active file's analysis entries to the rail", async () => {
+      seed([RECORD]);
+      const active = [logEntry(1), logEntry(2)];
+      useLogStore.setState({
+        entries: [...active, textLog(LOG_B, 3)],
+        activeSource: { kind: "file", path: LOG_A },
+        sourceOpenMode: "single-file",
+      });
+      render(<EventLogWorkspace />);
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(active);
+      expect(lastRailProps().scopeLogCount).toBe(active.length);
+    });
+
+    it("tells it none when the session holds no text log", async () => {
+      seed([RECORD]);
+      render(<EventLogWorkspace />);
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(lastRailProps().scopeLogCount).toBe(0);
+    });
+
+    it("keeps merged logs, including untimed lines, through event-only criteria", async () => {
+      seed([RECORD, { ...RECORD, id: 2, eventRecordId: 102, channel: "Security" }]);
+      const entries = [logEntry(1), { ...textLog(LOG_B, 2), timestamp: null }];
+      useLogStore.setState({ entries, sourceOpenMode: "merged" });
+      useEvtxStore.setState({ filterEventIds: "42", filterSearch: "Example event" });
+      render(<EventLogWorkspace />);
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis.mock.calls[0][0]).toMatchObject({ records: [RECORD], entries });
+      expect(lastRailProps().scopeLogCount).toBe(2);
+    });
+
+    it("clips only the active file to [start, end) using real timestamps and restores it on clear", async () => {
+      seed([RECORD]);
+      const before = { ...logEntry(1), timestamp: -2 };
+      const start = { ...logEntry(2), timestamp: -1 };
+      const epoch = { ...logEntry(3), timestamp: 0 };
+      const end = { ...logEntry(4), timestamp: 2 };
+      const untimed = { ...logEntry(5), timestamp: null, mergeTimestamp: 0 };
+      const active = [before, start, epoch, end, untimed];
+      useLogStore.setState({
+        activeSource: { kind: "file", path: LOG_A },
+        sourceOpenMode: "single-file",
+        entries: [...active, { ...textLog(LOG_B, 6), timestamp: 0 }, { ...textLog(LOG_B, 7), timestamp: null }],
+      });
+      useEvtxStore.getState().setTimeRange({ startMs: -1, endMs: 2 });
+      render(<EventLogWorkspace />);
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis.mock.calls[0][0].records).toEqual([RECORD]);
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual([start, epoch]);
+      expect(lastRailProps().scopeLogCount).toBe(2);
+
+      act(() => { useEvtxStore.getState().setTimeRange(null); });
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+      expect(mocks.buildAnalysis.mock.calls[1][0].entries).toEqual(active);
+      expect(lastRailProps().scopeLogCount).toBe(active.length);
+    });
+
+    it("keeps the source query scoped when clearing the transient time range", async () => {
+      const { EvtxInsightsRail } = await vi.importActual<typeof import("./EvtxInsightsRail")>("./EvtxInsightsRail");
+      mocks.rail.mockImplementation((props) => <EvtxInsightsRail {...props} />);
+      mocks.buildAnalysis.mockImplementation(async ({ entries }: { entries: LogEntry[] }) => {
+        const result = analysisResult(`logs-${entries.length}`, 0);
+        return {
+          ...result,
+          status: { ...result.status, logItems: entries.length, totalItems: entries.length },
+          initialPage: { ...result.initialPage, logItems: entries.length, totalItems: entries.length },
+          diagnosis: {
+            findings: [], evidence: [], coverageGaps: [], correlations: [], events: [],
+            overview: {
+              outcome: "noFindings", headline: "No findings", findingCount: 0, actionableFindingCount: 0,
+              coverageGapCount: 0, evidenceCount: 0, correlationCount: 0, errorTokenEventCount: 0,
+            },
+          },
+        };
+      });
+      seed([RECORD]);
+      const retiredSource = { path: "C:/logs/AppIntent.log", identity: "old" };
+      const start = { ...logEntry(1), retiredSource, timestamp: 1000 };
+      const end = { ...logEntry(2), retiredSource, timestamp: 2000 };
+      const untimed = { ...logEntry(3), retiredSource, timestamp: null, mergeTimestamp: 1500 };
+      useLogStore.setState({
+        activeSource: { kind: "file", path: LOG_A },
+        sourceOpenMode: "single-file",
+        entries: [
+          start, end, untimed, logEntry(4), { ...logEntry(5), timestamp: null },
+          { ...textLog(LOG_B, 6), retiredSource, timestamp: 1500 },
+          { ...textLog(LOG_B, 7), retiredSource, timestamp: null },
+        ],
+      });
+      useEvtxStore.getState().setFilterSearch("source:AppIntent.log");
+      useEvtxStore.getState().setTimeRange({ startMs: 1000, endMs: 2000 });
+      const view = render(<EventLogWorkspace />);
+      const panel = () => view.getByLabelText("Operational diagnosis");
+      await waitFor(() => expect(panel()).toHaveTextContent("Scoped to 0 visible events, 1 open log entry"));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(expect.objectContaining({ records: [], entries: [start] }));
+      expect(view.getByText("1 open log entry without a timestamp is hidden by this range.")).toBeVisible();
+      expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
+
+      fireEvent.click(view.getByRole("button", { name: /^Remove Time: brushed/ }));
+      expect(useEvtxStore.getState().filterSearch).toBe("source:AppIntent.log");
+      expect(view.queryByText(/open log entr.*without a timestamp/)).toBeNull();
+      await waitFor(() => expect(panel()).toHaveTextContent("Scoped to 0 visible events, 3 open log entries"));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(expect.objectContaining({ records: [], entries: [start, end, untimed] }));
+      expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
+
+      const { setFilterSearch, setQuickFilter, quickFilter } = useEvtxStore.getState();
+      act(() => { setFilterSearch("id:777"); });
+      await waitFor(() => expect(panel()).toHaveTextContent("Scoped to 0 visible events, 5 open log entries"));
+      expect(panel()).toHaveTextContent("Text logs are not scoped.");
+      // All entries match, but the source restriction still applies to the diagnosis.
+      act(() => { setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "hide", query: "source:Other.log" }); });
+      await waitFor(() => expect(panel()).not.toHaveTextContent("Text logs are not scoped."));
+      expect(panel()).toHaveTextContent("Scoped to 0 visible events, 5 open log entries");
+      const builds = mocks.buildAnalysis.mock.calls.length;
+      act(() => { setQuickFilter({ ...quickFilter, mode: "fieldQuery", action: "show", query: "source:.log" }); });
+      act(() => { setQuickFilter({ ...quickFilter, mode: "fieldQuery", query: "source:" }); });
+      expect(useEvtxStore.getState().quickFilter.query).toBe("source:.log");
+      expect(panel()).not.toHaveTextContent("Text logs are not scoped.");
+      expect(mocks.buildAnalysis).toHaveBeenCalledTimes(builds);
+      act(() => { setQuickFilter(quickFilter); });
+      await waitFor(() => expect(panel()).toHaveTextContent("Text logs are not scoped."));
+    });
+
+    it("keeps the Time chip usable when a log-only source has no matching lines", async () => {
+      const entries = [logEntry(1), { ...logEntry(2), timestamp: null, mergeTimestamp: 5_000 }];
+      useLogStore.setState({ entries, sourceOpenMode: "merged" });
+      useEvtxStore.getState().setTimeRange({ startMs: 4_000, endMs: 6_000 });
+      const view = render(<EventLogWorkspace />);
+      const remove = view.getByRole("button", { name: /^Remove Time: brushed/ });
+      expect(remove).toBeEnabled();
+      expect(lastRailProps().scopeLogCount).toBe(0);
+      fireEvent.click(remove);
+      expect(useEvtxStore.getState().timeRange).toBeNull();
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(entries);
+      expect(lastRailProps().scopeLogCount).toBe(entries.length);
+    });
+  });
+
+  describe("with a transient time range or record scope", () => {
+    const timed = (n: number): EvtxRecord => ({
+      ...RECORD,
+      id: n,
+      eventRecordId: 100 + n,
+      timestampEpoch: n * 1_000,
+      message: `event ${n}`,
+    });
+    const scopeOf = (...records: EvtxRecord[]) => ({
+      kind: "finding" as const,
+      title: "A finding",
+      records: new Set(records),
+      counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+    });
+
+    it("builds the first session from only the events in the time range", async () => {
+      const events = [1, 2, 3, 4].map(timed);
+      seed(events);
+      useEvtxStore.getState().setTimeRange({ startMs: 2_000, endMs: 4_000 });
+      render(<EventLogWorkspace />);
+
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis).toHaveBeenCalledWith(
+        expect.objectContaining({ records: [events[1], events[2]] }),
+      );
+    });
+
+    it("builds the first session from only the scoped events", async () => {
+      const events = [1, 2, 3, 4].map(timed);
+      seed(events);
+      useEvtxStore.getState().setRecordScope(scopeOf(events[0], events[3]));
+      render(<EventLogWorkspace />);
+
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis).toHaveBeenCalledWith(
+        expect.objectContaining({ records: [events[0], events[3]] }),
+      );
+    });
+
+    it("rebuilds the session when a range or a scope is set or cleared afterwards", async () => {
+      const events = [1, 2, 3, 4].map(timed);
+      seed(events);
+      render(<EventLogWorkspace />);
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(expect.objectContaining({ records: events }));
+
+      act(() => {
+        useEvtxStore.getState().setTimeRange({ startMs: 1_000, endMs: 3_000 });
+      });
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
+        expect.objectContaining({ records: [events[0], events[1]] }),
+      );
+
+      act(() => {
+        useEvtxStore.getState().setRecordScope(scopeOf(events[1], events[3]));
+      });
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(3));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(
+        expect.objectContaining({ records: [events[1]] }),
+      );
+
+      act(() => {
+        useEvtxStore.getState().setTimeRange(null);
+        useEvtxStore.getState().setRecordScope(null);
+      });
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(4));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(expect.objectContaining({ records: events }));
+    });
   });
 
   it("coalesces a burst of record changes into one session build", async () => {

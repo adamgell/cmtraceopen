@@ -1,12 +1,18 @@
 /**
  * Pure derivations for the Insights rail (spec sections 8.13 and 11): no React, no stores.
  *
- * `summarizeRecords` counts levels and event IDs in one pass. Phase 5 plans a separate level count
- * in `evtx-filter.ts` for the filter row; when it lands, one of the two should call the other so
- * the rail and the filter row never disagree about a count.
+ * `summarizeRecords` takes its level counts from `countByLevel` in `evtx-filter.ts`, the count the
+ * filter row's toggles show, so the rail and the filter row cannot disagree about one.
  */
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import {
+  countByLevel,
+  countScopeReferences,
+  EVTX_LEVELS,
+  hasUsableTimestamp,
+  type EvtxRecordScopeCounts,
+} from "./evtx-filter";
 import type {
   DiagnosisEventEvidence,
   DiagnosisFinding,
@@ -17,15 +23,6 @@ import type {
 
 export const TOP_EVENT_ID_COUNT = 7;
 export const SAME_ID_BIN_COUNT = 24;
-
-/** Most severe first, the order of the level-mix bar and its legend. */
-export const LEVEL_ORDER: readonly EvtxLevel[] = [
-  "Critical",
-  "Error",
-  "Warning",
-  "Information",
-  "Verbose",
-];
 
 /** Counts as the app shows them elsewhere (the status bar uses the same locale formatting). */
 export function formatCount(value: number): string {
@@ -57,17 +54,17 @@ export function recordDetailsLabel(record: EvtxRecord): string {
 }
 
 export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary {
-  const levelCounts = new Map<EvtxLevel, number>();
   const idCounts = new Map<number, number>();
   let total = 0;
   for (const record of records) {
     if (!isWindowsEvent(record)) continue;
     total += 1;
-    levelCounts.set(record.level, (levelCounts.get(record.level) ?? 0) + 1);
     idCounts.set(record.eventId, (idCounts.get(record.eventId) ?? 0) + 1);
   }
-  const levelMix = LEVEL_ORDER.flatMap((level) => {
-    const count = levelCounts.get(level) ?? 0;
+  // Most severe first, the order of the level-mix bar and its legend.
+  const levelCounts = countByLevel(records);
+  const levelMix = EVTX_LEVELS.flatMap((level) => {
+    const count = levelCounts[level];
     return count > 0 ? [{ level, count }] : [];
   });
   const topEventIds = [...idCounts.entries()]
@@ -75,13 +72,6 @@ export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary 
     .sort((a, b) => b.count - a.count || a.eventId - b.eventId)
     .slice(0, TOP_EVENT_ID_COUNT);
   return { total, levelMix, topEventIds };
-}
-
-/** Epoch zero and earlier dates are valid event times. */
-export function hasUsableTimestamp(
-  record: EvtxRecord,
-): record is EvtxRecord & { timestampEpoch: number } {
-  return record.timestampEpoch !== null && Number.isFinite(record.timestampEpoch);
 }
 
 export interface SameIdSeries {
@@ -237,11 +227,7 @@ function matchesWithTokens(evidence: string, raw: string): boolean {
  * the same token rule. Evidence without the suffix is never matched against a long value as if it
  * were bounded.
  */
-export function redactedValueMatches(
-  evidenceValue: string,
-  recordValue: string,
-  foldAscii = false,
-): boolean {
+export function redactedValueMatches(evidenceValue: string, recordValue: string, foldAscii = false): boolean {
   const truncated = TRUNCATED_SUFFIX.exec(evidenceValue);
   if (!truncated) return matchesWithTokens(evidenceValue, recordValue);
   const bounded = boundUtf8WithDigest(recordValue, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
@@ -282,12 +268,17 @@ export function evidenceMatchesRecord(
   } else if (value.recordId === 0 || String(value.recordId) !== own) {
     return false;
   }
-  // Match the digest policy in projectRecordForAnalysis. Source paths preserve case.
+  // projectRecordForAnalysis folds ASCII for these three digests, but not for the source.
   if (!redactedValueMatches(value.provider, record.provider, true)) return false;
   if (value.channel && !redactedValueMatches(value.channel, record.channel, true)) return false;
   if (value.machine && !redactedValueMatches(value.machine, record.computer, true)) return false;
-  if (value.source && !redactedValueMatches(value.source, record.sourceLabel)) return false;
-  return true;
+  if (value.source === "Remote: [redacted]") {
+    // Mirror diagnosis.rs redacted_remote_source_label only for this source field.
+    if (!record.sourceLabel.startsWith("Remote: ")) return false;
+    const machine = record.sourceLabel.slice("Remote: ".length);
+    return machine.length > 0 && !/^\p{White_Space}|\p{White_Space}$|[\/\\\p{Cc}]/u.test(machine);
+  }
+  return !value.source || redactedValueMatches(value.source, record.sourceLabel);
 }
 
 /**
@@ -312,6 +303,148 @@ export function findingForRecord(
     }
   }
   return null;
+}
+
+/**
+ * The source of the coverage gap the engine adds when it bounded its response
+ * (`DIAGNOSIS_RESPONSE_PROJECTION_SOURCE`, analysis_session.rs line 41, placed at line 1244). It is
+ * the only signal that anything was omitted, and it is not per finding.
+ */
+export const DIAGNOSIS_PROJECTION_GAP_SOURCE = "diagnosis-response-projection";
+
+/** Whether the engine bounded this diagnosis response, so any finding may cite more than it sent. */
+export function summaryIsBounded(summary: DiagnosisSummary): boolean {
+  const isProjection = (gap: { source: string }) => gap.source === DIAGNOSIS_PROJECTION_GAP_SOURCE;
+  return (
+    summary.coverageGaps.some(isProjection) ||
+    summary.findings.some((finding) => finding.coverageGaps.some(isProjection))
+  );
+}
+
+/** Loaded records by the identity an evidence reference names: event ID and record identity. */
+export type EvidenceIndex = ReadonlyMap<string, readonly EvtxRecord[]>;
+
+const identityKey = (eventId: number, identity: string) => `${eventId}\u0000${identity}`;
+
+/**
+ * Indexes `records` once, so resolving a finding costs a lookup per reference and not a pass over
+ * every loaded record. A record the provider never numbered has no identity and is not indexed.
+ */
+export function buildEvidenceIndex(records: readonly EvtxRecord[]): EvidenceIndex {
+  const index = new Map<string, EvtxRecord[]>();
+  for (const record of records) {
+    const identity = recordIdentityText(record);
+    if (identity === null) continue;
+    const key = identityKey(record.eventId, identity);
+    const bucket = index.get(key);
+    if (bucket) bucket.push(record);
+    else index.set(key, [record]);
+  }
+  return index;
+}
+
+/** The identity an evidence reference names, in the engine's `stable_id` order, or null when it has none a record can match. */
+function evidenceIdentityText(value: DiagnosisEventEvidence): string | null {
+  if (hasRecordIdText(value.recordIdText)) return value.recordIdText;
+  if (value.fallbackIdentity) return null;
+  return value.recordId === 0 ? null : String(value.recordId);
+}
+
+export interface FindingScope {
+  /** The distinct loaded records the finding's event evidence names, in the order it names them. */
+  records: EvtxRecord[];
+  /**
+   * For each distinct cited reference with a usable identity, the loaded records it names (none,
+   * one, or several). `counts` is computed from this, and a scope keeps it so it can be pruned.
+   */
+  references: EvtxRecord[][];
+  /** Why the scope is not necessarily everything the finding cites. */
+  counts: EvtxRecordScopeCounts;
+}
+
+/**
+ * Two references are the same when everything the matcher reads from them is the same: citing one
+ * event twice is one reference, while the same record ID from two sources is two.
+ */
+function referenceKey(value: DiagnosisEventEvidence, identity: string | null): string {
+  return JSON.stringify([
+    value.eventId,
+    identity,
+    identity === null ? value.fallbackIdentity || null : null,
+    value.provider,
+    value.channel ?? null,
+    value.machine ?? null,
+    value.source ?? null,
+  ]);
+}
+
+/**
+ * The loaded records a finding's event evidence names, and what could not be resolved.
+ *
+ * Every reference is resolved with `evidenceMatchesRecord`, the one matcher (redaction tokens and
+ * digest-bounded values included). A reference that names more than one loaded record adds all of
+ * them and is counted as ambiguous: the UI does not guess which one the engine meant, and it does
+ * not drop any. References are counted once each however many times the finding cites them. Evidence
+ * that is not an event (text-log lines, Intune, SCCM) is not a grid record and is not counted.
+ * `engineBounded` is `summaryIsBounded` for the summary the finding came from.
+ */
+export function scopeForFinding(
+  finding: DiagnosisFinding,
+  index: EvidenceIndex,
+  engineBounded: boolean,
+): FindingScope {
+  const records = new Set<EvtxRecord>();
+  const references: EvtxRecord[][] = [];
+  const seen = new Set<string>();
+  let noUsableIdentity = 0;
+  for (const evidence of finding.evidence) {
+    if (evidence.kind !== "event") continue;
+    const identity = evidenceIdentityText(evidence.value);
+    const key = referenceKey(evidence.value, identity);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (identity === null) {
+      noUsableIdentity += 1;
+      continue;
+    }
+    const matches = (index.get(identityKey(evidence.value.eventId, identity)) ?? []).filter(
+      (record) => evidenceMatchesRecord(evidence.value, record),
+    );
+    references.push(matches);
+    for (const record of matches) records.add(record);
+  }
+  const bounded = engineBounded || finding.evidenceOmitted > 0;
+  return {
+    records: [...records],
+    references,
+    counts: countScopeReferences(references, noUsableIdentity, bounded),
+  };
+}
+
+/**
+ * One sentence for each way a record scope falls short of what it was made from, apart from each
+ * other and in a fixed order. Empty when it falls short in none.
+ */
+export function describeScopeCounts(counts: EvtxRecordScopeCounts): string[] {
+  const sentences: string[] = [];
+  const events = (n: number) => `${formatCount(n)} cited ${n === 1 ? "event" : "events"}`;
+  if (counts.notLoaded > 0) {
+    sentences.push(`${events(counts.notLoaded)} ${counts.notLoaded === 1 ? "is" : "are"} not loaded.`);
+  }
+  if (counts.noUsableIdentity > 0) {
+    sentences.push(
+      `${events(counts.noUsableIdentity)} cannot be matched to a loaded event: no usable record identity.`,
+    );
+  }
+  if (counts.ambiguous > 0) {
+    sentences.push(
+      `${formatCount(counts.ambiguous)} cited ${counts.ambiguous === 1 ? "reference matches" : "references match"} more than one loaded event. Every match is included.`,
+    );
+  }
+  if (counts.bounded) {
+    sentences.push("The diagnosis response is bounded, so this finding may cite more events than were sent.");
+  }
+  return sentences;
 }
 
 export interface CorrelationBreakdown {
