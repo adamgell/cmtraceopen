@@ -731,6 +731,19 @@ describe("the evidence and the sequence", () => {
     expect(screen.getByText("Ordered by recorded time. Order is not evidence of cause.")).toBeInTheDocument();
   });
 
+  it.each([
+    ["xy", "…"],
+    ["x", "x"],
+  ])("limits Sequence and marker previews to 140 code points with suffix %s", (suffix, ending) => {
+    const prefix = `${"a".repeat(138)}😀`;
+    const preview = prefix + ending;
+    show(pairData({ items: [eventItem(1, T0, "error", prefix + suffix), eventItem(2, T0 + 6_000)] }));
+    const marker = requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`));
+    expect.soft(marker.getAttribute("aria-label")).toContain(`, ${preview}, `);
+    const sequence = screen.getByRole("region", { name: "Sequence" });
+    expect(within(sequence).getByText(preview)).toBeInTheDocument();
+  });
+
   it("weights the highest-severity entry 600, with the level as a word and an icon", () => {
     show(pairData());
     const [first, second] = Array.from(document.querySelectorAll<HTMLElement>("[data-sequence-entry]")) as [HTMLElement, HTMLElement];
