@@ -40,7 +40,13 @@ function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
     return `${key}:occurrence:${occurrence}`;
   });
 }
-export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
+export function EvtxTimeline({
+  nowEpoch,
+  selectionRecords,
+}: {
+  nowEpoch?: number;
+  selectionRecords?: readonly EvtxRecord[];
+} = {}) {
   const [liveNowEpoch, setLiveNowEpoch] = useState(() => Date.now());
   useEffect(() => {
     if (nowEpoch !== undefined) return;
@@ -196,16 +202,15 @@ export function EvtxTimeline({ nowEpoch }: { nowEpoch?: number } = {}) {
   }, []);
 
 
-  // Checked against the visible records, not the rendered rows. Selection is shared by every view
-  // (spec 9): a record inside a collapsed group is still in the view's scope, and this table stays
-  // mounted, hidden, while another view is active, where a group it has collapsed must not undo a
-  // selection made there. Only a record the filters dropped, or one no longer loaded, is cleared.
+  // Selection follows the active view's records, including collapsed groups. Timeline keeps
+  // unbrushed events selectable while this grid stays mounted with its brushed rows.
+  const selectionScope = selectionRecords ?? filteredRecords;
   useEffect(() => {
     if (selectedRecordId === null) return;
-    if (!filteredRecords.some((record) => record.id === selectedRecordId)) {
+    if (!selectionScope.some((record) => record.id === selectedRecordId)) {
       setSelectedRecordId(null);
     }
-  }, [filteredRecords, selectedRecordId, setSelectedRecordId]);
+  }, [selectionScope, selectedRecordId, setSelectedRecordId]);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,

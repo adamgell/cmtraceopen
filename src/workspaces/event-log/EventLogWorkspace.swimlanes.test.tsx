@@ -1,6 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (command: string) => command === "resolve_error_codes_in_text" ? [] : undefined),
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
 }));
@@ -16,12 +19,6 @@ vi.mock("./event-analysis-session", () => ({
 vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
 vi.mock("./ChannelPicker", () => ({ ChannelPicker: () => null }));
 vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
-vi.mock("./EvtxTimeline", () => ({
-  EvtxTimeline: () => <div data-testid="records-table" />,
-}));
-vi.mock("./EvtxDetailPane", () => ({
-  EvtxDetailPane: () => <div role="region" aria-label="Event log details" />,
-}));
 vi.mock("./EventDiagnosisPanel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./EventDiagnosisPanel")>()),
   EventDiagnosisPanel: () => <section aria-label="Operational diagnosis" />,
@@ -175,12 +172,12 @@ describe("the Timeline view in the workspace", () => {
   it("is not kept alive: leaving the view unmounts the lanes, and the Table view is back as it was", async () => {
     seed(twelve());
     render(<EventLogWorkspace />);
-    const table = screen.getByTestId("records-table");
+    const table = screen.getByRole("grid", { name: /^Event log timeline/ });
     await showTimeline();
     expect(table).not.toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: "Table" }));
     expect(lanesRegion()).toBeNull();
-    expect(screen.getByTestId("records-table")).toBe(table);
+    expect(screen.getByRole("grid", { name: /^Event log timeline/ })).toBe(table);
     expect(table).toBeVisible();
   });
 
@@ -375,6 +372,37 @@ describe("the Timeline view in the workspace", () => {
     expect(storeRange()).toBeNull();
     expect(screen.getByRole("tab", { name: "Event 42" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("region", { name: "Event log details" })).toBeInTheDocument();
+  });
+
+  it.each(["Table", "level filter"])("shows Details for a dot outside the brush until excluded by %s", async (exclusion) => {
+    const records = twelve();
+    const range = { startMs: T0 - 90 * MINUTE, endMs: T0 };
+    seed(records);
+    render(<EventLogWorkspace />);
+    act(() => useEvtxStore.setState({ timeRange: range }));
+    const table = screen.getByRole("grid", { name: "Event log timeline - 4 records" });
+    await showTimeline();
+    expect(table).not.toBeVisible();
+
+    const lane = buildSwimlanes(records, "provider", "utc").lanes[1];
+    const target = lane.records[1];
+    expect(target.timestampEpoch).toBeLessThan(range.startMs);
+    const point = { clientX: LEFT + lane.fractions[1] * PLOT_W, clientY: LANE * 1.5, pointerId: 1 };
+    fireEvent.pointerDown(lanesSlider(), { ...point, button: 0, buttons: 1, isPrimary: true });
+    fireEvent.pointerUp(lanesSlider(), point);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+    expect(screen.getByRole("region", { name: "Event log details" })).toHaveTextContent(target.message);
+    expect(storeRange()).toEqual(range);
+
+    if (exclusion === "Table") {
+      fireEvent.click(screen.getByRole("tab", { name: "Table" }));
+      expect(table).toBeVisible();
+      expect(table).toHaveAttribute("aria-rowcount", "5");
+    } else {
+      act(() => useEvtxStore.setState({ filterLevels: new Set<EvtxLevel>(["Error"]) }));
+    }
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(storeRange()).toEqual(range);
   });
 
   it("keeps the selection when switching to the Table and back, the selected dot ringed again", async () => {

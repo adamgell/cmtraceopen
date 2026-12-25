@@ -736,7 +736,10 @@ export function EventLogWorkspace() {
         />
       </div>
       <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
-        <EvtxTimeline nowEpoch={nowEpoch} />
+        <EvtxTimeline
+          nowEpoch={nowEpoch}
+          selectionRecords={activeView === "timeline" ? contextRecords : undefined}
+        />
       </div>
     </>
   );
