@@ -315,7 +315,7 @@ function resolveLookupOrigin(
         const slot = candidate.inputOrdinal === undefined ? undefined : index.inputs?.[candidate.inputOrdinal];
         if (slot && index.has(slot)) unknownRecords?.add(slot);
       }
-      unknownLanes?.set(`${candidate.source}\u0000${candidate.channel}`, candidate);
+      unknownLanes?.set(JSON.stringify([candidate.source, candidate.channel, candidate.machine]), candidate);
       continue;
     }
     if (candidates.length === 1) return resolution;
@@ -541,7 +541,8 @@ export function linkCountsByRecord(
       for (const origin of unknownLanes.values()) {
         if (
           timelineTextMatches(origin.source, record.sourceLabel) &&
-          timelineTextMatches(origin.channel, record.channel, "channel")
+          timelineTextMatches(origin.channel, record.channel, "channel") &&
+          (origin.machine === null || provenanceAgrees(origin.machine, record.computer))
         ) {
           unknownRecords.add(record);
           break;

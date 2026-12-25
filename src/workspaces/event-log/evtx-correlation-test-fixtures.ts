@@ -14,6 +14,7 @@ import { UNAVAILABLE_CORRELATION, type EvtxCorrelationData } from "./useEvtxCorr
 import type { EvtxRecord } from "./types";
 import {
   assertUnifiedTimelineShape,
+  timelineOriginId,
   type TimelineCorrelationEdge,
   type TimelineItem,
   type TimelineSeverity,
@@ -177,7 +178,9 @@ export function makeCounts(options: DataOptions): NonNullable<EvtxCorrelationDat
 /** Shared data as the hook would store it: the real chain model over these items and edges. */
 export function makeData(options: DataOptions): EvtxCorrelationData {
   const hasItems = options.hasItems ?? true;
-  const items = hasItems ? options.items : [];
+  const allItems = hasItems ? options.items : [];
+  const origins = originLookup(allItems, []);
+  const items = allItems.filter(({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))));
   const model = buildCorrelationChains({
     items,
     timelineEdges: options.edges,
@@ -192,7 +195,7 @@ export function makeData(options: DataOptions): EvtxCorrelationData {
     model,
     hasItems,
     itemsById,
-    origins: originLookup(itemsById.values(), []),
+    origins: !hasItems || options.unplaced?.unplacedListComplete === false ? null : origins,
     edges: {
       loaded: options.edges.length,
       totalEdges: knownEdgeTotal(options.totalEdges ?? options.edges.length),
