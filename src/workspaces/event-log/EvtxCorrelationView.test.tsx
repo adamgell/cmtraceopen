@@ -1497,6 +1497,14 @@ describe("the live regions (spec 10)", () => {
   it("announces that the view is updating, not how far the scan has got", () => {
     show(pairData({ stage: "scanning", nextScan: running, updating: true }));
     expect(announcer().textContent).toBe("1 chain. Updating");
+    expect(status().closest('[aria-busy="true"]')).toBeNull();
+    expect(announcer().closest('[aria-busy="true"]')).toBeNull();
+    expect(screen.getByRole("listbox")).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("keeps the failure alert outside the busy region during an update", () => {
+    show(pairData({ stage: "scanning", nextScan: running, updating: true, error: "boom" }));
+    expect(screen.getByRole("alert").closest('[aria-busy="true"]')).toBeNull();
   });
 
   it("says an action's reply in the action region and nothing else of it", async () => {
@@ -1513,7 +1521,7 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     show(pairData({ builtFor: "old:1", updating: true, scope: { visibleCount: 2, loadedCount: 2, textLogCount: 0 }, nextScan: { state: "running", progress: { checkedIds: 500, totalIds: 2000, retainedItems: 10 }, stoppedBy: null, error: null } }));
     expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Updating correlation...");
     expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Looking up 500 of 2,000 timeline origins...");
-    expect(screen.getByTestId("correlation-view")).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("listbox")).toHaveAttribute("aria-busy", "true");
     expect(rows()).toHaveLength(1);
   });
 
