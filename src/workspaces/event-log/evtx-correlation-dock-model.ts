@@ -39,7 +39,6 @@ import {
   compareStrings,
   derivedTitle,
   messageHead,
-  strongestRowOf,
   type CorrelationChain,
 } from "./evtx-correlation-chains";
 import {
@@ -55,7 +54,6 @@ import {
   emptyWindowText,
   keyKindLabel,
   nearbyReason,
-  nearbyReasonOfLabel,
   outsideWindowNote,
   partialChainTitle,
   scopeDisclosure,
@@ -73,10 +71,13 @@ import {
   isUnmatchableEvent,
   itemsByOriginId,
   logOriginNamesRecord,
-  originsNaming,
+  originLookup,
   resolveOriginRecords,
 } from "./evtx-correlation-origin-index";
 import {
+  IN_ANOTHER_CHAIN_LABEL,
+  LINK_TO_EVENT_UNKNOWN_LABEL,
+  NOT_LINKED_LABEL,
   buildChainPlot,
   describeLanes,
   keyHeader,
@@ -254,10 +255,42 @@ function isLinking(strength: CorrelationChain["strength"]): boolean {
   return strength === "exact" || strength === "candidate";
 }
 
+/** The words for a context marker's label, which `buildChainPlot` decided. */
+function reasonOfLabel(label: string | null): NearbyReason {
+  if (label === NOT_LINKED_LABEL) return "notLinked";
+  if (label === IN_ANOTHER_CHAIN_LABEL) return "inAnotherChain";
+  if (label === LINK_TO_EVENT_UNKNOWN_LABEL) return "linkUnknownToEvent";
+  return "noLoadedLink";
+}
+
 export function dockSelectionLabel(record: EvtxRecord): string {
   if (isWindowsEvent(record)) return recordDetailsLabel(record);
   const line = engineTimelineRecordIdentity(record);
   return line === null ? "log entry" : `log line ${line}`;
+}
+
+/**
+ * The origin ids of the window's items that name `record`, found with the origin join's own
+ * matchers: an event record against an index of that one record, an archive text row (`originKind`
+ * "log") with the strict log matcher. Never a rebuilt stable id.
+ */
+function originsNaming(record: EvtxRecord, items: readonly TimelineItem[]): Set<string> {
+  const found = new Set<string>();
+  if (record.originKind === "log") {
+    for (const item of items) {
+      if (logOriginNamesRecord(item.origin, record)) found.add(timelineOriginId(item.origin));
+    }
+    return found;
+  }
+  const index = buildEvidenceIndex([record]);
+  for (const item of items) {
+    if (item.origin.kind !== "event") continue;
+    const resolution = resolveOriginRecords(item.origin, index);
+    if (resolution.kind === "matches" && resolution.records.includes(record)) {
+      found.add(timelineOriginId(item.origin));
+    }
+  }
+  return found;
 }
 
 /**
@@ -325,6 +358,8 @@ export interface WindowRead {
   items: TimelineItem[];
   /** The origin ids of the entries that name the record. */
   naming: ReadonlySet<string>;
+  /** IDs with distinct record joins. No single representative can stand for them. */
+  conflicts: ReadonlySet<string>;
   selected: DockSelected;
   /** The selected event's origin id, when found. */
   originId: string | null;
@@ -338,6 +373,12 @@ export interface WindowRead {
   usable: TimelineItem[];
   /** The scope is narrower than what is loaded, or is not known. Unpaired counts cannot speak for it. */
   scopeNarrowed: boolean;
+  /**
+   * "Not linked" is a claim that no event missing from the session could carry the link. The scope
+   * says events were left out of it; an unread source is records that never reached it; and a pair
+   * that an earlier session left behind is being replaced because events were added or reloaded.
+   */
+  narrowed: boolean;
   /** The session's own count of entries it could not place in time, from the paired counts only. */
   unplacedTotal: number | null;
 }
@@ -381,21 +422,33 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
     if (candidate?.timestampMs === center) byId.set(id, candidate);
     else naming.clear();
   }
+  const conflicts = new Set<string>();
+  let candidates = naming.size;
+  if (byId.size < window.items.length) {
+    for (const [id, origins] of originLookup(window.items, [])) {
+      if (!Array.isArray(origins)) continue;
+      conflicts.add(id);
+      if (naming.size === 1 && naming.has(id)) candidates = origins.length;
+    }
+  }
   const items = [...byId.values()];
   const selected: DockSelected = unmatchable
     ? { status: "unmatchable" }
-    : naming.size === 1
+    : candidates === 1
       ? { status: "found", originId: [...naming][0] as string }
-      : naming.size > 1
-        ? { status: "ambiguous", candidates: naming.size }
+      : candidates > 1
+        ? { status: "ambiguous", candidates }
         : window.complete
           ? { status: "notInTimeline" }
           : { status: "notRead" };
   const usable =
     selected.status === "unmatchable"
       ? []
-      : selected.status === "ambiguous"
-        ? items.filter((item) => !naming.has(timelineOriginId(item.origin)))
+      : selected.status === "ambiguous" || conflicts.size > 0
+        ? items.filter(({ origin }) => {
+            const id = timelineOriginId(origin);
+            return !conflicts.has(id) && (selected.status !== "ambiguous" || !naming.has(id));
+          })
         : items;
   const scopeNarrowed =
     pairedCounts === null ||
@@ -412,13 +465,15 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
     byId,
     items,
     naming,
+    conflicts,
     selected,
     originId: selected.status === "found" ? selected.originId : null,
     // An entry's link to the selected event can be said only when the event is identified.
     identified: selected.status === "found" || selected.status === "notInTimeline",
     usable,
     scopeNarrowed,
-    // A zero proves absence only when the preview and session status agree.
+    narrowed: scopeNarrowed || input.unreadSources || updating,
+    // A preview establishes a lower bound. Zero also requires agreement with the session status.
     unplacedTotal: pairedCounts === null ||
       pairedCounts.unplacedList.total === null ||
       pairedCounts.unplacedList.total < pairedCounts.unplacedList.items.length ||
@@ -443,15 +498,19 @@ export function buildDockModel(input: DockModelInput): DockModel {
     selected,
     originId,
     identified,
+    conflicts,
     usable: drawItems,
     scopeNarrowed,
+    narrowed,
     unplacedTotal,
   } = windowRead;
 
   // ---- its rows, from the uncapped index of the SAME session ----
-  const rowsByMember = pairedCounts === null ? null : pairedCounts.model.rowsByMember;
-  const rows = rowsByMember !== null && originId !== null ? (rowsByMember.get(originId) ?? []) : [];
-  const row = rowsByMember !== null && originId !== null ? strongestRowOf(rowsByMember, originId) : null;
+  const rows =
+    pairedCounts !== null && originId !== null
+      ? (pairedCounts.model.rowsByMember.get(originId) ?? [])
+      : [];
+  const row = rows[0] ?? null;
   const rowMembers =
     row === null
       ? []
@@ -471,8 +530,9 @@ export function buildDockModel(input: DockModelInput): DockModel {
     entriesInLane.set(key, (entriesInLane.get(key) ?? 0) + 1);
   }
   const selectedLane = originId === null ? null : laneKeyOf((byId.get(originId) as TimelineItem).origin);
+  const resolvedMembers = [...readMembers].filter((id) => !conflicts.has(id));
   const memberLanes = new Set(
-    [...readMembers].map((id) => laneKeyOf((byId.get(id) as TimelineItem).origin)),
+    resolvedMembers.map((id) => laneKeyOf((byId.get(id) as TimelineItem).origin)),
   );
   const priority = (key: string) => (key === selectedLane ? 0 : memberLanes.has(key) ? 1 : 2);
   const chosenLanes = new Set(
@@ -508,12 +568,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
     chain: part,
     itemsById: drawableById,
     edgeInputComplete: pairedCounts === null ? false : pairedCounts.model.edgeInputComplete,
-    // "Not linked" claims that no event missing from the session could carry the link. The scope says
-    // events were left out of it; an unread source is records that never reached it; and a pair an
-    // earlier session left behind is being replaced. Three inputs, each of which withdraws the claim.
-    scopeNarrowed,
-    unreadSources: input.unreadSources,
-    updating,
+    narrowed,
     gaps: pairedCounts === null ? UNKNOWN_CORRELATION_GAPS : pairedCounts.gaps,
     window: { startMs: window.startMs, endMs: window.endMs },
     nearby: drawnContext,
@@ -533,7 +588,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
     }
   }
   const reasonFor = (marker: PlotMarker): NearbyReason =>
-    annotations.get(marker.id) ?? nearbyReasonOfLabel(marker.linkLabel);
+    annotations.get(marker.id) ?? reasonOfLabel(marker.linkLabel);
 
   const nearby: DockNearbyEntry[] = [...plot.nearby]
     .sort(compareByDistance<PlotMarker>(window.centerMs, (marker) => marker.id))
@@ -548,7 +603,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
   // ---- the summary of the row ----
   const keys = row === null ? null : keyHeader(row.keys);
   const lanesByKey = new Map(allLaneInfos.map((lane) => [lane.key, lane]));
-  const memberItems = [...readMembers].sort(byTime);
+  const memberItems = resolvedMembers.sort(byTime);
   const steps: DockStep[] = memberItems.slice(0, DOCK_STEP_CAP).map((id) => {
     const item = byId.get(id) as TimelineItem;
     return {
@@ -565,9 +620,9 @@ export function buildDockModel(input: DockModelInput): DockModel {
       : {
           id: row.id,
           strength: row.strength,
-          // The title is the model's own (D19) only when every entry of the row was read.
+          // Only derive a title when every member has an unambiguous item in the window.
           title:
-            notShown === 0
+            memberItems.length === rowMembers.length
               ? (derivedTitle(rowMembers, byId) ??
                 partialChainTitle(row.memberCount, readMembers.size, window.complete))
               : partialChainTitle(row.memberCount, readMembers.size, window.complete),
@@ -634,6 +689,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
   }
   push(
     dockOmissionNotice({
+      conflictingMarkers: conflicts.size,
       omittedMarkers: plot.omittedMarkers,
       omittedNearby: context.length - drawnContext.length + plot.omittedNearby,
       omittedConnectors: plot.omittedConnectors,
@@ -647,17 +703,17 @@ export function buildDockModel(input: DockModelInput): DockModel {
     selectedLane === null ? true : laneKeyOf(item.origin) !== selectedLane,
   );
   const empty =
-    window.complete && !hasOtherSource
+    window.complete && conflicts.size === 0 && !hasOtherSource
       ? emptyWindowText({
           halfWidthMs: window.halfWidthMs,
-          scopeNarrowed,
+          narrowed: scopeNarrowed,
           unreadSources: input.unreadSources,
           updating,
           unplacedTotal,
         })
       : null;
 
-  const moreSteps = Math.max(0, readMembers.size - steps.length);
+  const moreSteps = memberItems.length - steps.length;
   const moreNearby = Math.max(0, allContextCount - nearby.length);
 
   const open: DockReady["open"] = updating
