@@ -1,4 +1,5 @@
 import {
+  lazy,
   useCallback,
   useMemo,
   useRef,
@@ -14,7 +15,6 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
@@ -44,8 +44,11 @@ import {
 } from "./evtx-layout-store";
 import { selectVisibleRecords } from "./evtx-filter";
 import { scopeLogEntries } from "./unified-timeline";
-import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
-import { CoverageClaimsProvider } from "./evtx-coverage-claims";
+import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
+import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { chartWindowLabel } from "./evtx-chart-data";
+import { orderChannelNames, textLogChannelNames } from "./evtx-channel-order";
+import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import {
   countTextLogSources,
   loadedChannelCountFor,
@@ -63,6 +66,10 @@ import {
   buildEventLogAnalysisSession,
   EventLogAnalysisCancelled,
 } from "./event-analysis-session";
+
+// The chart library stays out of the initial bundle (spec 8.10).
+const EvtxChartsView = lazy(() => import("./EvtxChartsView"));
+const EMPTY_CHART_RECORDS: EvtxRecord[] = [];
 
 const DIAGNOSIS_DEBOUNCE_MS = 75;
 
@@ -324,7 +331,7 @@ export function EventLogWorkspace() {
   const channels = useEvtxStore((s) => s.channels);
   const coverageGaps = useEvtxStore((s) => s.coverageGaps);
   const coverageDetails = useEvtxStore((s) => s.coverageDetails);
-  const archiveMemberCount = useEvtxStore((s) => s.archiveMembers.length);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
   const sourceManifest = useEvtxStore((s) => s.sourceManifest);
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const diagnosisCoverageGaps = useMemo(
@@ -339,11 +346,6 @@ export function EventLogWorkspace() {
   );
 
   const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
-  // The shared keys of the gaps `diagnosis` was built from (its snapshot's input), by the ordinal
-  // the engine echoes on each row, set and cleared with it, so the rail claims only gaps of that
-  // summary whose rows it lists, never a gap that arrived since.
-  const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
-    useState<readonly string[] | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysisStatus, setAnalysisStatus] =
     useState<EventLogAnalysisSessionStatus | null>(null);
@@ -415,7 +417,6 @@ export function EventLogWorkspace() {
     }
 
     setDiagnosis(null);
-    setDiagnosisCoverageInput(null);
     setDiagnosisError(null);
     setAnalysisStatus(null);
     setInitialTimelinePage(null);
@@ -491,9 +492,6 @@ export function EventLogWorkspace() {
           setAnalysisStatus(result.status);
           setInitialTimelinePage(result.initialPage);
           setDiagnosis(result.diagnosis);
-          setDiagnosisCoverageInput(
-            coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
-          );
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -508,7 +506,6 @@ export function EventLogWorkspace() {
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
           setDiagnosis(null);
-          setDiagnosisCoverageInput(null);
           setDiagnosisError(
             `Operational diagnosis could not be built: ${message}`,
           );
@@ -566,7 +563,7 @@ export function EventLogWorkspace() {
     (sourceMode !== null &&
       (records.length > 0 ||
         channels.length > 0 ||
-        archiveMemberCount > 0 ||
+        archiveMembers.length > 0 ||
         coverageGaps.length > 0 ||
         diagnosisCoverageGaps.length > 0));
 
@@ -602,26 +599,68 @@ export function EventLogWorkspace() {
     </>
   );
 
+  const visualTokens = useEvtxVisualTokens();
+  const logListFontSize = useUiStore((s) => s.logListFontSize);
+  const chartMetrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
+  const chartChannelOrder = useMemo(() => {
+    if (activeView !== "charts") return [];
+    const names = channels.map((channel) => channel.name);
+    const textLogs = textLogChannelNames(records, { channels: names, archiveMembers });
+    return orderChannelNames(names.filter((name) => !textLogs.has(name)));
+  }, [activeView, channels, records, archiveMembers]);
+  const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
+  const chartsViewChains = useMemo(() => {
+    if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
+        analysisStatus === null || initialTimelinePage === null ||
+        initialTimelinePage.sessionId !== analysisStatus.sessionId ||
+        initialTimelinePage.revision !== analysisStatus.revision) return null;
+    return buildCorrelationChains({
+      items: initialTimelinePage.items,
+      timelineEdges: initialTimelinePage.edgesPreview,
+      totalTimelineEdges: initialTimelinePage.totalEdges,
+      findings: [],
+    });
+  }, [activeView, isLoading, logStoreLoading, timelinePending, timelineError, analysisStatus, initialTimelinePage]);
+  const renderChartsView = () => readState !== "events" ? (
+    <div
+      role="status"
+      style={{ padding: 24, fontSize: chartMetrics.fontSize, color: tokens.colorNeutralForeground3 }}
+    >
+      {isLoading
+        ? "Loading events..."
+        : readState === "textLogsOnly"
+          ? "No Windows events were read. Only text logs were loaded."
+          : sourceMode === "live" && records.length > 0
+            ? "Event counts are unknown. The read was incomplete. View partial results in Table."
+            : "Event counts are unknown. No Windows event data is available."}
+    </div>
+  ) : (
+    <EvtxChartsView
+      key={loadGeneration}
+      records={isLoading ? EMPTY_CHART_RECORDS : visibleRecords}
+      chains={chartsViewChains}
+      hideRules={chartHideRules}
+      channelOrder={chartChannelOrder}
+      timeZoneMode={timeZoneMode}
+      loadedChannelCount={loadedChannelCount}
+      textLogCount={textLogSourceCount}
+      loading={isLoading}
+      windowLabel={chartWindowLabel(timeWindow)}
+      metrics={chartMetrics}
+      visualTokens={visualTokens}
+    />
+  );
+
   const views: Record<EvtxViewId, EvtxViewEntry> = {
     table: { keepAlive: true, render: renderTableView },
     grouped: { keepAlive: false, render: () => <ViewPlaceholder view="grouped" /> },
     timeline: { keepAlive: false, render: () => <ViewPlaceholder view="timeline" /> },
-    charts: { keepAlive: false, render: () => <ViewPlaceholder view="charts" /> },
+    charts: { keepAlive: false, render: renderChartsView },
     correlation: { keepAlive: false, render: () => <ViewPlaceholder view="correlation" /> },
   };
 
-  // The one polite live region for newly reported gaps, whichever surface shows them. It is the
-  // first child of every branch below, so it stays mounted through the picker and the spinner and
-  // is already in place when a load's first gaps arrive.
-  const announcer = <EvtxCoverageBanner variant="announcer" />;
-
   if (!hasData && !isLoading) {
-    return (
-      <>
-        {announcer}
-        <SourcePicker />
-      </>
-    );
+    return <SourcePicker />;
   }
 
   const loadErrorAlert = (loadError || clearError) && (
@@ -639,33 +678,30 @@ export function EventLogWorkspace() {
 
   if (isLoading && records.length === 0 && !firstLoadDone) {
     return (
-      <>
-        {announcer}
-        <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-          {loadErrorAlert}
-          <div
-            style={{
-              flex: 1,
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: tokens.spacingVerticalS,
-            }}
-          >
-            <Spinner label="Loading event logs..." />
-            {sourceMode === "live" && channels.length > 0 && (
-              <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
-                Stop load
-              </Button>
-            )}
-          </div>
+      <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
+        {loadErrorAlert}
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: tokens.spacingVerticalS,
+          }}
+        >
+          <Spinner label="Loading event logs..." />
+          {sourceMode === "live" && channels.length > 0 && (
+            <Button size="small" appearance="primary" onClick={() => void cancelActiveLoad()}>
+              Stop load
+            </Button>
+          )}
         </div>
-      </>
+      </div>
     );
   }
 
-  const workspace = (
+  return (
     <div
       style={{
         flex: 1,
@@ -690,8 +726,6 @@ export function EventLogWorkspace() {
       <EvtxViewBar nowEpoch={nowEpoch} />
       <EvtxFilterBar nowEpoch={nowEpoch} />
       <EvtxFilterChips visibleCount={visibleRecords.length} loadedCount={records.length} />
-      {/* The gaps no other surface shows (evtx-coverage-claims.tsx): the rail claims what its
-          coverage note and its coverage disclosure render, while they are on screen. */}
       <EvtxCoverageBanner />
 
       {timelineError && (
@@ -826,18 +860,10 @@ export function EventLogWorkspace() {
               scopeLogCount={scopedLogEntries.length}
               pending={timelinePending}
               error={diagnosisError}
-              summaryCoverageInput={diagnosisCoverageInput}
             />
           </div>
         </aside>
       </div>
     </div>
-  );
-
-  return (
-    <>
-      {announcer}
-      <CoverageClaimsProvider>{workspace}</CoverageClaimsProvider>
-    </>
   );
 }

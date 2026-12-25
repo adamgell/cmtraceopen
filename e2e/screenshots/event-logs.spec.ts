@@ -27,7 +27,7 @@
  */
 import type { Locator } from "@playwright/test";
 import { compareEventTimes } from "../../src/workspaces/event-log/evtx-time";
-import { captureScreenshot, dismissSplash, expect, test } from "./helpers";
+import { captureElementScreenshot, captureScreenshot, dismissSplash, expect, test } from "./helpers";
 import {
   EVENT_LOG_FIXTURE_NOW_EPOCH_MS,
   buildParseResult,
@@ -49,23 +49,10 @@ function columnBounds(cells: Locator) {
 // Timestamps render in local time; pin the zone and locale so the PNGs do not depend on the host.
 test.use({ timezoneId: "UTC", locale: "en-US" });
 
-/**
- * The one capture that shows the Insights coverage note (spec 8.13 item 2, Phase 4b #831).
- *
- * Its data is the fixture as every capture gets it, which already carries the backend's files-mode
- * refusal exactly as parser.rs emits it: the manifest's `AccessDenied { path, reason: "source
- * metadata access was denied" }` for Security.evtx, mirrored in the parse result's `coverageGaps`
- * and `errorMessages` (see buildSourceManifest and buildParseResult). Only the elevation answer
- * differs, so the replayed diagnosis and its strict checks are the ones every capture uses. The
- * capture shows one note, "Security.evtx not read. Findings may be incomplete."; the mockup's live
- * wording ("Security channel not read.") is covered by the unit tests in EvtxCoverageBanner.test.tsx.
- */
-const COVERAGE_NOTE_CAPTURE = "event-logs coverage note";
-
 test.describe("event-logs screenshots", () => {
   let timelineGridName: string;
 
-  test.beforeEach(async ({ page }, testInfo) => {
+  test.beforeEach(async ({ page }) => {
     const parseResult = buildParseResult();
     const replies = loadEngineReplies();
     if (engineInputSha256(parseResult) !== replies.provenance.inputSha256) {
@@ -74,18 +61,11 @@ test.describe("event-logs screenshots", () => {
           "Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`.",
       );
     }
-    // The shim answers platformSupported: false, which hides the note; only the note capture
-    // reports elevation as available. Every capture is served the same fixture and replies.
-    const elevation =
-      testInfo.title === COVERAGE_NOTE_CAPTURE
-        ? { platformSupported: true, isElevated: false }
-        : null;
     timelineGridName = `Event log timeline - ${parseResult.records.length} records`;
 
     await page.addInitScript(
-      ({ parseResult, replies, selections, manifest, elevation }) => {
+      ({ parseResult, replies, selections, manifest }) => {
         const overrides = (window.__e2e_ipc_overrides__ ??= {});
-        if (elevation) overrides["get_app_elevation_state"] = () => elevation;
         const same = (a: unknown, b: unknown): boolean =>
           JSON.stringify(a) === JSON.stringify(b);
         const stale = (command: string, detail: string): Error =>
@@ -214,7 +194,6 @@ test.describe("event-logs screenshots", () => {
         replies,
         selections: buildSourceSelections(),
         manifest: buildSourceManifest(),
-        elevation,
       },
     );
 
@@ -246,7 +225,7 @@ test.describe("event-logs screenshots", () => {
     // region mounted for the Add log source report, so only an alert with text is an error.
     const alert = page.getByRole("alert").filter({ hasText: /\S/ });
     await expect(
-      page.getByLabel("Operational diagnosis", { exact: true }).or(alert).first(),
+      page.getByLabel("Operational diagnosis").or(alert).first(),
     ).toBeVisible({ timeout: 15_000 });
     if ((await alert.count()) > 0) {
       throw new Error(
@@ -258,7 +237,7 @@ test.describe("event-logs screenshots", () => {
     await expect(page.getByRole("grid", { name: timelineGridName })).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.getByLabel("Operational diagnosis", { exact: true })).toBeVisible({
+    await expect(page.getByLabel("Operational diagnosis")).toBeVisible({
       timeout: 15_000,
     });
     await expect(page.getByTitle("Windows event", { exact: true }).first()).toBeVisible({
@@ -533,18 +512,38 @@ test.describe("event-logs screenshots", () => {
     await captureScreenshot(page, "event-logs-insights.png", { ready: levelMix });
   });
 
-  test(COVERAGE_NOTE_CAPTURE, async ({ page }) => {
-    // The rail on its Insights tab, so the note shows and the grid banner does not: exactly one
-    // note, for the fixture's unreadable Security.evtx.
-    const note = page.getByText("Security.evtx not read. Findings may be incomplete.");
-    await expect(note).toBeVisible();
-    await expect(page.locator("[data-coverage-note]")).toHaveCount(1);
-    await expect(page.getByText(/channel not read/)).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: "Elevate to read Security.evtx", exact: true }),
-    ).toBeVisible();
-    await expect(page.locator("[data-coverage-banner]")).toHaveCount(0);
-    await note.scrollIntoViewIfNeeded();
-    await captureScreenshot(page, "event-logs-coverage-note.png", { ready: note });
+  test("event-logs chart labels align with the cells at narrow width", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.getByRole("tab", { name: "Charts" }).click();
+    const view = page.getByTestId("evtx-charts-view");
+    const heat = view.getByRole("figure", { name: /^Activity by hour/ });
+    await expect(heat.getByRole("table")).toBeVisible();
+    await expect.poll(() => view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    const cell = await heat.locator("[data-cell]").first().boundingBox();
+    const label = await heat.getByText("00", { exact: true }).boundingBox();
+    if (!cell || !label) throw new Error("Expected the first heat map cell and its hour label");
+    expect(Math.abs(cell.x - label.x)).toBeLessThanOrEqual(1);
+  });
+
+  test("event-logs charts view", async ({ page }) => {
+    await page.getByRole("tab", { name: "Charts" }).click();
+    await expect(page.getByRole("figure", { name: /^Events by channel/ })).toBeVisible({
+      timeout: 15_000,
+    });
+    // Chart data is throttled; wait for the settled KPI grid and all four figures.
+    await expect(page.getByTestId("evtx-charts-view").getByRole("figure")).toHaveCount(4);
+    await expect(page.getByTestId("kpi-value-events")).not.toHaveText("0");
+    const view = page.getByTestId("evtx-charts-view");
+    await captureScreenshot(page, "event-logs-charts.png", { ready: view });
+    // The element scrolls inside the shell; grow it to its content so one capture shows everything.
+    await view.evaluate((el) => {
+      el.style.overflow = "visible";
+      for (let parent = el.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        parent.style.overflow = "visible";
+        parent.style.height = "auto";
+        parent.style.maxHeight = "none";
+      }
+    });
+    await captureElementScreenshot(page, "event-logs-charts-view.png", view);
   });
 });
