@@ -419,7 +419,7 @@ describe("whyHeading and whyStatement", () => {
   it("says an ambiguous group establishes no single link", () => {
     const statement = whyStatement(chainFor("group3", [...items, eventItem(3, T0 + 7_000)]));
     expect(statement).toBe(
-      "3 entries share ActivityId x, so no single link between two of them is established.",
+      "The ambiguous group of 3 entries includes ActivityId x. No single link between two of them is established.",
     );
   });
 

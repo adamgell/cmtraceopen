@@ -911,7 +911,7 @@ describe("EvtxInsightsRail filter actions", () => {
       expect(quick()).toEqual(original);
       expect(top).toHaveAttribute("aria-busy", "true");
       expect(screen.getByRole("region", { name: "Level mix" })).toHaveAttribute("aria-busy", "true");
-      expect(within(top).queryByRole("button")).toBeNull();
+      expect(row("Event ID 1000, 3 events")).toHaveAttribute("aria-disabled", "true");
       rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={next} />);
       expect(screen.queryByRole("button", { name: "Event ID 1000, 3 events" })).toBeNull();
       const fresh = await screen.findByRole("button", { name: "Event ID 42, 1 event" });
@@ -926,6 +926,14 @@ describe("EvtxInsightsRail filter actions", () => {
       expect(quick()).toMatchObject({ mode: "eventIds", query: "1000" });
     });
 
+    it("preserves the focused ID when the first diagnosis arrives", () => {
+      const { rerender } = render(<EvtxInsightsRail summary={null} records={loaded} pending />);
+      const button = row("Event ID 1000, 3 events");
+      button.focus();
+      rerender(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
+      expect(button).toHaveFocus();
+    });
+
     it("disables old IDs while the first diagnosis is still receiving batches", () => {
       vi.useFakeTimers();
       try {
@@ -935,13 +943,44 @@ describe("EvtxInsightsRail filter actions", () => {
         const top = screen.getByRole("region", { name: "Top event IDs" });
         fireEvent.click(within(top).getByText("1000"));
         expect(quick()).toEqual(original);
-        expect(within(top).queryByRole("button")).toBeNull();
+        expect(row("Event ID 1000, 3 events")).toHaveAttribute("aria-disabled", "true");
         act(() => void vi.advanceTimersByTime(75));
         fireEvent.click(row("Event ID 42, 1 event"));
         expect(quick()).toMatchObject({ mode: "eventIds", query: "42" });
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it.each([
+      { id: 1000, name: "Event ID 1000, 3 events" },
+      { id: 2000, name: "Event ID 2000, 1 event" },
+    ])("keeps keyboard focus while applying and clearing ID $id", ({ id, name }) => {
+      const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
+      const button = row(name);
+      button.focus();
+      fireEvent.click(button);
+      const filtered = loaded.filter((record) => record.eventId === id);
+      rerender(<EvtxInsightsRail summary={null} records={filtered} pending />);
+      expect(button).toHaveFocus();
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(button);
+      expect(quick().query).toBe(String(id));
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={filtered} />);
+      expect(button).toHaveFocus();
+      expect(button).not.toHaveAttribute("aria-disabled");
+      fireEvent.click(button);
+      expect(quick().query).toBe("");
+      rerender(<EvtxInsightsRail summary={null} records={loaded} pending />);
+      expect(button).toHaveFocus();
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(button);
+      expect(quick().query).toBe("");
+      rerender(<EvtxInsightsRail summary={{ ...SUMMARY }} records={loaded} />);
+      expect(row(name)).toBe(button);
+      expect(button).toHaveFocus();
+      expect(button).toHaveAttribute("aria-pressed", "false");
+      expect(button).not.toHaveAttribute("aria-disabled");
     });
 
     it("applies the ID as an Event IDs quick filter that shows matches, without a query", async () => {

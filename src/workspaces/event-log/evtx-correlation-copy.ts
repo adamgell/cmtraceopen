@@ -250,11 +250,13 @@ export function whyStatement(
         ? `One ${keyKindLabel(only.kind)} value matches across ${entries} on one machine.`
         : `${count(chain.keys.length)} identifier values link these ${entries}; each connector is backed by the rows below.`;
     case "candidate":
-      return `A secondary identifier matches across ${entries}. This is a candidate link, not a confirmed one.`;
+      return chain.memberCount === 2
+        ? "A secondary identifier matches across 2 entries. This is a candidate link, not a confirmed one."
+        : `At least one pair in this chain of ${entries} has a candidate link. The chain remains unconfirmed.`;
     case "ambiguous":
       return only !== undefined
-        ? `${capitalize(entries)} share ${keyKindLabel(only.kind)} ${only.value}, so no single link between two of them is established.`
-        : `${capitalize(entries)} share more than one identifier value, so no single link between two of them is established.`;
+        ? `The ambiguous group of ${entries} includes ${keyKindLabel(only.kind)} ${only.value}. No single link between two of them is established.`
+        : `Different identifiers group these ${entries}. No single link between two of them is established.`;
     case "coverageBlocked": {
       const reasons = chain.coverageGaps.map((gap) => gap.reason);
       const shown = reasons.slice(0, GAP_REASONS_SHOWN).join("; ");
@@ -262,10 +264,6 @@ export function whyStatement(
       return `A coverage gap stops a link between these ${entries}${shown === "" ? "." : `: ${shown}${rest > 0 ? `; and ${count(rest)} more` : ""}.`}`;
     }
   }
-}
-
-function capitalize(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 // ---- copy as text -------------------------------------------------------------------------------

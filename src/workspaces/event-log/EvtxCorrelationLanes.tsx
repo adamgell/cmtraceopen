@@ -28,7 +28,7 @@
  *
  * Colors come from the visual tokens and the theme; text sizes from the log list font size.
  */
-import { Fragment, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-components";
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
 import { useRailTextColors } from "./evtx-rail-text";
@@ -311,6 +311,20 @@ export function EvtxCorrelationLanes({
     [plot.lanes],
   );
 
+  const axisRef = useRef<HTMLDivElement>(null);
+  const [axisWidth, setAxisWidth] = useState(0);
+  const hasWindow = plot.window !== null;
+  useLayoutEffect(() => {
+    const axis = axisRef.current;
+    if (!axis) return;
+    const measure = () => setAxisWidth(axis.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(axis);
+    return () => observer.disconnect();
+  }, [hasWindow]);
+
   if (plot.window === null) {
     return (
       <figure
@@ -365,7 +379,17 @@ export function EvtxCorrelationLanes({
   const trackHeight = Math.max(1, plot.lanes.length) * laneHeight;
   // With seconds always: a lane window can be as narrow as 10 s. The day (and year) join the label
   // when the window crosses midnight or is not in this year, so one clock never names two days.
-  const axisLabels = tickLabels(plot.ticks, timeZoneMode, { withSeconds: true });
+  const labels = tickLabels(plot.ticks, timeZoneMode, { withSeconds: true });
+  const last = labels.length - 1;
+  const labelWidth = Math.max(0, ...labels.map((label) => label.length)) * sizes.tick * 0.625;
+  // EvtxCorrelationTicks caps each label at 64% of an interval. Allow an 8 px gap too.
+  const spacing = Math.max(labelWidth / 0.64, 1.5 * labelWidth + 8);
+  const axisLabels = labels.filter((_, index) => {
+    if (axisWidth === 0 || index === 0) return true;
+    if (index === last) return axisWidth >= 2 * labelWidth + 8;
+    if (index === last / 2) return axisWidth >= 2 * spacing;
+    return axisWidth >= last * spacing;
+  });
 
   return (
     <figure
@@ -516,7 +540,7 @@ export function EvtxCorrelationLanes({
               );
             })}
           </div>
-          <div data-axis="" style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}>
+          <div ref={axisRef} data-axis="" style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}>
             <EvtxCorrelationTicks labels={axisLabels} size={sizes.tick} color={cardSecondary} />
           </div>
         </div>
