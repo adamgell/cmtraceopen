@@ -29,6 +29,7 @@ import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { EvtxViewBar } from "./EvtxViewBar";
+import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
 import { groupedLinkedRecordIds } from "./evtx-group-links";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
@@ -842,6 +843,7 @@ export function EventLogWorkspace() {
         </div>
       )}
       {isLoading && <ProgressBar style={{ width: "100%", flexShrink: 0 }} />}
+      <EvtxViewStrip />
       <EvtxViewBar nowEpoch={nowEpoch} />
       <EvtxFilterBar nowEpoch={nowEpoch} />
       <EvtxFilterChips
