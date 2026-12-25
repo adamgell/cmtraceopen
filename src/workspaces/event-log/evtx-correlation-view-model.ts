@@ -307,17 +307,21 @@ export function describeLanes(origins: Iterable<TimelineOrigin>): LaneInfo[] {
   return [...eventLanes, ...logLanes];
 }
 
+function eventIdLabel(origin: Extract<TimelineOrigin, { kind: "event" }>): string {
+  return origin.eventIdMissing ? "(no event ID)" : String(origin.eventId);
+}
+
 /** The Entry text: "{eventId} · {channel}" for an event, "{file} · line {n}" for a log line. */
 export function entryLabel(item: TimelineItem, lane: LaneInfo | undefined): string {
   const origin = item.origin;
   return origin.kind === "event"
-    ? `${origin.eventId} · ${origin.channel}`
+    ? `${eventIdLabel(origin)} · ${origin.channel}`
     : `${lane?.label ?? sourceName(origin.file)} · line ${origin.line}`;
 }
 
 /** The short name a pinned label uses: the event ID, or the log file and line. */
 export function shortEntryId(item: TimelineItem, lane: LaneInfo | undefined): string {
-  return item.origin.kind === "event" ? String(item.origin.eventId) : entryLabel(item, lane);
+  return item.origin.kind === "event" ? eventIdLabel(item.origin) : entryLabel(item, lane);
 }
 
 // ---- evidence -----------------------------------------------------------------------------------
