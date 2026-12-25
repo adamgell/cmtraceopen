@@ -486,20 +486,22 @@ export function EventLogWorkspace() {
     status: EventLogAnalysisSessionStatus;
     ids: ReadonlySet<number>;
   }>();
+  const linkRecords = groupedAnalysis?.snapshot.records;
+  const linkStatus = groupedAnalysis?.status;
+  const linkPage = groupedAnalysis?.page;
   useEffect(() => {
-    if (!groupedAnalysis || links?.status === groupedAnalysis.status) return;
-    const { snapshot, status, page } = groupedAnalysis;
+    if (!linkRecords || !linkStatus || !linkPage || links?.status === linkStatus) return;
     let cancelled = false;
-    void groupedLinkedRecordIds(snapshot.records, status, page, () => cancelled)
+    void groupedLinkedRecordIds(linkRecords, linkStatus, linkPage, () => cancelled)
       .then((ids) => {
-        if (!cancelled && ids) setLinks({ status, ids });
+        if (!cancelled && ids) setLinks({ status: linkStatus, ids });
       })
       .catch(() => {
         // A failed continuation leaves the link index unknown. Never publish a prefix.
       });
     return () => { cancelled = true; };
-  }, [groupedAnalysis, links?.status]);
-  const linkedRecordIds = links?.status === groupedAnalysis?.status ? links?.ids : undefined;
+  }, [linkRecords, linkStatus, linkPage, links?.status]);
+  const linkedRecordIds = links?.status === linkStatus ? links?.ids : undefined;
   const panels = useEvtxLayoutStore((s) => s.panels);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
@@ -849,7 +851,7 @@ export function EventLogWorkspace() {
       render: () => (
         <EvtxGroupedView
           key={sourceKey}
-          records={visibleRecords}
+          records={analysisRecords}
           nowEpoch={nowEpoch}
           linkedRecordIds={linkedRecordIds}
           onNavigationChange={setGroupedRecords}
