@@ -15,7 +15,7 @@ export default defineConfig({
   use: {
     baseURL: "http://localhost:1420",
     trace: "on-first-retry",
-    screenshot: "only-on-failure",
+    screenshot: process.env.CI ? "off" : "only-on-failure",
     video: "retain-on-failure",
   },
 
