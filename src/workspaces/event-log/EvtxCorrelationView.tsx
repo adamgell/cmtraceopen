@@ -36,11 +36,13 @@ import {
   chainRowName,
   correlationFailureText,
   correlationNotices,
+  coverageGapNotice,
   keyKindLabel,
   noChainsFoundText,
   plotOmissionNotice,
   scopeDisclosure,
   timelineReadingText,
+  uncorrelatedOriginsNotice,
   unresolvedNotice,
   whyHeading,
   whyStatement,
@@ -567,6 +569,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       model.edgeInputComplete ? null : "Correlation edges are partial",
       lossSentence,
       data.updating ? "Updating" : null,
+      model.chains.length === 0 ? coverageGapNotice(gaps) ?? uncorrelatedOriginsNotice(gaps) : null,
     ]
       .filter((part): part is string => part !== null)
       .join(". ");

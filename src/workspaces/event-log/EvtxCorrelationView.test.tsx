@@ -454,6 +454,21 @@ describe("the chain list (spec 8.11)", () => {
     });
   });
 
+  it.each([
+    ["per-origin gaps", classifyCoverageGaps([{ source: rid(1) }, { source: rid(2) }], 2), /2 events could not be fully correlated/i],
+    ["a global limit", classifyCoverageGaps([{ source: "correlation", reason: "edge budget" }], 1), /the engine limited correlation/i],
+    ["an incomplete gap list", classifyCoverageGaps([], 40), /more coverage gaps may exist/i],
+  ] as const)("announces the unknown count and visible warning for an empty result with %s", (_reason, gaps, warning) => {
+    show(makeData({ items: [eventItem(1, T0), eventItem(2, T0)], edges: [], totalEdges: 0, gaps }));
+    const notice = within(screen.getByTestId("correlation-notices")).getByText(warning);
+    expect(announcer().textContent).toBe(`The chain count is not known. ${notice.textContent}`);
+  });
+
+  it("announces only zero chains when all edges were loaded and coverage has no gaps", () => {
+    show(makeData({ items: [], edges: [], totalEdges: 0 }));
+    expect(announcer().textContent).toBe("0 chains");
+  });
+
   it("qualifies an empty result when a group over 256 names only per-origin gaps", () => {
     const items = Array.from({ length: 257 }, (_, i) => eventItem(i + 10, T0));
     const sources = items.map((_, i) => ({ source: rid(i + 10) }));
@@ -1564,7 +1579,9 @@ describe("the live region (acceptance 22)", () => {
       expect(screen.getByTestId("correlation-announcer").textContent).toBe("1 chain");
       cleanup();
       show(makeData({ items: [], edges: [], totalEdges: 0, gaps: originOnly }));
-      expect(screen.getByTestId("correlation-announcer").textContent).toBe("The chain count is not known");
+      expect(announcer().textContent).toBe(
+        "The chain count is not known. 1 event could not be fully correlated, so links involving it may be missing.",
+      );
     });
 
     it("asks the rule the Chains tab and the Insights card ask, and counts no chain itself", () => {
