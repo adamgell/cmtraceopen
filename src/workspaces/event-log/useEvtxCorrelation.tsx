@@ -416,7 +416,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     const unplacedListComplete =
       initialPage.unplacedPreview.length === initialPage.totalUnplaced &&
       initialPage.totalUnplaced === status.totalUnplaced;
-    const unplacedEvidence = (scanComplete: boolean): UnplacedEvidence => ({
+    const unplacedEvidence = (scanComplete: boolean) => ({
       scanComplete,
       unplacedListComplete,
       unplacedIds: new Set(initialPage.unplacedPreview.map((entry) => timelineOriginId(entry.origin))),
@@ -568,6 +568,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         const resolvedUnplaced = initialPage.unplacedPreview.filter(
           ({ origin }) => !pendingIds.has(timelineOriginId(origin)),
         );
+        const unplaced = unplacedEvidence(linked.complete);
+        for (const { origin } of resolvedItems) {
+          unplaced.unplacedIds.delete(timelineOriginId(origin));
+        }
         const origins = originLookup(resolvedItems, resolvedUnplaced);
         const unambiguousItems = resolvedItems.filter(
           ({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))),
@@ -594,7 +598,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             stoppedBy: linked.stoppedBy,
             error: linked.error,
           },
-          unplaced: unplacedEvidence(linked.complete),
+          unplaced,
           linkPartners: linkPartnerCounts(full.linkedPairs),
         };
         cache.detail = detail;
