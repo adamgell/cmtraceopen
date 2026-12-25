@@ -63,7 +63,14 @@ function scene() {
     edges,
     totalEdges: edges.length + 5,
     scope: { visibleCount: 3, loadedCount: 9, textLogCount: 2 },
-    unplacedList: { items: [], total: 3 },
+    unplacedList: {
+      items: [61, 62, 63].map((id) => ({
+        origin: eventItem(id, T0).origin,
+        reason: "missingTimestamp" as const,
+        message: `Event ${id} has no timestamp.`,
+      })),
+      total: 3,
+    },
     scan: { state: "incomplete", stoppedBy: "budget", error: null },
   });
 }

@@ -330,7 +330,7 @@ function resolveLookupOrigin(
   if (!Array.isArray(origin)) {
     const result = resolveOriginRecords(origin, index);
     if (origin.kind === "event" && result.kind === "noUsableIdentity") {
-      unknownLanes?.set(`${origin.source}\u0000${origin.channel}`, origin);
+      unknownLanes?.set(JSON.stringify([origin.source, origin.channel, origin.machine]), origin);
     }
     return result;
   }
@@ -343,7 +343,7 @@ function resolveLookupOrigin(
   for (const candidate of origin) {
     const identity = originIdentityText(candidate);
     if (identity === null) {
-      unknownLanes?.set(`${candidate.source}\u0000${candidate.channel}`, candidate);
+      unknownLanes?.set(JSON.stringify([candidate.source, candidate.channel, candidate.machine]), candidate);
       continue;
     }
     const eventId = candidate.eventIdMissing ? null : candidate.eventId;
@@ -572,7 +572,8 @@ export function linkCountsByRecord(
       for (const origin of unknownLanes.values()) {
         if (
           timelineTextMatches(origin.source, record.sourceLabel) &&
-          timelineTextMatches(origin.channel, record.channel, "channel")
+          timelineTextMatches(origin.channel, record.channel, "channel") &&
+          (origin.machine === null || provenanceAgrees(origin.machine, record.computer))
         ) {
           unknownRecords.add(record);
           break;

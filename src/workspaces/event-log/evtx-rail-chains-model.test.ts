@@ -373,17 +373,19 @@ describe("selectedRecordRowId", () => {
     expect(selectedRecordRowId({ ...only(1), timestampEpoch: null }, loaded)).toBeNull();
   });
 
-  it("does not select a placed archive line for an untimed replacement outside the preview", () => {
+  it.each([0, 1])("selects a timed archive record only with a complete preview (%i unplaced)", (total) => {
     const line = logItem(9, T0);
     if (line.origin.kind !== "log") throw new Error("expected a log origin");
     const snapshot = makeData({
       items: [eventItem(1, T0), line],
       edges: [synthetic("e1", rid(1), timelineOriginId(line.origin))],
-      unplacedList: { items: [], total: 1 },
+      unplacedList: { items: [], total },
       updating: true,
     });
     const record = { ...recordFor(9), originKind: "log" as const, sourceLabel: line.origin.file, provider: "", computer: "", timestampEpoch: T0 };
-    expect(selectedRecordRowId(record, snapshot)).toBe(snapshot.model!.chains[0]!.id);
+    expect(selectedRecordRowId(record, snapshot)).toBe(
+      total === 0 ? snapshot.model!.chains[0]!.id : null,
+    );
     expect(selectedRecordRowId({ ...record, timestampEpoch: null }, snapshot)).toBeNull();
   });
 
