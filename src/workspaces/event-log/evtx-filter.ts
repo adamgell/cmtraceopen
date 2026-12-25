@@ -5,6 +5,7 @@
  * Importing the store from a test fires that subscription, so anything worth unit-testing lives
  * here where it can be imported without a Tauri runtime.
  */
+import type { LogEntry } from "../../types/log";
 import {
   EVTX_TIME_WINDOW_MS,
   type EvtxFilterRecord,
@@ -480,15 +481,11 @@ function queryFieldText(record: EvtxFilterRecord, field: EvtxQueryTextField): st
     case "provider":
       return record.provider;
     case "channel":
-      return record.channel;
+      return isEventRecord(record) ? record.channel : "";
     case "computer":
       return record.computer ?? "";
     case "source":
-      // The label the backend gives the record: an EVTX file's path, an archive member's
-      // "<archive>::<member>" label (text members too), or "Live" / "Remote: <machine>". For a
-      // text-log line that is the file it came from, the analysis session's origin.file, never
-      // the code file a CCM line names. The grid filters these records only; the text logs
-      // correlated from the Log workspace are not grid records.
+      // For text logs this is the analysis origin's file, never the code file named by a CCM line.
       return record.sourceLabel ?? "";
   }
 }
@@ -634,7 +631,7 @@ function termMatches(
       return term.pattern.test(queryFieldText(record, term.field));
     case "data":
       // A record without the field does not match, so a negated term keeps it.
-      return (record.eventData ?? []).some(
+      return isEventRecord(record) && (record.eventData ?? []).some(
         (field) => field.name?.toLowerCase() === term.name && term.pattern.test(field.value)
       );
   }
@@ -860,6 +857,55 @@ export function selectVisibleRecords<T extends EvtxFilterRecord>(input: VisibleR
   return input.records.filter((record) => recordMatchesVisibleFilter(record, predicateInput));
 }
 
+// Event-only searches leave the correlated text logs in context. A source term opts the
+// entire expression into text matching, including its other OR arms and negated terms.
+function sourceQuery(text: string, caseSensitive: boolean) {
+  if (!text.trim()) return undefined;
+  const compiled = compileFieldQuery(text, caseSensitive);
+  if (!compiled.ok) return undefined;
+  return compiled.query.clauses.some((clause) =>
+    clause.some((term) => term.kind === "textField" && term.field === "source")
+  ) ? compiled : undefined;
+}
+
+export function selectAnalysisLogEntries(
+  entries: LogEntry[],
+  filterSearch: string,
+  quickFilter: EvtxQuickFilter,
+  visibleColumns: readonly EvtxColumnId[],
+  timeZoneMode: EvtxTimeZoneMode,
+): { entries: LogEntry[]; sourceScoped: boolean } {
+  if (entries.length === 0) return { entries, sourceScoped: false };
+  const search = sourceQuery(filterSearch, false);
+  const quick = quickFilter.mode === "fieldQuery"
+    ? sourceQuery(quickFilter.query, quickFilter.caseSensitive)
+    : undefined;
+  if (!search && !quick) return { entries, sourceScoped: false };
+  const columns = quick ? availableColumns([]).map(({ id }) => id) : undefined;
+  const filtered = entries.filter((entry) => {
+    // Match analysisEntryInput's file identity and archive.rs text_entry_to_record's fields.
+    const sourceLabel = entry.retiredSource?.path ?? entry.filePath;
+    const record: EvtxFilterRecord = {
+      originKind: "log",
+      sourceLabel,
+      channel: sourceLabel,
+      eventId: 0,
+      eventRecordId: entry.lineNumber,
+      timestampEpoch: entry.timestamp,
+      timestamp: entry.timestampDisplay ?? "",
+      level: entry.severity === "Error" || entry.severity === "Warning" ? entry.severity : "Information",
+      provider: entry.component ?? "",
+      message: entry.message,
+      threadId: entry.thread,
+    };
+    if (search && !matchesFieldQuery(record, search.query, searchBoxText(record))) return false;
+    if (!quick) return true;
+    const matched = matchesQuickFilter(record, quickFilter, visibleColumns, timeZoneMode, undefined, columns, quick);
+    return quickFilter.action === "hide" ? !matched : matched;
+  });
+  return { entries: filtered, sourceScoped: true };
+}
+
 /**
  * Count grid rows that pass every other criterion but have no usable timestamp for the range.
  * Zero without a range.
@@ -921,7 +967,7 @@ function groupValue(
     case "channel":
       return record.channel || "(no channel)";
     case "eventId":
-      return String(record.eventId);
+      return isEventRecord(record) ? String(record.eventId) : "(no Event ID)";
     case "day":
       // The same zone the timestamps are displayed in, so an event never appears under a day that
       // disagrees with the time printed beside it.
