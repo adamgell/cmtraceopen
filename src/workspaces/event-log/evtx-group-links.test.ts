@@ -68,6 +68,35 @@ it.each([[false, false], [false, true], [true, false], [true, true]] as const)(
   },
 );
 
+it("rejects conflicting record ID text across native and transport aliases in every order", async () => {
+  const recordId = Number.MAX_SAFE_INTEGER;
+  const recordIdText = String(recordId);
+  const record = { ...recordFor(1), sourceLabel, computer, eventRecordId: recordId, eventRecordIdText: recordIdText };
+  const records = [record, recordFor(2), recordFor(3), recordFor(4)];
+  const first = eventItem(1, T0 + 1_000);
+  const peer = eventItem(2, T0 + 2_000);
+  const copy = eventItem(1, T0 + 1_000);
+  const conflict = eventItem(1, T0 + 1_000);
+  Object.assign(first.origin, transport, { recordId, recordIdText });
+  Object.assign(copy.origin, native, { stableId: "native-copy", recordId, recordIdText });
+  Object.assign(conflict.origin, native, { stableId: "conflict", recordId, recordIdText: "18446744073709551615" });
+
+  expect(await links(records.slice(0, 2), [first, peer])).toEqual(new Set([1, 2]));
+  for (const [index, aliases] of [
+    [conflict, copy, first],
+    [copy, conflict, first],
+    [copy, first, conflict],
+    [conflict, first, copy],
+    [first, conflict, copy],
+    [first, copy, conflict],
+    [conflict, first],
+    [first, conflict],
+  ].entries()) {
+    const linked = await links(records.slice(0, aliases.length + 1), [...aliases, peer]);
+    expect.soft(linked, `alias order ${index + 1}`).toEqual(new Set());
+  }
+});
+
 it("keeps the unique native link in either record order when the transport key is shared", async () => {
   const long = { ...recordFor(1), sourceLabel, computer };
   const literal = { ...recordFor(1), id: 3, sourceLabel: transport.source, computer: transport.machine };
