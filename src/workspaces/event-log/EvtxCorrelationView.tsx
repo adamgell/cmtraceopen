@@ -566,11 +566,6 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   );
 
   const lossSentence = spokenLoss(loss, lossFacts);
-  const gapNotice = coverageGapNotice(gaps) ?? (
-    model?.chains.length === 0 && gaps.originIds.size > 0
-      ? "Coverage gaps mean some entries may not have been correlated."
-      : null
-  );
   const announcement = useMemo(() => {
     if (model === null) {
       // Without a model the one polite status says where things stand; a failure is an alert.
@@ -582,11 +577,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       model.edgeInputComplete ? null : "Correlation edges are partial",
       lossSentence,
       data.updating ? "Updating" : null,
-      model.chains.length === 0 ? gapNotice : null,
     ]
       .filter((part): part is string => part !== null)
       .join(". ");
-  }, [model, lossSentence, data.updating, data.error, data.stage, gapNotice]);
+  }, [model, lossSentence, data.updating, data.error, data.stage]);
   const spoken = useThrottledValue(announcement, CORRELATION_ANNOUNCE_MS);
   // The publications of the throttle, counted here because the throttle does not report them (it is
   // shared and stays as it is): the region's text changes exactly when it publishes.
@@ -811,6 +805,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   const reading = data.nextScan?.state === "running" || data.stage === "scanning";
   const progress = data.nextScan?.progress ?? scan.progress;
+  const gapNotice = coverageGapNotice(gaps) ?? (
+    model.chains.length === 0 && gaps.originIds.size > 0
+      ? "Coverage gaps mean some entries may not have been correlated."
+      : null
+  );
   const notices = [
     edgeInputNotice({ edgeInputComplete: model.edgeInputComplete, unloadedEdgeCount: model.unloadedEdgeCount }),
     edgeErrorNotice(edges.error),
