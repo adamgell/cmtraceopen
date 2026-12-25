@@ -13,6 +13,7 @@ pub enum ComparisonField {
     ThreadId,
     Keywords,
     Message,
+    SourceLabel,
 }
 
 /// Display values the frontend's current comparison criteria can examine.
@@ -23,6 +24,8 @@ pub struct ComparisonProjection {
     pub mapped_properties: HashSet<String>,
     pub all_mapped: bool,
     pub event_data: bool,
+    #[serde(default)]
+    pub event_data_names: HashSet<String>,
     #[serde(default)]
     pub insertion_positions: HashSet<usize>,
 }
@@ -42,6 +45,8 @@ use serde::Serialize;
 #[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Serialize)]
 struct ComparisonEventValue<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
     value: &'a str,
 }
 
@@ -72,6 +77,8 @@ pub(super) struct ComparisonRecord<'a> {
     keywords: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_label: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mapped: Vec<&'a MappedColumn>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -111,6 +118,7 @@ impl ComparisonProjection {
             thread_id: record.thread_id.filter(|_| has(Field::ThreadId)),
             keywords: record.keywords.as_deref().filter(|_| has(Field::Keywords)),
             message: has(Field::Message).then_some(record.message.as_str()),
+            source_label: has(Field::SourceLabel).then_some(record.source_label.as_str()),
             mapped: if self.all_mapped || !self.mapped_properties.is_empty() {
                 record
                     .mapped
@@ -139,12 +147,17 @@ impl ComparisonProjection {
                         })
                         .collect()
                 }),
-            event_data: if self.event_data {
+            event_data: if self.event_data || !self.event_data_names.is_empty() {
                 record
                     .event_data
                     .iter()
-                    .map(|field| ComparisonEventValue {
-                        value: &field.value,
+                    .filter_map(|field| {
+                        let named = !self.event_data_names.is_empty()
+                            && self.event_data_names.contains(&field.name.to_lowercase());
+                        (self.event_data || named).then_some(ComparisonEventValue {
+                            name: named.then_some(field.name.as_str()),
+                            value: &field.value,
+                        })
                     })
                     .collect()
             } else {
@@ -192,6 +205,7 @@ impl QueryBatch {
                 && projection.mapped_properties.is_empty()
                 && !projection.all_mapped
                 && !projection.event_data
+                && projection.event_data_names.is_empty()
                 && projection.last_insertion_position().is_none()
         }) {
             let header = take_record_header(&mut system);
@@ -285,6 +299,62 @@ mod tests {
         assert_eq!(batch.records.len(), 1);
         let payload = to_value(projection.record(&batch.records[0])).unwrap();
         assert_eq!(payload["insertionStrings"], json!(["", "", "gamma"]));
+    }
+
+    #[test]
+    fn named_data_preserves_duplicates_and_only_exposes_requested_names() {
+        use super::super::{event_node::parse_event_xml, rendered};
+        use cmtraceopen_parser::eventmap::MapRegistry;
+
+        let xml = "<Event><EventData><Data Name='User'>alpha</Data>\
+                   <Data Name='Other'>blocked</Data><Data Name='User'>gamma</Data>\
+                   </EventData></Event>";
+        let parsed = parse_event_xml(xml).unwrap();
+        let maps = MapRegistry::new();
+        let mut projection: ComparisonProjection = serde_json::from_value(json!({
+            "fields": [], "mappedProperties": [], "allMapped": false,
+            "eventData": false, "eventDataNames": ["user"]
+        }))
+        .unwrap();
+        let mut batch = QueryBatch::default();
+        batch.push_event(
+            Some(&projection),
+            &parsed,
+            "Application",
+            |_, _| panic!("names-only comparison resolved a message"),
+            |system, fields, message| {
+                rendered::record_from_parts(
+                    &parsed,
+                    system,
+                    fields,
+                    xml,
+                    "Application",
+                    &maps,
+                    message,
+                )
+            },
+        );
+        assert!(batch.counts.is_empty());
+        assert_eq!(batch.records.len(), 1);
+        let row = &batch.records[0];
+        let mut expected = to_value(ComparisonProjection::default().record(row)).unwrap();
+        expected["eventData"] = json!([
+            {"name": "User", "value": "alpha"},
+            {"name": "User", "value": "gamma"}
+        ]);
+        assert_eq!(to_value(projection.record(row)).unwrap(), expected);
+
+        projection.event_data = true;
+        projection
+            .fields
+            .insert(serde_json::from_value(json!("sourceLabel")).unwrap());
+        expected["sourceLabel"] = json!(row.source_label);
+        expected["eventData"] = json!([
+            {"name": "User", "value": "alpha"},
+            {"value": "blocked"},
+            {"name": "User", "value": "gamma"}
+        ]);
+        assert_eq!(to_value(projection.record(row)).unwrap(), expected);
     }
 
     fn record() -> EvtxRecord {

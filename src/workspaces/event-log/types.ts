@@ -74,9 +74,9 @@ export type EvtxFilterRecord = Pick<
 > &
   Partial<Pick<
     EvtxRecord,
-    "timestamp" | "eventRecordId" | "eventRecordIdText" | "computer" | "message" |
+    "timestamp" | "eventRecordId" | "eventRecordIdText" | "computer" | "message" | "sourceLabel" |
     "task" | "opcode" | "processId" | "threadId" | "keywords" | "mapped" | "insertionStrings"
-  >> & { eventData?: readonly Pick<EvtxField, "value">[] };
+  >> & { eventData?: readonly { name?: string; value: string }[] };
 
 export type EvtxLevel = "Critical" | "Error" | "Warning" | "Information" | "Verbose";
 

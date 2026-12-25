@@ -524,7 +524,7 @@ describe("EVTX marker identity adapter", () => {
       query: "setup failure",
       highlight: true,
     };
-    expect(evtxQuickFilterTerms(quickFilter)).toEqual(["setup", "failure"]);
+    expect(evtxQuickFilterTerms(quickFilter)).toEqual({ text: ["setup", "failure"], columns: {} });
   });
 
   it.each(["Boot\rcompleted", "Boot\r\ncompleted"])(
@@ -537,7 +537,43 @@ describe("EVTX marker identity adapter", () => {
           query,
           highlight: true,
         }),
-      ).toEqual(["Boot", "completed"]);
+      ).toEqual({ text: ["Boot", "completed"], columns: {} });
     },
   );
+
+  it("marks a field query's free text in any cell and each field value only in its own column", () => {
+    expect(
+      evtxQuickFilterTerms({
+        ...DEFAULT_EVTX_QUICK_FILTER,
+        mode: "fieldQuery",
+        query:
+          'token "broker error" provider:AAD channel:Operational computer:PC-01 source:dm.evtx ' +
+          "data.ErrorCode:0x8018 id:1098 level:error provider:Broker -provider:Kernel OR -noise",
+        highlight: true,
+      }),
+    ).toEqual({
+      text: ["token", "broker error"],
+      // source: and data.<Name>: have no grid column; id:, level: and negated terms mark nothing.
+      columns: {
+        provider: ["AAD", "Broker"],
+        channel: ["Operational"],
+        computer: ["PC-01"],
+      },
+    });
+  });
+
+  it.each(["token provider:AAD id:12x", "token provider:AAD level:erro"])(
+    "marks no fragments of a semantically invalid field query: %s",
+    (query) => {
+      expect(
+        evtxQuickFilterTerms({ ...DEFAULT_EVTX_QUICK_FILTER, mode: "fieldQuery", query }),
+      ).toEqual({ text: [], columns: {} });
+    },
+  );
+
+  it("marks nothing for a field query that does not parse", () => {
+    expect(
+      evtxQuickFilterTerms({ ...DEFAULT_EVTX_QUICK_FILTER, mode: "fieldQuery", query: 'token "open' }),
+    ).toEqual({ text: [], columns: {} });
+  });
 });

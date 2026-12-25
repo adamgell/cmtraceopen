@@ -18,6 +18,7 @@ import {
   toggleEvtxBookmark,
   toggleEvtxTag,
 } from "./evtx-marker-adapter";
+import { isEventRecord } from "./evtx-filter";
 import { useEvtxStore } from "./evtx-store";
 import { EvtxMarkerControls } from "./EvtxTimelineRow";
 
@@ -162,7 +163,9 @@ export function EvtxDetailPane() {
             color: tokens.colorNeutralForeground1,
           }}
         >
-          Event {record.eventId}
+          {isEventRecord(record)
+            ? `Event ${record.eventId}`
+            : `Line ${record.eventRecordIdText ?? record.eventRecordId}`}
         </span>
         <span
           style={{
