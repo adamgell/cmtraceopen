@@ -522,7 +522,8 @@ export function linkCountsByRecord(
     } else if (resolution.records.length > 1) {
       ambiguousOrigins += 1;
       for (const record of resolution.records) unknownRecords.add(record);
-    } else {
+    } else if (options.edgeInputComplete) {
+      // The weakest observation wins, so an unseen edge can veto an apparent link.
       const record = resolution.records[0] as EvtxRecord;
       counts.set(record, Math.max(counts.get(record) ?? 0, partners));
     }
