@@ -11,9 +11,15 @@ const NO_RECORDS: readonly EvtxRecord[] = [];
 /**
  * Publish the initial records immediately. The first change starts a timer that publishes the
  * latest batch without restarting on every update, so a continuous tail cannot starve the cards.
- * Clearing the records discards both the published snapshot and the pending batch.
+ * Clearing the records or changing the source revision discards both the published snapshot
+ * and the pending batch before the next gesture.
  */
-export function useThrottledRecords(records: readonly EvtxRecord[], delayMs: number): readonly EvtxRecord[] {
+export function useThrottledRecords(
+  records: readonly EvtxRecord[],
+  delayMs: number,
+  revision = 0,
+): readonly EvtxRecord[] {
+  const previousRevision = useRef(revision);
   const reset = records.length === 0;
   const value = reset ? NO_RECORDS : records;
   const [published, setPublished] = useState(value);
@@ -21,10 +27,12 @@ export function useThrottledRecords(records: readonly EvtxRecord[], delayMs: num
   const timerRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     latestRef.current = value;
-    if (reset) {
+    const changed = previousRevision.current !== revision;
+    previousRevision.current = revision;
+    if (reset || changed) {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = null;
-      if (published !== NO_RECORDS) setPublished(NO_RECORDS);
+      if (published !== value) setPublished(value);
       return;
     }
     if (published === value || timerRef.current !== null) return;
@@ -32,7 +40,7 @@ export function useThrottledRecords(records: readonly EvtxRecord[], delayMs: num
       timerRef.current = null;
       setPublished(latestRef.current);
     }, delayMs);
-  }, [value, published, delayMs, reset]);
+  }, [value, published, delayMs, reset, revision]);
   useEffect(
     () => () => {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);

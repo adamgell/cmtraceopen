@@ -2408,14 +2408,16 @@ where
         // provider intended. Without it the file path can only summarise EventData, which is what
         // every other cross-platform reader shows and why they are hard to read.
         let (message, provider_gap) = resolve_event_message(
-            describe_event(
-                &providers,
-                &provider,
-                &channel,
-                event_id,
-                system.version,
-                &insertions,
-            ),
+            system.event_id.map_or(Ok(None), |id| {
+                describe_event(
+                    &providers,
+                    &provider,
+                    &channel,
+                    id,
+                    system.version,
+                    &insertions,
+                )
+            }),
             &source_path,
             event_record_id,
             &provider,
@@ -2430,7 +2432,10 @@ where
             }
         }
 
-        let mapped = super::maps::apply_registered(&maps, &channel, &provider, event_id, &parsed);
+        let mapped = system
+            .event_id
+            .map(|id| super::maps::apply_registered(&maps, &channel, &provider, id, &parsed))
+            .unwrap_or_default();
         records.push(EvtxRecord {
             id: 0, // Will be reassigned after sorting
             event_record_id,
@@ -2438,11 +2443,13 @@ where
             timestamp: timestamp_str,
             timestamp_epoch,
             provider,
+            provider_missing: system.provider.is_none(),
             channel,
             event_channel: system.channel,
             computer_missing: system.computer.is_none(),
             event_descriptor_missing: system.provider.is_none() || system.event_id.is_none(),
             event_id,
+            event_id_missing: system.event_id.is_none(),
             level: evtx_level,
             computer,
             message,
@@ -3018,8 +3025,10 @@ pub(super) mod tests {
             channel: "test".to_string(),
             event_channel: None,
             computer_missing: false,
+            provider_missing: false,
             event_descriptor_missing: false,
             event_id: 1,
+            event_id_missing: false,
             level: EvtxLevel::Information,
             computer: "test".to_string(),
             message: "test".to_string(),

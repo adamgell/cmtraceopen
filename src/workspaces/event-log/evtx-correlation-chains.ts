@@ -354,7 +354,7 @@ function messageHead(message: string): string {
 
 function itemLabel(item: TimelineItem): string {
   return item.origin.kind === "event"
-    ? String(item.origin.eventId)
+    ? item.origin.eventIdMissing ? "(no event ID)" : String(item.origin.eventId)
     : `${item.origin.source} · line ${item.origin.line}`;
 }
 

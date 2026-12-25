@@ -12,6 +12,7 @@
  */
 import {
   buildChannelTree,
+  isEvtxFileName,
   isEvtxMemberName,
   channelColorIndices,
   textLogChannelNames,
@@ -243,15 +244,6 @@ function legacyGap(text: string): ChannelGap {
 }
 
 const EVTX_EXTENSION = /\.evtx$/i;
-
-/**
- * Whether the backend would open a file source as an event log: `is_evtx_candidate` in parser.rs,
- * which takes ".evtx", any name containing ".evtx." (a rotation, ".evtx.bak") and ".evtx~".
- */
-function isEvtxFileName(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower.endsWith(".evtx") || lower.includes(".evtx.") || lower.endsWith(".evtx~");
-}
 
 /**
  * The name a gap's file would carry as a channel, or null when the source is not a single event
@@ -516,6 +508,19 @@ export function buildChannelPaneModel(input: ChannelPaneInput): ChannelPaneModel
   const unattributed = gaps.filter(isSelectionGap);
   const concreteGaps = gaps.filter((gap) => !isSelectionGap(gap));
   const index = indexGaps(concreteGaps);
+  // Live query messages carry the order across typed and string-only failures.
+  // Rank only gaps that survived mirror removal and completeness checks.
+  if (sourceMode === "live" && input.legacyCoverage.length > 0) {
+    const order = new Map<string, number>();
+    for (const message of input.legacyCoverage) {
+      const key = twinKey(legacyGap(message));
+      if (!order.has(key)) order.set(key, order.size);
+    }
+    const rank = (gap: ChannelGap) => order.get(twinKey(gap)) ?? order.size;
+    for (const entries of index.values()) {
+      if (entries.length > MAX_REASONS) entries.sort((a, b) => rank(a) - rank(b));
+    }
+  }
 
   const listed = new Map<string, ListedChannel>();
   const listedLogs = new Map<string, ListedChannel>();

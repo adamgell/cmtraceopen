@@ -7,6 +7,8 @@ export interface EvtxRecord {
   /** Null when the source cannot establish an absolute instant. Zero is a valid instant. */
   timestampEpoch: number | null;
   provider: string;
+  /** True when System/Provider supplied no name and the parser substituted a display label. */
+  providerMissing?: boolean;
   /**
    * The log the record was read from: the queried channel, or for an `.evtx` file the event's own
    * channel. For a collector log such as ForwardedEvents this is the collector.
@@ -19,6 +21,8 @@ export interface EvtxRecord {
   /** True when a missing provider or event ID was replaced for display. */
   eventDescriptorMissing?: boolean;
   eventId: number;
+  /** True when System/EventID was absent or invalid. Zero is a valid ID. */
+  eventIdMissing?: boolean;
   level: EvtxLevel;
   computer: string;
   message: string;
@@ -70,7 +74,7 @@ export interface EvtxField {
 /** Fields used by the shared visibility predicate and its searchable columns. */
 export type EvtxFilterRecord = Pick<
   EvtxRecord,
-  "timestampEpoch" | "provider" | "channel" | "eventId" | "level" | "originKind"
+  "timestampEpoch" | "provider" | "channel" | "eventId" | "eventIdMissing" | "level" | "originKind"
 > &
   Partial<Pick<
     EvtxRecord,

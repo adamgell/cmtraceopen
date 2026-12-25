@@ -11,6 +11,7 @@ import {
   countScopeReferences,
   EVTX_LEVELS,
   hasUsableTimestamp,
+  MISSING_EVENT_ID,
   type EvtxRecordScopeCounts,
 } from "./evtx-filter";
 import type {
@@ -50,7 +51,8 @@ export function isWindowsEvent(record: EvtxRecord): boolean {
 }
 
 export function recordDetailsLabel(record: EvtxRecord): string {
-  return isWindowsEvent(record) ? `Event ${record.eventId}` : "Log entry";
+  if (!isWindowsEvent(record)) return "Log entry";
+  return record.eventIdMissing ? MISSING_EVENT_ID : `Event ${record.eventId}`;
 }
 
 export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary {
@@ -59,6 +61,7 @@ export function summarizeRecords(records: readonly EvtxRecord[]): RecordSummary 
   for (const record of records) {
     if (!isWindowsEvent(record)) continue;
     total += 1;
+    if (record.eventIdMissing) continue;
     idCounts.set(record.eventId, (idCounts.get(record.eventId) ?? 0) + 1);
   }
   // Most severe first, the order of the level-mix bar and its legend.
@@ -94,9 +97,13 @@ export function buildSameIdSeries(
   selected: EvtxRecord,
   binCount = SAME_ID_BIN_COUNT,
 ): SameIdSeries {
+  if (!isWindowsEvent(selected) || selected.eventIdMissing) {
+    return { occurrences: 0, bins: [], firstEpoch: null };
+  }
   const matches = window.filter(
     (record) =>
       isWindowsEvent(record) &&
+      !record.eventIdMissing &&
       record.eventId === selected.eventId &&
       record.provider === selected.provider,
   );
@@ -256,7 +263,7 @@ export function evidenceMatchesRecord(
   value: DiagnosisEventEvidence,
   record: EvtxRecord,
 ): boolean {
-  if (!isWindowsEvent(record) || value.eventId !== record.eventId) return false;
+  if (!isWindowsEvent(record) || record.eventIdMissing || value.eventId !== record.eventId) return false;
   // Record identity first: it is a string compare, so a live tail does not build patterns for every
   // record that merely shares the event ID.
   const own = recordIdentityText(record);
@@ -333,6 +340,7 @@ const identityKey = (eventId: number, identity: string) => `${eventId}\u0000${id
 export function buildEvidenceIndex(records: readonly EvtxRecord[]): EvidenceIndex {
   const index = new Map<string, EvtxRecord[]>();
   for (const record of records) {
+    if (record.eventIdMissing) continue;
     const identity = recordIdentityText(record);
     if (identity === null) continue;
     const key = identityKey(record.eventId, identity);

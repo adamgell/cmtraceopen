@@ -756,6 +756,41 @@ describe("hourly errors and warnings", () => {
   });
 });
 
+describe("missing Windows event IDs in Charts", () => {
+  const missing = (level: EvtxLevel) => ({
+    ...record({ provider: "P", eventId: 0, level }),
+    eventIdMissing: true,
+  });
+
+  it("keeps missing-only events in totals without naming ID zero", () => {
+    const data = buildEvtxChartData(input([missing("Critical"), missing("Warning"), missing("Error")]));
+    expect(data.totalEvents).toBe(3);
+    expect(data.textLogLineCount).toBe(0);
+    expect(data.channels[0]).toMatchObject({ count: 3, warnings: 1, errors: 1 });
+    expect(data.hourly[10]).toMatchObject({ warnings: 1, errors: 1 });
+    expect(data.heatMap.rows[0].counts[10]).toBe(3);
+    expect(kpi(data, "warnings")).toMatchObject({ value: 1, sublabel: null });
+    expect.soft(kpi(data, "critical")).toMatchObject({ value: 1, sublabel: null });
+    expect.soft(kpi(data, "distinctIds").value).toBe(0);
+    expect.soft(data.topIds).toEqual([]);
+  });
+
+  it("counts genuine zero separately from missing IDs for the same provider", () => {
+    const data = buildEvtxChartData(input([
+      missing("Warning"), missing("Critical"),
+      record({ provider: "P", eventId: 0, level: "Warning" }),
+      record({ provider: "P", eventId: 7, level: "Warning" }),
+    ]));
+    expect(kpi(data, "distinctIds").value).toBe(2);
+    expect.soft(data.topIds).toEqual([
+      { provider: "P", eventId: 0, count: 1 },
+      { provider: "P", eventId: 7, count: 1 },
+    ]);
+    expect.soft(kpi(data, "critical")).toMatchObject({ value: 1, sublabel: null });
+    expect.soft(kpi(data, "warnings")).toMatchObject({ value: 3, sublabel: "Top 2 IDs = 67%" });
+  });
+});
+
 describe("text-log lines in the figures", () => {
   const logLine = (overrides: Partial<EvtxChartRecord> = {}) =>
     record({

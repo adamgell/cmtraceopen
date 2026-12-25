@@ -3,7 +3,7 @@
  * two cannot drift: sorted by the grid's sort, grouped by Group by, and with the records of
  * collapsed groups left out (they are not rows).
  */
-import { buildGroupedRows, EVTX_LEVEL_RANK, type EvtxGroupField } from "./evtx-filter";
+import { buildGroupedRows, compareEventIds, EVTX_LEVEL_RANK, type EvtxGroupField } from "./evtx-filter";
 import type { EvtxSortDirection, EvtxSortField } from "./evtx-store";
 import { compareEventTimes, type EvtxTimeZoneMode } from "./evtx-time";
 import type { EvtxRecord } from "./types";
@@ -20,7 +20,7 @@ export function compareRecords(
       cmp = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
       break;
     case "eventId":
-      cmp = a.eventId - b.eventId;
+      cmp = compareEventIds(a, b);
       break;
     case "level":
       cmp = EVTX_LEVEL_RANK[a.level] - EVTX_LEVEL_RANK[b.level];

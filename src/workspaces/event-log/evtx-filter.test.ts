@@ -584,6 +584,20 @@ const fieldQuick = (query: string, overrides: Partial<EvtxQuickFilter> = {}) =>
   searched("", quick({ mode: "fieldQuery", query, ...overrides }));
 
 describe("field query terms", () => {
+  it("matches numeric selector zero only for an observed Event ID", () => {
+    const zero = record({ eventId: 0 });
+    const missing = record({ id: 2, eventId: 0, eventIdMissing: true });
+    const records = [missing, zero];
+    const select = (filterEventIds: string, filterSearch = "") => selectVisibleRecords({
+      ...NO_TRANSIENT, records, selectedChannels: new Set(["Application"]),
+      filterLevels: new Set(EVTX_LEVELS), filterEventIds, filterSearch,
+    });
+    expect(select("0")).toEqual([zero]);
+    expect(select("", "id:0-1")).toEqual([zero]);
+    expect(select("", "-id:0")).toEqual([missing]);
+    expect(visible(quick({ mode: "eventIds", query: "0" }), records)).toEqual([zero]);
+  });
+
   it("distinguishes Event ID zero from an archived text row without an Event ID", () => {
     const event = record({ id: 1, originKind: "event", eventId: 0 });
     const log = record({ id: 2, originKind: "log", eventId: 0, sourceLabel: "bundle.zip::App.log" });

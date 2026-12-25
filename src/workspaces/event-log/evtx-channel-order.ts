@@ -146,6 +146,15 @@ export function channelColorIndices(
 }
 
 /**
+ * Whether the backend would open a file source as an event log: `is_evtx_candidate` in parser.rs,
+ * which takes ".evtx", any name containing ".evtx." (a rotation, ".evtx.bak") and ".evtx~".
+ */
+export function isEvtxFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".evtx") || lower.includes(".evtx.") || lower.endsWith(".evtx~");
+}
+
+/**
  * True for the file name an EVTX archive member carries: `.evtx`, or a rotation `.evtx.N`
  * (`is_evtx_name` in archive.rs, which looks at the part after the last "/").
  */

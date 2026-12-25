@@ -102,7 +102,8 @@ pub fn record_from_parts(
     maps: &MapRegistry,
     rendered_message: Option<&str>,
 ) -> EvtxRecord {
-    let event_descriptor_missing = system.provider.is_none() || system.event_id.is_none();
+    let provider_missing = system.provider.is_none();
+    let event_descriptor_missing = provider_missing || system.event_id.is_none();
     let RecordHeader {
         provider,
         event_id,
@@ -156,7 +157,10 @@ pub fn record_from_parts(
         .or(payload)
         .unwrap_or(fallback_message);
 
-    let mapped = super::maps::apply_registered(maps, channel, &provider, event_id, parsed);
+    let mapped = system
+        .event_id
+        .map(|id| super::maps::apply_registered(maps, channel, &provider, id, parsed))
+        .unwrap_or_default();
 
     EvtxRecord {
         id: 0, // assigned by commands.rs after sorting
@@ -165,6 +169,7 @@ pub fn record_from_parts(
         timestamp,
         timestamp_epoch,
         provider,
+        provider_missing,
         // The queried channel names the record. The caller knows which channel it asked for, and a
         // forwarded event names the channel it came from rather than the one holding it.
         channel: channel.to_string(),
@@ -172,6 +177,7 @@ pub fn record_from_parts(
         computer_missing,
         event_descriptor_missing,
         event_id,
+        event_id_missing: system.event_id.is_none(),
         level,
         computer,
         message,

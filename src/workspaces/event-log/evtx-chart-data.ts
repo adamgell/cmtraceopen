@@ -13,11 +13,9 @@
  *   may recover time from RFC 3339 or offsetless ISO text with a T separator.
  *   Strict calendar and offset checks precede parsing. A leap second carries
  *   into the following minute, preserving its fractional milliseconds.
- * - Archived text-log lines (`originKind: "log"`) are not Windows events. They
- *   count toward the visible total and the level counts and hours, which
- *   follow the visible rows, but not toward anything keyed by event ID or
- *   channel: distinct IDs, top IDs, the Warnings and Critical sublabels, and
- *   the channel figures.
+ * - All visible rows contribute to totals, levels and hours. Only Windows
+ *   events contribute to channel figures. Only Windows events with a known
+ *   ID, including zero, contribute to distinct IDs, top IDs and ID rankings.
  * - Hide rules that are not understood or that do not filter (an invalid
  *   Event ID list) are not reported as exclusions.
  */
@@ -51,7 +49,7 @@ function stableNameHash(name: string): number {
 /** The record fields the Charts view reads. `EvtxRecord` satisfies it. */
 export type EvtxChartRecord = Pick<
   EvtxRecord,
-  "channel" | "provider" | "eventId" | "level" | "timestamp" | "originKind" | "sourceLabel"
+  "channel" | "provider" | "eventId" | "eventIdMissing" | "level" | "timestamp" | "originKind" | "sourceLabel"
 > & {
   /** A missing epoch permits text recovery only for Windows events. */
   timestampEpoch?: number | null;
@@ -447,7 +445,7 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
   for (const record of records) {
     byLevel[record.level] += 1;
     const isEvent = isEventRecord(record);
-    if (isEvent) {
+    if (isEvent && !record.eventIdMissing) {
       bump(allIds, record);
       if (record.level === "Warning") bump(warningIds, record);
       if (record.level === "Critical") bump(criticalIds, record);
@@ -533,8 +531,8 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
     }
   }
 
-  // The share is of every warning on the tile. A text-log warning line has no
-  // event ID, so it counts toward the denominator and is never a top ID.
+  // Every warning contributes to the denominator, including text-log lines
+  // and Windows events with a missing ID. Only known IDs can rank.
   const rankedWarnings = rankIds(warningIds);
   const warningSublabel =
     rankedWarnings.length >= 2
