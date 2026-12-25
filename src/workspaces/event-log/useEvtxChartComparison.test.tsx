@@ -147,7 +147,7 @@ const flush = () =>
     await new Promise<void>((resolve) => setTimeout(resolve, 120));
   });
 
-const compareButton = () => screen.queryByRole("button", { name: "Compare with previous period" });
+const compareButton = () => screen.getByRole("button", { name: "Compare with previous period" });
 const errorsSublabel = () => screen.queryByTestId("kpi-sublabel-errors")?.textContent ?? null;
 const status = () => screen.getByTestId("comparison-status");
 
@@ -163,7 +163,7 @@ describe("useEvtxChartComparison", () => {
     it("counts nothing, even for a comparison on show, until the view is active", () => {
       setFiles(coveringRecords());
       render(<Harness />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       expect(getComparisonState().phase).toBe("settled");
       cleanup();
       countSpy.mockClear();
@@ -251,7 +251,7 @@ describe("useEvtxChartComparison", () => {
     it("measures a files comparison from the instant the grid is measured from", async () => {
       setFiles(coveringRecords());
       render(<Harness nowEpoch={ANCHOR} />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       expect(compareSpy).toHaveBeenCalledTimes(1);
       expect(compareSpy).toHaveBeenCalledWith(ANCHOR);
     });
@@ -260,7 +260,7 @@ describe("useEvtxChartComparison", () => {
       setFiles(coveringRecords());
       render(<Harness />);
       expect(errorsSublabel()).toBeNull();
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       // Six errors now against two in the previous period. The current period holds A 1, C 3, C 4
       // and the event stamped at the anchor, of which the previous period had only A 1.
@@ -274,7 +274,7 @@ describe("useEvtxChartComparison", () => {
       // The grid shows only errors of A; the comparison counted every record under the view's
       // criteria, and so must the current side.
       render(<Harness />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       expect(countSpy).toHaveBeenCalled();
       const [records] = countSpy.mock.calls[0];
@@ -286,7 +286,7 @@ describe("useEvtxChartComparison", () => {
       // just A 1, which the previous period had, so none is new; counted under none, three would be.
       setFiles(coveringRecords(), { filterEventIds: "1" });
       render(<Harness />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       expect(screen.getByTestId("kpi-sublabel-distinctIds").textContent).toBe("0 new vs prior 24 h");
     });
@@ -296,7 +296,7 @@ describe("useEvtxChartComparison", () => {
       markTailAppended([records[3]]);
       setFiles(records);
       render(<Harness />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       expect(screen.getByTestId("comparison-notes")).toHaveTextContent(
         "Left out of the current period: 1 event appended by the live tail.",
@@ -316,7 +316,9 @@ describe("useEvtxChartComparison", () => {
         },
       });
       const { result } = renderHook(() => useEvtxChartComparison(true, ANCHOR));
-      act(() => result.current!.onCompare());
+      const comparison = result.current;
+      if (comparison === null) throw new Error("Expected comparison controls while Charts is active");
+      act(() => comparison.onCompare());
       expect(compareSpy).not.toHaveBeenCalled();
     });
   });
@@ -325,7 +327,7 @@ describe("useEvtxChartComparison", () => {
     it("ends the comparison, restores Compare, and says nothing about it being cleared", async () => {
       setFiles(coveringRecords());
       render(<Harness />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       fireEvent.click(screen.getByRole("button", { name: "Clear comparison" }));
       await flush();
@@ -357,14 +359,14 @@ describe("useEvtxChartComparison", () => {
     it("is cleared with one quiet line when the criteria change, until the next comparison", async () => {
       setFiles(coveringRecords());
       render(<Harness />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       act(() => useEvtxStore.getState().setFilterSearch("synthetic"));
       await flush();
       expect(getComparisonState().phase).toBe("idle");
       expect(status()).toHaveTextContent("The comparison was cleared because what it measured changed.");
       expect(errorsSublabel()).toBeNull();
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       expect(status()).not.toHaveTextContent("was cleared");
       // The notice was spent by that comparison: the operator's own Clear does not bring it back.
@@ -379,7 +381,7 @@ describe("useEvtxChartComparison", () => {
     it("withholds the delta once the grid's instant has drifted past the tolerance, and re-compares files from the current instant", async () => {
       setFiles(coveringRecords());
       const { rerender } = render(<Harness nowEpoch={ANCHOR} />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       expect(errorsSublabel()).not.toBeNull();
       rerender(<Harness nowEpoch={ANCHOR + 3 * HOUR} />);
@@ -602,7 +604,7 @@ describe("useEvtxChartComparison", () => {
       const refresh = vi.fn(async () => null);
       useEvtxStore.setState({ refreshLoadedChannels: refresh });
       const { rerender } = render(<Harness nowEpoch={ANCHOR} />);
-      fireEvent.click(compareButton()!);
+      fireEvent.click(compareButton());
       await flush();
       rerender(<Harness nowEpoch={ANCHOR + 3 * HOUR} />);
       await flush();

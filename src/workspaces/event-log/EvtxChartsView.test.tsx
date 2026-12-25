@@ -739,6 +739,8 @@ describe("the previous-period comparison", () => {
   const view = (comparison: ReturnType<typeof comparisonProps>, rest: Partial<EvtxChartsViewProps> = {}) =>
     render(<EvtxChartsView {...props({ comparison, ...rest })} />);
 
+  const getCompareButton = () => screen.getByRole("button", { name: "Compare with previous period" });
+  const getClearButton = () => screen.getByRole("button", { name: "Clear comparison" });
   const compareButton = () => screen.queryByRole("button", { name: "Compare with previous period" });
   const clearButton = () => screen.queryByRole("button", { name: "Clear comparison" });
   const errorsText = () => screen.queryByTestId("kpi-sublabel-errors")?.textContent ?? null;
@@ -758,9 +760,9 @@ describe("the previous-period comparison", () => {
     it("offers Compare, shows no delta and no status, and starts a comparison on a click", () => {
       const comparison = comparisonProps();
       view(comparison);
-      const button = compareButton();
+      const button = getCompareButton();
       expect(button).not.toHaveAttribute("aria-disabled", "true");
-      fireEvent.click(button!);
+      fireEvent.click(button);
       expect(comparison.onCompare).toHaveBeenCalledTimes(1);
       expect(comparison.onRecompare).not.toHaveBeenCalled();
       expect(errorsText()).toBeNull();
@@ -829,7 +831,7 @@ describe("the previous-period comparison", () => {
       });
       view(comparison);
 
-      const button = compareButton()!;
+      const button = getCompareButton();
       expect(button).toHaveAttribute("aria-disabled", "true");
       // Focusable, so a keyboard user reaches the reason; the reason is its accessible description.
       button.focus();
@@ -868,7 +870,7 @@ describe("the previous-period comparison", () => {
 
     it("shows the tooltip with the same words when the control takes focus", async () => {
       view(comparisonProps({ availability: { available: false, detail: NOT_COVERED } }));
-      fireEvent.focus(compareButton()!);
+      fireEvent.focus(getCompareButton());
       const tip = await screen.findByRole("tooltip");
       expect(tip).toHaveTextContent(NOT_COVERED);
     });
@@ -896,7 +898,7 @@ describe("the previous-period comparison", () => {
       expect(compareButton()).toBeNull();
       expect(errorsText()).toBeNull();
       expect(distinctText()).toBeNull();
-      fireEvent.click(clearButton()!);
+      fireEvent.click(getClearButton());
       expect(comparison.onClear).toHaveBeenCalledTimes(1);
     });
   });
@@ -960,7 +962,7 @@ describe("the previous-period comparison", () => {
     it("clears the comparison on a click", () => {
       const comparison = comparisonProps({ state: settled(filesOutcome()) });
       view(comparison);
-      fireEvent.click(clearButton()!);
+      fireEvent.click(getClearButton());
       expect(comparison.onClear).toHaveBeenCalledTimes(1);
     });
   });
@@ -1070,7 +1072,7 @@ describe("the previous-period comparison", () => {
     it.each(states)("is offered while %s, and calls onClear once", (_name, overrides) => {
       const comparison = comparisonProps(overrides);
       view(comparison);
-      fireEvent.click(clearButton()!);
+      fireEvent.click(getClearButton());
       expect(comparison.onClear).toHaveBeenCalledTimes(1);
     });
 

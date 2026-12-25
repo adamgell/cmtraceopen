@@ -470,11 +470,16 @@ function rotationSource(source: string): string {
   return parent + stem + extension;
 }
 
+interface RotationOverlap {
+  fromMs: number;
+  toMs: number;
+}
+
 interface CaptureCoverage {
   captures: FilesCapture[];
   spans: FilesCapture[];
   holes: RotationGap[];
-  overlaps: Map<string, { fromMs: number; toMs: number }>;
+  overlaps: Map<string, RotationOverlap[]>;
 }
 
 export type FilesCoverage =
@@ -579,13 +584,15 @@ export function checkFilesCoverage(
     if (!timed.length) continue;
     timed.sort((a, b) => a.earliestMs - b.earliestMs || byCharacterCode(a.source, b.source));
     const span = { ...timed[0] };
+    const ranges: RotationOverlap[] = [];
     for (const next of timed.slice(1)) {
       const start = Math.max(prior.fromMs, next.earliestMs);
       const end = Math.min(prior.anchorEpoch, span.latestMs, next.latestMs);
       if (start <= end) {
-        const bounds = overlaps.get(family);
-        if (bounds) bounds.toMs = Math.max(bounds.toMs, end);
-        else overlaps.set(family, { fromMs: start, toMs: end });
+        // Starts are sorted. A later overlap can extend only the final range.
+        const last = ranges[ranges.length - 1];
+        if (last && start <= last.toMs) last.toMs = Math.max(last.toMs, end);
+        else ranges.push({ fromMs: start, toMs: end });
       }
       const fromMs = Math.max(prior.fromMs, span.latestMs + 1);
       const toMs = Math.min(prior.anchorEpoch, next.earliestMs - 1);
@@ -597,6 +604,7 @@ export function checkFilesCoverage(
         span.source = next.source;
       }
     }
+    if (ranges.length) overlaps.set(family, ranges);
     const touchesPrior = timed.some((part) => part.earliestMs <= prior.toMs && part.latestMs >= prior.fromMs);
     if (span.earliestMs > prior.fromMs || span.latestMs < prior.toMs || !touchesPrior) {
       for (const part of timed) unspanned.push(part);
@@ -948,19 +956,35 @@ export interface FilesComparisonInput {
   sourceCoverage: readonly EventLogSourceCoverage[];
 }
 
+function inRotationOverlap(ranges: readonly RotationOverlap[], at: number): boolean {
+  let low = 0;
+  let high = ranges.length - 1;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const range = ranges[mid];
+    if (at < range.fromMs) high = mid - 1;
+    else if (at > range.toMs) low = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
 // Only overlapping rotations need temporary event identities. XML stays a separate
 // map key so it is never serialized into a second string or published in a gap.
-function copiedRotationChannels(input: FilesComparisonInput, coverage: CaptureCoverage): Set<string> {
-  const copied = new Set<string>();
+function copiedRotationChannels(input: FilesComparisonInput, coverage: CaptureCoverage) {
+  const copied = new Map<string, "possible" | "confirmed">();
   if (!coverage.overlaps.size) return copied;
   const rotations = new Map(coverage.captures.map(({ source }) => [source, rotationSource(source)]));
   const seen = new Map<string, Map<string, string>>();
   for (const row of selectComparisonRecords(input.records, input.visibility)) {
-    if (!isEventRecord(row) || !isPlaced(row) || copied.has(row.channel)) continue;
+    if (!isEventRecord(row) || !isPlaced(row) || copied.get(row.channel) === "confirmed") continue;
     const family = JSON.stringify([rotations.get(row.sourceLabel), row.channel, row.computer.trim().toLowerCase(), true]);
-    const bounds = coverage.overlaps.get(family);
-    if (!bounds || row.timestampEpoch < bounds.fromMs || row.timestampEpoch > bounds.toMs) continue;
-    if (!Number.isInteger(row.eventRecordId) || row.eventRecordId <= 0 || !row.rawXml.trim()) continue;
+    const ranges = coverage.overlaps.get(family);
+    if (!ranges || !inRotationOverlap(ranges, row.timestampEpoch)) continue;
+    if (!Number.isInteger(row.eventRecordId) || row.eventRecordId <= 0 || !row.rawXml.trim()) {
+      copied.set(row.channel, "possible");
+      continue;
+    }
     const identity = JSON.stringify([
       family, row.provider, row.eventId, row.eventRecordId, row.eventRecordIdText ?? String(row.eventRecordId),
       row.timestampEpoch, row.timestamp,
@@ -971,7 +995,7 @@ function copiedRotationChannels(input: FilesComparisonInput, coverage: CaptureCo
       seen.set(identity, sources);
     }
     const source = sources.get(row.rawXml);
-    if (source !== undefined && source !== row.sourceLabel) copied.add(row.channel);
+    if (source !== undefined && source !== row.sourceLabel) copied.set(row.channel, "confirmed");
     else sources.set(row.rawXml, row.sourceLabel);
   }
   return copied;
@@ -1012,10 +1036,12 @@ export function compareLoadedFiles(input: FilesComparisonInput): ComparisonOutco
   );
   const copied = copiedRotationChannels(input, resolved);
   gaps.push(...limitGapLines(
-    [...copied].sort(byCharacterCode).map((channel) =>
-      `${channel} has duplicate events in overlapping EVTX files. Counts may include multiple copies.`
+    [...copied.keys()].sort(byCharacterCode).map((channel) =>
+      copied.get(channel) === "confirmed"
+        ? `${channel} has duplicate events in overlapping EVTX files. Counts may include multiple copies.`
+        : `${channel} may include duplicate events in overlapping EVTX files. A record ID or event XML is missing or invalid.`
     ),
-    "channel with duplicate events"
+    "rotation warning"
   ));
   const shortCaptures = spans
     .filter((capture) => capture.latestMs < prior.anchorEpoch)

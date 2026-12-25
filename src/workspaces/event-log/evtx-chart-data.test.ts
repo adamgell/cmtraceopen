@@ -333,10 +333,10 @@ describe("comparison deltas (spec 8.10, D15)", () => {
           expect(tile.sublabel).not.toMatch(/\u221e|Infinity|NaN|undefined|null|-/);
           // The arrow, the trend and the numbers always agree.
           if (tile.trend === "up") {
-            expect(tile.sublabel!.startsWith("\u25b2 ")).toBe(true);
+            expect(tile.sublabel).toMatch(/^\u25b2 /);
             expect(current).toBeGreaterThan(prior);
           } else if (tile.trend === "down") {
-            expect(tile.sublabel!.startsWith("\u25bc ")).toBe(true);
+            expect(tile.sublabel).toMatch(/^\u25bc /);
             expect(current).toBeLessThan(prior);
           } else {
             expect(tile.sublabel).not.toMatch(/\u25b2|\u25bc/);

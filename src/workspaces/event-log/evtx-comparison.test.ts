@@ -1425,6 +1425,45 @@ describe("compareLoadedFiles", () => {
         result: { channelsWithGaps: ["System"], gaps: [expect.stringContaining("System")] },
       });
       expect(records).toEqual(original);
+      const unknown = { ...sibling, eventRecordId: 0 };
+      for (const rows of [[unknown, ...records], [...records, unknown]]) {
+        expect(compareLoadedFiles(input(rows))).toMatchObject({
+          status: "partial",
+          result: { channelsWithGaps: ["System"], gaps: [expect.stringContaining("System has duplicate events")] },
+        });
+      }
+    });
+
+    it("marks a missing record ID inside an overlap uncertain and keeps both observations", () => {
+      const base = "host-a/System.evtx";
+      const at = firstEnd + HOUR;
+      const missing = record({ sourceLabel: base + ".1", timestampEpoch: at, timestamp: iso(at), eventRecordId: 0 });
+      const records = [
+        ...span(base + ".1", prior.fromMs, secondEnd),
+        ...span(base, firstEnd, ANCHOR),
+        missing,
+      ];
+      const partial = (total: number) => ({
+        status: "partial",
+        result: {
+          counts: { total }, channelsWithGaps: ["System"],
+          gaps: [expect.stringContaining("System may include duplicate events")],
+        },
+      });
+      expect(compareLoadedFiles(input(records))).toMatchObject(partial(4));
+      const blankXml = { ...missing, eventRecordId: missing.id, rawXml: "  " };
+      expect(compareLoadedFiles(input([...records.slice(0, -1), blankXml]))).toMatchObject(partial(4));
+      const sibling = record({ sourceLabel: base, timestampEpoch: at, timestamp: iso(at), eventRecordId: 0 });
+      expect(compareLoadedFiles(input([sibling, ...records]))).toMatchObject(partial(5));
+    });
+
+    it("keeps a missing record ID between disjoint overlaps complete", () => {
+      // The first two files touch at firstEnd. The next overlap starts at secondEnd - HOUR.
+      const at = firstEnd + HOUR;
+      const single = record({ sourceLabel: archive(secondEnd), timestampEpoch: at, timestamp: iso(at), eventRecordId: 0 });
+      expect(compareLoadedFiles(input([...rotation(), single]))).toMatchObject({
+        status: "complete", result: { counts: { total: 6 }, gaps: [], channelsWithGaps: [] },
+      });
     });
 
     it.each([prior.fromMs - 1, ANCHOR + 1])("ignores rotation copies outside both periods at %i", (at) => {
