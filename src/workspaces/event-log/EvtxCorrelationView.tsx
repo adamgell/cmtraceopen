@@ -663,8 +663,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     (marker: PlotMarker) => {
       if (data.updating || !hasItems) return;
       const item = itemsById.get(marker.id);
-      if (item === undefined) return;
-      if (item.origin.kind === "log") {
+      if (item?.origin.kind === "log") {
         // An archive text row is a grid record: the dock's resolver, over the strict log matcher.
         const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
         if (click.kind === "select") {
@@ -675,9 +674,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         }
         return;
       }
+      if (item === undefined) return;
       const resolution = resolveOriginRecords(item.origin, loadedEvidenceIndex());
-      if (resolution.kind === "notEvent") return; // a log entry was handled above
-      if (resolution.kind === "noUsableIdentity") {
+      if (resolution.kind === "notEvent") {
+        reply("A text-log line is not an event record, so there is no record to select.");
+      } else if (resolution.kind === "noUsableIdentity") {
         reply("This entry has no usable record identity, so no record is selected.");
       } else if (resolution.records.length === 1) {
         setActionMessage(null);
