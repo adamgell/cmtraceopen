@@ -28,10 +28,9 @@
  *
  * Colors come from the visual tokens and the theme; text sizes from the log list font size.
  */
-import { Fragment, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-components";
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
-import { CONNECTOR_STYLES, ConnectorSwatch, LegendItem, MarkerSwatch } from "./EvtxCorrelationLegendParts";
 import { useRailTextColors } from "./evtx-rail-text";
 import { EvtxCorrelationTicks } from "./EvtxCorrelationTicks";
 import type { CorrelationSizes } from "./evtx-correlation-sizes";
@@ -49,6 +48,11 @@ const CORRELATION_PLOT_HEIGHT_PX = 240;
 /** Spec 8.12: the dock draws 12 px markers, a 170 px label column and 24 px lanes. */
 const DOCK_MARKER_PX = 12;
 const DOCK_LANE_LABEL_PX = 170;
+/** Spec 8.11: an exact connector is 2.5 px solid, a candidate one 1.5 px dashed `5 4`. */
+export const CONNECTOR_STYLES = {
+  exact: { width: 2.5, dash: undefined },
+  candidate: { width: 1.5, dash: "5 4" },
+} as const;
 /** Spec 8.11: a pinned entry's fill is drawn at 55% opacity. Only the fill. */
 export const PINNED_FILL_OPACITY = 0.55;
 
@@ -307,6 +311,20 @@ export function EvtxCorrelationLanes({
     [plot.lanes],
   );
 
+  const axisRef = useRef<HTMLDivElement>(null);
+  const [axisWidth, setAxisWidth] = useState(0);
+  const hasWindow = plot.window !== null;
+  useLayoutEffect(() => {
+    const axis = axisRef.current;
+    if (!axis) return;
+    const measure = () => setAxisWidth(axis.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(axis);
+    return () => observer.disconnect();
+  }, [hasWindow]);
+
   if (plot.window === null) {
     return (
       <figure
@@ -361,7 +379,17 @@ export function EvtxCorrelationLanes({
   const trackHeight = Math.max(1, plot.lanes.length) * laneHeight;
   // With seconds always: a lane window can be as narrow as 10 s. The day (and year) join the label
   // when the window crosses midnight or is not in this year, so one clock never names two days.
-  const axisLabels = tickLabels(plot.ticks, timeZoneMode, { withSeconds: true });
+  const labels = tickLabels(plot.ticks, timeZoneMode, { withSeconds: true });
+  const last = labels.length - 1;
+  const labelWidth = Math.max(0, ...labels.map((label) => label.length)) * sizes.tick * 0.625;
+  // EvtxCorrelationTicks caps each label at 64% of an interval. Allow an 8 px gap too.
+  const spacing = Math.max(labelWidth / 0.64, 1.5 * labelWidth + 8);
+  const axisLabels = labels.filter((_, index) => {
+    if (axisWidth === 0 || index === 0) return true;
+    if (index === last) return axisWidth >= 2 * labelWidth + 8;
+    if (index === last / 2) return axisWidth >= 2 * spacing;
+    return axisWidth >= last * spacing;
+  });
 
   return (
     <figure
@@ -512,12 +540,21 @@ export function EvtxCorrelationLanes({
               );
             })}
           </div>
-          <div data-axis="" style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}>
+          <div ref={axisRef} data-axis="" style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}>
             <EvtxCorrelationTicks labels={axisLabels} size={sizes.tick} color={cardSecondary} />
           </div>
         </div>
       </div>
     </figure>
+  );
+}
+
+function LegendItem({ children, label, color, size }: { children: ReactNode; label: string; color: string; size: number }) {
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: `${size}px`, color }}>
+      {children}
+      {label}
+    </span>
   );
 }
 
@@ -528,7 +565,37 @@ export function EvtxCorrelationLanes({
  * "Not linked" where a marker says "No loaded link".
  */
 export function CorrelationLegend({ plot, sizes }: { plot: ChainPlot; sizes: CorrelationSizes }) {
+  const visuals = useEvtxVisualTokens();
   const { cardSecondary } = useRailTextColors();
+  const swatch = (strength: "exact" | "candidate") => (
+    <svg aria-hidden="true" width="28" height="6" style={{ flexShrink: 0 }}>
+      <line
+        x1="0"
+        x2="28"
+        y1="3"
+        y2="3"
+        strokeWidth={CONNECTOR_STYLES[strength].width}
+        strokeDasharray={CONNECTOR_STYLES[strength].dash}
+        style={{ stroke: visuals.strengths[strength].border, vectorEffect: "non-scaling-stroke" }}
+      />
+    </svg>
+  );
+  const shape = (radius: string, outlined: boolean) => (
+    <span
+      aria-hidden="true"
+      style={{
+        width: "10px",
+        height: "10px",
+        boxSizing: "border-box",
+        borderRadius: radius,
+        border: outlined
+          ? `1px ${visuals.strengths.notCausal.borderStyle} ${visuals.strengths.notCausal.border}`
+          : `1px solid ${tokens.colorNeutralForeground2}`,
+        backgroundColor: outlined ? "transparent" : tokens.colorNeutralForeground2,
+        flexShrink: 0,
+      }}
+    />
+  );
   return (
     <div
       role="group"
@@ -537,21 +604,21 @@ export function CorrelationLegend({ plot, sizes }: { plot: ChainPlot; sizes: Cor
       style={{ display: "flex", flexWrap: "wrap", columnGap: "14px", rowGap: "4px" }}
     >
       <LegendItem label="exact" color={cardSecondary} size={sizes.label}>
-        <ConnectorSwatch strength="exact" />
+        {swatch("exact")}
       </LegendItem>
       <LegendItem label="candidate" color={cardSecondary} size={sizes.label}>
-        <ConnectorSwatch strength="candidate" />
+        {swatch("candidate")}
       </LegendItem>
       {plot.showsNotLinkedLegend && (
         <LegendItem label={`${plot.notLinkedLabel.toLowerCase()} (no line)`} color={cardSecondary} size={sizes.label}>
-          <MarkerSwatch radius="50%" outlined />
+          {shape("50%", true)}
         </LegendItem>
       )}
       <LegendItem label="Event" color={cardSecondary} size={sizes.label}>
-        <MarkerSwatch radius="50%" outlined={false} />
+        {shape("50%", false)}
       </LegendItem>
       <LegendItem label="Log line" color={cardSecondary} size={sizes.label}>
-        <MarkerSwatch radius="3px" outlined={false} />
+        {shape("3px", false)}
       </LegendItem>
     </div>
   );
