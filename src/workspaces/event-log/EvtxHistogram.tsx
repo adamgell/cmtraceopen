@@ -340,7 +340,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
     () => solveBrushOpacity(brushPaletteFor(getThemeById(themeId))),
     [themeId],
   );
-  const [hover, setHover] = useState<number | null>(null);
+  const [hoverFraction, setHoverFraction] = useState<number | null>(null);
   const [hoverResizeEdge, setHoverResizeEdge] = useState(false);
   const [focused, setFocused] = useState(false);
   // Whether the plot is being used from the keyboard: set by Tab focus or a key, cleared by a press.
@@ -364,7 +364,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
       setDrag(null);
       setFrozen(null);
       setKeys(null);
-      setHover(null);
+      setHoverFraction(null);
       setHoverResizeEdge(false);
     }
   }
@@ -411,11 +411,13 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
         : "No timestamped events to chart."
       : null;
 
-  const indexAt = (event: ReactPointerEvent<HTMLElement>): number => {
+  const fractionAt = (event: ReactPointerEvent<HTMLElement>): number => {
     const rect = plotRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return 0;
-    return bucketIndexFromFraction((event.clientX - rect.left) / rect.width, count);
+    return (event.clientX - rect.left) / rect.width;
   };
+  const indexAt = (event: ReactPointerEvent<HTMLElement>) =>
+    bucketIndexFromFraction(fractionAt(event), count);
 
   const resizeAt = (resize: ResizeDrag, event: ReactPointerEvent<HTMLDivElement>) => {
     const { width } = event.currentTarget.getBoundingClientRect();
@@ -485,8 +487,9 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
 
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!ready || otherPointer(event)) return;
-    const index = indexAt(event);
-    setHover(index);
+    const fraction = fractionAt(event);
+    const index = bucketIndexFromFraction(fraction, count);
+    setHoverFraction(fraction);
     if (drag === null) {
       setHoverResizeEdge(resizeEdgeAt(event, appliedOnPlot) !== null);
       return;
@@ -564,7 +567,8 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
   // row for as long as focus stays on the plot, and nothing dismisses it (Escape clears the range).
   // The cursor bucket's text is shown inline in the caption line instead, which is persistent content,
   // and the slider's value text carries it for assistive technology.
-  const tipIndex = ready ? hover : null;
+  // A stationary pointer can span multiple grids as a live stream advances.
+  const tipIndex = ready && hoverFraction !== null ? bucketIndexFromFraction(hoverFraction, count) : null;
   const cursorBucket =
     ready && focused && keyboardMode && cursor < count ? view.buckets[cursor] : null;
   const hovered = tipIndex !== null && tipIndex < count ? view.buckets[tipIndex] : null;
@@ -664,7 +668,7 @@ export function EvtxHistogram({ records, loading }: EvtxHistogramProps) {
               onPointerLeave={(event) => {
                 if (otherPointer(event)) return;
                 pressRef.current = false;
-                setHover(null);
+                setHoverFraction(null);
                 setHoverResizeEdge(false);
               }}
               onKeyDown={onKeyDown}

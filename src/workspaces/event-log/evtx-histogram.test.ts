@@ -1,3 +1,4 @@
+import { requireFixture } from "../../test-utils/require-fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isWithinTimeRange } from "./evtx-filter";
 import {
@@ -628,6 +629,12 @@ describe("text", () => {
 });
 
 describe("axis ticks", () => {
+  it("distinguishes the two midnight edges of a full day", () => {
+    const day = buildHistogram([rec(utc(10, 6, 0, 0)), rec(utc(10, 6, 23, 59))], "utc");
+    const ticks = buildAxisTicks(day, "utc");
+    expect(ticks[0].label).toBe("Oct 6 00:00");
+    expect(ticks[ticks.length - 1].label).toBe("Oct 7 00:00");
+  });
   it("makes seven evenly spaced labels, each on a bucket edge", () => {
     const histogram = buildHistogram([rec(utc(10, 6, 9, 0)), rec(utc(10, 6, 14, 59))], "utc");
     const ticks = buildAxisTicks(histogram, "utc");
@@ -685,7 +692,7 @@ describe("bar geometry", () => {
   it("never draws a non-empty segment with under 2 px of colour, even one Critical event in a tall bucket", () => {
     const histogram = buildOf([{ Information: 5000, Critical: 1 }]);
     const segments = bucketSegments(histogram.buckets[0], fitScale(histogram));
-    const critical = segments.find((segment) => segment.level === "Critical")!;
+    const critical = requireFixture(segments.find((segment) => segment.level === "Critical"));
     // The segment's height includes its 1 px separator, so 2 px of colour is a 3 px segment.
     expect(critical.heightPx - SEPARATOR_PX).toBe(MIN_SEGMENT_PX);
     expect(MIN_SEGMENT_PX).toBe(2);
@@ -804,7 +811,7 @@ describe("the year in day labels", () => {
     for (const [from, to] of samples) {
       const histogram = buildHistogram([rec(from), rec(to)], "utc");
       expect(histogram.showYear, `${new Date(from).toISOString()}`).toBe(
-        timeRangeNeedsYear(histogram.domain!.startMs, histogram.domain!.endMs, "utc", PINNED_NOW),
+        timeRangeNeedsYear(requireFixture(histogram.domain).startMs, requireFixture(histogram.domain).endMs, "utc", PINNED_NOW),
       );
     }
   });

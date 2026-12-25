@@ -1,3 +1,4 @@
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -266,7 +267,7 @@ describe("dragging a range", () => {
     move(slider, x(7));
     expect(setTimeRangeSpy).not.toHaveBeenCalled();
     expect(storeRange()).toBeNull();
-    const draft = wash(container)!;
+    const draft = requireFixture(wash(container));
     expect(draft.dataset.evtxDraft).toBe("true");
     expect(percent(draft.style.left)).toBeCloseTo((3 / 72) * 100, CSS_PERCENT_DECIMALS);
     expect(percent(draft.style.right)).toBeCloseTo(((72 - 8) / 72) * 100, CSS_PERCENT_DECIMALS);
@@ -276,7 +277,7 @@ describe("dragging a range", () => {
     expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
     expect(setTimeRangeSpy).toHaveBeenCalledWith(rangeOf(3, 7));
     expect(storeRange()).toEqual(rangeOf(3, 7));
-    expect(wash(container)!.dataset.evtxDraft).toBe("false");
+    expect(requireFixture(wash(container)).dataset.evtxDraft).toBe("false");
     expect(edges(container).every((el) => el.style.borderLeft.includes("solid"))).toBe(true);
   });
 
@@ -397,17 +398,17 @@ describe("the chart and the chip name the year by one rule", () => {
   it("a chart of a single past year names the year, and a bucket brushed on it gives a chip with the same year", () => {
     const { slider, shown } = brushBucket(inYear(2024));
     expect(shown.showYear).toBe(true);
-    const chip = document.querySelector("[data-evtx-chip='timeRange'] span")!.textContent!;
+    const chip = requireFixture(requireFixture(document.querySelector("[data-evtx-chip='timeRange'] span")).textContent);
     expect(chip).toMatch(/^Time: brushed [A-Z][a-z]{2} \d{1,2} 2024 \d\d:\d\d/);
     expect(slider.getAttribute("aria-valuetext")).toMatch(/ 2024 \d\d:\d\d.* 2024 \d\d:\d\d \u00b7 .*time range [A-Z][a-z]{2} \d{1,2} 2024 /);
     // The year in the chip is the year in the chart's own labels.
-    expect(chip.match(/\b\d{4}\b/)![0]).toBe(slider.getAttribute("aria-valuetext")!.match(/\b\d{4}\b/)![0]);
+    expect(requireFixture(chip.match(/\b\d{4}\b/))[0]).toBe(requireFixture(requireFixture(slider.getAttribute("aria-valuetext")).match(/\b\d{4}\b/))[0]);
   });
 
   it("a chart within the current year names no year on either side", () => {
     const { slider, shown } = brushBucket(inYear(2026));
     expect(shown.showYear).toBe(false);
-    const chip = document.querySelector("[data-evtx-chip='timeRange'] span")!.textContent!;
+    const chip = requireFixture(requireFixture(document.querySelector("[data-evtx-chip='timeRange'] span")).textContent);
     expect(chip).not.toMatch(/\b20\d\d\b/);
     expect(slider.getAttribute("aria-valuetext")).not.toMatch(/\b20\d\d\b/);
   });
@@ -487,7 +488,7 @@ describe("a gesture that does not finish", () => {
     move(slider, x(8));
     const notPrevented = key(slider, "Escape");
     expect(notPrevented).toBe(false);
-    expect(wash(container)!.dataset.evtxDraft).toBe("false");
+    expect(requireFixture(wash(container)).dataset.evtxDraft).toBe("false");
     up(slider, x(8));
     expect(setTimeRangeSpy).not.toHaveBeenCalled();
     expect(storeRange()).toEqual(rangeOf(30, 33));
@@ -545,7 +546,7 @@ describe("the keyboard", () => {
     expect(slider).toHaveAttribute("aria-valuetext", describeBucket(histogram.buckets[71], "utc"));
     expect(slider.tabIndex).toBe(0);
     expect(slider).toHaveAttribute("aria-keyshortcuts");
-    const description = document.getElementById(slider.getAttribute("aria-describedby")!)!;
+    const description = requireFixture(document.getElementById(requireFixture(slider.getAttribute("aria-describedby"))));
     expect(description.textContent).toMatch(/Shift/);
     expect(description.textContent).toMatch(/Escape/);
   });
@@ -557,15 +558,15 @@ describe("the keyboard", () => {
     // The floating tooltip is for the pointer: at the keyboard cursor it would cover the chip row.
     expect(tooltip()).toBeNull();
     expect(cursorText()).toHaveTextContent(describeBucket(histogram.buckets[71], "utc"));
-    expect(cursorText()!.textContent).toBe(describeBucket(histogram.buckets[71], "utc"));
+    expect(requireFixture(cursorText()).textContent).toBe(describeBucket(histogram.buckets[71], "utc"));
     key(slider, "ArrowLeft");
     expect(tooltip()).toBeNull();
-    expect(cursorText()!.textContent).toBe(describeBucket(histogram.buckets[70], "utc"));
+    expect(requireFixture(cursorText()).textContent).toBe(describeBucket(histogram.buckets[70], "utc"));
     expect(slider).toHaveAttribute("aria-valuenow", "70");
     expect(slider).toHaveAttribute("aria-valuetext", describeBucket(histogram.buckets[70], "utc"));
     key(slider, "Home");
     expect(slider).toHaveAttribute("aria-valuenow", "0");
-    expect(cursorText()!.textContent).toBe(describeBucket(histogram.buckets[0], "utc"));
+    expect(requireFixture(cursorText()).textContent).toBe(describeBucket(histogram.buckets[0], "utc"));
     key(slider, "ArrowLeft");
     expect(slider).toHaveAttribute("aria-valuenow", "0");
     key(slider, "End");
@@ -586,7 +587,7 @@ describe("the keyboard", () => {
     up(slider, x(9));
     expect(cursorText()).toBeNull();
     key(slider, "ArrowLeft");
-    expect(cursorText()!.textContent).toBe(describeBucket(histogram.buckets[8], "utc"));
+    expect(requireFixture(cursorText()).textContent).toBe(describeBucket(histogram.buckets[8], "utc"));
     // Another press returns to the pointer: the line is for the keyboard only.
     down(slider, x(20));
     expect(cursorText()).toBeNull();
@@ -598,15 +599,15 @@ describe("the keyboard", () => {
     const { slider } = mount();
     // Tab focus is a focus event with no pointer press before it.
     fireEvent.focus(slider);
-    expect(cursorText()!.textContent).toBe(describeBucket(histogram.buckets[71], "utc"));
+    expect(requireFixture(cursorText()).textContent).toBe(describeBucket(histogram.buckets[71], "utc"));
     key(slider, "ArrowLeft");
-    expect(cursorText()!.textContent).toBe(describeBucket(histogram.buckets[70], "utc"));
+    expect(requireFixture(cursorText()).textContent).toBe(describeBucket(histogram.buckets[70], "utc"));
   });
 
   it("is a persistent line in the figure, not an overlay, and goes when focus leaves", () => {
     const { slider } = mount();
     fireEvent.focus(slider);
-    const line = cursorText()!;
+    const line = requireFixture(cursorText());
     expect(line.closest("figcaption")).not.toBeNull();
     expect(line.closest("[data-evtx-region='histogram']")).not.toBeNull();
     fireEvent.blur(slider);
@@ -628,7 +629,7 @@ describe("the keyboard", () => {
     expect(slider.getAttribute("aria-valuetext")).toContain(
       `selecting ${formatTimeRange(edge(69), edge(72), "utc")}`,
     );
-    expect(wash(container)!.dataset.evtxDraft).toBe("true");
+    expect(requireFixture(wash(container)).dataset.evtxDraft).toBe("true");
     expect(setTimeRangeSpy).not.toHaveBeenCalled();
     key(slider, "Enter");
     expect(setTimeRangeSpy).toHaveBeenCalledTimes(1);
@@ -667,12 +668,12 @@ describe("the keyboard", () => {
     seedRange(rangeOf(10, 14));
     fireEvent.focus(slider);
     key(slider, "ArrowRight", { shiftKey: true });
-    expect(wash(container)!.dataset.evtxDraft).toBe("true");
+    expect(requireFixture(wash(container)).dataset.evtxDraft).toBe("true");
     // The first Escape cancels the draft and is spent (preventDefault), so the workspace's window
     // handler, which skips a key that was already handled, leaves the applied range alone.
     expect(key(slider, "Escape")).toBe(false);
     expect(storeRange()).toEqual(rangeOf(10, 14));
-    expect(wash(container)!.dataset.evtxDraft).toBe("false");
+    expect(requireFixture(wash(container)).dataset.evtxDraft).toBe("false");
     // The second has nothing pending, is not prevented, and reaches that handler.
     expect(key(slider, "Escape")).toBe(true);
   });
@@ -745,8 +746,8 @@ describe("keeping the overlay and the Time chip in step", () => {
     const { container } = mount();
     expect(wash(container)).toBeNull();
     seedRange(rangeOf(10, 19));
-    expect(percent(wash(container)!.style.left)).toBeCloseTo((10 / 72) * 100, CSS_PERCENT_DECIMALS);
-    expect(percent(wash(container)!.style.right)).toBeCloseTo(((72 - 20) / 72) * 100, CSS_PERCENT_DECIMALS);
+    expect(percent(requireFixture(wash(container)).style.left)).toBeCloseTo((10 / 72) * 100, CSS_PERCENT_DECIMALS);
+    expect(percent(requireFixture(wash(container)).style.right)).toBeCloseTo(((72 - 20) / 72) * 100, CSS_PERCENT_DECIMALS);
     expect(edges(container)).toHaveLength(2);
   });
 
@@ -792,12 +793,12 @@ describe("keeping the overlay and the Time chip in step", () => {
   it("draws one edge fewer where a range runs past the plot, and clips the wash to it", () => {
     const { container } = mount();
     seedRange({ startMs: edge(0) - HOUR, endMs: edge(4) });
-    expect(percent(wash(container)!.style.left)).toBe(0);
-    expect(percent(wash(container)!.style.right)).toBeCloseTo(((72 - 4) / 72) * 100, CSS_PERCENT_DECIMALS);
+    expect(percent(requireFixture(wash(container)).style.left)).toBe(0);
+    expect(percent(requireFixture(wash(container)).style.right)).toBeCloseTo(((72 - 4) / 72) * 100, CSS_PERCENT_DECIMALS);
     expect(edges(container).map((el) => el.dataset.evtxEdge)).toEqual(["end"]);
     seedRange({ startMs: edge(70), endMs: edge(72) + HOUR });
     expect(edges(container).map((el) => el.dataset.evtxEdge)).toEqual(["start"]);
-    expect(percent(wash(container)!.style.right)).toBe(0);
+    expect(percent(requireFixture(wash(container)).style.right)).toBe(0);
   });
 
   it("says so, and draws no wash, when the range lies wholly off the charted events", () => {
@@ -907,7 +908,7 @@ describe("a load that ends a gesture", () => {
     expect(screen.getByRole("slider", { name: "Time range" })).toBe(slider);
     expect(slider).toHaveAttribute("aria-valuenow", "71");
     expect(slider).toHaveAttribute("aria-valuetext", describeBucket(histogram.buckets[71], "utc"));
-    expect(cursorText()!.textContent).toBe(describeBucket(histogram.buckets[71], "utc"));
+    expect(requireFixture(cursorText()).textContent).toBe(describeBucket(histogram.buckets[71], "utc"));
   });
 
   it("shows no stale grid and commits none after a load, when a Shift selection was pending", () => {
@@ -918,7 +919,7 @@ describe("a load that ends a gesture", () => {
       slider.focus();
     });
     key(slider, "ArrowLeft", { shiftKey: true });
-    expect(wash(container)!.dataset.evtxDraft).toBe("true");
+    expect(requireFixture(wash(container)).dataset.evtxDraft).toBe("true");
 
     // A load starts and ends with different events: a different grid.
     rerender(withChips([], true));
@@ -956,7 +957,7 @@ describe("a load that ends a gesture", () => {
     expect(cursorText()).toBeNull();
     // The keyboard then brings the line.
     key(slider, "ArrowLeft");
-    expect(cursorText()!.textContent).toBe(describeBucket(histogram.buckets[70], "utc"));
+    expect(requireFixture(cursorText()).textContent).toBe(describeBucket(histogram.buckets[70], "utc"));
   });
 
   it("does not let a finished press mark a later focus event as the pointer's", () => {
@@ -999,7 +1000,7 @@ describe("a load that ends a gesture", () => {
       ({ left: LEFT, top: 0, right: LEFT + 720, bottom: 56, width: 720, height: 56, x: LEFT, y: 0, toJSON: () => ({}) }) as DOMRect;
     down(slider, x(3));
     move(slider, x(8));
-    expect(wash(container)!.dataset.evtxDraft).toBe("true");
+    expect(requireFixture(wash(container)).dataset.evtxDraft).toBe("true");
     rerender(withChips(next, loading));
     if (!loading) {
       settle();

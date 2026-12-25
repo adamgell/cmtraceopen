@@ -1,3 +1,4 @@
+import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -78,8 +79,8 @@ function seed(overrides: Partial<ReturnType<typeof useEvtxStore.getState>> = {})
 const tooltip = () => document.querySelector<HTMLElement>("[data-evtx-tooltip]");
 
 function stubPlotRect(width = 720) {
-  const plot = document.querySelector<HTMLElement>('[data-evtx-region="histogram"] [data-evtx-layer="bars"]')!
-    .parentElement!;
+  const plot = requireFixture(requireFixture(document.querySelector<HTMLElement>('[data-evtx-region="histogram"] [data-evtx-layer="bars"]'))
+    .parentElement);
   plot.getBoundingClientRect = () =>
     ({ left: 100, top: 0, right: 100 + width, bottom: 56, width, height: 56, x: 100, y: 0, toJSON: () => ({}) }) as DOMRect;
   return plot;
@@ -116,7 +117,7 @@ describe("EvtxHistogram", () => {
     const { container } = render(<EvtxHistogram records={records} loading={false} />);
     const columns = container.querySelectorAll("[data-evtx-bucket]");
     expect(columns).toHaveLength(72);
-    const tokens = buildEvtxVisualTokens(getAllThemes().find((theme) => theme.id === "light")!);
+    const tokens = buildEvtxVisualTokens(requireFixture(getAllThemes().find((theme) => theme.id === "light")));
     const probe = document.createElement("div");
     const colorOf = (level: EvtxLevel) => {
       probe.style.backgroundColor = tokens.levels[level].barColor;
@@ -141,9 +142,9 @@ describe("EvtxHistogram", () => {
     const tall = Array.from({ length: 3000 }, (_, i) => rec(FIRST + 1000 + (i % 60) * 1000, "Information", i));
     const records = [...tall, rec(FIRST + 5000, "Critical", 9000), rec(FIRST + 3 * HOUR, "Information", 9001)];
     const { container } = render(<EvtxHistogram records={records} loading={false} />);
-    const critical = container.querySelector<HTMLElement>('[data-evtx-level="Critical"]')!;
+    const critical = requireFixture(container.querySelector<HTMLElement>('[data-evtx-level="Critical"]'));
     expect(critical.style.height).toBe("3px");
-    const column = critical.parentElement!;
+    const column = requireFixture(critical.parentElement);
     const total = [...column.querySelectorAll<HTMLElement>("[data-evtx-level]")].reduce(
       (sum, segment) => sum + parseFloat(segment.style.height),
       0,
@@ -178,11 +179,11 @@ describe("EvtxHistogram", () => {
     const slider = screen.getByRole("slider", { name: "Time range" });
     expect(slider.getAttribute("aria-valuetext")).toMatch(/ 2024 /);
     expect(screen.getByRole("figure").getAttribute("aria-label")).toMatch(/ 2024 /);
-    expect(view.container.querySelector("[data-evtx-tick]")!.textContent).toMatch(/ 2024 /);
+    expect(requireFixture(view.container.querySelector("[data-evtx-tick]")).textContent).toMatch(/ 2024 /);
     expect(within(screen.getByRole("table")).getAllByRole("rowheader")[0].textContent).toMatch(/ 2024 /);
     const plot = stubPlotRect(histogram.buckets.length * 10);
     fireEvent.pointerMove(plot, { clientX: 105 });
-    expect(tooltip()!.textContent).toMatch(/ 2024 /);
+    expect(requireFixture(tooltip()).textContent).toMatch(/ 2024 /);
     cleanup();
 
     const current = [rec(Date.UTC(2026, 2, 3, 10), "Information", 1), rec(Date.UTC(2026, 8, 1, 10), "Error", 2)];
@@ -190,7 +191,7 @@ describe("EvtxHistogram", () => {
     const slider2 = screen.getByRole("slider", { name: "Time range" });
     expect(slider2.getAttribute("aria-valuetext")).not.toMatch(/\b2026\b/);
     expect(screen.getByRole("figure").getAttribute("aria-label")).not.toMatch(/\b2026\b/);
-    expect(now.container.querySelector("[data-evtx-tick]")!.textContent).not.toMatch(/\b2026\b/);
+    expect(requireFixture(now.container.querySelector("[data-evtx-tick]")).textContent).not.toMatch(/\b2026\b/);
   });
 
   it("recolours the bars from the token map in every theme", () => {
@@ -201,7 +202,7 @@ describe("EvtxHistogram", () => {
       const map = buildEvtxVisualTokens(theme);
       const probe = document.createElement("div");
       for (const level of HISTOGRAM_STACK_ORDER) {
-        const segment = container.querySelector<HTMLElement>(`[data-evtx-level="${level}"]`)!;
+        const segment = requireFixture(container.querySelector<HTMLElement>(`[data-evtx-level="${level}"]`));
         probe.style.backgroundColor = map.levels[level].barColor;
         expect(segment.style.backgroundColor).toBe(probe.style.backgroundColor);
       }
@@ -226,20 +227,20 @@ describe("EvtxHistogram", () => {
     expect(ticks.map((tick) => tick.textContent)).toEqual(expected.map((tick) => tick.label));
     expect(ticks).toHaveLength(7);
     expect(ticks[0].textContent).toBe("Oct 6 10:20");
-    expect(ticks[0].parentElement!.style.color).toBe("var(--colorNeutralForeground2)");
+    expect(requireFixture(ticks[0].parentElement).style.color).toBe("var(--colorNeutralForeground2)");
   });
 
   it("sets the axis and legend type from the log list font size", () => {
     const records = dayOfEvents();
     useUiStore.setState({ logListFontSize: 20 });
     const { container } = render(<EvtxHistogram records={records} loading={false} />);
-    const axis = container.querySelector<HTMLElement>("[data-evtx-tick]")!.parentElement!;
+    const axis = requireFixture(requireFixture(container.querySelector<HTMLElement>("[data-evtx-tick]")).parentElement);
     expect(axis.style.fontSize).toBe("16px");
     expect(screen.getByRole("list", { name: "Levels" }).style.fontSize).toBe("17px");
     cleanup();
     useUiStore.setState({ logListFontSize: 13 });
     const small = render(<EvtxHistogram records={records} loading={false} />);
-    expect(small.container.querySelector<HTMLElement>("[data-evtx-tick]")!.parentElement!.style.fontSize).toBe("9px");
+    expect(requireFixture(requireFixture(small.container.querySelector<HTMLElement>("[data-evtx-tick]")).parentElement).style.fontSize).toBe("9px");
     expect(screen.getByRole("list", { name: "Levels" }).style.fontSize).toBe("10px");
     expect(screen.getByRole("list", { name: "Levels" }).style.minHeight).toBe("72px");
   });
@@ -269,9 +270,9 @@ describe("EvtxHistogram", () => {
     const records = [...dayOfEvents(), rec(null), rec(Number.NaN)];
     render(<EvtxHistogram records={records} loading={false} />);
     expect(screen.getByText(describeUntimed(2))).toBeInTheDocument();
-    const last = within(screen.getByRole("table")).getAllByRole("row").pop()!;
+    const last = requireFixture(within(screen.getByRole("table")).getAllByRole("row").pop());
     expect(within(last).getByRole("rowheader").textContent).toBe("Not charted: no timestamp");
-    expect(within(last).getAllByRole("cell").pop()!.textContent).toBe("2");
+    expect(requireFixture(within(last).getAllByRole("cell").pop()).textContent).toBe("2");
   });
 
   it("makes no untimed note or row when every event is placed", () => {
@@ -337,7 +338,7 @@ describe("EvtxHistogram", () => {
       height: slot.querySelector<HTMLElement>("[data-evtx-cursor-slot]")?.style.height,
     });
     const ready = render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
-    const slot = slotOf(ready.container)!;
+    const slot = requireFixture(slotOf(ready.container));
     expect(slot).not.toBeNull();
     const before = shape(slot);
     expect(before.tags).toEqual(["DIV"]);
@@ -362,7 +363,7 @@ describe("EvtxHistogram", () => {
 
   it("gives the cursor slot a fixed height and one line, so a long cursor text cannot change the figure's height", () => {
     const { container } = render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
-    const slot = container.querySelector<HTMLElement>("[data-evtx-cursor-slot]")!;
+    const slot = requireFixture(container.querySelector<HTMLElement>("[data-evtx-cursor-slot]"));
     // Fixed, not a minimum: text that wraps would otherwise add a line when the plot takes focus.
     expect(slot.style.height).toMatch(/^\d+px$/);
     expect(slot.style.minHeight).toBe("");
@@ -372,14 +373,14 @@ describe("EvtxHistogram", () => {
     expect(slot.style.lineHeight).toBe(slot.style.height);
     // The whole string is still carried by the slider's value text.
     fireEvent.focus(screen.getByRole("slider", { name: "Time range" }));
-    const text = container.querySelector("[data-evtx-cursor-text]")!.textContent!;
+    const text = requireFixture(requireFixture(container.querySelector("[data-evtx-cursor-text]")).textContent);
     expect(screen.getByRole("slider", { name: "Time range" }).getAttribute("aria-valuetext")).toContain(text);
   });
 
   it("puts the notes on a line of their own above the cursor slot, so a note and the cursor text never share a line", () => {
     seed({ coverageGaps: ["System: newest 2000 events shown (the channel may hold more)"] });
     const { container } = render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
-    const slot = container.querySelector<HTMLElement>("figure > figcaption")!;
+    const slot = requireFixture(container.querySelector<HTMLElement>("figure > figcaption"));
     const lines = [...slot.children] as HTMLElement[];
     expect(lines).toHaveLength(2);
     // Block elements, so each is a line of its own whatever the width.
@@ -492,6 +493,25 @@ describe("EvtxHistogram", () => {
     expect(container.querySelectorAll("[data-evtx-bucket]").length).not.toBe(widthBefore);
   });
 
+  it.each([3, 5])("keeps the tooltip under a stationary pointer when a live append rebuckets at day %i", (days) => {
+    vi.useFakeTimers({ now: PINNED_NOW });
+    const first = dayOfEvents();
+    const { rerender } = render(<EvtxHistogram records={first} loading={false} />);
+    fireEvent.pointerMove(stubPlotRect(720), { clientX: 819 });
+    expect(tooltip()).toHaveAttribute("data-evtx-tooltip", "71");
+
+    const more = [...first, rec(FIRST + days * DAY, "Error", 9999)];
+    const { buckets, showYear } = buildHistogram(more, "utc");
+    const last = buckets[buckets.length - 1];
+    if (!last || buckets.length === 72) throw new Error("Expected a changed, nonempty bucket grid");
+    rerender(<EvtxHistogram records={more} loading={false} />);
+    act(() => { vi.advanceTimersByTime(DERIVATION_THROTTLE_MS - 1); });
+    expect(tooltip()).toHaveAttribute("data-evtx-tooltip", "71");
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(tooltip()).toHaveAttribute("data-evtx-tooltip", String(buckets.length - 1));
+    expect(tooltip()).toHaveTextContent(describeBucket(last, "utc", showYear));
+  });
+
   it("shows a bucket's tooltip on hover with its counts and zone, and drops it when the pointer leaves", () => {
     const records = dayOfEvents();
     render(<EvtxHistogram records={records} loading={false} />);
@@ -517,7 +537,7 @@ describe("EvtxHistogram", () => {
     expect(screen.queryByRole("tooltip")).toBeNull();
     // Its words are in the table and the slider's value text, which assistive technology reaches.
     expect(within(screen.getByRole("table")).getAllByRole("rowheader").map((cell) => cell.textContent)).toContain(
-      tooltip()!.textContent,
+      requireFixture(tooltip()).textContent,
     );
   });
 
@@ -536,13 +556,13 @@ describe("EvtxHistogram", () => {
   it("reads the zone from the store: local mode relabels the legend with the offset", () => {
     const records = dayOfEvents();
     render(<EvtxHistogram records={records} loading={false} />);
-    expect(within(screen.getByRole("list", { name: "Levels" })).getAllByRole("listitem").pop()!.textContent).toBe("UTC");
+    expect(requireFixture(within(screen.getByRole("list", { name: "Levels" })).getAllByRole("listitem").pop()).textContent).toBe("UTC");
     act(() => {
       useEvtxStore.setState({ timeZoneMode: "local" });
     });
     const histogram = buildHistogram(records, "local");
-    const zone = timeZoneLabel("local", histogram.domain!.startMs);
-    expect(within(screen.getByRole("list", { name: "Levels" })).getAllByRole("listitem").pop()!.textContent).toBe(zone);
+    const zone = timeZoneLabel("local", requireFixture(histogram.domain).startMs);
+    expect(requireFixture(within(screen.getByRole("list", { name: "Levels" })).getAllByRole("listitem").pop()).textContent).toBe(zone);
     expect(screen.getByRole("figure", { name: describeFigure(histogram, "local") })).toBeInTheDocument();
   });
 
@@ -600,7 +620,7 @@ describe("EvtxHistogram", () => {
         // The outline is the forced-colors rule alone: nothing outside the query draws one.
         expect(base(segment, "outline-style")).toEqual([]);
       }
-      const bars = container.querySelector<HTMLElement>('[data-evtx-layer="bars"]')!;
+      const bars = requireFixture(container.querySelector<HTMLElement>('[data-evtx-layer="bars"]'));
       expect(forced(bars, "forced-color-adjust")).toEqual(["none"]);
     });
 
@@ -609,7 +629,7 @@ describe("EvtxHistogram", () => {
       const swatches = within(screen.getByRole("list", { name: "Levels" }))
         .getAllByRole("listitem")
         .slice(0, 5)
-        .map((item) => item.querySelector<HTMLElement>("span")!);
+        .map((item) => requireFixture(item.querySelector<HTMLElement>("span")));
       expect(swatches).toHaveLength(5);
       for (const swatch of swatches) {
         expect(forced(swatch, "outline-color")).toEqual(["canvastext"]);
@@ -621,7 +641,7 @@ describe("EvtxHistogram", () => {
 
     it("drops the wash, so the forced edge borders carry the range", () => {
       const { container } = brushed();
-      const wash = container.querySelector<HTMLElement>('[data-evtx-layer="wash"]')!;
+      const wash = requireFixture(container.querySelector<HTMLElement>('[data-evtx-layer="wash"]'));
       expect(forced(wash, "display")).toEqual(["none"]);
       expect(base(wash, "display")).toEqual([]);
       const edges = container.querySelectorAll<HTMLElement>('[data-evtx-layer="edge"]');
