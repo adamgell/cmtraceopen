@@ -286,7 +286,9 @@ describe("a compact row", () => {
       expect(row.querySelector('[data-rail-part="description"]')).not.toBeNull();
       expect(within(row).getByRole("button", { name: /^Open in correlation view: / })).toBeInTheDocument();
     }
-    expect(compact[0]!.querySelector('[data-rail-part="description"]')!.textContent).toMatch(/no single link/);
+    expect(compact[0]!.querySelector('[data-rail-part="description"]')!.textContent).toBe(
+      "The ambiguous group of 3 entries includes ActivityId z. No single link between two of them is established.",
+    );
     expect(compact[1]!.querySelector('[data-rail-part="description"]')!.textContent).toMatch(/coverage gap stops a link/);
   });
 

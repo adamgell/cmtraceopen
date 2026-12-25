@@ -20,8 +20,8 @@
  * (#838 ruling 1): the diagnosis details list error-token events only, and
  * evtx-diagnosis-correlation-source.test.ts keeps it so.
  *
- * Deferred, with the phase that owns each (that phase's change must touch this file):
- * - "{n} nearby, not linked": Phase 10c (Chains tab data).
+ * No producer supplies nearby entries yet (#838, decision A). The Chains tab can display the
+ * group once it has data. Until then, reporting zero would imply that a search ran.
  *
  * The coverage note (item 2) comes from the loaded sources rather than the diagnosis, so it shows
  * while a first build is pending and after one failed; `EvtxCoverageBanner` owns it. One keyed
@@ -34,7 +34,7 @@
  * row's text. It claims only what it names: a row past the render cap is counted, not listed, and
  * a gap that arrived after the summary has no row, so the grid banner names both.
  */
-import { Fragment, memo, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, memo, useMemo, useState, type CSSProperties } from "react";
 import {
   createFocusOutlineStyle,
   Link,
@@ -42,17 +42,18 @@ import {
   tokens,
 } from "@fluentui/react-components";
 import { ArrowRight12Regular } from "@fluentui/react-icons";
-import { LOG_MONOSPACE_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
-import { useUiStore } from "../../stores/ui-store";
+import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { useCoverageClaim } from "./evtx-coverage-claims";
 import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
+import { Disclosure, RailCard, useRailSizes, type RailSizes } from "./EvtxRailParts";
 import { useRailTextColors } from "./evtx-rail-text";
 import { EvtxArchiveRecordAction, type ArchiveRecordNavigation } from "./EvtxArchiveRecordAction";
+import { chainCountForGaps, correlationChainCount } from "./evtx-correlation-chains";
+import { coverageGapNotice, edgeInputNotice, uncorrelatedOriginsNotice } from "./evtx-correlation-copy";
+import { openChainInCorrelationView, openUnplacedInCorrelationView } from "./evtx-correlation-actions";
 import { archiveLogOrigin } from "./evtx-correlation-origin-index";
-import { edgeInputNotice } from "./evtx-correlation-copy";
-import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { describeUnplaced, unplacedCardLine } from "./evtx-unplaced";
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import {
@@ -248,21 +249,6 @@ function evidenceLabel(evidence: DiagnosisEvidence, includeOrigin = false): stri
 
 function evidenceText(evidence: DiagnosisEvidence[]): string {
   return evidence.map((item) => evidenceLabel(item, true)).join("; ");
-}
-
-interface RailSizes {
-  /** Base size: the user's log list font size. */
-  f: number;
-  small: number;
-  caption: number;
-}
-
-function useRailSizes(): RailSizes {
-  const logListFontSize = useUiStore((s) => s.logListFontSize);
-  return useMemo(() => {
-    const f = getLogListMetrics(logListFontSize).fontSize;
-    return { f, small: Math.max(10, f - 2), caption: Math.max(10, f - 3) };
-  }, [logListFontSize]);
 }
 
 function Count({ value }: { value: number }) {
@@ -643,59 +629,6 @@ function OverviewBlock({
   );
 }
 
-function RailCard({
-  title,
-  sizes,
-  stale = false,
-  caption,
-  children,
-}: {
-  title: string;
-  sizes: RailSizes;
-  /** Its numbers are from the previous build: dimmed and marked busy. */
-  stale?: boolean;
-  /** Said at the right of the title, in the muted card color (spec 8.13: "click to filter"). */
-  caption?: string;
-  children: ReactNode;
-}) {
-  const { cardSecondary } = useRailTextColors();
-  return (
-    <section
-      aria-label={title}
-      aria-busy={stale || undefined}
-      style={{
-        opacity: stale ? 0.6 : 1,
-        display: "grid",
-        gap: "8px",
-        padding: "10px 12px",
-        borderRadius: "6px",
-        backgroundColor: tokens.colorNeutralBackground1,
-        border: `1px solid ${tokens.colorNeutralStroke2}`,
-      }}
-    >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px" }}>
-        <span
-          style={{
-            fontSize: `${sizes.caption}px`,
-            fontWeight: 700,
-            letterSpacing: "0.08em",
-            textTransform: "uppercase",
-            color: cardSecondary,
-          }}
-        >
-          {title}
-        </span>
-        {caption !== undefined && (
-          <span style={{ fontSize: `${sizes.caption}px`, fontWeight: 400, color: cardSecondary }}>
-            {caption}
-          </span>
-        )}
-      </div>
-      {children}
-    </section>
-  );
-}
-
 function LevelMixCard({
   levelMix,
   total,
@@ -898,6 +831,8 @@ function TopEventIdsCard({
  *   headline is "unknown", never 0;
  * - when edges were not all loaded the counts are of the loaded ones and the shortfall is stated
  *   in the Correlation view's own words;
+ * - the engine's gaps can leave the number unproven (`chainCountForGaps`, the rule the Chains tab
+ *   asks): the headline is then "unknown", with the gap notes below it;
  * - a coverage blocked row is a coverage state and is counted apart, never as a correlation;
  * - a session known to hold no edge at all has nothing to summarise, so there is no card.
  */
@@ -914,13 +849,14 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
   const unplacedToReview = counts !== null && unplacedView.present;
   const lineStyle = { fontSize: `${sizes.small}px`, color: tokens.colorNeutralForeground2 };
   const mutedStyle = { fontSize: `${sizes.small}px`, color: cardSecondary };
-  const known = counts !== null && counts.edges.totalEdges !== null;
+  // The number the gaps allow: the Chains tab's rule, so the card and the tab never disagree on it.
+  const correlations = counts === null ? null : chainCountForGaps(correlationChainCount(counts.model.counts), counts.gaps);
+  const known = counts !== null && counts.edges.totalEdges !== null && correlations !== null;
   // A session known to hold no edge has nothing to summarise, unless it has unplaced items to review.
   if (counts !== null && counts.edges.totalEdges === 0 && counts.model.edgeInputComplete && !unplacedToReview) {
     return null;
   }
   const rows = counts?.model.counts;
-  const correlations = rows === undefined ? 0 : rows.exact + rows.candidate + rows.ambiguous;
   const shortfall =
     counts === null
       ? null
@@ -951,6 +887,15 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
         </div>
       )}
       {shortfall !== null && <div style={mutedStyle}>{shortfall}</div>}
+      {counts !== null && (
+        <>
+          {/* What the engine's gaps leave unproven, in the notes the Correlation view and the Chains tab show. */}
+          {coverageGapNotice(counts.gaps) !== null && <div style={mutedStyle}>{coverageGapNotice(counts.gaps)}</div>}
+          {uncorrelatedOriginsNotice(counts.gaps) !== null && (
+            <div style={mutedStyle}>{uncorrelatedOriginsNotice(counts.gaps)}</div>
+          )}
+        </>
+      )}
       {unplacedLine !== null && (
         <div style={unplacedKnown ? lineStyle : mutedStyle} data-testid="correlation-card-unplaced">
           {unplacedLine}
@@ -960,7 +905,7 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
         <Link
           as="button"
           type="button"
-          onClick={() => openUnplacedList()}
+          onClick={() => openUnplacedInCorrelationView()}
           style={{ justifySelf: "start", fontSize: `${sizes.small}px`, fontWeight: 600 }}
         >
           Review unplaced lines <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
@@ -969,7 +914,7 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
       <Link
         as="button"
         type="button"
-        onClick={() => openCorrelationView()}
+        onClick={() => openChainInCorrelationView()}
         style={{ justifySelf: "start", fontSize: `${sizes.small}px`, fontWeight: 600 }}
       >
         Open correlation view <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
@@ -1022,67 +967,6 @@ function OmittedRows({
       {omittedLabel(count, singular)}
     </span>
   ) : null;
-}
-
-/**
- * A disclosure whose open state lives in the caller, so it survives the diagnosis being rebuilt.
- * The body is a bounded, focusable scroll region.
- */
-function Disclosure({
-  label,
-  open,
-  onOpenChange,
-  sizes,
-  stale = false,
-  children,
-}: {
-  label: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  sizes: RailSizes;
-  /** The label's count and the rows are from the previous build. The rows inherit the dimming. */
-  stale?: boolean;
-  children: ReactNode;
-}) {
-  const labelId = useId();
-  return (
-    <details
-      open={open}
-      aria-busy={stale || undefined}
-      style={{
-        opacity: stale ? 0.6 : 1,
-        padding: "8px 12px",
-        borderRadius: "6px",
-        backgroundColor: tokens.colorNeutralBackground1,
-        border: `1px solid ${tokens.colorNeutralStroke2}`,
-      }}
-    >
-      <summary
-        id={labelId}
-        onClick={(event) => {
-          event.preventDefault();
-          onOpenChange(!open);
-        }}
-        style={{ cursor: "pointer", fontSize: `${sizes.small}px`, fontWeight: 600 }}
-      >
-        {label}
-      </summary>
-      <div
-        aria-labelledby={labelId}
-        role="region"
-        tabIndex={0}
-        style={{
-          display: "grid",
-          gap: "8px",
-          marginTop: "8px",
-          maxHeight: "min(420px, 50vh)",
-          overflowY: "auto",
-        }}
-      >
-        {children}
-      </div>
-    </details>
-  );
 }
 
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
