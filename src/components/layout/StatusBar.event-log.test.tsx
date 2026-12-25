@@ -867,7 +867,10 @@ describe("StatusBar Event Logs content", () => {
         // The refresh clears the records and the loaded channels in the set that raises isLoading,
         // so the same event and the same channel come back as a change from nothing.
         await runLoad(
-          () => useEvtxStore.getState().refreshLoadedChannels(),
+          async () => {
+            const generation = await useEvtxStore.getState().refreshLoadedChannels();
+            expect(generation).toBe(useEvtxStore.getState().loadGeneration);
+          },
           () => channelReply("System", [{ ...before }]),
           () => {
             expect(useEvtxStore.getState().records).toHaveLength(0);
