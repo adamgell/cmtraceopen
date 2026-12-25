@@ -145,7 +145,7 @@ export function EvtxViewStrip() {
   const custom = useEvtxViewStore((s) => s.views);
   const views = useMemo(() => listViews(custom), [custom]);
 
-  // The criteria on screen, as a saved filter would capture them.
+  // Match and save the same applied filters. Keep a draft-only search visible in the search box.
   const filterLevels = useEvtxStore((s) => s.filterLevels);
   const filterEventIds = useEvtxStore((s) => s.filterEventIds);
   const timeWindow = useEvtxStore((s) => s.timeWindow);
@@ -153,7 +153,6 @@ export function EvtxViewStrip() {
   const filterSearch = useEvtxStore((s) => s.filterSearch);
   const filterSearchDraft = useEvtxStore((s) => s.filterSearchDraft);
   const quickFilter = useEvtxStore((s) => s.quickFilter);
-  const quickFilterDraft = useEvtxStore((s) => s.quickFilterDraft);
   const groupBy = useEvtxStore((s) => s.groupBy);
   const current = useMemo(
     () =>
@@ -163,9 +162,9 @@ export function EvtxViewStrip() {
         timeWindow,
         selectedChannels,
         filterSearch,
-        filterSearchDraft,
+        filterSearchDraft: filterSearch.trim() ? null : filterSearchDraft,
         quickFilter,
-        quickFilterDraft,
+        quickFilterDraft: null, // An unfinished edit in More filters does not change the grid.
         groupBy,
       }),
     [
@@ -176,7 +175,6 @@ export function EvtxViewStrip() {
       filterSearch,
       filterSearchDraft,
       quickFilter,
-      quickFilterDraft,
       groupBy,
     ],
   );
@@ -283,7 +281,7 @@ export function EvtxViewStrip() {
       .getState()
       .create(
         name,
-        captureCriteria(useEvtxStore.getState()),
+        current,
         includeLayout ? captureLayout(useEvtxLayoutStore.getState()) : null,
       );
     if (!result.ok) return result.reason;
@@ -301,7 +299,7 @@ export function EvtxViewStrip() {
   const updateFromCurrent = (view: EvtxView) => {
     const result = useEvtxViewStore
       .getState()
-      .update(view.id, captureCriteria(useEvtxStore.getState()), captureLayout(useEvtxLayoutStore.getState()));
+      .update(view.id, current, captureLayout(useEvtxLayoutStore.getState()));
     if (result.ok) {
       clearMessages();
       announce(`Updated ${view.name} from the current filters.`);

@@ -649,6 +649,7 @@ describe("sanitizeViewBody", () => {
       ["a numeric quick-filter case flag", "criteria.onLoad.quickFilter.caseSensitive", 1],
       ["a string quick-filter highlight flag", "criteria.onLoad.quickFilter.highlight", "yes"],
       ["a numeric quick-filter query", "criteria.onLoad.quickFilter.query", 5],
+      ["an invalid quick-filter field query", "criteria.onLoad.quickFilter.query", "level:erro"],
       ["a quick filter that is a string", "criteria.onLoad.quickFilter", "x"],
       ["an unknown grouping", "criteria.afterLoad.groupBy", [...body().criteria.afterLoad.groupBy, "nope"]],
       ["a repeated grouping", "criteria.afterLoad.groupBy", ["provider", "provider"]],

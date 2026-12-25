@@ -22,7 +22,7 @@ import { viewImportSummary } from "./EvtxViewDialogs";
 import { EvtxViewStrip, exportFileStem } from "./EvtxViewStrip";
 import { requireElement, requireSelector } from "./evtx-test-dom";
 import { pickRailTextColors } from "./evtx-rail-text";
-import { DEFAULT_QUICK_FILTER } from "./evtx-filter";
+import { DEFAULT_QUICK_FILTER, selectVisibleRecords } from "./evtx-filter";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { captureCriteria, sanitizeCriteria } from "./evtx-saved-filters";
 import { cancelActiveLoad, useEvtxStore } from "./evtx-store";
@@ -587,6 +587,21 @@ describe("EvtxViewStrip", () => {
       expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     });
 
+    it("replays an applied search when a later edit is incomplete", async () => {
+      store().setFilterSearch("level:error");
+      store().setFilterSearch("level:erro");
+      const dialog = openDialog();
+      fireEvent.change(within(dialog).getByRole("textbox", { name: /Name/ }), { target: { value: "Search errors" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(store().filterSearchDraft).toBe("level:erro");
+      expect(pressed("Search errors")).toBe("true");
+      act(() => store().setFilterSearch(""));
+      fireEvent.click(card("Search errors"));
+      expect(store().filterSearch).toBe("level:error");
+      expect(store().filterSearchDraft).toBeNull();
+    });
+
     it("saves the filters and the layout that are applied now", async () => {
       store().setFilterEventIds("41");
       store().setTimeWindow("7d");
@@ -742,6 +757,37 @@ describe("EvtxViewStrip context menu", () => {
     fireEvent.click(within(menu).getByRole("menuitem", { name: item }));
   };
   const itemNames = (menu: HTMLElement) => within(menu).getAllByRole("menuitem").map((i) => i.textContent);
+
+  it.each(["New view", "Update from current"])("%s replays the applied quick filter while an invalid draft is pending", async (action) => {
+    SELECTION_FILES();
+    const error: EvtxRecord = { ...RECORD, id: 2, eventRecordId: 102, level: "Error" };
+    useEvtxStore.setState({ records: [RECORD, error] });
+    store().setTimeWindow("all");
+    if (action === "Update from current") makeView("Errors");
+    store().setQuickFilter({ ...DEFAULT_QUICK_FILTER, mode: "fieldQuery", query: "level:error" });
+    store().setQuickFilter({ ...store().quickFilter, query: "level:erro" });
+    const visible = () => selectVisibleRecords({ ...store(), scopeRecords: null }).map((row) => row.id);
+    expect(store().quickFilterDraft?.query).toBe("level:erro");
+    expect(visible()).toEqual([2]);
+    render(<EvtxViewStrip />);
+    if (action === "New view") {
+      fireEvent.click(card("New view"));
+      const dialog = within(screen.getByRole("dialog", { name: "New view" }));
+      fireEvent.change(dialog.getByRole("textbox", { name: /Name/ }), { target: { value: "Errors" } });
+      fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    } else {
+      await choose("Errors", "Update from current");
+    }
+    expect(store().quickFilterDraft?.query).toBe("level:erro");
+    act(() => store().setQuickFilter(DEFAULT_QUICK_FILTER));
+    expect(visible()).toEqual([1, 2]);
+    fireEvent.click(card("Errors"));
+    expect(pressed("Errors")).toBe("true");
+    expect(visible()).toEqual([2]);
+    expect(store().quickFilter.query).toBe("level:error");
+    expect(store().quickFilterDraft).toBeNull();
+  });
 
   describe("what it offers", () => {
     it("offers the five actions on a custom view, in the spec's order", async () => {

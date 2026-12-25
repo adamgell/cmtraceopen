@@ -22,6 +22,7 @@ import {
   EVTX_LEVELS,
   EVTX_LEVEL_RANK,
   parseEventIdSelectors,
+  quickFilterApplies,
   type EvtxQuickFilter,
 } from "./evtx-filter";
 import {
@@ -337,6 +338,8 @@ export function sanitizeViewBody(input: unknown): EvtxViewBody | null {
   // An Event ID list that does not parse reads nothing on a live refetch (evtx-store.ts), so a view
   // carrying one would empty the grid when applied.
   if (parseEventIdSelectors(criteria.beforeLoad.eventIds).invalid) return null;
+  // Replaying an invalid quick filter would silently clear the restriction.
+  if (!quickFilterApplies(criteria.onLoad.quickFilter)) return null;
   if (!survives(input.criteria, criteria)) return null;
 
   const layout = readLayout(input.layout);
