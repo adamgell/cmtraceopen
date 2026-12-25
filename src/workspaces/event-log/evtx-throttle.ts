@@ -3,28 +3,35 @@
  * rail's cards and the histogram. Kept out of both so neither depends on the other's module.
  */
 import { useLayoutEffect, useRef, useState } from "react";
+import type { EvtxRecord } from "./types";
 
-/** Derived summaries publish at most once per this long (the 75 ms precedent of the analysis pump). */
 export const DERIVATION_THROTTLE_MS = 75;
+const NO_RECORDS: readonly EvtxRecord[] = [];
 
-/**
- * `value`, published at most once per `delayMs`: the first change starts a timer that publishes the
- * latest value when it fires, and further changes do not restart it (the analysis pump's precedent).
- * A pure trailing debounce would starve the cards while a tail never goes quiet for the delay. The
- * first value is immediate.
- */
-export function useThrottledValue<T>(value: T, delayMs: number): T {
-  const [published, setPublished] = useState(value);
+export function useThrottledRecords(records: readonly EvtxRecord[], delayMs: number): readonly EvtxRecord[] {
+  const reset = records.length === 0;
+  return useThrottledValue(reset ? NO_RECORDS : records, delayMs, reset);
+}
+
+/** Publish on a fixed interval so steady traffic cannot starve updates. Reset clears pending work. */
+export function useThrottledValue<T>(value: T, delayMs: number, reset = false): T {
+  const [published, setPublished] = useState(() => value);
   const latestRef = useRef(value);
   const timerRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     latestRef.current = value;
+    if (reset) {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+      if (!Object.is(published, value)) setPublished(() => value);
+      return;
+    }
     if (Object.is(published, value) || timerRef.current !== null) return;
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
-      setPublished(latestRef.current);
+      setPublished(() => latestRef.current);
     }, delayMs);
-  }, [value, published, delayMs]);
+  }, [value, published, delayMs, reset]);
   useLayoutEffect(
     () => () => {
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -32,5 +39,5 @@ export function useThrottledValue<T>(value: T, delayMs: number): T {
     },
     [],
   );
-  return published;
+  return reset ? value : published;
 }

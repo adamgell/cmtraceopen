@@ -461,7 +461,9 @@ describe("EventLogWorkspace three-column shell", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Charts" }));
     expect(screen.getByRole("tab", { name: "Charts" })).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByTestId("evtx-charts-view", {}, { timeout: 10_000 })).toBeVisible();
-    expect(screen.getAllByRole("figure")).toHaveLength(4);
+    const charts = screen.getByRole("tabpanel", { name: "Charts" });
+    expect(within(charts).getAllByRole("figure")).toHaveLength(4);
+    expect(screen.getAllByRole("figure")).toHaveLength(5);
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 

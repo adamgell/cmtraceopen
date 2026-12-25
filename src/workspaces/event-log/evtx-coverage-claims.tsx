@@ -20,9 +20,51 @@ import {
   createContext,
   useContext,
   useLayoutEffect,
+  useMemo,
   useState,
   type ReactNode,
 } from "react";
+import { coverageDisclosureKey, formatCoverageGap, isTailOmissionSummary, legacyCoverageDisclosureKey } from "./evtx-coverage";
+import { useEvtxStore } from "./evtx-store";
+import type { EvtxCoverageGap } from "./types";
+
+export interface CoverageEntry {
+  key: string;
+  text: string;
+  group: "gap" | "denied" | "total" | "polling";
+}
+
+export function useCoverageEntries(): CoverageEntry[] {
+  const legacy = useEvtxStore((s) => s.coverageGaps);
+  const structured = useEvtxStore((s) => s.coverageDetails);
+  const tail = useEvtxStore((s) => s.tailCoverageGaps);
+  const manifest = useEvtxStore((s) => s.sourceManifest?.coverage);
+  return useMemo(() => {
+    const entries = new Map<string, CoverageEntry>();
+    for (const text of legacy) {
+      const key = legacyCoverageDisclosureKey(text);
+      if (!entries.has(key)) entries.set(key, { key, text, group: "gap" });
+    }
+    const legacyOnly = new Set(entries.keys());
+    const add = (gap: EvtxCoverageGap) => {
+      const key = coverageDisclosureKey(gap);
+      const text = formatCoverageGap(gap);
+      const legacyKey = legacyCoverageDisclosureKey(text);
+      if (legacyOnly.delete(legacyKey) && key !== legacyKey) entries.delete(legacyKey);
+      const previous = entries.get(key);
+      const group = isTailOmissionSummary(gap) ? "total"
+        : gap.kind === "tailPollingFallback" ? "polling"
+        : gap.kind === "accessDenied" ? "denied" : "gap";
+      if (!previous || previous.group === "gap") {
+        entries.set(key, { key, text: previous?.text ?? text, group });
+      }
+    };
+    tail.forEach(add);
+    structured.forEach(add);
+    for (const { path, reason, kind } of manifest ?? []) add({ source: path, reason, kind });
+    return [...entries.values()];
+  }, [legacy, tail, structured, manifest]);
+}
 
 export interface CoverageClaim {
   /** Keys of the gaps the surface shows. */
