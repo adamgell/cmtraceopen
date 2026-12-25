@@ -1,6 +1,104 @@
 use super::*;
 
 #[test]
+fn unplaced_preview_bounds_both_messages_without_losing_navigation() {
+    let lead = "Enrollment failed for ";
+    let upn = "jane.doe@long-identity.fixture.redaction-boundary.example.invalid";
+    let text = format!("{lead}{} {upn}", "x".repeat(8192 - lead.len() - 55));
+    let mut event = record(17, 0, &text);
+    event.timestamp.clear();
+    event.timestamp_epoch = None;
+    let log = LogEntry {
+        line_number: 7,
+        message: format!("ordinary projected log entry {}", "山".repeat(3000)),
+        timestamp: None,
+        file_path: "C:/logs/example.log".to_string(),
+        ..LogEntry::default()
+    };
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    session.append(vec![event], vec![log]).unwrap();
+    session.finalize().unwrap();
+    let page = session.page(0, 1).unwrap();
+    assert_eq!(page.total_unplaced, 2);
+    assert_eq!(page.unplaced_preview.len(), 2);
+    let rows = serde_json::to_value(&page.unplaced_preview).unwrap();
+    for kind in ["event", "log"] {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["origin"]["kind"] == kind)
+            .unwrap();
+        let message = row["message"].as_str().expect("missing unplaced message");
+        assert!(message.len() <= 8 * 1024);
+        if kind == "event" {
+            assert!(message.starts_with(lead));
+            assert!(!message.contains("jane.doe"));
+            assert_eq!(row["origin"]["recordId"], 17);
+            assert!(!row["origin"]["stableId"].as_str().unwrap().is_empty());
+        } else {
+            assert!(message.starts_with("ordinary projected log entry 山"));
+            assert!(!message.contains('\u{fffd}'));
+            assert_eq!(row["origin"]["file"], "C:/logs/example.log");
+            assert_eq!(row["origin"]["line"], 7);
+        }
+    }
+}
+
+#[test]
+fn unplaced_preview_shares_the_byte_budget_and_counts_omitted_messages() {
+    let mut records = correlated_records(200);
+    let message = "ordinary\tinformational\tevent\t".repeat(320);
+    for id in 201..=280 {
+        let mut event = record(id, 0, &message);
+        event.timestamp.clear();
+        event.timestamp_epoch = None;
+        records.push(event);
+    }
+    let session = finalized_session(records);
+    let timeline = session.finalized_timeline().unwrap();
+    let page = session.page(0, 1).unwrap();
+    assert_eq!(page.total_unplaced, 80);
+    assert_eq!(page.unplaced_preview.len(), 80);
+    assert!(!page.edges_preview.is_empty());
+    assert!(!page.coverage_gaps_preview.is_empty());
+    assert_eq!(
+        page.edges_preview,
+        timeline.edges[..timeline
+            .edges
+            .len()
+            .min(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)]
+    );
+    assert_eq!(
+        page.coverage_gaps_preview,
+        timeline.coverage_gaps[..timeline
+            .coverage_gaps
+            .len()
+            .min(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)]
+    );
+    let mut omitted_messages = 0;
+    for (row, original) in page.unplaced_preview.iter().zip(&timeline.unplaced) {
+        assert_eq!(row.origin, original.origin);
+        assert_eq!(row.reason, original.reason);
+        assert!(!original.message_projected);
+        if row.message_projected {
+            omitted_messages += 1;
+            assert!(row.message.contains("omitted"));
+        } else {
+            assert_eq!(row.message, original.message);
+            assert!(row.message.contains('\t'));
+        }
+    }
+    assert!((1..80).contains(&omitted_messages));
+    let previews = (
+        &page.unplaced_preview,
+        &page.edges_preview,
+        &page.coverage_gaps_preview,
+    );
+    assert!(serialized_len(&previews).unwrap() <= MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES);
+}
+
+#[test]
 fn evidence_omissions_belong_to_each_finding_and_its_event_copy() {
     let mut summary = finalized_session(vec![mdm_success_record(1)])
         .diagnosis_snapshot()

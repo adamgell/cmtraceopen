@@ -541,11 +541,28 @@ impl EventLogAnalysisSession {
         let status = self.status();
         let include_previews = offset == 0;
         let mut preview_bytes = MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES.saturating_sub(4_096);
-        let unplaced_preview = if include_previews {
-            bounded_preview(timeline.unplaced.iter(), &mut preview_bytes)
-        } else {
-            Vec::new()
-        };
+        // Reserve navigation first. Short messages can cost less than a flagged placeholder.
+        let mut unplaced_preview = Vec::new();
+        let mut deferred_messages = Vec::new();
+        if include_previews {
+            for original in timeline
+                .unplaced
+                .iter()
+                .take(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)
+            {
+                let mut row = original.clone();
+                row.message = "Message omitted by the preview limit".to_owned();
+                row.message_projected = true;
+                let full = serialized_len(original)?;
+                let reserved = serialized_len(&row)?.min(full);
+                let Some(remaining) = preview_bytes.checked_sub(reserved + 1) else {
+                    break;
+                };
+                preview_bytes = remaining;
+                unplaced_preview.push(row);
+                deferred_messages.push((original, full - reserved));
+            }
+        }
         let edges_preview = if include_previews {
             bounded_preview(timeline.edges.iter(), &mut preview_bytes)
         } else {
@@ -556,6 +573,14 @@ impl EventLogAnalysisSession {
         } else {
             Vec::new()
         };
+        // A large message cannot block a later small one. Restore the original projection flag too.
+        for (row, (original, extra)) in unplaced_preview.iter_mut().zip(deferred_messages) {
+            if extra <= preview_bytes {
+                preview_bytes -= extra;
+                row.message.clone_from(&original.message);
+                row.message_projected = original.message_projected;
+            }
+        }
         let mut page = EventLogAnalysisTimelinePage {
             session_id: status.session_id,
             revision: status.revision,
