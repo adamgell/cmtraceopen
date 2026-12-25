@@ -124,6 +124,13 @@ fn wrapped_diagnostic(key: &str, row: &str) -> bool {
     }
 }
 
+fn is_identity_field(key: &str) -> bool {
+    matches!(
+        key,
+        "domainname" | "tenantname" | "tenantid" | "deviceid" | "thumbprint" | "useridentity"
+    )
+}
+
 fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range<usize>> {
     let mut start = start;
     let mut lines = input.get(start..)?.split_inclusive('\n');
@@ -134,10 +141,7 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
         }
         start += candidate.len();
     };
-    if !matches!(
-        key,
-        "domainname" | "tenantname" | "tenantid" | "deviceid" | "thumbprint" | "useridentity"
-    ) {
+    if !is_identity_field(key) {
         return wrapped_diagnostic(key, line.trim()).then_some(start..start + line.len());
     }
     let row = line.trim();
@@ -183,6 +187,24 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
         }
     }
     Some(start..start + line.len())
+}
+
+/// Only recognized status labels are structural. Arbitrary text before a
+/// delimiter must still pass through literal masking.
+pub(super) fn status_label_ranges(
+    input: &str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    field_line_re().captures_iter(input).filter_map(|fields| {
+        let label = fields.get(1)?;
+        let name = label.as_str();
+        if !name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b' ' | b'\t' | b'-'))
+        {
+            return None;
+        }
+        apply_field(&mut DsregcmdFacts::default(), &normalize_key(name), "").then(|| label.range())
+    })
 }
 
 /// A credential payload is never promoted to a diagnostic. Identity-shaped

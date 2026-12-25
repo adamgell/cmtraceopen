@@ -242,6 +242,20 @@ fn upn_patterns() -> &'static (Regex, Regex) {
     })
 }
 
+/// Check only the current line and its immediate continuation. A complete
+/// address on the second line takes precedence over a wrapped match.
+pub(crate) fn starts_wrapped_upn(value: &str) -> bool {
+    let len: usize = value.split_inclusive('\n').take(2).map(str::len).sum();
+    let pair = &value[..len];
+    let (ordinary, wrapped) = upn_patterns();
+    wrapped.find(pair).is_some_and(|candidate| {
+        candidate.start() == 0
+            && ordinary
+                .find(pair)
+                .is_none_or(|address| address.start() >= candidate.end())
+    })
+}
+
 /// The profile segment of a user path, in either slash direction.
 ///
 /// Both profile roots are covered: `Users` and the legacy

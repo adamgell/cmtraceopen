@@ -9,6 +9,7 @@ import {
   analyzeDsregcmd,
   analyzeIntuneLogs,
   discoverSccmEnvironment,
+  exportDsregcmdShareableBundle,
   getSafeErrorMessage,
   graphGetAuthStatus,
   graphAuthenticate,
@@ -115,6 +116,21 @@ function makeHostileErrorProxy(secretPrefix: string): {
 
 beforeEach(() => {
   vi.mocked(invoke).mockReset();
+});
+
+describe("DsRegCmd shareable export IPC response validation", () => {
+  it("accepts a finite artifact count and rejects nonfinite counts", async () => {
+    const result = { bundlePath: "C:/exports/shareable", artifactCount: 1 };
+    vi.mocked(invoke).mockResolvedValueOnce(result);
+    await expect(exportDsregcmdShareableBundle("C:/capture", "C:/exports")).resolves.toEqual(result);
+
+    for (const artifactCount of [NaN, Infinity]) {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...result, artifactCount });
+      await expect(exportDsregcmdShareableBundle("C:/capture", "C:/exports")).rejects.toThrow(
+        "Command 'export_dsregcmd_shareable_bundle' returned an invalid response.",
+      );
+    }
+  });
 });
 
 describe("event export session IPC response validation", () => {

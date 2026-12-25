@@ -494,12 +494,17 @@ fn status_text_that_does_not_parse_still_gets_the_shaped_rules() {
 /// A value too short to be told apart from prose is not scrubbed out of it.
 #[test]
 fn a_short_value_does_not_scrub_unrelated_narrative() {
-    let capture = " TenantId : ad\n TenantName : ad\n DeviceId : ad\n";
-    let projected = redacted_status_text(capture);
-
-    assert!(
-        projected.contains("ad"),
-        "a two-character value was scrubbed out of the capture: {projected:?}"
+    let capture = concat!(
+        " TenantId : ad\n TenantName : ad\n DeviceId : ad\n",
+        " Server Message : discovery failed for ad\n",
+    );
+    let tenant = redact_field_value("tenant", "ad");
+    let device = redact_field_value("sensitive", "ad");
+    assert_eq!(
+        redacted_status_text(capture),
+        format!(
+            " TenantId : {tenant}\n TenantName : {tenant}\n DeviceId : {device}\n Server Message : discovery failed for ad\n"
+        )
     );
 }
 
@@ -574,10 +579,15 @@ fn domain_history_keeps_first_token_and_strictest_boundary() {
 fn short_domain_fields_preserve_physical_lines_and_missing_values() {
     let display_name = redact_field_value("tenant", "domainname");
     let domain = redact_field_value("tenant", "zx");
-    let input = " TenantName : DomainName\r\n DomainName = ZX  \r\n";
+    let input = concat!(
+        " TenantName : DomainName\r\n DomainName = ZX  \r\n",
+        " Server Message : discovery failed for DomainName\r\n",
+    );
     assert_eq!(
         redacted_status_text(input),
-        format!(" TenantName : {display_name}\r\n {display_name} = {domain}  \r\n")
+        format!(
+            " TenantName : {display_name}\r\n DomainName = {domain}  \r\n Server Message : discovery failed for {display_name}\r\n"
+        )
     );
 
     let missing = " DomainName :\r\n Server Message : proof row\r\n DomainName : n/a\r\n";

@@ -1,0 +1,211 @@
+use cmtraceopen_parser::dsregcmd::{redacted_bundle_artifacts, DsregcmdBundleArtifact};
+
+const STATUS: &str = "evidence/command-output/dsregcmd-status.txt";
+
+fn project_one_artifact(path: &str, text: &str) -> String {
+    redacted_bundle_artifacts(
+        "AzureAdJoined : YES\n",
+        Default::default(),
+        vec![DsregcmdBundleArtifact {
+            relative_path: path.into(),
+            text: text.into(),
+        }],
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    )
+    .expect("the synthetic bundle projects")
+    .pop()
+    .expect("one projected artifact")
+    .text
+}
+
+#[test]
+fn nested_review_notes_mask_identities_by_field_name() {
+    let tenant = "99999999-8888-4777-8666-555555555555";
+    let app = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
+    let notes = serde_json::json!({"notes": [{
+        "TenantId": tenant, "Account Name": "Administrator", "appId": app
+    }]});
+    let text = project_one_artifact("evidence/review/notes.json", &notes.to_string());
+    let published: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let note = &published["notes"][0];
+    assert_eq!(note["appId"], app);
+    assert!(!published.to_string().contains(tenant));
+    assert_eq!(note["Account Name"], "restricted");
+}
+
+#[test]
+fn non_string_accounts_are_indistinguishable_in_review_notes() {
+    use serde_json::json;
+
+    let notes = json!({"notes": [
+        {"Account Name": 123456, "id": 1, "codes": [401]},
+        {"Account Name": ["Administrator", "operator"], "id": 1, "codes": [401]}
+    ]});
+    let text = project_one_artifact("evidence/review/notes.json", &notes.to_string());
+    let published: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let safe = json!({"Account Name": "restricted", "id": 1, "codes": [401]});
+    assert_eq!(published, json!({"notes": [safe, safe]}));
+}
+
+#[test]
+fn typed_event_and_scp_members_keep_their_formats() {
+    use serde_json::json;
+
+    let project = |path, input: serde_json::Value| {
+        serde_json::from_str::<serde_json::Value>(&project_one_artifact(path, &input.to_string()))
+            .unwrap()
+    };
+    let events = project(
+        "evidence/event-logs/dsregcmd-events.json",
+        json!({"entries": [{"id": 1, "computer": "PC1", "message": "Registration failed at step 3."}]}),
+    );
+    let entry = &events["entries"][0];
+    assert_eq!(entry["id"], 1);
+    assert_eq!(entry["message"], "Registration failed at step 3.");
+    assert!(entry["computer"].as_str().unwrap().starts_with("[host:"));
+
+    let scp = project(
+        "evidence/connectivity/scp-query.json",
+        json!({"scpFound": true, "tenantDomain": "LAB", "keywords": ["azureADName:LAB"]}),
+    );
+    let domain = scp["tenantDomain"].as_str().unwrap();
+    assert!(domain.starts_with("[tenant:"));
+    assert_eq!(scp["scpFound"], true);
+    assert_eq!(scp["keywords"], json!([format!("azureADName:{domain}")]));
+}
+
+#[test]
+fn status_keeps_wrapped_messages_together_for_redaction() {
+    let status = concat!(
+        "AzureAdJoined : YES\r\n",
+        "Server Message : jane.doe@\r\n  example.invalid\r\n",
+        "Server Message : setup.exe -Password\r\n  hunter2\r\n",
+        "Client ErrorCode : 0x801c03f2\r\n",
+    );
+    let text = project_one_artifact(STATUS, status);
+    assert!(text.contains("Client ErrorCode : 0x801c03f2"));
+    assert!(!text.contains("jane.doe"));
+    assert!(!text.contains("example.invalid"));
+    assert!(!text.contains("hunter2"));
+}
+
+#[test]
+fn domain_identity_does_not_erase_join_state_labels() {
+    let status = "AzureAdJoined : YES\r\nDomainName : JOINED\r\nDomainJoined : YES\r\n";
+    let text = project_one_artifact(STATUS, status);
+    assert!(text.contains("DomainName : [tenant:"));
+    assert!(text.contains("AzureAdJoined : YES"));
+    assert!(text.contains("DomainJoined : YES"));
+}
+
+#[test]
+fn status_masks_both_parts_of_a_short_wrapped_user_identity() {
+    let status = concat!(
+        "AzureAdJoined : YES\r\n",
+        "User Identity : jane@\r\n  example.invalid\r\n",
+        "Client ErrorCode : 0x801c03f2\r\n",
+    );
+    let text = project_one_artifact(STATUS, status);
+    assert!(text.contains("Client ErrorCode : 0x801c03f2"));
+    assert!(!text.contains("jane"));
+    assert!(!text.contains("example.invalid"));
+}
+
+#[test]
+fn malformed_typed_json_identities_block_export_but_nulls_survive() {
+    use serde_json::json;
+
+    let events = "evidence/event-logs/dsregcmd-events.json";
+    let scp = "evidence/connectivity/scp-query.json";
+    for (path, input) in [
+        (events, json!({"entries": [{"id": 1, "computer": null}]})),
+        (
+            scp,
+            json!({"scpFound": true, "tenantDomain": null, "azureadId": null, "domainController": null}),
+        ),
+    ] {
+        let text = project_one_artifact(path, &input.to_string());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            input
+        );
+    }
+
+    let mut accepted = Vec::new();
+    for (path, input) in [
+        (events, json!({"entries": [{"id": 1, "computer": ["PC1"]}]})),
+        (events, json!({"entries": [{"id": 2, "computer": 123456}]})),
+        (scp, json!({"scpFound": true, "tenantDomain": ["LAB"]})),
+        (scp, json!({"scpFound": true, "azureadId": 123456})),
+        (
+            scp,
+            json!({"scpFound": true, "domainController": {"name": "PC1"}}),
+        ),
+    ] {
+        let result = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            vec![DsregcmdBundleArtifact {
+                relative_path: path.into(),
+                text: input.to_string(),
+            }],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        );
+        if result.is_ok() {
+            accepted.push(input);
+        }
+    }
+    assert!(accepted.is_empty(), "export accepted {accepted:?}");
+}
+
+#[test]
+fn review_tenant_masks_status_mentions_in_either_artifact_order() {
+    let tenant = "99999999-8888-4777-8666-555555555555";
+    let app = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
+    let capture =
+        format!("AzureAdJoined : YES\r\nServer Message : discovery failed for {tenant}\r\n");
+    let status = DsregcmdBundleArtifact {
+        relative_path: STATUS.into(),
+        text: capture.clone(),
+    };
+    let notes = DsregcmdBundleArtifact {
+        relative_path: "evidence/review/notes.json".into(),
+        text: serde_json::json!({"notes": [{"TenantId": tenant, "appId": app}]}).to_string(),
+    };
+    for artifacts in [vec![status.clone(), notes.clone()], vec![notes, status]] {
+        let published = redacted_bundle_artifacts(
+            &capture,
+            Default::default(),
+            artifacts,
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        let status = published
+            .iter()
+            .find(|a| a.relative_path == STATUS)
+            .unwrap();
+        assert!(status
+            .text
+            .contains("Server Message : discovery failed for"));
+        assert!(!status.text.contains(tenant));
+        let notes = published
+            .iter()
+            .find(|a| a.relative_path != STATUS)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&notes.text).unwrap();
+        assert!(!value.to_string().contains(tenant));
+        assert_eq!(value["notes"][0]["appId"], app);
+    }
+}
+
+#[test]
+fn domain_identity_does_not_erase_the_hyphenated_sync_join_label() {
+    let status = concat!(
+        "AzureAdJoined : YES\r\n",
+        "DomainName : FALLBACK\r\n",
+        "Fallback to Sync-Join : ENABLED\r\n",
+    );
+    let text = project_one_artifact(STATUS, status);
+    assert!(text.contains("DomainName : [tenant:"));
+    assert!(text.contains("Fallback to Sync-Join : ENABLED"));
+}
