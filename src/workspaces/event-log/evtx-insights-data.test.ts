@@ -637,6 +637,38 @@ describe("scopeForFinding", () => {
     expect(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
   });
 
+  it.each([true, false])("links a compacted provider only to its masked mail account (visible=%s)", (visible) => {
+    // Native UPN vector in intune/apps/windows/common/redaction.rs.
+    const account = "alice@contoso.example";
+    const padding = "y".repeat(4200);
+    const raw = visible ? `Provider ${account} ${padding}` : `Provider ${padding} ${account}`;
+    const token = "[upn:71502daf0141f764]";
+    const provider = displayReference(raw.replace(account, token));
+    expect(provider.includes(token)).toBe(visible);
+    const finding = findingWith(evidence({ recordId: 1001, provider }));
+    const original = record(1, { provider: raw });
+    const other = record(2, { eventRecordId: 1001, provider: raw.replace("alice", "carol") });
+    const loaded = [other, original];
+    expect.soft(findingForRecord([finding], original, loaded)).toBe(finding);
+    expect.soft(findingForRecord([finding], other, [other])).toBeNull();
+    const scope = find(finding, loaded);
+    expect.soft(scope.records).toEqual([original]);
+    expect.soft(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
+    expect(find(finding, [other]).counts.notLoaded).toBe(1);
+  });
+
+  it("masks each address before projecting profile names in long evidence", () => {
+    const sourceLabel = `C:\\Users\\user@example.invalid\\a.b+dev@EXAMPLE.invalid\\${"x".repeat(4200)}.evtx`;
+    const source = displayReference(sourceLabel
+      .replace("user@example.invalid", "[upn:e894b4468a075309]")
+      .replace("a.b+dev@EXAMPLE.invalid", "[upn:5181f017c1f6391f]"));
+    const finding = findingWith(evidence({ recordId: 1001, source }));
+    const original = record(1, { sourceLabel });
+    const other = record(1, { sourceLabel: sourceLabel.replace("EXAMPLE", "example") });
+    expect(find(finding, [original]).records).toEqual([original]);
+    expect(find(finding, [other]).records).toEqual([]);
+  });
+
   it("links a compacted, masked profile path only when the projected path identifies one record", () => {
     const sourceLabel = `C:\\Users\\J\u00f6rg Example\\Cases\\${"x".repeat(5000)}.evtx`;
     const source = displayReference(sourceLabel.replace("J\u00f6rg Example", "[user:280f07ec1ec21bc9]"));

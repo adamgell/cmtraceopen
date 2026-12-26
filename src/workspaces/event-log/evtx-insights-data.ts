@@ -277,7 +277,7 @@ export const ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES = 4096;
 const ENGINE_DISPLAY_SUFFIX = /\.\.\.\[(0|[1-9][0-9]*) bytes; digest=([0-9a-f]{8})\]$/;
 
 /** Mirror stable_token in windows/common/redaction.rs using the original UTF-8 bytes. */
-function pathToken(kind: "user" | "host", value: string): string {
+function displayToken(kind: "user" | "host" | "upn", value: string): string {
   let hash = 0xcbf29ce484222325n;
   for (const byte of new TextEncoder().encode(value)) {
     hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
@@ -285,21 +285,26 @@ function pathToken(kind: "user" | "host", value: string): string {
   return `[${kind}:${hash.toString(16).padStart(16, "0")}]`;
 }
 
-/** Apply native path rules in order before checking diagnosis display compaction. */
-function projectDisplayPaths(raw: string): string {
-  const profiles = raw.replace(
+/** Apply native identifier rules in order before checking diagnosis display compaction. */
+function projectDisplayIdentifiers(raw: string): string {
+  // Consume a whole local part even without a domain to avoid retrying every suffix.
+  const accounts = raw.includes("@") ? raw.replace(
+    /[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?/g,
+    (part) => part.includes("@") ? displayToken("upn", part) : part,
+  ) : raw;
+  const profiles = accounts.replace(
     /([\\/]{1,2}(?:Users|Documents and Settings)[\\/]{1,2})([^\\/\r\n"]+)/giu,
     (_match, root: string, segment: string) => {
       const name = segment.replace(/\p{White_Space}+$/u, "");
       const unquoted = name.replace(/^['"]+|['"]+$/g, "").replace(/\p{White_Space}+$/u, "");
       if (/^\[[a-z]+:[0-9a-fA-F]{16}\]$/.test(unquoted)) return root + segment;
-      return root + pathToken("user", name) + segment.slice(name.length);
+      return root + displayToken("user", name) + segment.slice(name.length);
     },
   );
   // unc_host_re preserves the prefix. A doubled separator after a drive colon is local.
   return profiles.replace(
     /((?:^|[\p{White_Space}"'=,;(])\\{2,4})([^\p{White_Space}\\/"'\x5b,;.][^\p{White_Space}\\/"',;]*)/gu,
-    (_match, prefix: string, host: string) => prefix + pathToken("host", host),
+    (_match, prefix: string, host: string) => prefix + displayToken("host", host),
   );
 }
 
@@ -316,8 +321,8 @@ function isDisplayCompactionOf(compacted: string, raw: string): boolean | null {
   const limit = ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES;
   const found = ENGINE_DISPLAY_SUFFIX.exec(compacted);
   if (!found) return null;
-  // A literal suffix survives when the exact text fits after path redaction.
-  const projected = projectDisplayPaths(raw);
+  // A literal suffix survives when the exact text fits after identifier redaction.
+  const projected = projectDisplayIdentifiers(raw);
   if (compacted === raw || compacted === projected) {
     return compacted.length <= limit && utf8Fingerprint(compacted, 0).byteLength <= limit;
   }
