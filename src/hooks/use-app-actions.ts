@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { exportDsregcmdShareableBundle, inspectPathKind, revealInFileManager } from "../lib/commands";
+import { getBaseName } from "../lib/file-paths";
 import {
   analyzeDsregcmdPath,
   analyzeDsregcmdSource,
@@ -147,7 +148,7 @@ export interface AppActionHandlers {
   openKnownSourceById: (sourceId: string, trigger: string) => Promise<void>;
   pasteDsregcmdSource: () => Promise<void>;
   captureDsregcmdSource: () => Promise<void>;
-  exportDsregcmdBundle: () => Promise<void>;
+  exportDsregcmdBundle: () => Promise<void | { unrevealedFolderName: string }>;
   showFindBar: () => void;
   findNext: (trigger: string) => void;
   findPrevious: (trigger: string) => void;
@@ -649,7 +650,11 @@ export function useAppActions(): AppActionHandlers {
       dsregcmdBundlePath,
       destinationPath,
     );
-    await revealInFileManager(exported.bundlePath);
+    try {
+      await revealInFileManager(exported.bundlePath);
+    } catch {
+      return { unrevealedFolderName: getBaseName(exported.bundlePath) };
+    }
   }, [dsregcmdBundlePath, isSourceCommandBusy]);
 
   const showFindBar = useCallback(() => {

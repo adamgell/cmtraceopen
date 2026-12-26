@@ -110,6 +110,23 @@ beforeEach(() => {
 const NO_HEADER_BUTTONS = /^(Capture|Paste|Open (Text File|Evidence Folder))/;
 
 describe("DsregcmdWorkspace fixtures", () => {
+  it("shows where the shareable bundle was saved when its folder could not be opened", async () => {
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
+      ...sourceContext(),
+      bundlePath: "C:/fixture/private-capture",
+    });
+    exportDsregcmdBundle.mockResolvedValueOnce({ unrevealedFolderName: "dsregcmd-shareable-001" });
+    render(<DsregcmdSidebar />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));
+
+    expect(await screen.findByText("Shareable bundle saved.")).toBeInTheDocument();
+    expect(screen.getByText(
+      "Could not open the exported folder. Look for dsregcmd-shareable-001 in the destination you chose.",
+    )).toBeInTheDocument();
+    expect(screen.queryByText("Could not finish the shareable export.")).toBeNull();
+  });
+
   it("shows an export error beside the capture action", async () => {
     useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
       ...sourceContext(),

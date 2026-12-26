@@ -133,15 +133,36 @@ export function DsregcmdSidebar() {
   const resultRevision = useDsregcmdStore((s) => s.resultRevision);
   const { exportDsregcmdBundle } = useAppActions();
   const [isExporting, setIsExporting] = useState(false);
-  const [exportError, setExportError] = useState<{ revision: number; detail: string } | null>(null);
+  const [exportNotice, setExportNotice] = useState<{
+    revision: number;
+    kind: "error" | "info";
+    message: string;
+    detail?: string;
+  } | null>(null);
 
   async function exportBundle() {
-    setExportError(null);
+    setExportNotice(null);
     setIsExporting(true);
     try {
-      await exportDsregcmdBundle();
+      const saved = await exportDsregcmdBundle();
+      if (saved) {
+        setExportNotice({
+          revision: resultRevision,
+          kind: "info",
+          message: "Shareable bundle saved.",
+          detail: saved.unrevealedFolderName
+            ? `Could not open the exported folder. Look for ${saved.unrevealedFolderName} in the destination you chose.`
+            : "Could not open the exported folder. Open the destination you chose to find the shareable copy.",
+        });
+      }
     } catch (error) {
-      setExportError({ revision: resultRevision, detail: getSafeErrorMessage(error) });
+      const detail = getSafeErrorMessage(error);
+      setExportNotice({
+        revision: resultRevision,
+        kind: "error",
+        message: "Could not finish the shareable export.",
+        detail: /[\\/]/.test(detail) ? undefined : detail,
+      });
     } finally {
       setIsExporting(false);
     }
@@ -391,15 +412,16 @@ export function DsregcmdSidebar() {
               disabled={isAnalyzing || isExporting}
               onClick={() => void exportBundle()}
             />
-            {exportError?.revision === resultRevision && (
+            {exportNotice?.revision === resultRevision && (
               <SourceStatusNotice
-                kind="error"
-                message="Could not finish the shareable export."
-                detail={exportError.detail}
+                kind={exportNotice.kind}
+                message={exportNotice.message}
+                detail={exportNotice.detail}
               />
             )}
             <div style={{ marginTop: "4px" }}>
-              Export a copy with identity details masked. The original bundle stays unchanged.
+              The copy masks identity fields. Messages may still contain private details. Review the copy before sharing.
+              The export preserves the original bundle.
             </div>
           </div>
         )}

@@ -115,6 +115,21 @@ describe("openPathForActiveWorkspace dsregcmd", () => {
       expect(revealInFileManager).toHaveBeenCalledWith(exportedPath);
     });
 
+    it("returns only the generated folder name when export succeeds but reveal fails", async () => {
+      vi.mocked(open).mockResolvedValueOnce(destination);
+      revealInFileManager.mockRejectedValueOnce(new Error(`Could not reveal ${exportedPath} from ${bundlePath}`));
+      const { result } = renderHook(() => useAppActions());
+
+      await act(async () => {
+        await expect(result.current.exportDsregcmdBundle()).resolves.toEqual({
+          unrevealedFolderName: "shareable",
+        });
+      });
+
+      expect(exportDsregcmdShareableBundle).toHaveBeenCalledWith(bundlePath, destination);
+      expect(revealInFileManager).toHaveBeenCalledWith(exportedPath);
+    });
+
     it("skips the write when the folder picker is cancelled", async () => {
       vi.mocked(open).mockResolvedValueOnce(null);
       const { result } = renderHook(() => useAppActions());

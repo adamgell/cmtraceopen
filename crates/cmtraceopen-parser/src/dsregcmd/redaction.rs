@@ -739,6 +739,16 @@ pub fn redacted_bundle_artifacts(
     mut artifacts: Vec<DsregcmdBundleArtifact>,
     evaluated_at: Timestamp,
 ) -> Result<Vec<DsregcmdBundleArtifact>, String> {
+    let mut output_paths = std::collections::HashSet::new();
+    for artifact in &artifacts {
+        let path = artifact.relative_path.replace('\\', "/");
+        // The native writer regenerates the root manifest.
+        if !path.eq_ignore_ascii_case("manifest.json") && !output_paths.insert(caseless_key(&path))
+        {
+            return Err("Cannot export a bundle with duplicate artifact paths.".into());
+        }
+    }
+
     let (projection, decoded) =
         bundle_projection(capture_text, evidence, &mut artifacts, evaluated_at)?;
 
@@ -765,17 +775,24 @@ pub fn redacted_bundle_artifacts(
             {
                 projection.check_export_name(stem)?;
             }
+            let is_status = is_status_artifact(path);
             let text = if let Some(value) = json {
-                project_json_artifact(&projection, &artifact.relative_path, value)?
-            } else if is_status_artifact(&artifact.relative_path) {
-                let status = redact_status(&artifact.text, &projection.literals);
-                if status.contains(REDACTION_OVERSIZE_MARKER) {
-                    return Err("Cannot export status exceeding the redaction limit".into());
-                }
-                status
+                project_json_artifact(&projection, path, value)?
+            } else if is_status {
+                redact_status(&artifact.text, &projection.literals)
             } else {
                 project_artifact_text(&projection, &artifact.text)
             };
+
+            // JSON serialization leaves the omission marker unchanged.
+            if text.contains(REDACTION_OVERSIZE_MARKER) {
+                let error = if is_status {
+                    "Cannot export status exceeding the redaction limit"
+                } else {
+                    "Cannot export artifact containing a redaction omission marker"
+                };
+                return Err(error.into());
+            }
 
             Ok(DsregcmdBundleArtifact {
                 relative_path: artifact.relative_path,
@@ -799,10 +816,7 @@ pub fn redacted_bundle_artifacts(
 /// Status files keep wrapped identities with their labels, and JSON files are projected
 /// from decoded values before reaching this helper.
 ///
-/// The bound that remains is stated rather than implied: a *single* line longer
-/// than the grammar's input bound would still be replaced wholesale. None of
-/// these artifacts produces one, and the alternative — chunking at an arbitrary
-/// offset — could split an identifier across two chunks and leave it unmasked.
+/// If any line produces an omission marker, the bundle export rejects the artifact.
 fn project_artifact_text(projection: &Projection, text: &str) -> String {
     text.split_inclusive('\n')
         .map(|line| projection.text(line))
@@ -3298,9 +3312,12 @@ mod tests {
     #[test]
     fn every_projectable_artifact_in_the_hand_off_stays_valid_json() {
         let mut artifacts = unprojected_bundle_artifacts();
-        artifacts.push(events_json_artifact(&format!(
+        let mut escaped_events = events_json_artifact(&format!(
             "\\tUser Name:\\t{SHORT_DOMAIN}\\\\demo_admin\\r\\n"
-        )));
+        ));
+        escaped_events.relative_path =
+            "evidence/event-logs/dsregcmd-events-escaped.json".to_string();
+        artifacts.push(escaped_events);
 
         let projected = redacted_bundle_artifacts(
             &bundle_capture(),

@@ -2,6 +2,55 @@ use cmtraceopen_parser::dsregcmd::{redacted_bundle_artifacts, DsregcmdBundleArti
 
 const STATUS: &str = "evidence/command-output/dsregcmd-status.txt";
 
+fn project_note_artifacts(paths: [&str; 2]) -> Result<Vec<DsregcmdBundleArtifact>, String> {
+    let artifacts = paths
+        .into_iter()
+        .zip(["first note contents", "second note contents"])
+        .map(|(relative_path, text)| DsregcmdBundleArtifact {
+            relative_path: relative_path.into(),
+            text: text.into(),
+        })
+        .collect();
+    redacted_bundle_artifacts(
+        "AzureAdJoined : YES\n",
+        Default::default(),
+        artifacts,
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    )
+}
+
+#[test]
+fn bundle_projection_rejects_duplicate_artifact_paths() {
+    let error = project_note_artifacts(["evidence/notes.txt", "evidence/notes.txt"])
+        .expect_err("duplicate paths must stop projection");
+    assert!(!error.contains("notes.txt"));
+    assert!(!error.contains("note contents"));
+}
+
+#[test]
+fn bundle_projection_rejects_artifact_paths_that_differ_only_by_separator() {
+    let error = project_note_artifacts(["evidence/notes.txt", r"evidence\notes.txt"])
+        .expect_err("slash and backslash paths name the same artifact");
+    assert!(!error.contains("notes.txt"));
+    assert!(!error.contains("note contents"));
+}
+
+#[test]
+fn bundle_projection_retains_distinct_artifact_paths() {
+    let artifacts = project_note_artifacts(["evidence/notes.txt", "evidence/other.txt"])
+        .expect("distinct artifact paths should project");
+    assert_eq!(
+        artifacts
+            .iter()
+            .map(|artifact| (artifact.relative_path.as_str(), artifact.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("evidence/notes.txt", "first note contents"),
+            ("evidence/other.txt", "second note contents"),
+        ]
+    );
+}
+
 #[test]
 fn short_domain_in_export_paths() {
     let export = |domain: &str, path: &str| {
@@ -151,6 +200,65 @@ fn joininfo_registry_domain_reexports_masked_values_unchanged() {
     assert!(projected.contains("\"IdpDomain\"=\"[tenant:"));
     assert!(!projected.contains("tenant.example.test"));
     assert_eq!(project_one_artifact("join.REG", &projected), projected);
+}
+
+const OVERSIZED_FIXTURE_MARKER: &str = "synthetic-oversize-evidence";
+
+fn oversized_evidence_text() -> String {
+    let marker = OVERSIZED_FIXTURE_MARKER;
+    format!("{marker}{}{marker}", "x".repeat(262_145 - 2 * marker.len()))
+}
+
+fn assert_oversized_artifact_rejected(path: &str, text: String) {
+    let error = redacted_bundle_artifacts(
+        "AzureAdJoined : YES\n",
+        Default::default(),
+        vec![DsregcmdBundleArtifact {
+            relative_path: path.into(),
+            text,
+        }],
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    )
+    .expect_err("oversized evidence must block export");
+    assert!(!error.contains(OVERSIZED_FIXTURE_MARKER));
+}
+
+#[test]
+fn oversized_plain_text_line_refuses_export() {
+    assert_oversized_artifact_rejected("evidence/notes.txt", oversized_evidence_text());
+}
+
+#[test]
+fn oversized_decoded_event_message_refuses_export() {
+    let events = serde_json::json!({"entries": [{"id": 1, "message": oversized_evidence_text()}]});
+    assert_oversized_artifact_rejected(
+        "evidence/event-logs/dsregcmd-events.json",
+        events.to_string(),
+    );
+}
+
+#[test]
+fn literal_omission_marker_in_short_note_refuses_export() {
+    let export = |text: &str| {
+        redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            vec![DsregcmdBundleArtifact {
+                relative_path: "evidence/notes.txt".into(),
+                text: text.into(),
+            }],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+    };
+    let name = "Fixture Avery";
+    let ordinary = format!("{name} wrote an ordinary note.");
+    assert_eq!(export(&ordinary).unwrap()[0].text, ordinary);
+
+    let quoted = format!("{ordinary} Quoted: \"[redacted: oversized text omitted]\".");
+    let error = export(&quoted).expect_err("the literal omission marker must block export");
+    assert!(error.contains("omission marker"));
+    assert!(!error.contains("oversiz") && !error.contains("redaction limit"));
+    assert!(!error.contains(name));
 }
 
 fn project_one_artifact(path: &str, text: &str) -> String {
