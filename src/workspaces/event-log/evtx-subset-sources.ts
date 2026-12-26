@@ -213,7 +213,8 @@ export function planEvtxSubsetSources(
       if (visible) skip(outcome.reason, 1);
       return;
     }
-    const key = `${outcome.source}\u0000${outcome.path.toLowerCase()}`;
+    const sourcePath = outcome.source === "file" ? outcome.path.replaceAll("\\", "/") : outcome.path;
+    const key = `${outcome.source}\u0000${sourcePath.toLowerCase()}`;
     let group = groups.get(key);
     if (!group) {
       if (!visible) return;

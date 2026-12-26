@@ -320,6 +320,16 @@ describe("planEvtxSubsetSources", () => {
     });
   });
 
+  it("excludes a visible event when a hidden event shares its XML query key through a Windows path separator alias", () => {
+    const visible = record({ sourceLabel: "C:\\logs\\Forwarded.evtx", eventRecordId: 7, eventRecordIdText: "100" });
+    const hidden = { ...visible, id: 2, sourceLabel: "C:/logs/Forwarded.evtx", eventRecordId: 8, eventId: 2 };
+    const plan = planEvtxSubsetSources([visible], [visible, hidden]);
+    expect(plan).toEqual({
+      sources: [], exportableRecords: 0, skippedRecords: 1,
+      skipped: [{ reason: "ambiguousIdentity", records: 1 }],
+    });
+  });
+
   it("requests an exact file copy once despite path casing and local row IDs", () => {
     const first = record({ sourceLabel: "C:\\logs\\Forwarded.evtx", eventRecordIdText: "100" });
     const copy = { ...first, id: 2, sourceLabel: first.sourceLabel.toUpperCase() };
