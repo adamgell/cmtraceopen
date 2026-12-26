@@ -602,7 +602,7 @@ describe("keyboard", () => {
     expect(removed).toHaveFocus();
     if (mode === "outside") outside.focus();
     rerender(view(mode === "empty"
-      ? buildChainPlot({ chain: chainOf(fixtureEdges("exactPair"), []), itemsById: new Map(), ...VIEW })
+      ? buildChainPlot({ chain: chainOf(fixtureEdges("exactPair"), []), itemsById: new Map(), ...COMPLETE_VIEW })
       : exactPlot()));
     expect(removed).not.toBeInTheDocument();
     expect(onActivate).not.toHaveBeenCalled();

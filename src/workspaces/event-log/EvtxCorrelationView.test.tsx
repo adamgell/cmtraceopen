@@ -2939,6 +2939,25 @@ describe("a lost selection is an event, said once and by what exists (the sticky
     const notice = () => screen.queryByTestId("correlation-notices")?.textContent ?? "";
     const GONE_VISIBLE = "The chain that was selected is no longer present.";
 
+    it("does not move focus to the list when a background chain action disappears", () => {
+      const initial = mixedData();
+      const opened = requireFixture(initial.model?.chains.find((chain) => chain.strength === "candidate"));
+      useEvtxCorrelationStore.getState().openChain(opened.id);
+      const view = show(initial);
+      const copy = screen.getByRole("button", { name: "Copy as text" });
+      copy.focus();
+      expect(copy).toHaveFocus();
+      const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      try {
+        view.update(pairData({ builtFor: "session:2", totalEdges: 2 }));
+        expect(copy).not.toBeInTheDocument();
+        expect(screen.getByRole("listbox")).toBeInTheDocument();
+        expect(document.activeElement).toBe(document.body);
+      } finally {
+        hasFocus.mockRestore();
+      }
+    });
+
     it("leaves focus on the body after a deliberately blurred chain action is removed", () => {
       const initial = mixedData();
       const opened = requireFixture(initial.model?.chains.find((chain) => chain.strength === "candidate"));

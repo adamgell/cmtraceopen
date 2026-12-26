@@ -408,7 +408,7 @@ function revealChainRow(list: HTMLDivElement | null, index: number): void {
 interface CorrelationRegionProps {
   children: ReactNode;
   style: CSSProperties;
-  listRef: RefObject<HTMLDivElement | null>;
+  removedFocusRef: RefObject<Element | null>;
   viewRef: RefObject<HTMLDivElement | null>;
   describedBy?: string;
   onRegionBlur?: () => void;
@@ -419,7 +419,7 @@ class CorrelationRegion extends Component<CorrelationRegionProps, object, Elemen
   getSnapshotBeforeUpdate(): Element | null {
     // A focusout during removal can look like an intentional blur. Read focus before either DOM mutation.
     const region = this.props.viewRef.current;
-    if (region === null) return null;
+    if (region === null || !region.ownerDocument.hasFocus()) return null;
     const active = region.ownerDocument.activeElement;
     return region.contains(active) ? active : null;
   }
@@ -429,10 +429,7 @@ class CorrelationRegion extends Component<CorrelationRegionProps, object, Elemen
     _previousState: object,
     previousFocus: Element | null = null,
   ): void {
-    if (previousFocus === null || previousFocus.isConnected) return;
-    const { activeElement, body } = previousFocus.ownerDocument;
-    if (activeElement !== null && activeElement !== body) return;
-    (this.props.listRef.current ?? this.props.viewRef.current)?.focus({ preventScroll: true });
+    this.props.removedFocusRef.current = previousFocus?.isConnected === false ? previousFocus : null;
   }
 
   render() {
@@ -659,6 +656,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     const target = pending.section === "why" ? firstNewWhy.current : firstNewSequence.current;
     if (target && target.ownerDocument.activeElement === target.ownerDocument.body) target.focus();
   }, [chain?.id, showAllWhy, showAllSequence]);
+  const removedFocusRef = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    // Retry, marker and expansion handlers get first choice of destination.
+    const previous = removedFocusRef.current;
+    removedFocusRef.current = null;
+    if (!previous) return;
+    const { activeElement, body } = previous.ownerDocument;
+    if (activeElement !== null && activeElement !== body) return;
+    (listRef.current ?? viewRef.current)?.focus({ preventScroll: true });
+  });
   // What the last action said: a reply to something the operator did (a marker that selected
   // nothing, a copy that worked), or a failure of it (a table that was not filtered, a copy that
   // failed). It is shown under the plot and is never kept for another chain.
@@ -936,7 +943,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     const initialStatusId = `${uid}-initial-status`;
     return (
       <CorrelationRegion
-        listRef={listRef}
+        removedFocusRef={removedFocusRef}
         viewRef={viewRef}
         style={rootStyle}
         describedBy={initialStatusId}
@@ -1002,7 +1009,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   return (
     <CorrelationRegion
-      listRef={listRef}
+      removedFocusRef={removedFocusRef}
       viewRef={viewRef}
       style={rootStyle}
       onRegionBlur={() => { retryOwner.current = null; }}
