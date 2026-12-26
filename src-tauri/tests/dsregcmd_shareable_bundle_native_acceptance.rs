@@ -870,15 +870,46 @@ mod windows {
         ids
     }
 
-    fn evidence_coverage(analysis: &DsregcmdAnalysisResult) -> [bool; 6] {
-        [
+    fn evidence_coverage(analysis: &DsregcmdAnalysisResult) -> ([bool; 6], [[Option<bool>; 3]; 6]) {
+        let evidence = [
             analysis.os_version.is_some(),
             analysis.proxy_evidence.is_some(),
             analysis.enrollment_evidence.is_some(),
             analysis.active_evidence.is_some(),
             analysis.scheduled_task_evidence.is_some(),
             analysis.event_log_analysis.is_some(),
+        ];
+        let whfb = &analysis.policy_evidence;
+        let policy_values = [
+            &whfb.policy_enabled,
+            &whfb.post_logon_enabled,
+            &whfb.pin_recovery_enabled,
+            &whfb.require_security_device,
+            &whfb.use_certificate_for_on_prem_auth,
+            &whfb.use_cloud_trust_for_on_prem_auth,
         ]
+        .map(|value| {
+            [
+                value.display_value,
+                value.current_value,
+                value.provider_value,
+            ]
+        });
+        (evidence, policy_values)
+    }
+
+    #[test]
+    fn acceptance_detects_pin_recovery_display_value_change() {
+        let mut original = DsregcmdAnalysisResult::default();
+        original.policy_evidence.pin_recovery_enabled.display_value = Some(true);
+        let mut reopened = original.clone();
+        reopened.policy_evidence.pin_recovery_enabled.display_value = Some(false);
+
+        assert_ne!(
+            evidence_coverage(&original),
+            evidence_coverage(&reopened),
+            "evidence parity must detect a changed PIN recovery display value",
+        );
     }
 
     #[test]
@@ -1220,7 +1251,7 @@ mod windows {
         let result = reopen_analysis(root.to_string_lossy().into_owned());
         assert_eq!(
             evidence_coverage(&result),
-            [false, false, false, false, true, false]
+            ([false, false, false, false, true, false], [[None; 3]; 6])
         );
         assert!(!diagnostic_ids(&result).is_empty());
     }
