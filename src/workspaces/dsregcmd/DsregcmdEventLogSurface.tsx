@@ -232,6 +232,8 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
         }}
       >
         <div
+          role="list"
+          aria-label="Event log entries"
           style={{
             height: virtualizer.getTotalSize(),
             width: "100%",
@@ -246,6 +248,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
             return (
               <div
                 key={entry.id}
+                role="listitem"
+                aria-posinset={virtualItem.index + 1}
+                aria-setsize={filteredEntries.length}
                 data-index={virtualItem.index}
                 ref={virtualizer.measureElement}
                 style={{
@@ -281,17 +286,27 @@ function EventLogRow({ entry, isExpanded, onClick }: EventLogRowProps) {
 
   return (
     <div
-      onClick={() => onClick(entry.id)}
       style={{
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
-        cursor: "pointer",
         background: isExpanded ? tokens.colorNeutralBackground2 : "transparent",
       }}
     >
-      {/* Collapsed row */}
-      <div
+      {/* Event summary */}
+      <button
+        type="button"
+        aria-expanded={isExpanded}
+        onClick={() => onClick(entry.id)}
         style={{
           display: "flex",
+          width: "100%",
+          border: 0,
+          background: "transparent",
+          color: "inherit",
+          fontFamily: "inherit",
+          lineHeight: "inherit",
+          textAlign: "start",
+          cursor: "pointer",
+          outlineOffset: -2,
           alignItems: "center",
           gap: 8,
           padding: "4px 12px",
@@ -336,7 +351,7 @@ function EventLogRow({ entry, isExpanded, onClick }: EventLogRowProps) {
         >
           {entry.message}
         </span>
-      </div>
+      </button>
 
       {/* Expanded details */}
       {isExpanded && (
