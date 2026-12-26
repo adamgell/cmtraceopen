@@ -1437,6 +1437,16 @@ describe("the unplaced list (Phase 10b)", () => {
     expect(result.current.counts?.unplacedList.total).toBe(40);
   });
 
+  it.each([false, true])("keeps Not placed available when only the page says zero (details=%s)", async (needItems) => {
+    const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount: 0 });
+    const props = withTotals(session, { page: 0, status: 1 }, { needItems });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe(needItems ? "ready" : "edgesOnly"));
+    expect(result.current.unplacedList?.total).toBeNull();
+    expect(result.current.counts?.unplacedList.total).toBeNull();
+    expect(result.current.unplaced.unplacedListComplete).toBe(false);
+  });
+
   it("displays the page preview but withholds complete membership when counts disagree", async () => {
     const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount: 2 });
     const props = withTotals(session, { page: 2, status: 5 }, { needItems: true });

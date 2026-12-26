@@ -464,7 +464,7 @@ export interface ChainPlotInput {
   connectorCap?: number;
 }
 
-function isLinkingStrength(strength: CorrelationChainStrength): strength is "exact" | "candidate" {
+export function isLinkingStrength(strength: CorrelationChainStrength): strength is "exact" | "candidate" {
   return strength === "exact" || strength === "candidate";
 }
 
