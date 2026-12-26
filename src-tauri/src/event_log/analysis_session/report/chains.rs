@@ -201,7 +201,25 @@ pub(super) fn render_chains(
             if claim == Claim::Candidate {
                 weakest = Claim::Candidate;
             }
-            writeln!(out, "- {} and {} · {label}", references[a], references[b]).unwrap();
+            let related = |id: &str| {
+                edge.evidence
+                    .iter()
+                    .any(|w| w.origin_id == id && w.field == "relatedActivityId")
+            };
+            match (related(a), related(b)) {
+                (true, false) => writeln!(
+                    out,
+                    "- {} · Related Activity ID and {} · Activity ID",
+                    references[a], references[b]
+                ),
+                (false, true) => writeln!(
+                    out,
+                    "- {} · Activity ID and {} · Related Activity ID",
+                    references[a], references[b]
+                ),
+                _ => writeln!(out, "- {} and {} · {label}", references[a], references[b]),
+            }
+            .unwrap();
         }
         out.push('\n');
         let mut pending = vec![chain.members[0].as_str()];

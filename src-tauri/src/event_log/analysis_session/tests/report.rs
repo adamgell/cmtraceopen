@@ -550,6 +550,45 @@ fn session_report_chain_discloses_coverage_exclusion() {
 }
 
 #[test]
+fn session_report_chain_preserves_directional_evidence_beyond_table_cap() {
+    let mut records = correlated_records(503);
+    let child = &mut records[502];
+    child.related_activity_id = child.activity_id.take();
+    child.message = "PRIVATE | `value`\n### forged\n![image](https://example.invalid)".into();
+    let session = finalized_session(records);
+    let timeline = session.finalized_timeline().unwrap();
+    let ids = visible_ids(timeline);
+    let chains = exact_chains(timeline);
+    assert_eq!(chains.len(), 251);
+    assert!(timeline.edges.iter().any(|edge| {
+        edge.evidence
+            .iter()
+            .any(|w| w.origin_id == ids[501] && w.field == "activityId")
+            && edge
+                .evidence
+                .iter()
+                .any(|w| w.origin_id == ids[502] && w.field == "relatedActivityId")
+    }));
+    let report = chain_scope(&session, chains.into()).unwrap();
+    assert_eq!(report.matches("### Exact").count(), 251);
+    assert!(report.contains("3 omitted from the event table."));
+    assert!(!report.contains("| 503 | 100 | Info | 503 |"));
+    for private in ["PRIVATE", "`value`", "### forged", "example.invalid"] {
+        assert!(!report.contains(private));
+    }
+    let parent = "Event 502 (event ID 100, record 502)";
+    let child = "Event 503 (event ID 100, record 503)";
+    let link = report
+        .lines()
+        .find(|line| line.contains(parent) && line.contains(child))
+        .unwrap();
+    assert!(
+        link.contains(&format!("{child} · Related Activity ID")),
+        "{link}"
+    );
+}
+
+#[test]
 fn session_report_chain_identifies_events_beyond_table_cap() {
     let session = finalized_session(correlated_records(503));
     let chains = exact_chains(session.finalized_timeline().unwrap());
