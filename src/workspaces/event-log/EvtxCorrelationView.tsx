@@ -469,10 +469,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const listRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const retryRef = useRef<HTMLButtonElement>(null);
-  const emptyResultNode = useRef<HTMLDivElement>(null);
+  const emptyResultRef = useRef<HTMLDivElement>(null);
   const detachedTarget = useRef<HTMLElement | null>(null);
   // React clears each ref before the focused element leaves the document.
-  const { bindList, bindRetry, emptyResultRef } = useMemo(() => {
+  const { bindList, bindRetry, bindEmpty } = useMemo(() => {
     const bind = <T extends HTMLElement,>(ref: { current: T | null }) => (node: T | null) => {
       const previous = ref.current;
       if (!node && previous && previous.ownerDocument.activeElement === previous && previous.ownerDocument.hasFocus()) {
@@ -480,9 +480,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       }
       ref.current = node;
     };
-    return { bindList: bind(listRef), bindRetry: bind(retryRef), emptyResultRef: bind(emptyResultNode) };
+    return { bindList: bind(listRef), bindRetry: bind(retryRef), bindEmpty: bind(emptyResultRef) };
   }, []);
-  const initialRetryOwner = useRef<typeof data | null>(null);
+  const retryOwner = useRef<typeof data | null>(null);
   const palette = useMemo<Palette>(
     () => ({
       sizes,
@@ -501,25 +501,25 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     detachedTarget.current = null;
     const view = viewRef.current;
     if (!view || data.stage === "unavailable") {
-      initialRetryOwner.current = null;
+      retryOwner.current = null;
       return;
     }
     const doc = view.ownerDocument;
     const detached = previous && !previous.isConnected && doc.activeElement === doc.body;
     if (!detached) {
-      if (initialRetryOwner.current === null || initialRetryOwner.current === data) return;
+      if (retryOwner.current === null || retryOwner.current === data) return;
       if (doc.activeElement !== view || !doc.hasFocus()) {
-        initialRetryOwner.current = null;
+        retryOwner.current = null;
         return;
       }
     }
-    const target = model === null ? retryRef.current : listRef.current ?? emptyResultNode.current;
+    const target = model === null ? retryRef.current : listRef.current ?? emptyResultRef.current;
     if (target) {
-      initialRetryOwner.current = null;
-      target.focus();
+      retryOwner.current = null;
+      target.focus({ preventScroll: true });
     } else if (detached && data.stage === "pending") {
       view.focus({ preventScroll: true });
-      initialRetryOwner.current = doc.activeElement === view ? data : null;
+      retryOwner.current = doc.activeElement === view ? data : null;
     }
   }, [data, model]);
   // The rows the list shows: the model's capped rows, and the selected row after them when the cap
@@ -648,7 +648,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     if (!previous || previous.isConnected) return;
     const doc = previous.ownerDocument;
     if (doc.activeElement !== null && doc.activeElement !== doc.body) return;
-    (listRef.current ?? emptyResultNode.current ?? viewRef.current)?.focus();
+    (listRef.current ?? emptyResultRef.current ?? viewRef.current)?.focus();
   }, [plot]);
   const sequence = useMemo(
     () => (chain !== null && hasItems ? chainSequence(chain, itemsById) : null),
@@ -960,7 +960,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   );
   const retryFrom = (button: HTMLElement) => {
     if (button.ownerDocument.activeElement === button) {
-      initialRetryOwner.current = data;
+      retryOwner.current = data;
       viewRef.current?.focus({ preventScroll: true });
     }
     data.retry();
@@ -973,7 +973,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         viewRef={viewRef}
         style={rootStyle}
         describedBy={initialStatusId}
-        onRegionBlur={() => { initialRetryOwner.current = null; }}
+        onRegionBlur={() => { retryOwner.current = null; }}
       >
         {announcer}
         {data.error !== null ? (
@@ -1038,7 +1038,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       removedFocusRef={removedFocusRef}
       viewRef={viewRef}
       style={rootStyle}
-      onRegionBlur={() => { initialRetryOwner.current = null; }}
+      onRegionBlur={() => { retryOwner.current = null; }}
     >
       {announcer}
       <div
@@ -1065,7 +1065,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           {chainLabel} · strongest first{groupLabels && `. ${groupLabels}`}
         </div>
         {model.chains.length === 0 ? (
-          <div ref={emptyResultRef} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
+          <div ref={bindEmpty} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
             {noChainsFoundText(speaksForAbsence)}
           </div>
         ) : null}

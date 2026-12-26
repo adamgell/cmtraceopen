@@ -978,6 +978,19 @@ describe("the notices", () => {
     expect(mode === "owned" ? list : outside).toHaveFocus();
   });
 
+  it("says how many events could not be fully correlated when a gap names an origin, though the gaps clear nothing (#841, review M1)", () => {
+    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
+    const notices = screen.getByTestId("correlation-notices");
+    expect(notices).toHaveTextContent("1 event could not be fully correlated, so links involving it may be missing.");
+    // The gaps clear no completeness, so the coverage-gap notice stays out: this is the only note.
+    expect(notices).not.toHaveTextContent("The engine limited correlation");
+    cleanup();
+    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 40) }));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
+      "At least 1 event could not be fully correlated, so links involving it may be missing.",
+    );
+  });
+
   it("keeps keyboard focus in the view when a read retry removes its button", () => {
     const retry = vi.fn(() => document.activeElement);
     const { update } = show(pairData({ edgeState: { error: "edges down", complete: false }, retry }));
@@ -1004,19 +1017,6 @@ describe("the notices", () => {
     outside.focus();
     update(pairData());
     expect(outside).toHaveFocus();
-  });
-
-  it("says how many events could not be fully correlated when a gap names an origin, though the gaps clear nothing (#841, review M1)", () => {
-    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
-    const notices = screen.getByTestId("correlation-notices");
-    expect(notices).toHaveTextContent("1 event could not be fully correlated, so links involving it may be missing.");
-    // The gaps clear no completeness, so the coverage-gap notice stays out: this is the only note.
-    expect(notices).not.toHaveTextContent("The engine limited correlation");
-    cleanup();
-    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 40) }));
-    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
-      "At least 1 event could not be fully correlated, so links involving it may be missing.",
-    );
   });
 
   it("shows a stopped read and an edge failure, each with a Retry that calls the hook's retry", () => {
