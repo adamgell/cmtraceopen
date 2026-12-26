@@ -2571,11 +2571,15 @@ export async function queryEventLogAnalysisEdges(
   offset: number,
   limit: number,
 ): Promise<EventLogAnalysisEdgePage> {
-  return invokeCommand("evtx_query_analysis_edges", {
+  const page = await invokeCommand("evtx_query_analysis_edges", {
     sessionId,
     offset,
     limit,
   });
+  if (page.offset !== Math.min(offset, page.totalEdges)) {
+    throw new Error("Invalid event-log analysis response: edgePage.offset");
+  }
+  return page;
 }
 
 export { EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT };
