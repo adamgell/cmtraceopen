@@ -169,10 +169,9 @@ pub struct UpdateServiceReport {
 /// provider at the input boundary would let a caller decide what counts as
 /// update-client evidence, and that decision is precisely what this leaf must
 /// own.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateEvidenceBundle {
-    #[serde(default)]
     pub schema_version: u32,
     /// The extraction profile the capture tool used; see
     /// [`UPDATES_EXTRACTION_PROFILE`]. `None` means the bundle did not state one,
@@ -195,6 +194,23 @@ pub struct UpdateEvidenceBundle {
     pub service_reports: Vec<UpdateServiceReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coverage: Vec<IntuneArtifactCoverage>,
+}
+
+impl Default for UpdateEvidenceBundle {
+    fn default() -> Self {
+        Self {
+            schema_version: INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION,
+            extraction_profile: None,
+            generated_at_utc: String::new(),
+            device: UpdateDeviceFacts::default(),
+            events: Vec::new(),
+            setting_reports: Vec::new(),
+            registry_facts: Vec::new(),
+            supplemental_logs: Vec::new(),
+            service_reports: Vec::new(),
+            coverage: Vec::new(),
+        }
+    }
 }
 
 // ── Keys ────────────────────────────────────────────────────────────────────

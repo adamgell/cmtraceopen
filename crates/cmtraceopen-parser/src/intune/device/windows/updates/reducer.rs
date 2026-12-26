@@ -397,7 +397,7 @@ fn policy_state(
         PolicyChainState::Conflicted
     } else if has(PolicySignal::UnsupportedValue) {
         PolicyChainState::UnsupportedValue
-    } else if has(PolicySignal::Applied) {
+    } else if has(PolicySignal::Applied) && !has(PolicySignal::Conflict) {
         PolicyChainState::Applied
     } else {
         PolicyChainState::InsufficientEvidence
@@ -861,6 +861,7 @@ pub(super) struct DeviceSignals {
     pub(super) scan_failed: Option<IntuneEvidenceRef>,
     pub(super) no_applicable_update: Option<IntuneEvidenceRef>,
     restart_outcome: Option<UpdateOutcome>,
+    placed_pending_restart: bool,
     client_evidence_present: bool,
 }
 
@@ -869,6 +870,7 @@ pub(super) fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSigna
         scan_failed: None,
         no_applicable_update: None,
         restart_outcome: latest_restart_outcome(unkeyed),
+        placed_pending_restart: has_placed_pending_restart(unkeyed),
         client_evidence_present: false,
     };
     let mut scan_time = None;
@@ -1165,19 +1167,33 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
         state = next;
     }
     // A later install does not establish that a pending restart completed.
-    if latest.is_none()
-        || matches!(
-            state,
-            UpdateTransactionState::Installed | UpdateTransactionState::RebootPending
-        )
-    {
+    if matches!(
+        state,
+        UpdateTransactionState::Installed | UpdateTransactionState::RebootPending
+    ) {
         match latest_restart_outcome(observations) {
             Some(UpdateOutcome::Unknown) => return UpdateTransactionState::InsufficientEvidence,
-            Some(UpdateOutcome::Pending) => return UpdateTransactionState::RebootPending,
+            Some(UpdateOutcome::Pending) => {
+                return if has_placed_pending_restart(observations) {
+                    UpdateTransactionState::RebootPending
+                } else {
+                    UpdateTransactionState::InsufficientEvidence
+                };
+            }
             _ => {}
         }
     }
     state
+}
+
+/// An undated restart can support the pending flag but cannot establish a terminal state.
+fn has_placed_pending_restart(observations: &[UpdateObservation]) -> bool {
+    observations.iter().any(|reading| {
+        reading.is_update_client_evidence()
+            && reading.phase == UpdatePhase::Reboot
+            && reading.outcome == UpdateOutcome::Pending
+            && context_instant(&reading.context).is_some()
+    })
 }
 
 /// Resolve client restart readings while their timestamps are still available.
@@ -1314,10 +1330,13 @@ fn chain_state(transactions: &[UpdateTransaction], signals: &DeviceSignals) -> U
         return UpdateChainState::ScanFailed;
     }
 
-    let states: HashSet<UpdateTransactionState> = transactions
+    let mut states: HashSet<UpdateTransactionState> = transactions
         .iter()
         .map(|transaction| transaction.state)
         .collect();
+    if signals.placed_pending_restart && signals.restart_outcome == Some(UpdateOutcome::Pending) {
+        states.insert(UpdateTransactionState::RebootPending);
+    }
 
     for (candidate, chain) in [
         (
@@ -1355,9 +1374,6 @@ fn chain_state(transactions: &[UpdateTransaction], signals: &DeviceSignals) -> U
         }
     }
 
-    if signals.restart_outcome == Some(UpdateOutcome::Pending) {
-        return UpdateChainState::RebootPending;
-    }
     if signals.no_applicable_update.is_some() {
         return UpdateChainState::NoApplicableUpdate;
     }

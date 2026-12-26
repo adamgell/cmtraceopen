@@ -779,9 +779,9 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
 
     let error = named(&event.named_data, NAMED_ERROR_CODE).and_then(|raw| error_code(&raw));
 
-    // A deferral is an install that did not start, not an install that failed.
-    // The reason is only ever adapter-supplied, so no message text is guessed at.
-    let outcome = if named(&event.named_data, NAMED_DEFERRAL_REASON).is_some()
+    // Active hours can postpone a required restart without clearing the requirement.
+    let outcome = if phase != UpdatePhase::Reboot
+        && named(&event.named_data, NAMED_DEFERRAL_REASON).is_some()
         && matches!(outcome, UpdateOutcome::Pending | UpdateOutcome::Started)
     {
         UpdateOutcome::Deferred

@@ -40,7 +40,9 @@ pub const EVIDENCE_FINDING_PREFIX: &str = "intune/windows/updates/evidence";
 pub fn derive_findings(snapshot: &UpdateSnapshot) -> Vec<IntuneFinding> {
     let mut findings = Vec::new();
 
-    if snapshot.input_coverage.profile_admitted() {
+    if snapshot.schema_version == INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION
+        && snapshot.input_coverage.profile_admitted()
+    {
         push_workload_not_owned_by_intune(snapshot, &mut findings);
         push_policy_delivery_failed(snapshot, &mut findings);
         push_policy_conflict(snapshot, &mut findings);
@@ -137,9 +139,14 @@ fn client_evidence(
                 && record.outcome == outcome
         }) {
             evidence.push(record.evidence.clone());
-            if !transaction.readings_are_placed {
-                confidence = IntuneFindingConfidence::Medium;
-            }
+            // A pooled finding cannot be stronger than any transaction it cites.
+            use IntuneFindingConfidence::{High, Low, Medium};
+            confidence = match (confidence, &transaction.confidence) {
+                (Low, _) | (_, Low) => Low,
+                (Medium, _) | (_, Medium) => Medium,
+                (High, High) if !transaction.readings_are_placed => Medium,
+                (High, High) => High,
+            };
         }
     }
     (evidence, confidence)
@@ -180,7 +187,11 @@ fn error_text(error: Option<&crate::intune::evidence::IntuneErrorCode>) -> Strin
         Some(code) => {
             let canonical = super::sources::checked_error_hex(code)
                 .map(str::to_owned)
-                .or_else(|| code.decimal.map(|value| value.to_string()));
+                .or_else(|| {
+                    code.decimal
+                        .filter(|value| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(value))
+                        .map(|value| value.to_string())
+                });
             match canonical {
                 Some(value) => format!(" ({value})"),
                 None => " (an error code this analysis could not read)".to_owned(),

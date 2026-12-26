@@ -53,6 +53,7 @@ pub fn redacted_export_projection(
     snapshot: &UpdateSnapshot,
 ) -> Result<UpdateSnapshot, super::UpdateBundleError> {
     let mut projected = snapshot.clone();
+    mask_untrusted_utc(&mut projected.generated_at_utc);
 
     projected.device = redact_device(&snapshot.device);
 
@@ -82,6 +83,7 @@ pub fn redacted_export_projection(
     mask_unknown_source(&mut projected.policy_chain.effective_source.scanned);
 
     for observation in &mut projected.update_chain.unkeyed_observations {
+        mask_unknown_supplemental(&mut observation.supplemental);
         redact_context(&mut observation.context);
         mask_unknown_source(&mut observation.source);
         if !observation
@@ -100,6 +102,9 @@ pub fn redacted_export_projection(
         scrub_text_option(&mut transaction.title);
         mask_unreadable_error(&mut transaction.error);
         mask_unknown_service_state(&mut transaction.service_state);
+        for phase in &mut transaction.phases {
+            mask_unknown_supplemental(&mut phase.supplemental);
+        }
     }
 
     project_policy_locations(snapshot, &mut projected)?;
@@ -113,6 +118,7 @@ pub fn redacted_export_projection(
     }
 
     for coverage in &mut projected.coverage {
+        mask_untrusted_utc(&mut coverage.observed_at_utc);
         // `detail` is adapter free text and can name a path or an account.
         if coverage.detail.is_some() {
             coverage.detail = Some(REDACTED.to_owned());
@@ -127,12 +133,18 @@ pub fn redacted_export_projection(
     Ok(projected)
 }
 
-/// Keep simple capture IDs. Brackets are reserved for references into this export's coverage array.
-fn plain_reference(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+fn mask_unknown_supplemental(kind: &mut Option<SupplementalLogKind>) {
+    if let Some(SupplementalLogKind::Unknown(value)) = kind {
+        *value = REDACTED.to_owned();
+    }
+}
+
+fn mask_untrusted_utc(value: &mut String) {
+    if !value.is_empty()
+        && crate::intune::common::RecordedInstant::parse_normalized_utc(value).is_none()
+    {
+        *value = REDACTED.to_owned();
+    }
 }
 
 fn known_update_value(name: &str) -> bool {
@@ -252,41 +264,72 @@ fn project_artifact_references(
 
     let mut rows = BTreeMap::new();
     for (index, row) in original.coverage.iter().enumerate() {
-        if row.artifact_id.is_empty() || rows.insert(row.artifact_id.as_str(), index).is_some() {
+        if row.artifact_id.trim().is_empty()
+            || rows.insert(row.artifact_id.as_str(), index).is_some()
+        {
             return Err(UnsafeExportReference);
         }
     }
+    // References are meaningful only within this export. A caller's ID can itself be a
+    // device name. Assign aliases by coverage position and the complete evidence pair.
     let artifact = |id: &str| -> Result<String, super::UpdateBundleError> {
-        if plain_reference(id) {
-            return Ok(id.to_owned());
-        }
         let index = rows.get(id).ok_or(UnsafeExportReference)?;
         Ok(format!("coverage[{index}]"))
     };
-    let line = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let citation = |reference: &mut IntuneEvidenceRef| -> Result<(), super::UpdateBundleError> {
-        let source = reference.source_artifact_id.as_str();
-        let target = artifact(source)?;
-        let id = reference.evidence_id.as_str();
-        if id == source {
-            reference.evidence_id.clone_from(&target);
-        } else if let Some(number) = id
-            .strip_prefix(source)
-            .and_then(|s| s.strip_prefix('#'))
-            .filter(|s| line(s))
+    // Preserve a line number only when this transaction corroborates it and no
+    // transaction uses that reference as a direct or service reading.
+    use std::collections::BTreeSet;
+    let transactions = &original.update_chain.transactions;
+    let direct_or_service: BTreeSet<_> = transactions
+        .iter()
+        .flat_map(|tx| tx.evidence.iter().chain(&tx.service_evidence))
+        .collect();
+    let mut supplemental = BTreeSet::new();
+    for tx in transactions {
+        let corroborating: BTreeSet<_> = tx.corroborating_evidence.iter().collect();
+        for phase in tx
+            .phases
+            .iter()
+            .filter(|phase| phase.supplemental.is_some())
         {
-            reference.evidence_id = format!("{target}#{number}");
-        } else if !plain_reference(id)
-            && !id
-                .split_once('#')
-                .is_some_and(|(base, number)| plain_reference(base) && line(number))
-        {
-            return Err(UnsafeExportReference);
+            if !corroborating.contains(&phase.evidence)
+                || direct_or_service.contains(&phase.evidence)
+            {
+                return Err(UnsafeExportReference);
+            }
+            supplemental.insert(&phase.evidence);
         }
-        reference.source_artifact_id = target;
+    }
+    let mut aliases = BTreeMap::<IntuneEvidenceRef, usize>::new();
+    let mut citations = |refs: &mut [IntuneEvidenceRef]| -> Result<(), super::UpdateBundleError> {
+        for reference in refs {
+            let source = reference.source_artifact_id.as_str();
+            let target = artifact(source)?;
+            let id = reference.evidence_id.as_str();
+            if id.trim().is_empty() {
+                return Err(UnsafeExportReference);
+            }
+            let line = id
+                .strip_prefix(source)
+                .and_then(|suffix| suffix.strip_prefix('#'))
+                .and_then(|digits| {
+                    let number = digits.parse::<u32>().ok()?;
+                    (number > 0 && number.to_string() == digits).then_some(number)
+                })
+                .filter(|_| supplemental.contains(&*reference));
+            reference.evidence_id = if id == source {
+                target.clone()
+            } else if let Some(number) = line {
+                format!("{target}#{number}")
+            } else {
+                let next = aliases.len();
+                let index = *aliases.entry(reference.clone()).or_insert(next);
+                format!("evidence[{index}]")
+            };
+            reference.source_artifact_id = target;
+        }
         Ok(())
     };
-    let citations = |refs: &mut [IntuneEvidenceRef]| refs.iter_mut().try_for_each(citation);
 
     let policy = &mut out.policy_chain;
     let updates = &mut out.update_chain;
@@ -302,8 +345,14 @@ fn project_artifact_references(
                 .map(|o| &mut o.context),
         )
     {
-        citation(&mut context.evidence_ref)?;
-        context.provenance.source_artifact_id = artifact(&context.provenance.source_artifact_id)?;
+        if context.provenance.source_artifact_id != context.evidence_ref.source_artifact_id {
+            return Err(UnsafeExportReference);
+        }
+        citations(std::slice::from_mut(&mut context.evidence_ref))?;
+        context
+            .provenance
+            .source_artifact_id
+            .clone_from(&context.evidence_ref.source_artifact_id);
     }
     citations(&mut policy.evidence)?;
     citations(&mut policy.effective_source.configured_evidence)?;
@@ -317,7 +366,7 @@ fn project_artifact_references(
         citations(&mut transaction.corroborating_evidence)?;
         citations(&mut transaction.service_evidence)?;
         for phase in &mut transaction.phases {
-            citation(&mut phase.evidence)?;
+            citations(std::slice::from_mut(&mut phase.evidence))?;
         }
     }
     citations(&mut out.linkage.evidence)?;
@@ -425,6 +474,9 @@ fn mask_unreadable_error(error: &mut Option<IntuneErrorCode>) {
         if super::sources::checked_error_hex(code).is_none() {
             code.hex = None;
         }
+        code.decimal = code
+            .decimal
+            .filter(|value| (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(value));
         let raw = code.raw.trim();
         let renders_this_code = code
             .hex
@@ -474,6 +526,24 @@ fn redact_device(device: &UpdateDeviceFacts) -> UpdateDeviceFacts {
 /// or a tenant, and without them a finding could not be traced back to its
 /// source at all.
 fn redact_context(context: &mut IntuneObservationContext) {
+    mask_untrusted_utc(&mut context.observed_at_utc);
+    if let Some(stamp) = &mut context.source_timestamp {
+        let valid = crate::intune::common::RecordedInstant::parse(&stamp.raw_text).is_some();
+        if !valid {
+            stamp.raw_text = REDACTED.to_owned();
+        }
+        if let Some(offset) = &mut stamp.original_offset {
+            let recognized = matches!(offset.as_str(), "Z" | "z")
+                || (offset.len() == 6 && offset.starts_with(['+', '-']))
+                || (offset.len() == 8 && offset.starts_with('−'));
+            if !valid || !recognized || !stamp.raw_text.ends_with(offset.as_str()) {
+                *offset = REDACTED.to_owned();
+            }
+        }
+        if let Some(utc) = &mut stamp.normalized_utc {
+            mask_untrusted_utc(utc);
+        }
+    }
     context.provenance.file_path = None;
     if super::sources::machine_registry(context)
         .is_none_or(|registry| !update_policy_key(&registry.key))
@@ -610,8 +680,14 @@ fn reads_as_error_code(value: &str) -> bool {
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
     {
-        Some(hex) => !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        None => value.bytes().all(|byte| byte.is_ascii_digit()),
+        Some(hex) => {
+            (1..=8).contains(&hex.len()) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }
+        None => {
+            (1..=10).contains(&value.len())
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && value.parse::<u32>().is_ok()
+        }
     }
 }
 
@@ -737,9 +813,24 @@ mod tests {
         assert!(is_public_named_value("serviceGuid", ""));
     }
 
+    fn snapshot_with_context_source() -> UpdateSnapshot {
+        use crate::intune::evidence::{IntuneArtifactCoverage, IntuneArtifactStatus};
+        UpdateSnapshot {
+            coverage: vec![IntuneArtifactCoverage {
+                artifact_id: "a1".into(),
+                family: "mdmDiagnostics".into(),
+                status: IntuneArtifactStatus::Available,
+                detail: None,
+                observed_at_utc: "2026-07-31T00:00:00Z".into(),
+                evidence: Vec::new(),
+            }],
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn a_policy_value_never_survives_the_export() {
-        let mut snapshot = UpdateSnapshot::default();
+        let mut snapshot = snapshot_with_context_source();
         snapshot.policy_chain.observations.push(PolicyObservation {
             context: context(),
             signal: PolicySignal::Applied,
@@ -771,7 +862,7 @@ mod tests {
 
     #[test]
     fn microsoft_defined_identifiers_survive_the_export() {
-        let mut snapshot = UpdateSnapshot::default();
+        let mut snapshot = snapshot_with_context_source();
         snapshot
             .update_chain
             .unkeyed_observations

@@ -57,8 +57,8 @@
 //!     analyze_update_bundle, parse_update_bundle, PolicyChainState, UpdateChainState,
 //! };
 //!
-//! let bundle = parse_update_bundle("{}").expect("an empty bundle parses");
-//! let snapshot = analyze_update_bundle(&bundle);
+//! let bundle = parse_update_bundle(r#"{"schemaVersion":1}"#).expect("supported bundle");
+//! let snapshot = analyze_update_bundle(&bundle).expect("supported schema");
 //!
 //! // The two questions stay separately answerable.
 //! assert_eq!(snapshot.policy_chain.state, PolicyChainState::NotObserved);
@@ -105,30 +105,30 @@ pub enum UpdateBundleError {
     UnsafeExportReference,
 }
 
-/// Parse a serialized evidence bundle.
-///
-/// A bundle with no `schemaVersion` is read as version 1: the field arrived with
-/// this contract, and rejecting an adapter that predates it would discard
-/// capture bundles that are otherwise complete.
-pub fn parse_update_bundle(json: &str) -> Result<UpdateEvidenceBundle, UpdateBundleError> {
-    let mut bundle: UpdateEvidenceBundle = serde_json::from_str(json)
-        .map_err(|error| UpdateBundleError::InvalidJson(error.to_string()))?;
-
-    if bundle.schema_version == 0 {
-        bundle.schema_version = INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION;
-    }
-    if bundle.schema_version > INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION {
+fn validate_schema(found: u32) -> Result<(), UpdateBundleError> {
+    if found != INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION {
         return Err(UpdateBundleError::UnsupportedSchema {
-            found: bundle.schema_version,
+            found,
             supported: INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION,
         });
     }
+    Ok(())
+}
+
+/// Parse a serialized evidence bundle with an explicit supported schema.
+pub fn parse_update_bundle(json: &str) -> Result<UpdateEvidenceBundle, UpdateBundleError> {
+    let bundle: UpdateEvidenceBundle = serde_json::from_str(json)
+        .map_err(|error| UpdateBundleError::InvalidJson(error.to_string()))?;
+    validate_schema(bundle.schema_version)?;
     Ok(bundle)
 }
 
-/// Reduce an evidence bundle into an immutable snapshot with findings attached.
-pub fn analyze_update_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
-    reducer::reduce_bundle(bundle)
+/// Check the schema even when the caller built or deserialized the bundle directly.
+pub fn analyze_update_bundle(
+    bundle: &UpdateEvidenceBundle,
+) -> Result<UpdateSnapshot, UpdateBundleError> {
+    validate_schema(bundle.schema_version)?;
+    Ok(reducer::reduce_bundle(bundle))
 }
 
 #[cfg(test)]
@@ -136,9 +136,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bundle_without_a_schema_version_is_read_as_version_one() {
-        let bundle = parse_update_bundle("{}").expect("an empty bundle parses");
-        assert_eq!(bundle.schema_version, INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION);
+    fn a_bundle_without_a_schema_version_is_rejected() {
+        assert!(matches!(
+            parse_update_bundle("{}"),
+            Err(UpdateBundleError::InvalidJson(_))
+        ));
     }
 
     #[test]
@@ -155,8 +157,10 @@ mod tests {
 
     #[test]
     fn a_profile_this_build_does_not_know_is_reported_rather_than_ignored() {
-        let bundle = parse_update_bundle(r#"{"extractionProfile": "future-profile-v99"}"#).unwrap();
-        let snapshot = analyze_update_bundle(&bundle);
+        let bundle =
+            parse_update_bundle(r#"{"schemaVersion":1,"extractionProfile": "future-profile-v99"}"#)
+                .unwrap();
+        let snapshot = analyze_update_bundle(&bundle).unwrap();
         assert_eq!(
             snapshot.input_coverage.extraction_profile.as_deref(),
             Some("future-profile-v99")
@@ -169,8 +173,9 @@ mod tests {
 
     #[test]
     fn this_builds_own_profile_is_not_flagged() {
-        let json = format!(r#"{{"extractionProfile": "{UPDATES_EXTRACTION_PROFILE}"}}"#);
-        let snapshot = analyze_update_bundle(&parse_update_bundle(&json).unwrap());
+        let json =
+            format!(r#"{{"schemaVersion":1,"extractionProfile": "{UPDATES_EXTRACTION_PROFILE}"}}"#);
+        let snapshot = analyze_update_bundle(&parse_update_bundle(&json).unwrap()).unwrap();
         assert_eq!(
             snapshot.input_coverage.extraction_profile.as_deref(),
             Some(UPDATES_EXTRACTION_PROFILE)
@@ -180,14 +185,16 @@ mod tests {
 
     #[test]
     fn a_bundle_that_states_no_profile_claims_nothing_about_one() {
-        let snapshot = analyze_update_bundle(&parse_update_bundle("{}").unwrap());
+        let snapshot =
+            analyze_update_bundle(&parse_update_bundle(r#"{"schemaVersion":1}"#).unwrap()).unwrap();
         assert_eq!(snapshot.input_coverage.extraction_profile, None);
         assert!(!snapshot.input_coverage.extraction_profile_unsupported);
     }
 
     #[test]
     fn an_empty_bundle_reduces_to_two_unobserved_chains() {
-        let snapshot = analyze_update_bundle(&parse_update_bundle("{}").unwrap());
+        let snapshot =
+            analyze_update_bundle(&parse_update_bundle(r#"{"schemaVersion":1}"#).unwrap()).unwrap();
         assert_eq!(snapshot.policy_chain.state, PolicyChainState::NotObserved);
         assert_eq!(snapshot.update_chain.state, UpdateChainState::NotObserved);
         assert_eq!(snapshot.linkage.state, ChainLinkState::NotLinked);
