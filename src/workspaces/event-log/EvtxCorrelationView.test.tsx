@@ -1676,6 +1676,18 @@ describe("selecting an entry's record from the plot", () => {
     expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
   });
 
+  it("refuses to navigate to a replacement with identical fields", () => {
+    seedStore([recordFor(1)]);
+    show(pairData());
+    act(() => useEvtxStore.setState({ records: [{ ...recordFor(1), id: 77 }] }));
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(status()).toHaveTextContent("The original input record could not be verified");
+    fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
+    expect(alertText()).toHaveTextContent("1 entry of this chain could not be matched to a record.");
+    expect(alertText()).not.toHaveTextContent("was not read");
+  });
+
   it("selects nothing and says why when no loaded record matches, or several do", () => {
     seedStore([]);
     const view = show(pairData());
@@ -1687,18 +1699,6 @@ describe("selecting an entry's record from the plot", () => {
     fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     expect(status()).toHaveTextContent("2 loaded events match this entry, so none is selected.");
-  });
-
-  it("refuses to navigate to a replacement with identical fields", () => {
-    seedStore([recordFor(1)]);
-    show(pairData());
-    act(() => useEvtxStore.setState({ records: [{ ...recordFor(1), id: 77 }] }));
-    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
-    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
-    expect(status()).toHaveTextContent("The original input record could not be verified");
-    fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
-    expect(alertText()).toHaveTextContent("1 entry of this chain could not be matched to a record.");
-    expect(alertText()).not.toHaveTextContent("was not read");
   });
 
   it("moves focus back to the chain list on Escape, without clearing a time range", () => {
