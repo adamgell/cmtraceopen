@@ -767,12 +767,12 @@ fn build_record(
 
     // Inline metadata can include arbitrary text between '[' and ':'. Use the
     // same complete namespace as the explicit column for source attribution.
-    let subsystem = columns.subsystem.as_deref().filter(|name| {
+    let subsystem = columns.subsystem.filter(|name| {
         subsystem_pattern()
             .find(name)
             .is_some_and(|matched| matched.end() == name.len())
     });
-    let (class, signature) = classify_source(columns.process.as_deref(), subsystem);
+    let (class, signature) = classify_source(columns.process.as_deref(), subsystem.as_deref());
 
     // Continuations belong to the record message verbatim.
     let mut message = columns.message.clone();
@@ -793,7 +793,7 @@ fn build_record(
         source: PortalConsoleSource {
             process: columns.process,
             library: columns.library,
-            subsystem: columns.subsystem,
+            subsystem,
             category: columns.category,
             class,
             signature,

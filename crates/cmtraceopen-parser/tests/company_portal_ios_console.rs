@@ -1396,6 +1396,37 @@ fn item12_redaction_covers_every_sensitive_class() {
 }
 
 #[test]
+fn item12_redacted_source_metadata_cannot_carry_keyed_secrets() {
+    let banner = KNOWN_APP_VERSION.lines().nth(1).unwrap();
+    let mut export = format!("{CONSOLE_HEADER}\n{banner}\n");
+    for (anchor, replacement) in [
+        (
+            "[com.microsoft.CompanyPortal:Diagnostics]",
+            "[com.microsoft.CompanyPortal.Beta password=private-sentinel:Diagnostics]",
+        ),
+        (":Diagnostics]", ":Diagnostics password=category-sentinel]"),
+        ("CompanyPortal: (", "password=process-sentinel: ("),
+    ] {
+        let row = banner.replacen(anchor, replacement, 1);
+        assert_ne!(row, banner);
+        export.push_str(&row);
+        export.push('\n');
+    }
+    let projected = redacted_export_projection(&parse_console_export(&export));
+    assert_eq!(projected.records.len(), 4);
+    assert_eq!(
+        record_at(&projected, 0).source.subsystem.as_deref(),
+        Some("com.microsoft.CompanyPortal")
+    );
+    let wire = serde_json::to_string(&projected).unwrap();
+    let leaked: Vec<_> = ["private-sentinel", "category-sentinel", "process-sentinel"]
+        .into_iter()
+        .filter(|sentinel| wire.contains(*sentinel))
+        .collect();
+    assert!(leaked.is_empty(), "redacted export leaked {leaked:?}");
+}
+
+#[test]
 fn item12_structural_attribution_survives_redaction() {
     let capture = parse_console_export(PRIVACY_PAYLOAD);
     let redacted = redacted_export_projection(&capture);

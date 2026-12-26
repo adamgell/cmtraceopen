@@ -48,9 +48,12 @@ pub fn redacted_export_projection(capture: &PortalConsoleCapture) -> PortalConso
     for record in &mut redacted.records {
         record.message.value = redact_text(&record.message.value);
         record.raw_text = redact_text(&record.raw_text);
-        record.source.library = record.source.library.as_deref().map(redact_text);
-        // `process`, `subsystem`, and `category` are structural attribution fields and are
-        // preserved so the filtering decision stays auditable after export.
+        // Reconstructed captures can carry sensitive text in any source field.
+        let source = &mut record.source;
+        source.process = source.process.as_deref().map(redact_text);
+        source.library = source.library.as_deref().map(redact_text);
+        source.subsystem = source.subsystem.as_deref().map(redact_text);
+        source.category = source.category.as_deref().map(redact_text);
     }
 
     for coverage in &mut redacted.coverage {
