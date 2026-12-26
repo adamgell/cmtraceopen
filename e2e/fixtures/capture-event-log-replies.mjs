@@ -10,7 +10,9 @@
  * REAL engine (`EventLogAnalysisSession` in src-tauri/src/event_log/analysis_session.rs) over the
  * fixture's records and writes down exactly what it answers, with the same call sequence the UI
  * makes (event-analysis-session.ts): create, append in chunks of 1,000 records, finalize, every
- * timeline page of 1,000, then diagnose with the coverage gaps.
+ * timeline page of 1,000, the timeline windows the specs ask for (`timelineWindows` in the engine
+ * input: the correlation dock's window and the Details context's, each centered on a named fixture
+ * record), then diagnose with the coverage gaps.
  *
  * Why not the debug IPC bridge (127.0.0.1:1422)
  * ---------------------------------------------
@@ -163,18 +165,22 @@ const sourceHash = engineSourceSha256();
 if (process.argv.includes("--check")) {
   const problems = [];
   for (const { name, parseResult, inputPath, repliesPath } of inputs) {
-    if (!existsSync(inputPath) || readFileSync(inputPath, "utf8") !== JSON.stringify(engineInput(parseResult))) {
+    const input = engineInput(parseResult, name);
+    if (!existsSync(inputPath) || readFileSync(inputPath, "utf8") !== JSON.stringify(input)) {
       problems.push(`${name} input is missing or differs from the dataset`);
     }
     if (!existsSync(repliesPath)) {
       problems.push(`${name} replies are missing`);
       continue;
     }
-    const { provenance, sessionId, diagnosis } = JSON.parse(readFileSync(repliesPath, "utf8"));
-    if (sessionId !== engineInput(parseResult).sessionId || !diagnosis?.overview) {
+    const { provenance, sessionId, diagnosis, timelineWindows } = JSON.parse(readFileSync(repliesPath, "utf8"));
+    if (sessionId !== input.sessionId || !diagnosis?.overview) {
       problems.push(`${name} replies lack the expected session ID or diagnosis`);
     }
-    if (provenance?.inputSha256 !== engineInputSha256(parseResult)) {
+    if (!Array.isArray(timelineWindows) || timelineWindows.length !== input.timelineWindows.length) {
+      problems.push(`${name} timeline window count differs from the input`);
+    }
+    if (provenance?.inputSha256 !== engineInputSha256(parseResult, name)) {
       problems.push(`${name} dataset changed since capture`);
     }
     if (provenance?.engineSourceSha256 !== sourceHash) {
@@ -200,7 +206,8 @@ const engineTreeDirty = git("status", "--porcelain", "--", ...DIRTY_PATHS) !== "
 function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tempDir) {
   const inputPath = path.join(tempDir, `${name}-input.json`);
   const outputPath = path.join(tempDir, `${name}-output.json`);
-  const inputText = JSON.stringify(engineInput(parseResult));
+  const input = engineInput(parseResult, name);
+  const inputText = JSON.stringify(input);
   writeFileSync(inputPath, inputText);
 
   execFileSync(
@@ -221,8 +228,14 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tem
   }
 
   const engine = JSON.parse(readFileSync(outputPath, "utf8"));
-  if (engine.sessionId !== engineInput(parseResult).sessionId || !engine.diagnosis?.overview) {
+  if (engine.sessionId !== input.sessionId || !engine.diagnosis?.overview) {
     throw new Error("the capture output is not an engine reply set (missing sessionId or diagnosis)");
+  }
+  if (
+    !Array.isArray(engine.timelineWindows) ||
+    engine.timelineWindows.length !== input.timelineWindows.length
+  ) {
+    throw new Error("the capture output holds no reply for some timeline window that was asked for");
   }
   const replies = {
     about:
@@ -234,7 +247,7 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tem
       engineCommit,
       engineTreeDirty,
       capturedBy: "e2e/fixtures/capture-event-log-replies.mjs",
-      inputSha256: engineInputSha256(parseResult),
+      inputSha256: engineInputSha256(parseResult, name),
       engineSourceSha256: sourceHash,
     },
     ...engine,
@@ -244,7 +257,8 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tem
   console.log(
     `captured ${path.relative(REPO, repliesPath)} ` +
       `(outcome ${replies.diagnosis.overview.outcome}, ` +
-      `${replies.diagnosis.overview.findingCount} findings, commit ${engineCommit})`,
+      `${replies.diagnosis.overview.findingCount} findings, ` +
+      `${replies.timelineWindows.length} timeline windows, commit ${engineCommit})`,
   );
   return [
     [targetInput, inputText],

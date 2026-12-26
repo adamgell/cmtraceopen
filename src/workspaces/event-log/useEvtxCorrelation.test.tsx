@@ -14,6 +14,8 @@ import type {
   EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { buildDockModel } from "./evtx-correlation-dock-model";
+import { eventItem, recordFor } from "./evtx-correlation-test-fixtures";
 import type { CorrelationLoadDeps } from "./evtx-correlation-load";
 import {
   CORRELATION_SETTLE_MS,
@@ -1079,6 +1081,107 @@ describe("items (the Correlation view and the Chains tab)", () => {
     });
   });
 
+  describe("the counts carry the gaps and the scope of their own run (#842, F2)", () => {
+    const fanOut = (id: string): TimelineCoverageGap => ({
+      source: id,
+      reason: "exact UserId identity group exceeds the 256-member correlation limit",
+    });
+    const scope = (visibleCount: number) => ({ visibleCount, loadedCount: 10, textLogCount: 2 });
+
+    it("exposes them with no scan, beside the counts-only model", async () => {
+      const session = new FakeSession({
+        itemCount: 50,
+        pairs: [[1, 2]],
+        gaps: [fanOut("item-30")],
+        totalCoverageGaps: 1,
+      });
+      const props = session.props({ scope: scope(4) });
+      const { result } = renderHook(() => useEvtxCorrelation(props));
+      await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+      expect(result.current.counts?.gaps).toEqual({
+        originIds: new Set(["item-30"]),
+        global: false,
+        previewCut: false,
+      });
+      expect(result.current.counts?.scope).toEqual(scope(4));
+    });
+
+    it("are the newest session's while the full model on show is an older session's", async () => {
+      const one = new FakeSession({
+        itemCount: 2_500,
+        pairs: [[5, 1_200]],
+        revision: 1,
+        gaps: [fanOut("item-7")],
+        totalCoverageGaps: 1,
+      });
+      const two = new FakeSession({
+        itemCount: 2_500,
+        pairs: [[5, 1_200], [7, 1_300]],
+        revision: 2,
+        gaps: [],
+        totalCoverageGaps: 0,
+      });
+      const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+        initialProps: one.props({ needItems: true, scope: scope(3) }),
+      });
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      two.originGate = gate();
+      const replacement = two.props({ needItems: true, scope: scope(7) });
+      rerender(replacement);
+      await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
+      // The full model on show, and everything read beside it, is revision 1's.
+      expect(result.current.updating).toBe(true);
+      expect(result.current.gaps.originIds.has("item-7")).toBe(true);
+      expect(result.current.scope).toEqual(scope(3));
+      // The counts are revision 2's, and so are their gaps and their scope.
+      expect(result.current.counts?.builtFor).toBe(`${two.id}:2`);
+      expect(result.current.counts?.updating).toBe(false);
+      expect(result.current.counts?.gaps.originIds.size).toBe(0);
+      expect(result.current.counts?.gaps.previewCut).toBe(false);
+      expect(result.current.counts?.scope).toEqual(scope(7));
+
+      // An arrival outside the brush increases the loaded count without changing revision 2.
+      const scopeAfterArrival = { ...scope(7), loadedCount: 11 };
+      rerender({ ...replacement, scope: scopeAfterArrival });
+      expect(result.current.builtFor).toBe(`${one.id}:1`);
+      expect(result.current.scope).toEqual(scope(3));
+      expect.soft(result.current.counts?.scope).toEqual(scopeAfterArrival);
+
+      act(() => two.originGate?.open());
+      await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:2`));
+      expect(result.current.scope).toEqual(scopeAfterArrival);
+      expect(result.current.counts?.scope).toEqual(scopeAfterArrival);
+    });
+
+    it("keep an earlier session's own gaps and scope, marked updating, while the next is loaded", async () => {
+      const one = new FakeSession({ itemCount: 50, pairs: [[1, 2]], revision: 1, gaps: [fanOut("item-30")], totalCoverageGaps: 1 });
+      const two = new FakeSession({ itemCount: 50, pairs: [[1, 2]], revision: 2, previewEdges: 0 });
+      const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+        initialProps: one.props({ scope: scope(4) }),
+      });
+      await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+      two.edgeGate = gate();
+      rerender(two.props({ scope: scope(9) }));
+      await waitFor(() => expect(result.current.counts?.updating).toBe(true));
+      expect(result.current.counts?.builtFor).toBe(`${one.id}:1`);
+      expect(result.current.counts?.gaps.originIds.has("item-30")).toBe(true);
+      expect(result.current.counts?.scope).toEqual(scope(4));
+      act(() => two.edgeGate?.open());
+      await waitFor(() => expect(result.current.counts?.builtFor).toBe(`${two.id}:2`));
+      expect(result.current.counts?.scope).toEqual(scope(9));
+      expect(result.current.counts?.gaps.originIds.size).toBe(0);
+    });
+
+    it("say the scope is not known when the caller did not give it, and are null before any session", async () => {
+      const session = new FakeSession({ itemCount: 50, pairs: [[1, 2]] });
+      const props = session.props({ scope: null });
+      const { result } = renderHook(() => useEvtxCorrelation(props));
+      await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+      expect(result.current.counts?.scope).toBeNull();
+      expect(renderHook(() => useEvtxCorrelation(NONE)).result.current.counts).toBeNull();
+    });
+  });
+
   it("gives the join the unplaced origins of the model's own page", async () => {
     const session = new FakeSession({ itemCount: 50, pairs: [[1, 2]], unplacedCount: 3 });
     const props = session.props({ needItems: true });
@@ -1486,6 +1589,39 @@ describe("the unplaced list (Phase 10b)", () => {
     expect(full.result.current.unplacedList?.items).toHaveLength(3);
     expect(full.result.current.unplacedList?.total).toBe(8);
     expect(full.result.current.counts?.unplacedList.total).toBe(8);
+  });
+
+  it.each([
+    { status: 1, preview: 0, absolute: false },
+    { status: 0, preview: 1, absolute: false },
+    { status: 0, preview: 0, absolute: true },
+  ])("qualifies dock absence for page zero, status $status and preview $preview", async ({ status, preview, absolute }) => {
+    const record = recordFor(1);
+    const centerMs = record.timestampEpoch;
+    const session = new FakeSession({ itemCount: 1, pairs: [], unplacedCount: preview });
+    session.items[0] = eventItem(1, centerMs);
+    const loadedCount = 1 + Math.max(status, preview);
+    const props = withTotals(session, { page: 0, status }, {
+      scope: { visibleCount: loadedCount, loadedCount, textLogCount: 0 },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+    const counts = result.current.counts;
+    expect(counts?.unplacedList.total).toBe(absolute ? 0 : null);
+    expect(counts?.unplacedList.items).toHaveLength(preview);
+    const model = buildDockModel({
+      record, counts, unreadSources: false,
+      window: {
+        sessionKey: `${session.id}:${session.revision}`, centerMs, halfWidthMs: 75_000,
+        startMs: centerMs - 75_000, endMs: centerMs + 75_000, items: session.items,
+        windowItems: 1, omittedItems: 0, complete: true, stoppedBy: null, error: null,
+        retainedBytes: 1_000, calls: 1,
+      },
+    });
+    if (model.kind !== "ready") throw new Error(`Unexpected dock state: ${model.kind}`);
+    expect(model.paired).toBe(true);
+    expect(model.empty?.absolute).toBe(absolute);
+    if (!absolute) expect(model.empty?.text).toMatch(/^No other visible sources/);
   });
 
   it("takes the count from the SAME page as the preview, not from the status", async () => {

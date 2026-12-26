@@ -268,6 +268,16 @@ function boundedNullableAnalysisText(value: string | null): string | null {
     : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
 }
 
+function omitClippedMessage(original: string, projected: { message: string }): boolean {
+  if (projected.message === original) return false;
+  // A clipped account can lose its domain before native redaction sees it.
+  const start = projected.message.lastIndexOf("…[truncated:");
+  if (start === -1) throw new Error("Missing analysis message digest.");
+  const marker = projected.message.slice(start);
+  projected.message = `Message omitted by the analysis transport limit ${marker}`;
+  return true;
+}
+
 function projectRecordForAnalysis(record: EvtxRecord): EvtxRecord {
   return {
     id: record.id,
@@ -347,17 +357,7 @@ function projectEntryForAnalysis(entry: LogEntry): LogEntry {
   };
 }
 
-function omitClippedMessage(original: string, projected: { message: string }): boolean {
-  if (projected.message === original) return false;
-  // A clipped account can lose its domain before native redaction sees it.
-  const start = projected.message.lastIndexOf("…[truncated:");
-  if (start === -1) throw new Error("Missing analysis message digest.");
-  const marker = projected.message.slice(start);
-  projected.message = `Message omitted by the analysis transport limit ${marker}`;
-  return true;
-}
-
-function analysisRecordInput(record: EvtxRecord): {
+export function analysisRecordInput(record: EvtxRecord): {
   input: EventLogAnalysisRecordInput;
   serializedBytes: number;
 } {
