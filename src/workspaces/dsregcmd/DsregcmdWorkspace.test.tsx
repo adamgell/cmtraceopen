@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { tokens } from "@fluentui/react-components";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
@@ -146,6 +147,7 @@ describe("DsregcmdWorkspace fixtures", () => {
     const caption = chip.getAttribute("aria-description");
     expect(caption).toBeTruthy();
     if (present) {
+      expect(chip.style.backgroundColor).toBe(tokens.colorPaletteYellowBackground1);
       expect(caption).toMatch(/stale.*6 hr/i);
     } else {
       expect(caption).not.toMatch(/stale|6 hr/i);

@@ -22,6 +22,7 @@ import {
   Warning12Regular,
   Warning24Regular,
 } from "@fluentui/react-icons";
+import { readableOn } from "../../lib/color-contrast";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
@@ -77,7 +78,7 @@ export function DsregcmdVerdict({
 }: DsregcmdVerdictProps) {
   const themeId = useUiStore((s) => s.themeId);
   const fontSize = getLogListMetrics(useUiStore((s) => s.logListFontSize)).fontSize;
-  const { severityPalette } = getThemeById(themeId);
+  const { fluentTheme, severityPalette } = getThemeById(themeId);
   const { derived, facts, diagnostics } = result;
   const tone = getVerdictTone(result);
   const topIssue = getTopIssueLine(result);
@@ -94,10 +95,21 @@ export function DsregcmdVerdict({
     : prtAgeHours === null ? "Present · stale"
     : `Present · stale ${Number(prtAgeHours.toFixed(1))} h`;
 
+  // Check the preferred severity colors against the Fluent fills painted below.
+  const success = {
+    ...severityPalette.status.success,
+    background: fluentTheme.colorPaletteGreenBackground1,
+  };
+  const warning = {
+    ...severityPalette.status.warning,
+    ...severityPalette.warning,
+    background: fluentTheme.colorPaletteYellowBackground1,
+  };
+  const warningMark = readableOn(warning.background, warning.foreground, 3);
   const good = {
     backgroundColor: tokens.colorPaletteGreenBackground1,
     borderColor: tokens.colorPaletteGreenBackground3,
-    color: tokens.colorStatusSuccessForeground1,
+    color: readableOn(success.background, success.foreground, 4.5),
   };
   const bad = {
     backgroundColor: severityPalette.error.background,
@@ -110,7 +122,7 @@ export function DsregcmdVerdict({
       style: {
         backgroundColor: tokens.colorPaletteYellowBackground1,
         borderColor: tokens.colorPaletteMarigoldBorder2,
-        color: tokens.colorStatusWarningForeground1,
+        color: warningMark,
       },
       icon: <Warning24Regular aria-label="Warning" />,
     },
@@ -128,9 +140,9 @@ export function DsregcmdVerdict({
     good,
     bad,
     warn: {
-      backgroundColor: severityPalette.warning.background,
-      borderColor: tokens.colorStatusWarningForeground1,
-      color: severityPalette.warning.text,
+      backgroundColor: tokens.colorPaletteYellowBackground1,
+      borderColor: warningMark,
+      color: readableOn(warning.background, warning.text, 4.5),
     },
     neutral: {
       backgroundColor: tokens.colorNeutralBackground3,
