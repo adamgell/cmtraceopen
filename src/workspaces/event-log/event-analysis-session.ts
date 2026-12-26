@@ -13,7 +13,6 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { placedEpochMs } from "./evtx-chart-data";
 import { EVENT_LOG_TIMELINE_PAGE_SIZE } from "./evtx-timeline-paging";
 import type { DiagnosisSummary, EvtxCoverageGap, EvtxRecord } from "./types";
 
@@ -348,12 +347,8 @@ function projectEntryForAnalysis(entry: LogEntry): LogEntry {
   };
 }
 
-function omitClippedUnplacedMessage(
-  original: string,
-  projected: { message: string },
-  mayBeUnplaced: boolean,
-): boolean {
-  if (!mayBeUnplaced || projected.message === original) return false;
+function omitClippedMessage(original: string, projected: { message: string }): boolean {
+  if (projected.message === original) return false;
   // A clipped account can lose its domain before native redaction sees it.
   const start = projected.message.lastIndexOf("…[truncated:");
   if (start === -1) throw new Error("Missing analysis message digest.");
@@ -384,11 +379,7 @@ function analysisRecordInput(record: EvtxRecord): {
   }
 
   const projected = projectRecordForAnalysis(record);
-  const messageOmitted = omitClippedUnplacedMessage(
-    record.message,
-    projected,
-    placedEpochMs(projected) === null,
-  );
+  const messageOmitted = omitClippedMessage(record.message, projected);
   input = {
     record: eventLogAnalysisRecordForTransport(projected),
     originalSerializedBytes,
@@ -428,7 +419,7 @@ function analysisEntryInput(displayEntry: LogEntry): {
   }
 
   const projected = projectEntryForAnalysis(entry);
-  const messageOmitted = omitClippedUnplacedMessage(entry.message, projected, entry.timestamp === null);
+  const messageOmitted = omitClippedMessage(entry.message, projected);
   input = {
     entry: projected,
     originalSerializedBytes,
