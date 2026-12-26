@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "748107c7ad86e67314ad5777cb5efdb1430db534",
+    "engineCommit": "66d01a0639fc8395bd8141b9e4cf3f12911c201f",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "ef41f4a3711dac517ee6dea8ff61086282d35a1d8a4f0bb0aa0a3832e2be30f9",
-    "engineSourceSha256": "b67db39a9763a21137fa3ab974cd0a7c02d50fd9054311108c706537dba2411b"
+    "engineSourceSha256": "017b8e3f2ae659d68d4590866d72834aa9fa3f26484e550f19e1fbc8f1c7f4a9"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -79,6 +79,7 @@
             "origin": {
               "kind": "event",
               "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89131",
+              "inputOrdinal": 0,
               "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
               "machine": "CONTOSO-PC01",
               "bundle": null,
@@ -98,7 +99,7 @@
           "sources": [],
           "totalSources": 0
         },
-        "serializedBytes": 1038
+        "serializedBytes": 1055
       }
     }
   ],

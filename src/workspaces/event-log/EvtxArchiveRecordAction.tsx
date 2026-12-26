@@ -9,6 +9,7 @@ type LogOrigin = Extract<TimelineOrigin, { kind: "log" }>;
 
 export interface ArchiveRecordNavigation {
   records: readonly EvtxRecord[];
+  inputRecords?: readonly EvtxRecord[];
   untimedOnly?: boolean;
   show: (origin: LogOrigin, citedRecord?: EvtxRecord, untimedOnly?: boolean) => void;
 }
@@ -23,10 +24,10 @@ interface EvtxArchiveRecordActionProps {
 }
 
 export function EvtxArchiveRecordAction({ origin, label, updating, fontSize, navigation, citedRecord }: EvtxArchiveRecordActionProps) {
-  const { records, show, untimedOnly } = navigation;
+  const { records, inputRecords, show, untimedOnly } = navigation;
   const match = useMemo(() => {
-    return origin === null ? null : resolveMarkerClick(origin, records, citedRecord, untimedOnly);
-  }, [origin, records, citedRecord, untimedOnly]);
+    return origin === null ? null : resolveMarkerClick(origin, records, citedRecord, untimedOnly, inputRecords);
+  }, [origin, records, citedRecord, untimedOnly, inputRecords]);
   const reason = updating
     ? WAIT_FOR_UPDATE_REASON
     : match?.kind === "select"

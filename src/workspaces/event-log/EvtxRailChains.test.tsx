@@ -87,11 +87,12 @@ function mixed(extra: Partial<DataOptions> = {}) {
 }
 
 function pair(extra: Partial<DataOptions> = {}) {
-  return makeData({
+  const data = makeData({
     items: [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")],
     edges: fixtureEdges("exactPair"),
     ...extra,
   });
+  return { ...data, inputRecords: useEvtxStore.getState().records };
 }
 
 function manyPairs(count: number, extra: Partial<DataOptions> = {}) {
@@ -537,6 +538,24 @@ describe("what it says about what it did not cover", () => {
 describe("Show in table", () => {
   const filter = (name = /^Show in table: /) => screen.getByRole("button", { name });
 
+  it.each([false, true])("binds rail selection and filtering to the original input slot (twin selected: %s)", (selectTwin) => {
+    const cited = { ...recordFor(1), timestampEpoch: T0 };
+    const twin = { ...cited, id: 99 };
+    const peer = recordFor(2);
+    seedStore([twin, cited, peer]);
+    useEvtxStore.setState({ selectedRecordId: selectTwin ? twin.id : cited.id });
+    const first = eventItem(1, T0);
+    const second = eventItem(2, peer.timestampEpoch);
+    Object.assign(first.origin, { inputOrdinal: 0 });
+    Object.assign(second.origin, { inputOrdinal: 1 });
+    show({ ...pair({ items: [first, second] }), inputRecords: [cited, peer] });
+    expect.soft(card().getAttribute("aria-current")).toBe(selectTwin ? null : "true");
+    fireEvent.click(filter());
+    const scope = useEvtxStore.getState().recordScope;
+    expect(scope?.records).toEqual(new Set([cited, peer]));
+    expect(scope?.counts).toEqual({ ambiguous: 0, notLoaded: 0, noUsableIdentity: 0, bounded: false });
+  });
+
   it("applies the chain's record scope through the shared action, switches to Table and focuses its tab", () => {
     seedStore([recordFor(1), recordFor(2), recordFor(3)]);
     const tab = armTab("table");
@@ -552,7 +571,8 @@ describe("Show in table", () => {
   });
 
   it("applies the same scope the Correlation view's Filter table to chain applies", () => {
-    seedStore([recordFor(1), recordFor(2)]);
+    const records = [recordFor(1), recordFor(2)];
+    seedStore(records);
     const data = pair();
     const view = render(
       <EvtxCorrelationProvider value={data}>
@@ -562,7 +582,7 @@ describe("Show in table", () => {
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     const fromView = useEvtxStore.getState().recordScope!;
     view.unmount();
-    seedStore([recordFor(1), recordFor(2)]);
+    seedStore(records);
     show(data);
     fireEvent.click(filter());
     const fromRail = useEvtxStore.getState().recordScope!;
@@ -601,7 +621,7 @@ describe("Show in table", () => {
     show(makeData({ items: [], edges: fixtureEdges("exactPair"), hasItems: true }));
     fireEvent.click(filter());
     const text = screen.getByRole("alert").textContent ?? "";
-    expect(text).toContain("could not be matched to a record because their timeline items were not read");
+    expect(text).toContain("could not be matched to a record.");
     expect(text).not.toMatch(/no loaded events?|not loaded/i);
   });
 
@@ -737,10 +757,10 @@ describe("the chain of the selected event", () => {
     if (line.origin.kind !== "log") throw new Error("expected a log origin");
     seedStore([{ ...recordFor(9), originKind: "log", sourceLabel: line.origin.file, provider: "", computer: "", timestampEpoch: line.timestampMs }]);
     useEvtxStore.setState({ selectedRecordId: 9 });
-    show(makeData({
+    show({ ...makeData({
       items: [eventItem(1, T0), line],
       edges: [synthetic("e1", rid(1), timelineOriginId(line.origin))],
-    }));
+    }), inputRecords: useEvtxStore.getState().records });
     expect(card()).toHaveAttribute("aria-current", "true");
     expect(card().getAttribute("aria-label")).toMatch(/, contains the selected entry$/);
   });

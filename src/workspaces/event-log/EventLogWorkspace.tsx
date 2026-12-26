@@ -835,6 +835,7 @@ export function EventLogWorkspace() {
     },
   }, [analysisError]);
   const correlation = useEvtxCorrelation({
+    inputRecords: analysis?.snapshot.records,
     status: analysisStatus,
     initialPage: initialTimelinePage,
     pending: timelinePending,

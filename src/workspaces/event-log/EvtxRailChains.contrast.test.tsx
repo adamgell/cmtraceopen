@@ -81,7 +81,7 @@ function renderIn(themeId: string, fontSize = 13) {
   const records = [recordFor(1), recordFor(2)];
   useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false, timeZoneMode: "utc" });
   const view = render(
-    <EvtxCorrelationProvider value={scene()}>
+    <EvtxCorrelationProvider value={{ ...scene(), inputRecords: records }}>
       <EvtxRailChains nearby={[eventItem(60, T0 + 3_000)]} />
     </EvtxCorrelationProvider>,
   );

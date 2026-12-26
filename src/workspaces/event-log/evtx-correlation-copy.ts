@@ -792,6 +792,9 @@ export const UNREAD_SOURCES_NOTE = "Some sources were not fully read, so entries
 export const NOT_IN_TIMELINE_NOTE =
   "This event is not among the entries this timeline was built from (the current filters can hide it), so its links cannot be shown.";
 
+export const UNRESOLVED_INPUT_NOTE =
+  "The timeline cannot verify which entry belongs to this record. Possible matches and links to this record are hidden.";
+
 /**
  * The read of the window stopped before this event was found. It may be among the entries that
  * were not read, so nothing is said about whether it is in the timeline or what it is linked to.
@@ -959,6 +962,7 @@ export type OpenDisabled =
   | "loading"
   | "notInTimeline"
   | "notRead"
+  | "unresolvedInput"
   | "unmatchable"
   | "notInChain"
   | "unverified"
@@ -970,6 +974,8 @@ export function openDisabledText(reason: OpenDisabled): string {
       return "Correlation links are still loading.";
     case "notInTimeline":
       return "Not in the timeline built for these filters.";
+    case "unresolvedInput":
+      return "The timeline entry for this record cannot be verified.";
     case "notRead":
       return "The read of this window did not reach this event.";
     case "unmatchable":

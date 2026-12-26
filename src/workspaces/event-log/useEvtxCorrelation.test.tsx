@@ -1125,7 +1125,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
       });
       await waitFor(() => expect(result.current.stage).toBe("ready"));
       two.originGate = gate();
-      const replacement = two.props({ needItems: true, scope: scope(7) });
+      const secondInputs = [recordFor(5), recordFor(7)];
+      const replacement = two.props({ needItems: true, scope: scope(7), inputRecords: secondInputs });
       rerender(replacement);
       await waitFor(() => expect(result.current.nextScan?.state).toBe("running"));
       // The full model on show, and everything read beside it, is revision 1's.
@@ -1138,6 +1139,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(result.current.counts?.gaps.originIds.size).toBe(0);
       expect(result.current.counts?.gaps.previewCut).toBe(false);
       expect(result.current.counts?.scope).toEqual(scope(7));
+      expect(result.current.counts?.inputRecords).toBe(secondInputs);
+      expect(result.current.inputRecords).not.toBe(secondInputs);
 
       // An arrival outside the brush increases the loaded count without changing revision 2.
       const scopeAfterArrival = { ...scope(7), loadedCount: 11 };
@@ -1601,6 +1604,7 @@ describe("the unplaced list (Phase 10b)", () => {
     session.items[0] = eventItem(1, centerMs);
     const loadedCount = 1 + Math.max(status, preview);
     const props = withTotals(session, { page: 0, status }, {
+      inputRecords: [record],
       scope: { visibleCount: loadedCount, loadedCount, textLogCount: 0 },
     });
     const { result } = renderHook(() => useEvtxCorrelation(props));

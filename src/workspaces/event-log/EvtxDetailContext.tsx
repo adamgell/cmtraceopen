@@ -76,6 +76,7 @@ export function EvtxDetailContext({
       window,
       counts?.model,
       counts?.builtFor,
+      counts?.inputRecords,
       counts?.gaps,
       counts?.scope,
       counts?.unplacedList,

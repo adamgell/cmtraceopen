@@ -398,6 +398,7 @@ fn bounded_identity_releases_the_oversized_allocation() {
 #[test]
 fn tied_native_previews_keep_the_same_navigation_endpoints() {
     use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::TimelineOrigin;
 
     let first = activity_event();
     let mut other = first.clone();
@@ -406,9 +407,16 @@ fn tied_native_previews_keep_the_same_navigation_endpoints() {
     let interleaved = build(&[], &[first.clone(), other.clone(), first.clone()]);
     let reversed = build(&[], &[other, first.clone(), first]);
     assert_eq!(grouped.edges.len(), 1);
-    for permuted in [interleaved, reversed] {
+    for (permuted, positions) in [(interleaved, [0, 2, 1]), (reversed, [1, 2, 0])] {
         assert_eq!(grouped.edges, permuted.edges);
-        assert_eq!(grouped.items, permuted.items);
+        let mut expected = grouped.items.clone();
+        for item in &mut expected {
+            let TimelineOrigin::Event { input_ordinal, .. } = &mut item.origin else {
+                panic!("expected an event");
+            };
+            *input_ordinal = Some(positions[input_ordinal.unwrap()]);
+        }
+        assert_eq!(expected, permuted.items);
     }
 }
 
