@@ -1226,6 +1226,54 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expect(rows()).toHaveLength(1);
   });
 
+  it("shows a generic lookup message until the replacement reports progress", () => {
+    show(pairData({
+      builtFor: "old:1",
+      stage: "scanning",
+      updating: true,
+      scan: { state: "complete", progress: { checkedIds: 2, totalIds: 2, retainedItems: 2 } },
+      nextScan: { state: "running", progress: null, stoppedBy: null, error: null },
+    }));
+
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("101 · first failed");
+    expect(screen.getByTestId("correlation-updating")).toHaveTextContent(
+      /^Updating correlation\.\.\. Looking up timeline origins\.\.\.$/,
+    );
+  });
+
+  it.each([
+    ["edgesOnly", false],
+    ["edgesOnly", true],
+    ["pending", true],
+  ] as const)("offers Retry after a settled lookup exception (stage=%s, retained detail=%s)", (stage, retainedDetail) => {
+    const retry = vi.fn();
+    const current = pairData({
+      builtFor: "current:1",
+      stage: "edgesOnly",
+      hasItems: false,
+      scan: { state: "idle" },
+    });
+    const previous = pairData({ builtFor: "old:1", stage, updating: true });
+    const data = retainedDetail
+      ? { ...previous, counts: stage === "pending" ? previous.counts : current.counts }
+      : current;
+    seedStore([recordFor(2)]);
+    show({ ...data, nextScan: null, error: "lookup yield failed", retry });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Correlation could not be updated: lookup yield failed");
+    expect(screen.queryByText(/Looking up .*timeline origins/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Filter table to chain" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Copy as text" })).toHaveAttribute("aria-disabled", "true");
+    if (retainedDetail) {
+      expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("101 · first failed");
+      fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
+      expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps a chain selected in the store while a rebuild is under way, even if it is not in the old model", () => {
     useEvtxCorrelationStore.setState({ selectedChainId: "elsewhere" });
     show(pairData({ updating: true }));

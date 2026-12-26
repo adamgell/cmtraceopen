@@ -225,20 +225,32 @@ export function soleRecordForOrigin(
     : null;
 }
 
+const providerKey = (name: string) =>
+  boundUtf8WithDigest(name, ENGINE_TIMELINE_IDENTITY_TEXT_BYTES, true);
+
 type UnknownLane = Pick<EventOrigin, "source" | "channel" | "machine"> & {
   eventIds: Set<number | null>;
+  providers: Map<string, { provider: string; eventIds: Set<number | null> }>;
 };
 
 function addUnknownLane(lanes: Map<string, UnknownLane> | undefined, origin: EventOrigin): void {
   if (lanes === undefined) return;
-  const { source, channel, machine } = origin;
+  const { source, channel, machine, provider } = origin;
   const key = JSON.stringify([source, channel, machine]);
   let lane = lanes.get(key);
   if (lane === undefined) {
-    lane = { source, channel, machine, eventIds: new Set() };
+    lane = { source, channel, machine, eventIds: new Set(), providers: new Map() };
     lanes.set(key, lane);
   }
-  lane.eventIds.add(origin.eventIdMissing ? null : origin.eventId);
+  const eventId = origin.eventIdMissing ? null : origin.eventId;
+  lane.eventIds.add(eventId);
+  const providerId = providerKey(provider);
+  let bucket = lane.providers.get(providerId);
+  if (bucket === undefined) {
+    bucket = { provider, eventIds: new Set() };
+    lane.providers.set(providerId, bucket);
+  }
+  bucket.eventIds.add(eventId);
 }
 
 function resolveLookupOrigin(
@@ -257,7 +269,6 @@ function resolveLookupOrigin(
   // Each event/record identity can have many providers. Read its evidence
   // bucket once and still check every join field on potential matches.
   const buckets = new Map<string, Map<string, EvtxRecord[]>>();
-  const providerKey = (name: string) => boundUtf8WithDigest(name, ENGINE_TIMELINE_IDENTITY_TEXT_BYTES, true);
   const records = new Set<EvtxRecord>();
   for (const candidate of origin) {
     const identity = originIdentityText(candidate);
@@ -489,9 +500,16 @@ export function linkCountsByRecord(
   if (unknownLanes.size > 0) {
     for (const record of options.records) {
       if (record.originKind === "log") continue;
-      for (const { source, channel, machine, eventIds } of unknownLanes.values()) {
+      const provider = providerKey(record.provider);
+      const includesEvent = (ids: ReadonlySet<number | null> | undefined) =>
+        ids !== undefined && (record.eventIdMissing || ids.has(null) || ids.has(record.eventId));
+      for (const { source, channel, machine, eventIds, providers } of unknownLanes.values()) {
+        const wildcardIds = provider === "" ? eventIds : providers.get("")?.eventIds;
+        const bucket = providers.get(provider);
         if (
-          (record.eventIdMissing || eventIds.has(null) || eventIds.has(record.eventId)) &&
+          (includesEvent(wildcardIds) ||
+            (bucket !== undefined && includesEvent(bucket.eventIds) &&
+              timelineTextMatches(bucket.provider, record.provider, "provider"))) &&
           timelineTextMatches(source, record.sourceLabel) &&
           timelineTextMatches(channel, record.channel, "channel") &&
           (machine === null || provenanceAgrees(machine, record.computer))

@@ -689,7 +689,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   }
 
   const reading = data.nextScan?.state === "running" || data.stage === "scanning";
-  const progress = data.nextScan?.progress ?? scan.progress;
+  const progress = data.nextScan?.progress ?? null;
   const notices = [
     edgeInputNotice({ edgeInputComplete: model.edgeInputComplete, unloadedEdgeCount: model.unloadedEdgeCount }),
     edgeErrorNotice(edges.error),
@@ -796,8 +796,14 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             ))}
           </ul>
         )}
-        {!data.updating && !reading && (edges.error !== null || scan.state === "incomplete" ||
-          ((gaps.sourceLoadFailed || gaps.sourcePageRejected) && !gaps.global)) && (
+        {!reading && (
+          data.error !== null ||
+          (!data.updating && (
+            edges.error !== null ||
+            scan.state === "incomplete" ||
+            ((gaps.sourceLoadFailed || gaps.sourcePageRejected) && !gaps.global)
+          ))
+        ) && (
           <div>
             <Button size="small" appearance="secondary" onClick={data.retry}>
               Retry
