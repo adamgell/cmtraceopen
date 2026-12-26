@@ -346,6 +346,10 @@ function clearSelectedFileState(source: LogSource, entries: FolderEntry[]): void
 
 export type StoppedWatches = Map<string, Parameters<typeof sameFirewallControl>[1]>;
 
+export function logWatchKey(path: string, platform = useUiStore.getState().currentPlatform): string {
+  return normalizeLogPath(path, platform).replace(/\/\.(?=\/|$)/g, "");
+}
+
 export async function prepareFirewallReread(
   paths: readonly string[],
   stopped?: StoppedWatches,
@@ -353,7 +357,7 @@ export async function prepareFirewallReread(
 ): Promise<void> {
   const state = useLogStore.getState();
   // Native parsing replaces the Firewall owner even when the result has no rows.
-  const watchKey = (path: string) => normalizeLogPath(path, platform).replace(/\/\.(?=\/|$)/g, "");
+  const watchKey = (path: string) => logWatchKey(path, platform);
   const requested = new Set(paths.map(watchKey));
   const results = await Promise.allSettled(Object.entries(state.firewallSources).map(async ([path, owner]) => {
     if (!requested.has(watchKey(path))) return;

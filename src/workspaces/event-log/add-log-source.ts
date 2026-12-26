@@ -26,6 +26,7 @@ import {
   getLogSourcePath,
   loadFilesAsLogSource,
   loadPathAsLogSource,
+  logWatchKey,
   prepareFirewallReread,
   type LoadLogSourceOptions,
   type LoadLogSourceResult,
@@ -35,7 +36,7 @@ import { useFilterStore } from "../../stores/filter-store";
 import { sameFirewallControl } from "../../stores/firewall-state";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
-import type { LogSource, ParseResult, PlatformKind } from "../../types/log";
+import type { AggregateSourceFile, LogSource, ParseResult, PlatformKind } from "../../types/log";
 import { logWorkspace } from "../log";
 import { logEntryBelongsToSource, normalizeLogPath } from "./unified-timeline";
 
@@ -253,14 +254,14 @@ async function loadAndReport(
     beforeRead: (readPaths) => prepareFirewallReread(readPaths, stopped, platform),
     accept: (source, files) => files.some((file) => hasCorrelatedRows(file, source, platform)),
   };
-  const replacementSessions = new Map<string, string>();
+  const replacements = new Map<string, AggregateSourceFile>();
   const stoppedNotice = (): string[] => {
     const { firewallSources } = useLogStore.getState();
     const affected = [...stopped].flatMap(([path, control]) => {
       const owner = firewallSources[path];
       if (!owner || owner.active || !sameFirewallControl(owner, control)) return [];
-      const replacement = replacementSessions.get(keyOf(path));
-      return replacement && replacement !== owner.sessionId ? [] : [path];
+      const replacement = replacements.get(logWatchKey(path, platform));
+      return replacement && replacement.firewallSessionId !== owner.sessionId ? [] : [path];
     });
     return affected.length > 0
       ? [`Live updates stopped for ${nameFiles(affected.sort())}. Reopen ${affected.length === 1 ? "the log" : "the affected logs"} to resume.`]
@@ -315,15 +316,19 @@ async function loadAndReport(
     );
   }
 
-  const unlisted: ParseResult[] = [];
-  for (const file of files) {
-    if (!hasCorrelatedRows(file, source, platform)) {
-      unlisted.push(file);
-    } else if (stopped.size > 0 && file.firewallSessionId) {
-      // A reread can install its new session under a different spelling of the stopped path.
-      const owner = useLogStore.getState().firewallSources[file.filePath];
-      if (owner?.sessionId === file.firewallSessionId && !owner.displaced) {
-        replacementSessions.set(keyOf(file.filePath), owner.sessionId);
+  const unlisted = files.filter((file) => !hasCorrelatedRows(file, source, platform));
+  const state = useLogStore.getState();
+  if (stopped.size > 0 && unlisted.length < files.length && state.activeSource === source) {
+    // An accepted batch can install a watch even for a file with no rows yet.
+    const single = pathResult?.parseResult;
+    const installed = single ? [single] : state.aggregateFiles;
+    for (const file of installed) {
+      if (file.parserSelection.parser === "registry") continue;
+      if (single && (state.openFilePath !== file.filePath || state.ordinaryTailSeed !== file.ordinaryTailSeed)) continue;
+      const owner = state.firewallSources[file.filePath];
+      if (file.ordinaryTailSeed !== undefined ||
+          (file.firewallSessionId && owner?.sessionId === file.firewallSessionId && !owner.displaced)) {
+        replacements.set(logWatchKey(file.filePath, platform), file);
       }
     }
   }
