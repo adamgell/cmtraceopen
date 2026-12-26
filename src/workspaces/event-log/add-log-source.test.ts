@@ -690,6 +690,43 @@ describe("a folder", () => {
     expect(correlated().map((source) => source.path)).toEqual(files);
   });
 
+  it("does not report a stopped Firewall watch when a folder rereads its Windows alias", async () => {
+    vi.doMock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+    const { useEvtxStore } = await import("./evtx-store");
+    const previousChannels = useEvtxStore.getState().selectedChannels;
+    try {
+      useEvtxStore.getState().setSelectedChannels(new Set(["System"]));
+      const watched = files[0];
+      const alias = watched.replace(/\\/g, "/").replace("bundle", "BUNDLE");
+      commands.openLogSourceFile.mockResolvedValueOnce({
+        ...parsed(watched), firewallSessionId: "existing-firewall",
+      });
+      dialog.open.mockResolvedValueOnce([watched]).mockResolvedValueOnce(folder);
+      expect((await addLogSource("file")).status).toBe("added");
+      const control = useLogStore.getState().beginFirewallWatch(watched, 1);
+      expect(control).toBeDefined();
+      commands.listLogSourceFolder.mockResolvedValueOnce(listing([files[1], alias]));
+      commands.parseFilesBatch.mockResolvedValueOnce([
+        parsed(files[1]), { ...parsed(alias, 3), firewallSessionId: "fresh-firewall" },
+      ]);
+
+      const outcome = await addLogSource("folder");
+
+      expect(commands.stopTail.mock.calls).toEqual([[watched, control]]);
+      expect(correlated().map(({ path, entries }) => [path, entries]))
+        .toEqual([[alias, 3], [files[1], 2]]);
+      expect(useLogStore.getState().beginFirewallWatch(alias, 2)).toEqual({
+        sourceSessionId: "fresh-firewall", watchEpoch: 2,
+      });
+      expect(useLogStore.getState().firewallSources[alias]?.active).toBe(true);
+      expect(useEvtxStore.getState().selectedChannels).toEqual(new Set(["System"]));
+      expect(outcome).toEqual({ status: "added", notice: null });
+    } finally {
+      useEvtxStore.getState().setSelectedChannels(previousChannels);
+      vi.doUnmock("@tauri-apps/api/event");
+    }
+  });
+
   it("reports a stopped existing Firewall watch when a mixed folder add skips its reread", async () => {
     vi.doMock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
     const { useEvtxStore } = await import("./evtx-store");

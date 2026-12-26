@@ -253,11 +253,14 @@ async function loadAndReport(
     beforeRead: (readPaths) => prepareFirewallReread(readPaths, stopped, platform),
     accept: (source, files) => files.some((file) => hasCorrelatedRows(file, source, platform)),
   };
+  const replacementSessions = new Map<string, string>();
   const stoppedNotice = (): string[] => {
     const { firewallSources } = useLogStore.getState();
     const affected = [...stopped].flatMap(([path, control]) => {
       const owner = firewallSources[path];
-      return owner && !owner.active && sameFirewallControl(owner, control) ? [path] : [];
+      if (!owner || owner.active || !sameFirewallControl(owner, control)) return [];
+      const replacement = replacementSessions.get(keyOf(path));
+      return replacement && replacement !== owner.sessionId ? [] : [path];
     });
     return affected.length > 0
       ? [`Live updates stopped for ${nameFiles(affected.sort())}. Reopen ${affected.length === 1 ? "the log" : "the affected logs"} to resume.`]
@@ -312,7 +315,18 @@ async function loadAndReport(
     );
   }
 
-  const unlisted = files.filter((file) => !hasCorrelatedRows(file, source, platform));
+  const unlisted: ParseResult[] = [];
+  for (const file of files) {
+    if (!hasCorrelatedRows(file, source, platform)) {
+      unlisted.push(file);
+    } else if (stopped.size > 0 && file.firewallSessionId) {
+      // A reread can install its new session under a different spelling of the stopped path.
+      const owner = useLogStore.getState().firewallSources[file.filePath];
+      if (owner?.sessionId === file.firewallSessionId && !owner.displaced) {
+        replacementSessions.set(keyOf(file.filePath), owner.sessionId);
+      }
+    }
+  }
   const registryExports = unlisted
     .filter((file) => file.parserSelection.parser === "registry")
     .map((file) => file.filePath);
