@@ -1,18 +1,16 @@
 //! Source-kind detection for direct Company Portal macOS application logs.
 //!
-//! Detection is content-driven. A path hint may *select* this parser as a
-//! candidate, but only record structure plus the structural process field can
-//! confirm it, and competing macOS artifacts (unified-log exports, saved
-//! diagnostic reports, other Intune processes using the same house grammar) are
-//! recognized and rejected explicitly.
+//! Record structure and the process field identify candidates. The path is
+//! only a hint. Competing macOS artifacts such as unified-log exports, saved
+//! diagnostic reports and logs from other Intune processes are rejected.
 
 use super::grammar::{
-    app_version_support, is_company_portal_process, looks_like_record_start, parse_record_head,
-    split_physical_lines, version_banner,
+    is_company_portal_process, looks_like_record_start, parse_record_head, record_version_banner,
+    split_physical_lines,
 };
 use super::models::{
     PortalDetection, PortalDetectionConfidence, PortalSignature, PortalSourceKind,
-    PortalVersionSupport, COMPANY_PORTAL_LOG_DIRECTORY_HINT,
+    COMPANY_PORTAL_LOG_DIRECTORY_HINT,
 };
 
 /// Physical lines sampled from the head of the artifact during detection.
@@ -48,20 +46,9 @@ fn looks_like_unified_log_ndjson(line: &str) -> bool {
         && (trimmed.contains("\"processImagePath\"") || trimmed.contains("\"subsystem\""))
 }
 
-/// Allocation-free: this runs for every sampled line of every candidate
-/// artifact, and `to_ascii_lowercase` allocated a fresh `String` per check.
-fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
-    haystack
-        .as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
 fn looks_like_diagnostic_report_header(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.eq_ignore_ascii_case("Company Portal Diagnostic Report")
-        || starts_with_ignore_ascii_case(trimmed, "report id:")
-        || starts_with_ignore_ascii_case(trimmed, "included files:")
+    line.trim()
+        .eq_ignore_ascii_case("Company Portal Diagnostic Report")
 }
 
 /// Detect what a candidate artifact actually is.
@@ -70,7 +57,8 @@ fn looks_like_diagnostic_report_header(line: &str) -> bool {
 /// cannot change the resulting [`PortalSourceKind`].
 pub fn detect_company_portal_macos_log(text: &str, path_hint: Option<&str>) -> PortalDetection {
     let lines = split_physical_lines(text);
-    let mut sample: Vec<&str> = lines.iter().copied().take(DETECTION_SAMPLE_LINES).collect();
+    let mut sample = &lines[..lines.len().min(DETECTION_SAMPLE_LINES)];
+    let mut reaches_eof = sample.len() == lines.len();
 
     // Rotation cuts a file at a byte boundary, not a record boundary, so a
     // rotated member can open with a long run of continuation lines from a
@@ -88,12 +76,9 @@ pub fn detect_company_portal_macos_log(text: &str, path_hint: Option<&str>) -> P
     });
     if head_window_inconclusive {
         if let Some(first_start) = lines.iter().position(|line| looks_like_record_start(line)) {
-            sample = lines
-                .iter()
-                .copied()
-                .skip(first_start)
-                .take(DETECTION_SAMPLE_LINES)
-                .collect();
+            let remaining = &lines[first_start..];
+            sample = &remaining[..remaining.len().min(DETECTION_SAMPLE_LINES)];
+            reaches_eof = sample.len() == remaining.len();
         }
     }
 
@@ -104,7 +89,7 @@ pub fn detect_company_portal_macos_log(text: &str, path_hint: Option<&str>) -> P
     let mut report_header_lines = 0u32;
     let mut banner: Option<String> = None;
 
-    for line in &sample {
+    for (index, line) in sample.iter().enumerate() {
         if looks_like_record_start(line) {
             record_start_lines += 1;
         }
@@ -114,7 +99,8 @@ pub fn detect_company_portal_macos_log(text: &str, path_hint: Option<&str>) -> P
                 if is_company_portal_process(&head.process) {
                     company_portal_record_lines += 1;
                     if banner.is_none() {
-                        banner = version_banner(&head.message);
+                        banner =
+                            record_version_banner(&head.message, &sample[index + 1..], reaches_eof);
                     }
                 }
             }
@@ -163,14 +149,8 @@ pub fn detect_company_portal_macos_log(text: &str, path_hint: Option<&str>) -> P
                 "only {record_head_lines} of {record_start_lines} record starts satisfied the grammar"
             ));
             PortalDetectionConfidence::Low
-        } else if banner
-            .as_deref()
-            .map(app_version_support)
-            .is_some_and(|support| support != PortalVersionSupport::Validated)
-        {
-            PortalDetectionConfidence::Probable
         } else {
-            PortalDetectionConfidence::Confirmed
+            PortalDetectionConfidence::Probable
         };
         (PortalSourceKind::CompanyPortalMacosAppLog, confidence)
     } else if ndjson_lines > 0 {
@@ -248,14 +228,14 @@ mod tests {
     }
 
     #[test]
-    fn structural_process_field_confirms_without_a_path_hint() {
+    fn structural_process_field_is_probable_without_a_path_hint() {
         let text = "2026-05-12 08:14:20:104 | CompanyPortal | I | 261481 | AppDelegate | started";
         let detection = detect_company_portal_macos_log(text, None);
         assert_eq!(
             detection.source_kind,
             PortalSourceKind::CompanyPortalMacosAppLog
         );
-        assert_eq!(detection.confidence, PortalDetectionConfidence::Confirmed);
+        assert_eq!(detection.confidence, PortalDetectionConfidence::Probable);
         assert!(!detection.path_hint_matched);
     }
 }

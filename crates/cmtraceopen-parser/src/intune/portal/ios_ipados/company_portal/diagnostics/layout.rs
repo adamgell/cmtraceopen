@@ -19,9 +19,8 @@ use super::models::{PortalConsoleColumn, PortalConsoleDecimalSeparator};
 
 /// Header titles that resolve to a column role.
 ///
-/// English titles are the documented default. The non-English aliases are a best-effort
-/// extension point: an unrecognized title simply yields an unknown layout, which degrades
-/// conservatively, so adding aliases can only ever widen support and never mis-parse.
+/// Header aliases are experimental until observed Console exports establish
+/// each locale. Unknown titles still take the unsupported layout path.
 const COLUMN_ALIASES: &[(&str, PortalConsoleColumn, Option<&str>)] = &[
     // English (documented default layout).
     ("timestamp", PortalConsoleColumn::Timestamp, None),
@@ -155,7 +154,8 @@ pub(super) fn resolve_header(line: &str) -> HeaderResolution {
                     return HeaderResolution::NotAHeader;
                 }
                 return HeaderResolution::Unregistered {
-                    detail: format!("unrecognized Console header column title {title:?}"),
+                    // Keep the original title in the local coverage row only.
+                    detail: "unrecognized Console header column title".to_string(),
                 };
             }
         }
@@ -171,7 +171,7 @@ pub(super) fn resolve_header(line: &str) -> HeaderResolution {
             locale_hint,
         },
         None => HeaderResolution::Unregistered {
-            detail: format!("Console header column sequence {titles:?} is not a registered layout"),
+            detail: "Console header column sequence is not a registered layout".to_string(),
         },
     }
 }

@@ -16,10 +16,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::models::{
-    PortalDecodedText, PortalEncoding, PortalVersionSupport, COMPANY_PORTAL_PROCESS_TOKENS,
-    VALIDATED_APP_VERSION_FAMILIES,
-};
+use super::models::{PortalDecodedText, PortalEncoding, COMPANY_PORTAL_PROCESS_TOKENS};
 use crate::models::log_entry::Severity;
 
 /// Full record grammar. Groups: y, mo, d, h, mi, s, ms, process, severity,
@@ -53,8 +50,14 @@ fn record_start_probe_re() -> &'static Regex {
 fn version_banner_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^Company Portal version ([0-9][0-9A-Za-z.\-+]*)")
-            .expect("Company Portal version banner pattern must compile")
+        // The captured version is exported verbatim. Exclude dotted quads and
+        // require the entire message to match a declaration.
+        Regex::new(concat!(
+            r"^Company Portal version ([0-9]+(?:\.[0-9]+){1,2}(?:-preview\.[0-9]+)?)",
+            r"(?: \(build (?:[0-9]+\.[0-9]+|unknown)\)",
+            r"(?: starting on macOS [0-9]+(?:\.[0-9]+){1,2})?)?\z",
+        ))
+        .expect("Company Portal version banner pattern must compile")
     })
 }
 
@@ -174,6 +177,19 @@ pub fn severity_from_letter(letter: &str) -> Severity {
     }
 }
 
+/// A banner must occupy the whole record. Trailing blanks are detached by
+/// framing, and a truncated detection sample cannot prove the record ended.
+pub(crate) fn record_version_banner(
+    message: &str,
+    following: &[&str],
+    reaches_eof: bool,
+) -> Option<String> {
+    let version = version_banner(message)?;
+    let next = following.iter().find(|line| !line.trim().is_empty());
+    let complete = next.map_or(reaches_eof, |line| looks_like_record_start(line));
+    complete.then_some(version)
+}
+
 /// Extract a version banner from a structural message field.
 pub fn version_banner(message: &str) -> Option<String> {
     version_banner_re()
@@ -190,18 +206,6 @@ pub fn activity_id(message: &str) -> Option<String> {
         .captures(message)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string())
-}
-
-/// Whether a declared app version belongs to a fixture-validated family.
-pub fn app_version_support(raw_version: &str) -> PortalVersionSupport {
-    if VALIDATED_APP_VERSION_FAMILIES
-        .iter()
-        .any(|family| raw_version.starts_with(family))
-    {
-        PortalVersionSupport::Validated
-    } else {
-        PortalVersionSupport::Unknown
-    }
 }
 
 /// Split decoded text into physical lines, tolerating CRLF and a trailing

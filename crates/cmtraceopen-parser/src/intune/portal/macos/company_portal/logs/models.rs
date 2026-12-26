@@ -7,7 +7,7 @@ use crate::models::log_entry::Severity;
 /// Schema version of the Company Portal macOS log projection.
 pub const COMPANY_PORTAL_MACOS_LOG_SCHEMA_VERSION: u32 = 1;
 
-/// Structural process tokens that confirm a direct Company Portal app log.
+/// Structural process tokens used to identify a candidate direct app log.
 ///
 /// This is the value of the second grammar field, not free message text. The
 /// macOS process name has no space (see the native unified-log predicate
@@ -17,18 +17,6 @@ pub const COMPANY_PORTAL_PROCESS_TOKENS: &[&str] = &["CompanyPortal"];
 /// Directory hint used by native known-source discovery. A *hint only*: it never
 /// confirms the source kind on its own.
 pub const COMPANY_PORTAL_LOG_DIRECTORY_HINT: &str = "Library/Logs/CompanyPortal";
-
-/// App-version families whose record grammar is covered by committed fixtures.
-///
-/// A version banner outside these families is not an error: the records still
-/// parse, but detection reports [`PortalDetectionConfidence::Probable`] with an
-/// explicit [`PortalCoverageKind::UnknownAppVersion`] note instead of
-/// [`PortalDetectionConfidence::Confirmed`].
-///
-/// It is specifically *not* [`PortalDetectionConfidence::Low`], which this
-/// module reserves for a record structure that is mostly unusable. An
-/// unrecognised version says nothing about whether the records parsed.
-pub const VALIDATED_APP_VERSION_FAMILIES: &[&str] = &["5.2504."];
 
 /// Which macOS artifact a candidate text actually is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,20 +35,12 @@ pub enum PortalSourceKind {
     Unrecognized,
 }
 
-/// How strongly the content confirms [`PortalSourceKind`].
+/// Confidence in the detected [`PortalSourceKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PortalDetectionConfidence {
-    /// Structure and process signature both confirmed, and no version banner
-    /// contradicted them.
-    ///
-    /// A banner is not required: rotated members routinely carry no banner at
-    /// all, and demoting them would punish evidence for being a continuation
-    /// file. Check [`PortalAppVersion::support`] when you need to know whether a
-    /// version was actually declared.
-    Confirmed,
-    /// Structure and process signature confirmed, but a version banner was
-    /// present and named a family no committed fixture covers.
+    /// Structure and process signature match the experimental grammar.
+    /// A version banner provides no additional assurance.
     Probable,
     /// Signature present but the record structure is mostly unusable.
     Low,
@@ -200,13 +180,11 @@ pub struct PortalDecodedText {
     pub had_replacement_chars: bool,
 }
 
-/// Whether the declared app version is covered by committed fixtures.
+/// Version evidence in the artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PortalVersionSupport {
-    /// Banner found and inside [`VALIDATED_APP_VERSION_FAMILIES`].
-    Validated,
-    /// Banner found but the version family has no fixture coverage.
+    /// The banner declares a version that has not been independently verified.
     Unknown,
     /// No version banner in the artifact (normal for rotated members).
     NotDeclared,

@@ -99,7 +99,7 @@ const CONSOLE_HEADER: &str =
 const CONSOLE_RECORD_PREFIX: &str = "0x1a2b3    Default     0x0                  312    0    \
      CompanyPortal: (Diagnostics) [com.microsoft.CompanyPortal:Diagnostics] ";
 
-/// Build a supported Console export carrying one Company Portal record per entry of
+/// Build a synthetic Console export carrying one Company Portal record per entry of
 /// `messages`, then return the concatenated *redacted* message and raw text.
 ///
 /// One message per record matters for the secret rules, whose value deliberately runs to the
@@ -117,8 +117,8 @@ fn redacted_console_text(messages: &[&str]) -> String {
     let capture = parse_console_export(&export);
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported,
-        "helper fixture must parse as a supported export"
+        PortalConsoleDetectionOutcome::Experimental,
+        "helper fixture must parse as an experimental export"
     );
     assert_eq!(
         capture.totals.company_portal_records,
@@ -135,16 +135,16 @@ fn redacted_console_text(messages: &[&str]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Item 1 - supported Console plain-text export
+// Item 1 - experimental Console plain-text export
 // ---------------------------------------------------------------------------
 
 #[test]
-fn item01_supported_export_is_detected_and_fully_parsed() {
+fn item01_experimental_export_is_detected_and_fully_parsed() {
     let capture = parse_console_export(SUPPORTED_BASELINE);
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     assert_eq!(capture.schema_version, PORTAL_IOS_CONSOLE_SCHEMA_VERSION);
 
@@ -440,6 +440,60 @@ Timestamp                       Thread     Type        Activity             PID 
 // ---------------------------------------------------------------------------
 
 #[test]
+fn item06_final_row_ending_at_ttl_has_no_source_and_visible_coverage() {
+    let mut lines = SUPPORTED_BASELINE.lines();
+    let header = lines.next().unwrap();
+    let first = lines.next().unwrap();
+    let (prefix, _) = lines.next().unwrap().split_once("CompanyPortal:").unwrap();
+    let last = prefix.trim_end();
+    assert!(last.ends_with("    0"));
+    let capture = parse_console_export(&format!("{header}\n{first}\n{last}"));
+    assert_eq!(
+        record_at(&capture, 0).parse_state,
+        PortalConsoleParseState::Parsed
+    );
+    let partial = record_at(&capture, 1);
+    assert_eq!(partial.raw_text, last);
+    assert_eq!(partial.source.class, PortalConsoleSourceClass::Unattributed);
+    assert!(capture.coverage.iter().any(|entry| {
+        entry.raw_text == last
+            && matches!(
+                entry.kind,
+                PortalConsoleCoverageKind::TruncatedTrailing
+                    | PortalConsoleCoverageKind::MalformedRecord
+            )
+    }));
+}
+
+#[test]
+fn item06_final_process_prefix_without_a_body_is_unattributed() {
+    let mut lines = SUPPORTED_BASELINE.lines();
+    let header = lines.next().unwrap();
+    let first = lines.next().unwrap();
+    let (prefix, _) = lines.next().unwrap().split_once("CompanyPortal:").unwrap();
+    let last = format!("{prefix}CompanyPortal:");
+    let capture = parse_console_export(&format!("{header}\n{first}\n{last}"));
+    let partial = record_at(&capture, 1);
+    assert_eq!(partial.raw_text, last);
+    assert_eq!(partial.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(capture.totals.other_process_records, 0);
+}
+
+#[test]
+fn item06_bare_v1_message_preserves_text_without_inferring_a_process() {
+    let row = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let (prefix, body) = row.split_once("CompanyPortal:").unwrap();
+    let (_, text) = body.split_once("] ").unwrap();
+    let capture = parse_console_export(&format!("{CONSOLE_HEADER}\n{prefix}{text}\n"));
+    let record = record_at(&capture, 0);
+    assert_eq!(record.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(message_of(record), text);
+    assert_eq!(record.source.process, None);
+    assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(capture.totals.other_process_records, 0);
+}
+
+#[test]
 fn item06_copy_boundaries_become_visible_coverage() {
     let capture = parse_console_export(TRUNCATED_BOUNDARIES);
 
@@ -589,7 +643,7 @@ fn item08_localized_header_and_comma_decimals_resolve_to_the_v1_layout() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     let layout = capture.layout.as_ref().expect("layout must be resolved");
     assert_eq!(layout.layout_id, "console-plaintext-v1");
@@ -619,7 +673,7 @@ fn item08_explicit_subsystem_columns_resolve_to_the_v2_layout() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     let layout = capture.layout.as_ref().expect("layout must be resolved");
     assert_eq!(layout.layout_id, "console-plaintext-v2-subsystem-columns");
@@ -663,9 +717,21 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
     //
     // The parser cannot delimit these cells (see the overflow test below for why fixed-width
     // slicing is not available), so the honest outcome is a visible parse failure.
+    let bare_banner = V2_EMPTY_CATEGORY.replace(
+        "CompanyPortal: (Enrollment) Profile installation requested",
+        "Diagnostics Company Portal 5.2403.1 (2403001) starting on iOS 17.4",
+    );
+    let lookalike = V2_EMPTY_CATEGORY
+        .replace(
+            "com.microsoft.CompanyPortal",
+            "com.microsoft.CompanyPortal_other",
+        )
+        .replace("CompanyPortal:", "profiled:");
     for (name, row) in [
         ("empty subsystem", V2_EMPTY_SUBSYSTEM),
         ("empty category", V2_EMPTY_CATEGORY),
+        ("no delimited process before banner", bare_banner.as_str()),
+        ("subsystem suffix mistaken for category", lookalike.as_str()),
     ] {
         let export = format!("{V2_HEADER}\n{row}\n");
         let capture = parse_console_export(&export);
@@ -677,6 +743,10 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
             "{name}: an undelimitable cell must fail closed, not parse to shifted values"
         );
         // Nothing is guessed and nothing is attributed.
+        assert_eq!(capture.versions.state, PortalConsoleVersionState::Unknown);
+        assert_eq!(capture.versions.company_portal_version, None);
+        assert_eq!(capture.versions.os_version, None);
+        assert_eq!(capture.versions.evidence, None);
         assert_eq!(record.source.subsystem, None, "{name}");
         assert_eq!(record.source.category, None, "{name}");
         assert_eq!(
@@ -695,6 +765,38 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
                 .any(|entry| entry.kind == PortalConsoleCoverageKind::MalformedRecord),
             "{name}: the malformed record must be visible in coverage"
         );
+    }
+}
+
+#[test]
+fn item08_typed_columns_require_a_delimiter_before_the_next_value() {
+    let v1 = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let v2 = SUBSYSTEM_COLUMNS.lines().nth(1).unwrap();
+    for (header, row, separated, joined) in [
+        (CONSOLE_HEADER, v1, "-0700 0x1a2b3", "-07000x1a2b3"),
+        (CONSOLE_HEADER, v1, "0x1a2b3    Info", "0x1a2b3Info"),
+        (CONSOLE_HEADER, v1, "Info        0x0", "Info0x0"),
+        (CONSOLE_HEADER, v1, "0    CompanyPortal:", "0CompanyPortal:"),
+        (V2_HEADER, v2, "0    com.microsoft", "0com.microsoft"),
+        (
+            V2_HEADER,
+            v2,
+            "Enrollment  CompanyPortal:",
+            "EnrollmentCompanyPortal:",
+        ),
+    ] {
+        let joined_row = row.replacen(separated, joined, 1);
+        assert_ne!(joined_row, row, "missing fixture anchor {separated:?}");
+        let capture = parse_console_export(&format!("{header}\n{joined_row}\n"));
+        let record = record_at(&capture, 0);
+        assert_eq!(
+            record.parse_state,
+            PortalConsoleParseState::Malformed,
+            "{joined}"
+        );
+        assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+        assert_eq!(record.raw_text, joined_row);
+        assert_eq!(capture.totals.company_portal_records, 0);
     }
 }
 
@@ -731,7 +833,7 @@ fn item09_missing_timezone_is_a_state_not_an_error_and_never_defaults_to_utc() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     assert_eq!(capture.totals.total_records, 3);
     assert_eq!(capture.totals.malformed_records, 0);
@@ -888,7 +990,57 @@ Timestamp                       Thread     Type        Activity             PID 
 // ---------------------------------------------------------------------------
 
 #[test]
-fn item10_version_banner_is_recovered_and_lifts_semantic_confidence() {
+fn synthetic_layouts_and_banners_cannot_establish_product_support() {
+    for input in [
+        SUPPORTED_BASELINE,
+        LOCALE_VARIANT,
+        SUBSYSTEM_COLUMNS,
+        KNOWN_APP_VERSION,
+    ] {
+        let capture = parse_console_export(input);
+        assert!(!capture.records.is_empty());
+        let projected = redacted_export_projection(&capture);
+        for value in [&capture, &projected] {
+            let wire = serde_json::to_value(value).unwrap();
+            assert_eq!(wire["detection"]["outcome"], "experimental");
+            assert_eq!(wire["schemaVersion"], 2);
+            assert!(value.detection.reason.contains("experimental"));
+            assert!(value
+                .records
+                .iter()
+                .filter_map(|record| record.semantic.as_ref())
+                .all(|fact| fact.confidence == PortalConsoleConfidence::Low));
+        }
+    }
+}
+
+#[test]
+fn conflicting_version_banners_cannot_select_a_capture_version_by_file_order() {
+    let lines: Vec<_> = KNOWN_APP_VERSION.lines().collect();
+    let banner = lines[1];
+    for other in [
+        banner.replace("5.2403.1", "8.9999.9"),
+        banner.replace("iOS 17.4", "iPadOS 18.0"),
+    ] {
+        for (first, second) in [(banner, other.as_str()), (other.as_str(), banner)] {
+            let capture = parse_console_export(&format!("{}\n{first}\n{second}\n", lines[0]));
+            assert_eq!(capture.records.len(), 2);
+            assert_eq!(capture.versions.state, PortalConsoleVersionState::Unknown);
+            assert!(capture.versions.company_portal_version.is_none());
+            assert!(capture.versions.os_version.is_none());
+            assert!(capture.versions.evidence.is_none());
+        }
+    }
+    let repeated = parse_console_export(&format!("{}\n{banner}\n{banner}\n", lines[0]));
+    assert_eq!(repeated.versions.state, PortalConsoleVersionState::Known);
+    assert_eq!(
+        repeated.versions.evidence.unwrap().evidence_id,
+        "ios-console-record-000000"
+    );
+}
+
+#[test]
+fn item10_version_banner_is_recovered_without_validating_semantics() {
     let capture = parse_console_export(KNOWN_APP_VERSION);
 
     assert_eq!(capture.versions.state, PortalConsoleVersionState::Known);
@@ -912,7 +1064,7 @@ fn item10_version_banner_is_recovered_and_lifts_semantic_confidence() {
         .semantic
         .as_ref()
         .expect("enrollment record must carry semantic evidence");
-    assert_eq!(semantic.confidence, PortalConsoleConfidence::High);
+    assert_eq!(semantic.confidence, PortalConsoleConfidence::Low);
 }
 
 #[test]
@@ -937,6 +1089,40 @@ fn item10_unknown_version_degrades_to_low_confidence_without_inventing_one() {
         PortalConsoleSemanticCategory::EnrollmentProfile
     );
     assert_eq!(semantic.confidence, PortalConsoleConfidence::Low);
+}
+
+#[test]
+fn malformed_inline_subsystems_cannot_establish_or_contradict_a_version() {
+    let mut lines = KNOWN_APP_VERSION.lines();
+    let header = lines.next().unwrap();
+    let original = lines.next().unwrap();
+    for suffix in [
+        ".",
+        "..Beta",
+        ".Beta.",
+        ".Beta!",
+        ".Beta User",
+        ".-",
+        ".-Beta",
+        ".Beta-",
+    ] {
+        let unrelated = original
+            .replacen("CompanyPortal:", "other:", 1)
+            .replace(
+                "CompanyPortal:Diagnostics",
+                &format!("CompanyPortal{suffix}:Diagnostics"),
+            )
+            .replace("5.2403.1", "8.9999.9");
+        let capture = parse_console_export(&format!("{header}\n{unrelated}\n"));
+        assert_eq!(capture.records.len(), 1);
+        assert_eq!(capture.totals.company_portal_records, 0, "{suffix}");
+        assert_eq!(capture.versions.state, PortalConsoleVersionState::Unknown);
+        let mixed = parse_console_export(&format!("{header}\n{unrelated}\n{original}\n"));
+        assert_eq!(
+            mixed.versions.company_portal_version.as_deref(),
+            Some("5.2403.1")
+        );
+    }
 }
 
 #[test]
@@ -1020,6 +1206,28 @@ fn item11_header_with_no_records_is_rejected() {
 }
 
 #[test]
+fn unknown_header_titles_cannot_publish_private_data_in_detection_reasons() {
+    let private_title = "case-owner@example.invalid";
+    let input = UNREGISTERED_HEADER.replace("Fabricated", private_title);
+    let capture = parse_console_export(&input);
+    assert_eq!(
+        capture.detection.outcome,
+        PortalConsoleDetectionOutcome::UnsupportedLayout
+    );
+    assert!(capture
+        .coverage
+        .iter()
+        .any(|row| row.raw_text.contains(private_title)));
+    let projected = redacted_export_projection(&capture);
+    let wire = serde_json::to_string(&projected).unwrap();
+    assert!(!wire.contains(private_title));
+    assert!(projected
+        .detection
+        .reason
+        .contains("unrecognized Console header column"));
+}
+
+#[test]
 fn item11_unregistered_header_fails_conservatively_without_guessing_columns() {
     let capture = parse_console_export(UNREGISTERED_HEADER);
 
@@ -1027,7 +1235,10 @@ fn item11_unregistered_header_fails_conservatively_without_guessing_columns() {
         capture.detection.outcome,
         PortalConsoleDetectionOutcome::UnsupportedLayout
     );
-    assert!(capture.detection.reason.contains("Fabricated"));
+    assert_eq!(
+        capture.detection.reason,
+        "unrecognized Console header column title"
+    );
     assert_eq!(capture.layout, None);
 
     // Records are still framed and preserved, but no column is interpreted and nothing is
