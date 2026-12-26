@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { remoteHostKey } from "../../lib/event-log-machine";
 import { eventContent, sameEventContent } from "./evtx-record-identity";
+import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import {
   assertParseResultShape,
   formatCoverageGap,
@@ -3395,6 +3396,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (requestId === null) return;
     invalidateAllStreamedRecords(requestId);
     tailStopGapOwners.clear();
+    // A reset with no active source has no source-key transition for the listener below.
+    if (get().sourceMode === null) useEvtxCorrelationStore.getState().selectChain(null);
     set({
       records: [],
       channels: [],
@@ -3468,6 +3471,8 @@ useEvtxStore.subscribe((state, previous) => {
       state.remoteMachine !== previous.remoteMachine ||
       state.sourcePaths !== previous.sourcePaths) &&
     sourceKeyOf(state) !== sourceKeyOf(previous);
+  // Different captures can share a chain's smallest member and therefore its id.
+  if (sourceChanged) useEvtxCorrelationStore.getState().selectChain(null);
   if (sourceChanged || previous.isLoading !== state.isLoading) {
     useEvtxStore.setState({ timeRange: null, recordScope: null, brushRevision: state.brushRevision + 1 });
   }
