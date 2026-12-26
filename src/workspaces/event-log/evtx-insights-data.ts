@@ -276,23 +276,30 @@ export const ENGINE_TIMELINE_IDENTITY_TEXT_BYTES = 256;
 export const ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES = 4096;
 const ENGINE_DISPLAY_SUFFIX = /\.\.\.\[(0|[1-9][0-9]*) bytes; digest=([0-9a-f]{8})\]$/;
 
-/** Mirror stable_token and the profile path rule in windows/common/redaction.rs.
- * A masked profile still distinguishes users. Copying a token from the evidence
- * would make two users with otherwise identical paths indistinguishable.
- */
-function projectProfilePaths(raw: string): string {
-  return raw.replace(
+/** Mirror stable_token in windows/common/redaction.rs using the original UTF-8 bytes. */
+function pathToken(kind: "user" | "host", value: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(value)) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  }
+  return `[${kind}:${hash.toString(16).padStart(16, "0")}]`;
+}
+
+/** Apply native path rules in order before checking diagnosis display compaction. */
+function projectDisplayPaths(raw: string): string {
+  const profiles = raw.replace(
     /([\\/]{1,2}(?:Users|Documents and Settings)[\\/]{1,2})([^\\/\r\n"]+)/giu,
     (_match, root: string, segment: string) => {
       const name = segment.replace(/\p{White_Space}+$/u, "");
       const unquoted = name.replace(/^['"]+|['"]+$/g, "").replace(/\p{White_Space}+$/u, "");
       if (/^\[[a-z]+:[0-9a-fA-F]{16}\]$/.test(unquoted)) return root + segment;
-      let hash = 0xcbf29ce484222325n;
-      for (const byte of new TextEncoder().encode(name)) {
-        hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
-      }
-      return `${root}[user:${hash.toString(16).padStart(16, "0")}]${segment.slice(name.length)}`;
+      return root + pathToken("user", name) + segment.slice(name.length);
     },
+  );
+  // unc_host_re preserves the prefix. A doubled separator after a drive colon is local.
+  return profiles.replace(
+    /((?:^|[\p{White_Space}"'=,;(])\\{2,4})([^\p{White_Space}\\/"'\x5b,;.][^\p{White_Space}\\/"',;]*)/gu,
+    (_match, prefix: string, host: string) => prefix + pathToken("host", host),
   );
 }
 
@@ -309,8 +316,8 @@ function isDisplayCompactionOf(compacted: string, raw: string): boolean | null {
   const limit = ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES;
   const found = ENGINE_DISPLAY_SUFFIX.exec(compacted);
   if (!found) return null;
-  // A literal suffix survives when the text still fits after profile redaction.
-  const projected = projectProfilePaths(raw);
+  // A literal suffix survives when the exact text fits after path redaction.
+  const projected = projectDisplayPaths(raw);
   if (compacted === raw || compacted === projected) {
     return compacted.length <= limit && utf8Fingerprint(compacted, 0).byteLength <= limit;
   }
@@ -674,7 +681,7 @@ export function describeScopeCounts(
   if (counts.ambiguous > 0) {
     sentences.push(
       chain
-        ? `${entries(counts.ambiguous)} ${counts.ambiguous === 1 ? "matches" : "match"} more than one loaded event. Every match is included.`
+        ? `${entries(counts.ambiguous)} ${counts.ambiguous === 1 ? "has" : "have"} an ambiguous event identity. Every loaded match is included.`
         : `${formatCount(counts.ambiguous)} cited ${counts.ambiguous === 1 ? "reference matches" : "references match"} more than one loaded event. Every match is included.`,
     );
   }
