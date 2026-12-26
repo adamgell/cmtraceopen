@@ -78,6 +78,7 @@ let onEscape: ReturnType<typeof vi.fn>;
 function mount(extra: Partial<EvtxUnplacedListProps> = {}, fontSize = 13) {
   const props: EvtxUnplacedListProps = {
     list: { items: [logItem(7), logItem(9), eventItem(1)], total: 3 },
+    inputRecords: [],
     updating: false,
     sizes: correlationSizes(fontSize),
     onReply: onReply as unknown as EvtxUnplacedListProps["onReply"],
@@ -141,7 +142,7 @@ describe("what it shows", () => {
     }
     useEvtxLayoutStore.setState({ activeView: "correlation" });
     useEvtxStore.setState({ records: [archive, { ...archive, id: 43 }] });
-    mount({ list: { items: [item], total: 1 } });
+    mount({ list: { items: [item], total: 1 }, inputRecords: [archive] });
     expect(within(screen.getByRole("listitem")).getByText(item.message)).toBeInTheDocument();
 
     const button = screen.getByRole("button", { name: /Show in table/ });

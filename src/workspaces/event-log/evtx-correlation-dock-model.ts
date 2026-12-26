@@ -797,9 +797,15 @@ export function resolveMarkerClick(
 ): MarkerClick {
   if (origin.kind === "log") {
     const rows = records.filter((record) => record.originKind === "log");
-    const named = rows.filter((row) => (!untimedOnly || row.timestampEpoch === null) && logOriginNamesRecord(origin, row));
+    const namesRow = (row: EvtxRecord) => (!untimedOnly || row.timestampEpoch === null) && logOriginNamesRecord(origin, row);
+    const named = rows.filter(namesRow);
     if (named.length === 1) {
       const match = named[0]!;
+      if (untimedOnly && inputRecords !== undefined) {
+        const cited = inputRecords.filter(namesRow);
+        if (cited.length > 1) return { kind: "nothing", selectability: "ambiguous" };
+        if (cited[0] !== match) return { kind: "nothing", selectability: "notLoaded" };
+      }
       if (citedRecord !== undefined && match !== citedRecord) return { kind: "nothing", selectability: "notLoaded" };
       return { kind: "select", recordId: match.id };
     }

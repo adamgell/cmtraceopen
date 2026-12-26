@@ -1017,6 +1017,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           <>
             <EvtxUnplacedList
               list={data.unplacedList}
+              inputRecords={data.inputRecords}
               updating={data.updating}
               sizes={sizes}
               onReply={reply}
