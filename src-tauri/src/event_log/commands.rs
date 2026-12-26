@@ -2620,6 +2620,7 @@ mod tests {
             id: 1,
             event_record_id: 1,
             event_record_id_text: Some("1".into()),
+            file_header_record_id_text: None,
             timestamp: "2026-08-18T12:00:00Z".into(),
             timestamp_epoch: Some(1_755_523_200_000),
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider".into(),

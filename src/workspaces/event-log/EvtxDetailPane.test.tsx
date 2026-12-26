@@ -306,6 +306,13 @@ describe("EvtxDetailPane rail layout", () => {
     expect(screen.getByText("S-1-5-21-1000")).toBeInTheDocument();
   });
 
+  it("reports an absent XML ID as unavailable", () => {
+    useEvtxStore.setState({ records: [{ ...FULL, eventRecordId: 0, eventRecordIdText: null }] });
+    render(<EvtxDetailPane />);
+    const term = screen.getByText("Record ID");
+    expect(term.nextElementSibling).toHaveTextContent("Unavailable");
+  });
+
   it("previews six EventData fields and reveals the rest on request", () => {
     render(<EvtxDetailPane />);
 
