@@ -494,6 +494,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         ? (needItems ? "scanning" : "edgesOnly")
         : "pending",
       nextScan: null,
+      error: null,
     }));
 
     void (async () => {
@@ -654,7 +655,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       } catch (error) {
         // Cancellation is the only expected throw; anything else is shown, not swallowed.
         if (cancelled() || error instanceof CorrelationLoadCancelled) return;
-        update({ nextScan: null, error: error instanceof Error ? error.message : String(error) });
+        update({
+          phase: cache.counts?.builtFor === sessionKey ? "edgesOnly" : "pending",
+          nextScan: null,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     })();
 

@@ -1340,6 +1340,44 @@ describe("a failure that is not a load result", () => {
     await waitFor(() => expect(result.current.error).toBe("boom"));
   });
 
+  it("clears a pending replacement error when Retry starts, before counts publish", async () => {
+    const first = new FakeSession({ itemCount: 50, pairs: [[1, 2]], revision: 1 });
+    const replacement = new FakeSession({ itemCount: 50, pairs: [[3, 4], [5, 6]], revision: 2 });
+    const retryYield = gate();
+    let replacementYields = 0;
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: first.props({ needItems: true }),
+    });
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const previousModel = result.current.model;
+    const previousKey = `${first.id}:${first.revision}`;
+
+    rerender(replacement.props({
+      needItems: true,
+      deps: {
+        ...replacement.deps(),
+        sleep: async () => {
+          replacementYields += 1;
+          if (replacementYields === 1) throw new Error("replacement yield failed");
+          if (replacementYields === 2) await retryYield.promise;
+        },
+      },
+    }));
+    await waitFor(() => expect(result.current.error).toBe("replacement yield failed"));
+    expect(result.current).toMatchObject({ stage: "pending", updating: true, hasItems: true });
+
+    act(() => result.current.retry());
+    await waitFor(() => expect(replacementYields).toBe(2));
+    expect(result.current).toMatchObject({ stage: "pending", updating: true, hasItems: true, nextScan: null });
+    expect(result.current.model).toBe(previousModel);
+    expect(result.current.counts?.builtFor).toBe(previousKey);
+    expect.soft(result.current.error).toBeNull();
+
+    act(() => retryYield.open());
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.builtFor).toBe(`${replacement.id}:${replacement.revision}`);
+  });
+
   it("is gone once a retry with only counts consumers publishes fresh counts (J2)", async () => {
     const session = new FakeSession({ itemCount: 50, pairs: [[1, 2], [3, 4]] });
     const props = session.props({ deps: throwing(session, 1), needItems: false });
@@ -1377,7 +1415,14 @@ describe("a failure that is not a load result", () => {
     await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
     rerender({ ...base, needItems: true });
     await waitFor(() => expect(result.current.error).toBe("boom"));
-    expect(result.current.counts).not.toBeNull();
+    expect(result.current).toMatchObject({
+      stage: "edgesOnly",
+      nextScan: null,
+      counts: {
+        builtFor: `${session.id}:${session.revision}`,
+        model: { counts: { exact: 1 } },
+      },
+    });
 
     rerender({ ...base, needItems: false });
     await waitFor(() => expect(result.current.error).toBeNull());
