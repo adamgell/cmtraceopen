@@ -350,6 +350,16 @@ pub fn named(values: &[IntuneNamedValue], key: &str) -> Option<String> {
         .map(|entry| entry.value.clone())
 }
 
+/// Event 26 establishes a count only when all supplied values agree numerically.
+pub(super) fn agreed_update_count(values: &[IntuneNamedValue]) -> Option<u64> {
+    let mut counts = values
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case(NAMED_UPDATE_COUNT))
+        .map(|field| field.value.trim().parse::<u64>());
+    let first = counts.next()?.ok()?;
+    counts.all(|count| count == Ok(first)).then_some(first)
+}
+
 /// Build an error code from a raw token, keeping every form it was seen in.
 pub fn error_code(raw: &str) -> Option<IntuneErrorCode> {
     let raw = raw.trim();
@@ -766,15 +776,9 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
     // the *only* first-party signal that nothing was applicable, and it is an
     // applicability statement, not a scan-health statement: the scan itself
     // succeeded.
-    if event.event_id == 26 {
-        if let Some(count) = named(&event.named_data, NAMED_UPDATE_COUNT)
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-        {
-            if count == 0 {
-                phase = UpdatePhase::Applicability;
-                outcome = UpdateOutcome::NotApplicable;
-            }
-        }
+    if event.event_id == 26 && agreed_update_count(&event.named_data) == Some(0) {
+        phase = UpdatePhase::Applicability;
+        outcome = UpdateOutcome::NotApplicable;
     }
 
     let error = named(&event.named_data, NAMED_ERROR_CODE).and_then(|raw| error_code(&raw));

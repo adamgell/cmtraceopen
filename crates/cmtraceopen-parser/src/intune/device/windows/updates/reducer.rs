@@ -1076,7 +1076,7 @@ fn build_transaction(
 /// state; they never establish one, which is what keeps them from becoming
 /// hidden requirements.
 fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionState {
-    use super::sources::{named, NAMED_UPDATE_COUNT};
+    use super::sources::agreed_update_count;
 
     // A successful scan can clear a scan failure. Only an explicit positive
     // count contradicts an empty detection. Neither decides an installation.
@@ -1090,9 +1090,7 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
         let instant = context_instant(&reading.context);
         last_scan_success = last_scan_success.max(instant);
         if reading.event_id == Some(26)
-            && named(&reading.named_data, NAMED_UPDATE_COUNT)
-                .and_then(|raw| raw.trim().parse::<u64>().ok())
-                .is_some_and(|count| count > 0)
+            && agreed_update_count(&reading.named_data).is_some_and(|count| count > 0)
         {
             last_positive_detection = last_positive_detection.max(instant);
         }

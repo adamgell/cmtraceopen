@@ -4364,6 +4364,47 @@ fn an_install_failure_without_usable_time_does_not_decide_the_update() {
         .any(|finding| finding.finding_id.contains("install-failed")));
 }
 
+#[test]
+fn duplicate_update_counts_must_agree_before_reporting_no_applicable_update() {
+    let scenario = "policy-applied-no-applicable-update";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let finding = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    for (second, empty) in [
+        ("0", true),
+        (" 00 ", true),
+        ("1", false),
+        (" ", false),
+        ("invalid", false),
+    ] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        let index = bundle.events.iter().position(|e| e.event_id == 26).unwrap();
+        bundle.events[index].named_data.push(IntuneNamedValue {
+            name: "UPDATECOUNT".into(),
+            value: second.into(),
+        });
+        for reversed in [false, true] {
+            let snapshot = analyze_fixture(&bundle);
+            assert_eq!(
+                snapshot.update_chain.state == UpdateChainState::NoApplicableUpdate,
+                empty,
+                "second={second}, reversed={reversed}"
+            );
+            assert_eq!(
+                snapshot.findings.iter().any(|f| f.finding_id == finding),
+                empty
+            );
+            if empty {
+                assert_eq!(cited_evidence(&snapshot, &finding), ["wu-26"]);
+            } else {
+                let readings = &snapshot.update_chain.unkeyed_observations;
+                assert_eq!(readings.len(), 1);
+                assert_eq!(readings[0].phase, UpdatePhase::Scan);
+            }
+            bundle.events[index].named_data.reverse();
+        }
+    }
+}
+
 fn failed_and_empty_scans() -> UpdateEvidenceBundle {
     let read =
         |name: &str| build_bundle(name, &load_json(&scenario_root(name).join("manifest.json")));
@@ -4660,6 +4701,56 @@ fn keyed_scan_success_cannot_decide_an_install_or_hide_a_tie() {
                 .any(|f| f.finding_id.ends_with("/scan-failed")));
             bundle.events.reverse();
         }
+    }
+}
+
+#[test]
+fn only_agreed_positive_counts_supersede_an_earlier_keyed_zero() {
+    let mut bundle = failed_and_empty_scans();
+    bundle.events.remove(0);
+    bundle.events[0].named_data.push(IntuneNamedValue {
+        name: "updateGuid".into(),
+        value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+    });
+    let finding = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    for (second, positive) in [("01", true), ("invalid", false), (" ", false), ("2", false)] {
+        let mut later = bundle.events[0].clone();
+        later.context.evidence_ref.evidence_id = "later-count".into();
+        let time = later.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T02:00:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        later
+            .named_data
+            .iter_mut()
+            .find(|v| v.name == "updateCount")
+            .unwrap()
+            .value = "1".into();
+        later.named_data.push(IntuneNamedValue {
+            name: "UPDATECOUNT".into(),
+            value: second.into(),
+        });
+        bundle.events.push(later);
+        for reversed in [false, true] {
+            let snapshot = analyze_fixture(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("expected one keyed transaction");
+            };
+            assert_eq!(tx.evidence.len(), 2);
+            assert_eq!(tx.phases[1].phase, UpdatePhase::Scan);
+            let expected = if positive {
+                UpdateTransactionState::InsufficientEvidence
+            } else {
+                UpdateTransactionState::NoApplicableUpdate
+            };
+            assert_eq!(tx.state, expected, "second={second:?}, reversed={reversed}");
+            if positive {
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding));
+            } else {
+                assert_eq!(cited_evidence(&snapshot, &finding), ["wu-26"]);
+            }
+            bundle.events[1].named_data.reverse();
+        }
+        bundle.events.pop();
     }
 }
 
