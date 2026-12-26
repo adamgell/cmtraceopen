@@ -1,4 +1,9 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { useDsregcmdStore } from "../../workspaces/dsregcmd/dsregcmd-store";
+import {
+  analysisResult,
+  sourceContext,
+} from "../../workspaces/dsregcmd/dsregcmd-test-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // evtx-store subscribes at module load; the log view's listener is not under
@@ -19,6 +24,71 @@ import { useEvtxStore } from "../../workspaces/event-log/evtx-store";
 import { contrastRatio, readableOn } from "../../lib/color-contrast";
 import * as statusBarForeground from "./status-bar-foreground";
 import { pickStatusBarForeground } from "./status-bar-foreground";
+
+describe("StatusBar dsregcmd", () => {
+  beforeEach(() => {
+    useUiStore.setState(useUiStore.getInitialState(), true);
+    useUiStore.setState({
+      currentPlatform: "windows",
+      activeWorkspace: "dsregcmd",
+      activeView: "dsregcmd",
+    });
+    useDsregcmdStore.setState(useDsregcmdStore.getInitialState(), true);
+    useDsregcmdStore.getState().setResults(
+      "sample",
+      analysisResult(false),
+      sourceContext("file"),
+    );
+  });
+
+  afterEach(() => {
+    cleanup();
+    useDsregcmdStore.setState(useDsregcmdStore.getInitialState(), true);
+  });
+
+  it("shows the source, join type, evidence-based MDM label and severity counts", () => {
+    render(<StatusBar />);
+
+    expect(screen.getByTestId("status-bar-left")).toHaveTextContent(
+      "dsregcmd · dsregcmd.txt · Hybrid Entra ID Joined · MDM URLs present",
+    );
+    const right = screen.getByTestId("status-bar-right");
+    const counts = "0 errors | 1 warnings | 2 info";
+    expect(right.textContent).toBe(counts);
+    expect(right).toHaveAttribute("title", counts);
+    const spans = Array.from(right.querySelectorAll("span"));
+    expect(spans.map((span) => span.textContent)).toEqual(["0", "1", "2"]);
+    for (const span of spans) {
+      expect(span.style.fontFamily).toBe(tokens.fontFamilyNumeric);
+      expect(span.style.fontVariantNumeric).toBe("tabular-nums");
+    }
+  });
+
+  it("drops the previous verdict and counts during capture, failure and clear", () => {
+    render(<StatusBar />);
+    const left = screen.getByTestId("status-bar-left");
+    const right = screen.getByTestId("status-bar-right");
+    const store = useDsregcmdStore.getState();
+    expect(left).toHaveTextContent("dsregcmd.txt");
+
+    act(() => store.beginAnalysis({ kind: "capture" }));
+    expect(left).toHaveTextContent("Live capture");
+    expect(left).not.toHaveTextContent(/dsregcmd\.txt|Hybrid Entra|MDM/);
+    expect(right.textContent).toBe("Capturing dsregcmd /status...");
+    expect(screen.getByRole("img", { name: "In progress" })).toBeInTheDocument();
+
+    act(() => store.failAnalysis(new Error("Capture unavailable")));
+    expect(left).toHaveTextContent("Live capture");
+    expect(left).not.toHaveTextContent(/dsregcmd\.txt|Hybrid Entra|MDM|Analyzing/);
+    expect(right.textContent).toBe("dsregcmd analysis failed. | Capture unavailable");
+    expect(screen.getByRole("img", { name: "Error" })).toBeInTheDocument();
+
+    act(() => store.clear());
+    expect(left).not.toHaveTextContent(/Live capture|dsregcmd\.txt|Hybrid Entra|MDM/);
+    expect(right.textContent).toBe("Choose a dsregcmd source to analyze.");
+    expect(screen.queryByRole("img", { name: "Error" })).not.toBeInTheDocument();
+  });
+});
 
 describe("StatusBar workspace label", () => {
   beforeEach(() => {
