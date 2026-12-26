@@ -188,6 +188,7 @@ beforeEach(() => {
       nextOffset: null,
       totalItems: 2,
       windowItems: items.length,
+      windowItemsBeforeCenter: items.filter((item) => item.timestampMs - startMs < endMs - item.timestampMs).length,
       omittedItems: 0,
       items,
       serializedBytes: 1_024,
@@ -380,17 +381,11 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(notice).not.toHaveTextContent("Text logs are not scoped.");
   });
 
-  it.each([0, 1])("discloses text-only time clipping with %i retained log lines", async (count) => {
+  async function expectTextOnlyClippingDisclosure() {
     const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
     const clipboard = vi.mocked(writeText).mockClear().mockResolvedValueOnce(undefined);
-    useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] });
-    const entries = [{ ...logEntry(1), timestamp: T0 + 4_000 }, { ...logEntry(2), timestamp: T0 + 500 }];
-    useLogStore.setState({ entries, sourceOpenMode: "merged" });
-    useEvtxStore.getState().setTimeRange({ startMs: T0 + (count ? 0 : 1_000), endMs: T0 + 4_000 });
-    render(<EventLogWorkspace />);
     fireEvent.click(tab("Correlation"));
     await within(await screen.findByTestId("correlation-view")).findByRole("figure", { name: /^Lane plot for / }, { timeout: 3_000 });
-    expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 2, textLogCount: count });
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(clipboard).toHaveBeenCalledOnce());
     const copied = requireFixture(clipboard.mock.calls[0])[0];
@@ -399,6 +394,45 @@ describe("the scope of a session published after a hidden event arrived during i
       expect.soft(text).not.toContain("Text logs are not scoped.");
       expect.soft(text).not.toContain("Events outside the view");
     }
+  }
+
+  it.each([0, 1])("discloses text-only time clipping with %i retained log lines", async (count) => {
+    useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] });
+    const entries = [{ ...logEntry(1), timestamp: T0 + 4_000 }, { ...logEntry(2), timestamp: T0 + 500 }];
+    useLogStore.setState({ entries, sourceOpenMode: "merged" });
+    useEvtxStore.getState().setTimeRange({ startMs: T0 + (count ? 0 : 1_000), endMs: T0 + 4_000 });
+    render(<EventLogWorkspace />);
+    await expectTextOnlyClippingDisclosure();
+    expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 2, textLogCount: count });
+  });
+
+  it("discloses an archived log clipped at the exclusive brush end while all Windows events remain visible", async () => {
+    const channel = "bundle.zip::logs/app.log";
+    const archived = { ...recordFor(3), channel, sourceLabel: channel, originKind: "log" as const };
+    const events = [recordFor(1), recordFor(2)];
+    useEvtxStore.setState({
+      records: [...events, archived],
+      selectedChannels: new Set(["System", channel]),
+      loadedChannels: new Set(["System", channel]),
+    });
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(lastHookCall().scope).toMatchObject({
+      visibleCount: 2, loadedCount: 2, visibleTextCount: 1, textLogCount: 0,
+    }));
+    expect(lastHookCall().scope?.textLogsTimeClipped).toBeUndefined();
+    const firstSession = lastHookCall().status?.sessionId;
+    act(() => { useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 3_000 }); });
+    await waitFor(() => {
+      expect(lastHookCall().status).not.toBeNull();
+      expect(lastHookCall().status?.sessionId).not.toBe(firstSession);
+    });
+    const calls = mocks.buildAnalysis.mock.calls;
+    expect(requireFixture(calls[calls.length - 1])[0].records).toEqual(events);
+    expect(lastRailScope()).toBe(lastHookCall().scope);
+    expect(lastHookCall().scope).toMatchObject({
+      visibleCount: 2, loadedCount: 2, textLogCount: 0, textLogsTimeClipped: true,
+    });
+    await expectTextOnlyClippingDisclosure();
   });
 
   it("keeps all three histogram events while correlation uses the two brushed events", async () => {
@@ -406,6 +440,7 @@ describe("the scope of a session published after a hidden event arrived during i
     render(<EventLogWorkspace />);
     fireEvent.click(tab("Correlation"));
     await waitFor(() => expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 3 }));
+    expect(lastHookCall().scope?.textLogsTimeClipped).toBeUndefined();
     expect(lastRailScope()).toBe(lastHookCall().scope);
     const histogram = screen.getByRole("figure", { name: /^Events per / });
     const rows = within(histogram).getAllByRole("row").slice(1);
