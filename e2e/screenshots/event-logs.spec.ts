@@ -831,8 +831,8 @@ test.describe("event-logs screenshots", () => {
 
   test("event-logs correlation", async ({ page }) => {
     // The fixture's synthetic identity (event-log-data.ts, `assignCorrelationIdentity`) gives the
-    // real engine seven edges, which the view reads as five chains: three Exact pairs, one
-    // Ambiguous group of three and one Coverage blocked pair.
+    // real engine seven edges. The five rows represent three Exact chains, no Candidate chains,
+    // one Ambiguous group of three and one Coverage blocked pair.
     //
     // A brushed range is set first, so the Escape check below has something to protect. It covers
     // every record: a range that hid one would change the events the analysis is built from, and
@@ -859,13 +859,19 @@ test.describe("event-logs screenshots", () => {
 
     await page.getByRole("tab", { name: "Correlation", exact: true }).click();
     const list = page.getByRole("listbox", { name: "Correlation chains, strongest first" });
-    const chains = list.getByRole("option");
+    const rows = list.getByRole("option");
     const withBadge = (strength: string) =>
-      chains.filter({ has: page.locator(`[data-strength-badge="${strength}"]`) });
-    await expect(chains).toHaveCount(5);
+      rows.filter({ has: page.locator(`[data-strength-badge="${strength}"]`) });
+    await expect(rows).toHaveCount(5);
     await expect(withBadge("exact")).toHaveCount(3);
+    await expect(withBadge("candidate")).toHaveCount(0);
     await expect(withBadge("ambiguous")).toHaveCount(1);
     await expect(withBadge("coverageBlocked")).toHaveCount(1);
+    await expect(page.getByText("3 chains · strongest first. 1 ambiguous group. 1 coverage blocked group", { exact: true })).toBeVisible();
+    await expect(page.getByTestId("correlation-announcer")).toHaveText(
+      "3 chains. 1 ambiguous group. 1 coverage blocked group",
+      { timeout: 10_000 },
+    );
 
     // The strongest chain is selected on open, and its plot draws the one connector of its edge.
     const plot = page.getByTestId("lane-plot");
@@ -940,12 +946,14 @@ test.describe("event-logs screenshots", () => {
     // ("filters the table to the chain, switches to Table and moves focus to the Table tab", with
     // the Chain chip).
 
-    // The rail's Correlations card counts four chains (coverage blocked is counted apart) and no
-    // alert is up. This does not prove that the full-set session is the one on show: while a
-    // rebuild runs the hook keeps the previous counts, dimmed, so a card can read "4 chains"
-    // during one. The protection is that no step above narrows the analysis (the range set at the
-    // top covers every record) and that the afterEach fails the test if any replay guard tripped.
-    await expect(page.getByTestId("correlation-card-headline")).toHaveText(/^4 chains$/);
+    // The rail counts only Exact and Candidate chains. The two nonlinking groups appear separately.
+    // During a rebuild the hook retains the previous counts, dimmed. The range covers every record,
+    // no step narrows the analysis, and afterEach fails the test if any replay guard tripped.
+    const card = page.getByRole("region", { name: "Correlations", exact: true });
+    await expect(card.getByTestId("correlation-card-headline")).toHaveText(/^3 chains$/);
+    await expect(card).toContainText("3 exact · 0 candidate");
+    await expect(card).toContainText("1 ambiguous");
+    await expect(card).toContainText("1 coverage blocked");
     await expect(page.getByRole("alert").filter({ hasText: /\S/ })).toHaveCount(0);
   });
 

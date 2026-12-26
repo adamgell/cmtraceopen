@@ -68,6 +68,15 @@ it.each([[false, false], [false, true], [true, false], [true, true]] as const)(
   },
 );
 
+it.each([[false, true], [true, false]] as const)(
+  "rejects grouped Unknown provider mismatch on row=%s and origin=%s", async (rowMissing, originMissing) => {
+    const record = { ...recordFor(1), provider: "Unknown", providerMissing: rowMissing };
+    const item = eventItem(1, T0 + 1_000);
+    Object.assign(item.origin, { provider: "Unknown" }, originMissing ? { providerMissing: true } : {});
+    expect(await links([record, recordFor(2)], [item, eventItem(2, T0 + 2_000)])).toEqual(new Set());
+  },
+);
+
 it("rejects conflicting record ID text across native and transport aliases in every order", async () => {
   const recordId = Number.MAX_SAFE_INTEGER;
   const recordIdText = String(recordId);

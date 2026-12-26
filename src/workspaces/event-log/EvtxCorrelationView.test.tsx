@@ -180,6 +180,26 @@ describe("without a model", () => {
 });
 
 describe("the chain list (spec 8.11)", () => {
+  it.each([2, 0])("counts %i linked chains separately from nonlinking groups", (count) => {
+    const data = count === 2 ? mixedData() : mixedData({
+      edges: [
+        ...fixtureEdges("pairAndGroupDisjoint").filter((edge) => edge.strength === "ambiguous"),
+        ...fixtureEdges("gappedPair", 20),
+      ],
+    });
+    show(data);
+    const heading = screen.getByText(/chains . strongest first/i);
+    expect(heading).toBeVisible();
+    for (const summary of [heading, announcer()]) {
+      expect(summary).toHaveTextContent(new RegExp(`^${count} chains`, "i"));
+      expect(summary).toHaveTextContent(/1 ambiguous group/i);
+      expect(summary).toHaveTextContent(/1 coverage[ -]blocked group/i);
+    }
+    expect(rows()).toHaveLength(count + 2);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(rows()[count + 1]).toHaveAttribute("aria-selected", "true");
+  });
+
   it("lists the rows in the model's own order, strongest first, in a labelled listbox", () => {
     const data = mixedData();
     show(data);
@@ -377,6 +397,8 @@ describe("the chain list (spec 8.11)", () => {
     }
     show(makeData({ items, edges }));
     expect(rows()).toHaveLength(100);
+    expect(announcer()).toHaveTextContent(/^120 chains/);
+    expect(screen.getByText(/chains . strongest first/i)).toHaveTextContent(/^120 chains/i);
     const notices = screen.getByTestId("correlation-notices").textContent ?? "";
     expect(notices).toContain("Showing the first 100 of 120; 20 omitted.");
     expect(notices).not.toMatch(/paged and bounded/);
@@ -1457,7 +1479,9 @@ describe("the live region (acceptance 22)", () => {
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(announcer().textContent).toMatch(/^4 chains/);
+    expect(announcer().textContent).toMatch(/^2 chains/);
+    expect(announcer()).toHaveTextContent(/1 ambiguous group/i);
+    expect(announcer()).toHaveTextContent(/1 coverage[ -]blocked group/i);
   });
 
   it("says when the edges are partial", () => {
