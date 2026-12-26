@@ -254,7 +254,13 @@ fn export_dsregcmd_shareable_bundle_blocking(
     let canonical_destination = shareable_destination(&bundle_root, destination_root)?;
     let folder_name = create_shareable_bundle_folder(&canonical_destination)?;
     let shareable_root = canonical_destination.join(&folder_name);
-    let artifact_count = write_shareable_bundle(&shareable_root, &projected)?;
+    let artifact_count = match write_shareable_bundle(&shareable_root, &projected) {
+        Ok(count) => count,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&shareable_root);
+            return Err(error);
+        }
+    };
 
     log::info!(
         "event=dsregcmd_shareable_export_complete bundle_path={} artifact_count={}",

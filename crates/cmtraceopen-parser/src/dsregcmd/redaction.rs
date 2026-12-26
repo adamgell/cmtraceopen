@@ -741,7 +741,7 @@ pub fn redacted_bundle_artifacts(
 ) -> Result<Vec<DsregcmdBundleArtifact>, String> {
     let mut output_paths = std::collections::HashSet::new();
     for artifact in &artifacts {
-        let path = artifact.relative_path.replace('\\', "/");
+        let path = normalize_artifact_separators(&artifact.relative_path);
         // The native writer regenerates the root manifest.
         if !path.eq_ignore_ascii_case("manifest.json") && !output_paths.insert(caseless_key(&path))
         {
@@ -843,6 +843,10 @@ fn is_json_artifact(relative_path: &str) -> bool {
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("json"))
 }
 
+fn normalize_artifact_separators(relative_path: &str) -> String {
+    relative_path.replace('\\', "/")
+}
+
 const EVENTS_ARTIFACT: &str = "evidence/event-logs/dsregcmd-events.json";
 
 /// Project a JSON artifact by projecting its **decoded** string values.
@@ -869,13 +873,17 @@ fn project_json_artifact(
     relative_path: &str,
     mut value: serde_json::Value,
 ) -> Result<String, String> {
-    let scope = if relative_path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {
+    let path = normalize_artifact_separators(relative_path);
+    let scope = if path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {
         JsonScope::Events
-    } else if relative_path.eq_ignore_ascii_case("evidence/connectivity/scp-query.json") {
+    } else if path.eq_ignore_ascii_case("evidence/connectivity/scp-query.json") {
         JsonScope::Scp
     } else {
         JsonScope::Other
     };
+    if matches!(scope, JsonScope::Events | JsonScope::Scp) && !value.is_object() {
+        return Err("Cannot export typed JSON evidence without a root object".into());
+    }
     project_json_value(projection, &mut value, scope)?;
 
     serde_json::to_string(&value).map_err(|error| {
@@ -910,8 +918,17 @@ fn project_json_value(
     {
         return Err("Cannot export a malformed typed identity".into());
     }
+    if matches!(scope, JsonScope::Entries) && !value.is_array() {
+        return Err("Event log entries must be an array for export".into());
+    }
     if matches!(scope, JsonScope::Entry) && !value.is_object() {
         return Err("Cannot export event log entries without named fields".into());
+    }
+    if matches!(scope, JsonScope::ScpKeywords) && !value.is_array() {
+        return Err("SCP keywords must be an array for export".into());
+    }
+    if matches!(scope, JsonScope::ScpKeyword) && !value.is_string() {
+        return Err("Cannot export a non-string SCP keyword".into());
     }
     match value {
         serde_json::Value::String(text) => {

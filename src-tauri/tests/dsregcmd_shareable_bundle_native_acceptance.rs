@@ -409,6 +409,50 @@ mod joininfo_controls {
     }
 
     #[test]
+    fn share_io_staging_file_conflict_removes_only_unfinished_export() {
+        let bundle = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = bundle.path();
+        let raw = [
+            ("manifest.json", "{}"),
+            ("dsregcmd-status.txt", "AzureAdJoined : NO\n"),
+            ("manifest.pending", "synthetic artifact\n"),
+        ];
+        for (path, text) in raw {
+            fs::write(root.join(path), text).unwrap();
+        }
+        let staging_error = fs::File::create_new(root.join("manifest.pending"))
+            .expect_err("creating the staging file must fail when it already exists");
+        assert_eq!(staging_error.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let sibling = destination
+            .path()
+            .join("cmtraceopen-dsregcmd-shareable-existing");
+        fs::create_dir(&sibling).unwrap();
+        let sentinel = sibling.join("sentinel.txt");
+        fs::write(&sentinel, "keep me\n").unwrap();
+
+        let error = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+            root.to_string_lossy().into_owned(),
+            destination.path().to_string_lossy().into_owned(),
+        ))
+        .expect_err("manifest staging must fail on the projected artifact");
+        assert!(
+            error.to_string().contains(&staging_error.to_string()),
+            "expected the manifest staging collision, got {error}",
+        );
+        for (path, text) in raw {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
+        }
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep me\n");
+        assert_eq!(
+            fs::read_dir(destination.path()).unwrap().count(),
+            1,
+            "only the existing sibling should remain in the destination",
+        );
+    }
+
+    #[test]
     fn refuses_truncated_utf16_enrollments_before_publication() {
         const ENROLLMENTS: &str = "evidence/registry/enrollments.reg";
         let header = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n";

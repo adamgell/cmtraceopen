@@ -374,34 +374,8 @@ fn status_masks_both_parts_of_a_short_wrapped_user_identity() {
 fn malformed_typed_json_identities_block_export_but_nulls_survive() {
     use serde_json::json;
 
-    let events = "evidence/event-logs/dsregcmd-events.json";
-    let scp = "evidence/connectivity/scp-query.json";
-    for (path, input) in [
-        (events, json!({"entries": [{"id": 1, "computer": null}]})),
-        (
-            scp,
-            json!({"scpFound": true, "tenantDomain": null, "azureadId": null, "domainController": null}),
-        ),
-    ] {
-        let text = project_one_artifact(path, &input.to_string());
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
-            input
-        );
-    }
-
-    let mut accepted = Vec::new();
-    for (path, input) in [
-        (events, json!({"entries": [{"id": 1, "computer": ["PC1"]}]})),
-        (events, json!({"entries": [{"id": 2, "computer": 123456}]})),
-        (scp, json!({"scpFound": true, "tenantDomain": ["LAB"]})),
-        (scp, json!({"scpFound": true, "azureadId": 123456})),
-        (
-            scp,
-            json!({"scpFound": true, "domainController": {"name": "PC1"}}),
-        ),
-    ] {
-        let result = redacted_bundle_artifacts(
+    let project = |path: &str, input: &serde_json::Value| {
+        redacted_bundle_artifacts(
             "AzureAdJoined : YES\n",
             Default::default(),
             vec![DsregcmdBundleArtifact {
@@ -409,9 +383,52 @@ fn malformed_typed_json_identities_block_export_but_nulls_survive() {
                 text: input.to_string(),
             }],
             "2026-03-10T10:30:00Z".parse().unwrap(),
-        );
-        if result.is_ok() {
-            accepted.push(input);
+        )
+    };
+    let mut accepted = Vec::new();
+    for (events, scp) in [
+        (
+            "evidence/event-logs/dsregcmd-events.json",
+            "evidence/connectivity/scp-query.json",
+        ),
+        (
+            r"evidence\event-logs\dsregcmd-events.json",
+            r"evidence\connectivity\scp-query.json",
+        ),
+    ] {
+        for (path, input) in [
+            (events, json!({"entries": [{"id": 1, "computer": null}]})),
+            (
+                scp,
+                json!({"scpFound": true, "tenantDomain": null, "azureadId": null, "domainController": null}),
+            ),
+        ] {
+            let artifacts = project(path, &input).expect("valid typed artifact projects");
+            assert_eq!(artifacts.len(), 1);
+            assert_eq!(artifacts[0].relative_path, path);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&artifacts[0].text).unwrap(),
+                input
+            );
+        }
+
+        for (path, input) in [
+            (events, json!([{"entries": [{"id": 1, "computer": "PC1"}]}])),
+            (scp, json!([true, "LAB", null, [], null, null])),
+            (events, json!({"entries": 42})),
+            (scp, json!({"scpFound": true, "keywords": [42]})),
+            (events, json!({"entries": [{"id": 1, "computer": ["PC1"]}]})),
+            (events, json!({"entries": [{"id": 2, "computer": 123456}]})),
+            (scp, json!({"scpFound": true, "tenantDomain": ["LAB"]})),
+            (scp, json!({"scpFound": true, "azureadId": 123456})),
+            (
+                scp,
+                json!({"scpFound": true, "domainController": {"name": "PC1"}}),
+            ),
+        ] {
+            if project(path, &input).is_ok() {
+                accepted.push((path, input));
+            }
         }
     }
     assert!(accepted.is_empty(), "export accepted {accepted:?}");

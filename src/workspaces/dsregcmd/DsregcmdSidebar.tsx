@@ -156,12 +156,19 @@ export function DsregcmdSidebar() {
         });
       }
     } catch (error) {
-      const detail = getSafeErrorMessage(error);
+      const reason = getSafeErrorMessage(error);
+      let detail = "Check the evidence capture and export destination.";
+      if (
+        reason === "Choose an existing export folder." ||
+        reason === "Choose an export folder outside the evidence bundle."
+      ) {
+        detail = "Choose an existing export folder outside the evidence bundle.";
+      }
       setExportNotice({
         revision: resultRevision,
         kind: "error",
         message: "Could not finish the shareable export.",
-        detail: /[\\/]/.test(detail) ? undefined : detail,
+        detail,
       });
     } finally {
       setIsExporting(false);
