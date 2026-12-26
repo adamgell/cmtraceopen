@@ -57,7 +57,7 @@ export interface DisplayConfidenceAssessment {
   reason: string;
 }
 
-export const NOT_REPORTED_LABEL = "Not Reported";
+export const NOT_REPORTED_LABEL = "Not reported";
 
 export function formatBool(value: boolean | null): string {
   if (value === true) {

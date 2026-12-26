@@ -133,6 +133,24 @@ describe("enrollment and task GUID cross-reference", () => {
     expect(row?.tone ?? "neutral").toBe("neutral");
   });
 
+  it.each([
+    { enrollmentState: null, expected: "Not reported" },
+    { enrollmentState: 0, expected: "0" },
+  ])("keeps a matched task visible with state=$expected", ({ enrollmentState, expected }) => {
+    const [group] = buildEnterpriseMgmtTasksGroup({
+      ...result,
+      enrollmentEvidence: {
+        enrollmentCount: 1,
+        enrollments: [{ ...matchedEnrollment, enrollmentState }],
+      },
+    });
+    const row = group.rows.find((candidate) => candidate.label === bracedTaskGuid);
+    expect(row).toMatchObject({
+      value: `Registry match — ${projectedUpn} — state=${expected}`,
+      isNotReported: false,
+    });
+  });
+
   it("keeps the task match unknown when the enrollment registry was unreadable", () => {
     const [group] = buildEnterpriseMgmtTasksGroup({
       ...result,
@@ -226,7 +244,7 @@ function enrollmentRows(result: DsregcmdAnalysisResult) {
 
 describe("Confirmed enrollment Facts", () => {
   it.each([
-    [null, "Not Reported", "neutral"],
+    [null, "Not reported", "neutral"],
     [0, "0", "neutral"],
     [1, "1", "neutral"],
     [2, "2", "warn"],
@@ -372,7 +390,7 @@ describe("Enrollment Status rows", () => {
       }),
     );
     expect(keyRow?.value).toBe("1");
-    expect(confirmedRow?.value).toBe("Not Reported");
+    expect(confirmedRow?.value).toBe("Not reported");
     expect(group.caption).not.toMatch(/MDM enrollment entries/);
   });
 

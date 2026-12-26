@@ -845,7 +845,7 @@ export function buildEnterpriseMgmtTasksGroup(
           return {
             label: guid,
             value: matchingEnrollment
-              ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
+              ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${formatValue(matchingEnrollment.enrollmentState)}`
               : unmatchedValue,
             tone: "neutral" as const,
           };
