@@ -694,7 +694,7 @@ export interface FindingScope {
   /** The distinct loaded records the finding's event evidence names, in the order it names them. */
   records: EvtxRecord[];
   /**
-   * For each distinct cited reference with a usable identity, the loaded records it names (none,
+   * For each distinct, attributable reference with a usable identity, the loaded records it names (none,
    * one, or several). `counts` is computed from this, and a scope keeps it so it can be pruned.
    */
   references: EvtxRecord[][];
@@ -759,6 +759,7 @@ export function scopeForFinding(
   const references: EvtxRecord[][] = [];
   const seen = new Set<string>();
   let noUsableIdentity = 0;
+  let unattributed = 0;
   for (const evidence of finding.evidence) {
     if (evidence.kind !== "event") continue;
     const identity = evidenceIdentityText(evidence.value);
@@ -773,7 +774,7 @@ export function scopeForFinding(
       (record) => evidenceMatchesRecord(evidence.value, record, index.machines),
     );
     if (matches.length === 1 && index.shared.has(key)) {
-      references.push([]);
+      unattributed += 1;
       continue;
     }
     references.push(matches);
@@ -783,7 +784,10 @@ export function scopeForFinding(
   return {
     records: [...records],
     references,
-    counts: countScopeReferences(references, noUsableIdentity, bounded),
+    counts: {
+      ...countScopeReferences(references, noUsableIdentity, bounded),
+      ...(unattributed > 0 ? { unattributed } : {}),
+    },
   };
 }
 
@@ -821,6 +825,12 @@ export function describeScopeCounts(
     // No absence is claimed: the record these name was never looked for, so it may well be loaded.
     sentences.push(
       `${entries(unresolved)} could not be matched to a record because ${unresolved === 1 ? "its timeline item was" : "their timeline items were"} not read.`,
+    );
+  }
+  if (counts.unattributed) {
+    const n = counts.unattributed;
+    sentences.push(
+      `${formatCount(n)} cited ${n === 1 ? "reference is" : "references are"} ambiguous after redaction. No event was selected for ${n === 1 ? "that reference" : "those references"}.`,
     );
   }
   if (counts.ambiguous > 0) {

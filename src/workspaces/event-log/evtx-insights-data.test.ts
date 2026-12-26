@@ -759,7 +759,11 @@ describe("scopeForFinding", () => {
     expect.soft(findingForRecord([finding], success, loaded, events)).toBeNull();
     expect.soft(findingForRecord([finding], failure, loaded, events)).toBeNull();
     const scope = scopeForFinding(finding, buildEvidenceIndex(loaded, events), true);
-    expect(scope.records).not.toHaveLength(1);
+    expect(scope.records).toEqual([]);
+    expect.soft(scope.counts).toMatchObject({ unattributed: 1, ambiguous: 0, notLoaded: 0 });
+    const text = describeScopeCounts(scope.counts, "finding").join(" ");
+    expect.soft(text).toMatch(/ambiguous|cannot be attributed/i);
+    expect(text).not.toMatch(/not loaded|more than one loaded event|every match is included/i);
   });
 
   it("uses the longest diagnosed machine name and requires the record's own host to agree", () => {

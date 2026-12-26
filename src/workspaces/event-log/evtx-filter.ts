@@ -247,6 +247,8 @@ export interface EvtxRecordScopeCounts {
   noUsableIdentity: number;
   /** References with loaded matches and either conflicting origins or multiple candidates. */
   ambiguous: number;
+  /** Compacted citations withheld because the diagnosis does not establish a unique match. */
+  unattributed?: number;
   /** The source may have cited more events than it sent (the engine bounds a finding's evidence). */
   bounded: boolean;
   /**

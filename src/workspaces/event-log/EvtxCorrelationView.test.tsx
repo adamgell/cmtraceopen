@@ -877,26 +877,37 @@ describe("the evidence and the sequence", () => {
     expect(screen.getByText(/same timestamp as the entry above; their order is not established/)).toBeInTheDocument();
   });
 
-  it.each([
+  describe.each([
     ["Why these are linked", "tbody tr", 438],
     ["Sequence", "[data-sequence-entry]", 220],
-  ] as const)("keeps reader focus in %s when Show all disappears", (name, selector, total) => {
-    const items = Array.from({ length: 220 }, (_, i) => eventItem(i + 1, T0 + i * 1_000));
-    const edges = Array.from({ length: 219 }, (_, i) => synthetic(`e${i + 2}`, rid(i + 1), rid(i + 2)));
-    show(makeData({ items, edges }));
-    const section = screen.getByRole("region", { name });
-    const button = within(section).getByRole("button", { name: `Show all ${total}` });
-    const selected = useEvtxCorrelationStore.getState().selectedChainId;
-    expect(section.querySelectorAll(selector)).toHaveLength(200);
-    button.focus();
-    expect(button).toHaveFocus();
-    pressEnter(button);
-    expect(button).not.toBeInTheDocument();
-    expect(section.querySelectorAll(selector)).toHaveLength(total);
-    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected);
-    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
-    expect(section.contains(document.activeElement)).toBe(true);
-    expect(section.querySelectorAll(selector)[200]).toHaveFocus();
+  ] as const)("reader focus in %s after Show all", (name, selector, total) => {
+    it.each(["shorter", "empty", "outside"] as const)("respects focus when entry 201 disappears (%s)", (mode) => {
+      const items = Array.from({ length: 220 }, (_, i) => eventItem(i + 1, T0 + i * 1_000));
+      const edges = Array.from({ length: 219 }, (_, i) => synthetic(`e${i + 2}`, rid(i + 1), rid(i + 2)));
+      render(<button type="button">Outside Correlation</button>);
+      const outside = screen.getByRole("button", { name: "Outside Correlation" });
+      const { update } = show(makeData({ items, edges }));
+      const section = screen.getByRole("region", { name });
+      const button = within(section).getByRole("button", { name: `Show all ${total}` });
+      const selected = useEvtxCorrelationStore.getState().selectedChainId;
+      expect(section.querySelectorAll(selector)).toHaveLength(200);
+      button.focus();
+      expect(button).toHaveFocus();
+      pressEnter(button);
+      expect(button).not.toBeInTheDocument();
+      expect(section.querySelectorAll(selector)).toHaveLength(total);
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected);
+      expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+      const entry = requireFixture(section.querySelectorAll(selector)[200]);
+      expect(entry).toHaveFocus();
+      if (mode === "outside") outside.focus();
+
+      update(mode === "empty" ? makeData({ items: [], edges: [] }) : pairData());
+      expect(entry).not.toBeInTheDocument();
+      if (mode === "outside") expect(outside).toHaveFocus();
+      else if (mode === "empty") expect(screen.getByText("No correlation chains were found in this session.")).toHaveFocus();
+      else expect(screen.getByRole("listbox")).toHaveFocus();
+    });
   });
 
   it("shows the first 200 entries and the rest after 'Show all'", () => {
