@@ -41,7 +41,7 @@ import { getThemeById } from "../../lib/themes";
 import type { CMTraceTheme } from "../../lib/themes/types";
 import { useUiStore } from "../../stores/ui-store";
 import { messageTextCriterionActive } from "./evtx-comparison";
-import { EVTX_GROUP_LABELS, type EvtxGroupField } from "./evtx-filter";
+import { EVTX_GROUP_LABELS, MISSING_EVENT_ID, type EvtxGroupField } from "./evtx-filter";
 import {
   buildGroupSummaries,
   classifyChannelReads,
@@ -266,6 +266,7 @@ function keyColumnValue(summary: EvtxGroupSummary): string {
 }
 
 function idColumnValue(summary: EvtxGroupSummary): string {
+  if (summary.eventIds.length === 0) return MISSING_EVENT_ID;
   return summary.eventIds.length === 1
     ? String(summary.eventIds[0])
     : `${summary.eventIds.length} IDs`;
@@ -427,16 +428,17 @@ export function EvtxGroupedTable({
       const open = expanded.has(summary.key);
       list.push({ kind: "group", summary, expanded: open });
       if (!open) continue;
+      const showAll = showAllAvailable && summary.eventIds.length === 1;
       summary.recent.forEach((record, index) => {
         list.push({
           kind: "item",
           summary,
           record,
           first: index === 0,
-          last: index === summary.recent.length - 1 && !showAllAvailable,
+          last: index === summary.recent.length - 1 && !showAll,
         });
       });
-      if (showAllAvailable) list.push({ kind: "more", summary });
+      if (showAll) list.push({ kind: "more", summary });
     }
     return list;
   }, [summaries, expanded, showAllAvailable]);

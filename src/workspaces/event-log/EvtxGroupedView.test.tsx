@@ -259,6 +259,25 @@ describe("EvtxGroupedTable: summary table (spec 8.8)", () => {
     }
   });
 
+  it("keeps a missing Event ID distinct from zero in summaries and Show all", () => {
+    const missing = rec({ eventId: 0, eventIdMissing: true, provider: "Unknown" });
+    const zero = rec({ eventId: 0, provider: "Example Provider" });
+    const onShowAll = vi.fn();
+    renderTable({ result: summaries([missing, zero]), onShowAll });
+
+    const missingButton = disclosure(/^Event ID \(no event ID\),/);
+    const missingRow = missingButton.closest('[role="row"]')!;
+    expect.soft(missingRow.querySelector('[data-evtx-grouped-text="id"]')).toHaveTextContent("(no event ID)");
+    fireEvent.click(missingButton);
+    expect(itemRows()).toHaveLength(1);
+    expect.soft(screen.queryByRole("button", { name: /^Show all / })).toBeNull();
+    fireEvent.click(missingButton);
+
+    fireEvent.click(disclosure(/^Event ID 0,/));
+    fireEvent.click(screen.getByRole("button", { name: "Show all 1 in table" }));
+    expect(onShowAll).toHaveBeenCalledWith(0);
+  });
+
   it("offers Show all for an Event ID group and hands it the group's ID", () => {
     const onShowAll = vi.fn();
     renderTable({ onShowAll });

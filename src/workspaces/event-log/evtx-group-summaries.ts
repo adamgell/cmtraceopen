@@ -496,7 +496,7 @@ function summarize(
 
   for (const record of bucket.records) {
     if (LEVEL_RANK[record.level] < LEVEL_RANK[level]) level = record.level;
-    eventIds.add(record.eventId);
+    if (!record.eventIdMissing) eventIds.add(record.eventId);
     providers.add(record.provider);
     if (readBins !== null && !readBins.scope.has(record.channel)) outsideScope.add(record.channel);
     const at = placedMs(record);
