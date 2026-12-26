@@ -149,9 +149,47 @@ describe("without a model", () => {
     expect(document.body.textContent).not.toMatch(/\b0 chains\b/);
   });
 
-  it("shows a failure that is not a load result as an alert", () => {
-    show({ ...UNAVAILABLE_CORRELATION, stage: "pending", error: "boom" });
+  it("keeps keyboard focus through a first-build retry and repeated failure", () => {
+    const retry = vi.fn();
+    const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
+    const retryButton = () => screen.getByRole("button", { name: "Retry" });
+    const pressEnter = (button: HTMLElement) => {
+      if (fireEvent.keyDown(button, { key: "Enter", code: "Enter" })) {
+        // jsdom does not dispatch the native keyboard click.
+        fireEvent.click(button, { detail: 0 });
+      }
+      fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
+    };
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const { update } = show(pending);
+    outside.focus();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+    update({ ...pending, error: "boom" });
     expect(screen.getByRole("alert")).toHaveTextContent("Correlation could not be built: boom");
+    expect(outside).toHaveFocus();
+    retryButton().focus();
+    pressEnter(retryButton());
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    update(pending);
+    const focused = requireFixture(document.activeElement);
+    expect(screen.getByTestId("correlation-view").contains(focused)).toBe(true);
+    if (focused !== screen.queryByRole("button", { name: "Retry" })) {
+      expect(focused).toHaveTextContent("Reading correlation edges");
+    }
+
+    update({ ...pending, error: "still down" });
+    expect(screen.getByRole("alert")).toHaveTextContent("Correlation could not be built: still down");
+    expect(retryButton()).toHaveFocus();
+    pressEnter(retryButton());
+    expect(retry).toHaveBeenCalledTimes(2);
+
+    update(pending);
+    outside.focus();
+    update({ ...pending, error: "failed again" });
+    expect(outside).toHaveFocus();
   });
 });
 
@@ -227,6 +265,116 @@ describe("the chain list (spec 8.11)", () => {
     show(data);
     expect(rows()[2]).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", requireFixture(rows()[2]).id);
+  });
+
+  it("reveals the unchanged active row when Retry returns focus to the list", () => {
+    const retry = vi.fn();
+    const retained = mixedData({ updating: true });
+    const { update } = show({ ...retained, error: "lookup failed", retry });
+    const list = screen.getByRole("listbox");
+    const selected = requireFixture(rows()[0]);
+    expect(list).toHaveAttribute("aria-activedescendant", selected.id);
+    Object.defineProperty(list, "clientHeight", { value: 60 });
+    list.getBoundingClientRect = () => new DOMRect(0, 100, 200, 60);
+    selected.getBoundingClientRect = () => new DOMRect(0, 100 - list.scrollTop, 200, 20);
+    list.scrollTop = 50;
+
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    fireEvent.click(button, { detail: 0 });
+    expect(retry).toHaveBeenCalledOnce();
+    update({ ...retained, retry });
+
+    expect(list).toHaveFocus();
+    expect(list).toHaveAttribute("aria-activedescendant", selected.id);
+    expect(list.scrollTop).toBe(0);
+  });
+
+  it("scrolls only the chain list on remount and reorder", () => {
+    const data = mixedData();
+    const model = requireFixture(data.model);
+    const lastIndex = model.chains.length - 1;
+    const selected = requireFixture(model.chains[lastIndex]);
+    const content = (value: EvtxCorrelationData | null) => (
+      <>
+        <button type="button">Outside the chain list</button>
+        <div data-testid="correlation-scroll-ancestor">
+          {value && <EvtxCorrelationProvider value={value}><EvtxCorrelationView /></EvtxCorrelationProvider>}
+        </div>
+      </>
+    );
+    const view = render(content(data));
+    fireEvent.click(requireFixture(rows()[lastIndex]));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected.id);
+    view.rerender(content(null));
+    const focusTarget = screen.getByRole("button", { name: "Outside the chain list" });
+    focusTarget.focus();
+    const ancestor = screen.getByTestId("correlation-scroll-ancestor");
+    ancestor.scrollTop = 17;
+
+    let selectedOffset = 110;
+    const isListbox = (element: Element) => element.getAttribute("role") === "listbox";
+    const height = vi.spyOn(Element.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: Element) { return isListbox(this) ? 100 : 0; });
+    const border = vi.spyOn(Element.prototype, "clientTop", "get")
+      .mockImplementation(function (this: Element) { return isListbox(this) ? 4 : 0; });
+    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: Element) {
+        if (isListbox(this)) return new DOMRect(0, 100, 200, 112);
+        const list = this.closest<HTMLElement>('[role="listbox"]');
+        return list && this.getAttribute("data-chain-id") === selected.id
+          ? new DOMRect(0, 104 + selectedOffset - list.scrollTop, 200, 20)
+          : new DOMRect();
+      });
+    const prototype = HTMLElement.prototype;
+    const original = Object.getOwnPropertyDescriptor(prototype, "scrollIntoView");
+    const scroll = vi.fn(() => { ancestor.scrollTop += 10; });
+    Object.defineProperty(prototype, "scrollIntoView", { configurable: true, value: scroll });
+
+    try {
+      view.rerender(content(data));
+      const list = screen.getByRole("listbox");
+      expect(requireFixture(rows()[lastIndex])).toHaveAttribute("aria-selected", "true");
+      // The inner viewport is 104–204. The row ends at 234.
+      expect.soft(list.scrollTop).toBe(30);
+      expect.soft(ancestor.scrollTop).toBe(17);
+      expect(focusTarget).toHaveFocus();
+
+      ancestor.scrollTop = 17;
+      list.scrollTop = 65;
+      selectedOffset = 45;
+      const chains = [...model.chains.slice(0, -2), selected, requireFixture(model.chains[lastIndex - 1])];
+      const reordered = { ...data, model: { ...model, chains } };
+      view.rerender(content(reordered));
+      expect(requireFixture(rows()[lastIndex - 1])).toHaveAttribute("data-chain-id", selected.id);
+      // Reordering puts the row's top at 84, twenty pixels above the viewport.
+      expect.soft(list.scrollTop).toBe(45);
+      expect.soft(ancestor.scrollTop).toBe(17);
+      expect(focusTarget).toHaveFocus();
+
+      const withProgress = (checkedIds: number): EvtxCorrelationData => ({
+        ...reordered,
+        stage: "scanning",
+        updating: true,
+        nextScan: {
+          state: "running", progress: { checkedIds, totalIds: 4, retainedItems: checkedIds },
+          stoppedBy: null, error: null,
+        },
+      });
+      view.rerender(content(withProgress(1)));
+      list.scrollTop = 80;
+      view.rerender(content(withProgress(2)));
+      expect(screen.getByTestId("correlation-updating")).toHaveTextContent("2 of 4");
+      expect(list.scrollTop).toBe(80);
+      expect(focusTarget).toHaveFocus();
+      expect(scroll).not.toHaveBeenCalled();
+    } finally {
+      rect.mockRestore();
+      border.mockRestore();
+      height.mockRestore();
+      if (original) Object.defineProperty(prototype, "scrollIntoView", original);
+      else Reflect.deleteProperty(prototype, "scrollIntoView");
+    }
   });
 
   it("selects on click and moves the selection with the arrow keys, Home and End", () => {
@@ -340,6 +488,39 @@ describe("the chain list (spec 8.11)", () => {
       show(data);
       expect(rows()).toHaveLength(100);
       expect(notes()).not.toContain("past the first");
+    });
+
+    it("scrolls only the listbox to reveal Not placed after the extra selected chain", () => {
+      const { data, pastCap } = manyData({ unplacedList: { items: unplacedItems(3), total: 3 } });
+      useEvtxCorrelationStore.setState({ selectedChainId: pastCap.id });
+      show(data);
+      const list = screen.getByRole("listbox");
+      const ancestor = requireFixture(list.parentElement);
+      const sentinel = notPlacedOption();
+      expect(rows()[101]).toBe(sentinel);
+      list.focus();
+      ancestor.scrollTop = 17;
+      Object.defineProperties(list, {
+        clientHeight: { configurable: true, value: 100 },
+        clientTop: { configurable: true, value: 4 },
+      });
+      list.getBoundingClientRect = () => new DOMRect(0, 100, 200, 112);
+      sentinel.getBoundingClientRect = () => new DOMRect(0, 214 - list.scrollTop, 200, 20);
+      const prototype = HTMLElement.prototype;
+      const original = Object.getOwnPropertyDescriptor(prototype, "scrollIntoView");
+      const scroll = vi.fn(() => { ancestor.scrollTop += 10; });
+      Object.defineProperty(prototype, "scrollIntoView", { configurable: true, value: scroll });
+      try {
+        fireEvent.keyDown(list, { key: "End" });
+        expect(list).toHaveAttribute("aria-activedescendant", sentinel.id);
+        expect(list).toHaveFocus();
+        expect(list.scrollTop).toBe(30);
+        expect(ancestor.scrollTop).toBe(17);
+        expect(scroll).not.toHaveBeenCalled();
+      } finally {
+        if (original) Object.defineProperty(prototype, "scrollIntoView", original);
+        else Reflect.deleteProperty(prototype, "scrollIntoView");
+      }
     });
 
     it("puts the Not placed option one past the listed rows, with an id of its own, and walks to it", () => {
@@ -1547,6 +1728,54 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Looking up 500 of 2,000 timeline origins...");
     expect(screen.getByRole("listbox")).toHaveAttribute("aria-busy", "true");
     expect(rows()).toHaveLength(1);
+  });
+
+  it("shows a generic lookup message until the replacement reports progress", () => {
+    show(pairData({
+      builtFor: "old:1",
+      stage: "scanning",
+      updating: true,
+      scan: { state: "complete", progress: { checkedIds: 2, totalIds: 2, retainedItems: 2 } },
+      nextScan: { state: "running", progress: null, stoppedBy: null, error: null },
+    }));
+
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("101 · first failed");
+    expect(screen.getByTestId("correlation-updating")).toHaveTextContent(
+      /^Updating correlation\.\.\. Looking up timeline origins\.\.\.$/,
+    );
+  });
+
+  it.each([
+    ["edgesOnly", false],
+    ["edgesOnly", true],
+    ["pending", true],
+  ] as const)("offers Retry after a settled lookup exception (stage=%s, retained detail=%s)", (stage, retainedDetail) => {
+    const retry = vi.fn();
+    const current = pairData({
+      builtFor: "current:1",
+      stage: "edgesOnly",
+      hasItems: false,
+      scan: { state: "idle" },
+    });
+    const previous = pairData({ builtFor: "old:1", stage, updating: true });
+    const data = retainedDetail
+      ? { ...previous, counts: stage === "pending" ? previous.counts : current.counts }
+      : current;
+    seedStore([recordFor(2)]);
+    show({ ...data, nextScan: null, error: "lookup yield failed", retry });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Correlation could not be updated: lookup yield failed");
+    expect(screen.queryByText(/Looking up .*timeline origins/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Filter table to chain" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Copy as text" })).toHaveAttribute("aria-disabled", "true");
+    if (retainedDetail) {
+      expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("101 · first failed");
+      fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
+      expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a chain selected in the store while a rebuild is under way, even if it is not in the old model", () => {

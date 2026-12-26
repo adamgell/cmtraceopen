@@ -14,7 +14,6 @@
  */
 import {
   Component,
-  createRef,
   useCallback,
   useEffect,
   useId,
@@ -387,18 +386,38 @@ function linkPhrase(chain: CorrelationChain, id: string, summary: ReturnType<typ
       : "no connector drawn";
 }
 
+function revealChainRow(list: HTMLDivElement | null, index: number): void {
+  const row = list?.children[index];
+  if (!list || !row) return;
+  const { clientTop, clientHeight } = list;
+  if (clientHeight === 0) return;
+
+  const viewportTop = list.getBoundingClientRect().top + clientTop;
+  const bounds = row.getBoundingClientRect();
+  const topDelta = bounds.top - viewportTop;
+  const bottomDelta = bounds.bottom - (viewportTop + clientHeight);
+  // Move to the nearest edge only when both deltas point the same way.
+  if (topDelta < 0 && bottomDelta < 0) {
+    list.scrollTop += Math.max(topDelta, bottomDelta);
+  } else if (topDelta > 0 && bottomDelta > 0) {
+    list.scrollTop += Math.min(topDelta, bottomDelta);
+  }
+}
+
 interface CorrelationRegionProps {
   children: ReactNode;
   style: CSSProperties;
   listRef: RefObject<HTMLDivElement | null>;
+  viewRef: RefObject<HTMLDivElement | null>;
+  describedBy?: string;
+  onRegionBlur?: () => void;
 }
 
 class CorrelationRegion extends Component<CorrelationRegionProps, object, Element | null> {
-  private readonly regionRef = createRef<HTMLDivElement>();
 
   getSnapshotBeforeUpdate(): Element | null {
     // A focusout during removal can look like an intentional blur. Read focus before either DOM mutation.
-    const region = this.regionRef.current;
+    const region = this.props.viewRef.current;
     if (region === null) return null;
     const active = region.ownerDocument.activeElement;
     return region.contains(active) ? active : null;
@@ -412,15 +431,19 @@ class CorrelationRegion extends Component<CorrelationRegionProps, object, Elemen
     if (previousFocus === null || previousFocus.isConnected) return;
     const { activeElement, body } = previousFocus.ownerDocument;
     if (activeElement !== null && activeElement !== body) return;
-    (this.props.listRef.current ?? this.regionRef.current)?.focus({ preventScroll: true });
+    (this.props.listRef.current ?? this.props.viewRef.current)?.focus({ preventScroll: true });
   }
 
   render() {
     return (
       <div
-        ref={this.regionRef}
+        ref={this.props.viewRef}
         role="region"
         aria-label="Correlation"
+        aria-describedby={this.props.describedBy}
+        onBlur={(event) => {
+          if (event.target === event.currentTarget) this.props.onRegionBlur?.();
+        }}
         tabIndex={-1}
         data-testid="correlation-view"
         style={this.props.style}
@@ -446,6 +469,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const showUnplaced = useEvtxCorrelationStore((s) => s.showUnplaced);
   const openedCount = useEvtxCorrelationStore((s) => s.openedCount);
   const listRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const initialRetryRef = useRef<HTMLButtonElement>(null);
+  const emptyResultRef = useRef<HTMLDivElement>(null);
+  const initialRetryOwner = useRef<typeof data | null>(null);
   const palette = useMemo<Palette>(
     () => ({
       sizes,
@@ -459,6 +486,18 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   // One snapshot: all of these were stored together with the model.
   const { model, itemsById, origins, gaps, scan, unplaced, edges, hasItems } = data;
+  useLayoutEffect(() => {
+    if (initialRetryOwner.current === null || initialRetryOwner.current === data) return;
+    if (document.activeElement !== viewRef.current || data.stage === "unavailable") {
+      initialRetryOwner.current = null;
+      return;
+    }
+    if (model === null && data.error === null) return;
+
+    initialRetryOwner.current = null;
+    const target = model === null ? initialRetryRef.current : listRef.current ?? emptyResultRef.current;
+    target?.focus({ preventScroll: true });
+  }, [data, model]);
   // The rows the list shows: the model's capped rows, and the selected row after them when the cap
   // dropped it (the dock and the rail open a row by id, and it can be one of thousands).
   const listed = useMemo(
@@ -678,10 +717,15 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   const optionId = (index: number) => `${uid}-chain-${index}`;
   // The options of the listbox: the chains, then "Not placed" last when the session has unplaced items.
+  const selectedId = chain?.id;
+  const selectedIndex = showPane ? listed.rows.length : listed.rows.findIndex((row) => row.id === selectedId);
+  useLayoutEffect(() => {
+    revealChainRow(listRef.current, selectedIndex);
+  }, [selectedId, selectedIndex, showPane]);
+
   const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const chains = listed.rows;
     const count = chains.length + (unplacedPresent ? 1 : 0);
-    const current = showPane ? chains.length : chains.findIndex((row) => row.id === reconciled.selectedId);
     const go = (index: number) => {
       if (count === 0) return;
       const at = Math.min(Math.max(index, 0), count - 1);
@@ -689,14 +733,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       const target = chains[at];
       if (target === undefined) showUnplaced();
       else pickChain(target.id);
-      document.getElementById(optionId(at))?.scrollIntoView?.({ block: "nearest" });
+      if (at === selectedIndex) {
+        revealChainRow(event.currentTarget, at);
+      }
     };
     switch (event.key) {
       case "ArrowDown":
-        go(current + 1);
+        go(selectedIndex + 1);
         return;
       case "ArrowUp":
-        go(current - 1);
+        go(selectedIndex - 1);
         return;
       case "Home":
         go(0);
@@ -849,23 +895,42 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       )}
     </>
   );
-  const plain = (text: string) => (
-    <div style={{ padding: "12px", fontSize: `${sizes.lane}px`, color: tokens.colorNeutralForeground2 }}>{text}</div>
-  );
-
   if (model === null) {
+    const initialStatusId = `${uid}-initial-status`;
     return (
-      <CorrelationRegion listRef={listRef} style={rootStyle}>
+      <CorrelationRegion
+        listRef={listRef}
+        viewRef={viewRef}
+        style={rootStyle}
+        describedBy={initialStatusId}
+        onRegionBlur={() => { initialRetryOwner.current = null; }}
+      >
         {announcer}
         {data.error !== null ? (
           <div
             role="alert"
             style={{ padding: "12px", fontSize: `${sizes.lane}px`, color: tokens.colorNeutralForeground1 }}
           >
-            {correlationFailureText(data.error, "built")}
+            <div id={initialStatusId} style={{ marginBottom: "8px" }}>{correlationFailureText(data.error, "built")}</div>
+            <Button
+              ref={initialRetryRef}
+              size="small"
+              appearance="secondary"
+              onClick={(event) => {
+                if (document.activeElement === event.currentTarget) {
+                  initialRetryOwner.current = data;
+                  viewRef.current?.focus({ preventScroll: true });
+                }
+                data.retry();
+              }}
+            >
+              Retry
+            </Button>
           </div>
         ) : (
-          plain(data.stage === "unavailable" ? NO_ANALYSIS_TEXT : READING_EDGES_TEXT)
+          <div id={initialStatusId} style={{ padding: "12px", fontSize: `${sizes.lane}px`, color: tokens.colorNeutralForeground2 }}>
+            {data.stage === "unavailable" ? NO_ANALYSIS_TEXT : READING_EDGES_TEXT}
+          </div>
         )}
         {feedback}
       </CorrelationRegion>
@@ -873,7 +938,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   }
 
   const reading = data.nextScan?.state === "running" || data.stage === "scanning";
-  const progress = (data.nextScan ?? scan).progress;
+  const progress = data.nextScan?.progress ?? null;
   // "No correlation chains in this session" is a claim about the whole session: the rail's rule, with
   // every origin gap a member, and the edges only one of its inputs.
   const speaksForAbsence = sessionSpeaksForAbsenceOverall({
@@ -893,7 +958,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     cap: { shown: model.chains.length, totalCount: model.totalCount, omittedCount: model.omittedCount },
     pastCapShown: listed.pastCapId === null ? null : model.chains.length,
   });
-  const selectedIndex = showPane ? listed.rows.length : listed.rows.findIndex((row) => row.id === chain?.id);
+  const selectedOptionId = selectedIndex >= 0 ? optionId(selectedIndex) : undefined;
   const header = chain === null ? null : keyHeader(chain.keys);
   const visibleSequence = sequence === null ? [] : showAllSequence ? sequence.entries : sequence.entries.slice(0, CORRELATION_SEQUENCE_INITIAL);
   const visibleWhy = showAllWhy ? why : why.slice(0, CORRELATION_SEQUENCE_INITIAL);
@@ -905,7 +970,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   });
 
   return (
-    <CorrelationRegion listRef={listRef} style={rootStyle}>
+    <CorrelationRegion listRef={listRef} viewRef={viewRef} style={rootStyle}>
       {announcer}
       <div
         style={{
@@ -931,7 +996,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           Chains {"·"} strongest first
         </div>
         {model.chains.length === 0 && (
-          <div style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
+          <div ref={emptyResultRef} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
             {noChainsFoundText(speaksForAbsence)}
           </div>
         )}
@@ -946,7 +1011,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                 ? "Correlation chains, strongest first, and items that are not placed"
                 : "Correlation chains, strongest first"
             }
-            aria-activedescendant={selectedIndex >= 0 ? optionId(selectedIndex) : undefined}
+            aria-activedescendant={selectedOptionId}
+            onFocus={(event) => revealChainRow(event.currentTarget, selectedIndex)}
             onKeyDown={onListKeyDown}
             style={{ overflowY: "auto", flex: model.chains.length > 0 ? 1 : undefined, minHeight: 0 }}
           >
@@ -993,8 +1059,14 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             ))}
           </ul>
         )}
-        {!data.updating && !reading && (edges.error !== null || scan.state === "incomplete" ||
-          ((gaps.sourceLoadFailed || gaps.sourcePageRejected) && !gaps.global)) && (
+        {!reading && (
+          data.error !== null ||
+          (!data.updating && (
+            edges.error !== null ||
+            scan.state === "incomplete" ||
+            ((gaps.sourceLoadFailed || gaps.sourcePageRejected) && !gaps.global)
+          ))
+        ) && (
           <div>
             <Button size="small" appearance="secondary" onClick={data.retry}>
               Retry

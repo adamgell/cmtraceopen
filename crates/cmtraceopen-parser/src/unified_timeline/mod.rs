@@ -159,6 +159,9 @@ pub enum TimelineOrigin {
         channel: String,
         /// Publisher that raised it, as the event's own `System` block names it.
         provider: String,
+        /// True when the provider is missing and `Unknown` is a display placeholder.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        provider_missing: bool,
         /// Emitting process, when the event declares one.
         process_id: Option<u32>,
         /// Correlation ActivityID, when the event declares one.
@@ -818,6 +821,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
             hidden_windows_case,
             machine,
             provider,
+            provider_missing,
             channel,
             process_id,
             activity_id,
@@ -889,7 +893,10 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
                 user_id.as_deref(),
                 "userId",
             );
-            let record = if *event_id_missing || is_conflicted(REUSED_EVENT_RECORD_ID) {
+            let record = if *provider_missing
+                || *event_id_missing
+                || is_conflicted(REUSED_EVENT_RECORD_ID)
+            {
                 None
             } else {
                 usable_record_text(record_id_text.as_deref())
@@ -1873,6 +1880,7 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
     let TimelineOrigin::Event {
         bundle,
         provider,
+        provider_missing,
         event_id,
         event_id_missing,
         process_id,
@@ -1893,6 +1901,7 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
         (
             bundle,
             provider,
+            provider_missing,
             event_id,
             event_id_missing,
             compacted_identities,
@@ -2715,6 +2724,7 @@ mod tests {
                     .to_string(),
                 provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"
                     .to_string(),
+                provider_missing: false,
                 process_id: None,
                 activity_id: None,
                 related_activity_id: None,
@@ -2928,6 +2938,7 @@ mod tests {
             bundle: Some("bundle-123".into()),
             channel: "Application".into(),
             provider: "ESENT".into(),
+            provider_missing: false,
             process_id: Some(4321),
             activity_id: Some("{activity}".into()),
             related_activity_id: None,
