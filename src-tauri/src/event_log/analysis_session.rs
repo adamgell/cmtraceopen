@@ -149,6 +149,8 @@ pub struct EventLogAnalysisTimelineWindow {
     pub total_items: u64,
     /// Every item inside the window, returned or not.
     pub window_items: u64,
+    /// All in-window items strictly before the exact midpoint, including omitted items.
+    pub window_items_before_center: u64,
     /// In-window items left out by the item limit or the byte budget.
     pub omitted_items: u64,
     pub items: Vec<TimelineItem>,
@@ -666,6 +668,9 @@ impl EventLogAnalysisSession {
         let after_last = timeline
             .items
             .partition_point(|item| item.timestamp_ms <= end_ms);
+        let twice_center = i128::from(start_ms) + i128::from(end_ms);
+        let before_center = timeline.items[first..after_last]
+            .partition_point(|item| 2 * i128::from(item.timestamp_ms) < twice_center);
         let requested_end = first.saturating_add(limit).min(after_last);
         let status = self.status();
         let mut window = EventLogAnalysisTimelineWindow {
@@ -679,6 +684,7 @@ impl EventLogAnalysisSession {
             next_offset: Some(u64::MAX),
             total_items: status.total_items,
             window_items: usize_to_u64(after_last - first),
+            window_items_before_center: usize_to_u64(before_center),
             omitted_items: u64::MAX,
             items: Vec::new(),
             serialized_bytes: u64::MAX,
@@ -3153,6 +3159,19 @@ mod tests {
         session.finalize().unwrap();
 
         // 1_000: 3 events + 2 log rows; 2_000: 2 events + 1 log row.
+        for (start, end, expected) in [
+            (1_000, 3_000, 5),
+            (1_000, 3_001, 8),
+            (1_000, 1_000, 0),
+            (i64::MIN, i64::MAX, 0),
+            (1_000, i64::MAX, 10),
+        ] {
+            let window = session.window(start, end, 1).unwrap();
+            assert!(window.omitted_items > 0);
+            let json = serde_json::to_value(&window).unwrap();
+            assert_eq!(json["windowItemsBeforeCenter"], expected, "{start}..={end}");
+        }
+
         let full = session.window(1_000, 2_000, 1_000).unwrap();
         assert_eq!(full.offset, 1);
         assert_eq!(full.window_items, 8);

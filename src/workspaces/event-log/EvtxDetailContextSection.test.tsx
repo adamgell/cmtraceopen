@@ -112,8 +112,8 @@ describe("when the section reads its window", () => {
     ];
     const serializedBytes = total === 13 ? 5 * 1024 * 1024 : EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
     queryWindow.mockImplementation(async (sessionId, startMs, endMs) => ({
-      ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items.slice(0, 12)),
-      totalItems: total, windowItems: total, omittedItems: total - 12, nextOffset: 12, serializedBytes,
+      ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items),
+      items: items.slice(0, 12), omittedItems: total - 12, nextOffset: 12, serializedBytes,
     }));
     queryTimelinePage.mockImplementation(async (sessionId, offset, limit) => {
       const page = items.slice(offset, offset + Math.min(12, limit));
@@ -138,25 +138,133 @@ describe("when the section reads its window", () => {
       : "12 nearest of the 36 entries read");
   });
 
-  it("proves the nearest 12 in a dense session without requesting the wide prefix", async () => {
+  function makeBurstDeps(items: ReturnType<typeof eventItem>[]) {
     const { deps, queryWindow, queryTimelinePage } = makeDeps();
-    const nearest = Array.from({ length: 12 }, (_, i) => eventItem(15 + i, t + (i - 5) * 100));
-    const wideSize = 7_000;
-    const earlyPage = (offset: number) =>
-      Array.from({ length: 1_000 }, (_, i) => eventItem(100 + offset + i, t - 250_000 + offset + i));
-    queryWindow.mockImplementation(async (sessionId, startMs, endMs) => {
-      const narrow = endMs - t === 5_000;
-      const reply = windowReplyFor(sessionId, STATUS.revision, startMs, endMs, narrow ? nearest : earlyPage(0));
-      return narrow ? reply : {
-        ...reply, totalItems: wideSize, windowItems: wideSize, omittedItems: wideSize - 1_000, nextOffset: 1_000,
+    const totalItems = items.length;
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs, limit) => {
+      const matching = items.filter((item) => item.timestampMs >= startMs && item.timestampMs <= endMs);
+      const offset = items.filter((item) => item.timestampMs < startMs).length;
+      const page = matching.slice(0, limit);
+      const omittedItems = matching.length - page.length;
+      return {
+        ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, matching),
+        items: page, offset, totalItems, omittedItems,
+        nextOffset: omittedItems > 0 ? offset + page.length : null,
+        serializedBytes: 1_000_000,
       };
     });
-    queryTimelinePage.mockImplementation(async (sessionId, offset) => ({
-      sessionId, revision: STATUS.revision, offset, nextOffset: offset + 1_000,
-      totalItems: wideSize, eventItems: wideSize, logItems: 0, totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 0,
-      items: earlyPage(offset), serializedBytes: 1_000_000,
-      unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [], coverageGapSources: null,
-    }));
+    queryTimelinePage.mockImplementation(async (sessionId, offset, limit) => {
+      const page = items.slice(offset, offset + limit);
+      const next = offset + page.length;
+      return {
+        sessionId, revision: STATUS.revision, offset, nextOffset: next < totalItems ? next : null,
+        totalItems, eventItems: totalItems, logItems: 0, totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 0,
+        items: page, serializedBytes: 1_000_000, coverageGapSources: null,
+        unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [],
+      };
+    });
+
+    return { deps, queryWindow, queryTimelinePage };
+  }
+
+  it("retains the validated prefix when the last narrow read finds only the selected event", async () => {
+    const earlier = Array.from({ length: 6_000 }, (_, i) => eventItem(15_999 - i, t - 1));
+    const selected = eventItem(20, t);
+    const later = Array.from({ length: 11 }, (_, i) => eventItem(20_000 + i, t + 2));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, selected, ...later]);
+    render(tree({ deps }));
+
+    const context = within(section());
+    await waitFor(() => expect(context.getAllByRole("listitem")).toHaveLength(12));
+    const rows = context.getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual([
+      ...Array.from({ length: 11 }, (_, i) => `message ${11_000 + i}`),
+      selected.message,
+    ]);
+    expect(rows[11]).toHaveAttribute("aria-current", "true");
+    expect(context.getByText(`12 nearest of the ${(5_001).toLocaleString()} entries read`)).toBeInTheDocument();
+    expect(section()).toHaveTextContent(`Showing ${(5_001).toLocaleString()} of ${(6_012).toLocaleString()} entries within ±5 s`);
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
+  });
+
+  it.each(["transport", "revision"] as const)("handles a final narrow probe failure (%s) after five validated pages", async (failure) => {
+    const burst = Array.from({ length: 6_000 }, (_, i) => eventItem(15_999 - i, t - 4_000));
+    const nearest = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + i));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...burst, ...nearest]);
+    const readWindow = queryWindow.getMockImplementation()!;
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs, limit) => {
+      if (startMs === t - 5_000) return readWindow(sessionId, startMs, endMs, limit);
+      if (failure === "transport") throw new Error("narrow probe down");
+      return { ...await readWindow(sessionId, startMs, endMs, limit), revision: STATUS.revision + 1 };
+    });
+
+    render(tree({ deps }));
+    const error = failure === "transport" ? "narrow probe down" : "The event-log analysis session changed while paging.";
+    await waitFor(() => expect(section()).toHaveTextContent(error));
+    expect(queryTimelinePage.mock.calls.map(([, offset]) => offset)).toEqual([1_000, 2_000, 3_000, 4_000]);
+    expect(queryWindow).toHaveBeenCalledTimes(failure === "transport" ? 4 : 2);
+    expect(queryWindow).toHaveBeenLastCalledWith(STATUS.sessionId, t - 3_999, t + 3_999, 1_000);
+    const context = within(section());
+    if (failure === "revision") {
+      expect(context.queryAllByRole("listitem")).toEqual([]);
+      expect(section()).toHaveTextContent(`The entries around this event could not be read (${error}).`);
+      return;
+    }
+
+    const rows = context.getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual(
+      Array.from({ length: 12 }, (_, i) => `message ${11_000 + i}`),
+    );
+    expect(context.getByText(`12 nearest of the ${(5_000).toLocaleString()} entries read`)).toBeInTheDocument();
+    expect(section()).toHaveTextContent(
+      `Showing ${(5_000).toLocaleString()} of ${(6_012).toLocaleString()} entries within ±5 s; reading stopped at an error (${error}), so entries and sources may be missing.`,
+    );
+  });
+
+  it("finds the nearest 12 when an earlier burst exhausts the first five-second probe", async () => {
+    const burst = Array.from({ length: 6_000 }, (_, i) => eventItem(100 + i, t - 4_000));
+    const nearest = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + i));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...burst, ...nearest]);
+    render(tree({ deps }));
+    await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
+    const rows = within(section()).getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual(
+      nearest.map((item) => item.message),
+    );
+    expect(rows[0]).toHaveAttribute("aria-current", "true");
+    expect(section()).not.toHaveTextContent("entries read");
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBeLessThanOrEqual(6);
+  });
+
+  it.each([
+    [4_999, 1, 1_001],
+    [5_000, 1, 1_001],
+    [5_000, 2, 1_001],
+    [5_001, 2, 1_001],
+    [5_000, 2, 1_011],
+    [5_001, 2, 1_011],
+  ])("proves the nearest 12 when the sixth page passes %i tied entries %i ms before the selection with %i later entries", async (count, distance, laterCount) => {
+    const earlier = Array.from({ length: count }, (_, i) => eventItem(10_000 + count - 1 - i, t - distance));
+    const selected = eventItem(20, t);
+    const later = Array.from({ length: laterCount }, (_, i) => eventItem(20_000 + i, t + distance + 1));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, selected, ...later]);
+
+    render(tree({ deps }));
+    await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
+    const rows = within(section()).getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual([
+      ...Array.from({ length: 11 }, (_, i) => `message ${10_000 + i}`),
+      selected.message,
+    ]);
+    expect(rows[11]).toHaveAttribute("aria-current", "true");
+    expect(section()).toHaveTextContent("12 nearest entries within ±5 s");
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBeLessThanOrEqual(6);
+  });
+
+  it("proves the nearest 12 in a dense session without requesting the wide prefix", async () => {
+    const nearest = Array.from({ length: 12 }, (_, i) => eventItem(15 + i, t + (i - 5) * 100));
+    const earlier = Array.from({ length: 7_000 - nearest.length }, (_, i) => eventItem(100 + i, t - 250_000 + i));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, ...nearest]);
     render(tree({ deps }));
     await waitFor(() => expect(section()).toHaveTextContent("12 entries within ±5 s"));
     expect(within(section()).getAllByRole("listitem")).toHaveLength(12);
@@ -219,9 +327,8 @@ describe("when the section reads its window", () => {
     queryWindow.mockImplementation(async (sessionId, startMs, endMs) => {
       if (startMs === start) {
         return {
-          ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, prefix),
-          totalItems,
-          windowItems: totalItems,
+          ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, [...prefix, ...nearby]),
+          items: prefix,
           omittedItems: nearby.length,
           nextOffset: prefix.length,
         };

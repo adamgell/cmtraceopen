@@ -81,7 +81,7 @@ import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 export const DETAIL_CONTEXT_HALF_WIDTH_MS = 300_000;
 export const DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS = [5_000, 30_000, 120_000] as const;
 /** Spec 8.13 item 7: the 12 nearest items. */
-const DETAIL_CONTEXT_ROW_CAP = 12;
+export const DETAIL_CONTEXT_ROW_CAP = 12;
 /** The eyebrow: "Context ±5 min". */
 export const DETAIL_CONTEXT_TITLE = `Context ${windowWidthLabel(DETAIL_CONTEXT_HALF_WIDTH_MS)}`;
 /** The eyebrow's right side. */
@@ -329,7 +329,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
     });
 
   // ---- is "nearest" proven? ----
-  // A read that stopped holds the earliest entries of the window, in time order. Everything unread is
+  // A centered probe can leave an interior gap. Only a contiguous prefix guarantees that everything unread is
   // at or after the last entry read, so once the read has passed the event every unread entry is at
   // least (last - center) away; the rows are the nearest overall when there are 12 and the farthest
   // is strictly nearer than that (an unread entry tied with the last one read is exactly that far).
@@ -350,7 +350,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   const repeatsNearer = repeats.some((item) => Math.abs(item.timestampMs - center) < farthest);
   const nearestProven =
     window.complete ||
-    (chosen.length === DETAIL_CONTEXT_ROW_CAP && last !== null && farthest < last - center);
+    (!window.hasUnreadGap && chosen.length === DETAIL_CONTEXT_ROW_CAP && last !== null && farthest < last - center);
 
   // ---- notices, in the order they are shown ----
   const notices: string[] = [];
@@ -461,6 +461,8 @@ export function buildDetailContext(input: DetailContextInput): DetailContextMode
     input.session !== "none" &&
     candidate !== null &&
     (candidate.halfWidthMs === DETAIL_CONTEXT_HALF_WIDTH_MS ||
+      (Number.isSafeInteger(candidate.halfWidthMs) && candidate.halfWidthMs >= 0 &&
+        candidate.halfWidthMs < DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS[0]) ||
       DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS.some((width) => width === candidate.halfWidthMs))
       ? candidate
       : null;

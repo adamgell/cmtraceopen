@@ -34,6 +34,7 @@
  */
 import {
   EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+  InvalidCommandResponseError,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
   type EventLogAnalysisSessionStatus,
@@ -97,6 +98,8 @@ export interface LoadedCorrelationWindow {
   windowItems: number | null;
   /** In-window items that were not read: exact when `windowItems` is known, else null. */
   omittedItems: number | null;
+  /** A centered probe contributed rows beyond an unread part of the interval. */
+  hasUnreadGap?: true;
   /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
   stoppedBy: WindowStopReason | null;
@@ -184,7 +187,8 @@ export async function loadCorrelationWindow(
 async function readCorrelationWindow(
   input: LoadCorrelationWindowInput,
   probes?: { totalItems?: number },
-): Promise<LoadedCorrelationWindow> {
+  outer?: { nextOffset: number; centerOffset: number; endOffset: number },
+): Promise<LoadedCorrelationWindow & { requestFailed?: true }> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
   const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...input.deps };
   const limit = input.limit ?? CORRELATION_WINDOW_LIMIT;
@@ -238,7 +242,8 @@ async function readCorrelationWindow(
     );
   } catch (error) {
     if (error instanceof CorrelationLoadCancelled) throw error;
-    return dropped(messageOf(error), calls);
+    const failure = dropped(messageOf(error), calls);
+    return error instanceof InvalidCommandResponseError ? failure : { ...failure, requestFailed: true };
   }
   const mismatch =
     sessionProblem(first, status) ??
@@ -251,6 +256,13 @@ async function readCorrelationWindow(
     if (first.totalItems !== probes.totalItems) {
       return dropped("The event-log analysis session changed while paging.", calls);
     }
+  }
+  if (outer && (
+    first.offset < outer.nextOffset ||
+    first.offset + first.windowItemsBeforeCenter !== outer.centerOffset ||
+    first.offset + first.windowItems > outer.endOffset
+  )) {
+    return dropped("The event-log analysis session changed while paging.", calls);
   }
   if (first.items.length > limit) {
     return dropped("The event-log analysis returned more rows than were asked for.", calls);
@@ -300,6 +312,40 @@ async function readCorrelationWindow(
       return result("budget", null);
     }
     if (calls >= maxCalls) return result("callLimit", null);
+    // Narrow only when even a full final page would contain exclusively pre-center entries.
+    // Otherwise continue by offset to preserve boundary ties and potentially prove proximity.
+    const last = items[items.length - 1];
+    const lastReply = calls + 1 === maxCalls || byteBudget - retainedBytes < 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    if (
+      input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0] &&
+      lastReply && last && last.timestampMs < centerMs &&
+      first.windowItemsBeforeCenter - items.length >= limit
+    ) {
+      const narrower = await readCorrelationWindow({
+        ...input,
+        halfWidthMs: centerMs - last.timestampMs - 1,
+        maxCalls: maxCalls - calls,
+        byteBudget: byteBudget - retainedBytes,
+      }, probes, {
+        nextOffset: offset,
+        centerOffset: first.offset + first.windowItemsBeforeCenter,
+        endOffset: first.offset + windowItems,
+      });
+      calls += narrower.calls;
+      retainedBytes += narrower.retainedBytes;
+      if (narrower.requestFailed) return result("error", narrower.error);
+      if (narrower.windowItems === null || input.widening.hasEnough(narrower)) {
+        return { ...narrower, calls, retainedBytes };
+      }
+      // The probe starts strictly after the prefix. Keep both sets of rows and
+      // the original total when the probe alone cannot fill the context list.
+      items.push(...narrower.items);
+      if (items.length === windowItems) return result(null, null);
+      const stop = narrower.stoppedBy ?? (
+        byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT ? "budget" : "callLimit"
+      );
+      return { ...result(stop, narrower.error), hasUnreadGap: true };
+    }
     const at = offset;
     const clip = Math.min(limit, remaining);
     calls += 1;
