@@ -173,24 +173,31 @@ pub fn load_whfb_policy_evidence(bundle_path: &Path) -> DsregcmdWhfbPolicyEviden
 
 pub fn load_os_version_evidence(bundle_path: &Path) -> Option<DsregcmdOsVersionEvidence> {
     let path = registry_file_path(bundle_path, OS_VERSION_FILE)?;
-    let registry = load_registry_map(&path)?;
-
-    let mut evidence = DsregcmdOsVersionEvidence::default();
-    for (key_path, values) in &registry {
-        let lower = key_path.to_ascii_lowercase();
-        if !lower.contains("\\windows nt\\currentversion") {
+    let content = read_registry_export(&path, false)?;
+    let mut values = HashMap::new();
+    for (key, name, raw) in reg_named_values(&content) {
+        if !key.eq_ignore_ascii_case(
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        ) && !key.eq_ignore_ascii_case(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        {
             continue;
         }
-        evidence.current_build = extract_string_value(values, "CurrentBuild")
-            .or_else(|| extract_string_value(values, "CurrentBuildNumber"));
-        evidence.display_version = extract_string_value(values, "DisplayVersion");
-        evidence.product_name = extract_string_value(values, "ProductName");
-        evidence.ubr = extract_dword_value(values, "UBR");
-        evidence.edition_id = extract_string_value(values, "EditionID");
-        break;
+        if let Some(value) = raw.and_then(parse_registry_value) {
+            values.insert(name.trim_matches('"').to_ascii_lowercase(), value);
+        }
     }
 
-    Some(evidence)
+    Some(DsregcmdOsVersionEvidence {
+        current_build: ["CurrentBuild", "CurrentBuildNumber"]
+            .into_iter()
+            .find_map(|name| {
+                extract_string_value(&values, name).filter(|build| !build.trim().is_empty())
+            }),
+        display_version: extract_string_value(&values, "DisplayVersion"),
+        product_name: extract_string_value(&values, "ProductName"),
+        ubr: extract_dword_value(&values, "UBR"),
+        edition_id: extract_string_value(&values, "EditionID"),
+    })
 }
 
 pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> {
