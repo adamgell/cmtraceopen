@@ -285,27 +285,100 @@ function displayToken(kind: "user" | "host" | "upn", value: string): string {
   return `[${kind}:${hash.toString(16).padStart(16, "0")}]`;
 }
 
+/** The engine masks the bare value of ComputerName=... as well as ordinary computer names. */
+function bareMachine(computer: string): string {
+  return computer.replace(/^ComputerName=/i, "");
+}
+
+/** A loaded row can be timeline-only. Trust other machines only when the
+ * diagnosis returned their tokens, and collect them only for a compacted field. */
+function machineNames(records: readonly EvtxRecord[], events: DiagnosisSummary["events"]) {
+  let names: Set<string> | undefined;
+  return (own: string) => {
+    if (!names) {
+      names = new Set<string>();
+      const tokens = new Set<string>();
+      for (const event of events) {
+        for (const ref of event.evidence) {
+          if (ref.kind === "event" && ref.value.machine) tokens.add(ref.value.machine);
+        }
+      }
+      if (tokens.size) {
+        const distinct = new Set<string>();
+        for (const record of records) {
+          if (isWindowsEvent(record)) distinct.add(bareMachine(record.computer));
+        }
+        for (const name of distinct) {
+          if (name && tokens.has(displayToken("host", name))) names.add(name);
+        }
+      }
+    }
+    // A retained finding can cite a machine omitted from the event preview.
+    return names.has(own) ? [...names] : [own, ...names];
+  };
+}
+
 /** Apply native identifier rules in order before checking diagnosis display compaction. */
-function projectDisplayIdentifiers(raw: string): string {
+function projectDisplayIdentifiers(raw: string, machines: readonly string[]): string {
+  // Match the longest literal in each source gap, as in diagnosis.rs.
+  const names = machines.filter((name) => raw.includes(name)).sort((a, b) => b.length - a.length);
+  // Carry a mask of generated spans through the replacements. A token typed into the
+  // original text may be identical to a generated one, but only the former is source.
+  let mask = names.length ? "0".repeat(raw.length) : "";
+  let next = "";
+  let cursor = 0;
+  function emit(kind: "user" | "host" | "upn", text: string, at: number): string {
+    const token = displayToken(kind, text);
+    if (names.length) {
+      next += mask.slice(cursor, at) + "1".repeat(token.length);
+      cursor = at + text.length;
+    }
+    return token;
+  }
+  function finishPass() {
+    mask = next + mask.slice(cursor);
+    next = "";
+    cursor = 0;
+  }
   // Consume a whole local part even without a domain to avoid retrying every suffix.
   const accounts = raw.includes("@") ? raw.replace(
     /[A-Za-z0-9._%+-]+(?:@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?/g,
-    (part) => part.includes("@") ? displayToken("upn", part) : part,
+    (part, at: number) => part.includes("@") ? emit("upn", part, at) : part,
   ) : raw;
+  finishPass();
   const profiles = accounts.replace(
     /([\\/]{1,2}(?:Users|Documents and Settings)[\\/]{1,2})([^\\/\r\n"]+)/giu,
-    (_match, root: string, segment: string) => {
+    (_match, root: string, segment: string, at: number) => {
       const name = segment.replace(/\p{White_Space}+$/u, "");
       const unquoted = name.replace(/^['"]+|['"]+$/g, "").replace(/\p{White_Space}+$/u, "");
       if (/^\[[a-z]+:[0-9a-fA-F]{16}\]$/.test(unquoted)) return root + segment;
-      return root + displayToken("user", name) + segment.slice(name.length);
+      return root + emit("user", name, at + root.length) + segment.slice(name.length);
     },
   );
+  finishPass();
   // unc_host_re preserves the prefix. A doubled separator after a drive colon is local.
-  return profiles.replace(
+  const projected = profiles.replace(
     /((?:^|[\p{White_Space}"'=,;(])\\{2,4})([^\p{White_Space}\\/"'\x5b,;.][^\p{White_Space}\\/"',;]*)/gu,
-    (_match, prefix: string, host: string) => prefix + displayToken("host", host),
+    (_match, prefix: string, host: string, at: number) => prefix + emit("host", host, at + prefix.length),
   );
+  if (!names.length) return projected;
+  finishPass();
+
+  const replacements = names.map((name) => ({ name, token: displayToken("host", name) }));
+  let result = "";
+  for (let at = 0; at < projected.length; at++) {
+    if (mask[at] === "1") continue;
+    const hit = replacements.find(({ name }) =>
+      projected.startsWith(name, at) && !mask.slice(at, at + name.length).includes("1"),
+    );
+    if (!hit) continue;
+    // Native masking preserves the label of an existing host token.
+    if (hit.name === "host" && at > 0 && /^\[host:[0-9a-fA-F]{16}\]/.test(projected.slice(at - 1, at + 22))) continue;
+    result += projected.slice(cursor, at) + hit.token;
+    cursor = at + hit.name.length;
+    at = cursor - 1;
+  }
+  return result + projected.slice(cursor);
 }
 
 /** diagnosis_display_text_prefix drops a whole replacement when the byte budget splits it. */
@@ -317,13 +390,13 @@ function displayPrefix(projected: string, prefix: string): string {
 }
 
 /** Return null only when there is no display suffix to verify. */
-function isDisplayCompactionOf(compacted: string, raw: string): boolean | null {
+function isDisplayCompactionOf(compacted: string, raw: string, machines: readonly string[]): boolean | null {
   const limit = ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES;
   const found = ENGINE_DISPLAY_SUFFIX.exec(compacted);
   if (!found) return null;
   // A literal suffix survives when the exact text fits after identifier redaction.
-  const projected = projectDisplayIdentifiers(raw);
-  if (compacted === raw || compacted === projected) {
+  const projected = projectDisplayIdentifiers(raw, machines);
+  if (compacted === projected) {
     return compacted.length <= limit && utf8Fingerprint(compacted, 0).byteLength <= limit;
   }
   const length = Number(found[1]);
@@ -355,9 +428,14 @@ export function timelineTextMatches(
 }
 
 /** A failed display digest must never fall through to ordinary token matching. */
-export function evidenceTextMatches(evidenceValue: string, recordValue: string, foldAscii = false): boolean {
+export function evidenceTextMatches(
+  evidenceValue: string,
+  recordValue: string,
+  foldAscii = false,
+  machines: readonly string[] = [],
+): boolean {
   return (
-    isDisplayCompactionOf(evidenceValue, recordValue) ?? redactedValueMatches(evidenceValue, recordValue, foldAscii)
+    isDisplayCompactionOf(evidenceValue, recordValue, machines) ?? redactedValueMatches(evidenceValue, recordValue, foldAscii)
   );
 }
 
@@ -437,6 +515,7 @@ export function engineTimelineRecordIdentity(record: EvtxRecord): string | null 
 export function evidenceMatchesRecord(
   value: DiagnosisEventEvidence,
   record: EvtxRecord,
+  getMachines?: (own: string) => readonly string[],
 ): boolean {
   if (!isWindowsEvent(record) || record.eventIdMissing || value.eventId !== record.eventId) return false;
   // Record identity first: it is a string compare, so a live tail does not build patterns for every
@@ -445,8 +524,17 @@ export function evidenceMatchesRecord(
   if (own === null) return false;
   const named = evidenceIdentityText(value);
   if (named === null || named !== own) return false;
-  if (!evidenceTextMatches(value.provider, record.provider, true)) return false;
-  if (value.channel && !evidenceTextMatches(value.channel, record.channel, true)) return false;
+  // Verify the record’s own host before including any other diagnosed machines.
+  let machines: readonly string[] = [];
+  if (value.machine && /^\[host:[0-9a-f]{16}\]$/.test(value.machine) &&
+      (ENGINE_DISPLAY_SUFFIX.test(value.provider) || ENGINE_DISPLAY_SUFFIX.test(value.channel ?? "") ||
+       ENGINE_DISPLAY_SUFFIX.test(value.source))) {
+    const name = bareMachine(record.computer);
+    if (!name || displayToken("host", name) !== value.machine) return false;
+    machines = getMachines ? getMachines(name) : [name];
+  }
+  if (!evidenceTextMatches(value.provider, record.provider, true, machines)) return false;
+  if (value.channel && !evidenceTextMatches(value.channel, record.channel, true, machines)) return false;
   if (value.machine && !evidenceTextMatches(value.machine, record.computer, true)) return false;
   if (value.source === "Remote: [redacted]") {
     // Mirror diagnosis.rs redacted_remote_source_label only for this source field.
@@ -454,7 +542,7 @@ export function evidenceMatchesRecord(
     const machine = record.sourceLabel.slice("Remote: ".length);
     return machine.length > 0 && !/^\p{White_Space}|\p{White_Space}$|[\/\\\p{Cc}]/u.test(machine);
   }
-  if (value.source && !evidenceTextMatches(value.source, record.sourceLabel)) return false;
+  if (value.source && !evidenceTextMatches(value.source, record.sourceLabel, false, machines)) return false;
   return true;
 }
 
@@ -468,13 +556,15 @@ export function findingForRecord(
   findings: readonly DiagnosisFinding[],
   record: EvtxRecord,
   loaded: readonly EvtxRecord[],
+  events: DiagnosisSummary["events"] = [],
 ): DiagnosisFinding | null {
+  const getMachines = machineNames(loaded, events);
   for (const finding of findings) {
     for (const evidence of finding.evidence) {
-      if (evidence.kind !== "event" || !evidenceMatchesRecord(evidence.value, record)) continue;
+      if (evidence.kind !== "event" || !evidenceMatchesRecord(evidence.value, record, getMachines)) continue;
       let candidates = 0;
       for (const other of loaded) {
-        if (evidenceMatchesRecord(evidence.value, other) && ++candidates > 1) break;
+        if (evidenceMatchesRecord(evidence.value, other, getMachines) && ++candidates > 1) break;
       }
       if (candidates === 1) return finding;
     }
@@ -499,7 +589,10 @@ export function summaryIsBounded(summary: DiagnosisSummary): boolean {
 }
 
 /** Loaded records by the identity an evidence reference names: event ID and record identity. */
-export type EvidenceIndex = ReadonlyMap<string, readonly EvtxRecord[]>;
+export interface EvidenceIndex {
+  readonly byIdentity: ReadonlyMap<string, readonly EvtxRecord[]>;
+  readonly machines: (own: string) => readonly string[];
+}
 
 const identityKey = (eventId: number, identity: string) => `${eventId}\u0000${identity}`;
 /** Timeline-only keys cover rewritten record identities and absent event IDs. */
@@ -509,7 +602,10 @@ const originIdentityKey = (eventId: number | null, identity: string) => `origin\
  * Indexes `records` once, so resolving a finding costs a lookup per reference and not a pass over
  * every loaded record. A record the provider never numbered has no identity and is not indexed.
  */
-export function buildEvidenceIndex(records: readonly EvtxRecord[]): EvidenceIndex {
+export function buildEvidenceIndex(
+  records: readonly EvtxRecord[],
+  events: DiagnosisSummary["events"] = [],
+): EvidenceIndex {
   const index = new Map<string, EvtxRecord[]>();
   const add = (key: string, record: EvtxRecord) => {
     const bucket = index.get(key);
@@ -527,7 +623,7 @@ export function buildEvidenceIndex(records: readonly EvtxRecord[]): EvidenceInde
       add(originIdentityKey(eventId, originIdentity), record);
     }
   }
-  return index;
+  return { byIdentity: index, machines: machineNames(records, events) };
 }
 
 /**
@@ -540,7 +636,7 @@ export function recordsForIdentity(
   eventId: number,
   identity: string,
 ): readonly EvtxRecord[] {
-  return index.get(identityKey(eventId, identity)) ?? [];
+  return index.byIdentity.get(identityKey(eventId, identity)) ?? [];
 }
 
 /**
@@ -554,8 +650,8 @@ export function recordsForOriginIdentity(
   eventId: number | null,
   identity: string,
 ): readonly EvtxRecord[] {
-  const regular = eventId === null ? [] : index.get(identityKey(eventId, identity)) ?? [];
-  const rewritten = index.get(originIdentityKey(eventId, identity)) ?? [];
+  const regular = eventId === null ? [] : recordsForIdentity(index, eventId, identity);
+  const rewritten = index.byIdentity.get(originIdentityKey(eventId, identity)) ?? [];
   return [...regular, ...rewritten].filter(
     (record) => engineTimelineRecordIdentity(record) === identity,
   );
@@ -633,8 +729,8 @@ export function scopeForFinding(
       noUsableIdentity += 1;
       continue;
     }
-    const matches = (index.get(identityKey(evidence.value.eventId, identity)) ?? []).filter(
-      (record) => evidenceMatchesRecord(evidence.value, record),
+    const matches = recordsForIdentity(index, evidence.value.eventId, identity).filter(
+      (record) => evidenceMatchesRecord(evidence.value, record, index.machines),
     );
     references.push(matches);
     for (const record of matches) records.add(record);

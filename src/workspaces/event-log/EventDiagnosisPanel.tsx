@@ -1103,8 +1103,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
     [summary],
   );
   const evidenceIndex = useMemo<EvidenceIndex | null>(
-    () => (onFilterToFinding && records && citesEvents ? buildEvidenceIndex(records) : null),
-    [onFilterToFinding, records, citesEvents],
+    () => (onFilterToFinding && records && citesEvents ? buildEvidenceIndex(records, summary?.events) : null),
+    [onFilterToFinding, records, citesEvents, summary],
   );
   const engineBounded = useMemo(() => (summary ? summaryIsBounded(summary) : false), [summary]);
 

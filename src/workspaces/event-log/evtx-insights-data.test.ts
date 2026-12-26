@@ -637,6 +637,122 @@ describe("scopeForFinding", () => {
     expect(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
   });
 
+  it.each([true, false])("links a compacted provider containing its own machine (visible=%s)", (visible) => {
+    // Native ComputerName vector. Only case-sensitive source substrings are masked.
+    const machine = "[host:7294d77db181ded2]";
+    const padding = "y".repeat(4200);
+    const text = "xserverx server SERVER";
+    const raw = visible ? `${text} ${padding}` : `${padding} ${text}`;
+    const provider = displayReference(raw.replaceAll("server", machine));
+    expect(provider.includes(machine)).toBe(visible);
+    const finding = findingWith(evidence({ machine, provider }));
+    const original = record(1, { computer: "server", provider: raw });
+    const other = record(2, { eventRecordId: 1001, computer: "server", provider: raw.replace("server", "Server") });
+    const loaded = [other, original];
+    expect.soft(findingForRecord([finding], original, loaded)).toBe(finding);
+    expect.soft(findingForRecord([finding], other, [other])).toBeNull();
+    const scope = find(finding, loaded);
+    expect.soft(names(scope.records)).toEqual([1]);
+    expect.soft(scope.counts).toMatchObject({ notLoaded: 0, ambiguous: 0 });
+    expect(find(finding, [other]).counts.notLoaded).toBe(1);
+    const twin = record(2, { ...original, id: 2 });
+    expect(find(finding, [original, twin]).counts.ambiguous).toBe(1);
+    expect(findingForRecord([finding], original, [original, twin])).toBeNull();
+  });
+
+  it.each(["provider", "channel", "source"] as const)("requires the proven host projection in compacted %s", (field) => {
+    const machine = "[host:7294d77db181ded2]";
+    const raw = `Provider ${"y".repeat(4200)} server`;
+    const original = record(1, { computer: "server", [field === "source" ? "sourceLabel" : field]: raw });
+    const wrongHost = { ...original, id: 2, computer: "Alice" };
+    const finding = findingWith(evidence({ machine, [field]: displayReference(raw.replace("server", machine)) }));
+    const unmasked = findingWith(evidence({ machine, [field]: displayReference(raw) }));
+    const loaded = [wrongHost, original];
+    expect.soft(names(find(finding, loaded).records)).toEqual([1]);
+    expect.soft(findingForRecord([finding], original, loaded)).toBe(finding);
+    expect.soft(findingForRecord([finding], wrongHost, loaded)).toBeNull();
+    expect.soft(find(finding, [wrongHost]).counts.notLoaded).toBe(1);
+    expect.soft(find(unmasked, [original]).counts.notLoaded).toBe(1);
+    expect(findingForRecord([unmasked], original, [original])).toBeNull();
+  });
+
+  it("checks the full masked provider when expansion alone forces display compaction", () => {
+    const machine = "[host:af63f54c86021707]";
+    // Native display compaction drops the incomplete 177th token.
+    const provider = machine.repeat(176) + "...[4600 bytes; digest=6eccb44d]";
+    const finding = findingWith(evidence({ machine, provider }));
+    const original = record(1, { computer: "x", provider: "x".repeat(200) });
+    const changed = record(1, { ...original, provider: "x".repeat(199) + "X" });
+    expect(names(find(finding, [original, changed]).records)).toEqual([1]);
+    expect(find(finding, [changed]).counts.notLoaded).toBe(1);
+  });
+
+  it.each(["invalid", "1002"])("ignores machines absent from diagnostic evidence (ID %s)", (eventRecordIdText) => {
+    const machine = "[host:7294d77db181ded2]";
+    const raw = `server Alice ${"y".repeat(4200)}`;
+    const original = record(1, { computer: "server", provider: raw });
+    const rejected = record(2, { computer: "Alice", eventRecordIdText });
+    const loaded = [original, rejected];
+    const projected = raw.replace("server", machine);
+    const finding = findingWith(evidence({ machine, provider: displayReference(projected) }));
+    const wrong = findingWith(evidence({ machine, provider: displayReference(projected.replace("Alice", "[host:123909cb9f15d167]")) }));
+    expect.soft(findingForRecord([finding], original, loaded, [])).toBe(finding);
+    expect.soft(names(scopeForFinding(finding, buildEvidenceIndex(loaded, []), false).records)).toEqual([1]);
+    expect.soft(findingForRecord([wrong], original, loaded, [])).toBeNull();
+    expect(scopeForFinding(wrong, buildEvidenceIndex(loaded, []), false).counts.notLoaded).toBe(1);
+  });
+
+  it("uses the longest diagnosed machine name and requires the record's own host to agree", () => {
+    const host = "[host:7294d77db181ded2]";
+    const machine = "[host:4c4889193dc44f6a]";
+    const padding = "y".repeat(4200);
+    const provider = displayReference(`x${host}x ${host} SERVER ${padding}`);
+    const finding = findingWith(evidence({ machine, provider }));
+    const original = record(1, { computer: "upn", provider: `xserverx server SERVER ${padding}` });
+    const other = { ...original, id: 2, computer: "server" };
+    const loaded = [record(3, { computer: "serv" }), other, original];
+    const events: DiagnosisSummary["events"] = [{
+      family: "mdmEnrollment", findings: [], errorTokens: [],
+      evidence: [evidence({ machine: host, recordId: 1002 }), evidence({ machine: "[host:2d48e518d42f0379]", recordId: 1003 })],
+    }];
+    const index = buildEvidenceIndex(loaded, events);
+    expect.soft(names(scopeForFinding(finding, index, false).records)).toEqual([1]);
+    expect.soft(findingForRecord([finding], original, loaded, events)).toBe(finding);
+    expect.soft(find(finding, [other]).counts.notLoaded).toBe(1);
+    expect(find(finding, [original]).counts.notLoaded).toBe(1);
+  });
+
+  it("distinguishes literal and generated account tokens with the same text", () => {
+    const machine = "[host:4c4889193dc44f6a]";
+    const padding = "y".repeat(4200);
+    const provider = displayReference(`${machine} [${machine}:71502daf0141f764] [upn:71502daf0141f764] ${padding}`);
+    const finding = findingWith(evidence({ machine, provider }));
+    const original = record(1, { computer: "upn", provider: `upn [upn:71502daf0141f764] alice@contoso.example ${padding}` });
+    expect(names(find(finding, [original]).records)).toEqual([1]);
+  });
+
+  it("masks the value from a labeled ComputerName before compaction", () => {
+    const machine = "[host:7294d77db181ded2]";
+    const padding = "y".repeat(4200);
+    const provider = displayReference(`Provider ${padding} ${machine}`);
+    const finding = findingWith(evidence({ machine, provider }));
+    const original = record(1, { computer: "ComputerName=server", provider: `Provider ${padding} server` });
+    expect(names(find(finding, [original]).records)).toEqual([1]);
+  });
+
+  it("leaves generated account tokens intact while masking literal machine names", () => {
+    const machine = "[host:4c4889193dc44f6a]";
+    const padding = "y".repeat(4200);
+    const provider = displayReference(`${machine} [upn:71502daf0141f764] ${padding}`);
+    const finding = findingWith(evidence({ machine, provider }));
+    const original = record(1, { computer: "upn", provider: `upn alice@contoso.example ${padding}` });
+    expect(names(find(finding, [original]).records)).toEqual([1]);
+    const copied = record(2, { eventRecordId: 1001, computer: "upn", provider });
+    expect.soft(find(finding, [copied]).counts.notLoaded).toBe(1);
+    expect.soft(findingForRecord([finding], copied, [copied])).toBeNull();
+    expect(names(find(finding, [copied, original]).records)).toEqual([1]);
+  });
+
   it.each([true, false])("links a compacted provider only to its masked mail account (visible=%s)", (visible) => {
     // Native UPN vector in intune/apps/windows/common/redaction.rs.
     const account = "alice@contoso.example";

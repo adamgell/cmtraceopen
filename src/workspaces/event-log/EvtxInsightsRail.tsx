@@ -321,6 +321,7 @@ export function EvtxInsightsRail({
             visibleRecords={debouncedRecords}
             navigationRecords={navigationRecords}
             findings={findings}
+            diagnosisEvents={shownSummary?.events}
           />
         </div>
       )}
