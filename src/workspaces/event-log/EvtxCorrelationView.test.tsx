@@ -43,7 +43,7 @@ vi.mock("./evtx-correlation-view-model", async (importOriginal) => {
 import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
-import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS, scopeFailureText } from "./EvtxCorrelationView";
+import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS } from "./EvtxCorrelationView";
 import viewSource from "./EvtxCorrelationView.tsx?raw";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { originLookup } from "./evtx-correlation-origin-index";
@@ -357,6 +357,29 @@ describe("the chain list (spec 8.11)", () => {
     expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", requireFixture(rows()[2]).id);
   });
 
+  it("reveals the unchanged active row when Retry returns focus to the list", () => {
+    const retry = vi.fn();
+    const retained = mixedData({ updating: true });
+    const { update } = show({ ...retained, error: "lookup failed", retry });
+    const list = screen.getByRole("listbox");
+    const selected = requireFixture(rows()[0]);
+    expect(list).toHaveAttribute("aria-activedescendant", selected.id);
+    Object.defineProperty(list, "clientHeight", { value: 60 });
+    list.getBoundingClientRect = () => new DOMRect(0, 100, 200, 60);
+    selected.getBoundingClientRect = () => new DOMRect(0, 100 - list.scrollTop, 200, 20);
+    list.scrollTop = 50;
+
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    fireEvent.click(button, { detail: 0 });
+    expect(retry).toHaveBeenCalledOnce();
+    update({ ...retained, retry });
+
+    expect(list).toHaveFocus();
+    expect(list).toHaveAttribute("aria-activedescendant", selected.id);
+    expect(list.scrollTop).toBe(0);
+  });
+
   it("scrolls only the chain list on remount and reorder", () => {
     const data = mixedData();
     const model = requireFixture(data.model);
@@ -661,19 +684,62 @@ describe("the chain list (spec 8.11)", () => {
     expect(screen.getAllByText("No correlation chains were found in this session.").length).toBe(1);
   });
 
+  describe("says the session has no chains only when the session can speak for an absence (#841, review M1)", () => {
+    const ABSOLUTE = "No correlation chains were found in this session.";
+    const QUALIFIED = "No chains were found among the edges that were loaded.";
+    const none = (extra: Partial<DataOptions> = {}) => makeData({ items: [], edges: [], totalEdges: 0, ...extra });
+
+    it("says it when every edge is loaded and nothing withdraws it", () => {
+      show(none());
+      expect(screen.getByText(ABSOLUTE)).toBeInTheDocument();
+      expect(screen.queryByText(QUALIFIED)).toBeNull();
+    });
+
+    it.each([
+      ["the view is narrowed", () => none({ scope: { visibleCount: 3, loadedCount: 9, textLogCount: 0 } })],
+      ["the scope of the model is not known", () => none({ scope: null })],
+      ["a rebuild is under way", () => none({ updating: true })],
+      ["the engine limited correlation", () => none({ gaps: classifyCoverageGaps([{ source: "correlation", reason: "x" }], 1) })],
+      ["the gap preview is cut", () => none({ gaps: classifyCoverageGaps([], 4) })],
+      ["a gap names an origin", () => none({ gaps: classifyCoverageGaps([{ source: rid(5), reason: "alias conflict" }], 1) })],
+    ])("says only what was looked at when %s", (_why, makeDataFor) => {
+      show(makeDataFor());
+      expect(screen.getByText(QUALIFIED)).toBeInTheDocument();
+      expect(screen.queryByText(ABSOLUTE)).toBeNull();
+    });
+
+    it("says only what was looked at while a source was not fully read", () => {
+      seedStore();
+      act(() =>
+        useEvtxStore.setState({
+          coverageDetails: [{ source: "Security", kind: "accessDenied", reason: "needs elevation" }],
+        }),
+      );
+      show(none());
+      expect(screen.getByText(QUALIFIED)).toBeInTheDocument();
+      expect(screen.queryByText(ABSOLUTE)).toBeNull();
+    });
+
+    it("asks the session's rule for it, with the edges as one of its inputs and not as the whole rule", () => {
+      expect(viewSource).toMatch(/\bsessionSpeaksForAbsenceOverall\(/);
+      expect(viewSource).toMatch(/\bnoChainsFoundText\(speaksForAbsence\)/);
+      expect(viewSource).not.toMatch(/\bnoChainsFoundText\(model\.edgeInputComplete\)/);
+    });
+  });
+
   it.each([
-    ["per-origin gaps", classifyCoverageGaps([{ source: rid(1) }, { source: rid(2) }], 2), /coverage gaps?.*some entries/i],
+    ["per-origin gaps", classifyCoverageGaps([{ source: rid(1) }, { source: rid(2) }], 2), /2 events could not be fully correlated/i],
     ["a global limit", classifyCoverageGaps([{ source: "correlation", reason: "edge budget" }], 1), /the engine limited correlation/i],
     ["an incomplete gap list", classifyCoverageGaps([], 40), /more coverage gaps may exist/i],
-  ] as const)("announces the visible coverage warning for zero chains with %s", (_reason, gaps, warning) => {
+  ] as const)("announces the unknown count and visible warning for an empty result with %s", (_reason, gaps, warning) => {
     show(makeData({ items: [eventItem(1, T0), eventItem(2, T0)], edges: [], totalEdges: 0, gaps }));
     const notice = within(screen.getByTestId("correlation-notices")).getByText(warning);
-    expect(announcer()).toHaveTextContent(`0 chains. ${notice.textContent}`);
+    expect(announcer().textContent).toBe(`The chain count is not known. ${notice.textContent}`);
   });
 
   it("announces only zero chains when all edges were loaded and coverage has no gaps", () => {
     show(makeData({ items: [], edges: [], totalEdges: 0 }));
-    expect(announcer()).toHaveTextContent(/^0 chains$/);
+    expect(announcer().textContent).toBe("0 chains");
   });
 
   it("qualifies an empty result when a group over 256 names only per-origin gaps", () => {
@@ -685,12 +751,12 @@ describe("the chain list (spec 8.11)", () => {
     const { update } = show(makeData({ items, edges: [], gaps, scope }), [stray]);
     expect(screen.queryByText("No correlation chains were found in this session.")).toBeNull();
     expect(screen.getByText("No chains were found among the edges that were loaded.")).toBeInTheDocument();
-    const notices = screen.getByTestId("correlation-notices");
-    expect(notices).toHaveTextContent(/coverage gaps?.*some entries/i);
-    expect(notices).not.toHaveTextContent(/engine limited correlation|paged and bounded/i);
+    const warning = "257 events could not be fully correlated, so links involving them may be missing.";
+    expect(screen.getByTestId("correlation-notices").textContent).toBe(warning);
 
     update(pairData({ gaps }));
-    expect(screen.queryByTestId("correlation-notices")).toBeNull();
+    expect(screen.getByTestId("correlation-notices").textContent).toBe(warning);
+    expect(screen.getByTestId("lane-plot").querySelectorAll('[data-connector][data-strength="exact"]')).toHaveLength(1);
     expect(screen.getByRole("group", { name: "Legend" })).toHaveTextContent("not linked (no line)");
   });
 
@@ -818,6 +884,7 @@ describe("a 'Not linked' context marker through the view (decision A on #838, ac
     ["edges were not all loaded", () => data({ totalEdges: 8 })],
     ["the view is narrowed", () => data({ scope: { visibleCount: 3, loadedCount: 9, textLogCount: 0 } })],
     ["the scope of the model is not known", () => data({ scope: null })],
+    ["a rebuild is under way and the model on show is an earlier session's", () => data({ updating: true })],
     ["the engine limited correlation", () => data({ gaps: classifyCoverageGaps([{ source: "correlation", reason: "x" }], 1) })],
     ["a gap names the entry's own origin", () => data({ gaps: classifyCoverageGaps([{ source: rid(9), reason: "x" }], 1) })],
     ["a gap names a member of the chain", () => data({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias" }], 1) })],
@@ -826,6 +893,27 @@ describe("a 'Not linked' context marker through the view (decision A on #838, ac
     expect(strayName()).toContain("No loaded link");
     expect(strayName()).not.toContain("Not linked");
     expect(screen.getByRole("group", { name: "Legend" })).toHaveTextContent("no loaded link (no line)");
+  });
+
+  it("says 'No loaded link' instead while a source was not fully read: its events never reached the session", () => {
+    seedStore();
+    act(() =>
+      useEvtxStore.setState({
+        coverageDetails: [{ source: "Security", kind: "accessDenied", reason: "needs elevation" }],
+      }),
+    );
+    show(data(), [stray()]);
+    expect(strayName()).toContain("No loaded link");
+    expect(strayName()).not.toContain("Not linked");
+    expect(screen.getByRole("group", { name: "Legend" })).toHaveTextContent("no loaded link (no line)");
+  });
+
+  it("takes the unread sources from the store's one producer and the rebuild from the shared data", () => {
+    expect(viewSource).toMatch(/\buseUnreadSources\(\)/);
+    expect(viewSource).toMatch(/\bunreadSources,/);
+    expect(viewSource).toMatch(/\bupdating: data\.updating\b/);
+    // And folds none of the three into one flag.
+    expect(viewSource).not.toMatch(/\bnarrowed\b[^\n]*[:=][^\n]*\|\|/);
   });
 
   it("draws none by default, which is what the workspace passes", () => {
@@ -867,7 +955,7 @@ describe("the notices", () => {
     show(pairData({ gaps: classifyCoverageGaps([], 40) }));
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent("More coverage gaps may exist than are listed");
     cleanup();
-    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
+    show(pairData({ gaps: classifyCoverageGaps([], 0) }));
     expect(screen.queryByTestId("correlation-notices")).toBeNull();
   });
 
@@ -890,6 +978,19 @@ describe("the notices", () => {
     expect(mode === "owned" ? list : outside).toHaveFocus();
   });
 
+  it("says how many events could not be fully correlated when a gap names an origin, though the gaps clear nothing (#841, review M1)", () => {
+    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
+    const notices = screen.getByTestId("correlation-notices");
+    expect(notices).toHaveTextContent("1 event could not be fully correlated, so links involving it may be missing.");
+    // The gaps clear no completeness, so the coverage-gap notice stays out: this is the only note.
+    expect(notices).not.toHaveTextContent("The engine limited correlation");
+    cleanup();
+    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 40) }));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
+      "At least 1 event could not be fully correlated, so links involving it may be missing.",
+    );
+  });
+
   it("keeps keyboard focus in the view when a read retry removes its button", () => {
     const retry = vi.fn(() => document.activeElement);
     const { update } = show(pairData({ edgeState: { error: "edges down", complete: false }, retry }));
@@ -902,7 +1003,20 @@ describe("the notices", () => {
     expect(retry.mock.results[0]?.value).toBe(view);
     update(pairData({ retry }));
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    expect(view).toHaveFocus();
+    expect(within(view).getByRole("listbox")).toHaveFocus();
+  });
+
+  it("does not reclaim focus after the user leaves a read retry", () => {
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const { update } = show(pairData({ edgeState: { error: "edges down", complete: false } }));
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    pressEnter(button);
+    expect(screen.getByRole("region", { name: "Correlation" })).toHaveFocus();
+    outside.focus();
+    update(pairData());
+    expect(outside).toHaveFocus();
   });
 
   it("shows a stopped read and an edge failure, each with a Retry that calls the hook's retry", () => {
@@ -1192,25 +1306,6 @@ describe("Filter table to chain (acceptance 6 to 8)", () => {
     expect(screen.getByRole("button", { name: "Filter table to chain" })).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByRole("button", { name: "Copy as text" })).toHaveAttribute("aria-disabled", "true");
   });
-
-  describe("scopeFailureText", () => {
-    const counts = { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false };
-    it("never says 'no loaded events' for any counts", () => {
-      for (const unresolved of [0, 1, 4]) {
-        for (const notLoaded of [0, 2]) {
-          const text = scopeFailureText({ ...counts, unresolved, notLoaded }, false);
-          expect(text).not.toMatch(/no loaded events?/i);
-        }
-      }
-    });
-    it("keeps unresolved apart from not loaded", () => {
-      expect(scopeFailureText({ ...counts, unresolved: 2 }, false)).not.toMatch(/not loaded/);
-      expect(scopeFailureText({ ...counts, notLoaded: 2 }, false)).toMatch(/not loaded/);
-    });
-    it("has a reason even when every count is 0", () => {
-      expect(scopeFailureText(counts, false)).toBe("The table was not filtered: this chain names no event it can show.");
-    });
-  });
 });
 
 function expandedPairData() {
@@ -1342,6 +1437,26 @@ describe("Copy as text", () => {
     expect(screen.queryByText(overclaim, { exact: false })).toBeNull();
   });
 
+  it.each(["rail open", "new session"])("retires chain copy feedback after a %s", async (change) => {
+    const request = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(request.promise);
+    const first = mixedData({ builtFor: "session:1" });
+    const view = show(first);
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    if (change === "rail open") {
+      const next = first.model!.chains[1]!.id;
+      act(() => openCorrelationView(next));
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(next);
+      await act(async () => { request.resolve(undefined); });
+    } else {
+      await act(async () => { request.resolve(undefined); });
+      expect(status()).toHaveTextContent("Copied the chain as text.");
+      view.update(mixedData({ builtFor: "session:2" }));
+    }
+    expect(status().textContent).toBe("");
+  });
+
   it("copies the selected chain's text and says so", async () => {
     vi.mocked(writeText).mockResolvedValue(undefined);
     show(pairData());
@@ -1467,6 +1582,30 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
     });
   }
   const logMarker = () => document.querySelector<HTMLElement>('button[data-kind="log"]')!;
+
+  it("reveals only the matching archive group from an unplaced line", () => {
+    const file = "C:\\Logs\\a.zip::logs/Client.log";
+    const other = "C:\\Logs\\b.zip::logs/Client.log";
+    const target = archiveRow(4, { sourceLabel: file, channel: file, timestampEpoch: null });
+    const peer = { ...target, id: 905, sourceLabel: other, channel: other };
+    const records = [peer, target];
+    seedStore(records);
+    useEvtxStore.setState({
+      selectedChannels: new Set([file, other]), timeWindow: "all",
+      groupBy: ["channel", "provider"], collapsedGroups: allGroupKeys(records, ["channel", "provider"]),
+    });
+    const item: UnplacedItem = {
+      message: target.message, reason: "missingTimestamp",
+      origin: { kind: "log", file, source: file, component: "CcmExec", machine: null, bundle: null, line: 4, recordId: 4 },
+    };
+    useEvtxCorrelationStore.setState({ unplacedOpen: true });
+    render(<EvtxTimeline nowEpoch={T0} />);
+    show(mixedData({ unplacedList: { items: [item], total: 1 } }));
+    fireEvent.click(screen.getByRole("button", { name: /^Show in table:/ }));
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+    expect(useEvtxStore.getState().collapsedGroups).toEqual(allGroupKeys([peer], ["channel", "provider"]));
+  });
 
   it("selects the archive row when exactly one loaded row matches, and opens Details", () => {
     seedStore([recordFor(1), archiveRow(3), archiveRow(4)]);
@@ -1703,6 +1842,16 @@ describe("the live regions (spec 10)", () => {
     expect([...regions()].sort()).toEqual([...TWO].sort());
   });
 
+  it("omits previous lookup counts before the first current reply", () => {
+    show(pairData({
+      updating: true,
+      stage: "scanning",
+      scan: { state: "complete", progress: { checkedIds: 8, totalIds: 8, retainedItems: 2 } },
+      nextScan: { state: "running", progress: null, stoppedBy: null, error: null },
+    }));
+    expect(screen.getByTestId("correlation-updating")).toHaveTextContent("Looking up timeline origins...");
+  });
+
   it("does not make the progress line a live region, nor put it inside one", () => {
     show(pairData({ stage: "scanning", nextScan: running, updating: true }));
     const line = screen.getByTestId("correlation-updating");
@@ -1884,9 +2033,73 @@ describe("the live region (acceptance 22)", () => {
     expect(announcer()).toHaveTextContent(/1 coverage[ -]blocked group/i);
   });
 
+  it("counts only linked chains beside an origin gap and withholds totals under a global gap", () => {
+    const origin = classifyCoverageGaps([{ source: rid(900), reason: "alias conflict" }], 1);
+    show(mixedData({ gaps: origin }));
+    const spoken = () => screen.getByTestId("correlation-announcer").textContent;
+    expect(spoken()).toBe("2 chains. 1 ambiguous group. 1 coverage blocked group");
+    cleanup();
+    const limit = classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1);
+    show(mixedData({ gaps: limit }));
+    expect(spoken()).toMatch(/^The chain count is not known/);
+    expect(spoken()).not.toMatch(/\d+ (?:chains?|ambiguous|coverage blocked)/);
+  });
+
+  it("names no coverage blocked count when there is none, and never calls a blocked row a chain", () => {
+    show(pairData());
+    expect(screen.getByTestId("correlation-announcer").textContent).toBe("1 chain");
+    cleanup();
+    // Only a blocked pair: no chain, one blocked row.
+    const blockedOnly = makeData({
+      items: [eventItem(21, T0), eventItem(22, T0 + 1_000)],
+      edges: fixtureEdges("gappedPair", 20),
+    });
+    show(blockedOnly);
+    expect(screen.getByTestId("correlation-announcer").textContent).toBe("0 chains. 1 coverage blocked group");
+  });
+
   it("says when the edges are partial", () => {
     show(pairData({ totalEdges: 9 }));
     expect(screen.getByTestId("correlation-announcer")).toHaveTextContent("1 chain. Correlation edges are partial");
+  });
+
+  describe("announces no chain number the engine's gaps leave unproven, as the tab and the card state none (#841, review L1)", () => {
+    const limit = classifyCoverageGaps([{ source: "correlation", reason: "limit" }], 1);
+    // 100 origin gaps shown of 101: `global` is read from the preview, so a cut one can hide a limit.
+    const cut = classifyCoverageGaps(
+      Array.from({ length: 100 }, (_, i) => ({ source: rid(500 + i), reason: "x" })),
+      101,
+    );
+    const originOnly = classifyCoverageGaps([{ source: rid(900), reason: "alias conflict" }], 1);
+
+    it.each([
+      ["a limit or truncation gap", limit],
+      ["a gap preview that is cut", cut],
+    ])("says the count is not known, and no blocked count either, under %s", (_why, gaps) => {
+      show(mixedData({ gaps }));
+      expect(screen.getByTestId("correlation-announcer").textContent).toBe("The chain count is not known");
+    });
+
+    it("keeps the other parts of the announcement beside it", () => {
+      show(pairData({ gaps: limit, totalEdges: 9, updating: true }));
+      expect(screen.getByTestId("correlation-announcer").textContent).toBe(
+        "The chain count is not known. Correlation edges are partial. Updating",
+      );
+    });
+
+    it("announces the chains that were found when only an origin is uncorrelated, but never a 0", () => {
+      show(pairData({ gaps: originOnly }));
+      expect(screen.getByTestId("correlation-announcer").textContent).toBe("1 chain");
+      cleanup();
+      show(makeData({ items: [], edges: [], totalEdges: 0, gaps: originOnly }));
+      expect(announcer().textContent).toBe(
+        "The chain count is not known. 1 event could not be fully correlated, so links involving it may be missing.",
+      );
+    });
+
+    it("asks the rule the Chains tab and the Insights card ask, and counts no chain itself", () => {
+      expect(viewSource).toMatch(/\bchainCountForGaps\(linkingChainCount\(model\.counts\), gaps\)/);
+    });
   });
 });
 
@@ -2614,6 +2827,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
   });
 
   describe("the receipt: said by a publication made after the record, never by an earlier one", () => {
+    // mixedData holds three chains and one coverage blocked row (#841 R1).
     const ZERO = "The selected chain is no longer present";
     const MIXED = "2 chains. 1 ambiguous group. 1 coverage blocked group";
     const SHOWN = `${ZERO}, showing another`;
@@ -2812,6 +3026,123 @@ describe("a lost selection is an event, said once and by what exists (the sticky
   describe("the chain that was selected", () => {
     const notice = () => screen.queryByTestId("correlation-notices")?.textContent ?? "";
     const GONE_VISIBLE = "The chain that was selected is no longer present.";
+
+    it("does not move focus to the list when a background chain action disappears", () => {
+      const initial = mixedData();
+      const opened = requireFixture(initial.model?.chains.find((chain) => chain.strength === "candidate"));
+      useEvtxCorrelationStore.getState().openChain(opened.id);
+      const view = show(initial);
+      const copy = screen.getByRole("button", { name: "Copy as text" });
+      copy.focus();
+      expect(copy).toHaveFocus();
+      const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      try {
+        view.update(pairData({ builtFor: "session:2", totalEdges: 2 }));
+        expect(copy).not.toBeInTheDocument();
+        expect(screen.getByRole("listbox")).toBeInTheDocument();
+        expect(document.activeElement).toBe(document.body);
+      } finally {
+        hasFocus.mockRestore();
+      }
+    });
+
+    it("leaves focus on the body after a deliberately blurred chain action is removed", () => {
+      const initial = mixedData();
+      const opened = requireFixture(initial.model?.chains.find((chain) => chain.strength === "candidate"));
+      useEvtxCorrelationStore.getState().openChain(opened.id);
+      const view = show(initial);
+      const copy = screen.getByRole("button", { name: "Copy as text" });
+      copy.focus();
+      expect(copy).toHaveFocus();
+      copy.blur();
+      expect(document.body).toHaveFocus();
+
+      view.update(pairData({ builtFor: "session:2", totalEdges: 2 }));
+
+      expect(copy).not.toBeInTheDocument();
+      expect(screen.getByRole("listbox")).toBeInTheDocument();
+      expect(document.body).toHaveFocus();
+    });
+
+    it("keeps an opened chain through incomplete replacement edges", () => {
+      vi.useFakeTimers();
+      const edges = [synthetic("first", rid(1), rid(2)), synthetic("second", rid(3), rid(4))];
+      const items = [1, 2, 3].map((id) => eventItem(id, T0 + id * 1_000));
+      const unplaced: UnplacedItem = {
+        origin: eventItem(4, T0).origin,
+        message: "",
+        reason: "missingTimestamp",
+      };
+      const unplacedList = { items: [unplaced], total: 1 };
+      const full = (builtFor: string) => makeData({ items, edges, unplacedList, builtFor });
+      const replacement = (builtFor: string, totalEdges: number) =>
+        makeData({ items: items.slice(0, 2), edges: edges.slice(0, 1), unplacedList, builtFor, totalEdges });
+      const initial = full("session:1");
+      const firstId = initial.model!.rowsByMember.get(rid(1))![0]!.id;
+      const openedId = initial.model!.rowsByMember.get(rid(4))![0]!.id;
+      const optionFor = (id: string) =>
+        screen.getAllByRole("option").find((option) => option.getAttribute("data-chain-id") === id)!;
+
+      useEvtxCorrelationStore.getState().openChain(openedId);
+      const view = show(initial);
+      const copyButton = () => screen.getByRole("button", { name: "Copy as text" });
+      expect(optionFor(openedId)).toHaveAttribute("aria-selected", "true");
+      copyButton().focus();
+      view.update({ ...initial, updating: true });
+      expect(copyButton()).toHaveFocus();
+      view.update(replacement("session:2", 2));
+      settle();
+      const listbox = screen.getByRole("listbox");
+      expect(screen.queryByRole("button", { name: "Copy as text" })).toBeNull();
+      expect(listbox).toHaveFocus();
+      expect(listbox).not.toHaveAttribute("aria-activedescendant");
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(openedId);
+      expect(notice()).not.toContain(GONE_VISIBLE);
+      expect(announcer()).not.toHaveTextContent(CHAIN_GONE);
+
+      view.update(zeroChains({ builtFor: "session:2", totalEdges: 2 }));
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.getByText("No chains were found among the edges that were loaded.")).toHaveFocus();
+
+      view.update(full("session:2"));
+      expect(optionFor(openedId)).toHaveAttribute("aria-selected", "true");
+      const remountedListbox = screen.getByRole("listbox");
+      expect(remountedListbox).toHaveFocus();
+      expect(remountedListbox).toHaveAttribute("aria-activedescendant", optionFor(openedId).id);
+
+      view.update(replacement("session:3", 2));
+      fireEvent.keyDown(remountedListbox, { key: "ArrowDown" });
+      expect(remountedListbox).toHaveFocus();
+      expect(remountedListbox).toHaveAttribute("aria-activedescendant", optionFor(firstId).id);
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(firstId);
+      view.update(full("session:3"));
+      expect(optionFor(firstId)).toHaveAttribute("aria-selected", "true");
+
+      fireEvent.click(optionFor(openedId));
+      view.update(replacement("session:4", 1));
+      settle();
+      expect(optionFor(firstId)).toHaveAttribute("aria-selected", "true");
+      expect(notice()).toContain(GONE_VISIBLE);
+      expect(announcer()).toHaveTextContent(CHAIN_GONE);
+
+      view.update(full("session:5"));
+      fireEvent.click(optionFor(openedId));
+      copyButton().focus();
+      expect(copyButton()).toHaveFocus();
+      view.update(zeroChains({ builtFor: "session:6", totalEdges: 2 }));
+      expect(screen.queryByRole("listbox")).toBeNull();
+      expect(screen.getByTestId("correlation-view")).toHaveFocus();
+
+      view.update(full("session:6"));
+      const outside = render(<button type="button">Unrelated control</button>).getByRole("button", {
+        name: "Unrelated control",
+      });
+      copyButton().focus();
+      outside.focus();
+      expect(outside).toHaveFocus();
+      view.update(replacement("session:7", 2));
+      expect(outside).toHaveFocus();
+    });
 
     it("names no other chain when there are none, and is said once, not again after a later model or update", () => {
       vi.useFakeTimers();
