@@ -492,7 +492,6 @@ pub struct TimelineProjection {
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedTimeline {
     /// Next record ordinal, including archived text rows but excluding separate log entries.
-    #[serde(default)]
     pub input_record_count: usize,
     /// Items in chronological order.
     pub items: Vec<TimelineItem>,

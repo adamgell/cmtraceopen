@@ -281,6 +281,28 @@ fn missing_record_identity_distinguishes_unknown_time_from_epoch_zero() {
 }
 
 #[test]
+fn restored_timeline_requires_input_record_count_before_append() {
+    let first = record(1_000, "same event", EvtxLevel::Information);
+    let next = record(2_000, "same event", EvtxLevel::Information);
+    for rows in [&[][..], std::slice::from_ref(&first)] {
+        let mut wire = serde_json::to_value(build(&[], rows)).unwrap();
+        assert_eq!(wire["inputRecordCount"], rows.len());
+        let mut restored: UnifiedTimeline = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(restored.input_record_count, rows.len());
+        append(&mut restored, &[], std::slice::from_ref(&next));
+        let TimelineOrigin::Event { input_ordinal, .. } = &restored.items.last().unwrap().origin
+        else {
+            panic!("expected appended event");
+        };
+        assert_eq!(*input_ordinal, Some(rows.len()));
+        if !rows.is_empty() {
+            wire.as_object_mut().unwrap().remove("inputRecordCount");
+            assert!(serde_json::from_value::<UnifiedTimeline>(wire).is_err());
+        }
+    }
+}
+
+#[test]
 fn restored_builder_returns_the_same_index_as_the_event_origin() {
     let mut builder = super::TimelineBuilder {
         input_record_count: 2,
