@@ -149,6 +149,31 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
   });
 
+  it.each([
+    { reference: true, age: "6 hr", verdict: /Present . stale 6 h$/ },
+    { reference: false, age: "(unknown)", verdict: /Present$/ },
+  ])("shows live PRT age $age from capture evidence at a later display time", ({ reference, age, verdict }) => {
+    const result = analysisResult();
+    if (!reference) {
+      result.facts.diagnostics.clientTime = null;
+      result.derived.prtReferenceTime = null;
+      result.derived.prtAgeHours = null;
+      result.derived.stalePrt = null;
+      result.diagnostics = result.diagnostics.filter((item) => item.id !== "stale-prt");
+    }
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-15T14:00:00Z"));
+      useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext("capture"));
+      render(<DsregcmdWorkspace />);
+      const status = within(screen.getByRole("list", { name: "Status" }));
+      expect(status.getByText("PRT").parentElement).toHaveTextContent(verdict);
+      expect(screen.getByText("PRT Age Hours").nextElementSibling?.textContent).toBe(age);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("DSREG-003 shows the verdict and the issues overview", () => {
     seedReady();
     render(<DsregcmdWorkspace />);

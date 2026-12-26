@@ -105,6 +105,18 @@ fn evidence_rejects_a_leap_marker_on_the_wrong_utc_second() {
 }
 
 #[test]
+fn future_prt_update_leaves_age_and_freshness_unknown() {
+    let future = INTERACTIVE_CAPTURE.replacen("10:30:00.000 UTC", "10:30:01.000 UTC", 1);
+    let observed = [INTERACTIVE_CAPTURE, future.as_str()].map(|input| {
+        let derived = analyze_text(input, captured_at()).unwrap().derived;
+        assert_eq!(derived.azure_ad_prt_present, Some(true));
+        assert!(derived.prt_last_update.is_some() && derived.prt_reference_time.is_some());
+        (derived.prt_age_hours, derived.stale_prt)
+    });
+    assert_eq!(observed, [(Some(0.0), Some(false)), (None, None)]);
+}
+
+#[test]
 fn stale_prt_diagnostic_requires_a_reported_present_token() {
     let old = INTERACTIVE_CAPTURE.replacen("10:30:00.000 UTC", "04:30:00.000 UTC", 1);
     let observed = ["AzureAdPrt : YES", "AzureAdPrt : NO", ""].map(|line| {

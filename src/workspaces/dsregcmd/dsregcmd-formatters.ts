@@ -1,7 +1,4 @@
-import {
-  formatDisplayDateTime,
-  parseDisplayDateTime,
-} from "../../lib/date-time-format";
+import { formatDisplayDateTime } from "../../lib/date-time-format";
 import type {
   DsregcmdAnalysisResult,
   DsregcmdEvidenceSource,
@@ -708,7 +705,6 @@ export function withNotReportedMetadata(rows: FactRow[]): FactRow[] {
 
 export function getFactGroups(
   result: DsregcmdAnalysisResult,
-  displayedPrtAgeHours: number | null,
   displayPhase: DisplayPhaseAssessment,
   displayConfidence: DisplayConfidenceAssessment,
   sourceContext: DsregcmdSourceContext,
@@ -718,7 +714,7 @@ export function getFactGroups(
     buildJoinStateGroup(result),
     buildTenantDeviceGroup(result),
     buildManagementGroup(result),
-    buildSsoGroup(result, displayedPrtAgeHours),
+    buildSsoGroup(result),
     buildDiagnosticsGroup(result),
     buildPreJoinGroup(result),
     {
@@ -837,24 +833,4 @@ export function buildTimelineItems(
       tone: "neutral" as const,
     },
   ].filter((item) => item.value);
-}
-
-export function computeDisplayedPrtAgeHours(
-  result: DsregcmdAnalysisResult | null,
-  sourceContext: DsregcmdSourceContext,
-): number | null {
-  if (!result) {
-    return null;
-  }
-
-  if (sourceContext.source?.kind === "capture") {
-    const lastUpdate = parseDisplayDateTime(result.derived.prtLastUpdate);
-    if (!lastUpdate) {
-      return result.derived.prtAgeHours;
-    }
-
-    return Math.max(0, (Date.now() - lastUpdate.getTime()) / 3_600_000);
-  }
-
-  return result.derived.prtAgeHours;
 }
