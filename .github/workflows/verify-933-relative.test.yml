@@ -32,15 +32,23 @@ jobs:
             } finally { $row.Dispose() }
           }
           function Find-ProbePosition($reader, $alreadyRead = 0) {
+            $position = 0
+            $rows = 0
+            $scan = [Diagnostics.Stopwatch]::StartNew()
             for ($i = $alreadyRead + 1; $i -le 4096; $i++) {
               $item = Read-ProbeRow $reader
-              if ($null -eq $item) { return 0 }
+              if ($null -eq $item) { break }
+              $rows++
               if ($item.Number -eq $target.Number) {
                 if ($item.Created -ne $target.Created) { throw 'Identity changed' }
-                return $i
+                $position = $i
+                break
               }
             }
-            throw 'Scan limit reached'
+            $scan.Stop()
+            if ($i -gt 4096) { throw 'Scan limit reached' }
+            Write-Host "stage=$stage rowsRead=$rows readMs=$($scan.Elapsed.TotalMilliseconds)"
+            return $position
           }
           function Measure-FreshPosition($xpath) {
             $reader = Open-ProbeReader $xpath
@@ -51,12 +59,15 @@ jobs:
           try {
             $sample = Open-ProbeReader '*'
             try {
+              $sampleClock = [Diagnostics.Stopwatch]::StartNew()
               for ($i = 1; $i -le 513; $i++) {
                 $item = Read-ProbeRow $sample
                 if ($null -eq $item) { break }
                 $target = $item
               }
+              $sampleClock.Stop()
               if ($i -le 257) { throw 'Insufficient depth' }
+              Write-Host "stage=$stage rowsRead=$($i - 1) readMs=$($sampleClock.Elapsed.TotalMilliseconds)"
             } finally { $sample.Dispose() }
 
             $stage = 'immediate positive control'
@@ -65,6 +76,8 @@ jobs:
             $limit = $age + 12000
             $expiry = $target.Created.AddMilliseconds($limit)
             $xpath = "*[System[TimeCreated[timediff(@SystemTime) <= $limit]]]"
+            Write-Host "limitMs=$limit xpath=$xpath"
+            Write-Host "equivalentQueryXml=<QueryList><Query Id='0' Path='System'><Select Path='System'>$($xpath.Replace('<', '&lt;'))</Select></Query></QueryList>"
             $immediate = Measure-FreshPosition $xpath
             if ($immediate -le 256) { throw 'No deep positive control' }
 
@@ -73,11 +86,19 @@ jobs:
             try {
               $paused = Open-ProbeReader $xpath
               try {
+                $clock = [Diagnostics.Stopwatch]::StartNew()
                 $first = Read-ProbeRow $paused
+                $clock.Stop()
                 if ($null -eq $first -or $first.Number -le $target.Number -or [DateTime]::UtcNow -ge $expiry) { throw 'Invalid first batch' }
+                Write-Host "stage=firstBatch rowsRead=1 readMs=$($clock.Elapsed.TotalMilliseconds)"
                 $stage = 'expiry and fresh negative control'
+                $before = ([DateTime]::UtcNow - $expiry).TotalMilliseconds
+                $clock.Restart()
                 Start-Sleep -Seconds 15
-                if ([DateTime]::UtcNow -le $expiry) { throw 'Clock did not cross expiry' }
+                $clock.Stop()
+                $after = ([DateTime]::UtcNow - $expiry).TotalMilliseconds
+                Write-Host ('pauseMs={0:F3} beforeExpiryOffsetMs={1:+0.000;-0.000;0.000} afterExpiryOffsetMs={2:+0.000;-0.000;0.000}' -f $clock.Elapsed.TotalMilliseconds, $before, $after)
+                if ($before -ge 0 -or $after -le 0) { throw 'Clock did not cross expiry' }
                 $fresh = Measure-FreshPosition $xpath
                 if ($fresh -ne 0) { throw 'Fresh query still matched' }
                 $stage = 'delayed first read'
