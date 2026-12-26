@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "0583a202a0b162d056d2c92ded97e8505cc07be0",
+    "engineCommit": "e25e795699d3365e4ea706f3952412aeac3b7519",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "519a80937ec66ffcc43fdbd0b37e4dedf365e82d1bdf93672a8b3c492e6551aa",
-    "engineSourceSha256": "b125267176d9c16e00b10395de6f1b2d348c29dcc9678068f15b02f302e0b22e"
+    "engineSourceSha256": "75e15d539ae49713a9ec864733862960d7cf6fa5f3b05c372034654d66fe3c8f"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -24334,6 +24334,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 3,
+        "windowItemsBeforeCenter": 2,
         "omittedItems": 0,
         "items": [
           {
@@ -24393,7 +24394,7 @@
             }
           }
         ],
-        "serializedBytes": 2162
+        "serializedBytes": 2190
       }
     },
     {
@@ -24412,6 +24413,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 1,
+        "windowItemsBeforeCenter": 0,
         "omittedItems": 0,
         "items": [
           {
@@ -24433,7 +24435,7 @@
             }
           }
         ],
-        "serializedBytes": 921
+        "serializedBytes": 949
       }
     },
     {
@@ -24452,6 +24454,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 3,
+        "windowItemsBeforeCenter": 0,
         "omittedItems": 0,
         "items": [
           {
@@ -24509,7 +24512,7 @@
             }
           }
         ],
-        "serializedBytes": 1833
+        "serializedBytes": 1861
       }
     },
     {
@@ -24528,6 +24531,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 7,
+        "windowItemsBeforeCenter": 2,
         "omittedItems": 0,
         "items": [
           {
@@ -24657,7 +24661,7 @@
             }
           }
         ],
-        "serializedBytes": 3905
+        "serializedBytes": 3933
       }
     },
     {
@@ -24676,6 +24680,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 11,
+        "windowItemsBeforeCenter": 5,
         "omittedItems": 0,
         "items": [
           {
@@ -24877,7 +24882,7 @@
             }
           }
         ],
-        "serializedBytes": 5878
+        "serializedBytes": 5906
       }
     },
     {
@@ -24896,6 +24901,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 1,
+        "windowItemsBeforeCenter": 0,
         "omittedItems": 0,
         "items": [
           {
@@ -24918,7 +24924,7 @@
             }
           }
         ],
-        "serializedBytes": 920
+        "serializedBytes": 948
       }
     },
     {
@@ -24937,6 +24943,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 2,
+        "windowItemsBeforeCenter": 1,
         "omittedItems": 0,
         "items": [
           {
@@ -24978,7 +24985,7 @@
             }
           }
         ],
-        "serializedBytes": 1638
+        "serializedBytes": 1666
       }
     },
     {
@@ -24997,6 +25004,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 3,
+        "windowItemsBeforeCenter": 2,
         "omittedItems": 0,
         "items": [
           {
@@ -25056,7 +25064,7 @@
             }
           }
         ],
-        "serializedBytes": 2162
+        "serializedBytes": 2190
       }
     },
     {
@@ -25075,6 +25083,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 9,
+        "windowItemsBeforeCenter": 5,
         "omittedItems": 0,
         "items": [
           {
@@ -25244,7 +25253,7 @@
             }
           }
         ],
-        "serializedBytes": 5638
+        "serializedBytes": 5666
       }
     },
     {
@@ -25263,6 +25272,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 1,
+        "windowItemsBeforeCenter": 0,
         "omittedItems": 0,
         "items": [
           {
@@ -25284,7 +25294,7 @@
             }
           }
         ],
-        "serializedBytes": 740
+        "serializedBytes": 768
       }
     },
     {
@@ -25303,6 +25313,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 4,
+        "windowItemsBeforeCenter": 3,
         "omittedItems": 0,
         "items": [
           {
@@ -25378,7 +25389,7 @@
             }
           }
         ],
-        "serializedBytes": 2329
+        "serializedBytes": 2357
       }
     },
     {
@@ -25397,6 +25408,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 8,
+        "windowItemsBeforeCenter": 7,
         "omittedItems": 0,
         "items": [
           {
@@ -25544,7 +25556,7 @@
             }
           }
         ],
-        "serializedBytes": 4423
+        "serializedBytes": 4451
       }
     },
     {
@@ -25563,6 +25575,7 @@
         "nextOffset": null,
         "totalItems": 1331,
         "windowItems": 15,
+        "windowItemsBeforeCenter": 14,
         "omittedItems": 0,
         "items": [
           {
@@ -25836,7 +25849,7 @@
             }
           }
         ],
-        "serializedBytes": 8127
+        "serializedBytes": 8156
       }
     }
   ],
