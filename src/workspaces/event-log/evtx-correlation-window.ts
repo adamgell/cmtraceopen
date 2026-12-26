@@ -58,7 +58,7 @@ import type { TimelineItem } from "./unified-timeline";
 /** Rows asked for per call: the most one call can return (`MAX_ANALYSIS_TIMELINE_PAGE_ITEMS`). */
 const CORRELATION_WINDOW_LIMIT = EVENT_LOG_TIMELINE_PAGE_SIZE;
 
-/** Calls in one read: the window call and at most five continuation pages (the issue's 6-page cap). */
+/** Six logical pages for the dock. Details widening shares six transport attempts, including retries. */
 const CORRELATION_WINDOW_MAX_CALLS = 6;
 
 export interface CorrelationWindowDeps {
@@ -106,7 +106,7 @@ export interface LoadedCorrelationWindow {
   error: string | null;
   /** The engine's serialized size of everything read: what the byte budget is measured on. */
   retainedBytes: number;
-  /** Calls made, the window call included. */
+  /** Includes the initial window. Widening counts every transport attempt, ordinary reads count pages. */
   calls: number;
 }
 
@@ -165,6 +165,9 @@ export async function loadCorrelationWindow(
     calls += window.calls;
     retainedBytes += window.retainedBytes;
     const result = { ...window, calls, retainedBytes };
+    if (lastComplete && window.requestFailed) {
+      return { ...lastComplete, calls, retainedBytes, stoppedBy: "error", error: window.error };
+    }
     // A validated wider prefix can split a tie or omit centered rows even after passing the center.
     if (lastComplete && !window.complete && window.windowItems !== null && window.stoppedBy !== null) {
       let covered = 0;
@@ -232,14 +235,20 @@ async function readCorrelationWindow(
   if (input.widening && byteBudget < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
     return { ...dropped("The correlation window cannot fit one page.", 0), stoppedBy: "budget" };
   }
-  let calls = 1;
+  let calls = 0;
+  const request = <T>(call: () => Promise<T>): Promise<T> => {
+    if (!input.widening) {
+      calls += 1;
+      return withRetry(call, isCancelled, deps.sleep);
+    }
+    return withRetry(() => {
+      calls += 1;
+      return call();
+    }, isCancelled, deps.sleep, maxCalls - calls);
+  };
   let first: EventLogAnalysisTimelineWindow;
   try {
-    first = await withRetry(
-      () => deps.queryWindow(status.sessionId, startMs, endMs, limit),
-      isCancelled,
-      deps.sleep,
-    );
+    first = await request(() => deps.queryWindow(status.sessionId, startMs, endMs, limit));
   } catch (error) {
     if (error instanceof CorrelationLoadCancelled) throw error;
     const failure = dropped(messageOf(error), calls);
@@ -348,14 +357,9 @@ async function readCorrelationWindow(
     }
     const at = offset;
     const clip = Math.min(limit, remaining);
-    calls += 1;
     let page: EventLogAnalysisTimelinePage;
     try {
-      page = await withRetry(
-        () => deps.queryTimelinePage(status.sessionId, at, clip),
-        isCancelled,
-        deps.sleep,
-      );
+      page = await request(() => deps.queryTimelinePage(status.sessionId, at, clip));
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
       return result("error", messageOf(error));
