@@ -1,8 +1,7 @@
 /**
- * Drift guard: the engine rules the origin join and the evidence matcher copy, pinned in the Rust
- * source (the style of evtx-correlation-gaps-engine.test.ts). If the engine changes any of these,
- * this file fails and says which, and the frontend copy (`timelineTextMatches`, `evidenceTextMatches`,
- * `provenanceAgrees`, `engineTimelineRecordIdentity`) has to be revisited with the engine.
+ * These tests pin the Rust rules for timeline origins and diagnosis display compaction.
+ * When a rule changes, revisit `timelineTextMatches`, `provenanceAgrees` and
+ * `engineTimelineRecordIdentity` as appropriate. Diagnosis links use `inputRecordIndex`.
  *
  * Pinned, each as the function's source with whitespace ignored, so reformatting does not matter:
  * - timeline.rs: `MAX_TIMELINE_IDENTITY_TEXT_BYTES`, `compact_text_digest` (the two FNV lanes and
@@ -29,10 +28,8 @@ import modelsSource from "../../../src-tauri/src/event_log/models.rs?raw";
 import timelineSource from "../../../src-tauri/src/event_log/timeline.rs?raw";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
 import { normalizedProvenance } from "./evtx-correlation-origin-index";
-import {
-  ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES,
-  ENGINE_TIMELINE_IDENTITY_TEXT_BYTES,
-} from "./evtx-insights-data";
+import { DISPLAY_LIMIT } from "./evtx-engine-compaction-test-fixtures";
+import { ENGINE_TIMELINE_IDENTITY_TEXT_BYTES } from "./evtx-insights-data";
 
 const squash = (text: string) => text.replace(/\s+/g, "");
 
@@ -286,10 +283,16 @@ fn compact_identity_field(value: &mut String, fold_ascii: bool) -> bool {
     }
 
     expectInOrder(push,
+      "message_omitted: bool, ) -> usize {",
       "let mut origin = origin_of(record, 0);",
       "identity_conflicts.retain(|field| field != TRANSPORT_PROJECTED_EVENT)",
       "let origin_was_compacted = compact_timeline_origin(&mut origin);",
       "from_event_with_timestamp(record, origin,",
+      "self.retain_or_project_message(&mut item, &record.message, message_omitted);",
+      "self.retain_unplaced_message(&mut item, record.message.len(), message_omitted);",
+      "let input_record_index = self.events.len();",
+      "self.events.push(PendingEvent {",
+      "input_record_index }",
     );
     const clearDigest = "*observation_digest = None;";
     const markProjected = "identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());";
@@ -309,7 +312,7 @@ fn compact_identity_field(value: &mut String, fold_ascii: bool) -> bool {
 describe("analysis_session.rs: diagnosis display compaction and the malformed-identity rewrite", () => {
   it("limits diagnosis display text to 4096 bytes", () => {
     expect(constantValue(analysisSessionSource, "MAX_DIAGNOSIS_DISPLAY_TEXT_BYTES")).toBe(
-      ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES,
+      DISPLAY_LIMIT,
     );
   });
 
@@ -406,7 +409,8 @@ fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjecti
                     continue;
                 }
             }
-            self.builder
+            let input_record_index = self
+                .builder
                 .as_mut()
                 .expect("active builder checked above")
                 .push_analysis_record(

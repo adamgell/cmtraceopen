@@ -1833,6 +1833,8 @@ function isDiagnosisEvidence(value: unknown): value is DiagnosisEvidence {
         !isDiagnosisIdentityString(evidence.source) ||
         !isDiagnosisIdentityString(evidence.provider) ||
         !isDiagnosisInteger(evidence.eventId) ||
+        (evidence.inputRecordIndex !== null &&
+          (!isDiagnosisInteger(evidence.inputRecordIndex) || evidence.inputRecordIndex > 0xffff_ffff)) ||
         !isDiagnosisU64Number(evidence.recordId)
       ) {
         return false;
@@ -2714,11 +2716,15 @@ export async function queryEventLogAnalysisEdges(
   offset: number,
   limit: number,
 ): Promise<EventLogAnalysisEdgePage> {
-  return invokeCommand("evtx_query_analysis_edges", {
+  const page = await invokeCommand("evtx_query_analysis_edges", {
     sessionId,
     offset,
     limit,
   });
+  if (page.offset !== Math.min(offset, page.totalEdges)) {
+    throw new Error("Invalid event-log analysis response: edgePage.offset");
+  }
+  return page;
 }
 
 export { EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT };

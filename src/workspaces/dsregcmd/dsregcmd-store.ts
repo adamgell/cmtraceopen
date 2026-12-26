@@ -84,6 +84,12 @@ interface DsregcmdState {
   selectEventLogEntry: (id: number | null) => void;
 }
 
+const initialEventLogView = {
+  eventLogFilterChannel: "All",
+  eventLogFilterSeverity: "All",
+  selectedEventLogEntryId: null,
+} as const;
+
 export const useDsregcmdStore = create<DsregcmdState>((set) => ({
   result: null,
   rawInput: "",
@@ -96,9 +102,7 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
   activeSection: "overview" as DsregcmdSectionId,
   pendingScrollSection: null as DsregcmdSectionId | null,
   showNotReported: false,
-  eventLogFilterChannel: "All" as EventLogChannel | "All",
-  eventLogFilterSeverity: "All" as EventLogSeverity | "All",
-  selectedEventLogEntryId: null,
+  ...initialEventLogView,
 
   beginAnalysis: (source, detail = null) =>
     set({
@@ -150,6 +154,7 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
       },
       isAnalyzing: false,
       resultRevision: state.resultRevision + 1,
+      ...initialEventLogView,
     })),
 
   failAnalysis: (error) =>
@@ -187,7 +192,7 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
       activeSection: "overview",
       pendingScrollSection: null,
       showNotReported: false,
-      selectedEventLogEntryId: null,
+      ...initialEventLogView,
     }),
 
   setActiveTab: (tab) => set({ activeTab: tab }),

@@ -130,6 +130,13 @@ export function EvtxCoverageBanner(props: EvtxCoverageBannerProps) {
 
 type DeniedSource = Pick<EvtxCoverageGap, "source" | "remoteMachine"> & { manifest: boolean };
 
+// A partial read or a superseded refusal can still carry accessDenied without unread status.
+function hasUnreadChannel(gap: EvtxCoverageGap): gap is EvtxCoverageGap & { unreadChannel: string } {
+  const { source, remoteMachine, unreadChannel } = gap;
+  return unreadChannel !== undefined &&
+    source === (remoteMachine ? `${remoteMachine}/${unreadChannel}` : unreadChannel);
+}
+
 /**
  * The sources whose coverage gap is `accessDenied`, in first-reported order, each once, with the
  * shared keys of every such gap behind it.
@@ -150,7 +157,8 @@ export function accessDeniedSources(
     sources.set(id, entry);
   };
   for (const gap of coverageDetails) {
-    if (gap.kind === "accessDenied") {
+    if (gap.kind === "accessDenied" &&
+        (hasUnreadChannel(gap) || gap.source === gap.remoteMachine || isAbsolutePath(gap.source))) {
       note(gap.source, coverageDisclosureKey(gap), false, gap.remoteMachine);
     }
   }
@@ -169,7 +177,7 @@ export function accessDeniedSources(
   }));
 }
 
-/** How a note names its source. Display only: the `accessDenied` kind alone decides a note. */
+/** How an unread source is named after the current live read has been checked. */
 export type CoverageNoteSubject =
   | { kind: "channel"; source: string; channel: string }
   | { kind: "file"; source: string; fileName: string }
@@ -411,10 +419,8 @@ function CoverageNotes({ visible }: { visible: boolean }) {
     }
     // A retained tail delivery belongs to the machine that sent it, even after picker changes.
     for (const gap of tailGaps) {
-      if (gap.kind !== "accessDenied") continue;
-      const { source, remoteMachine: machine } = gap;
-      const channel = gap.unreadChannel ?? (machine && source.startsWith(`${machine}/`)
-        ? source.slice(machine.length + 1) : source);
+      if (gap.kind !== "accessDenied" || !hasUnreadChannel(gap)) continue;
+      const { source, remoteMachine: machine, unreadChannel: channel } = gap;
       add(
         machine ? { kind: "remote", source, machine, channel } : { kind: "channel", source, channel },
         [coverageDisclosureKey(gap)],

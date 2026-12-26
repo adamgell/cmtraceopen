@@ -136,6 +136,46 @@ it("keeps the workspace cleared after an old text analysis completes", async () 
   expect(useDsregcmdStore.getState().result).toBeNull();
 });
 
+it.each(["clear", "replacement capture"])("retires event filters and disclosure on %s", async (action) => {
+  await analyzeDsregcmdSource({ kind: "capture" });
+  const store = useDsregcmdStore.getState();
+  store.setActiveTab("event-logs");
+  store.setEventLogFilterChannel("AadOperational");
+  store.setEventLogFilterSeverity("Error");
+  store.selectEventLogEntry(0);
+  store.navigateToSection("overview");
+  store.setActiveTab("event-logs");
+  expect(useDsregcmdStore.getState()).toMatchObject({
+    eventLogFilterChannel: "AadOperational",
+    eventLogFilterSeverity: "Error",
+    selectedEventLogEntryId: 0,
+  });
+
+  if (action === "clear") {
+    store.clear();
+  } else {
+    const next = analysisResult();
+    const events = next.eventLogAnalysis;
+    if (!events) {
+      throw new Error("Expected the dsregcmd fixture to include event log analysis");
+    }
+    events.entries[0].severity = "Warning";
+    events.errorEntryCount = events.channelSummaries[0].errorCount = 0;
+    events.warningEntryCount = events.channelSummaries[0].warningCount = 1;
+    commands.analyzeDsregcmd.mockResolvedValueOnce(next);
+    vi.setSystemTime(new Date(CAPTURE_TIME.getTime() + 60_000));
+    expect(await refreshCurrentDsregcmdSource()).toBe(true);
+    expect(useDsregcmdStore.getState().result?.eventLogAnalysis?.entries[0]).toMatchObject({
+      id: 0, severity: "Warning",
+    });
+  }
+  expect(useDsregcmdStore.getState()).toMatchObject({
+    eventLogFilterChannel: "All",
+    eventLogFilterSeverity: "All",
+    selectedEventLogEntryId: null,
+  });
+});
+
 describe("dsregcmd source capturedAt (DD13)", () => {
   it("records the client clock when a live capture completes", async () => {
     await analyzeDsregcmdSource({ kind: "capture" });

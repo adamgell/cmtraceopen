@@ -247,6 +247,8 @@ export interface EvtxRecordScopeCounts {
   noUsableIdentity: number;
   /** References with loaded matches and either conflicting origins or multiple candidates. */
   ambiguous: number;
+  /** Compacted citations withheld because the diagnosis does not establish a unique match. */
+  unattributed?: number;
   /** The source may have cited more events than it sent (the engine bounds a finding's evidence). */
   bounded: boolean;
   /**
@@ -477,6 +479,14 @@ function queryParts(query: string, separator: RegExp, caseSensitive: boolean): s
     .split(separator)
     .map((part) => normalizeText(part.trim(), caseSensitive))
     .filter(Boolean);
+}
+
+export function quickFilterHasTextTerms(quick: EvtxQuickFilter): boolean {
+  if (quick.mode === "eventIds") return false;
+  if (quick.mode === "multipleStrings" || quick.mode === "allStrings") {
+    return queryParts(quick.query, EVTX_STRING_QUERY_SEPARATOR, quick.caseSensitive).length > 0;
+  }
+  return quick.query.trim() !== "";
 }
 
 function searchableValues(

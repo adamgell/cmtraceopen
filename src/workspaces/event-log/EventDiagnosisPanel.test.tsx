@@ -99,6 +99,7 @@ const finding = {
         provider: "Provider",
         eventId: 75,
         recordId: 12,
+        inputRecordIndex: 0,
       },
     },
   ],
@@ -131,6 +132,7 @@ const summary: DiagnosisSummary = {
         provider: "Summary",
         eventId: 99,
         recordId: 99,
+        inputRecordIndex: null,
       },
     },
   ],
@@ -158,6 +160,7 @@ const summary: DiagnosisSummary = {
             provider: "Provider",
             eventId: 75,
             recordId: 12,
+            inputRecordIndex: 0,
           },
         },
       ],
@@ -193,6 +196,7 @@ const summary: DiagnosisSummary = {
             provider: "Other",
             eventId: 1,
             recordId: 22,
+            inputRecordIndex: null,
           },
         },
       ],
@@ -373,6 +377,7 @@ describe("EventDiagnosisPanel", () => {
           provider: "Provider",
           eventId: 76,
           recordId: 88456 + index,
+          inputRecordIndex: null,
           channel: "DeviceManagement/Admin",
         },
       }));
@@ -535,6 +540,7 @@ describe("EventDiagnosisPanel", () => {
     // The backend's shape for an unelevated live Security read once #931 files it as accessDenied.
     const deniedSecurity = {
       source: "Security",
+      unreadChannel: "Security",
       kind: "accessDenied" as const,
       reason: "the Event Log service refused the channel query (Windows error 5: Access is denied)",
     };
@@ -1148,6 +1154,7 @@ describe("EventDiagnosisPanel", () => {
         provider: "Provider",
         eventId: 76,
         recordId: 0,
+        inputRecordIndex: null,
         channel: "DeviceManagement/Admin",
         machine: "PC-1",
         ...overrides,
@@ -1437,7 +1444,7 @@ describe("OUTCOME_LABELS", () => {
 describe("Filter to {n} events", () => {
   const eventRef = (recordId: number, overrides: Record<string, unknown> = {}) => ({
     kind: "event" as const,
-    value: { source: "sample.evtx", provider: "Example Provider", eventId: 100, recordId, ...overrides },
+    value: { source: "sample.evtx", provider: "Example Provider", eventId: 100, recordId, inputRecordIndex: recordId - 1, ...overrides },
   });
   const citing = (id: string, ...evidence: DiagnosisFinding["evidence"]): DiagnosisFinding => ({
     ...finding,
@@ -1451,7 +1458,7 @@ describe("Filter to {n} events", () => {
     coverageGaps: [],
     overview: { ...summary.overview, findingCount: findings.length, actionableFindingCount: findings.length },
   });
-  // Records 1..5 are event 100 from sample.evtx; their EventRecordID is 100 + id.
+  // The submitted rows have EventRecordIDs 1 through 5 in that order.
   const loaded = [1, 2, 3, 4, 5].map((n) => ({ ...record(n, 100, "Error"), eventRecordId: n }));
 
   it("offers the link on a finding whose event evidence names loaded events, with their count", () => {
@@ -1516,22 +1523,24 @@ describe("Filter to {n} events", () => {
     expect(screen.getByRole("article", { name: "Finding text" })).not.toHaveTextContent(/bounded|cited/);
   });
 
-  it("offers no link when nothing the finding cites is loaded, and says why", () => {
+  it("withholds uncertain citations without claiming the cited events are missing", () => {
     const onFilter = vi.fn();
     render(
       <EventDiagnosisPanel
-        summary={summaryOf(citing("a", eventRef(999), eventRef(0, { fallbackIdentity: "abcdef0123456789" })))}
+        summary={summaryOf(citing("a", eventRef(1, { inputRecordIndex: null }), eventRef(999)))}
         records={loaded}
         onFilterToFinding={onFilter}
       />,
     );
     const card = screen.getByRole("article", { name: "Finding a" });
     expect(within(card).queryByRole("button", { name: /Filter to/ })).toBeNull();
-    expect(card).toHaveTextContent("1 cited event is not loaded.");
-    expect(card).toHaveTextContent("1 cited event cannot be matched to a loaded event: no usable record identity.");
+    expect(card).toHaveTextContent("2 cited references could not be attributed to a single event.");
+    expect(card).not.toHaveTextContent(/not loaded|every match is included/i);
+    expect(onFilter).not.toHaveBeenCalled();
   });
 
-  it("names each class that fell short on its own line beside the link", () => {
+  it("filters only the cited twin and discloses uncertain and omitted references separately", () => {
+    const onFilter = vi.fn();
     const twins = [
       { ...record(6, 100, "Error"), eventRecordId: 6, sourceLabel: "a.evtx" },
       { ...record(7, 100, "Error"), eventRecordId: 6, sourceLabel: "b.evtx" },
@@ -1543,23 +1552,22 @@ describe("Filter to {n} events", () => {
             ...citing(
               "a",
               eventRef(1),
-              eventRef(999),
-              eventRef(6, { source: undefined }),
-              eventRef(0, { fallbackIdentity: "abcdef0123456789" }),
+              eventRef(6, { inputRecordIndex: 6, source: "b.evtx" }),
+              eventRef(6, { inputRecordIndex: null, source: "a.evtx" }),
             ),
             evidenceOmitted: 1,
           },
         )}
         records={[...loaded, ...twins]}
-        onFilterToFinding={vi.fn()}
+        onFilterToFinding={onFilter}
       />,
     );
     const card = screen.getByRole("article", { name: "Finding a" });
-    expect(within(card).getByRole("button", { name: /Filter to 3 events/ })).toBeInTheDocument();
+    fireEvent.click(within(card).getByRole("button", { name: /Filter to 2 events/ }));
+    expect(onFilter.mock.calls[0][1].references).toEqual([[loaded[0]], [twins[1]]]);
+    expect(card).not.toHaveTextContent(/not loaded|every match is included/i);
     for (const line of [
-      "1 cited event is not loaded.",
-      "1 cited event cannot be matched to a loaded event: no usable record identity.",
-      "1 cited reference matches more than one loaded event. Every match is included.",
+      "1 cited reference could not be attributed to a single event.",
       "The diagnosis response is bounded, so this finding may cite more events than were sent.",
     ]) {
       expect(card).toHaveTextContent(line);

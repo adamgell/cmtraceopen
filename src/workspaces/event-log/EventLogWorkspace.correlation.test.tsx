@@ -8,8 +8,12 @@ import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => undefined),
+  listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return Promise.resolve(() => undefined);
+  }),
 }));
 
 const mocks = vi.hoisted(() => ({
@@ -27,6 +31,12 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../../lib/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: mocks.closeAnalysis,
+  startEventLogTail: async ({ requestId, channel }: { requestId: string; channel: string }) => ({
+    requestId, channel, mode: "subscription", active: true, nextSequence: 0, coverageGaps: [],
+  }),
+  stopEventLogTail: async (requestId: string, channel: string) => ({
+    requestId, channel, mode: "subscription", active: false, nextSequence: 1, coverageGaps: [],
+  }),
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
   queryEventLogAnalysisTimelineOrigins: mocks.queryOrigins,
   queryEventLogAnalysisGapSources: mocks.queryGapSources,
@@ -49,6 +59,11 @@ vi.mock("./EvtxInsightsRail", () => ({
   },
 }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
+vi.mock("./EvtxGroupedView", () => ({
+  EvtxGroupedView: ({ linkedRecordIds }: { linkedRecordIds?: ReadonlySet<number> }) => (
+    <span data-testid="grouped-link-ids">{linkedRecordIds && [...linkedRecordIds].sort().join(",")}</span>
+  ),
+}));
 // Counts how often the lazy view's module is evaluated: once it is first needed, not before.
 vi.mock("./EvtxCorrelationView", async (importOriginal) => {
   mocks.viewLoaded();
@@ -368,6 +383,83 @@ describe("the scope of a session published after a hidden event arrived during i
     const rows = within(histogram).getAllByRole("row").slice(1);
     const total = rows.reduce((sum, row) => sum + Number(requireFixture(within(row).getAllByRole("cell").pop()).textContent), 0);
     expect(total).toBe(3);
+  });
+
+  it.each([false, true])("keeps grouped links after a hidden earlier insertion (paging=%s)", async (paging) => {
+    useEvtxStore.setState({
+      sourceMode: "live", records: [{ ...recordFor(1), id: 0 }, { ...recordFor(2), id: 1 }],
+      channels: [{ name: "System", eventCount: 2, sourceType: "live" }],
+    });
+    const fixture = analysisResult("grouped-session");
+    fixture.initialPage.items = [eventItem(1, T0 + 1_000, "error", "first failed"), eventItem(2, T0 + 2_000, "info", "second ok")];
+    const page = fixture.initialPage;
+    const pending = deferred<typeof page>();
+    const second = { ...page, items: page.items.slice(1), offset: 1 };
+    if (paging) {
+      page.items = page.items.slice(0, 1);
+      page.nextOffset = 1;
+      mocks.queryTimeline.mockReturnValueOnce(pending.promise);
+    }
+    mocks.buildAnalysis.mockResolvedValueOnce(fixture);
+    useEvtxLayoutStore.setState({ activeView: "grouped" });
+    useEvtxStore.getState().setTimeRange({ startMs: T0 + 500, endMs: T0 + 3_000 });
+    const watch = requireFixture((await useEvtxStore.getState().startLiveTail())[0]);
+    const emit = requireFixture(listeners.get("evtx-tail-batch"));
+    const view = render(<EventLogWorkspace />);
+    try {
+      const current = () => screen.getByTestId("grouped-link-ids").textContent;
+      if (paging) await waitFor(() => expect(mocks.queryTimeline).toHaveBeenCalledOnce());
+      else await waitFor(() => expect(current()).toBe("0,1"));
+      const { status } = lastHookCall();
+      act(() => emit({ payload: {
+        requestId: watch.requestId, channel: "System", mode: "subscription", sequence: 0,
+        records: [{ ...recordFor(3), timestampEpoch: T0 }], coverageGaps: [],
+      } }));
+      expect(useEvtxStore.getState().records.map((row) => row.eventRecordId)).toEqual([3, 1, 2]);
+      expect(lastHookCall().status).toBe(status);
+      if (paging) await act(async () => pending.resolve(second));
+      expect(current()).toBe("1,2");
+    } finally {
+      view.unmount();
+      await useEvtxStore.getState().stopLiveTail();
+    }
+  });
+
+  it("keeps the published session for a live batch at the exclusive brush end", async () => {
+    const visible = [{ ...recordFor(1), id: 0 }, { ...recordFor(2), id: 1 }];
+    useEvtxStore.setState({
+      sourceMode: "live", records: visible,
+      channels: [{ name: "System", eventCount: 2, sourceType: "live" }],
+    });
+    useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 3_000 });
+    const watch = requireFixture((await useEvtxStore.getState().startLiveTail())[0]);
+    const emit = requireFixture(listeners.get("evtx-tail-batch"));
+    const view = render(<EventLogWorkspace />);
+    try {
+      await waitFor(() => expect(lastHookCall().status).not.toBeNull());
+      const { status, initialPage } = lastHookCall();
+      expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 2 });
+      act(() => emit({ payload: {
+        requestId: watch.requestId, channel: "System", mode: "subscription", sequence: 0,
+        records: [recordFor(3)], coverageGaps: [],
+      } }));
+      const state = useEvtxStore.getState();
+      expect(state.records.map((row) => row.eventRecordId)).toEqual([1, 2, 3]);
+      expect(state.records[0]).toBe(visible[0]);
+      expect(state.records[1]).toBe(visible[1]);
+      expect(state.tailCoverageGaps).toEqual([]);
+      expect.soft(mocks.closeAnalysis).not.toHaveBeenCalled();
+      expect.soft(lastHookCall().status).toBe(status);
+      expect.soft(lastHookCall().initialPage).toBe(initialPage);
+      expect.soft(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 3 });
+      expect(lastRailScope()).toBe(lastHookCall().scope);
+      act(() => useEvtxStore.getState().setTimeRange(null));
+      await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+      expect(requireFixture(mocks.buildAnalysis.mock.calls[1])[0].records).toHaveLength(3);
+    } finally {
+      view.unmount();
+      await useEvtxStore.getState().stopLiveTail();
+    }
   });
 
   it("updates correlation scope without rebuilding when a hidden live event arrives", async () => {

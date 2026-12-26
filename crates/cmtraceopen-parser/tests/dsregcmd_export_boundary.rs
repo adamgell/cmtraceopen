@@ -826,6 +826,16 @@ fn published_tasks_cannot_turn_a_failed_query_into_a_verdict() {
         (json!([[], true]), false, None),
         (json!([[GUID]]), true, None),
         (observed_empty, false, Some(false)),
+        (
+            json!({"enterpriseMgmtGuids": [], "querySucceeded": true, "error": "Access denied"}),
+            false,
+            None,
+        ),
+        (
+            json!({"enterpriseMgmtGuids": [GUID], "query_succeeded": false}),
+            true,
+            None,
+        ),
         (json!({"enterpriseMgmtGuids": []}), false, None),
         (
             json!({"querySucceeded": null, "enterpriseMgmtGuids": [GUID]}),
@@ -881,6 +891,18 @@ fn published_tasks_cannot_turn_a_failed_query_into_a_verdict() {
             "{input}"
         );
     }
+}
+
+#[test]
+fn published_tasks_reject_unrecognized_fields_without_echoing_private_names() {
+    use cmtraceopen_parser::dsregcmd::DsregcmdScheduledTaskEvidence;
+
+    let artifact =
+        serde_json::json!({"enterpriseMgmtGuids": [], "querySucceeded": true, (UPN): false});
+    let message = serde_json::from_str::<DsregcmdScheduledTaskEvidence>(&artifact.to_string())
+        .expect_err("unsupported task artifacts cannot prove success")
+        .to_string();
+    assert!(!message.contains(UPN));
 }
 
 #[test]
