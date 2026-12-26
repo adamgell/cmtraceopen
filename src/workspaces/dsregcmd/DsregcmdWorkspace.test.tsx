@@ -6,6 +6,9 @@ import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
 import { useDsregcmdStore } from "./dsregcmd-store";
 import { useDsregcmdDerived } from "./use-dsregcmd-derived";
+import { tokens } from "@fluentui/react-components";
+import { getThemeById } from "../../lib/themes";
+import { buildDiagnostic } from "./dsregcmd-test-builders";
 import { analysisResult, sourceContext } from "./dsregcmd-test-fixtures";
 import { useUiStore } from "../../stores/ui-store";
 
@@ -188,18 +191,19 @@ describe("DsregcmdWorkspace fixtures", () => {
     },
   );
 
-  it("DSREG-004 shows fact groups including NGC / WHfB, timeline, and flows", () => {
+  it("DSREG-004 keeps all fact groups in reference order alongside timeline and flows", () => {
     seedReady();
-    render(<DsregcmdWorkspace />);
-
-    const factsHeading = screen.getByText("Facts by Group");
-    expect(factsHeading).toBeInTheDocument();
-    const facts = within(factsHeading.closest("section")!);
-    expect(
-      facts.getByRole("button", { name: "Show not reported fields" }),
-    ).toBeInTheDocument();
-    expect.soft(facts.queryByText("NGC / WHfB")).toBeInTheDocument();
-    expect.soft(facts.queryByText("Join posture")).toBeInTheDocument();
+    const { container } = render(<DsregcmdWorkspace />);
+    const facts = within(container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]')!);
+    expect(facts.getByRole("heading", { level: 2, name: "Facts" })).toBeVisible();
+    expect(facts.getByText("raw dsregcmd values, grouped · reference only")).toBeVisible();
+    expect(facts.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
+      "Join posture", "PRT & session", "Device authentication", "Management", "NGC / WHfB",
+      "Capture", "Diagnostics and Errors", "Pre-Join and Registration", "Windows Hello and NGC",
+      "Service Endpoints", "Operating System", "Proxy Configuration", "Enrollment Status",
+      "Enterprise Management Tasks", "Endpoint Connectivity", "SCP Configuration", "Source Details",
+    ]);
+    expect(facts.getByRole("button", { name: "Show not reported fields" })).toBeVisible();
     expect(facts.getByText("Operating System")).toBeInTheDocument();
     expect(facts.getByText("Proxy Configuration")).toBeInTheDocument();
     expect(facts.getByText("Enrollment Status")).toBeInTheDocument();
@@ -208,6 +212,42 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.getByText("Timeline")).toBeInTheDocument();
     expect(screen.getByText("Flows")).toBeInTheDocument();
   });
+
+  it.each(["high-contrast", "solarized-dark"] as const)(
+    "highlights only cited missing identifiers in Facts under %s",
+    (themeId) => {
+      const previousTheme = useUiStore.getState().themeId;
+      useUiStore.setState({ themeId });
+      try {
+        const result = analysisResult(false);
+        result.facts.tenantDetails.tenantId = null;
+        result.facts.deviceDetails.deviceId = null;
+        result.diagnostics.push(
+          buildDiagnostic({ id: "missing-tenant", severity: "Error", evidence: ["TenantId: (missing)"] }),
+          buildDiagnostic({ id: "missing-deviceid", severity: "Error", evidence: ["DeviceId: (missing)"] }),
+        );
+        useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext("file"));
+        const { container } = render(<DsregcmdWorkspace />);
+        const facts = within(container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]')!);
+        expect(facts.queryByText("Tenant Id")).not.toBeInTheDocument();
+        expect(facts.queryByText("Device Id")).not.toBeInTheDocument();
+        fireEvent.click(facts.getByRole("button", { name: "Show not reported fields" }));
+        const missing = (label: string) =>
+          within(facts.getByText(label).parentElement!).getByText("Not reported");
+        const warning = getThemeById(themeId).severityPalette.warning;
+        for (const label of ["Tenant Id", "Device Id"]) {
+          const value = missing(label);
+          expect(value).toBeVisible();
+          expect(value).toHaveAccessibleDescription("Cited as evidence (Error)");
+          expect(value).toHaveStyle({ color: warning.text, backgroundColor: warning.background });
+        }
+        expect(missing("Thumbprint")).not.toHaveAccessibleDescription();
+        expect(missing("Thumbprint").style.color).toBe(tokens.colorNeutralForeground3);
+      } finally {
+        act(() => useUiStore.setState({ themeId: previousTheme }));
+      }
+    },
+  );
 
   it("filters missing OS facts across source changes while keeping reported zero and false visible", () => {
     const missing = analysisResult();
