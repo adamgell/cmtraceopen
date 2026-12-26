@@ -34,6 +34,7 @@
  */
 import {
   EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+  InvalidCommandResponseError,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
   type EventLogAnalysisSessionStatus,
@@ -121,8 +122,6 @@ export function visibleCorrelationWindow(
 
 export interface CorrelationWindowWidening {
   narrowHalfWidthsMs: readonly number[];
-  /** A full display of rows worth seeking beyond the last continuation. */
-  targetRows?: number;
   hasEnough: (window: LoadedCorrelationWindow) => boolean;
 }
 
@@ -186,7 +185,7 @@ export async function loadCorrelationWindow(
 async function readCorrelationWindow(
   input: LoadCorrelationWindowInput,
   probes?: { totalItems?: number },
-): Promise<LoadedCorrelationWindow> {
+): Promise<LoadedCorrelationWindow & { requestFailed?: true }> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
   const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...input.deps };
   const limit = input.limit ?? CORRELATION_WINDOW_LIMIT;
@@ -240,7 +239,8 @@ async function readCorrelationWindow(
     );
   } catch (error) {
     if (error instanceof CorrelationLoadCancelled) throw error;
-    return dropped(messageOf(error), calls);
+    const failure = dropped(messageOf(error), calls);
+    return error instanceof InvalidCommandResponseError ? failure : { ...failure, requestFailed: true };
   }
   const mismatch =
     sessionProblem(first, status) ??
@@ -302,14 +302,14 @@ async function readCorrelationWindow(
       return result("budget", null);
     }
     if (calls >= maxCalls) return result("callLimit", null);
-    // Prefer a contiguous final page when its full requested size would leave less than a
-    // display unread. It can finish a boundary tie and prove proximity without finishing the window.
+    // Narrow only when even a full final page would contain exclusively pre-center entries.
+    // Otherwise continue by offset to preserve boundary ties and potentially prove proximity.
     const last = items[items.length - 1];
     const lastReply = calls + 1 === maxCalls || byteBudget - retainedBytes < 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
     if (
       input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0] &&
       lastReply && last && last.timestampMs < centerMs &&
-      input.widening.targetRows !== undefined && remaining - limit >= input.widening.targetRows
+      first.windowItemsBeforeCenter - items.length >= limit
     ) {
       const narrower = await readCorrelationWindow({
         ...input,
@@ -317,7 +317,11 @@ async function readCorrelationWindow(
         maxCalls: maxCalls - calls,
         byteBudget: byteBudget - retainedBytes,
       }, probes);
-      return { ...narrower, calls: calls + narrower.calls, retainedBytes: retainedBytes + narrower.retainedBytes };
+      calls += narrower.calls;
+      retainedBytes += narrower.retainedBytes;
+      // A failed request leaves the validated prefix usable. Invalid replies still discard it.
+      if (narrower.requestFailed) return result("error", narrower.error);
+      return { ...narrower, calls, retainedBytes };
     }
     const at = offset;
     const clip = Math.min(limit, remaining);

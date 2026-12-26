@@ -102,6 +102,9 @@ class FakeEngine {
       nextOffset: taken < inWindow ? end : null,
       totalItems: this.items.length,
       windowItems: inWindow,
+      windowItemsBeforeCenter: this.items
+        .slice(begin, afterLast)
+        .filter((item) => item.timestampMs - startMs < endMs - item.timestampMs).length,
       omittedItems: inWindow - taken,
       items: this.items.slice(begin, end),
       serializedBytes: this.bytesPerReply,

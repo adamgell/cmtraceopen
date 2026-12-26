@@ -58,6 +58,7 @@ function reply(items: TimelineItem[], startMs: number, endMs: number): EventLogA
     nextOffset: null,
     totalItems: items.length,
     windowItems: inside.length,
+    windowItemsBeforeCenter: inside.filter((item) => item.timestampMs - startMs < endMs - item.timestampMs).length,
     omittedItems: 0,
     items: inside,
     serializedBytes: 1_000,

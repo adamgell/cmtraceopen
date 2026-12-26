@@ -131,6 +131,7 @@ export function windowReplyFor(
     nextOffset: null,
     totalItems: items.length,
     windowItems: items.length,
+    windowItemsBeforeCenter: items.filter((item) => item.timestampMs - startMs < endMs - item.timestampMs).length,
     omittedItems: 0,
     items,
     serializedBytes: 1_000,

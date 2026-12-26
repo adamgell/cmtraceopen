@@ -187,6 +187,7 @@ beforeEach(() => {
       nextOffset: null,
       totalItems: 2,
       windowItems: items.length,
+      windowItemsBeforeCenter: items.filter((item) => item.timestampMs - startMs < endMs - item.timestampMs).length,
       omittedItems: 0,
       items,
       serializedBytes: 1_024,

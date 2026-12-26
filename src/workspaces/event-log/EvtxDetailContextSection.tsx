@@ -22,7 +22,6 @@ import { visibleCorrelationWindow, type CorrelationWindowDeps } from "./evtx-cor
 import {
   DETAIL_CONTEXT_HALF_WIDTH_MS,
   DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS,
-  DETAIL_CONTEXT_ROW_CAP,
   detailContextHasEnough,
 } from "./evtx-detail-context-model";
 import { EvtxDetailContext } from "./EvtxDetailContext";
@@ -62,7 +61,6 @@ export default function EvtxDetailContextSection({
     halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
     widening: {
       narrowHalfWidthsMs: DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS,
-      targetRows: DETAIL_CONTEXT_ROW_CAP,
       selection: record,
       hasEnough: (result) => detailContextHasEnough(record, result),
     },
