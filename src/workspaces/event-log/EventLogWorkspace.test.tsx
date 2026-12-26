@@ -256,6 +256,35 @@ describe("event-viewer shared font metrics", () => {
     cleanup();
   });
 
+  it("shows provenance when the archive contains only inventory", () => {
+    useEvtxStore.setState({
+      sourceMode: "files",
+      sourcePaths: ["bundle.zip"],
+      archiveMembers: [
+        { path: "bundle.zip::inventory", kind: "directory", outcome: "inventoryOnly" },
+      ],
+    });
+
+    render(<EventLogWorkspace />);
+
+    const heading = "Archive member provenance (1)";
+    const member = "bundle.zip::inventory: directory inventory only";
+    expect(screen.getByText(heading)).toBeVisible();
+    expect(screen.getByText(member)).toBeInTheDocument();
+    expect(document.querySelector("[data-coverage-banner]")).toBeNull();
+
+    act(() => useEvtxLayoutStore.getState().setPanel("insights", false));
+    try {
+      const banner = screen.getByText("1 archive member in this view").closest<HTMLElement>("[data-coverage-banner]");
+      expect(banner).toBeVisible();
+      expect(within(banner!).getByText(heading)).toBeVisible();
+      expect(within(banner!).getByText(member)).toBeInTheDocument();
+    } finally {
+      act(() => useEvtxLayoutStore.getState().setPanel("insights", true));
+    }
+    expect(document.querySelector("[data-coverage-banner]")).toBeNull();
+  });
+
   it("keeps table swatches in channel pane order through filtering and excludes archived text", () => {
     seedEventLog();
     const service = "Fabrikam/Operational";

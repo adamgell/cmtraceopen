@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { tokens } from "@fluentui/react-components";
+import { tokens, useMergedRefs } from "@fluentui/react-components";
 import {
   LOG_UI_FONT_FAMILY,
   getLogListMetrics,
@@ -42,9 +42,11 @@ function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
 }
 export function EvtxTimeline({
   nowEpoch,
+  bodyRef,
   selectionRecords,
 }: {
   nowEpoch?: number;
+  bodyRef?: React.Ref<HTMLDivElement>;
   selectionRecords?: readonly EvtxRecord[];
 } = {}) {
   const [liveNowEpoch, setLiveNowEpoch] = useState(() => Date.now());
@@ -130,6 +132,7 @@ export function EvtxTimeline({
 
   const hasMatches = sortedRecords.length > 0;
   const parentRef = useRef<HTMLDivElement>(null);
+  const scrollerRef = useMergedRefs(parentRef, bodyRef);
   const headerRef = useRef<HTMLDivElement>(null);
   const rowElementsRef = useRef(new Set<HTMLElement>());
   const previousUiRowKeysRef = useRef<readonly string[]>([]);
@@ -389,7 +392,7 @@ export function EvtxTimeline({
 
   const scroller = (
     <div
-      ref={parentRef}
+      ref={scrollerRef}
       role="rowgroup"
       tabIndex={hasMatches ? undefined : 0}
       // Classic scrollbars can give a clipped header a smaller scroll range than the body.

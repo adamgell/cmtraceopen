@@ -25,17 +25,22 @@
  *   none is guessed. Identical duplicates, such as the same archive loaded twice, are therefore
  *   reported as ambiguous.
  * - An origin with no usable identity matches nothing.
- * - A text-log origin is not a grid record and is never counted, as finding evidence is.
+ * - A text-log ORIGIN is not resolved by the event join (`resolveOriginRecords` answers "notEvent")
+ *   and so is not counted by it, as finding evidence is not. An archive text row IS a loaded grid
+ *   record (`originKind` "log") and the engine gives it a log origin; `logOriginNamesRecord` is the
+ *   strict matcher for that pair.
  * - Nothing here holds a record id: `EvtxRecord.id` is renumbered on every merge, so a result is
  *   held by record OBJECT and resolved at use time.
  */
 import { boundUtf8WithDigest, trimUnicodeWhitespace } from "../../lib/bounded-utf8";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { analysisRecordInput, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { bundleOfSource } from "./evtx-collector-bundle";
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
 import {
   ENGINE_TIMELINE_IDENTITY_TEXT_BYTES,
   engineRecordIdentity,
+  engineTimelineRecordIdentity,
   recordsForOriginIdentity,
   timelineTextMatches,
   type EvidenceIndex,
@@ -188,8 +193,55 @@ function fieldsAgree(origin: EventOrigin, record: EvtxRecord): boolean {
   return provenanceAgrees(origin.machine, record.computer);
 }
 
+/** The largest line number a log origin carries (`u32::MAX`): a larger record id is clamped to it. */
+const LOG_LINE_MAX = 4_294_967_295;
+
+/** Native log identities preserve case except for the machine digest. */
+function compactLogIdentity(value: string | null, foldAscii = false): string | null {
+  return value === null ? null : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
+}
+
+/** Match the fields produced by origin_of followed by compact_timeline_origin. */
+export function logOriginNamesRecord(origin: TimelineOrigin, record: EvtxRecord): boolean {
+  if (origin.kind !== "log" || record.originKind !== "log") return false;
+  const id = record.eventRecordId;
+  if (!Number.isSafeInteger(id) || id < 0) return false;
+  if (origin.recordId !== id) return false;
+  if (origin.line !== Math.min(id, LOG_LINE_MAX)) return false;
+  const file = boundUtf8WithDigest(record.sourceLabel, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+  if (origin.file !== file || origin.source !== file) return false;
+
+  const bundle = bundleOfSource(record.sourceLabel);
+  // Projection can truncate the bundle path or bound a field before normalization.
+  const checkProjection =
+    (file !== record.sourceLabel && bundleOfSource(file) !== bundle) ||
+    compactLogIdentity(record.provider, true) !== record.provider ||
+    compactLogIdentity(record.computer, true) !== record.computer;
+  const received = checkProjection ? analysisRecordInput(record).input.record : record;
+  if (origin.machine !== compactLogIdentity(normalizedProvenance(received.computer), true)) return false;
+  if (origin.component !== compactLogIdentity(normalizedProvenance(received.provider))) return false;
+  const receivedBundle = received.sourceLabel === record.sourceLabel ? bundle : bundleOfSource(received.sourceLabel);
+  return origin.bundle === compactLogIdentity(receivedBundle);
+}
+
+/**
+ * Whether the event join can never name `record`, whatever the timeline holds: an EVENT record whose
+ * timeline origin carries no usable record identity. The engine still places such a record and gives
+ * it an origin, but the join matches events by the identity the origin carries and an origin with
+ * none matches nothing (`resolveOriginRecords`: "noUsableIdentity"). The origin's identity is what
+ * `engineTimelineRecordIdentity` predicts, which is the join's own mirror of the engine's refusal of
+ * a malformed identity, so there is one definition. A log-kind record is matched by
+ * `logOriginNamesRecord`, not by identity.
+ */
+export function isUnmatchableEvent(record: EvtxRecord): boolean {
+  return record.originKind !== "log" && engineTimelineRecordIdentity(record) === null;
+}
+
 export type OriginResolution =
-  /** A text-log origin. It is not a grid record. */
+  /**
+   * A log origin: the EVENT join does not resolve it. (An archive text row is a loaded grid record
+   * with a log origin; `logOriginNamesRecord` is the matcher for that pair.)
+   */
   | { kind: "notEvent" }
   /** The record carried no identity a record can be matched on. */
   | { kind: "noUsableIdentity" }
