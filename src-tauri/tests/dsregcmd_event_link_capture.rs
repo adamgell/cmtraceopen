@@ -94,6 +94,10 @@ fn capture_report(result: &DsregcmdAnalysisResult) -> Vec<String> {
 #[test]
 fn dsregcmd_event_link_capture() {
     let Some(status_path) = std::env::var_os("CMTRACE_DSREGCMD_FIXTURE") else {
+        eprintln!(
+            "SKIP: CMTRACE_DSREGCMD_FIXTURE is not set. No event links were measured, \
+             even if CMTRACE_EVTX_FIXTURE is set."
+        );
         return;
     };
     let evtx_path = std::env::var_os("CMTRACE_EVTX_FIXTURE")
