@@ -738,6 +738,26 @@ describe("collapse and close", () => {
 });
 
 describe("a click on a marker (A1 ruling 6)", () => {
+  it.each([true, false])("uses the window session ordinal for an archive opened twice (target still loaded: %s)", async (present) => {
+    const center = recordFor(1);
+    const target = { ...recordFor(9), sourceLabel: "same.zip::System.evtx" };
+    const twin = { ...target, id: 90 };
+    const text = { ...recordFor(7), originKind: "log" as const };
+    const anchor = eventItem(1, center.timestampEpoch);
+    const marker = eventItem(9, target.timestampEpoch);
+    Object.assign(anchor.origin, { inputOrdinal: 2 });
+    Object.assign(marker.origin, { source: target.sourceLabel, inputOrdinal: 1 });
+    seedRecords([center, twin, text, ...(present ? [target] : [])], center.id);
+    const { data, rerender } = renderDock({ items: [anchor, marker], data: { edges: [] } });
+    // The earlier full model names the other copy. Only the counts belong to the new window.
+    const counts = { ...data.counts!, inputRecords: [text, target, center] };
+    rerender({ data: { ...data, counts, builtFor: "earlier:1", inputRecords: [text, twin, center], updating: true } });
+    await ready();
+    fireEvent.click(markerFor(9));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(present ? target.id : center.id);
+    if (present) await waitFor(() => expect(markerFor(9)).toHaveAccessibleName(/the selected event$/));
+  });
+
   it("selects the record when exactly one loaded record matches, and the dock recenters on it", async () => {
     const { queryWindow } = renderDock();
     await ready();

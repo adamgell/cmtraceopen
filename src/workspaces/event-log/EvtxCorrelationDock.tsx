@@ -138,6 +138,7 @@ export default function EvtxCorrelationDock({
   // model is rebuilt only when one of those parts is.
   const countsModel = counts?.model;
   const countsBuiltFor = counts?.builtFor;
+  const countsInputRecords = counts?.inputRecords;
   const countsPartners = counts?.linkPartners;
   const countsGaps = counts?.gaps;
   const countsScope = counts?.scope;
@@ -158,6 +159,7 @@ export default function EvtxCorrelationDock({
         : {
             model: countsModel,
             builtFor: countsBuiltFor,
+            inputRecords: countsInputRecords,
             linkPartners: countsPartners,
             gaps: countsGaps,
             scope: countsScope,
@@ -165,7 +167,7 @@ export default function EvtxCorrelationDock({
             unplacedListComplete: countsUnplacedComplete,
             updating: countsUpdating,
           },
-    [countsModel, countsBuiltFor, countsPartners, countsGaps, countsScope, countsUnplaced, countsUnplacedComplete, countsUpdating],
+    [countsModel, countsBuiltFor, countsInputRecords, countsPartners, countsGaps, countsScope, countsUnplaced, countsUnplacedComplete, countsUpdating],
   );
   const window = read !== null && read.centerMs === centerMs && read.halfWidthMs === halfWidthMs
     ? visibleCorrelationWindow(read, status, dockCounts, analysisSessionState(status, stage)) : null;
@@ -191,7 +193,10 @@ export default function EvtxCorrelationDock({
       const item = windowItems.get(marker.id);
       if (item === undefined || ready === null) return;
       if (ready.facts.get(marker.id)?.selectability === "selected") return;
-      const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
+      const click = resolveMarkerClick(
+        item.origin, useEvtxStore.getState().records, undefined, false,
+        ready.paired ? dockCounts?.inputRecords : undefined,
+      );
       if (click.kind === "select") {
         selectRecordAndShowDetails(click.recordId);
         return;
@@ -201,7 +206,7 @@ export default function EvtxCorrelationDock({
         byId: new Map(previous.window === window ? previous.byId : NO_CLICKS).set(marker.id, click.selectability),
       }));
     },
-    [windowItems, ready, window],
+    [windowItems, ready, window, dockCounts],
   );
   const markerName = useCallback(
     (marker: PlotMarker) =>

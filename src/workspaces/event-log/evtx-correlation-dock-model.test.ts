@@ -12,6 +12,7 @@ import {
   LINKS_LOADING_TEXT,
   NOT_IN_TIMELINE_NOTE,
   NOT_READ_NOTE,
+  UNRESOLVED_INPUT_NOTE,
   UNREAD_SOURCES_NOTE,
   ambiguousEventNote,
   nearbyReason,
@@ -183,6 +184,46 @@ describe("which state the dock is in", () => {
 });
 
 describe("the selected event, found in the window", () => {
+  it("qualifies an unresolved input ordinal only for a possible selected event", () => {
+    const { input, record, edges } = pairScene();
+    const own = eventItem(1, record.timestampEpoch);
+    const unrelated = eventItem(2, record.timestampEpoch);
+    for (const item of [own, unrelated]) Object.assign(item.origin, { inputOrdinal: 0 });
+    const window = windowAround(record, [own]);
+    const stale = { ...counts(edges, { builtFor: "session:2" }), inputRecords: [record] };
+    const short = { ...counts(edges), inputRecords: [] };
+    for (const snapshot of [null, stale, short]) {
+      const model = ready({ ...input, window, counts: snapshot });
+      expect.soft(model.selected).toEqual({ status: "unresolvedInput" });
+      expect.soft(model.notices).toContain(UNRESOLVED_INPUT_NOTE);
+      expect.soft(model.notices).not.toContain(NOT_IN_TIMELINE_NOTE);
+      expect.soft(model.notices).not.toContain(NOT_READ_NOTE);
+      expect.soft(model.row).toBeNull();
+      expect.soft(model.open).toEqual({ disabled: "unresolvedInput" });
+    }
+    const paired = { ...counts(edges), inputRecords: [record] };
+    expect(ready({ ...input, window, counts: paired }).selected).toEqual({ status: "found", originId: rid(1) });
+    expect(ready({ ...input, window: windowAround(record, [unrelated]), counts: null }).selected.status).toBe("notInTimeline");
+  });
+
+  it("names only the selected archive copy at its session ordinal and withholds a shared ID", () => {
+    const { input, record, edges } = pairScene();
+    const twin = { ...record, id: 90 };
+    const text = { ...recordFor(7), originKind: "log" as const };
+    const paired = { ...counts(edges), inputRecords: [twin, text, record] };
+    const own = eventItem(1, record.timestampEpoch);
+    const other = eventItem(1, record.timestampEpoch);
+    Object.assign(own.origin, { inputOrdinal: 2 });
+    Object.assign(other.origin, { inputOrdinal: 0 });
+    const modelFor = (items: TimelineItem[]) => ready({ ...input, counts: paired, window: windowAround(record, items) });
+    expect.soft(modelFor([own]).selected).toEqual({ status: "found", originId: rid(1) });
+    expect.soft(modelFor([other]).selected.status).not.toBe("found");
+    const collision = modelFor([own, other]);
+    expect.soft(collision.selected).toEqual({ status: "ambiguous", candidates: 2 });
+    expect.soft(collision.row).toBeNull();
+    expect.soft(collision.facts.has(rid(1))).toBe(false);
+  });
+
   it("finds the origin the record names, with the origin join's own matchers", () => {
     const model = ready(pairScene().input);
     expect(model.selected).toEqual({ status: "found", originId: rid(1) });
@@ -413,6 +454,23 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
   describe("an archive text row (originKind log) is matchable", () => {
     const t = T0 + 5_000;
     const row = logRow(7, t);
+
+    it("keeps a timed archive origin bound to the same object in both directions", () => {
+      const item = logItemFor(7, t);
+      const inputs = [row];
+      const paired = { ...counts([]), inputRecords: inputs };
+      const modelFor = (record: EvtxRecord) => ready({
+        record, window: windowAround(record, [item]), counts: paired, unreadSources: false,
+      });
+      const click = (record: EvtxRecord) => resolveMarkerClick(item.origin, [record], undefined, false, inputs);
+      expect(modelFor(row).selected.status).toBe("found");
+      expect(click(row)).toEqual({ kind: "select", recordId: row.id });
+      const replacement = { ...row, id: 905 };
+      const model = modelFor(replacement);
+      expect.soft(model.selected.status).not.toBe("found");
+      expect.soft(model.plot.members).toHaveLength(0);
+      expect.soft(click(replacement)).toEqual({ kind: "nothing", selectability: "notLoaded" });
+    });
 
     it("is found by the strict log matcher, and is the selected entry rather than context", () => {
       const items = [logItemFor(7, t), eventItem(2, t + 3_000)];

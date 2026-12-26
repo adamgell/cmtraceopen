@@ -16,6 +16,7 @@ import {
   LINKS_LOADING_TEXT,
   NOT_IN_TIMELINE_NOTE,
   NOT_READ_NOTE,
+  UNRESOLVED_INPUT_NOTE,
   NO_SESSION_TEXT,
   READING_WINDOW_TEXT,
   UNREAD_SOURCES_NOTE,
@@ -206,6 +207,23 @@ describe("the 12 nearest entries", () => {
     const model = ready({ window: windowAround(record, sameMillisecond) });
     expect(model.rows.filter((row) => row.isSelected).map((row) => row.id)).toEqual([rid(20)]);
     expect(model.selected).toEqual({ status: "found", originId: rid(20) });
+  });
+
+  it("qualifies an unresolved input ordinal in a complete Details window", () => {
+    const own = eventItem(20, t);
+    Object.assign(own.origin, { inputOrdinal: 0 });
+    const window = windowAround(record, [own, eventItem(21, t + 1_000)]);
+    const stale = { ...countsFor([], { builtFor: "session:2" }), inputRecords: [record] };
+    for (const counts of [null, stale]) {
+      const model = ready({ window, counts });
+      expect.soft(model.selected).toEqual({ status: "unresolvedInput" });
+      expect.soft(model.notices).toContain(UNRESOLVED_INPUT_NOTE);
+      expect.soft(model.notices).not.toContain(NOT_IN_TIMELINE_NOTE);
+      expect.soft(model.notices).not.toContain(NOT_READ_NOTE);
+      expect.soft(numbers(model)).toEqual([21]);
+      expect.soft(model.rows.every((row) => !row.isSelected && row.link === null)).toBe(true);
+      expect.soft(model.legend).toBeNull();
+    }
   });
 
   it("lists 12 other entries, with no selected row, when the event is not identified", () => {

@@ -261,6 +261,42 @@ describe("when the section reads its window", () => {
     expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBeLessThanOrEqual(6);
   });
 
+  it.each([false, true])("stops at 12 native entries with paired counts (arrive during the read: %s)", async (late) => {
+    const { deps, queryWindow, queryTimelinePage } = makeDeps();
+    const inputRecords = Array.from({ length: 12 }, (_, i) =>
+      i === 5 ? record : { ...recordFor(15 + i), timestampEpoch: t + (i - 5) * 100 },
+    );
+    const items = inputRecords.map((row, inputOrdinal) => {
+      const item = eventItem(row.id, row.timestampEpoch);
+      Object.assign(item.origin, { inputOrdinal });
+      return item;
+    });
+    const counts = { ...countsFor([]), inputRecords };
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) => {
+      if (startMs !== t - 5_000) throw new Error("unexpected wider request");
+      if (late) await pending;
+      return windowReplyFor(sessionId, STATUS.revision, startMs, endMs, items);
+    });
+    const view = render(tree({ deps, data: { counts: late ? null : counts } }));
+    if (late) {
+      await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(1));
+      view.rerender(tree({ deps, data: { counts } }));
+      release();
+    }
+    await settle();
+    expect(queryWindow).toHaveBeenCalledExactlyOnceWith(STATUS.sessionId, t - 5_000, t + 5_000, 1_000);
+    const rows = within(section()).getAllByRole("listitem");
+    expect(rows).toHaveLength(12);
+    expect(rows[5]).toHaveAttribute("aria-current", "true");
+    expect(section()).toHaveTextContent("12 entries within ±5 s");
+    view.rerender(tree({ deps, data: { counts: { ...counts } } }));
+    await settle();
+    expect(queryWindow).toHaveBeenCalledTimes(1);
+    expect(queryTimelinePage).not.toHaveBeenCalled();
+  });
+
   it("proves the nearest 12 in a dense session without requesting the wide prefix", async () => {
     const nearest = Array.from({ length: 12 }, (_, i) => eventItem(15 + i, t + (i - 5) * 100));
     const earlier = Array.from({ length: 7_000 - nearest.length }, (_, i) => eventItem(100 + i, t - 250_000 + i));

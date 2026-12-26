@@ -41,6 +41,7 @@ import {
 } from "./evtx-correlation-copy";
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import {
+  buildOriginIndex,
   resolveOriginRecords,
   scopeForChain,
 } from "./evtx-correlation-origin-index";
@@ -88,7 +89,8 @@ import {
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
-import { buildEvidenceIndex, describeScopeCounts, type EvidenceIndex } from "./evtx-insights-data";
+import { describeScopeCounts } from "./evtx-insights-data";
+import type { EvtxRecord } from "./types";
 import { useRailTextColors } from "./evtx-rail-text";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
@@ -153,8 +155,8 @@ const LOG_ENTRY_NO_SELECTION: Record<Extract<ReturnType<typeof resolveMarkerClic
  * marker is clicked or the table is filtered, so a memo over the records would rebuild it (tens of
  * milliseconds at 100,000 events) for nothing, on every batch.
  */
-function loadedEvidenceIndex(): EvidenceIndex {
-  return buildEvidenceIndex(useEvtxStore.getState().records);
+function loadedOriginIndex(inputs: readonly EvtxRecord[]) {
+  return buildOriginIndex(useEvtxStore.getState().records, inputs);
 }
 
 /**
@@ -747,7 +749,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       if (item === undefined) return;
       if (item.origin.kind === "log") {
         // An archive text row is a grid record: the dock's resolver, over the strict log matcher.
-        const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
+        const click = resolveMarkerClick(
+          item.origin, useEvtxStore.getState().records, undefined, false, data.inputRecords,
+        );
         if (click.kind === "select") {
           setActionMessage(null);
           selectRecordAndShowDetails(click.recordId);
@@ -761,10 +765,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply("This entry cannot be matched to a unique origin, so no record is selected.");
         return;
       }
-      const resolution = resolveOriginRecords(origin, loadedEvidenceIndex());
+      const resolution = resolveOriginRecords(origin, loadedOriginIndex(data.inputRecords));
       if (resolution.kind === "notEvent") return; // a log entry was handled above
       if (resolution.kind === "noUsableIdentity") {
         reply("This entry has no usable record identity, so no record is selected.");
+      } else if (resolution.kind === "unresolvedInput") {
+        reply("The original input record could not be verified, so no record is selected.");
       } else if (resolution.records.length === 1) {
         setActionMessage(null);
         selectRecordAndShowDetails((resolution.records[0] as { id: number }).id);
@@ -774,12 +780,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [data.updating, hasItems, itemsById, origins, reply, setActionMessage],
+    [data.updating, data.inputRecords, hasItems, itemsById, origins, reply, setActionMessage],
   );
 
   const filterToChain = () => {
-    if (chain === null || model === null || !hasItems) return;
-    const chainScope = scopeForChain(chain, origins, loadedEvidenceIndex(), {
+    if (data.updating || chain === null || model === null || !hasItems) return;
+    const chainScope = scopeForChain(chain, origins, loadedOriginIndex(data.inputRecords), {
       edgeInputComplete: model.edgeInputComplete,
     });
     const applied = useEvtxStore.getState().setRecordScope({
@@ -1055,6 +1061,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           <>
             <EvtxUnplacedList
               list={data.unplacedList}
+              inputRecords={data.inputRecords}
               updating={data.updating}
               sizes={sizes}
               onReply={reply}
