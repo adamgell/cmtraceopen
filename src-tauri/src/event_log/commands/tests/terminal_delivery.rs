@@ -94,6 +94,27 @@ fn delayed_projected_reads_cannot_reopen_retired_queries() {
 }
 
 #[test]
+fn duplicate_registration_cannot_reopen_a_retired_query_while_workers_drain() {
+    use super::super::{
+        acquire_query_worker, register_owned_query, release_query_cancel, retire_registered_queries,
+    };
+    use std::sync::atomic::Ordering;
+
+    let mut registry = std::collections::HashMap::new();
+    let owner = Some(("main", "events"));
+    register_owned_query(&mut registry, "group", "main", "events");
+    let worker = acquire_query_worker(&mut registry, "group", owner).unwrap();
+    retire_registered_queries(&mut registry, "main", Some("events"));
+
+    register_owned_query(&mut registry, "group", "main", "events");
+    assert!(acquire_query_worker(&mut registry, "group", owner).is_err());
+    assert!(worker.flag.load(Ordering::Relaxed));
+    assert_eq!(worker.in_flight.load(Ordering::Relaxed), 1);
+    assert!(release_query_cancel(&mut registry, "group"));
+    assert!(registry.is_empty());
+}
+
+#[test]
 fn only_the_owning_window_and_webview_can_cancel_a_comparison() {
     use super::super::{acquire_query_worker, cancel_registered_query, register_owned_query};
     use std::sync::atomic::Ordering;
@@ -113,6 +134,90 @@ fn only_the_owning_window_and_webview_can_cancel_a_comparison() {
     let ordinary = acquire_query_worker(&mut registry, "ordinary", None).unwrap();
     cancel_registered_query(&registry, "ordinary", "main", "events").unwrap();
     assert!(ordinary.flag.load(Ordering::Relaxed));
+}
+
+#[test]
+fn unavailable_query_status_does_not_hide_a_first_fetch_refusal() {
+    use crate::event_log::live::ScanGap;
+    use crate::event_log::query_failure::ChannelQueryError;
+
+    let channel = "Security";
+    for code in [5, 1314] {
+        for delivered in [1, 0] {
+            let refusal = ScanGap::read_stopped(
+                ChannelQueryError::win32(code, "Security: lecture refusée".to_string()),
+                channel,
+                false,
+            );
+            let mut scan = scan_with(delivered, vec![refusal]);
+            append_query_status_gaps(
+                false,
+                &mut scan,
+                &QueryStatusInspection::Unavailable {
+                    path: channel.to_string(),
+                    detail: "EvtGetQueryInfo returned no query paths or statuses".to_string(),
+                },
+            );
+            let mut aggregation = QueryAggregation::default();
+            aggregation.absorb_scan(channel, channel, scan);
+            let [denied, inspection] = aggregation.coverage_gaps.as_slice() else {
+                panic!("expected separate read and inspection gaps for code {code}");
+            };
+            assert_eq!(inspection.kind, EvtxCoverageGapKind::Record);
+            assert_eq!(inspection.unread_channel, None);
+            assert_eq!(denied.source, channel);
+            assert_eq!(denied.kind, EvtxCoverageGapKind::AccessDenied);
+            assert_eq!(
+                denied.unread_channel.as_deref(),
+                (delivered == 0).then_some(channel),
+                "code {code}, delivered {delivered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unavailable_query_status_does_not_create_or_overstate_a_refusal() {
+    use crate::event_log::live::ScanGap;
+    use crate::event_log::query_failure::ChannelQueryError;
+
+    let channel = "Security";
+    let refusal = ScanGap::read_stopped(
+        ChannelQueryError::win32(5, "Security: lecture refusée".to_string()),
+        channel,
+        false,
+    );
+    let conversion = ScanGap::record("Security: event could not be rendered".to_string());
+    for (gaps, cancelled, expected_denials) in [
+        (vec![], false, 0),
+        (vec![refusal.clone(), conversion], false, 1),
+        (vec![refusal], true, 1),
+    ] {
+        let mut scan = scan_with(0, gaps);
+        scan.cancelled = cancelled;
+        append_query_status_gaps(
+            false,
+            &mut scan,
+            &QueryStatusInspection::Unavailable {
+                path: channel.to_string(),
+                detail: "EvtGetQueryInfo: Windows error 5".to_string(),
+            },
+        );
+        let mut aggregation = QueryAggregation::default();
+        aggregation.absorb_scan(channel, channel, scan);
+        let gaps = &aggregation.coverage_gaps;
+        assert!(gaps.iter().all(|gap| gap.unread_channel.is_none()));
+        assert!(gaps
+            .iter()
+            .any(|gap| gap.kind == EvtxCoverageGapKind::Record
+                && gap.reason.contains("EvtGetQueryInfo")));
+        assert_eq!(
+            gaps.iter()
+                .filter(|gap| gap.kind == EvtxCoverageGapKind::AccessDenied)
+                .count(),
+            expected_denials
+        );
+    }
 }
 
 #[test]

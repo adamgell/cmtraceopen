@@ -36,6 +36,7 @@ import {
 } from "../../stores/ui-store";
 import { useIntuneStore } from "../../workspaces/intune/intune-store";
 import { useDsregcmdStore } from "../../workspaces/dsregcmd/dsregcmd-store";
+import { getMdmState } from "../../workspaces/dsregcmd/dsregcmd-verdict";
 import { useDeploymentStore } from "../../workspaces/deployment/deployment-store";
 import { useSysmonStore } from "../../workspaces/sysmon/sysmon-store";
 import {
@@ -852,14 +853,7 @@ export function StatusBar() {
       (item) => item.severity === "Warning",
     ).length;
 
-    leftParts = [
-      "dsregcmd",
-      dsregcmdIsAnalyzing
-        ? "Analyzing"
-        : dsregcmdResult
-          ? dsregcmdResult.derived.joinTypeLabel
-          : "No analysis",
-    ];
+    leftParts = ["dsregcmd", dsregcmdIsAnalyzing ? "Analyzing" : "No analysis"];
 
     if (dsregcmdSourceContext.source !== null) {
       leftParts.push(`Source ${dsregcmdSourceContext.displayLabel}`);
@@ -878,12 +872,27 @@ export function StatusBar() {
         .join(" | ");
       rightTone = "error";
     } else if (dsregcmdResult) {
-      rightStatusText = [
-        `${diagnostics.length} diagnostics`,
-        `${errorCount} errors`,
-        `${warningCount} warnings`,
-        `PRT ${dsregcmdResult.derived.azureAdPrtPresent === null ? "unknown" : dsregcmdResult.derived.azureAdPrtPresent ? "present" : "missing"}`,
-      ].join(" | ");
+      const infoCount = diagnostics.filter(
+        (item) => item.severity === "Info",
+      ).length;
+      leftParts = [
+        [
+          "dsregcmd",
+          dsregcmdSourceContext.displayLabel,
+          dsregcmdResult.derived.joinTypeLabel,
+          `MDM ${getMdmState(dsregcmdResult).label}`,
+        ].join(" · "),
+      ];
+      rightSegments = [
+        [
+          { text: String(errorCount), numeric: true },
+          { text: " errors | " },
+          { text: String(warningCount), numeric: true },
+          { text: " warnings | " },
+          { text: String(infoCount), numeric: true },
+          { text: " info" },
+        ],
+      ];
     } else {
       rightStatusText = dsregcmdAnalysisState.message;
     }

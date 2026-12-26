@@ -315,7 +315,11 @@ function appendRecords(target: EvtxRecord[], incoming: readonly EvtxRecord[]): v
 }
 let preservedSelectedRecordKey: string | null = null;
 
-type TailReceipts = { received: Set<number>; nextSequence: number };
+type TailReceipts = {
+  received: Set<number>;
+  nextSequence: number;
+  unreadSequences: Map<string, TailSequenceRange>;
+};
 const tailSequences = new Map<string, TailReceipts>();
 const tailWatches = new Map<string, { machine: string | null; generation: number }>();
 
@@ -326,7 +330,7 @@ function tailSequenceKey(requestId: string, channel: string): string {
 function tailSequenceReceipts(key: string): TailReceipts {
   let receipts = tailSequences.get(key);
   if (!receipts) {
-    receipts = { received: new Set(), nextSequence: 0 };
+    receipts = { received: new Set(), nextSequence: 0, unreadSequences: new Map() };
     tailSequences.set(key, receipts);
   }
   return receipts;
@@ -439,7 +443,45 @@ const retiringTailCoverage = new Map<string, TailCoverageOwner & {
   delivery: EvtxCoverageGap[];
 }>();
 
+// A late receipt can outlive its watch. Keep one read position per retained channel.
+const latestTailReads = new Map<string, { source: LiveCoverageSource; generation: number; sequence: number }>();
+
+function precedesTailRead(owner: TailCoverageOwner, channel: string, sequence: number): boolean {
+  const read = latestTailReads.get(channel);
+  const generation = owner.tailWatchGeneration;
+  return read !== undefined && generation !== undefined && matchesLiveCoverageSource(read.source, owner.source) &&
+    (generation < read.generation || (generation === read.generation && sequence < read.sequence));
+}
+
+function unreadKey(gap: EvtxCoverageGap): string {
+  return `${gap.kind}:${gap.reason}`;
+}
+
+function reconcileTailUnread(
+  gaps: EvtxCoverageGap[],
+  owner: TailCoverageOwner,
+  channel: string,
+  sequence: number,
+  unreadSequences?: ReadonlyMap<string, TailSequenceRange>,
+): EvtxCoverageGap[] {
+  if (!precedesTailRead(owner, channel, sequence)) return gaps;
+  const stale = (gap: EvtxCoverageGap) => gap.unreadChannel === channel &&
+    matchesLiveCoverageSource(gap, owner.source) &&
+    precedesTailRead(owner, channel, unreadSequences?.get(unreadKey(gap))?.first ?? sequence);
+  if (!gaps.some(stale)) return gaps;
+  const ordered = gaps.flatMap((gap): EvtxCoverageGap[] => {
+    if (!stale(gap)) return [gap];
+    const { unreadChannel, ...detail } = gap;
+    // Identical refusals may have merged before the intervening read arrived.
+    const range = unreadSequences?.get(unreadKey(gap));
+    return range && !precedesTailRead(owner, channel, range.last) ? [detail, gap] : [detail];
+  });
+  // Incoming deliveries still need their omission totals summed by the delivery merge.
+  return unreadSequences ? mergeStructuredCoverageGaps([], ordered) : ordered;
+}
+
 function discardRetiringTailCoverage(channels: ReadonlySet<string>): void {
+  for (const channel of channels) latestTailReads.delete(channel);
   for (const [key, watch] of retiringTailCoverage) {
     if (channels.has(watch.channel)) retiringTailCoverage.delete(key);
   }
@@ -583,10 +625,12 @@ function mergeTailStopCoverage(
     ...Array.from(received ?? [], (sequence) => ({ first: sequence, last: sequence })),
   ].sort((left, right) => left.first - right.first);
   const missing = inferTailHoles(outcome, 0, status.nextSequence - 1, accounted);
-  return mergeTailCoverageDelivery(
+  const terminal = mergeTailCoverageDelivery(
     existing.filter((gap) => !isInferredTailGap(gap, outcome)),
     [...reported, ...missing],
   ).filter((gap) => gap.kind !== "tailPollingFallback" || !matchesLiveCoverageSource(gap, source));
+  // A replacement may have read the source before the previous Stop settled.
+  return reconcileTailUnread(terminal, outcome, outcome.channel, status.nextSequence);
 }
 
 // Each request and channel owns at most one warning. Multiple watches can
@@ -644,7 +688,23 @@ function retiredBatchGaps(payload: EvtxTailBatch, owner: TailCoverageOwner): Evt
       reason: `live tail batch ${payload.sequence} arrived after retirement (${payload.records.length} records excluded)`,
     });
   }
-  return delivery;
+  return reconcileTailUnread(delivery, owner, payload.channel, payload.sequence);
+}
+
+// A retired refusal can arrive after its identical replacement has already been indexed.
+function carryRetiredUnread(gaps: readonly EvtxCoverageGap[], retired: TailCoverageOwner, channel: string): void {
+  const requestId = activeTailOwners.get(channel);
+  if (requestId === undefined || retired.tailWatchGeneration === undefined) return;
+  const current = tailCoverageOwner(requestId, channel);
+  if (current.tailWatchGeneration === undefined || current.tailWatchGeneration <= retired.tailWatchGeneration ||
+      !matchesLiveCoverageSource(current.source, retired.source)) return;
+  const outstanding = tailSequences.get(tailSequenceKey(requestId, channel))?.unreadSequences;
+  if (!outstanding?.size) return;
+  for (const gap of gaps) {
+    if (gap.unreadChannel !== channel || !matchesLiveCoverageSource(gap, retired.source)) continue;
+    const range = outstanding.get(unreadKey(gap));
+    if (range) range.first = -1;
+  }
 }
 
 function receiveRetiredTailBatch(payload: EvtxTailBatch, key: string): void {
@@ -673,6 +733,7 @@ function receiveRetiredTailBatch(payload: EvtxTailBatch, key: string): void {
   const owner = { source, tailWatchGeneration: hole.tailWatchGeneration };
   const delivery = retiredBatchGaps(payload, owner);
   if (!delivery) return;
+  carryRetiredUnread(delivery, owner, payload.channel);
   const next = payload.sequence + 1;
   if (archived) {
     useEvtxStore.setState({
@@ -703,6 +764,7 @@ function archiveRetiredTailStop(outcome: TailStopOutcome, key: string): void {
     }
     const terminal = mergeTailStopCoverage(watch.delivery, outcome)
       .filter((gap) => matchesLiveGapSource(gap, source.remoteMachine, source.source));
+    carryRetiredUnread(terminal, outcome, outcome.channel);
     return {
       // Only replace inferred holes carried from this watch. A previous watch
       // can have an independent loss with the same channel and sequence.
@@ -970,6 +1032,9 @@ function beginRequest(
   const state = useEvtxStore.getState();
   const retained = kind === "liveQuery" ? retainedTailChannels(state) : null;
   const carried = retained ? carryLoadedTailCoverage(state, retained) : { tailCoverageGaps: [] };
+  for (const channel of latestTailReads.keys()) {
+    if (!retained?.has(channel)) latestTailReads.delete(channel);
+  }
   if (retained) {
     for (const [key, watch] of retiringTailCoverage) {
       if (!retained.has(watch.channel)) retiringTailCoverage.delete(key);
@@ -2619,6 +2684,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     invalidateAllStreamedRecords(requestId);
     const retainedGaps = selectedUnreadGaps(current, loaded);
     retiringTailCoverage.clear();
+    latestTailReads.clear();
     set({
       records: [],
       loadedChannels: new Set<string>(),
@@ -4031,6 +4097,14 @@ listen<unknown>("evtx-tail-batch", (event) => {
   receipts.received.add(payload.sequence);
   receipts.nextSequence = Math.max(previousNextSequence, payload.sequence + 1);
 
+  // Start registers a watch. Only a row from its requested channel proves a read.
+  const { channel, sequence } = payload;
+  const generation = owner.tailWatchGeneration;
+  const read = generation !== undefined && !precedesTailRead(owner, channel, sequence) &&
+    payload.records.some((record) => record.channel === channel);
+  if (read) latestTailReads.set(channel, { source: owner.source, generation, sequence });
+  const ordered = reconcileTailUnread(delivery, owner, channel, sequence);
+
   const comparedChannels = pendingReplacement ? comparedChannelsOfComparison() : null;
   const previousRecords = comparedChannels?.includes(payload.channel) ? useEvtxStore.getState().records : null;
   useEvtxStore.setState((state) => {
@@ -4039,6 +4113,30 @@ listen<unknown>("evtx-tail-batch", (event) => {
       state.selectedRecordId,
       payload.records
     );
+    const { unreadSequences } = receipts;
+    // A carried refusal predates this watch. Compare each current refusal at its own sequence.
+    const prior = read
+      ? reconcileTailUnread(state.tailCoverageGaps, owner, channel, -1, unreadSequences)
+      : state.tailCoverageGaps;
+    if (read) {
+      for (const [key, range] of unreadSequences) {
+        if (range.last < sequence) unreadSequences.delete(key);
+        else if (range.first < sequence) range.first = range.last;
+      }
+    }
+    for (const gap of ordered) {
+      if (gap.unreadChannel !== channel || !matchesLiveCoverageSource(gap, owner.source)) continue;
+      const key = unreadKey(gap);
+      const range = unreadSequences.get(key);
+      if (range) {
+        range.first = Math.min(range.first, sequence);
+        range.last = Math.max(range.last, sequence);
+      } else {
+        const carried = prior.some((previous) => previous.unreadChannel === channel &&
+          matchesLiveCoverageSource(previous, owner.source) && unreadKey(previous) === key);
+        unreadSequences.set(key, { first: carried ? -1 : sequence, last: sequence });
+      }
+    }
     return {
       ...merged,
       ...(pendingReplacement ? {} : {
@@ -4046,13 +4144,7 @@ listen<unknown>("evtx-tail-batch", (event) => {
         tailRequestId: activeTailRequestId,
         tailChannels: new Set([...state.tailChannels, payload.channel]),
       }),
-      tailCoverageGaps: repairTailReceipt(
-        state.tailCoverageGaps,
-        delivery,
-        owner,
-        previousNextSequence,
-        payload.sequence,
-      ),
+      tailCoverageGaps: repairTailReceipt(prior, ordered, owner, previousNextSequence, sequence),
     };
   });
   // A replacement can deliver rows and then fail without ever entering tailChannels.
