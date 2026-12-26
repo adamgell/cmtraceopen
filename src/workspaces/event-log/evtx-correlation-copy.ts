@@ -103,9 +103,8 @@ export const SCOPE_NOT_KNOWN_NOTICE =
   "The events this model was built from are not known here, so events outside them may make an Exact link ambiguous.";
 
 /**
- * Links and strengths use only visible events and log entries. A source or time filter can
- * restrict the text logs even when all events remain visible. Unknown scope is never read as
- * unrestricted.
+ * Only Windows events supply correlation keys. Text filters can narrow the displayed
+ * evidence independently, even when every Windows event remains visible.
  */
 export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclosure | null {
   if (input === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: null };
@@ -114,16 +113,12 @@ export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclo
     notes.push(SCOPE_NOT_KNOWN_NOTICE);
   } else if (input.visibleCount < input.loadedCount) {
     notes.push(`Links and strengths are computed over the ${events(input.visibleCount)} visible.`);
+    notes.push("Events outside the view can make an Exact link ambiguous.");
   }
   const clipped = input.textLogsTimeClipped ? "Text log entries were limited to the active time range." : null;
   if (input.archivedTextScoped) notes.push("This analysis excludes some archived text rows.");
   if (input.textLogsScoped && !clipped) notes.push("Text logs are limited by the current source or time range.");
   if (notes.length === 0) return clipped ? { strengthNote: clipped, textLogNote: null } : null;
-  if (input.visibleCount !== null) {
-    notes.push(input.archivedTextScoped || input.textLogsScoped || clipped
-      ? "Entries outside that scope can make an Exact link ambiguous."
-      : "Events outside the view can make an Exact link ambiguous.");
-  }
   const unscopedLogs = input.visibleCount !== null && input.textLogCount > 0 && !input.textLogsScoped;
   return {
     strengthNote: notes.join(" "),

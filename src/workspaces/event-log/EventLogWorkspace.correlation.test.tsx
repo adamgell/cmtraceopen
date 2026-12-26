@@ -378,6 +378,7 @@ describe("the scope of a session published after a hidden event arrived during i
     await screen.findAllByRole("option");
     const notice = await screen.findByTestId("correlation-notices");
     expect(notice).toHaveTextContent("Links and strengths are computed over the 2 events visible.");
+    expect(notice).toHaveTextContent("Events outside the view can make an Exact link ambiguous.");
     expect(notice).not.toHaveTextContent("Text logs are not scoped.");
   });
 
@@ -393,6 +394,7 @@ describe("the scope of a session published after a hidden event arrived during i
       expect.soft(text).toContain("Text log entries were limited to the active time range.");
       expect.soft(text).not.toContain("Text logs are not scoped.");
       expect.soft(text).not.toContain("Events outside the view");
+      expect.soft(text).not.toContain("Exact link ambiguous");
     }
   }
 

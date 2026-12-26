@@ -277,14 +277,14 @@ describe("scopeDisclosure (decision 10)", () => {
     const notes = [disclosure?.strengthNote, disclosure?.textLogNote].join(" ");
     expect(notes).toContain("This analysis excludes some archived text rows.");
     expect(notes).toContain("Text log entries were limited to the active time range.");
-    expect(notes).toContain("Exact link ambiguous");
+    expect(notes).not.toContain("Exact link ambiguous");
     expect(notes).not.toContain("not scoped");
   });
 
   it("explains a source or time filter even when every event is visible and no text entries remain", () => {
     const disclosure = scopeDisclosure({ visibleCount: 3, loadedCount: 3, textLogCount: 0, textLogsScoped: true });
     expect(disclosure?.strengthNote).toContain("Text logs are limited by the current source or time range.");
-    expect(disclosure?.strengthNote).toContain("Exact link ambiguous");
+    expect(disclosure?.strengthNote).not.toContain("Exact link ambiguous");
     expect(disclosure?.textLogNote).toBeNull();
   });
 
@@ -293,6 +293,7 @@ describe("scopeDisclosure (decision 10)", () => {
     const note = "Text log entries were limited to the active time range.";
     const mixed = scopeDisclosure({ ...textScope, visibleCount: 2 });
     expect(mixed?.strengthNote).toContain("2 events visible");
+    expect(mixed?.strengthNote).toContain("Events outside the view can make an Exact link ambiguous.");
     expect(mixed?.textLogNote).toBe(note);
     expect(scopeDisclosure({ ...textScope, visibleCount: null })).toEqual({
       strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: note,
