@@ -70,6 +70,7 @@ export function DsregcmdWorkspace() {
   // Where the analysis view was scrolled, kept across the unmount that happens
   // while the event-log view shows so "Back to analysis" can return there.
   const analysisScrollTopRef = useRef(0);
+  const restoreFocusOnBackRef = useRef(false);
 
   const diagnostics = result?.diagnostics ?? [];
   const {
@@ -193,6 +194,13 @@ export function DsregcmdWorkspace() {
     const container = scrollContainerRef.current;
     if (container && analysisScrollTopRef.current > 0) {
       container.scrollTop = analysisScrollTopRef.current;
+    }
+    if (restoreFocusOnBackRef.current) {
+      restoreFocusOnBackRef.current = false;
+      const eventLogsLink = document.querySelector<HTMLAnchorElement>(
+        `a[href="#${dsregcmdSectionDomId("event-logs")}"]`,
+      );
+      (eventLogsLink ?? container)?.focus({ preventScroll: true });
     }
   }, [hasResult, showEventLogs]);
 
@@ -385,7 +393,10 @@ export function DsregcmdWorkspace() {
               appearance="subtle"
               size="small"
               icon={<ArrowLeft16Regular />}
-              onClick={() => setActiveTab("analysis")}
+              onClick={() => {
+                restoreFocusOnBackRef.current = true;
+                setActiveTab("analysis");
+              }}
             >
               Back to analysis
             </Button>
@@ -396,6 +407,9 @@ export function DsregcmdWorkspace() {
       <div
         key="analysis"
         ref={scrollContainerRef}
+        role="region"
+        aria-label="DSRegCmd analysis"
+        tabIndex={-1}
         style={{
           flex: 1,
           overflow: "auto",

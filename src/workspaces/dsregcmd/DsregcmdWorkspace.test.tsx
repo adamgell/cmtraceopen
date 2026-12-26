@@ -178,11 +178,91 @@ describe("DsregcmdWorkspace fixtures", () => {
 
     fireEvent.click(screen.getByRole("link", { name: /Event logs/ }));
 
-    expect(screen.getByText("Channel:")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("All");
     expect(screen.getByText("Severity:")).toBeInTheDocument();
     expect(screen.getByText("1 of 1 entries")).toBeInTheDocument();
     expect(screen.getAllByText("AAD Operational").length).toBeGreaterThan(0);
     expect(screen.getByText("PRT refresh failed")).toBeInTheDocument();
+  });
+
+  it("returns focus to analysis when the sidebar is collapsed", () => {
+    seedReady();
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(<DsregcmdWorkspace />);
+
+    const back = screen.getByRole("button", { name: "Back to analysis" });
+    back.focus();
+    expect(back).toHaveFocus();
+    fireEvent.click(back, { detail: 0 });
+
+    const analysis = document.getElementById("dsregcmd-section-overview")?.parentElement;
+    expect(analysis).toHaveFocus();
+    expect(analysis).toBeVisible();
+    expect(analysis).toHaveAccessibleName(/analysis/i);
+  });
+
+  it("exposes filtered positions and set size on the measured event list items", () => {
+    const result = analysisResult();
+    const events = result.eventLogAnalysis;
+    if (!events?.liveQuery) {
+      throw new Error("Expected the dsregcmd fixture to include a live event log query");
+    }
+    events.entries.push({ ...events.entries[0], id: 1, severity: "Warning", message: "PRT refresh delayed" });
+    events.totalEntryCount = 2;
+    events.warningEntryCount = 1;
+    events.channelSummaries[0].entryCount = 2;
+    events.channelSummaries[0].warningCount = 1;
+    events.liveQuery.channels[0].entryCount = 2;
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext());
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(<DsregcmdWorkspace />);
+
+    const list = screen.getByRole("list", { name: "Event log entries" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    rows.forEach((row, index) => {
+      expect(row).toHaveAttribute("data-index", String(index));
+      expect(row).toHaveAttribute("aria-posinset", String(index + 1));
+      expect(row).toHaveAttribute("aria-setsize", "2");
+      expect(within(row).getByRole("button", { name: /AAD Operational.*1098.*PRT refresh/i })).toBeVisible();
+    });
+
+    const severity = screen.getByRole("combobox", { name: "Severity:" });
+    fireEvent.change(severity, { target: { value: "Warning" } });
+    const remaining = within(list).getByRole("listitem");
+    expect(remaining).toHaveTextContent("PRT refresh delayed");
+    expect(remaining).toHaveAttribute("data-index", "0");
+    expect(remaining).toHaveAttribute("aria-posinset", "1");
+    expect(remaining).toHaveAttribute("aria-setsize", "1");
+  });
+
+  it("opens and closes a named event disclosure from the keyboard", () => {
+    seedReady();
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(<DsregcmdWorkspace />);
+
+    const toggle = screen.getByRole("button", { name: /AAD Operational.*1098.*PRT refresh failed/i });
+    expect(toggle).toBeInstanceOf(HTMLButtonElement);
+    expect(toggle.tabIndex).toBe(0);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Microsoft-Windows-AAD")).toBeNull();
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+
+    // JSDOM needs the native button's keyboard activation click supplied explicitly.
+    expect(fireEvent.keyDown(toggle, { key: "Enter" })).toBe(true);
+    fireEvent.click(toggle, { detail: 0 });
+    fireEvent.keyUp(toggle, { key: "Enter" });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Microsoft-Windows-AAD")).toBeVisible();
+    expect(toggle).toHaveFocus();
+
+    expect(fireEvent.keyDown(toggle, { key: " " })).toBe(true);
+    expect(fireEvent.keyUp(toggle, { key: " " })).toBe(true);
+    fireEvent.click(toggle, { detail: 0 });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Microsoft-Windows-AAD")).toBeNull();
+    expect(toggle).toHaveFocus();
   });
 
   it("renders no Analysis | Event Logs tab strip", () => {
