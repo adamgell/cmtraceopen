@@ -1314,7 +1314,7 @@ describe("a session that changes", () => {
       needItems: true,
       initialPage: {
         ...two.page(),
-        unplacedPreview: [{ origin: freshOrigin, reason: "missingTimestamp" }],
+        unplacedPreview: [{ origin: freshOrigin, reason: "missingTimestamp", message: itemAt(20_000).message }],
       },
     });
     rerender({ ...replacement, initialPage: one.page() });
