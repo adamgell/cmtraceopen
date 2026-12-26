@@ -1,16 +1,20 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "c063c6608e1209378cc382960290b727a397d401",
+    "engineCommit": "8cbe025aff8f753dbaeb494f49dc37d2d4d9c3fe",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
-    "inputSha256": "60b994535f2ee08096ef64bbffbe10c7c7a7664c8e9d25213a97c70258d57908",
-    "engineSourceSha256": "087f085f8a728df406f04e774d75c969cb024eee02110b4272e12d7aa48485f8"
+    "inputSha256": "519a80937ec66ffcc43fdbd0b37e4dedf365e82d1bdf93672a8b3c492e6551aa",
+    "engineSourceSha256": "02fe5fefba47fa4d18a6a8f773a2bb9a5ea68434dd9d748f21fa4a9a7bc27230"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
     1000,
     331
+  ],
+  "appendChunkEntryCounts": [
+    0,
+    0
   ],
   "diagnoseCoverageGaps": [
     {
@@ -24393,6 +24397,270 @@
       }
     },
     {
+      "name": "selectedContext-5000",
+      "centerMs": 1791301403000,
+      "halfWidthMs": 5000,
+      "startMs": 1791301398000,
+      "endMs": 1791301408000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791301398000,
+        "endMs": 1791301408000,
+        "offset": 305,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 1,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791301403000,
+            "severity": "error",
+            "message": "MDM ConfigurationManager: Command failure status. Configuration Source: (MDM).",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89131",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "eventId": 404,
+              "recordId": 89131,
+              "recordIdText": "89131"
+            }
+          }
+        ],
+        "serializedBytes": 921
+      }
+    },
+    {
+      "name": "selectedContext-30000",
+      "centerMs": 1791301403000,
+      "halfWidthMs": 30000,
+      "startMs": 1791301373000,
+      "endMs": 1791301433000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791301373000,
+        "endMs": 1791301433000,
+        "offset": 305,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 3,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791301403000,
+            "severity": "error",
+            "message": "MDM ConfigurationManager: Command failure status. Configuration Source: (MDM).",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89131",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "eventId": 404,
+              "recordId": 89131,
+              "recordIdText": "89131"
+            }
+          },
+          {
+            "timestampMs": 1791301421000,
+            "severity": "info",
+            "message": "The WinHTTP Web Proxy Auto-Discovery service entered the stopped state.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89134",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7036,
+              "recordId": 89134,
+              "recordIdText": "89134"
+            }
+          },
+          {
+            "timestampMs": 1791301432000,
+            "severity": "info",
+            "message": "Service started",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89137",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "edgeupdate",
+              "processId": null,
+              "eventId": 0,
+              "recordId": 89137,
+              "recordIdText": "89137"
+            }
+          }
+        ],
+        "serializedBytes": 1833
+      }
+    },
+    {
+      "name": "selectedContext-120000",
+      "centerMs": 1791301403000,
+      "halfWidthMs": 120000,
+      "startMs": 1791301283000,
+      "endMs": 1791301523000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791301283000,
+        "endMs": 1791301523000,
+        "offset": 303,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 7,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791301302000,
+            "severity": "info",
+            "message": "AAD Cloud AP plugin call Plugin initialize returned success.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record89125",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1104,
+              "recordId": 89125,
+              "recordIdText": "89125"
+            }
+          },
+          {
+            "timestampMs": 1791301354000,
+            "severity": "warning",
+            "message": "The application-specific permission settings do not grant Local Activation permission for the COM Server application.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89128",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DistributedCOM",
+              "processId": null,
+              "eventId": 10016,
+              "recordId": 89128,
+              "recordIdText": "89128"
+            }
+          },
+          {
+            "timestampMs": 1791301403000,
+            "severity": "error",
+            "message": "MDM ConfigurationManager: Command failure status. Configuration Source: (MDM).",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89131",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "eventId": 404,
+              "recordId": 89131,
+              "recordIdText": "89131"
+            }
+          },
+          {
+            "timestampMs": 1791301421000,
+            "severity": "info",
+            "message": "The WinHTTP Web Proxy Auto-Discovery service entered the stopped state.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89134",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7036,
+              "recordId": 89134,
+              "recordIdText": "89134"
+            }
+          },
+          {
+            "timestampMs": 1791301432000,
+            "severity": "info",
+            "message": "Service started",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89137",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "edgeupdate",
+              "processId": null,
+              "eventId": 0,
+              "recordId": 89137,
+              "recordIdText": "89137"
+            }
+          },
+          {
+            "timestampMs": 1791301441000,
+            "severity": "info",
+            "message": "Successfully scheduled Software Protection service for re-start.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source37:C:\\Fixture\\EventLogs\\Application.evtx|machine12:CONTOSO-PC01|channel11:Application|record89140",
+              "source": "C:\\Fixture\\EventLogs\\Application.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Application",
+              "provider": "Microsoft-Windows-Security-SPP",
+              "processId": null,
+              "eventId": 16384,
+              "recordId": 89140,
+              "recordIdText": "89140"
+            }
+          },
+          {
+            "timestampMs": 1791301483000,
+            "severity": "info",
+            "message": "The Background Intelligent Transfer Service service entered the stopped state.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record89143",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7036,
+              "recordId": 89143,
+              "recordIdText": "89143"
+            }
+          }
+        ],
+        "serializedBytes": 3905
+      }
+    },
+    {
       "name": "selectedContext",
       "centerMs": 1791301403000,
       "halfWidthMs": 300000,
@@ -24610,6 +24878,965 @@
           }
         ],
         "serializedBytes": 5878
+      }
+    },
+    {
+      "name": "dockContext-5000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 5000,
+      "startMs": 1791364313000,
+      "endMs": 1791364323000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791364313000,
+        "endMs": 1791364323000,
+        "offset": 1233,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 1,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791364318000,
+            "severity": "error",
+            "message": "Auto MDM Enroll: Failed",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "eventId": 76,
+              "recordId": 91915,
+              "recordIdText": "91915"
+            }
+          }
+        ],
+        "serializedBytes": 920
+      }
+    },
+    {
+      "name": "dockContext-30000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 30000,
+      "startMs": 1791364288000,
+      "endMs": 1791364348000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791364288000,
+        "endMs": 1791364348000,
+        "offset": 1232,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 2,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791364312000,
+            "severity": "info",
+            "message": "MDM Enroll: auto-enrollment triggered by policy",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91912",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "eventId": 72,
+              "recordId": 91912,
+              "recordIdText": "91912"
+            }
+          },
+          {
+            "timestampMs": 1791364318000,
+            "severity": "error",
+            "message": "Auto MDM Enroll: Failed",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "eventId": 76,
+              "recordId": 91915,
+              "recordIdText": "91915"
+            }
+          }
+        ],
+        "serializedBytes": 1638
+      }
+    },
+    {
+      "name": "dockContext-120000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 120000,
+      "startMs": 1791364198000,
+      "endMs": 1791364438000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791364198000,
+        "endMs": 1791364438000,
+        "offset": 1231,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 3,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791364252000,
+            "severity": "info",
+            "message": "The start type of the Background Intelligent Transfer Service service was changed from demand start to auto start.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record91909",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7040,
+              "recordId": 91909,
+              "recordIdText": "91909"
+            }
+          },
+          {
+            "timestampMs": 1791364312000,
+            "severity": "info",
+            "message": "MDM Enroll: auto-enrollment triggered by policy",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91912",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "eventId": 72,
+              "recordId": 91912,
+              "recordIdText": "91912"
+            }
+          },
+          {
+            "timestampMs": 1791364318000,
+            "severity": "error",
+            "message": "Auto MDM Enroll: Failed",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "eventId": 76,
+              "recordId": 91915,
+              "recordIdText": "91915"
+            }
+          }
+        ],
+        "serializedBytes": 2162
+      }
+    },
+    {
+      "name": "dockContext",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 300000,
+      "startMs": 1791364018000,
+      "endMs": 1791364618000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791364018000,
+        "endMs": 1791364618000,
+        "offset": 1228,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 9,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791364101000,
+            "severity": "info",
+            "message": "The Background Intelligent Transfer Service service entered the stopped state.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record91900",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7036,
+              "recordId": 91900,
+              "recordIdText": "91900"
+            }
+          },
+          {
+            "timestampMs": 1791364103000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record91903",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 91903,
+              "recordIdText": "91903"
+            }
+          },
+          {
+            "timestampMs": 1791364115000,
+            "severity": "warning",
+            "message": "Http request status: 400. Method: POST.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record91906",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1097,
+              "recordId": 91906,
+              "recordIdText": "91906"
+            }
+          },
+          {
+            "timestampMs": 1791364252000,
+            "severity": "info",
+            "message": "The start type of the Background Intelligent Transfer Service service was changed from demand start to auto start.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record91909",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7040,
+              "recordId": 91909,
+              "recordIdText": "91909"
+            }
+          },
+          {
+            "timestampMs": 1791364312000,
+            "severity": "info",
+            "message": "MDM Enroll: auto-enrollment triggered by policy",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91912",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "eventId": 72,
+              "recordId": 91912,
+              "recordIdText": "91912"
+            }
+          },
+          {
+            "timestampMs": 1791364318000,
+            "severity": "error",
+            "message": "Auto MDM Enroll: Failed",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "eventId": 76,
+              "recordId": 91915,
+              "recordIdText": "91915"
+            }
+          },
+          {
+            "timestampMs": 1791364498000,
+            "severity": "warning",
+            "message": "Name resolution for the name enrollment.manage.microsoft.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record91918",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 91918,
+              "recordIdText": "91918"
+            }
+          },
+          {
+            "timestampMs": 1791364558000,
+            "severity": "info",
+            "message": "MDM Enroll: auto-enrollment triggered by policy",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91921",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}",
+              "eventId": 72,
+              "recordId": 91921,
+              "recordIdText": "91921"
+            }
+          },
+          {
+            "timestampMs": 1791364565000,
+            "severity": "error",
+            "message": "Auto MDM Enroll: Failed",
+            "origin": {
+              "kind": "event",
+              "stableId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91924",
+              "source": "C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+              "processId": null,
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}",
+              "eventId": 76,
+              "recordId": 91924,
+              "recordIdText": "91924"
+            }
+          }
+        ],
+        "serializedBytes": 5638
+      }
+    },
+    {
+      "name": "viewportContext-5000",
+      "centerMs": 1791368399000,
+      "halfWidthMs": 5000,
+      "startMs": 1791368394000,
+      "endMs": 1791368404000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791368394000,
+        "endMs": 1791368404000,
+        "offset": 1330,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 1,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791368399000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92206",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92206,
+              "recordIdText": "92206"
+            }
+          }
+        ],
+        "serializedBytes": 740
+      }
+    },
+    {
+      "name": "viewportContext-30000",
+      "centerMs": 1791368399000,
+      "halfWidthMs": 30000,
+      "startMs": 1791368369000,
+      "endMs": 1791368429000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791368369000,
+        "endMs": 1791368429000,
+        "offset": 1327,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 4,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791368374000,
+            "severity": "warning",
+            "message": "Name resolution for the name enrollment.manage.microsoft.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92197",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92197,
+              "recordIdText": "92197"
+            }
+          },
+          {
+            "timestampMs": 1791368378000,
+            "severity": "warning",
+            "message": "Name resolution for the name login.microsoftonline.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92200",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92200,
+              "recordIdText": "92200"
+            }
+          },
+          {
+            "timestampMs": 1791368390000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92203",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92203,
+              "recordIdText": "92203"
+            }
+          },
+          {
+            "timestampMs": 1791368399000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92206",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92206,
+              "recordIdText": "92206"
+            }
+          }
+        ],
+        "serializedBytes": 2329
+      }
+    },
+    {
+      "name": "viewportContext-120000",
+      "centerMs": 1791368399000,
+      "halfWidthMs": 120000,
+      "startMs": 1791368279000,
+      "endMs": 1791368519000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791368279000,
+        "endMs": 1791368519000,
+        "offset": 1323,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 8,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791368317000,
+            "severity": "warning",
+            "message": "Name resolution for the name enterpriseregistration.windows.net timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92185",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92185,
+              "recordIdText": "92185"
+            }
+          },
+          {
+            "timestampMs": 1791368326000,
+            "severity": "warning",
+            "message": "Http request status: 400. Method: POST.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92188",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1097,
+              "recordId": 92188,
+              "recordIdText": "92188"
+            }
+          },
+          {
+            "timestampMs": 1791368345000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92191",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92191,
+              "recordIdText": "92191"
+            }
+          },
+          {
+            "timestampMs": 1791368365000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92194",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92194,
+              "recordIdText": "92194"
+            }
+          },
+          {
+            "timestampMs": 1791368374000,
+            "severity": "warning",
+            "message": "Name resolution for the name enrollment.manage.microsoft.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92197",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92197,
+              "recordIdText": "92197"
+            }
+          },
+          {
+            "timestampMs": 1791368378000,
+            "severity": "warning",
+            "message": "Name resolution for the name login.microsoftonline.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92200",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92200,
+              "recordIdText": "92200"
+            }
+          },
+          {
+            "timestampMs": 1791368390000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92203",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92203,
+              "recordIdText": "92203"
+            }
+          },
+          {
+            "timestampMs": 1791368399000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92206",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92206,
+              "recordIdText": "92206"
+            }
+          }
+        ],
+        "serializedBytes": 4423
+      }
+    },
+    {
+      "name": "viewportContext",
+      "centerMs": 1791368399000,
+      "halfWidthMs": 300000,
+      "startMs": 1791368099000,
+      "endMs": 1791368699000,
+      "limit": 1000,
+      "window": {
+        "sessionId": "00000000-0000-4000-8000-000000000828",
+        "revision": 3,
+        "startMs": 1791368099000,
+        "endMs": 1791368699000,
+        "offset": 1316,
+        "nextOffset": null,
+        "totalItems": 1331,
+        "windowItems": 15,
+        "omittedItems": 0,
+        "items": [
+          {
+            "timestampMs": 1791368143000,
+            "severity": "warning",
+            "message": "Http request status: 400. Method: POST.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92164",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1097,
+              "recordId": 92164,
+              "recordIdText": "92164"
+            }
+          },
+          {
+            "timestampMs": 1791368155000,
+            "severity": "warning",
+            "message": "Name resolution for the name enterpriseregistration.windows.net timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92167",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92167,
+              "recordIdText": "92167"
+            }
+          },
+          {
+            "timestampMs": 1791368177000,
+            "severity": "warning",
+            "message": "Name resolution for the name enterpriseregistration.windows.net timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92170",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92170,
+              "recordIdText": "92170"
+            }
+          },
+          {
+            "timestampMs": 1791368197000,
+            "severity": "warning",
+            "message": "Name resolution for the name contoso.sharepoint.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92173",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92173,
+              "recordIdText": "92173"
+            }
+          },
+          {
+            "timestampMs": 1791368261000,
+            "severity": "warning",
+            "message": "Name resolution for the name enrollment.manage.microsoft.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92176",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92176,
+              "recordIdText": "92176"
+            }
+          },
+          {
+            "timestampMs": 1791368273000,
+            "severity": "warning",
+            "message": "Http request status: 400. Method: POST.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92179",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1097,
+              "recordId": 92179,
+              "recordIdText": "92179"
+            }
+          },
+          {
+            "timestampMs": 1791368274000,
+            "severity": "warning",
+            "message": "The Contoso Update Service service terminated unexpectedly. It has done this 1 time(s).",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92182",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Service Control Manager",
+              "processId": null,
+              "eventId": 7031,
+              "recordId": 92182,
+              "recordIdText": "92182"
+            }
+          },
+          {
+            "timestampMs": 1791368317000,
+            "severity": "warning",
+            "message": "Name resolution for the name enterpriseregistration.windows.net timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92185",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92185,
+              "recordIdText": "92185"
+            }
+          },
+          {
+            "timestampMs": 1791368326000,
+            "severity": "warning",
+            "message": "Http request status: 400. Method: POST.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92188",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1097,
+              "recordId": 92188,
+              "recordIdText": "92188"
+            }
+          },
+          {
+            "timestampMs": 1791368345000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92191",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92191,
+              "recordIdText": "92191"
+            }
+          },
+          {
+            "timestampMs": 1791368365000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92194",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92194,
+              "recordIdText": "92194"
+            }
+          },
+          {
+            "timestampMs": 1791368374000,
+            "severity": "warning",
+            "message": "Name resolution for the name enrollment.manage.microsoft.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92197",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92197,
+              "recordIdText": "92197"
+            }
+          },
+          {
+            "timestampMs": 1791368378000,
+            "severity": "warning",
+            "message": "Name resolution for the name login.microsoftonline.com timed out after none of the configured DNS servers responded.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source32:C:\\Fixture\\EventLogs\\System.evtx|machine12:CONTOSO-PC01|channel6:System|record92200",
+              "source": "C:\\Fixture\\EventLogs\\System.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "System",
+              "provider": "Microsoft-Windows-DNS-Client",
+              "processId": null,
+              "eventId": 1014,
+              "recordId": 92200,
+              "recordIdText": "92200"
+            }
+          },
+          {
+            "timestampMs": 1791368390000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92203",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92203,
+              "recordIdText": "92203"
+            }
+          },
+          {
+            "timestampMs": 1791368399000,
+            "severity": "warning",
+            "message": "Token broker operation failed.",
+            "origin": {
+              "kind": "event",
+              "stableId": "source41:C:\\Fixture\\EventLogs\\AAD-Operational.evtx|machine12:CONTOSO-PC01|channel33:Microsoft-Windows-AAD/Operational|record92206",
+              "source": "C:\\Fixture\\EventLogs\\AAD-Operational.evtx",
+              "machine": "CONTOSO-PC01",
+              "bundle": null,
+              "channel": "Microsoft-Windows-AAD/Operational",
+              "provider": "Microsoft-Windows-AAD",
+              "processId": null,
+              "eventId": 1098,
+              "recordId": 92206,
+              "recordIdText": "92206"
+            }
+          }
+        ],
+        "serializedBytes": 8127
       }
     }
   ],

@@ -84,7 +84,7 @@ async function draw(items: TimelineItem[], options: { unreadSources?: boolean; s
 const scene = (): TimelineItem[] => [
   eventItem(1, T, "error", "the selected event failed"),
   eventItem(2, T + 6_000),
-  eventItem(9, T + 3_000, "warning", "context"),
+  eventItem(9, recordFor(9).timestampEpoch, "warning", "context"),
   eventItem(10, T + 4_000),
 ];
 

@@ -36,11 +36,14 @@ import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
+import { showArchiveRecord } from "./evtx-select-record";
 
 interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
+  /** Original grid rows keyed by the IDs sent in this diagnosis request. */
+  archiveEvidenceRecords?: ReadonlyMap<number, EvtxRecord>;
   /** The active view can restrict navigation to its expanded rows. */
   navigationRecords?: readonly EvtxRecord[];
   /** A diagnosis build is under way; `summary` is null meanwhile. */
@@ -107,6 +110,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 export function EvtxInsightsRail({
   summary,
   records,
+  archiveEvidenceRecords,
   navigationRecords = records,
   pending = false,
   error = null,
@@ -149,6 +153,7 @@ export function EvtxInsightsRail({
   // Keep the displayed summary’s latest scope while its replacement is pending.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
+    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord> | undefined;
     records: readonly EvtxRecord[];
     scope: ScopeDisclosureInput | null;
     coverageInput: readonly string[] | null;
@@ -157,6 +162,7 @@ export function EvtxInsightsRail({
   if (summary && previous?.summary !== summary) {
     lastBuildRef.current = {
       summary,
+      archiveEvidenceRecords,
       records,
       scope,
       coverageInput: summaryCoverageInput,
@@ -177,10 +183,20 @@ export function EvtxInsightsRail({
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
+  const shownArchiveEvidenceRecords = shown?.archiveEvidenceRecords;
 
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
   const debouncedRecords = useThrottledRecords(records, DERIVATION_THROTTLE_MS);
+  const hasArchiveEvidence = useMemo(() => shownSummary?.findings.some((finding) =>
+    finding.evidence.some((item) => item.kind === "textLog" && item.value.archiveRecordId !== undefined)
+  ) ?? false, [shownSummary]);
+  const archiveNavigation = useMemo(
+    () => insightsActive && hasArchiveEvidence
+      ? { inputRecordsById: shownArchiveEvidenceRecords, records: storeRecords, show: showArchiveRecord }
+      : undefined,
+    [insightsActive, hasArchiveEvidence, storeRecords, shownArchiveEvidenceRecords],
+  );
   // Publish a completed diagnosis and its cards together even if the throttle still holds older
   // rows. Retain that snapshot during a refresh. Other live batches follow the throttle.
   const useSnapshot = shown && (pending || shown.records === records);
@@ -296,6 +312,7 @@ export function EvtxInsightsRail({
         <EventDiagnosisPanel
           summary={shownSummary}
           records={cardRecords.length > 0 ? cardRecords : undefined}
+          archiveNavigation={archiveNavigation}
           updating={pending}
           error={error}
           scopeCount={shown?.scope?.visibleCount ?? null}

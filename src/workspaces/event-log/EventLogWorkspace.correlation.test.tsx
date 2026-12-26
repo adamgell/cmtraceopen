@@ -93,8 +93,13 @@ import type { LogEntry } from "../../types/log";
 
 const EDGES = fixtureEdges("exactPair");
 
+const analysisItems = () => [
+  eventItem(1, recordFor(1).timestampEpoch, "error", "first failed"),
+  eventItem(2, recordFor(2).timestampEpoch, "info", "second ok"),
+];
+
 function analysisResult(sessionId: string, eventItems = 2, pageable = false) {
-  const items = [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")];
+  const items = analysisItems();
   const status = {
     sessionId,
     revision: 1,
@@ -171,7 +176,7 @@ beforeEach(() => {
   let built = 0;
   mocks.buildAnalysis.mockImplementation(async () => analysisResult(`session-${(built += 1)}`));
   mocks.queryWindow.mockImplementation(async (sessionId: string, startMs: number, endMs: number) => {
-    const items = [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")].filter(
+    const items = analysisItems().filter(
       (item) => item.timestampMs >= startMs && item.timestampMs <= endMs,
     );
     return {
@@ -257,7 +262,13 @@ describe("what the workspace gives the shared hook", () => {
     expect(list).toHaveFocus();
     expect(await within(list).findByRole("option", { name: /Exact/ })).toBeVisible();
     expect(mocks.buildAnalysis).toHaveBeenCalledTimes(3);
-    expect(mocks.buildAnalysis.mock.calls[2]?.[0].records).toBe(mocks.buildAnalysis.mock.calls[0]?.[0].records);
+    const first = mocks.buildAnalysis.mock.calls[0]?.[0];
+    const retried = mocks.buildAnalysis.mock.calls[2]?.[0];
+    // The archive adapter allocates a new array per build. Verify every input and the original Windows event identities.
+    expect(retried.records).toStrictEqual(first.records);
+    expect(retried.entries).toStrictEqual(first.entries);
+    expect(retried.coverageGaps).toStrictEqual(first.coverageGaps);
+    for (const [index, record] of first.records.entries()) expect(retried.records[index]).toBe(record);
     expect(screen.queryByText(/could not be built/i)).toBeNull();
   });
 

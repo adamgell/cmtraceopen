@@ -509,12 +509,11 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
-  // The shared keys of the gaps `diagnosis` was built from (its snapshot's input), by the ordinal
-  // the engine echoes on each row, set and cleared with it, so the rail claims only gaps of that
-  // summary whose rows it lists, never a gap that arrived since.
-  const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
-    useState<readonly string[] | null>(null);
+  const [diagnosis, setDiagnosis] = useState<{
+    summary: DiagnosisSummary;
+    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord>;
+    coverageInput: readonly string[];
+  } | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [analysisAttempt, retryAnalysis] = useReducer((attempt: number) => attempt + 1, 0);
   const diagnosisError = analysisError === null ? null : `Operational diagnosis could not be built: ${analysisError}`;
@@ -656,7 +655,6 @@ export function EventLogWorkspace() {
     }
 
     setDiagnosis(null);
-    setDiagnosisCoverageInput(null);
     setAnalysisError(null);
     setAnalysis(null);
     setLinks(undefined);
@@ -710,8 +708,16 @@ export function EventLogWorkspace() {
       const snapshot = pump.pending;
       pump.pending = null;
       pump.running = true;
+      // The grid can reassign IDs while the async builder sends chunks. Freeze the archive IDs
+      // for transport and keep their original objects so findings can check current membership.
+      const archiveEvidenceRecords = new Map<number, EvtxRecord>();
+      const analysisInputRecords = snapshot.records.map((record) => {
+        if (record.originKind !== "log") return record;
+        archiveEvidenceRecords.set(record.id, record);
+        return { ...record };
+      });
       void buildEventLogAnalysisSession({
-        records: snapshot.records,
+        records: analysisInputRecords,
         entries: snapshot.entries,
         coverageGaps: snapshot.coverageGaps,
         cancelled: () =>
@@ -761,10 +767,13 @@ export function EventLogWorkspace() {
               ...(snapshot.textLogsTimeClipped ? { textLogsTimeClipped: true } : {}),
             },
           });
-          setDiagnosis(result.diagnosis);
-          setDiagnosisCoverageInput(
-            coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
-          );
+          setDiagnosis({
+            summary: result.diagnosis,
+            archiveEvidenceRecords,
+            coverageInput: coverageInputKeys(
+              projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals,
+            ),
+          });
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -779,7 +788,6 @@ export function EventLogWorkspace() {
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
           setDiagnosis(null);
-          setDiagnosisCoverageInput(null);
           setAnalysisError(message);
         })
         .finally(() => {
@@ -1211,13 +1219,14 @@ export function EventLogWorkspace() {
               {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
               <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
                 <EvtxInsightsRail
-                  summary={diagnosis}
+                  summary={diagnosis?.summary ?? null}
                   records={analysisRecords}
+                  archiveEvidenceRecords={diagnosis?.archiveEvidenceRecords}
                   navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
                   pending={timelinePending}
                   error={diagnosisError}
                   scope={analysisScope}
-                  summaryCoverageInput={diagnosisCoverageInput}
+                  summaryCoverageInput={diagnosis?.coverageInput ?? null}
                 />
               </div>
             </aside>
