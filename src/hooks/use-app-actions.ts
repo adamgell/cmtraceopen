@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { exportDsregcmdShareableBundle, inspectPathKind, revealInFileManager } from "../lib/commands";
+import { getBaseName } from "../lib/file-paths";
 import {
   analyzeDsregcmdPath,
   analyzeDsregcmdSource,
@@ -16,7 +17,7 @@ import {
 } from "../lib/log-source";
 import { recordRecentPath, recordRecentSource } from "../lib/recent-entries";
 import { useFilterStore } from "../stores/filter-store";
-import { useLogStore } from "../stores/log-store";
+import { hasDisplayedEntries, useLogStore } from "../stores/log-store";
 import {
   isIntuneWorkspace,
   type WorkspaceId,
@@ -147,7 +148,7 @@ export interface AppActionHandlers {
   openKnownSourceById: (sourceId: string, trigger: string) => Promise<void>;
   pasteDsregcmdSource: () => Promise<void>;
   captureDsregcmdSource: () => Promise<void>;
-  exportDsregcmdBundle: () => Promise<void>;
+  exportDsregcmdBundle: () => Promise<void | { unrevealedFolderName: string }>;
   showFindBar: () => void;
   findNext: (trigger: string) => void;
   findPrevious: (trigger: string) => void;
@@ -178,6 +179,7 @@ export function useAppActions(): AppActionHandlers {
   const isLoading = useLogStore((state) => state.isLoading);
   const isPaused = useLogStore((state) => state.isPaused);
   const entriesCount = useLogStore((state) => state.entries.length);
+  const hasFindRows = useLogStore(hasDisplayedEntries);
   const activeSource = useLogStore((state) => state.activeSource);
   const openFilePath = useLogStore((state) => state.openFilePath);
   const selectedSourceFilePath = useLogStore(
@@ -289,7 +291,7 @@ export function useAppActions(): AppActionHandlers {
         (capabilities.tailing ?? false) &&
         !isLoading &&
         refreshSource !== null,
-      canFind: (capabilities.findBar ?? false) && entriesCount > 0,
+      canFind: (capabilities.findBar ?? false) && hasFindRows,
       hasFindSession,
       canFilter:
         (capabilities.findBar ?? false) &&
@@ -350,6 +352,7 @@ export function useAppActions(): AppActionHandlers {
     dsregcmdBundlePath,
     dsregcmdSource,
     entriesCount,
+    hasFindRows,
     filterError,
     findMatchCount,
     findQuery,
@@ -395,7 +398,7 @@ export function useAppActions(): AppActionHandlers {
       const workspaceDefinition = getWorkspace(workspace);
 
       if (workspaceDefinition.onOpenSource) {
-        await workspaceDefinition.onOpenSource(source, trigger);
+        if (await workspaceDefinition.onOpenSource(source, trigger) === false) return;
       } else if (!(await loadLogWorkspaceSource(source, trigger))) {
         return;
       }
@@ -419,14 +422,15 @@ export function useAppActions(): AppActionHandlers {
     async (path: string, trigger = "drag-drop.path-open") => {
       if (activeWorkspace === "dsregcmd") {
         useUiStore.getState().ensureWorkspaceVisible("dsregcmd", trigger);
-        await analyzeDsregcmdPath(path, { fallbackToFolder: true });
+        const opened = await analyzeDsregcmdPath(path, { fallbackToFolder: true });
+        if (opened === null) return;
         void recordRecentPath(path, "dsregcmd");
         return;
       }
 
       const workspaceDefinition = getWorkspace(activeWorkspace);
       if (workspaceDefinition.onOpenPath) {
-        await workspaceDefinition.onOpenPath(path);
+        await workspaceDefinition.onOpenPath(path, trigger);
         return;
       }
       if (workspaceDefinition.onOpenSource) {
@@ -622,6 +626,8 @@ export function useAppActions(): AppActionHandlers {
       return;
     }
 
+    const { resultRevision } = useDsregcmdStore.getState();
+
     const selected = await open({
       multiple: false,
       directory: true,
@@ -632,11 +638,23 @@ export function useAppActions(): AppActionHandlers {
       return;
     }
 
+    const current = useDsregcmdStore.getState();
+    if (
+      current.resultRevision !== resultRevision ||
+      current.sourceContext.bundlePath !== dsregcmdBundlePath
+    ) {
+      return;
+    }
+
     const exported = await exportDsregcmdShareableBundle(
       dsregcmdBundlePath,
       destinationPath,
     );
-    await revealInFileManager(exported.bundlePath);
+    try {
+      await revealInFileManager(exported.bundlePath);
+    } catch {
+      return { unrevealedFolderName: getBaseName(exported.bundlePath) };
+    }
   }, [dsregcmdBundlePath, isSourceCommandBusy]);
 
   const showFindBar = useCallback(() => {

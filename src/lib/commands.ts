@@ -2,13 +2,15 @@ import { isFirewallTimelineError } from "./timeline-errors";
 import { isFirewallCoverage, isFirewallDecoding, isFirewallRecord } from "./firewall";
 import type { FirewallControlToken } from "../types/log";
 import { invoke } from "@tauri-apps/api/core";
-import { boundUtf8WithDigest } from "./bounded-utf8";
+import {
+  EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
+  projectDiagnosisCoverageGaps,
+} from "./diagnosis-coverage-transport";
 import type {
   AggregateParseResult,
   FolderListingResult,
   KnownSourceMetadata,
   LogEntry,
-  LogFormat,
   LogSource,
   ParseResult,
   ParserKind,
@@ -27,13 +29,20 @@ import type {
   EventLogSourceManifest,
   EventLogSourceManifestEntry,
   EventLogSourceSelection,
+  EventQueryFilterSubset,
   DiagnosisOverview,
   EvtxCoverageGap,
   EvtxChannelInfo,
   EvtxParseResult,
   EvtxRecord,
+  EvtxTailBatch,
+  EvtxTailStatus,
 } from "../workspaces/event-log/types";
-import { assertParseResultShape } from "../workspaces/event-log/evtx-coverage";
+import {
+  assertParseResultShape,
+  isNativeCoverageGap,
+  parseU64Text,
+} from "../workspaces/event-log/evtx-coverage";
 import {
   assertUnifiedTimelineShape,
   type TimelineCorrelationEdge,
@@ -103,6 +112,77 @@ export type EvtxClearStatusResult =
 export interface EvtxClearResponse {
   channel: string;
   result: EvtxClearStatusResult;
+}
+
+/** What an EVTX subset is cut from: a registered channel, or an `.evtx` file on disk. */
+export type EvtxSubsetSourceKind = "channel" | "file";
+
+/**
+ * The events of one source that share a machine and a source channel. `EventRecordID` is only
+ * unique per log on the machine that wrote it, so a log that collects events (ForwardedEvents) can
+ * hold the same ID from two machines, or from two logs of one machine; the machine and the source
+ * channel are part of an event's identity and the export query names them.
+ */
+export interface EvtxSubsetRecordGroup {
+  /** `System/Computer` of these events. */
+  computer: string;
+  /** The events' own `System/Channel`. */
+  channel: string;
+  /** The captured events to verify after the export. */
+  records: EvtxSubsetRecord[];
+}
+
+export interface EvtxSubsetRecord {
+  /** Decimal System/EventRecordID, preserved without numeric conversion. */
+  recordId: string;
+  provider: string;
+  eventId: number;
+  timestamp: string;
+}
+
+/** One source log and the events to keep from it. */
+export interface EvtxSubsetSourceRequest {
+  kind: EvtxSubsetSourceKind;
+  /** The channel name, or the absolute `.evtx` path. */
+  path: string;
+  recordGroups: EvtxSubsetRecordGroup[];
+}
+
+/** Events on one side of the comparison between the request and the written file. */
+export interface EvtxSubsetIdDifference {
+  count: number;
+  /**
+   * The first few, as `EventRecordID 101 on HOST-A in System` (the machine and the log only when
+   * the event names them). Capped; `count` is the whole.
+   */
+  sample: string[];
+}
+
+export type EvtxSubsetFileStatus = "exported" | "failed";
+
+export interface EvtxSubsetFileResult {
+  kind: EvtxSubsetSourceKind;
+  sourcePath: string;
+  fileName: string;
+  outputPath: string;
+  /** Distinct events (machine, source channel and `EventRecordID`) that were asked for. */
+  requestedRecords: number;
+  status: EvtxSubsetFileStatus;
+  /** Events found by reading the written file back; null means "not verified", never zero. */
+  exportedRecords: number | null;
+  /** Requested events the file does not hold; null when the file could not be read back. */
+  missing: EvtxSubsetIdDifference | null;
+  /** Events the file holds that were not requested; null when it could not be read back. */
+  unrequested: EvtxSubsetIdDifference | null;
+  /** True only when the localized messages were archived next to the file. */
+  messagesArchived: boolean;
+  error: string | null;
+  warnings: string[];
+}
+
+export interface EvtxSubsetResult {
+  folder: string;
+  files: EvtxSubsetFileResult[];
 }
 
 export interface SystemDateTimePreferences {
@@ -341,6 +421,10 @@ async function invokeCommand(
     response = await invoke<unknown>(commandName, args);
   } catch (error) {
     if (commandName === "build_timeline_cmd" && isFirewallTimelineError(error)) throw error;
+    if (commandName === "evtx_export_subset" && typeof error === "object" && error !== null && isPlainDataObject(error)) {
+      const refused = readOwnStringData(error, "refused");
+      if (refused !== null) throw new EvtxSubsetRefusedError(refused);
+    }
     throw normalizeCommandInvokeError(commandName, error);
   }
 
@@ -377,7 +461,7 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
       isNullableCommandString(value.eventRecordIdText)
     ) ||
     typeof value.timestamp !== "string" ||
-    !isFiniteCommandNumber(value.timestampEpoch) ||
+    !(value.timestampEpoch === null || isFiniteCommandNumber(value.timestampEpoch)) ||
     typeof value.provider !== "string" ||
     typeof value.channel !== "string" ||
     !isFiniteCommandNumber(value.eventId) ||
@@ -392,6 +476,12 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
     typeof value.message !== "string" ||
     !Array.isArray(value.eventData) ||
     !value.eventData.every(isEvtxFieldResponse) ||
+    !(
+      value.insertionStrings === undefined ||
+      value.insertionStrings === null ||
+      (Array.isArray(value.insertionStrings) &&
+        value.insertionStrings.every((item: unknown) => typeof item === "string"))
+    ) ||
     typeof value.rawXml !== "string" ||
     typeof value.sourceLabel !== "string"
   ) {
@@ -410,6 +500,10 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
     (value.processId === undefined ||
       value.processId === null ||
       isFiniteCommandNumber(value.processId)) &&
+    (value.eventChannel === undefined ||
+      isNullableCommandString(value.eventChannel)) &&
+    (value.computerMissing === undefined || typeof value.computerMissing === "boolean") &&
+    (value.eventDescriptorMissing === undefined || typeof value.eventDescriptorMissing === "boolean") &&
     (value.activityId === undefined ||
       value.activityId === null ||
       typeof value.activityId === "string") &&
@@ -637,6 +731,7 @@ function isParseResultResponse(value: unknown): value is ParseResult {
     isFiniteCommandNumber(value.fileSize) &&
     isNullableCommandNumber(value.modifiedUnixMs) &&
     isFiniteCommandNumber(value.byteOffset) &&
+    (value.ordinaryTailSeed === undefined || typeof value.ordinaryTailSeed === "string") &&
     isFirewallSourceMetadata(value)
   );
 }
@@ -753,7 +848,7 @@ function isTimelineSourceMeta(value: unknown): boolean {
     typeof value.displayName === "string" &&
     typeof value.color === "string" &&
     isFiniteCommandNumber(value.entryCount) &&
-    (value.firewallExcluded == null || isNonNegativeCommandCount(value.firewallExcluded))
+    (value.timestampExcluded == null || isNonNegativeCommandCount(value.timestampExcluded))
   );
 }
 
@@ -827,6 +922,9 @@ function decodeTimelineBundle(
   }
   return value;
 }
+
+/** The native export refused the request before any file could be written. */
+export class EvtxSubsetRefusedError extends Error {}
 
 function invalidCommandResponse(commandName: string): never {
   throw new Error(`Command '${commandName}' returned an invalid response.`);
@@ -1080,6 +1178,7 @@ function decodeAggregateParseResult(
           isFiniteCommandNumber(file.parseErrors) &&
           isFiniteCommandNumber(file.fileSize) &&
           isFiniteCommandNumber(file.byteOffset) &&
+          (file.ordinaryTailSeed === undefined || typeof file.ordinaryTailSeed === "string") &&
           isFirewallSourceMetadata(file),
       ),
   });
@@ -1251,6 +1350,9 @@ const EVENT_LOG_SOURCE_COVERAGE_KINDS: readonly EventLogSourceCoverage["kind"][]
     "accessDenied",
     "missing",
     "empty",
+    "unmatchedWildcard",
+    "wildcardUnsupported",
+    "wildcardAccessDenied",
     "invalidPattern",
     "limitReached",
   ];
@@ -1378,6 +1480,91 @@ function decodeEventLogClearResponse(
   return invalidCommandResponse(commandName);
 }
 
+function isEventLogTailMode(value: unknown): value is EvtxTailStatus["mode"] {
+  return value === "subscription" || value === "polling" || value === "unsupported";
+}
+
+function isTailCoverage(value: unknown): value is EvtxCoverageGap[] {
+  return Array.isArray(value) && value.length <= 256 && value.every((gap) =>
+    isNativeCoverageGap(gap) && gap.source.trim().length > 0 &&
+    (gap.reason.trim().length > 0 || gap.kind === "tailDiagnosticsCoalesced")
+  );
+}
+
+function isEventLogTailRecord(value: unknown): value is EvtxRecord {
+  if (
+    !isEvtxRecordResponse(value) || !isNonNegativeCommandCount(value.id) ||
+    !isNonNegativeCommandCount(value.eventId) || value.eventId > 0xffff_ffff ||
+    (value.timestampEpoch !== null && !Number.isSafeInteger(value.timestampEpoch)) ||
+    !Number.isInteger(value.eventRecordId) || value.eventRecordId < 0
+  ) {
+    return false;
+  }
+  if (value.eventRecordIdText == null) return Number.isSafeInteger(value.eventRecordId);
+  if (value.eventRecordIdText.length > 20) return false;
+  const exactId = parseU64Text(value.eventRecordIdText);
+  return exactId !== null && exactId.toString() === value.eventRecordIdText &&
+    Number(exactId) === value.eventRecordId;
+}
+
+// The sender can only replay a loss after that send failed. Sibling diagnostics
+// have a separate sequence space, and callback failures have no sequence.
+function deliveryPrecedes(
+  gaps: readonly EvtxCoverageGap[],
+  source: string,
+  exclusive: number,
+): boolean {
+  return gaps.every((gap) =>
+    gap.kind !== "tailDelivery" || gap.source !== source || gap.tailSequence === undefined ||
+    (gap.tailLastSequence ?? gap.tailSequence) < exclusive
+  );
+}
+
+export function isEventLogTailBatch(
+  value: unknown,
+  sourceFor?: (requestId: string, channel: string) => string,
+): value is EvtxTailBatch {
+  return isCommandRecord(value) &&
+    typeof value.requestId === "string" && value.requestId.trim().length > 0 &&
+    typeof value.channel === "string" && value.channel.trim().length > 0 &&
+    isNonNegativeCommandCount(value.sequence) && value.sequence < Number.MAX_SAFE_INTEGER &&
+    (value.mode === "subscription" || value.mode === "polling") &&
+    Array.isArray(value.records) && value.records.every(isEventLogTailRecord) &&
+    isTailCoverage(value.coverageGaps) &&
+    deliveryPrecedes(
+      value.coverageGaps,
+      sourceFor?.(value.requestId, value.channel) ?? value.channel,
+      value.sequence,
+    );
+}
+
+class InvalidEventLogTailResponseError extends Error {
+  constructor(commandName: string) {
+    super(`Command '${commandName}' returned an invalid response.`);
+  }
+}
+
+/** A native invocation replied, but the reply could not establish tail ownership. */
+export function isInvalidEventLogTailResponse(error: unknown): boolean {
+  return error instanceof InvalidEventLogTailResponseError;
+}
+
+function isEventLogTailStatus(value: unknown): value is EvtxTailStatus {
+  return isCommandRecord(value) &&
+    typeof value.requestId === "string" && value.requestId.trim().length > 0 &&
+    typeof value.channel === "string" && value.channel.trim().length > 0 &&
+    isEventLogTailMode(value.mode) && typeof value.active === "boolean" &&
+    isNonNegativeCommandCount(value.nextSequence) && isTailCoverage(value.coverageGaps);
+}
+
+function decodeEventLogTailStatus(value: unknown, commandName: string): EvtxTailStatus {
+  if (!isEventLogTailStatus(value) ||
+      (value.active && (value.mode === "unsupported" || commandName === "evtx_stop_tail"))) {
+    throw new InvalidEventLogTailResponseError(commandName);
+  }
+  return value;
+}
+
 export async function expandEventLogSources(
   sources: EventLogSourceSelection[],
 ): Promise<EventLogSourceManifest> {
@@ -1406,6 +1593,131 @@ export async function clearEventLogChannel(
     return invalidCommandResponse("evtx_clear_channel");
   }
   return response;
+}
+
+function isEvtxSubsetIdDifference(value: unknown): boolean {
+  return (
+    value === null ||
+    (isCommandRecord(value) &&
+      isNonNegativeCommandCount(value.count) &&
+      isStringArray(value.sample) &&
+      value.sample.length <= value.count)
+  );
+}
+
+function isEvtxSubsetFileResult(value: unknown): value is EvtxSubsetFileResult {
+  return (
+    isCommandRecord(value) &&
+    hasCommandFields(value, {
+      kind: (field) => field === "channel" || field === "file",
+      sourcePath: (field) => typeof field === "string",
+      fileName: (field) => typeof field === "string",
+      outputPath: (field) => typeof field === "string",
+      requestedRecords: isNonNegativeCommandCount,
+      status: (field) => field === "exported" || field === "failed",
+      exportedRecords: (field) =>
+        field === null || isNonNegativeCommandCount(field),
+      missing: isEvtxSubsetIdDifference,
+      unrequested: isEvtxSubsetIdDifference,
+      messagesArchived: (field) => typeof field === "boolean",
+      error: (field) => field === null || typeof field === "string",
+      warnings: isStringArray,
+    })
+  );
+}
+
+function hasConsistentSubsetCounts(file: EvtxSubsetFileResult): boolean {
+  // All three counts come from the same read-back. The matched events must agree
+  // whether counted from the request or from the file.
+  const { exportedRecords, requestedRecords, missing, unrequested } = file;
+  if (exportedRecords === null) return missing === null && unrequested === null;
+  return (
+    file.status === "exported" &&
+    missing !== null && unrequested !== null &&
+    missing.count <= requestedRecords && unrequested.count <= exportedRecords &&
+    requestedRecords - missing.count === exportedRecords - unrequested.count
+  );
+}
+
+function decodeEventLogSubsetResult(
+  value: unknown,
+  commandName: string,
+): EvtxSubsetResult {
+  const result = decodeRecordResponse<EvtxSubsetResult>(value, commandName, {
+    folder: (field) => typeof field === "string",
+    files: (field) => Array.isArray(field) && field.every(isEvtxSubsetFileResult),
+  });
+  return result;
+}
+
+function requestedSubsetCount(source: EvtxSubsetSourceRequest): number {
+  const identities = new Set<string>();
+  for (const { computer, channel, records } of source.recordGroups) {
+    for (const { recordId: raw } of records) {
+      // Mirror the native best-effort count for failed sources without rounding large IDs.
+      const id = parseU64Text(raw);
+      if (id === null || id === 0n) continue;
+      identities.add(JSON.stringify([computer, channel, id.toString()]));
+    }
+  }
+  return identities.size;
+}
+
+/**
+ * Copies the given events out of live channels and `.evtx` files into new `.evtx` files in
+ * `folder`, one per source. The files are raw copies and are not redacted. Windows only.
+ */
+export async function exportEventLogSubset(
+  folder: string,
+  sources: EvtxSubsetSourceRequest[],
+): Promise<EvtxSubsetResult> {
+  const result = await invokeCommand("evtx_export_subset", { folder, sources });
+  // One file result per requested source, in request order. Anything else means the response does
+  // not describe this request, and showing it would report files that were never asked for.
+  if (
+    result.folder !== folder ||
+    result.files.length !== sources.length ||
+    result.files.some(
+      (file, index) =>
+        !hasConsistentSubsetCounts(file) ||
+        file.sourcePath !== sources[index].path ||
+        file.kind !== sources[index].kind ||
+        file.requestedRecords !== requestedSubsetCount(sources[index]),
+    )
+  ) {
+    return invalidCommandResponse("evtx_export_subset");
+  }
+  return result;
+}
+
+export async function startEventLogTail(args: {
+  channel: string;
+  requestId: string;
+  filter: EventQueryFilterSubset;
+  remoteMachine: string | null;
+}): Promise<EvtxTailStatus> {
+  const commandName = "evtx_start_tail";
+  const status = await invokeCommand(commandName, args);
+  const source = args.remoteMachine ? `${args.remoteMachine}/${args.channel}` : args.channel;
+  if (status.channel !== args.channel || status.requestId !== args.requestId ||
+      status.nextSequence !== 0 || !deliveryPrecedes(status.coverageGaps, source, 0)) {
+    throw new InvalidEventLogTailResponseError(commandName);
+  }
+  return status;
+}
+
+export async function stopEventLogTail(
+  requestId: string,
+  channel: string,
+  source = channel,
+): Promise<EvtxTailStatus> {
+  const commandName = "evtx_stop_tail";
+  const status = await invokeCommand(commandName, { requestId, channel });
+  if (status.channel !== channel || status.requestId !== requestId ||
+      !deliveryPrecedes(status.coverageGaps, source, status.nextSequence)) {
+    throw new InvalidEventLogTailResponseError(commandName);
+  }
+  return status;
 }
 
 const DIAGNOSIS_COVERAGE_STATES = new Set([
@@ -1594,7 +1906,16 @@ function isDiagnosisCoverageGap(value: unknown): value is DiagnosisCoverageGap {
     typeof value.state === "string" &&
     DIAGNOSIS_COVERAGE_STATES.has(value.state) &&
     isDiagnosisIdentityString(value.detail) &&
-    isDiagnosisEvidenceArray(value.evidence)
+    isDiagnosisEvidenceArray(value.evidence) &&
+    (value.inputIndices === undefined ||
+      (Array.isArray(value.inputIndices) &&
+        value.inputIndices.every(
+          (ordinal) =>
+            typeof ordinal === "number" &&
+            Number.isInteger(ordinal) &&
+            ordinal >= 0 &&
+            ordinal <= 0xffff_ffff,
+        )))
   );
 }
 
@@ -1602,6 +1923,7 @@ function isDiagnosisFinding(value: unknown): value is DiagnosisFinding {
   if (
     !isDiagnosisRecord(value) ||
     !isDiagnosisEvidenceArray(value.evidence) ||
+    !isDiagnosisInteger(value.evidenceOmitted) ||
     !Array.isArray(value.coverageGaps)
   ) {
     return false;
@@ -2257,110 +2579,12 @@ export async function queryEventLogAnalysisEdges(
   });
 }
 
-export const EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT = 4 * 1024;
-const EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT = 256;
-const DIAGNOSIS_COVERAGE_PROJECTION_SOURCE = "diagnosis-input-projection";
-const MAX_U64_TEXT = "18446744073709551615";
-
-function canonicalCoverageRecordIdText(value: string): string {
-  if (!/^\d+$/.test(value)) {
-    throw new Error("EventRecordID text must be an unsigned decimal integer.");
-  }
-  let firstSignificant = 0;
-  while (
-    firstSignificant < value.length - 1 &&
-    value.charCodeAt(firstSignificant) === 0x30
-  ) {
-    firstSignificant += 1;
-  }
-  const canonical = value.slice(firstSignificant);
-  if (
-    canonical.length > MAX_U64_TEXT.length ||
-    (canonical.length === MAX_U64_TEXT.length && canonical > MAX_U64_TEXT)
-  ) {
-    throw new Error("EventRecordID text exceeds the unsigned 64-bit range.");
-  }
-  return canonical;
-}
+export { EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT };
 
 function diagnosisCoverageGapsForTransport(
   coverageGaps: EvtxCoverageGap[],
 ): EvtxCoverageGap[] {
-  let compactedFieldCount = 0;
-  let transportChanged = false;
-  const projected = coverageGaps.map((gap) => {
-    const source = boundUtf8WithDigest(
-      gap.source,
-      EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
-    );
-    const reason = boundUtf8WithDigest(
-      gap.reason,
-      EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
-    );
-    const provider =
-      gap.providerMessage === undefined
-        ? undefined
-        : boundUtf8WithDigest(
-            gap.providerMessage.provider,
-            EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
-          );
-    const eventRecordIdText =
-      gap.eventRecordIdText === undefined
-        ? undefined
-        : canonicalCoverageRecordIdText(gap.eventRecordIdText);
-    compactedFieldCount += Number(source !== gap.source);
-    compactedFieldCount += Number(reason !== gap.reason);
-    compactedFieldCount += Number(
-      provider !== undefined && provider !== gap.providerMessage?.provider,
-    );
-    const unchanged =
-      source === gap.source &&
-      reason === gap.reason &&
-      provider === gap.providerMessage?.provider &&
-      eventRecordIdText === gap.eventRecordIdText;
-    transportChanged ||= !unchanged;
-    if (unchanged) return gap;
-    return {
-      ...gap,
-      source,
-      reason,
-      ...(eventRecordIdText === undefined ? {} : { eventRecordIdText }),
-      ...(gap.providerMessage === undefined
-        ? {}
-        : {
-            providerMessage: {
-              ...gap.providerMessage,
-              provider: provider!,
-            },
-          }),
-    };
-  });
-
-  if (
-    compactedFieldCount === 0 &&
-    projected.length <= EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT
-  ) {
-    return transportChanged ? projected : coverageGaps;
-  }
-
-  const retainedOriginalCount = Math.min(
-    projected.length,
-    EVENT_LOG_DIAGNOSIS_COVERAGE_GAP_LIMIT - 1,
-  );
-  const omittedOriginalGapCount = projected.length - retainedOriginalCount;
-  const fieldLabel = compactedFieldCount === 1 ? "field" : "fields";
-  const gapLabel = omittedOriginalGapCount === 1 ? "gap" : "gaps";
-  return [
-    ...projected.slice(0, retainedOriginalCount),
-    {
-      source: DIAGNOSIS_COVERAGE_PROJECTION_SOURCE,
-      kind: "limit",
-      reason:
-        `Diagnosis coverage transport compacted ${compactedFieldCount} oversized text ${fieldLabel} ` +
-        `to ${EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT} UTF-8 bytes and omitted ` +
-        `${omittedOriginalGapCount} original coverage ${gapLabel} to reserve this projection notice.`,
-    },
-  ];
+  return projectDiagnosisCoverageGaps(coverageGaps).gaps;
 }
 
 export async function diagnoseEventLogAnalysisSession(
@@ -2466,34 +2690,38 @@ export async function openLogSourceFolderAggregate(
   );
 }
 
+export type TailWatchControl = FirewallControlToken | number;
+export type TailWatchStart =
+  | { firewallControl: FirewallControlToken }
+  | { ordinaryWatchEpoch: number; ordinaryTailSeed: string; replayFromStart?: true };
+
+export async function allocateTailWatchEpoch(): Promise<number> {
+  return invokeCommand("allocate_tail_watch_epoch");
+}
+
+function tailWatchArgs(control: TailWatchControl) {
+  return typeof control === "number"
+    ? { ordinaryWatchEpoch: control }
+    : { firewallControl: control };
+}
+
 export async function startTail(
   path: string,
-  format: LogFormat,
-  byteOffset: number,
-  nextId: number,
-  nextLine: number,
-  firewallControl?: FirewallControlToken,
+  start: TailWatchStart,
 ): Promise<void> {
-  return invokeCommand("start_tail", {
-    path,
-    format,
-    byteOffset,
-    nextId,
-    nextLine,
-    ...(firewallControl ? { firewallControl } : {}),
-  });
+  return invokeCommand("start_tail", { path, ...start });
 }
 
-export async function stopTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("stop_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function stopTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("stop_tail", { path, ...tailWatchArgs(control) });
 }
 
-export async function pauseTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("pause_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function pauseTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("pause_tail", { path, ...tailWatchArgs(control) });
 }
 
-export async function resumeTail(path: string, firewallControl?: FirewallControlToken): Promise<void> {
-  return invokeCommand("resume_tail", { path, ...(firewallControl ? { firewallControl } : {}) });
+export async function resumeTail(path: string, control: TailWatchControl): Promise<void> {
+  return invokeCommand("resume_tail", { path, ...tailWatchArgs(control) });
 }
 
 export async function analyzeIntuneLogs(
@@ -2687,6 +2915,8 @@ export interface DnsLoggingStatus {
   debugLoggingEnabled: boolean;
   logFilePath: string | null;
   dhcpServerInstalled: boolean;
+  canRestoreLogging: boolean;
+  restoreError: string | null;
 }
 
 export async function checkDnsLoggingStatus(): Promise<DnsLoggingStatus> {
@@ -2695,6 +2925,10 @@ export async function checkDnsLoggingStatus(): Promise<DnsLoggingStatus> {
 
 export async function enableDnsDebugLogging(): Promise<string> {
   return invokeCommand("enable_dns_debug_logging");
+}
+
+export async function disableDnsDebugLogging(): Promise<string> {
+  return invokeCommand("disable_dns_debug_logging");
 }
 
 export interface DnsDhcpCollectionProgress {
@@ -2891,6 +3125,7 @@ export interface GraphAuthStatus {
   userPrincipalName: string | null;
   objectId: string | null;
   tenantId: string | null;
+  appRegistrationClientId: string | null;
   grantedScopes: string[];
   missingScopes: string[];
   expiresAt: number | null;
@@ -2955,6 +3190,7 @@ function isGraphAuthStatus(value: unknown): value is GraphAuthStatus {
     isNullableCommandString(value.userPrincipalName) &&
     isNullableCommandString(value.objectId) &&
     isNullableCommandString(value.tenantId) &&
+    isNullableCommandString(value.appRegistrationClientId) &&
     isStringArray(value.grantedScopes) &&
     isStringArray(value.missingScopes) &&
     (value.expiresAt === null ||
@@ -3098,6 +3334,22 @@ export async function graphAuthenticate(
   return invokeCommand(commandName, { attemptId });
 }
 
+export interface GraphAppRegistrationCredentials {
+  tenantId: string;
+  clientId: string;
+  clientSecret: string;
+}
+
+export async function graphAuthenticateAppRegistration(
+  attemptId: string,
+  credentials: GraphAppRegistrationCredentials,
+): Promise<GraphAuthAttemptResult> {
+  return invokeCommand("graph_authenticate_app_registration", {
+    attemptId,
+    ...credentials,
+  });
+}
+
 export async function graphCancelAuthentication(
   attemptId: string,
 ): Promise<boolean> {
@@ -3117,7 +3369,7 @@ export async function graphGetAuthStatus(): Promise<GraphAuthStatus> {
   return invokeCommand(commandName);
 }
 
-export async function graphSignOut(): Promise<void> {
+export async function graphSignOut(): Promise<GraphAuthStatus> {
   return invokeCommand("graph_sign_out");
 }
 
@@ -3270,6 +3522,9 @@ const COMMAND_DECODERS = {
   evtx_expand_sources: decodeEventLogSourceManifest,
   evtx_parse_manifest: decodeEventLogParseResult,
   evtx_clear_channel: decodeEventLogClearResponse,
+  evtx_export_subset: decodeEventLogSubsetResult,
+  evtx_start_tail: decodeEventLogTailStatus,
+  evtx_stop_tail: decodeEventLogTailStatus,
   evtx_create_export_session: decodeEventLogExportSessionStatus,
   evtx_append_export_chunk: decodeEventLogExportSessionStatus,
   evtx_finalize_export_session: decodeEventLogExportResult,
@@ -3321,6 +3576,10 @@ const COMMAND_DECODERS = {
       filePatterns: isStringArray,
     }),
   open_log_folder_aggregate: decodeAggregateParseResult,
+  allocate_tail_watch_epoch: (value: unknown, commandName: string) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0
+      ? value
+      : invalidCommandResponse(commandName),
   start_tail: decodeUnitResponse,
   stop_tail: decodeUnitResponse,
   pause_tail: decodeUnitResponse,
@@ -3357,6 +3616,20 @@ const COMMAND_DECODERS = {
       enrollmentEvidence: isNullableCommandRecord,
       activeEvidence: isNullableCommandRecord,
       scheduledTaskEvidence: isNullableCommandRecord,
+      maskedTaskMatches: (matches) => {
+        if (matches === undefined) return true;
+        if (!Array.isArray(matches) || !isCommandRecord(value)) return false;
+        const evidence = value.enrollmentEvidence;
+        const rows = isCommandRecord(evidence) ? evidence.enrollments : null;
+        const rowCount = Array.isArray(rows) ? rows.length : 0;
+        return matches.every(
+          (row) =>
+            Array.isArray(row) &&
+            row.every(
+              (index) => isNonNegativeCommandCount(index) && index < rowCount,
+            ),
+        );
+      },
       eventLogAnalysis: isNullableCommandRecord,
     }),
   capture_dsregcmd: (value, commandName) =>
@@ -3439,8 +3712,11 @@ const COMMAND_DECODERS = {
       debugLoggingEnabled: (field) => typeof field === "boolean",
       logFilePath: isNullableCommandString,
       dhcpServerInstalled: (field) => typeof field === "boolean",
+      canRestoreLogging: (field) => typeof field === "boolean",
+      restoreError: (field) => field === null || (typeof field === "string" && field.length <= 512),
     }),
   enable_dns_debug_logging: decodeStringResponse,
+  disable_dns_debug_logging: decodeStringResponse,
   collect_dns_dhcp_from_domain: (value, commandName) =>
     decodeRecordResponse<DnsDhcpCollectionResult>(value, commandName, {
       bundlePath: (field) => typeof field === "string",
@@ -3538,10 +3814,11 @@ const COMMAND_DECODERS = {
   graph_cancel_esp_diagnostics: decodeUnitResponse,
   graph_reserve_interactive_operation: decodeGraphInteractiveOperationTicket,
   graph_authenticate: decodeGraphAuthAttemptResult,
+  graph_authenticate_app_registration: decodeGraphAuthAttemptResult,
   graph_cancel_authentication: decodeBooleanResponse,
   graph_request_missing_permissions: decodeGraphPermissionUpgradeResult,
   graph_get_auth_status: decodeGraphAuthStatus,
-  graph_sign_out: decodeUnitResponse,
+  graph_sign_out: decodeGraphAuthStatus,
   graph_resolve_guids: (value, commandName) =>
     decodeRecordResponse<GraphResolutionResult>(value, commandName, {
       resolved: isCommandRecord,

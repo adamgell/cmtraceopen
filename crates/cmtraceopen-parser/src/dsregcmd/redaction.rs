@@ -80,11 +80,16 @@
 //! a fifth (Ruling 5). A lane that forked the derivation would keep the unkeyed
 //! one, and the fix would not reach it.
 
-use chrono::{DateTime, Utc};
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+
+use aho_corasick::{AhoCorasick, BuildError};
+use jiff::Timestamp;
 
 use crate::intune::apps::windows::common::{
-    caseless_equal, find_ignore_case, fold_with_offsets, redact_field_value, redact_text,
-    FoldedChar,
+    append_caseless_char, caseless_key, redact_field_value, redact_text,
+    redact_text_with_field_spans, starts_wrapped_upn, MAX_REDACTION_TEXT_BYTES,
+    REDACTION_OVERSIZE_MARKER,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -112,34 +117,51 @@ const KIND_THUMBPRINT: &str = "thumbprint";
 const KIND_UPN: &str = "upn";
 const KIND_HOST: &str = "host";
 
-/// Shortest classified value scrubbed out of free text.
+/// Minimum length for unbounded matching and for classifying a display name.
 ///
 /// A tenant display name can be a short ordinary word, and a value that short
 /// cannot be told apart from prose once it sits unlabelled in a sentence.
 /// Scrubbing it would mangle readable evidence without protecting anything the
-/// typed field does not already cover. The floor stays below the shortest real
-/// domain, device id and thumbprint, so every shaped identifier is still
-/// covered.
-const MIN_SCRUBBED_LITERAL_BYTES: usize = 6;
+/// typed field does not already cover.
+///
+const MIN_UNBOUNDED_LITERAL_BYTES: usize = 6;
 
-/// Shortest value a **typed** sensitive field may contribute.
-///
-/// Below the ordinary floor, because a typed field is what makes the value an
-/// identity: a four-character NetBIOS domain is real, and one was leaking from a
-/// live capture's prose while its typed field was masked.
-///
-/// Not zero, because the reason for the ordinary floor does not vanish at two
-/// characters: `ad` matches as a standalone word in any sentence, so a typed path
-/// with no floor of its own mangled prose the lane had deliberately left alone —
-/// which `a_short_value_does_not_scrub_unrelated_narrative` in this crate's
-/// export-boundary test caught. Bounded matching is not enough on its own: a
-/// short ordinary word is *often* a bounded token.
-///
-/// So the resulting policy is: a typed-sensitive value of four or five bytes may
-/// be scrubbed, at boundaries only. Below four bytes it stays out of generic
-/// narrative replacement because the observed false-positive risk is too high;
-/// a field-specific treatment can be added if evidence ever supports one.
-const MIN_TYPED_SENSITIVE_LITERAL_BYTES: usize = 4;
+/// Shortest typed identifier admitted to the generic scrub. Four- and five-byte
+/// identities require token boundaries. Shorter values can be masked in explicit fields.
+const MIN_SCRUBBED_IDENTIFIER_BYTES: usize = 4;
+
+#[derive(Clone)]
+struct ClassifiedLiteral {
+    kind: &'static str,
+    canonical: String,
+    token: String,
+    requires_boundary: bool,
+    derived_host: bool,
+}
+
+// Charge every overlapping hit before looking up its folded key.
+const MAX_MATCH_BYTES_PER_GAP: usize = 4 * 1024 * 1024;
+
+fn on_token_boundary(
+    haystack: &str,
+    start: usize,
+    end: usize,
+    before: Option<char>,
+    after: Option<char>,
+) -> bool {
+    fn continues_identifier(mut neighbors: impl Iterator<Item = char>) -> bool {
+        // A dot joins adjacent identifier components but can also end a sentence.
+        let adjacent = match neighbors.next() {
+            Some('.') => neighbors.next(),
+            character => character,
+        };
+        adjacent
+            .is_some_and(|character| character.is_alphanumeric() || matches!(character, '-' | '_'))
+    }
+
+    !continues_identifier(haystack[..start].chars().rev().chain(before))
+        && !continues_identifier(haystack[end..].chars().chain(after))
+}
 
 /// Every identity value this lane classified, paired with the token that
 /// replaces it.
@@ -154,353 +176,201 @@ const MIN_TYPED_SENSITIVE_LITERAL_BYTES: usize = 4;
 /// that write a case mapping out (`İ` against `i` plus U+0307).
 #[derive(Default)]
 struct IdentityLiterals {
-    /// Classified literals, longest literal first.
-    ///
-    /// The scrub does not depend on that order —
-    /// [`IdentityLiterals::leftmost_longest_match`] takes the longest match at
-    /// the leftmost position itself, so a literal that sits inside a longer one
-    /// still cannot cut the longer one in half — but the table is left in the
-    /// order it has always held rather than reshuffled for no observable
-    /// difference.
-    values: Vec<ClassifiedLiteral>,
-}
-
-/// One classified identity, paired with the token that replaces it.
-struct ClassifiedLiteral {
-    /// The value as classified, canonicalized.
-    literal: String,
-    /// The value's byte length as it was found, before canonicalization.
-    ///
-    /// Lowercasing can change byte length — `İ` is two bytes and canonicalizes
-    /// to three — so measuring the canonical form at match time would let a value
-    /// clear one floor and be judged against a different length than the one the
-    /// floor was applied to. Both decisions read this field so they cannot
-    /// disagree, and it is the length the insertion floor was applied to.
-    ///
-    /// When a caseless-equal spelling is merged into an existing entry this holds
-    /// the **minimum** of the lengths seen. Merging may only ever make an entry
-    /// more conservatively bounded: using the latest spelling's length would let a
-    /// shorter spelling inherit a longer one's length and lose the boundary guard.
-    literal_bytes: usize,
-    /// The token every spelling of this identity reaches.
-    token: String,
-    /// How the value was found, which is what authorizes replacing it and how it
-    /// is matched. One property rather than a stored boundary flag, so the two
-    /// cannot drift apart.
-    origin: LiteralOrigin,
-}
-
-impl ClassifiedLiteral {
-    /// Whether a match of this literal has to sit on a token boundary.
-    fn requires_boundary(&self) -> bool {
-        self.origin.requires_boundary(self.literal_bytes)
-    }
-}
-
-/// Where a classified literal came from, which is what authorizes replacing it.
-///
-/// The ordinary six-byte floor exists because a short value in prose cannot be
-/// told apart from the sentence around it: scrubbing one mangles readable
-/// evidence without protecting anything a typed field does not already cover.
-/// That reasoning does not reach a value the capture put in a **typed sensitive
-/// field**, because the field is what makes it an identity and it is masked there
-/// either way. Length alone therefore cannot be the whole test, and the typed
-/// value gets its own insertion path rather than a lower floor.
-///
-/// The origin is passed in when a value is registered rather than inferred from
-/// the `kind` at the match site: a `kind` names the token vocabulary — which token
-/// a value reaches — and says nothing about how the value was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LiteralOrigin {
-    /// Read out of a typed field this lane masks, so it is an identity whatever
-    /// its length.
-    TypedSensitive,
-    /// Derived from a typed value rather than observed on its own: the short
-    /// hostname of a classified FQDN.
-    DerivedFromTyped,
-    /// A value with no field behind it, which is what the ordinary floor is for.
-    ///
-    /// No producer in this lane yet — every literal it classifies comes from a
-    /// typed field — so this variant holds the policy's *other* insertion path
-    /// open and pins the floor with a test, rather than leaving unstated the rule
-    /// that a caller with no field must still clear it.
-    #[allow(dead_code)]
-    ObservedNarrative,
-}
-
-impl LiteralOrigin {
-    /// The shortest value this origin may contribute.
-    ///
-    /// A typed field is a different authorization from length, not the absence of
-    /// one: it lowers the bar far enough for a short real identifier to count, and
-    /// keeps it above the length at which a value is indistinguishable from the
-    /// text around it.
-    fn floor(self) -> usize {
-        match self {
-            Self::TypedSensitive => MIN_TYPED_SENSITIVE_LITERAL_BYTES,
-            Self::DerivedFromTyped | Self::ObservedNarrative => MIN_SCRUBBED_LITERAL_BYTES,
-        }
-    }
-
-    /// Whether a value of this origin and length is replaced only where the
-    /// characters around it could not continue an identifier.
-    ///
-    /// Two cases are bounded. A *short* value is, because it occurs as a fragment
-    /// of something longer far more easily than a full identity does: `ACME` sits
-    /// inside `ACMECORP`, `MYACME` and `ACME2`. A *derived* value is, because it is
-    /// a fragment by construction: the short hostname sits inside
-    /// `HELPDESK-LAPTOP011`. A value that cleared the floor and was named outright
-    /// keeps the substring behaviour this lane has always had, which is what makes
-    /// a domain lose inside `dc1.corp.contoso.com`.
-    fn requires_boundary(self, literal_len: usize) -> bool {
-        match self {
-            Self::DerivedFromTyped => true,
-            Self::TypedSensitive => literal_len < MIN_SCRUBBED_LITERAL_BYTES,
-            Self::ObservedNarrative => false,
-        }
-    }
-
-    /// The origin two registrations of one literal leave behind.
-    ///
-    /// A registration from a typed field wins over one that merely derived the
-    /// value, so an identity never stays narrower than the lane's own evidence
-    /// for it.
-    fn widen(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::TypedSensitive, _) | (_, Self::TypedSensitive) => Self::TypedSensitive,
-            _ => self,
-        }
-    }
+    // The matcher picks the longest span at the leftmost position independently of key order.
+    values: BTreeMap<String, ClassifiedLiteral>,
+    matcher: OnceCell<Result<AhoCorasick, BuildError>>,
 }
 
 impl IdentityLiterals {
-    /// Classify one identity value. Values too short to be told apart from
-    /// prose are skipped rather than scrubbed out of narrative over-eagerly.
-    fn push(&mut self, value: &str, kind: &str, origin: LiteralOrigin) {
-        let Some(token) = self.push_literal(value, kind, origin) else {
-            // Refused, so there is no token for a derived form to share either.
+    /// Classify an identifier using its original trimmed length. Canonical case
+    /// mapping can expand a spelling past the boundary threshold.
+    fn push_identifier(&mut self, value: &str, kind: &'static str) {
+        let literal = value.trim();
+        if literal.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
+            return;
+        }
+        self.insert(literal, kind, literal.len() < MIN_UNBOUNDED_LITERAL_BYTES);
+        if kind != KIND_HOST {
+            return;
+        }
+        let Some((short, _)) = literal.split_once('.') else {
             return;
         };
+        let short = short.trim();
+        if short.len() < MIN_UNBOUNDED_LITERAL_BYTES {
+            return;
+        }
+        // Bind a short host name to the full name's existing token.
+        let token = self.token_for(literal).expect("registered host").to_owned();
+        let canonical = canonical_identity(short);
+        self.values
+            .entry(caseless_key(&canonical))
+            .or_insert(ClassifiedLiteral {
+                kind,
+                canonical,
+                token,
+                requires_boundary: true,
+                derived_host: true,
+            });
+    }
 
-        // A host is the one identity this lane classifies whose short form is a
-        // *separate* literal in the capture: an event record names the machine by
-        // FQDN while the messages around it name the same machine by its short
-        // form. Classifying only the FQDN therefore masked the field it came from
-        // and published the machine in every narrative mention — 190 occurrences
-        // in a live capture. Both spellings reach one token, because they are one
-        // machine.
-        //
-        // The short form passes the same floor below. That minimum is a shared
-        // contract this lane does not change here (issue #646).
-        if kind == KIND_HOST {
-            if let Some((short, _)) = value.trim().split_once('.') {
-                if !short.is_empty() {
-                    self.push_alias(short, &token);
+    // Facts keep only the final value, but earlier identities can still occur in prose.
+    fn collect_status_identities(&mut self, capture: &str) {
+        for (key, range) in super::parser::status_identity_ranges(capture) {
+            let value = &capture[range];
+            let kind = status_identity_kind(&key);
+            if key == "tenantname" {
+                self.push_display_name(value, kind);
+            } else {
+                self.push_identifier(value, kind);
+            }
+            if matches!(key.as_str(), "tenantid" | "deviceid") {
+                let inner = super::parser::id_token(value);
+                if inner != value {
+                    self.push_identifier(inner, kind);
                 }
             }
         }
     }
 
-    /// Classify one literal and return the token it reaches.
-    ///
-    /// `None` when the value is below the scrub floor, so a caller that meant to
-    /// share the token with a derived form knows there is none to share.
-    fn push_literal(&mut self, value: &str, kind: &str, origin: LiteralOrigin) -> Option<String> {
+    /// Classify a display name, which may be a short ordinary word.
+    fn push_display_name(&mut self, value: &str, kind: &'static str) {
         let literal = value.trim();
-        if literal.is_empty() {
-            return None;
-        }
-
-        // The floor is unchanged for a value with no field behind it. A typed
-        // field is a different authorization: the field is what says the value is
-        // an identity, so length settles less — but it still settles something,
-        // which is why the typed path has its own floor rather than none.
-        if literal.len() < origin.floor() {
-            return None;
-        }
-
-        // The table is keyed by, holds, and mints from the canonical form, so a
-        // second spelling of an identity already classified cannot reach a
-        // second token.
-        let canonical = canonical_identity(literal);
-        if let Some(existing) = self
-            .values
-            .iter_mut()
-            .find(|existing| caseless_equal(&existing.literal, &canonical))
-        {
-            // An entry first learned as a derived form widens when a typed field
-            // holds the value outright, rather than staying narrower than the
-            // lane's own evidence for it.
-            //
-            // The byte length is the *minimum* of the spellings seen, never the
-            // latest. A caseless-equal spelling can be shorter as found — `İabc`
-            // is five bytes and its decomposed twin is six, both canonicalizing to
-            // the same string — and taking the longer one would drop the boundary
-            // guard from the shorter spelling that needed it. Merging may only ever
-            // make an entry more conservatively bounded, never less.
-            existing.literal_bytes = existing.literal_bytes.min(literal.len());
-            existing.origin = existing.origin.widen(origin);
-            return Some(existing.token.clone());
-        }
-
-        let token = identity_token(literal, kind);
-        self.values.push(ClassifiedLiteral {
-            literal: canonical,
-            literal_bytes: literal.len(),
-            token: token.clone(),
-            origin,
-        });
-        self.sort_values();
-        Some(token)
-    }
-
-    /// Classify a derived form that has to reach the token of an identity the
-    /// capture already named, rather than minting a second one for one machine.
-    fn push_alias(&mut self, value: &str, token: &str) {
-        let literal = value.trim();
-        if literal.len() < MIN_SCRUBBED_LITERAL_BYTES {
+        if literal.len() < MIN_UNBOUNDED_LITERAL_BYTES {
             return;
         }
-
-        let canonical = canonical_identity(literal);
-        if let Some(existing) = self
-            .values
-            .iter_mut()
-            .find(|existing| caseless_equal(&existing.literal, &canonical))
-        {
-            // A derived form never narrows an identity the capture named outright.
-            // The byte length still takes the minimum of the spellings seen, for
-            // the same reason as in `push_literal`: merging must not be able to
-            // lengthen the value an entry is measured as and drop its guard.
-            existing.literal_bytes = existing.literal_bytes.min(literal.len());
-            existing.origin = existing.origin.widen(LiteralOrigin::DerivedFromTyped);
-            return;
-        }
-
-        self.values.push(ClassifiedLiteral {
-            literal: canonical,
-            literal_bytes: literal.len(),
-            token: token.to_string(),
-            origin: LiteralOrigin::DerivedFromTyped,
-        });
-        self.sort_values();
+        self.insert(literal, kind, false);
     }
 
-    fn sort_values(&mut self) {
-        self.values.sort_by(|left, right| {
-            right
-                .literal
-                .len()
-                .cmp(&left.literal.len())
-                .then_with(|| left.literal.cmp(&right.literal))
-        });
+    /// Preserve the first token and the more conservative rule for equal spellings.
+    fn insert(&mut self, literal: &str, kind: &'static str, requires_boundary: bool) {
+        self.matcher.take();
+        let canonical = canonical_identity(literal);
+        let entry = self
+            .values
+            .entry(caseless_key(&canonical))
+            .and_modify(|entry| {
+                // A direct observation supersedes a boundary used only for an alias.
+                entry.requires_boundary =
+                    requires_boundary || (!entry.derived_host && entry.requires_boundary);
+                entry.derived_host = false;
+            })
+            .or_insert_with(|| ClassifiedLiteral {
+                kind,
+                canonical,
+                token: identity_token(literal, kind),
+                requires_boundary,
+                derived_host: false,
+            });
+        // Match the full braced spelling before a shorter literal can claim the opening brace.
+        if let Some(guid) = super::extended::unbraced_guid(&entry.canonical) {
+            let alias = caseless_key(&format!("{{{guid}}}"));
+            let classified = entry.clone();
+            self.values.insert(alias, classified);
+        }
     }
 
     /// The token this identity already reached, when it is one of the classified
     /// ones. Caseless-equal spellings are one identity, so they all reach the
     /// token the table minted for the first of them.
+    fn classified(&self, value: &str) -> Option<&ClassifiedLiteral> {
+        self.values.get(&caseless_key(&canonical_identity(value)))
+    }
+
     fn token_for(&self, value: &str) -> Option<&str> {
-        let canonical = canonical_identity(value);
-        self.values
-            .iter()
-            .find(|existing| caseless_equal(&existing.literal, &canonical))
-            .map(|existing| existing.token.as_str())
+        self.classified(value).map(|entry| entry.token.as_str())
     }
 
     /// Replace every occurrence of a classified literal, whatever its case.
     ///
-    /// Runs after the shared grammar in every free-text pipeline: the shaped
+    /// Runs on source gaps after the shared grammar in each free-text pipeline:
+    /// generated spans are copied by the projection. The shaped
     /// rules must see the original text, or scrubbing a tenant domain on its
     /// own would break the mail-address match on a principal name that contains
     /// it and leak the local part.
     fn scrub(&self, value: &str) -> String {
+        self.scrub_gap(value, None, None)
+    }
+
+    fn scrub_gap(&self, value: &str, before: Option<char>, after: Option<char>) -> String {
+        self.scrub_matching(value, |start, end| {
+            on_token_boundary(value, start, end, before, after)
+        })
+    }
+
+    fn scrub_matching(&self, value: &str, at_boundary: impl Fn(usize, usize) -> bool) -> String {
         if self.values.is_empty() {
             return value.to_string();
         }
 
-        // One folded view of the text, shared by every literal. The fold is the
-        // grammar's, not this lane's.
-        let folded = fold_with_offsets(value);
-        let mut scrubbed = String::with_capacity(value.len());
-        let mut cursor = 0;
+        // Reuse one search automaton across all source gaps in this projection.
+        // A long repeated prefix must not restart a search at every source byte.
+        let Ok(matcher) = self
+            .matcher
+            .get_or_init(|| AhoCorasick::new(self.values.keys()))
+        else {
+            return "[redacted]".to_owned();
+        };
 
-        while let Some((start, end, token)) = self.leftmost_longest_match(value, &folded, cursor) {
-            scrubbed.push_str(&value[cursor..start]);
-            scrubbed.push_str(token);
-            cursor = end;
+        // A key can expand a source character. Accept only matches whose
+        // endpoints coincide with the start and end of whole source characters.
+        let mut key = String::with_capacity(value.len());
+        let mut spans = Vec::new();
+        for (start, ch) in value.char_indices() {
+            let key_start = key.len() + usize::from(!key.is_empty());
+            append_caseless_char(&mut key, ch);
+            spans.push((key_start..key.len(), start..start + ch.len_utf8()));
         }
-        scrubbed.push_str(&value[cursor..]);
-        scrubbed
-    }
 
-    /// The leftmost match, longest at that position, as `(start, end, token)`
-    /// with byte offsets into `haystack` itself.
-    ///
-    /// Each literal asks the grammar's cursor search for its next occurrence at
-    /// or after `cursor`; the leftmost of those answers wins, and a tie there
-    /// goes to the longest match, so a literal that sits inside a longer one can
-    /// never cut the longer one in half.
-    fn leftmost_longest_match<'a>(
-        &'a self,
-        haystack: &str,
-        folded: &[FoldedChar],
-        cursor: usize,
-    ) -> Option<(usize, usize, &'a str)> {
-        let mut best: Option<(usize, usize, &'a str)> = None;
-        for entry in &self.values {
-            let Some((start, end)) = next_acceptable_match(entry, haystack, folded, cursor) else {
+        // A longer match may be ineligible at its boundary, and raw token
+        // spellings cannot shield identifiers. Filter before breaking ties.
+        let mut matches = BTreeMap::new();
+        let mut remaining = MAX_MATCH_BYTES_PER_GAP;
+        for hit in matcher.find_overlapping_iter(&key) {
+            let Some(next) = remaining.checked_sub(hit.end() - hit.start()) else {
+                return REDACTION_OVERSIZE_MARKER.to_owned();
+            };
+            remaining = next;
+            let literal = &self.values[&key[hit.range()]];
+            if literal.canonical == literal.token {
+                continue;
+            }
+            let Ok(first) = spans.binary_search_by_key(&hit.start(), |(range, _)| range.start)
+            else {
                 continue;
             };
-            let replaces = best.is_none_or(|(best_start, best_end, _)| {
-                start < best_start || (start == best_start && end > best_end)
-            });
-            if replaces {
-                best = Some((start, end, entry.token.as_str()));
+            let Ok(last) = spans.binary_search_by_key(&hit.end(), |(range, _)| range.end) else {
+                continue;
+            };
+            let start = spans[first].1.start;
+            let end = spans[last].1.end;
+            if literal.requires_boundary && !at_boundary(start, end) {
+                continue;
+            }
+            let best = matches
+                .entry(start)
+                .or_insert((end, literal.token.as_str()));
+            if end > best.0 {
+                *best = (end, &literal.token);
             }
         }
-        best
-    }
-}
-
-/// Whether a character could continue an identifier, so a short or derived value
-/// must not be replaced across it.
-fn continues_identifier(character: char) -> bool {
-    character.is_alphanumeric() || matches!(character, '-' | '_' | '.')
-}
-
-/// Whether `haystack[start..end]` sits on a token boundary.
-fn on_token_boundary(haystack: &str, start: usize, end: usize) -> bool {
-    let before = haystack[..start].chars().next_back();
-    let after = haystack[end..].chars().next();
-    !before.is_some_and(continues_identifier) && !after.is_some_and(continues_identifier)
-}
-
-/// The next match of `entry` at or after `cursor` that the entry's own boundary
-/// rule accepts.
-///
-/// A bounded alias can still reach a later occurrence when the first one it
-/// finds is a fragment of something longer, so the search steps past a rejected
-/// match rather than giving up on the literal.
-fn next_acceptable_match(
-    entry: &ClassifiedLiteral,
-    haystack: &str,
-    folded: &[FoldedChar],
-    cursor: usize,
-) -> Option<(usize, usize)> {
-    let mut from = cursor;
-
-    while let Some((start, end)) = find_ignore_case(haystack, &entry.literal, folded, from) {
-        if !entry.requires_boundary() || on_token_boundary(haystack, start, end) {
-            return Some((start, end));
+        let mut scrubbed = String::with_capacity(value.len());
+        let mut cursor = 0;
+        let mut masked_end = 0;
+        for (start, (end, token)) in matches {
+            if start >= cursor {
+                if start > masked_end {
+                    scrubbed.push_str(&value[masked_end..start]);
+                }
+                scrubbed.push_str(token);
+                cursor = end;
+            }
+            // A displaced hit can cover more source without displacing the next token.
+            masked_end = masked_end.max(end);
         }
-
-        // `start` is a byte offset into `haystack` itself, so stepping one
-        // character past it cannot desynchronize the folded view.
-        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        from = start + step;
+        scrubbed.push_str(&value[masked_end..]);
+        scrubbed
     }
-
-    None
 }
 
 /// The canonical form every classification keys on and mints from: trimmed and
@@ -518,7 +388,8 @@ fn next_acceptable_match(
 /// The fold is Unicode-aware (`to_lowercase`, not `to_ascii_lowercase`), because
 /// a non-ASCII letter has to fold the same way here as it does in the scrub.
 fn canonical_identity(value: &str) -> String {
-    value.trim().to_lowercase()
+    let value = value.trim();
+    super::extended::enrollment_guid_key(value).unwrap_or_else(|| value.to_lowercase())
 }
 
 /// The token an identity value reaches, wherever it is projected.
@@ -530,12 +401,16 @@ fn canonical_identity(value: &str) -> String {
 /// value with no distinctive shape is minted through the shared minter.
 fn identity_token(value: &str, kind: &str) -> String {
     let canonical = canonical_identity(value);
-    let shaped = redact_text(&canonical);
-    if shaped == canonical {
-        redact_field_value(kind, &canonical)
-    } else {
-        shaped
-    }
+    // Whole grammar tokens are already masked. A partial match still leaves
+    // source text, so mask the complete shaped value as one typed identity.
+    redact_field_value(kind, &redact_text(&canonical))
+}
+
+/// Match the SCP collector's keyword syntax, including superseded values.
+fn scp_tenant_keyword(keyword: &str) -> Option<(&str, &str)> {
+    let (label, value) = keyword.trim().split_once(':')?;
+    let value = value.trim();
+    (matches!(label, "azureADName" | "azureADId") && !value.is_empty()).then_some((label, value))
 }
 
 /// The projection: the classification above, applied to a whole analysis.
@@ -544,10 +419,93 @@ struct Projection {
 }
 
 impl Projection {
+    fn masked_enrollment_keys(&self, result: &DsregcmdAnalysisResult) -> Vec<String> {
+        let registry = result
+            .enrollment_evidence
+            .iter()
+            .flat_map(|evidence| &evidence.enrollments)
+            .filter_map(|entry| entry.guid.as_deref());
+        let tasks = result
+            .scheduled_task_evidence
+            .iter()
+            .flat_map(|evidence| &evidence.enterprise_mgmt_guids)
+            .map(String::as_str);
+        let keys: std::collections::HashSet<_> = registry
+            .chain(tasks)
+            .filter_map(super::extended::enrollment_guid_key)
+            .collect();
+        // Inspect all keys before inserting aliases so the matcher is built only once here.
+        let mut masked = Vec::new();
+        for key in keys {
+            let braced = format!("{{{key}}}");
+            if self.text(&key) != key || self.text(&braced) != braced {
+                masked.push(key);
+            }
+        }
+        masked
+    }
+
+    fn classify_enrollment_keys(&mut self, result: &DsregcmdAnalysisResult) {
+        for key in self.masked_enrollment_keys(result) {
+            self.literals.push_identifier(&key, "sensitive");
+        }
+    }
+
+    fn scheduled_tasks(
+        &self,
+        result: &DsregcmdAnalysisResult,
+    ) -> (Option<DsregcmdScheduledTaskEvidence>, Vec<Vec<usize>>) {
+        use super::extended::enrollment_guid_key;
+        use std::collections::HashMap;
+
+        let mut masked = result.masked_task_matches.clone();
+        let Some(tasks) = result
+            .scheduled_task_evidence
+            .clone()
+            .and_then(DsregcmdScheduledTaskEvidence::validated)
+        else {
+            return (None, masked);
+        };
+        if tasks.enterprise_mgmt_guids.is_empty() {
+            return (Some(tasks), masked);
+        }
+
+        // Keep the original key for matching whenever projection masks any part of it.
+        let mut slots = HashMap::new();
+        let mut visible = Vec::new();
+        for guid in tasks.enterprise_mgmt_guids {
+            let Some(key) = enrollment_guid_key(&guid) else {
+                continue;
+            };
+            if self.literals.token_for(&key).is_none() {
+                visible.push(guid);
+            } else {
+                slots.insert(key, masked.len());
+                masked.push(Vec::new());
+            }
+        }
+        if let Some(registry) = &result.enrollment_evidence {
+            for (index, entry) in registry.enrollments.iter().enumerate() {
+                let Some(key) = entry.guid.as_deref().and_then(enrollment_guid_key) else {
+                    continue;
+                };
+                if let Some(&slot) = slots.get(&key) {
+                    masked[slot].push(index);
+                }
+            }
+        }
+        let evidence = (!visible.is_empty()).then_some(DsregcmdScheduledTaskEvidence {
+            enterprise_mgmt_guids: visible,
+        });
+        (evidence, masked)
+    }
+
     /// A free-text field: the shared grammar first, then this lane's literal
     /// scrub.
     fn text(&self, value: &str) -> String {
-        self.literals.scrub(&redact_text(value))
+        crate::diagnosis::map_event_source_gaps(value, |source, before, after, _| {
+            self.literals.scrub_gap(source, before, after)
+        })
     }
 
     fn text_opt(&self, value: &Option<String>) -> Option<String> {
@@ -569,18 +527,43 @@ impl Projection {
     fn identity(&self, value: &Option<String>, kind: &str) -> Option<String> {
         value
             .as_deref()
-            .map(|value| match self.literals.token_for(value) {
-                Some(token) => token.to_string(),
-                None => identity_token(value, kind),
-            })
+            .map(|value| self.identity_value(value, kind))
+    }
+
+    fn identity_value(&self, value: &str, kind: &str) -> String {
+        match self.literals.classified(value) {
+            // Raw mask spellings can contain other identities. Recheck them
+            // using the first classification, even across different fields.
+            Some(entry) if entry.token == entry.canonical => {
+                redact_field_value(entry.kind, &self.literals.scrub(&entry.token))
+            }
+            Some(entry) => entry.token.clone(),
+            None => identity_token(value, kind),
+        }
     }
 }
 
 /// Project a fully assembled analysis into the form callers may publish.
 pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisResult {
-    let projection = Projection {
-        literals: collect_identity_literals(result),
-    };
+    project_analysis(result, collect_identity_literals(result))
+}
+
+pub(super) fn redacted_capture_analysis(
+    result: &DsregcmdAnalysisResult,
+    capture: &str,
+) -> DsregcmdAnalysisResult {
+    let mut literals = collect_identity_literals(result);
+    literals.collect_status_identities(capture);
+    project_analysis(result, literals)
+}
+
+fn project_analysis(
+    result: &DsregcmdAnalysisResult,
+    literals: IdentityLiterals,
+) -> DsregcmdAnalysisResult {
+    let mut projection = Projection { literals };
+    projection.classify_enrollment_keys(result);
+    let (scheduled_task_evidence, masked_task_matches) = projection.scheduled_tasks(result);
 
     DsregcmdAnalysisResult {
         facts: projection.facts(&result.facts),
@@ -603,10 +586,8 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
             .active_evidence
             .as_ref()
             .map(|active| projection.active_evidence(active)),
-        scheduled_task_evidence: result
-            .scheduled_task_evidence
-            .as_ref()
-            .map(|scheduled| projection.scheduled_task_evidence(scheduled)),
+        scheduled_task_evidence,
+        masked_task_matches,
         event_log_analysis: result
             .event_log_analysis
             .as_ref()
@@ -628,10 +609,67 @@ pub fn redacted_analysis(result: &DsregcmdAnalysisResult) -> DsregcmdAnalysisRes
 /// read it back from a bundle, so masking where it is *stored* would change what
 /// they conclude rather than what they publish.
 pub fn redacted_status_text(input: &str) -> String {
-    Projection {
-        literals: capture_literals(input),
+    if input.len() > MAX_REDACTION_TEXT_BYTES {
+        return REDACTION_OVERSIZE_MARKER.to_owned();
     }
-    .text(input)
+    redact_status(input, &capture_literals(input))
+}
+
+fn redact_status(input: &str, literals: &IdentityLiterals) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut start = 0;
+    for end in super::parser::blank_field_boundaries(input).chain([input.len()]) {
+        let section = redact_status_section(&input[start..end], literals);
+        if section.len() > MAX_REDACTION_TEXT_BYTES - output.len() {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        }
+        output.push_str(&section);
+        start = end;
+    }
+    output
+}
+
+fn status_identity_kind(key: &str) -> &'static str {
+    match key {
+        "deviceid" => KIND_DEVICE,
+        "thumbprint" => KIND_THUMBPRINT,
+        "useridentity" => KIND_UPN,
+        _ => KIND_TENANT,
+    }
+}
+
+fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
+    redact_text_with_field_spans(input, |prepared| {
+        // Mask short identities only in their typed spans and retain padded IDs whole.
+        let mut spans: Vec<_> = super::parser::status_identity_ranges(prepared)
+            .filter(|(key, range)| match key.as_str() {
+                "domainname" | "tenantname" => range.len() < MIN_UNBOUNDED_LITERAL_BYTES,
+                "useridentity" => {
+                    range.len() < MIN_UNBOUNDED_LITERAL_BYTES
+                        && !(prepared[range.clone()].ends_with('@')
+                            && starts_wrapped_upn(&prepared[range.start..]))
+                }
+                "tenantid" | "deviceid" => prepared[range.clone()].contains(char::is_whitespace),
+                _ => false,
+            })
+            .map(|(key, range)| {
+                let value = &prepared[range.clone()];
+                let kind = status_identity_kind(&key);
+                let token = literals
+                    .token_for(value)
+                    .map_or_else(|| identity_token(value, kind), str::to_owned);
+                (range, token)
+            })
+            .collect();
+        // A domain such as JOINED must not rewrite the AzureAdJoined field name.
+        spans.extend(super::parser::status_label_ranges(prepared).map(|range| {
+            let label = prepared[range.clone()].to_owned();
+            (range, label)
+        }));
+        spans.sort_unstable_by_key(|(range, _)| range.start);
+        spans
+    })
+    .map_source_gaps(|source, before, after| literals.scrub_gap(source, before, after))
 }
 
 /// One text artifact of a capture bundle: where it sits in the bundle, and what
@@ -679,8 +717,9 @@ pub struct DsregcmdBundleArtifact {
 /// so the projected set is a new value rather than a mutation of the raw one.
 ///
 /// An artifact whose path identifies it as JSON is projected as JSON — parsed,
-/// every decoded string value projected, serialized back as valid JSON — and
-/// every other artifact keeps the line-oriented pass. The two are not
+/// every decoded string value projected, serialized back as valid JSON. Status
+/// files use the capture projection and other text keeps the line-oriented pass.
+/// The JSON and line-oriented passes are not
 /// interchangeable: a real event log escapes its message text, so a
 /// `DOMAIN\account` account name reaches the line-oriented pass preceded by the
 /// `t` of an escaped tab, and `t` is an identifier character, so the boundary
@@ -697,21 +736,63 @@ pub struct DsregcmdBundleArtifact {
 pub fn redacted_bundle_artifacts(
     capture_text: &str,
     evidence: DsregcmdBundleEvidence,
-    artifacts: Vec<DsregcmdBundleArtifact>,
-    evaluated_at: DateTime<Utc>,
+    mut artifacts: Vec<DsregcmdBundleArtifact>,
+    evaluated_at: Timestamp,
 ) -> Result<Vec<DsregcmdBundleArtifact>, String> {
-    let projection = Projection {
-        literals: bundle_literals(capture_text, evidence, evaluated_at)?,
-    };
+    let mut output_paths = std::collections::HashSet::new();
+    for artifact in &artifacts {
+        let path = artifact.relative_path.replace('\\', "/");
+        // The native writer regenerates the root manifest.
+        if !path.eq_ignore_ascii_case("manifest.json") && !output_paths.insert(caseless_key(&path))
+        {
+            return Err("Cannot export a bundle with duplicate artifact paths.".into());
+        }
+    }
+
+    let (projection, decoded) =
+        bundle_projection(capture_text, evidence, &mut artifacts, evaluated_at)?;
 
     artifacts
         .into_iter()
-        .map(|artifact| {
-            let text = if is_json_artifact(&artifact.relative_path) {
-                project_json_artifact(&projection, &artifact.relative_path, &artifact.text)?
+        .zip(decoded)
+        .map(|(artifact, json)| {
+            projection.check_export_name(&artifact.relative_path)?;
+            let path = artifact.relative_path.as_str();
+            // Dots can delimit a name or occur inside a classified domain. Match the whole literal first.
+            if projection.literals.scrub_matching(path, |start, end| {
+                (start == 0 || path[..start].ends_with(['/', '\\', '.']))
+                    && (end == path.len() || path[end..].starts_with(['/', '\\', '.']))
+            }) != path
+            {
+                return Err("Cannot export a bundle with a sensitive artifact path".into());
+            }
+            // A file extension can hide a short identifier at the end of the stem.
+            if let Some((stem, _)) = artifact
+                .relative_path
+                .rsplit(['/', '\\'])
+                .next()
+                .and_then(|name| name.rsplit_once('.'))
+            {
+                projection.check_export_name(stem)?;
+            }
+            let is_status = is_status_artifact(path);
+            let text = if let Some(value) = json {
+                project_json_artifact(&projection, path, value)?
+            } else if is_status {
+                redact_status(&artifact.text, &projection.literals)
             } else {
                 project_artifact_text(&projection, &artifact.text)
             };
+
+            // JSON serialization leaves the omission marker unchanged.
+            if text.contains(REDACTION_OVERSIZE_MARKER) {
+                let error = if is_status {
+                    "Cannot export status exceeding the redaction limit"
+                } else {
+                    "Cannot export artifact containing a redaction omission marker"
+                };
+                return Err(error.into());
+            }
 
             Ok(DsregcmdBundleArtifact {
                 relative_path: artifact.relative_path,
@@ -731,20 +812,22 @@ pub fn redacted_bundle_artifacts(
 /// different verdicts (nine findings instead of ten on the machine this was
 /// measured on).
 ///
-/// Splitting is safe for these artifacts because they put one value per line —
-/// a `dsregcmd /status` field, one registry value, one JSON value — and a
-/// multi-line value is escaped rather than embedded. So masking per line reaches
-/// every value the whole-file pass reached, while the grammar is never handed an
-/// input it would refuse.
+/// Registry exports and other plain-text artifacts are processed one line at a time.
+/// Status files keep wrapped identities with their labels, and JSON files are projected
+/// from decoded values before reaching this helper.
 ///
-/// The bound that remains is stated rather than implied: a *single* line longer
-/// than the grammar's input bound would still be replaced wholesale. None of
-/// these artifacts produces one, and the alternative — chunking at an arbitrary
-/// offset — could split an identifier across two chunks and leave it unmasked.
+/// If any line produces an omission marker, the bundle export rejects the artifact.
 fn project_artifact_text(projection: &Projection, text: &str) -> String {
     text.split_inclusive('\n')
         .map(|line| projection.text(line))
         .collect()
+}
+
+fn is_status_artifact(relative_path: &str) -> bool {
+    relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("dsregcmd-status.txt"))
 }
 
 /// Whether an artifact's path identifies it as JSON, which is what decides how
@@ -760,17 +843,19 @@ fn is_json_artifact(relative_path: &str) -> bool {
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("json"))
 }
 
+const EVENTS_ARTIFACT: &str = "evidence/event-logs/dsregcmd-events.json";
+
 /// Project a JSON artifact by projecting its **decoded** string values.
 ///
 /// Parsing is what takes the encoding out of the boundary question. In the
-/// serialized form the domain in `\tUser Name:\tDOMAIN\\adam_admin\r\n` is
+/// serialized form the domain in `\tUser Name:\tDOMAIN\\demo_admin\r\n` is
 /// preceded by the `t` of an escaped tab, which the generic matcher reads as an
 /// identifier character and refuses to cross. In the decoded form it is
 /// preceded by a tab, which the same matcher already treats as a boundary — the
 /// same way it treats the account form in non-JSON text.
 ///
-/// Numbers, booleans, nulls and object keys are left exactly as they are: they
-/// carry no identity text, and a key is schema rather than capture content.
+/// Object keys must survive unchanged to preserve the schema. Refuse an
+/// identity-bearing key before publication, including inside nested arrays.
 ///
 /// The re-serialized form is compact rather than a replica of the input's
 /// whitespace, and object members come out in the map's own order rather than
@@ -782,15 +867,16 @@ fn is_json_artifact(relative_path: &str) -> bool {
 fn project_json_artifact(
     projection: &Projection,
     relative_path: &str,
-    text: &str,
+    mut value: serde_json::Value,
 ) -> Result<String, String> {
-    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
-        format!(
-            "Refusing to project '{relative_path}': it is identified as JSON but does not parse ({error})."
-        )
-    })?;
-
-    project_json_value(projection, &mut value);
+    let scope = if relative_path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {
+        JsonScope::Events
+    } else if relative_path.eq_ignore_ascii_case("evidence/connectivity/scp-query.json") {
+        JsonScope::Scp
+    } else {
+        JsonScope::Other
+    };
+    project_json_value(projection, &mut value, scope)?;
 
     serde_json::to_string(&value).map_err(|error| {
         format!(
@@ -799,25 +885,87 @@ fn project_json_artifact(
     })
 }
 
-/// Apply the projection to every string value in a JSON tree, recursively.
-fn project_json_value(projection: &Projection, value: &mut serde_json::Value) {
+#[derive(Clone, Copy)]
+enum JsonScope {
+    Events,
+    Entries,
+    Entry,
+    Scp,
+    ScpKeywords,
+    ScpKeyword,
+    Tenant,
+    Host,
+    Other,
+}
+
+/// Project decoded values and verify names before serializing the JSON tree.
+fn project_json_value(
+    projection: &Projection,
+    value: &mut serde_json::Value,
+    scope: JsonScope,
+) -> Result<(), String> {
+    if matches!(scope, JsonScope::Host | JsonScope::Tenant)
+        && !value.is_string()
+        && !value.is_null()
+    {
+        return Err("Cannot export a malformed typed identity".into());
+    }
+    if matches!(scope, JsonScope::Entry) && !value.is_object() {
+        return Err("Cannot export event log entries without named fields".into());
+    }
     match value {
-        serde_json::Value::String(text) => *text = projection.text(text),
+        serde_json::Value::String(text) => {
+            *text = match scope {
+                JsonScope::Host => projection.identity_value(text, KIND_HOST),
+                JsonScope::Tenant => projection.identity_value(text, KIND_TENANT),
+                JsonScope::ScpKeyword => projection.scp_keyword(text),
+                _ => projection.text(text),
+            };
+        }
         serde_json::Value::Array(items) => {
-            for item in items.iter_mut() {
-                project_json_value(projection, item);
+            let child = match scope {
+                JsonScope::Entries => JsonScope::Entry,
+                JsonScope::ScpKeywords => JsonScope::ScpKeyword,
+                _ => JsonScope::Other,
+            };
+            for item in items {
+                project_json_value(projection, item, child)?;
             }
         }
         serde_json::Value::Object(members) => {
-            for member in members.values_mut() {
-                project_json_value(projection, member);
+            for (key, member) in members {
+                projection.check_export_name(key)?;
+                let child = match (scope, key.as_str()) {
+                    (JsonScope::Events, "entries") => JsonScope::Entries,
+                    (JsonScope::Scp, "tenantDomain" | "azureadId") => JsonScope::Tenant,
+                    (JsonScope::Scp, "keywords") => JsonScope::ScpKeywords,
+                    (JsonScope::Entry, "computer") | (JsonScope::Scp, "domainController") => {
+                        JsonScope::Host
+                    }
+                    _ if !member.is_null()
+                        && crate::diagnosis::may_label_sensitive_event_field(key.trim()) =>
+                    {
+                        *member = serde_json::Value::String("restricted".into());
+                        continue;
+                    }
+                    _ => JsonScope::Other,
+                };
+                project_json_value(projection, member, child)?;
             }
         }
         serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {}
     }
+    Ok(())
 }
 
 impl Projection {
+    fn check_export_name(&self, name: &str) -> Result<(), String> {
+        if self.text(name) != name {
+            return Err("Cannot export a bundle with a sensitive artifact path or JSON key".into());
+        }
+        Ok(())
+    }
+
     fn facts(&self, facts: &DsregcmdFacts) -> DsregcmdFacts {
         DsregcmdFacts {
             join_state: DsregcmdJoinState {
@@ -961,6 +1109,8 @@ impl Projection {
             capture_confidence: derived.capture_confidence,
             capture_confidence_reason: self.text(&derived.capture_confidence_reason),
             mdm_enrolled: derived.mdm_enrolled,
+            confirmed_enrollment_count: derived.confirmed_enrollment_count,
+            mdm_urls_present: derived.mdm_urls_present,
             missing_mdm: derived.missing_mdm,
             compliance_url_present: derived.compliance_url_present,
             missing_compliance_url: derived.missing_compliance_url,
@@ -1099,27 +1249,21 @@ impl Projection {
         }
     }
 
+    fn scp_keyword(&self, keyword: &str) -> String {
+        let Some((label, value)) = scp_tenant_keyword(keyword) else {
+            return self.text(keyword);
+        };
+        format!("{label}:{}", self.identity_value(value, KIND_TENANT))
+    }
+
     fn scp_query(&self, scp: &DsregcmdScpQueryResult) -> DsregcmdScpQueryResult {
         DsregcmdScpQueryResult {
             scp_found: scp.scp_found,
             tenant_domain: self.identity(&scp.tenant_domain, KIND_TENANT),
             azuread_id: self.identity(&scp.azuread_id, KIND_TENANT),
-            keywords: self.texts(&scp.keywords),
-            domain_controller: self.text_opt(&scp.domain_controller),
+            keywords: scp.keywords.iter().map(|s| self.scp_keyword(s)).collect(),
+            domain_controller: self.identity(&scp.domain_controller, KIND_HOST),
             error: self.text_opt(&scp.error),
-        }
-    }
-
-    fn scheduled_task_evidence(
-        &self,
-        scheduled: &DsregcmdScheduledTaskEvidence,
-    ) -> DsregcmdScheduledTaskEvidence {
-        DsregcmdScheduledTaskEvidence {
-            // EnterpriseMgmt task GUIDs are schedule identifiers; the shared
-            // grammar documents GUIDs as correlation keys rather than
-            // organization identifiers, and the event-log diagnostics match
-            // enrollment records to them by value.
-            enterprise_mgmt_guids: scheduled.enterprise_mgmt_guids.clone(),
         }
     }
 
@@ -1254,7 +1398,7 @@ fn collect_identity_literals(result: &DsregcmdAnalysisResult) -> IdentityLiteral
     if let Some(enrollment) = &result.enrollment_evidence {
         for entry in &enrollment.enrollments {
             if let Some(upn) = entry.upn.as_deref() {
-                literals.push(upn, KIND_UPN, LiteralOrigin::TypedSensitive);
+                literals.push_identifier(upn, KIND_UPN);
             }
         }
     }
@@ -1272,52 +1416,224 @@ fn collect_identity_literals(result: &DsregcmdAnalysisResult) -> IdentityLiteral
 
 /// The identity literals one capture's command output contributes.
 ///
-/// Output that does not parse is not an error here; the classification simply
-/// has nothing to read.
+/// A snippet with no publishable facts can still contain repeated identities.
 fn capture_literals(capture_output: &str) -> IdentityLiterals {
     let mut literals = IdentityLiterals::default();
     if let Ok(facts) = super::parser::parse_dsregcmd(capture_output) {
         collect_fact_literals(&facts, &mut literals);
     }
+    literals.collect_status_identities(capture_output);
     literals
 }
 
-/// The identity literals one whole capture contributes.
-///
-/// The assembled analysis already carries every class this lane classifies —
-/// the command output's own facts, the enrollment UPNs, the SCP domain and
-/// directory id, and the event-log computer names — so its classification is
-/// read directly rather than rebuilt beside it. A second collector would be a
-/// second list, and a class added to the analysis would then reach the typed
-/// projection while quietly missing the hand-off.
-///
-/// Refuse publication when the capture cannot be classified. Falling back to
-/// the same invalid capture would discard the evidence's identity literals.
-fn bundle_literals(
+/// Only GUIDs under sensitive labels enter the bundle's literal table.
+fn collect_json_guids(value: &serde_json::Value, literals: &mut IdentityLiterals) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_guids(item, literals);
+            }
+        }
+        serde_json::Value::Object(members) => {
+            for (key, member) in members {
+                if let Some(text) = member.as_str().filter(|text| {
+                    super::extended::enrollment_guid_key(text.trim()).is_some()
+                        && crate::diagnosis::may_label_sensitive_event_field(key.trim())
+                }) {
+                    literals.push_identifier(text, "sensitive");
+                } else {
+                    collect_json_guids(member, literals);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Classify assembled evidence first so its typed identities keep their tokens.
+/// A JoinInfo key can survive without a corresponding status or SCP field.
+fn bundle_projection(
     capture_text: &str,
     evidence: DsregcmdBundleEvidence,
-    evaluated_at: DateTime<Utc>,
-) -> Result<IdentityLiterals, String> {
+    artifacts: &mut [DsregcmdBundleArtifact],
+    evaluated_at: Timestamp,
+) -> Result<(Projection, Vec<Option<serde_json::Value>>), String> {
+    if capture_text.len() > MAX_REDACTION_TEXT_BYTES
+        || artifacts.iter().any(|artifact| {
+            artifact.text.len() > MAX_REDACTION_TEXT_BYTES
+                && is_status_artifact(&artifact.relative_path)
+        })
+    {
+        return Err("Cannot export status exceeding the redaction limit".into());
+    }
     let result = super::analyze_text_with_evidence_preserving_local_values(
         capture_text,
         evidence,
         evaluated_at,
     )
     .map_err(|_| "Cannot export bundle: dsregcmd capture classification failed".to_string())?;
-    Ok(collect_identity_literals(&result))
+    let mut literals = collect_identity_literals(&result);
+    literals.collect_status_identities(capture_text);
+    // A second status file can identify unlabelled values in other artifacts.
+    for artifact in artifacts.iter() {
+        if is_status_artifact(&artifact.relative_path) && artifact.text != capture_text {
+            literals.collect_status_identities(&artifact.text);
+        }
+    }
+    let mut decoded = Vec::with_capacity(artifacts.len());
+    let mut joininfo_structure = Vec::new();
+    for artifact in artifacts {
+        let path = &artifact.relative_path;
+        if is_json_artifact(path) {
+            let value =
+                serde_json::from_str(&std::mem::take(&mut artifact.text)).map_err(|_| {
+                    if path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {
+                        "Cannot export malformed dsregcmd-events.json"
+                    } else {
+                        "Cannot export malformed JSON artifact"
+                    }
+                })?;
+            collect_json_guids(&value, &mut literals);
+            decoded.push(Some(value));
+        } else {
+            decoded.push(None);
+            if path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("reg"))
+            {
+                collect_joininfo_keys(&artifact.text, &mut literals, &mut joininfo_structure)?;
+            }
+        }
+    }
+    // The registry and task readers require GUIDs. A file cannot carry the
+    // separate masked matches available to the in-memory analysis.
+    let projection = Projection { literals };
+    if joininfo_structure
+        .into_iter()
+        .any(|name| projection.text(name) != name)
+    {
+        return Err("Cannot export bundle without preserving JoinInfo registry names".into());
+    }
+    if !projection.masked_enrollment_keys(&result).is_empty() {
+        return Err(
+            "Cannot export bundle without losing enrollment evidence during masking".into(),
+        );
+    }
+    Ok((projection, decoded))
+}
+
+/// Only the immediate child identifies the join. A key alone does not
+/// establish a tenant. Descendants can contain unrelated correlation IDs.
+fn collect_joininfo_keys<'a>(
+    text: &'a str,
+    literals: &mut IdentityLiterals,
+    structure: &mut Vec<&'a str>,
+) -> Result<(), String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    const INVALID: &str = "Cannot export bundle with a malformed JoinInfo registry key";
+    const KIND: &str = "joininfo";
+    static ROOT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i-u)(?:HKEY_LOCAL_MACHINE|HKLM)\\SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo\\")
+            .expect("JoinInfo registry root")
+    });
+    static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A(?:[[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}|[[:xdigit:]]{40}|[[:xdigit:]]{64})\z")
+            .expect("JoinInfo GUID or certificate thumbprint")
+    });
+
+    fn component(part: &str) -> Result<&str, &'static str> {
+        let value = part
+            .strip_prefix('{')
+            .and_then(|inner| inner.strip_suffix('}'))
+            .unwrap_or(part);
+        if value.is_empty() {
+            return Err(INVALID);
+        }
+        // An earlier export may have masked the same identity at any depth.
+        if value.contains(['[', ']'])
+            && (!value.starts_with('[')
+                || !value.ends_with(']')
+                || redact_field_value(KIND, value) != value)
+        {
+            return Err(INVALID);
+        }
+        Ok(value)
+    }
+
+    let mut in_joininfo_child = false;
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_joininfo_child = false;
+        } else if in_joininfo_child {
+            let (name, value) = line.split_once('=').unwrap_or((line, ""));
+            if name.trim().eq_ignore_ascii_case("\"IdpDomain\"") {
+                structure.push(name.trim());
+                let domain = value
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .ok_or(INVALID)?;
+                if domain.contains(['"', '\\']) || domain.chars().any(char::is_control) {
+                    return Err(INVALID.into());
+                }
+                let domain = domain.trim();
+                if domain.is_empty() || redact_field_value(KIND_TENANT, domain) == domain {
+                    continue;
+                }
+                if domain.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
+                    return Err(INVALID.into());
+                }
+                literals.push_identifier(domain, KIND_TENANT);
+                continue;
+            }
+        }
+        let Some(root) = ROOT.find(line) else {
+            continue;
+        };
+        if !matches!(line[..root.start()].trim_end(), "[" | "[-") {
+            return Err(INVALID.into());
+        }
+        structure.push(&line[..root.end()]);
+        let path = line[root.end()..]
+            .strip_suffix(']')
+            .ok_or(INVALID)?
+            .trim_end();
+        let mut parts = path.split('\\');
+        let id = component(parts.next().ok_or(INVALID)?)?;
+        in_joininfo_child = parts.clone().next().is_none();
+        for part in parts {
+            component(part)?;
+        }
+        if id.starts_with('[') {
+            continue;
+        }
+        if !IDENTIFIER.is_match(id) {
+            return Err(INVALID.into());
+        }
+        literals.push_identifier(id, KIND);
+    }
+    Ok(())
 }
 
 fn collect_fact_literals(facts: &DsregcmdFacts, literals: &mut IdentityLiterals) {
+    // The tenant name is a display name -- a label someone chose, which may be a
+    // short ordinary word -- and is the one field here whose shape says nothing
+    // about whether the text is an identity.
+    if let Some(value) = facts.tenant_details.tenant_name.as_deref() {
+        literals.push_display_name(value, KIND_TENANT);
+    }
+
     for (value, kind) in [
         (facts.tenant_details.tenant_id.as_deref(), KIND_TENANT),
-        (facts.tenant_details.tenant_name.as_deref(), KIND_TENANT),
         (facts.tenant_details.domain_name.as_deref(), KIND_TENANT),
         (facts.device_details.device_id.as_deref(), KIND_DEVICE),
         (facts.device_details.thumbprint.as_deref(), KIND_THUMBPRINT),
         (facts.diagnostics.user_identity.as_deref(), KIND_UPN),
     ] {
         if let Some(value) = value {
-            literals.push(value, kind, LiteralOrigin::TypedSensitive);
+            literals.push_identifier(value, kind);
         }
     }
 }
@@ -1328,10 +1644,18 @@ fn collect_active_evidence_into(
 ) {
     if let Some(scp) = &evidence.scp_query {
         if let Some(domain) = scp.tenant_domain.as_deref() {
-            literals.push(domain, KIND_TENANT, LiteralOrigin::TypedSensitive);
+            literals.push_identifier(domain, KIND_TENANT);
         }
         if let Some(azuread_id) = scp.azuread_id.as_deref() {
-            literals.push(azuread_id, KIND_TENANT, LiteralOrigin::TypedSensitive);
+            literals.push_identifier(azuread_id, KIND_TENANT);
+        }
+        if let Some(controller) = scp.domain_controller.as_deref() {
+            literals.push_identifier(controller, KIND_HOST);
+        }
+        for keyword in &scp.keywords {
+            if let Some((_, value)) = scp_tenant_keyword(keyword) {
+                literals.push_identifier(value, KIND_TENANT);
+            }
         }
     }
 }
@@ -1339,7 +1663,7 @@ fn collect_active_evidence_into(
 fn collect_event_log_into(analysis: &EventLogAnalysis, literals: &mut IdentityLiterals) {
     for entry in &analysis.entries {
         if let Some(computer) = entry.computer.as_deref() {
-            literals.push(computer, KIND_HOST, LiteralOrigin::TypedSensitive);
+            literals.push_identifier(computer, KIND_HOST);
         }
     }
 }
@@ -1355,17 +1679,17 @@ mod tests {
             },
         },
         redacted_bundle_artifacts, redacted_status_text, DsregcmdBundleArtifact, IdentityLiterals,
-        LiteralOrigin, KIND_HOST, KIND_TENANT,
+        KIND_HOST, KIND_TENANT,
     };
     use crate::intune::apps::windows::ime::models::{
         EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogEntry, EventLogSeverity,
     };
-    use chrono::{DateTime, Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
 
-    fn evaluated_at() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-03-10T10:30:00Z")
+    fn evaluated_at() -> Timestamp {
+        "2026-03-10T10:30:00Z"
+            .parse()
             .expect("fixed fixture evaluation instant")
-            .with_timezone(&Utc)
     }
 
     /// A capture carrying one identifier of every class this projection masks.
@@ -1565,6 +1889,141 @@ mod tests {
     /// One text reaches one token even when two fields classify it under two
     /// kinds.
     ///
+    /// A four-byte domain is still a domain.
+    ///
+    /// The field said so. Before this, `corp` was masked in its typed field while
+    /// a sentence naming it kept the value verbatim, so one export carried two
+    /// contradictory statements about the same identity.
+    #[test]
+    fn an_identifier_below_the_display_floor_is_scrubbed() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("corp", KIND_TENANT);
+
+        let token = literals
+            .token_for("corp")
+            .expect("the domain was classified");
+        assert!(token.starts_with("[tenant:"), "the field names it: {token}");
+        assert_eq!(
+            literals.scrub("The device is joined to corp."),
+            format!("The device is joined to {token}."),
+        );
+    }
+
+    /// Two characters are still too few, whatever the field says.
+    ///
+    /// The floor that protects prose from `ad` is the reason the display-name
+    /// rule exists at all, and an identifier field does not lift it far enough to
+    /// lose that: every occurrence of those two characters in a capture would be
+    /// rewritten otherwise.
+    #[test]
+    fn a_short_identifier_below_the_identifier_floor_keeps_the_floor() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("ad", KIND_TENANT);
+
+        assert_eq!(literals.values.len(), 0, "nothing was classified");
+        assert_eq!(literals.token_for("ad"), None);
+    }
+
+    /// Token-shaped input is source, including uppercase hash spellings.
+    #[test]
+    fn a_span_with_uppercase_hex_is_not_a_token() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("deadbeef", KIND_HOST);
+
+        let scrubbed = literals.scrub("seen at [host:DEADBEEFDEADBEEF] here");
+
+        // A case-sensitive `contains("dead")` passed on "DEADBEEF" without the
+        // span ever being scrubbed: the assertion has to look for what would
+        // survive, in the spelling it would survive in.
+        assert!(
+            !scrubbed.to_ascii_lowercase().contains("deadbeefdeadbeef"),
+            "a span the grammar would not mint must not shield its contents: {scrubbed}"
+        );
+    }
+
+    /// Malformed token-shaped source has no exemption either.
+    #[test]
+    fn a_span_the_grammar_would_not_mint_is_scrubbed() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("deadbeef", KIND_HOST);
+
+        let scrubbed = literals.scrub("seen at [_:deadbeefdeadbeef] here");
+
+        assert!(
+            !scrubbed.contains("deadbeef"),
+            "a spelling the grammar would not mint is not a token: {scrubbed}"
+        );
+    }
+
+    #[test]
+    fn raw_token_spelling_never_grants_an_exemption() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("deadbeef", KIND_HOST);
+        let token = literals.token_for("deadbeef").unwrap();
+        for kind in ["host", "unknown", "", "_", "HOST"] {
+            for body in ["deadbeefdeadbeef", "DEADBEEFDEADBEEF"] {
+                assert_eq!(
+                    literals.scrub(&format!("é [{kind}:{body}] deadbeef τέλος")),
+                    format!("é [{kind}:{token}{token}] {token} τέλος"),
+                );
+            }
+        }
+    }
+
+    /// A token-kind word is scrubbed in raw source, while an actual emission
+    /// from the shared grammar survives the same invocation.
+    #[test]
+    fn a_short_identifier_does_not_rewrite_a_replacement_token() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_identifier("host", KIND_HOST);
+        let token = literals.token_for("host").unwrap().to_owned();
+        let generated = super::redact_text("DeviceName=fixture-device");
+        let raw = generated.strip_prefix("DeviceName=").unwrap();
+        let text = format!(
+            "{}host {raw}; DeviceName=fixture-device; host",
+            "[".repeat(64)
+        );
+        let expected = format!(
+            "{}{token} {}; {generated}; {token}",
+            "[".repeat(64),
+            raw.replacen("host", &token, 1),
+        );
+        assert_eq!(super::Projection { literals }.text(&text), expected);
+    }
+
+    #[test]
+    fn raw_token_lookalike_reaches_the_parser_before_projection() {
+        let capture = format!(
+            "{}\n Server Message : seen at [host:deadbeefdeadbeef] here\n",
+            IDENTITY_CAPTURE.replace("corp.contoso.com", "deadbeef"),
+        );
+        let evaluated_at = "2025-01-01T00:00:00Z".parse().expect("valid fixture time");
+        let raw =
+            analyze_text_preserving_local_values(&capture, evaluated_at).expect("capture parses");
+        assert_eq!(
+            raw.facts.tenant_details.domain_name.as_deref(),
+            Some("deadbeef")
+        );
+        assert_eq!(
+            raw.facts.registration.server_message.as_deref(),
+            Some("seen at [host:deadbeefdeadbeef] here")
+        );
+    }
+
+    /// A display name shorter than the floor is still left alone in prose.
+    ///
+    /// `Acme` is as likely to be an ordinary word as a tenant name, so the floor
+    /// stays: the field is masked because the classification is sound, and the
+    /// narrative is not mangled for a value the floor cannot tell from prose.
+    #[test]
+    fn a_display_name_shorter_than_the_floor_keeps_the_floor() {
+        let mut literals = IdentityLiterals::default();
+        literals.push_display_name("Acme", KIND_TENANT);
+
+        assert_eq!(literals.values.len(), 0, "nothing was classified");
+        assert_eq!(literals.token_for("Acme"), None);
+    }
+
     /// The kind is a property of the *field*; the token is a property of the
     /// *value*, and a narrative mention carries no field at all. Keying the table
     /// by kind would leave a mention of `contoso.example` in prose choosing
@@ -1578,12 +2037,8 @@ mod tests {
     #[test]
     fn one_text_reaches_one_token_when_two_kinds_classify_it() {
         let mut literals = IdentityLiterals::default();
-        literals.push(
-            "contoso.example",
-            KIND_TENANT,
-            LiteralOrigin::TypedSensitive,
-        );
-        literals.push("contoso.example", KIND_HOST, LiteralOrigin::TypedSensitive);
+        literals.push_identifier("contoso.example", KIND_TENANT);
+        literals.push_identifier("contoso.example", KIND_HOST);
 
         let token = literals
             .token_for("contoso.example")
@@ -1591,8 +2046,8 @@ mod tests {
         assert_eq!(
             literals
                 .values
-                .iter()
-                .filter(|entry| entry.literal == "contoso.example")
+                .values()
+                .filter(|entry| entry.canonical == "contoso.example")
                 .count(),
             1,
             "one text, one entry"
@@ -1928,7 +2383,7 @@ mod tests {
         // The fixed recent-interactive exemplar in dsregcmd_evaluation_clock.rs.
         let capture = "\n AzureAdJoined : YES\n DomainJoined : YES\n AzureAdPrt : YES\n AzureAdPrtUpdateTime : 2026-03-10 10:30:00.000 UTC\n Client Time : 2026-03-10 10:30:00.000 UTC\n User Context : UN-ELEVATED User\n SessionIsNotRemote : YES\n";
         for (elapsed_minutes, expected) in [(0, High), (16, Medium), (1441, Low)] {
-            let instant = evaluated_at() + Duration::minutes(elapsed_minutes);
+            let instant = evaluated_at() + SignedDuration::from_secs(elapsed_minutes * 60);
             let local = analyze_text_with_evidence_preserving_local_values(
                 capture,
                 bundle_evidence(),
@@ -2307,14 +2762,14 @@ mod tests {
     #[test]
     fn an_ordinary_short_word_is_still_not_classified() {
         let mut observed = IdentityLiterals::default();
-        observed.push(SHORT_DOMAIN, KIND_TENANT, LiteralOrigin::ObservedNarrative);
+        observed.push_display_name(SHORT_DOMAIN, KIND_TENANT);
         assert!(
             observed.values.is_empty(),
             "a four-character value observed in prose still has to clear the floor"
         );
 
         let mut typed = IdentityLiterals::default();
-        typed.push(SHORT_DOMAIN, KIND_TENANT, LiteralOrigin::TypedSensitive);
+        typed.push_identifier(SHORT_DOMAIN, KIND_TENANT);
         assert_eq!(
             typed.values.len(),
             1,
@@ -2327,14 +2782,14 @@ mod tests {
     #[test]
     fn a_two_character_typed_value_is_still_too_short_to_scrub() {
         let mut two = IdentityLiterals::default();
-        two.push("ad", KIND_TENANT, LiteralOrigin::TypedSensitive);
+        two.push_identifier("ad", KIND_TENANT);
         assert!(
             two.values.is_empty(),
             "a two-character typed value must not enter the table"
         );
 
         let mut four = IdentityLiterals::default();
-        four.push(SHORT_DOMAIN, KIND_TENANT, LiteralOrigin::TypedSensitive);
+        four.push_identifier(SHORT_DOMAIN, KIND_TENANT);
         assert_eq!(
             four.values.len(),
             1,
@@ -2363,7 +2818,7 @@ mod tests {
         );
 
         let mut literals = IdentityLiterals::default();
-        literals.push(value, KIND_TENANT, LiteralOrigin::TypedSensitive);
+        literals.push_identifier(value, KIND_TENANT);
         assert_eq!(
             literals.values.len(),
             1,
@@ -2403,14 +2858,11 @@ mod tests {
         );
 
         let mut literals = IdentityLiterals::default();
-        literals.push(decomposed, KIND_TENANT, LiteralOrigin::TypedSensitive);
-        literals.push(precomposed, KIND_TENANT, LiteralOrigin::TypedSensitive);
+        literals.push_identifier(decomposed, KIND_TENANT);
+        literals.push_identifier(precomposed, KIND_TENANT);
 
         assert_eq!(literals.values.len(), 1, "one identity, one entry");
-        assert_eq!(
-            literals.values[0].literal_bytes, 5,
-            "the entry keeps the shorter spelling's byte length, not the longer one's"
-        );
+        assert!(literals.classified(precomposed).unwrap().requires_boundary);
 
         let inside = "x\u{130}abcy";
         assert_eq!(
@@ -2427,21 +2879,22 @@ mod tests {
         let precomposed = "\u{130}abc";
 
         let mut short_first = IdentityLiterals::default();
-        short_first.push(precomposed, KIND_TENANT, LiteralOrigin::TypedSensitive);
-        short_first.push(decomposed, KIND_TENANT, LiteralOrigin::TypedSensitive);
+        short_first.push_identifier(precomposed, KIND_TENANT);
+        short_first.push_identifier(decomposed, KIND_TENANT);
 
         let mut long_first = IdentityLiterals::default();
-        long_first.push(decomposed, KIND_TENANT, LiteralOrigin::TypedSensitive);
-        long_first.push(precomposed, KIND_TENANT, LiteralOrigin::TypedSensitive);
+        long_first.push_identifier(decomposed, KIND_TENANT);
+        long_first.push_identifier(precomposed, KIND_TENANT);
 
         assert_eq!(
-            short_first.values[0].literal_bytes, long_first.values[0].literal_bytes,
-            "the entry's byte length must not depend on which spelling arrived first"
-        );
-        assert_eq!(
-            short_first.values[0].requires_boundary(),
-            long_first.values[0].requires_boundary(),
-            "and so the boundary decision must match too"
+            short_first
+                .classified(precomposed)
+                .unwrap()
+                .requires_boundary,
+            long_first
+                .classified(precomposed)
+                .unwrap()
+                .requires_boundary,
         );
     }
 
@@ -2452,14 +2905,14 @@ mod tests {
         let precomposed = "\u{130}abc";
 
         let mut literals = IdentityLiterals::default();
-        literals.push(decomposed, KIND_TENANT, LiteralOrigin::TypedSensitive);
-        literals.push(precomposed, KIND_TENANT, LiteralOrigin::TypedSensitive);
+        literals.push_identifier(decomposed, KIND_TENANT);
+        literals.push_identifier(precomposed, KIND_TENANT);
 
         assert_eq!(literals.values.len(), 1, "one identity, one entry");
-        let token = literals.values[0].token.clone();
+        let token = literals.token_for(precomposed).unwrap();
         let scrubbed = literals.scrub("sync to \u{130}abc done");
         assert_eq!(
-            scrubbed.matches(token.as_str()).count(),
+            scrubbed.matches(token).count(),
             1,
             "the narrative occurrence reaches the entry's single token: {scrubbed}"
         );
@@ -2469,9 +2922,9 @@ mod tests {
     #[test]
     fn a_bounded_entry_is_still_replaced_where_it_stands_alone() {
         let mut literals = IdentityLiterals::default();
-        literals.push("\u{130}abc", KIND_TENANT, LiteralOrigin::TypedSensitive);
+        literals.push_identifier("\u{130}abc", KIND_TENANT);
         assert!(
-            literals.values[0].requires_boundary(),
+            literals.classified("\u{130}abc").unwrap().requires_boundary,
             "a five-byte typed value is bounded"
         );
 
@@ -2486,7 +2939,7 @@ mod tests {
     #[test]
     fn projecting_twice_changes_nothing_the_second_time() {
         let mut literals = IdentityLiterals::default();
-        literals.push("\u{130}abc", KIND_TENANT, LiteralOrigin::TypedSensitive);
+        literals.push_identifier("\u{130}abc", KIND_TENANT);
 
         let once = literals.scrub("sync to \u{130}abc now; skip x\u{130}abcy");
         let twice = literals.scrub(&once);
@@ -2505,7 +2958,7 @@ mod tests {
             ("abcde", true),
         ] {
             let mut literals = IdentityLiterals::default();
-            literals.push(value, KIND_TENANT, LiteralOrigin::TypedSensitive);
+            literals.push_identifier(value, KIND_TENANT);
             assert_eq!(
                 !literals.values.is_empty(),
                 admitted,
@@ -2585,7 +3038,7 @@ mod tests {
     /// Covers requirement 6.
     #[test]
     fn a_short_typed_domain_is_replaced_in_an_account_name() {
-        let value = projected_capture(&short_domain_capture(r"sign-in failed for ACME\adam_admin"));
+        let value = projected_capture(&short_domain_capture(r"sign-in failed for ACME\demo_admin"));
         let message = value["facts"]["registration"]["serverMessage"]
             .as_str()
             .expect("the message field is present");
@@ -2595,7 +3048,7 @@ mod tests {
             "the domain survived in the account form: {message}"
         );
         assert!(
-            message.contains("adam_admin"),
+            message.contains("demo_admin"),
             "the account name went with the domain: {message}"
         );
     }
@@ -2677,7 +3130,7 @@ mod tests {
     /// occurrences of the on-premises domain in
     /// `evidence/event-logs/dsregcmd-events.json`.
     ///
-    /// The decoded value is `\tUser Name:\tACME\adam_admin\r\n`. The serialized
+    /// The decoded value is `\tUser Name:\tACME\demo_admin\r\n`. The serialized
     /// text — which is what the line-oriented pass sees — is what the fixture
     /// writes.
     ///
@@ -2685,7 +3138,7 @@ mod tests {
     #[test]
     fn a_json_message_masks_the_domain_in_an_account_name_behind_an_escaped_tab() {
         let projected = project_one_artifact(events_json_artifact(&format!(
-            "\\tUser Name:\\t{SHORT_DOMAIN}\\\\adam_admin\\r\\n"
+            "\\tUser Name:\\t{SHORT_DOMAIN}\\\\demo_admin\\r\\n"
         )));
 
         let message = decoded_message(&projected);
@@ -2694,7 +3147,7 @@ mod tests {
             "the domain survived projection inside an escaped JSON message: {message}"
         );
         assert!(
-            message.contains("adam_admin"),
+            message.contains("demo_admin"),
             "the account name went with the domain: {message}"
         );
         assert!(
@@ -2711,7 +3164,7 @@ mod tests {
     #[test]
     fn a_json_message_masks_the_domain_behind_a_unicode_escape_tab() {
         let projected = project_one_artifact(events_json_artifact(&format!(
-            "\\u0009User Name:\\u0009{SHORT_DOMAIN}\\\\adam_admin\\r\\n"
+            "\\u0009User Name:\\u0009{SHORT_DOMAIN}\\\\demo_admin\\r\\n"
         )));
 
         let message = decoded_message(&projected);
@@ -2720,7 +3173,7 @@ mod tests {
             "the domain survived behind a \\u0009 boundary: {message}"
         );
         assert!(
-            message.contains("adam_admin"),
+            message.contains("demo_admin"),
             "the account name went with the domain: {message}"
         );
     }
@@ -2775,10 +3228,10 @@ mod tests {
         // identifiers requirement 5 names, and the four-byte domain itself: the
         // invariant is that none of them is partially replaced.
         for form in [
-            "ACMECORP\\adam_admin",
-            "MYACME\\adam_admin",
-            "ACME2\\adam_admin",
-            "ACME\\adam_admin",
+            "ACMECORP\\demo_admin",
+            "MYACME\\demo_admin",
+            "ACME2\\demo_admin",
+            "ACME\\demo_admin",
         ] {
             // `form` is the decoded shape; the artifact carries JSON source, so
             // its backslash has to be the escaped one.
@@ -2794,7 +3247,7 @@ mod tests {
         // The four-byte domain is the one that must go, and the account name it
         // qualified stays readable.
         let projected = project_one_artifact(events_json_artifact(&format!(
-            "sign-in failed for {SHORT_DOMAIN}\\\\adam_admin"
+            "sign-in failed for {SHORT_DOMAIN}\\\\demo_admin"
         )));
         let message = decoded_message(&projected);
         assert!(
@@ -2802,7 +3255,7 @@ mod tests {
             "a normally bounded account form kept the domain: {message}"
         );
         assert!(
-            message.contains("adam_admin"),
+            message.contains("demo_admin"),
             "the account name went with the domain: {message}"
         );
     }
@@ -2814,7 +3267,7 @@ mod tests {
     #[test]
     fn projecting_a_json_artifact_twice_changes_nothing() {
         let once = project_one_artifact(events_json_artifact(&format!(
-            "\\tUser Name:\\t{SHORT_DOMAIN}\\\\adam_admin\\r\\n"
+            "\\tUser Name:\\t{SHORT_DOMAIN}\\\\demo_admin\\r\\n"
         )));
         let twice = project_one_artifact(DsregcmdBundleArtifact {
             relative_path: "evidence/event-logs/dsregcmd-events.json".to_string(),
@@ -2835,7 +3288,7 @@ mod tests {
     fn a_malformed_json_artifact_fails_the_hand_off() {
         let broken = DsregcmdBundleArtifact {
             relative_path: "evidence/event-logs/dsregcmd-events.json".to_string(),
-            text: format!("{{ \"message\": \"{SHORT_DOMAIN}\\\\adam_admin\", }}"),
+            text: format!("{{ \"message\": \"{SHORT_DOMAIN}\\\\demo_admin\", }}"),
         };
 
         let error = redacted_bundle_artifacts(
@@ -2859,9 +3312,12 @@ mod tests {
     #[test]
     fn every_projectable_artifact_in_the_hand_off_stays_valid_json() {
         let mut artifacts = unprojected_bundle_artifacts();
-        artifacts.push(events_json_artifact(&format!(
-            "\\tUser Name:\\t{SHORT_DOMAIN}\\\\adam_admin\\r\\n"
-        )));
+        let mut escaped_events = events_json_artifact(&format!(
+            "\\tUser Name:\\t{SHORT_DOMAIN}\\\\demo_admin\\r\\n"
+        ));
+        escaped_events.relative_path =
+            "evidence/event-logs/dsregcmd-events-escaped.json".to_string();
+        artifacts.push(escaped_events);
 
         let projected = redacted_bundle_artifacts(
             &bundle_capture(),
