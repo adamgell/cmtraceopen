@@ -25,4 +25,9 @@ fn enrollments_export_joined_headers_without_closing_bracket_are_inconclusive() 
 
     let damaged = intact.replacen("Context]\r\n[", "Context[", 1);
     assert_eq!(read(&damaged), None);
+
+    let metadata = format!("{intact}[{root}\\Context[HKEY_LOCAL_MACHINE\\Settings]\r\n");
+    let evidence = read(&metadata).expect("literal bracket in metadata");
+    assert_eq!(evidence.enrollment_count, 1);
+    assert_eq!(evidence.enrollments[0].guid.as_deref(), Some(guid));
 }
