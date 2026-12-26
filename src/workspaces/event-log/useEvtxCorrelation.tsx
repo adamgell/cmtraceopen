@@ -435,11 +435,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       return stop;
     }
     // Until this session's own model is in, the previous ones stay and `updating` says so.
-    setRun((previous) =>
-      previous.counts?.builtFor === sessionKey
-        ? { ...previous, phase: needItems ? "scanning" : "edgesOnly" }
-        : { ...previous, phase: "pending" },
-    );
+    setRun((previous) => ({
+      ...previous,
+      phase: previous.counts?.builtFor === sessionKey
+        ? (needItems ? "scanning" : "edgesOnly")
+        : "pending",
+      nextScan: null,
+    }));
 
     void (async () => {
       try {
@@ -628,8 +630,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
 
   return useMemo<EvtxCorrelationData>(() => {
     const primary = run.detail ?? run.counts;
+    const countsAreCurrent = key !== null && run.counts?.builtFor === key;
+    const scanIsCurrent = needItems && countsAreCurrent && run.phase === "scanning";
+    const stage = run.phase === "scanning" && !scanIsCurrent
+      ? (countsAreCurrent ? "edgesOnly" : "pending")
+      : run.phase;
     return {
-      stage: run.phase,
+      stage,
       builtFor: primary?.builtFor ?? null,
       model: primary?.model ?? null,
       hasItems: primary?.hasItems ?? false,
@@ -639,7 +646,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       gaps: primary?.gaps ?? UNKNOWN_CORRELATION_GAPS,
       scope: primary?.scope ?? null,
       scan: primary?.scan ?? IDLE_SCAN,
-      nextScan: run.nextScan,
+      nextScan: scanIsCurrent ? run.nextScan : null,
       unplaced: primary?.unplaced ?? NO_UNPLACED,
       linkPartners: primary?.linkPartners ?? NO_PARTNERS,
       counts:
@@ -656,7 +663,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: run.error,
       retry,
     };
-  }, [run, key, retry]);
+  }, [run, key, needItems, retry]);
 }
 
 const EvtxCorrelationContext = createContext<EvtxCorrelationData>(UNAVAILABLE_CORRELATION);

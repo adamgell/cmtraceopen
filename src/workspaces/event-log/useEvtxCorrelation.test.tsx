@@ -4,6 +4,7 @@
  * `FakeSession` answers the paged queries from arrays and records every call. A gate lets a test
  * hold one reply open while the session changes underneath it.
  */
+import { useLayoutEffect } from "react";
 import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
@@ -531,6 +532,53 @@ describe("items (the Correlation view and the Chains tab)", () => {
     act(() => session.originGate?.open());
     await waitFor(() => expect(result.current.stage).toBe("ready"));
     expect(result.current.model?.chains[0]?.title).not.toBeNull();
+  });
+
+  it("clears the cancelled scan when a new revision needs only counts", async () => {
+    const first = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1 });
+    const next = new FakeSession({ itemCount: 2_500, pairs: [[7, 1_300], [9, 1_400]], revision: 2 });
+    const originGate = gate();
+    first.originGate = originGate;
+    const replacementCommits: Pick<ReturnType<typeof useEvtxCorrelation>, "stage" | "nextScan">[] = [];
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => {
+      const data = useEvtxCorrelation(props);
+      useLayoutEffect(() => {
+        if (props.status?.sessionId === next.id && props.status.revision === next.revision) {
+          replacementCommits.push({ stage: data.stage, nextScan: data.nextScan });
+        }
+      });
+      return data;
+    }, {
+      initialProps: first.props({ needItems: true }),
+    });
+    await waitFor(() => {
+      expect(result.current.nextScan?.state).toBe("running");
+      expect(first.originCalls).toHaveLength(1);
+    });
+
+    const nextKey = `${next.id}:${next.revision}`;
+    rerender(next.props({ needItems: false }));
+    await waitFor(() => {
+      expect(result.current.stage).toBe("edgesOnly");
+      expect(result.current.counts?.builtFor).toBe(nextKey);
+    });
+    expect(result.current.counts?.model.counts.exact).toBe(2);
+    const scanBeforeLateReply = result.current.nextScan;
+
+    await act(async () => {
+      originGate.open();
+      await originGate.promise;
+    });
+    expect(result.current).toMatchObject({
+      stage: "edgesOnly",
+      builtFor: nextKey,
+      counts: { builtFor: nextKey, model: { counts: { exact: 2 } } },
+      hasItems: false,
+    });
+    expect(next.originCalls).toHaveLength(0);
+    expect([scanBeforeLateReply, result.current.nextScan]).toEqual([null, null]);
+    expect(replacementCommits).toContainEqual({ stage: "edgesOnly", nextScan: null });
+    expect(replacementCommits.filter(({ stage, nextScan }) => stage === "scanning" || nextScan !== null)).toEqual([]);
   });
 
   it("reports an incomplete scan, and builds from what was read", async () => {
