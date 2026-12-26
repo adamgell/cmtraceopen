@@ -988,13 +988,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         >
           {chainLabel} · strongest first{groupLabels && `. ${groupLabels}`}
         </div>
-        {model.chains.length === 0 && (
+        {model.chains.length === 0 ? (
           <div ref={emptyResultRef} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
             {model.edgeInputComplete && gapNotice === null
               ? "No correlation chains were found in this session."
               : "No chains were found among the edges that were loaded."}
           </div>
-        )}
+        ) : null}
         {(model.chains.length > 0 || unplacedPresent) && (
           <div
             ref={listRef}
