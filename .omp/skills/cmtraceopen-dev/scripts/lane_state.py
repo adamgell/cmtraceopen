@@ -2498,7 +2498,8 @@ def _windows_state_fd(path: Path, *, directory: bool = False, lock: bool = False
     # FILE_GENERIC_READ and no FILE_SHARE_DELETE pin the directory and lock
     # against rename. Open the reparse point itself so we can refuse it.
     access = _winapi.FILE_GENERIC_READ | (_winapi.FILE_GENERIC_WRITE if lock else 0)
-    share = 3  # FILE_SHARE_READ | FILE_SHARE_WRITE
+    # Ordinary file reads exclude writers. Directories and locks share writes.
+    share = 3 if directory or lock else 1  # FILE_SHARE_READ plus optional FILE_SHARE_WRITE
     flags = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
     if directory:
         flags |= 0x02000000  # FILE_FLAG_BACKUP_SEMANTICS
