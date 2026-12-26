@@ -332,10 +332,10 @@ async function loadAndReport(
   if (noEntries.length > 0) {
     parts.push(`${nameFiles(noEntries)} ${plural(noEntries.length, "holds", "hold")} no entries.`);
   }
-  parts.push(...coverage);
+  parts.push(...coverage, ...stoppedNotice());
 
   if (unlisted.length === files.length) {
-    return { status: "notAdded", message: `Not added: ${[...parts, ...stoppedNotice()].join(" ")}` };
+    return { status: "notAdded", message: `Not added: ${parts.join(" ")}` };
   }
 
   // The add took: the filter that applied to the previous log no longer describes anything.
