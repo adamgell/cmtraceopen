@@ -417,26 +417,47 @@ fn normalize_revision(value: &str) -> Option<String> {
         .map(|number| number.to_string())
 }
 
+// A malformed single field can leave a weaker key. Conflicting copies
+// cannot establish which update this observation belongs to.
+fn agreed_field(
+    named_data: &[IntuneNamedValue],
+    name: &str,
+    normalize: fn(&str) -> Option<String>,
+) -> Result<Option<String>, ()> {
+    let mut values = named_data
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case(name))
+        .map(|field| normalize(&field.value));
+    let first = values.next().flatten();
+    if values.any(|other| first.is_none() || other != first) {
+        return Err(());
+    }
+    Ok(first)
+}
+
+/// A conflicting article cannot establish a transaction. An independent
+/// GUID and revision may still contradict a success for that exact update.
+pub(super) fn failure_identity(named_data: &[IntuneNamedValue]) -> Option<UpdateKey> {
+    let (Ok(Some(update_id)), Ok(Some(revision))) = (
+        agreed_field(named_data, NAMED_UPDATE_GUID, normalize_guid),
+        agreed_field(named_data, NAMED_UPDATE_REVISION, normalize_revision),
+    ) else {
+        return None;
+    };
+    Some(UpdateKey {
+        update_id: Some(update_id),
+        kb_article: None,
+        revision: Some(revision),
+    })
+}
+
 /// Read the update GUID only from `updateGuid`. A message can name an
 /// unrelated activity or service GUID, but can still supply a KB article.
 pub fn update_key_from(named_data: &[IntuneNamedValue], text: Option<&str>) -> UpdateKey {
-    // An absent or single malformed field can leave a weaker key. Conflicting
-    // copies cannot establish which update this observation belongs to.
-    let agreed = |name: &str, normalize: fn(&str) -> Option<String>| {
-        let mut values = named_data
-            .iter()
-            .filter(|field| field.name.eq_ignore_ascii_case(name))
-            .map(|field| normalize(&field.value));
-        let first = values.next().flatten();
-        if values.any(|other| first.is_none() || other != first) {
-            return Err(());
-        }
-        Ok(first)
-    };
     let (Ok(update_id), Ok(kb_article), Ok(revision)) = (
-        agreed(NAMED_UPDATE_GUID, normalize_guid),
-        agreed(NAMED_KB_ARTICLE_IDS, first_kb),
-        agreed(NAMED_UPDATE_REVISION, normalize_revision),
+        agreed_field(named_data, NAMED_UPDATE_GUID, normalize_guid),
+        agreed_field(named_data, NAMED_KB_ARTICLE_IDS, first_kb),
+        agreed_field(named_data, NAMED_UPDATE_REVISION, normalize_revision),
     ) else {
         return UpdateKey::default();
     };

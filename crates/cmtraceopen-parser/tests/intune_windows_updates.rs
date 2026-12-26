@@ -709,7 +709,7 @@ fn public_update_export_scrubs_linkage_prose_but_preserves_known_coordinates() {
     let snapshot = analyze_fixture(&build_bundle(scenario, &manifest));
     let mut data = serde_json::to_value(&snapshot).unwrap();
     let owner = "fixture.owner@example.invalid";
-    data["linkage"]["basis"] = serde_json::json!(format!("Scanned by {owner}"));
+    data["linkage"]["basis"] = serde_json::json!(format!("Scanned by {owner} on LAB-PC-365"));
     let imported = serde_json::from_value(data).unwrap();
     let exported = redacted_export_projection(&imported).unwrap();
     let context = &exported.update_chain.unkeyed_observations[0].context;
@@ -720,6 +720,7 @@ fn public_update_export_scrubs_linkage_prose_but_preserves_known_coordinates() {
         "Microsoft-Windows-WindowsUpdateClient/Operational"
     );
     assert!(!exported.linkage.basis.contains(owner));
+    assert_eq!(exported.linkage.basis, snapshot.linkage.basis);
     assert_eq!(exported.linkage.state, snapshot.linkage.state);
 }
 
@@ -2857,6 +2858,54 @@ fn install_with_later_capped_failure() -> UpdateEvidenceBundle {
     time.normalized_utc = Some(time.raw_text.clone());
     bundle.events.push(failure);
     bundle
+}
+
+#[test]
+fn a_conflicting_article_does_not_erase_a_matching_install_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_REVISION,
+    };
+
+    for access in [IntuneAccessState::Available, IntuneAccessState::Capped] {
+        for other in ["", "KB5000002"] {
+            let mut bundle = install_with_later_capped_failure();
+            let failure = &mut bundle.events[1];
+            failure.context.access_state = access.clone();
+            for value in ["KB5000001", other] {
+                failure.named_data.push(IntuneNamedValue {
+                    name: NAMED_KB_ARTICLE_IDS.into(),
+                    value: value.into(),
+                });
+            }
+            let mut unrelated = bundle.clone();
+            unrelated.events[1]
+                .named_data
+                .iter_mut()
+                .find(|field| field.name == NAMED_UPDATE_REVISION)
+                .unwrap()
+                .value = "2".into();
+            for _ in 0..2 {
+                let snapshot = analyze_fixture(&bundle);
+                let chain = &snapshot.update_chain;
+                assert_eq!(chain.transactions.len(), 1);
+                assert_eq!(
+                    chain.transactions[0].state,
+                    UpdateTransactionState::InsufficientEvidence
+                );
+                assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+                assert!(!snapshot.findings.iter().any(|finding| {
+                    finding.finding_id.contains("/installed/")
+                        || finding.finding_id.contains("/install-failed/")
+                }));
+                assert_eq!(
+                    analyze_fixture(&unrelated).update_chain.state,
+                    UpdateChainState::Installed
+                );
+                bundle.events.reverse();
+                unrelated.events.reverse();
+            }
+        }
+    }
 }
 
 #[test]

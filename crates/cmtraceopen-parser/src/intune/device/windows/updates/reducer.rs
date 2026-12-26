@@ -37,6 +37,22 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     let mut unmapped_ids = BTreeSet::new();
     let mut client_record_gap = false;
     let mut excluded_install_failures = Vec::new();
+    let mut record_blocker = |failure: &UpdateObservation| {
+        let key = if failure.key.is_identified() {
+            failure.key.clone()
+        } else if let Some(key) = super::sources::failure_identity(&failure.named_data) {
+            key
+        } else {
+            return;
+        };
+        excluded_install_failures.push((
+            key,
+            InstallFailure {
+                at: context_instant(&failure.context),
+                activity_id: failure.activity_id.clone(),
+            },
+        ));
+    };
 
     for event in &bundle.events {
         let is_client = event
@@ -48,13 +64,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
             // a reading. Event 20 uses the client template, never adapter hints.
             if is_client && event.event_id == 20 {
                 if let Some(failure) = super::sources::classify_update_client_event(event) {
-                    excluded_install_failures.push((
-                        failure.key,
-                        InstallFailure {
-                            at: context_instant(&event.context),
-                            activity_id: failure.activity_id,
-                        },
-                    ));
+                    record_blocker(&failure);
                 }
             }
             exclude_unreadable(&mut input_coverage, &event.context);
@@ -63,6 +73,9 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         match classify_event(event) {
             EventClassification::Policy(observation) => policy_observations.push(*observation),
             EventClassification::Update(observation) => {
+                if observation.event_id == Some(20) && !observation.key.is_identified() {
+                    record_blocker(&observation);
+                }
                 if observation.source.is_none() {
                     if let Err(issue) = super::sources::client_service_source(event) {
                         invalid_client_sources.push((observation.phase, &event.context, issue));
@@ -1472,19 +1485,15 @@ fn link_chains(policy: &PolicyChain) -> ChainLinkage {
     evidence.extend(policy.effective_source.scanned_evidence.iter().cloned());
     sort_evidence(&mut evidence);
 
-    let agree = sources_agree(configured, scanned);
+    let state = if sources_agree(configured, scanned) {
+        ChainLinkState::SharedUpdateSource
+    } else {
+        ChainLinkState::SourceDisagreement
+    };
     ChainLinkage {
-        state: if agree {
-            ChainLinkState::SharedUpdateSource
-        } else {
-            ChainLinkState::SourceDisagreement
-        },
+        state,
         confidence: IntuneFindingConfidence::High,
-        basis: if agree {
-            "Policy-configured update source and the update client's scanned service id name the same service.".to_owned()
-        } else {
-            "Policy-configured update source and the update client's scanned service id name different services.".to_owned()
-        },
+        basis: state.basis().to_owned(),
         evidence,
     }
 }

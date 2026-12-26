@@ -56,7 +56,7 @@ pub fn redacted_export_projection(
     mask_untrusted_utc(&mut projected.generated_at_utc);
 
     projected.device = redact_device(&snapshot.device);
-    projected.linkage.basis = redact_text(&snapshot.linkage.basis);
+    projected.linkage.basis = snapshot.linkage.state.basis().to_owned();
 
     for observation in &mut projected.policy_chain.observations {
         redact_context(&mut observation.context);

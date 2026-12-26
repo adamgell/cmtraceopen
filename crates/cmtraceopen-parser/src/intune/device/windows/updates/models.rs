@@ -733,6 +733,16 @@ pub enum ChainLinkState {
     SourceDisagreement,
 }
 
+impl ChainLinkState {
+    pub(super) fn basis(self) -> &'static str {
+        match self {
+            Self::NotLinked => "No shared identifier ties update policy delivery to update client activity.",
+            Self::SharedUpdateSource => "Policy-configured update source and the update client's scanned service id name the same service.",
+            Self::SourceDisagreement => "Policy-configured update source and the update client's scanned service id name different services.",
+        }
+    }
+}
+
 /// The only sanctioned bridge between the policy chain and the update chain.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -749,8 +759,7 @@ impl Default for ChainLinkage {
         Self {
             state: ChainLinkState::NotLinked,
             confidence: IntuneFindingConfidence::Low,
-            basis: "No shared identifier ties update policy delivery to update client activity."
-                .to_owned(),
+            basis: ChainLinkState::NotLinked.basis().to_owned(),
             evidence: Vec::new(),
         }
     }
