@@ -677,10 +677,7 @@ export function buildOsVersionGroup(
         },
         {
           label: "UBR",
-          value:
-            result.osVersion.ubr != null
-              ? String(result.osVersion.ubr)
-              : "Not reported",
+          value: formatValue(result.osVersion.ubr),
         },
         {
           label: "Edition",

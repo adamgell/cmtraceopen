@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -165,6 +165,45 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.getByText("Endpoint Connectivity")).toBeInTheDocument();
     expect(screen.getByText("Timeline")).toBeInTheDocument();
     expect(screen.getByText("Flows")).toBeInTheDocument();
+  });
+
+  it("filters missing OS facts across source changes while keeping reported zero and false visible", () => {
+    const missing = analysisResult();
+    missing.osVersion = {
+      productName: null,
+      displayVersion: null,
+      currentBuild: null,
+      ubr: null,
+      editionId: null,
+    };
+    useDsregcmdStore.getState().setResults("first capture", missing, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const osGroup = () => within(screen.getByText("Operating System").parentElement!.parentElement!);
+    expect(osGroup().queryByText("UBR")).not.toBeInTheDocument();
+    expect(osGroup().getByText(/All fields in this group were not reported/)).toBeInTheDocument();
+    expect(osGroup().getByText("5 not reported fields hidden.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show not reported fields" }));
+    expect(osGroup().getByText("UBR")).toBeInTheDocument();
+    expect(osGroup().getAllByText(/^Not reported$/i)).toHaveLength(5);
+    expect(osGroup().queryByText(/fields hidden/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide not reported fields" }));
+    expect(osGroup().queryByText("UBR")).not.toBeInTheDocument();
+
+    const reported = analysisResult();
+    reported.osVersion = { ...missing.osVersion, ubr: 0 };
+    act(() => {
+      useDsregcmdStore.getState().setResults("second capture", reported, sourceContext("file"));
+    });
+
+    expect(osGroup().getByText("UBR")).toBeInTheDocument();
+    expect(osGroup().getByText("0")).toBeInTheDocument();
+    expect(osGroup().getByText("4 not reported fields hidden.")).toBeInTheDocument();
+    expect(osGroup().queryByText(/All fields in this group/)).not.toBeInTheDocument();
+    expect(osGroup().queryByText("Product Name")).not.toBeInTheDocument();
+    expect(screen.getByText("Proxy Enabled").parentElement).toHaveTextContent("No");
   });
 
   it("DSREG-005 shows the Event Logs surface with channel and severity filters", () => {
