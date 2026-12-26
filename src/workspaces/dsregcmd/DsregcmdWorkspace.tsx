@@ -50,6 +50,7 @@ import {
 
 export function DsregcmdWorkspace() {
   const result = useDsregcmdStore((s) => s.result);
+  const resultRevision = useDsregcmdStore((s) => s.resultRevision);
   const rawInput = useDsregcmdStore((s) => s.rawInput);
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
   const analysisState = useDsregcmdStore((s) => s.analysisState);
@@ -234,13 +235,23 @@ export function DsregcmdWorkspace() {
     }
   };
 
+  const getExportSummary = () =>
+    result && displayPhase && displayConfidence
+      ? getSummaryText(
+          result,
+          sourceContext.source?.kind ?? "Unknown",
+          displayPhase,
+          displayConfidence,
+        )
+      : "";
+
   const handleCopySummary = async () => {
     if (!result) {
       return;
     }
 
     try {
-      await writeText(summaryText);
+      await writeText(getExportSummary());
       setExportSuccess("Copied dsregcmd summary to the clipboard.");
     } catch (error) {
       console.error("[dsregcmd] failed to copy summary export", { error });
@@ -292,12 +303,17 @@ export function DsregcmdWorkspace() {
             : [{ name: "Text", extensions: ["txt"] }],
       });
 
-      if (!destination) {
+      const current = useDsregcmdStore.getState();
+      if (
+        !destination ||
+        current.result !== result ||
+        current.resultRevision !== resultRevision
+      ) {
         return;
       }
 
       const contents =
-        kind === "json" ? JSON.stringify(result, null, 2) : summaryText;
+        kind === "json" ? JSON.stringify(result, null, 2) : getExportSummary();
       await writeTextOutputFile(destination, contents);
       setExportSuccess(
         `Saved ${kind === "json" ? "JSON export" : "summary export"} to ${destination}.`,

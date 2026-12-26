@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -246,6 +247,60 @@ const PROJECTED_STATUS = ` TenantId : [tenant:2f1b8a6d5c4e3f20]
 `;
 
 describe("DsregcmdWorkspace export boundary", () => {
+  const identifier = "case865@example.invalid";
+  const filename = `${identifier}.txt`;
+  const path = `C:\\temp\\${filename}`;
+
+  function seedFileAnalysis() {
+    useDsregcmdStore.getState().setResults(
+      ` User Identity : ${identifier}`,
+      analysisResult(false),
+      {
+        ...sourceContext("file"),
+        source: { kind: "file", path },
+        requestedPath: path,
+        resolvedPath: path,
+        evidenceFilePath: path,
+        displayLabel: filename,
+      },
+    );
+  }
+
+  it("DSREG-008 excludes identifiers in the source filename from copied summaries", async () => {
+    seedFileAnalysis();
+    vi.mocked(writeText).mockClear();
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy summary" }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = vi.mocked(writeText).mock.calls[0][0];
+    expect(copied).toContain("Join type:");
+    expect(copied).not.toContain(identifier);
+  });
+
+  it("DSREG-009 never saves an old source identifier when the analysis changes during Save summary", async () => {
+    seedFileAnalysis();
+    let finishSave!: (destination: string) => void;
+    vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => {
+      finishSave = resolve;
+    }));
+    vi.mocked(invoke).mockClear();
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save summary..." }));
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "dsregcmd-summary.txt" }));
+    act(() => seedReady());
+    await act(async () => {
+      finishSave("C:\\temp\\summary.txt");
+    });
+
+    const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
+    for (const [, args] of writes) {
+      expect(args).not.toEqual(expect.objectContaining({ contents: expect.stringContaining(identifier) }));
+    }
+  });
+
   it("DSREG-007 projects the raw status text before it reaches the clipboard", async () => {
     useDsregcmdStore
       .getState()
