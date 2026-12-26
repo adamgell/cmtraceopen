@@ -106,6 +106,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
       lastNotice = `Live updates did not start for ${failedNames.join(", ")}${more}. Reopen ${failedCount === 1 ? "the log" : "the affected logs"} to resume.`;
       return {
         ordinaryWatchEpochs, firewallSources,
+        watchStartNotice: { message: lastNotice },
         sourceStatus: { ...state.sourceStatus, detail: prior ? `${prior} ${lastNotice}` : lastNotice },
       };
     });
