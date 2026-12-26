@@ -86,6 +86,31 @@ describe("assertUnifiedTimelineShape", () => {
     expect(originDetail(missing.origin)).toContain("(no event ID)");
   });
 
+  it("distinguishes a missing provider from a literal Unknown provider", () => {
+    const origin = { ...eventOrigin, provider: "Unknown" };
+    const items = [
+      { ...item, origin: { ...origin, providerMissing: true } },
+      { ...item, origin: { ...origin, providerMissing: false } },
+      { ...item, origin },
+    ];
+    expect(assertUnifiedTimelineShape({ ...timeline(), items }).items).toStrictEqual([
+      items[0],
+      items[2],
+      items[2],
+    ]);
+  });
+
+  it.each([null, "true", 1])(
+    "rejects providerMissing %j at the affected origin path",
+    (providerMissing) => {
+      const origin = { ...eventOrigin, provider: "Unknown", providerMissing };
+      const items = [item, { ...item, origin }];
+      expect(() => assertUnifiedTimelineShape({ ...timeline(), items })).toThrow(
+        "Invalid unified timeline: items[1].origin.providerMissing",
+      );
+    },
+  );
+
   it("preserves true, false and omitted messageProjected values", () => {
     const items = [
       { ...item, messageProjected: true },
