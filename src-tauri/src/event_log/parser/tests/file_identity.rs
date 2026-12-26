@@ -119,3 +119,61 @@ fn file_batch_separates_header_numbers_from_system_event_record_ids() {
             .is_none());
     }
 }
+
+#[test]
+fn unreadable_file_records_keep_header_locations_without_system_ids() {
+    let source = "Forwarded.evtx";
+    let unreadable = evtx::err::EvtxError::FailedToParseRecord {
+        record_id: 42,
+        source: Box::new(evtx::err::EvtxError::DeserializationError(
+            evtx::err::DeserializationError::Truncated {
+                what: "record",
+                offset: 7,
+                need: 4,
+                have: 2,
+            },
+        )),
+    };
+    let record = |header, xml: &str| evtx::SerializedEvtxRecord {
+        event_record_id: header,
+        timestamp: evtx::Timestamp::UNIX_EPOCH,
+        data: xml.to_owned(),
+        recovered: false,
+    };
+    let input = [
+        Err(unreadable),
+        Ok(record(u64::MAX, "<Event><System></Event>")),
+        Ok(record(
+            7,
+            "<Event><System><EventRecordID>100</EventRecordID></System></Event>",
+        )),
+    ];
+    let (maps, providers) = empty_state();
+    let parsed = parse_evtx_records(input.into_iter(), source, source, &maps, &providers).unwrap();
+    assert_eq!(parsed.parse_errors, 2);
+    let [row] = parsed.records.as_slice() else {
+        panic!("expected the readable event after both failures")
+    };
+    assert_eq!(row.file_header_record_id_text.as_deref(), Some("7"));
+    assert_eq!(row.event_record_id_text.as_deref(), Some("100"));
+    let [record_gap, xml_gap] = parsed.coverage_gaps.as_slice() else {
+        panic!("expected one record gap and one XML gap")
+    };
+    assert_eq!(record_gap.kind, EvtxCoverageGapKind::Record);
+    assert_eq!(xml_gap.kind, EvtxCoverageGapKind::Xml);
+    assert_eq!(
+        [record_gap.event_record_id, xml_gap.event_record_id],
+        [None, None]
+    );
+    for (gap, header) in [(record_gap, 42), (xml_gap, u64::MAX)] {
+        assert_eq!(gap.event_record_id_text, None);
+        let wire = serde_json::to_value(gap).unwrap();
+        assert!(wire["eventRecordId"].is_null());
+        assert!(wire["eventRecordIdText"].is_null());
+        assert!(gap.reason.contains(&format!("file header {header}")));
+        assert_eq!(
+            format_coverage_gap(gap),
+            format!("{source}: {}", gap.reason)
+        );
+    }
+}
