@@ -714,11 +714,12 @@ export function getFactGroups(
   sourceContext: DsregcmdSourceContext,
 ): FactGroup[] {
   return [
-    buildPhaseEvidenceGroup(result, displayPhase, displayConfidence),
     buildJoinStateGroup(result),
+    buildSsoGroup(result, displayedPrtAgeHours),
     buildTenantDeviceGroup(result),
     buildManagementGroup(result),
-    buildSsoGroup(result, displayedPrtAgeHours),
+    buildPolicyEvidenceGroup(result),
+    buildPhaseEvidenceGroup(result, displayPhase, displayConfidence),
     buildDiagnosticsGroup(result),
     buildPreJoinGroup(result),
     {
@@ -728,7 +729,6 @@ export function getFactGroups(
         "Lightweight Windows Hello for Business readiness context. These fields are posture signals, not default failure indicators.",
       rows: buildNgcRows(result),
     },
-    buildPolicyEvidenceGroup(result),
     buildServiceEndpointsGroup(result),
     ...buildOsVersionGroup(result),
     ...buildProxyConfigGroup(result),

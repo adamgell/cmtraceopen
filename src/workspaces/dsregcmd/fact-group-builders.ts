@@ -173,7 +173,7 @@ export function buildPhaseEvidenceGroup(
   const { facts } = result;
   return {
     id: "phase-evidence",
-    title: "Phase and Confidence",
+    title: "Capture",
     caption:
       "Derived stage and evidence used to explain where the current problem appears to sit.",
     rows: withNotReportedMetadata([
@@ -243,7 +243,7 @@ export function buildJoinStateGroup(
   const { facts, derived } = result;
   return {
     id: "join-state",
-    title: "Join State",
+    title: "Join posture",
     caption: "Identity, join posture, and major derived signals.",
     rows: withNotReportedMetadata([
       {
@@ -295,7 +295,7 @@ export function buildTenantDeviceGroup(
   const { facts, derived } = result;
   return {
     id: "tenant-device",
-    title: "Tenant and Device",
+    title: "Device authentication",
     caption: "Core identifiers and certificate-related device details.",
     rows: withNotReportedMetadata([
       {
@@ -346,7 +346,7 @@ export function buildManagementGroup(
   const { facts, derived } = result;
   return {
     id: "management",
-    title: "Management and MDM",
+    title: "Management",
     caption:
       "Management visibility and tenant-advertised endpoints. Missing values can be out of scope, unconfigured, or simply absent from this capture.",
     rows: withNotReportedMetadata([
@@ -392,7 +392,7 @@ export function buildSsoGroup(
   const { facts, derived } = result;
   return {
     id: "sso-prt",
-    title: "SSO and PRT",
+    title: "PRT & session",
     caption: "Token presence, freshness, and user session indicators.",
     rows: withNotReportedMetadata([
       {
@@ -540,7 +540,7 @@ export function buildPolicyEvidenceGroup(
 ): FactGroup {
   return {
     id: "policy-evidence",
-    title: "Policy Evidence",
+    title: "NGC / WHfB",
     caption:
       "Registry-backed WHfB policy state used only when dsregcmd leaves policy fields unreported.",
     rows: withNotReportedMetadata([

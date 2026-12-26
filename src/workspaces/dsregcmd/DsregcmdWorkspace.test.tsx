@@ -1,10 +1,11 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
 import { useDsregcmdStore } from "./dsregcmd-store";
+import { useDsregcmdDerived } from "./use-dsregcmd-derived";
 import { analysisResult, sourceContext } from "./dsregcmd-test-fixtures";
 import { useUiStore } from "../../stores/ui-store";
 
@@ -148,21 +149,62 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(stalePrtContent.getByText("Suggested fixes")).toBeInTheDocument();
   });
 
-  it("DSREG-004 shows fact groups including Policy Evidence, timeline, and flows", () => {
+  it.each(["capture", "file"] as const)(
+    "keeps the complete ordered Facts list for a %s",
+    (kind) => {
+      if (kind === "capture") {
+        seedReady();
+      } else {
+        useDsregcmdStore.getState().setResults(
+          "AzureAdJoined : YES",
+          analysisResult(false),
+          sourceContext("file"),
+        );
+      }
+
+      const { factGroups } = renderHook(() => useDsregcmdDerived()).result.current;
+      const bundleGroups = kind === "capture" ? [
+        ["os-version", "Operating System"],
+        ["proxy-config", "Proxy Configuration"],
+        ["enrollment-status", "Enrollment Status"],
+        ["enterprise-mgmt-tasks", "Enterprise Management Tasks"],
+        ["endpoint-connectivity", "Endpoint Connectivity"],
+        ["scp-config", "SCP Configuration"],
+      ] : [];
+      expect(factGroups.map(({ id, title }) => [id, title])).toEqual([
+        ["join-state", "Join posture"],
+        ["sso-prt", "PRT & session"],
+        ["tenant-device", "Device authentication"],
+        ["management", "Management"],
+        ["policy-evidence", "NGC / WHfB"],
+        ["phase-evidence", "Capture"],
+        ["diagnostics", "Diagnostics and Errors"],
+        ["prejoin-registration", "Pre-Join and Registration"],
+        ["ngc-readiness", "Windows Hello and NGC"],
+        ["service-endpoints", "Service Endpoints"],
+        ...bundleGroups,
+        ["source-details", "Source Details"],
+      ]);
+    },
+  );
+
+  it("DSREG-004 shows fact groups including NGC / WHfB, timeline, and flows", () => {
     seedReady();
     render(<DsregcmdWorkspace />);
 
-    expect(screen.getByText("Facts by Group")).toBeInTheDocument();
+    const factsHeading = screen.getByText("Facts by Group");
+    expect(factsHeading).toBeInTheDocument();
+    const facts = within(factsHeading.closest("section")!);
     expect(
-      screen.getByRole("button", { name: "Show not reported fields" }),
+      facts.getByRole("button", { name: "Show not reported fields" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Policy Evidence")).toBeInTheDocument();
-    expect(screen.getByText("Join State")).toBeInTheDocument();
-    expect(screen.getByText("Operating System")).toBeInTheDocument();
-    expect(screen.getByText("Proxy Configuration")).toBeInTheDocument();
-    expect(screen.getByText("Enrollment Status")).toBeInTheDocument();
-    expect(screen.getByText("SCP Configuration")).toBeInTheDocument();
-    expect(screen.getByText("Endpoint Connectivity")).toBeInTheDocument();
+    expect.soft(facts.queryByText("NGC / WHfB")).toBeInTheDocument();
+    expect.soft(facts.queryByText("Join posture")).toBeInTheDocument();
+    expect(facts.getByText("Operating System")).toBeInTheDocument();
+    expect(facts.getByText("Proxy Configuration")).toBeInTheDocument();
+    expect(facts.getByText("Enrollment Status")).toBeInTheDocument();
+    expect(facts.getByText("SCP Configuration")).toBeInTheDocument();
+    expect(facts.getByText("Endpoint Connectivity")).toBeInTheDocument();
     expect(screen.getByText("Timeline")).toBeInTheDocument();
     expect(screen.getByText("Flows")).toBeInTheDocument();
   });
