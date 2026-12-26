@@ -75,12 +75,14 @@ export interface ScopeDisclosureInput {
   textLogCount: number;
   /** Present when a source query or time range scoped the session's open log entries. */
   textLogsScoped?: true;
+  /** The active time range excluded at least one otherwise eligible log entry. */
+  textLogsTimeClipped?: true;
 }
 
 export interface ScopeDisclosure {
   /** Always present when the view is narrowed. */
   strengthNote: string;
-  /** Present when text logs were given to the session unscoped. */
+  /** Additional text-log scope information when the main note is about Windows events. */
   textLogNote: string | null;
 }
 
@@ -92,18 +94,18 @@ export const SCOPE_NOT_KNOWN_NOTICE =
   "The events this model was built from are not known here, so events outside them may make an Exact link ambiguous.";
 
 /**
- * The disclosure for a narrowed view (decision 10): links and strengths are computed over the
- * visible events only, so an event outside the view can make an Exact link ambiguous. It uses the
- * rail's condition, visible < loaded, and the rail's text-log sentence. Null when nothing is
- * narrowed, because then there is nothing the events were left out of. When the scope is not
- * known (`input` null) the disclosure says so: an unknown scope is never read as no narrowing.
+ * Report the scope of the snapshot that supplied the links. A time range can exclude
+ * every text line while leaving all Windows events visible.
  */
 export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclosure | null {
-  if (input === null || input.visibleCount === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: null };
-  if (!(input.visibleCount < input.loadedCount)) return null;
+  const clipped = input?.textLogsTimeClipped ? "Text log entries were limited to the active time range." : null;
+  if (input === null || input.visibleCount === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: clipped };
+  if (input.visibleCount >= input.loadedCount) {
+    return clipped === null ? null : { strengthNote: clipped, textLogNote: null };
+  }
   return {
     strengthNote: `Links and strengths are computed over the ${events(input.visibleCount)} visible. Events outside the view can make an Exact link ambiguous.`,
-    textLogNote: input.textLogCount > 0 && !input.textLogsScoped ? "Text logs are not scoped." : null,
+    textLogNote: clipped ?? (input.textLogCount > 0 && !input.textLogsScoped ? "Text logs are not scoped." : null),
   };
 }
 

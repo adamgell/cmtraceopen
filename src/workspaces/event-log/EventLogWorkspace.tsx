@@ -2,6 +2,7 @@ import {
   lazy,
   useCallback,
   useMemo,
+  useReducer,
   useRef,
   useState,
   useEffect,
@@ -266,6 +267,7 @@ interface EventLogAnalysisSnapshot {
   entries: LogEntry[];
   coverageGaps: EvtxCoverageGap[];
   textLogsScoped: boolean;
+  textLogsTimeClipped: boolean;
 }
 
 interface EventLogAnalysisPump {
@@ -376,6 +378,7 @@ export function EventLogWorkspace() {
     [filteredEntries, timeRange],
   );
   const analysisEntries = useStableRecordMembership(analysisLogEntries);
+  const textLogsTimeClipped = analysisLogEntries.length < filteredEntries.length;
   const textLogsScoped = scopedLogEntries.length > 0 && (sourceScoped || timeRange !== null);
   // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
   const nowEpoch = useMemo(
@@ -512,7 +515,10 @@ export function EventLogWorkspace() {
   // summary whose rows it lists, never a gap that arrived since.
   const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
     useState<readonly string[] | null>(null);
-  const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [analysisAttempt, retryAnalysis] = useReducer((attempt: number) => attempt + 1, 0);
+  const diagnosisError = analysisError === null ? null : `Operational diagnosis could not be built: ${analysisError}`;
+  const timelineError = analysisError === null ? null : `Unified timeline could not be built: ${analysisError}`;
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
     status: EventLogAnalysisSessionStatus;
@@ -532,7 +538,6 @@ export function EventLogWorkspace() {
   }
   const analysisScope = analysis?.scope ?? null;
   const [timelinePending, setTimelinePending] = useState(false);
-  const [timelineError, setTimelineError] = useState<string | null>(null);
   const analysisPumpRef = useRef<EventLogAnalysisPump>({
     mounted: false,
     revision: 0,
@@ -652,10 +657,9 @@ export function EventLogWorkspace() {
 
     setDiagnosis(null);
     setDiagnosisCoverageInput(null);
-    setDiagnosisError(null);
+    setAnalysisError(null);
     setAnalysis(null);
     setLinks(undefined);
-    setTimelineError(null);
     // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
     // ones through evtx-status-summary once it has built the chain model; until the new session
     // is named below, the store holds none.
@@ -684,6 +688,7 @@ export function EventLogWorkspace() {
       entries: analysisEntries,
       coverageGaps: diagnosisCoverageGaps,
       textLogsScoped,
+      textLogsTimeClipped,
     };
 
     function schedule(): void {
@@ -753,6 +758,7 @@ export function EventLogWorkspace() {
               ...(visibleTextCount > 0 ? { visibleTextCount } : {}),
               textLogCount: snapshot.entries.length,
               ...(snapshot.textLogsScoped ? { textLogsScoped: true } : {}),
+              ...(snapshot.textLogsTimeClipped ? { textLogsTimeClipped: true } : {}),
             },
           });
           setDiagnosis(result.diagnosis);
@@ -774,10 +780,7 @@ export function EventLogWorkspace() {
           setTimelinePending(false);
           setDiagnosis(null);
           setDiagnosisCoverageInput(null);
-          setDiagnosisError(
-            `Operational diagnosis could not be built: ${message}`,
-          );
-          setTimelineError(`Unified timeline could not be built: ${message}`);
+          setAnalysisError(message);
         })
         .finally(() => {
           pump.running = false;
@@ -790,6 +793,8 @@ export function EventLogWorkspace() {
     analysisRecords,
     diagnosisCoverageGaps,
     analysisEntries,
+    analysisAttempt,
+    textLogsTimeClipped,
     textLogsScoped,
     isLoading,
     logStoreLoading,
@@ -800,10 +805,20 @@ export function EventLogWorkspace() {
   // session, because the hook keys what it has loaded on it (a fresh object per render would
   // restart it every time). Items are scanned only while the Correlation view is the one shown;
   // counts-only consumers never cause a scan.
+  const buildFailure = useMemo(() => analysisError === null ? null : {
+    error: analysisError,
+    retry: () => {
+      // Retire the failed attempt before the hook can hand focus back to its Retry button.
+      setAnalysisError(null);
+      setTimelinePending(true);
+      retryAnalysis();
+    },
+  }, [analysisError]);
   const correlation = useEvtxCorrelation({
     status: analysisStatus,
     initialPage: initialTimelinePage,
     pending: timelinePending,
+    buildFailure,
     scope: analysisScope,
     needItems: activeView === "correlation",
   });
