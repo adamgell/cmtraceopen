@@ -1487,6 +1487,31 @@ describe("linkCountsByRecord", () => {
       expect(recordLinkStatus(result, otherChannel)).toEqual({ kind: "none" });
     });
 
+    it.each([
+      { provider: "Provider", otherKind: "none" },
+      { provider: "", otherKind: "unknown" },
+    ])("uses the provider of an identity-less gap with unknown machine ($provider)", ({ provider, otherKind }) => {
+      const sameProvider = record(39, { provider: "Provider" });
+      const otherProvider = record(40, { provider: "Other" });
+      const loaded = [sameProvider, otherProvider];
+      const origin = originOf(
+        record(0, { provider, computer: "", eventRecordIdText: null }),
+        { stableId: "no-id" },
+      );
+      const gaps = classifyCoverageGaps([
+        gapOn("no-id", "machine identity unavailable; exact correlation is restricted"),
+      ], 1);
+      const result = linkCountsByRecord(
+        new Map(),
+        originLookup([itemOf(origin)], []),
+        indexOf(loaded),
+        complete(loaded, gaps),
+      );
+      expect(result.complete).toBe(true);
+      expect(recordLinkStatus(result, sameProvider)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(result, otherProvider)).toEqual({ kind: otherKind });
+    });
+
     it.each(["links", "gaps"])("keeps distinct identity-less origins in one lane from %s in either order", (input) => {
       const partner = fixturePair(1);
       const unidentified = [150, 151].map((eventId) =>
