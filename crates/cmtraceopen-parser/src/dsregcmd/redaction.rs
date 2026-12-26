@@ -389,6 +389,7 @@ impl IdentityLiterals {
 /// a non-ASCII letter has to fold the same way here as it does in the scrub.
 fn canonical_identity(value: &str) -> String {
     let value = value.trim();
+    let value = quoted_guid(value).map_or(value, |(_, guid)| guid);
     super::extended::enrollment_guid_key(value).unwrap_or_else(|| value.to_lowercase())
 }
 
@@ -506,6 +507,32 @@ impl Projection {
         crate::diagnosis::map_event_source_gaps(value, |source, before, after, _| {
             self.literals.scrub_gap(source, before, after)
         })
+    }
+
+    fn event_message(&self, value: &str) -> String {
+        let resolve = |field: &str, raw: &str| {
+            let quoted = quoted_guid(raw);
+            let guid = quoted
+                .map(|(_, guid)| guid)
+                .or_else(|| super::extended::unbraced_guid(raw))?;
+            let key = field
+                .trim_end_matches(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '\'' | '"' | ':' | '=')
+                })
+                .to_ascii_lowercase();
+            let entry = self.literals.classified(guid)?;
+            if !matches!(key.as_str(), "deviceid" | "tenantid")
+                || entry.kind != status_identity_kind(&key)
+            {
+                return None;
+            }
+            Some(match quoted {
+                Some((quote, _)) => format!("{quote}{}{quote}", entry.token),
+                None => entry.token.clone(),
+            })
+        };
+        redact_text_with_field_spans(value, Some(&resolve), |_| Vec::new())
+            .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
     }
 
     fn text_opt(&self, value: &Option<String>) -> Option<String> {
@@ -629,6 +656,17 @@ fn redact_status(input: &str, literals: &IdentityLiterals) -> String {
     output
 }
 
+// Only remove a matching pair around a complete GUID. Padded identifiers
+// and arbitrary quoted strings keep their own spelling and classification.
+fn quoted_guid(value: &str) -> Option<(char, &str)> {
+    let quote = value.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let inner = value.strip_prefix(quote)?.strip_suffix(quote)?;
+    Some((quote, super::extended::unbraced_guid(inner)?))
+}
+
 fn status_identity_kind(key: &str) -> &'static str {
     match key {
         "deviceid" => KIND_DEVICE,
@@ -639,8 +677,8 @@ fn status_identity_kind(key: &str) -> &'static str {
 }
 
 fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
-    redact_text_with_field_spans(input, |prepared| {
-        // Mask short identities only in their typed spans and retain padded IDs whole.
+    redact_text_with_field_spans(input, None, |prepared| {
+        // Mask short identities only in their typed spans and retain typed GUIDs and padded IDs whole.
         let mut spans: Vec<_> = super::parser::status_identity_ranges(prepared)
             .filter(|(key, range)| match key.as_str() {
                 "domainname" | "tenantname" => range.len() < MIN_UNBOUNDED_LITERAL_BYTES,
@@ -649,7 +687,12 @@ fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
                         && !(prepared[range.clone()].ends_with('@')
                             && starts_wrapped_upn(&prepared[range.start..]))
                 }
-                "tenantid" | "deviceid" => prepared[range.clone()].contains(char::is_whitespace),
+                "tenantid" | "deviceid" => {
+                    let value = &prepared[range.clone()];
+                    value.contains(char::is_whitespace)
+                        || super::extended::unbraced_guid(value).is_some()
+                        || quoted_guid(value).is_some()
+                }
                 _ => false,
             })
             .map(|(key, range)| {
@@ -658,6 +701,11 @@ fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
                 let token = literals
                     .token_for(value)
                     .map_or_else(|| identity_token(value, kind), str::to_owned);
+                if matches!(key.as_str(), "tenantid" | "deviceid") {
+                    if let Some((quote, _)) = quoted_guid(value) {
+                        return (range, format!("{quote}{token}{quote}"));
+                    }
+                }
                 (range, token)
             })
             .collect();
@@ -898,6 +946,7 @@ enum JsonScope {
     Events,
     Entries,
     Entry,
+    EventMessage,
     Scp,
     ScpKeywords,
     ScpKeyword,
@@ -936,6 +985,7 @@ fn project_json_value(
                 JsonScope::Host => projection.identity_value(text, KIND_HOST),
                 JsonScope::Tenant => projection.identity_value(text, KIND_TENANT),
                 JsonScope::ScpKeyword => projection.scp_keyword(text),
+                JsonScope::EventMessage => projection.event_message(text),
                 _ => projection.text(text),
             };
         }
@@ -954,6 +1004,7 @@ fn project_json_value(
                 projection.check_export_name(key)?;
                 let child = match (scope, key.as_str()) {
                     (JsonScope::Events, "entries") => JsonScope::Entries,
+                    (JsonScope::Entry, "message") => JsonScope::EventMessage,
                     (JsonScope::Scp, "tenantDomain" | "azureadId") => JsonScope::Tenant,
                     (JsonScope::Scp, "keywords") => JsonScope::ScpKeywords,
                     (JsonScope::Entry, "computer") | (JsonScope::Scp, "domainController") => {
@@ -1327,7 +1378,7 @@ impl Projection {
             severity: entry.severity,
             timestamp: self.text(&entry.timestamp),
             computer: self.identity(&entry.computer, KIND_HOST),
-            message: self.text(&entry.message),
+            message: self.event_message(&entry.message),
             // A correlation activity id is an event-log correlation key.
             correlation_activity_id: self.text_opt(&entry.correlation_activity_id),
             source_file: self.text(&entry.source_file),

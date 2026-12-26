@@ -2163,7 +2163,7 @@ fn starts_xml_markup(after_lt: &str) -> bool {
     sensitive_xml_label(name.rsplit(':').next().unwrap_or(name))
 }
 
-fn contains_xml_markup(value: &str) -> bool {
+pub(crate) fn contains_xml_markup(value: &str) -> bool {
     value.split('<').skip(1).any(starts_xml_markup)
 }
 
@@ -3513,7 +3513,7 @@ fn redact_identifier_fields(
         spans
     };
     let original = locate(value);
-    let tracked = redact_text_with_field_spans(value, |prepared| {
+    let tracked = redact_text_with_field_spans(value, None, |prepared| {
         let found = locate(prepared);
         if original
             .iter()

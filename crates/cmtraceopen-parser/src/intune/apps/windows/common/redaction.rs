@@ -536,7 +536,7 @@ fn sensitive_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)[^\S\r\n]*["']?[^\S\r\n]*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:serial(?:number)?|device(?:id|serial(?:number)?)|hardware(?:hash|identifier|id|data)|devicehardwaredata|credentialdata)[^\S\r\n]*["']?[^\S\r\n]*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;}:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|"(?:\\[^\r\n]|[^"\\\r\n])*["\\]?|'(?:\\[^\r\n]|[^'\\\r\n])*['\\]?|\{[^\S\r\n]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[^\S\r\n]*\}|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
 
         )
         .expect("sensitive field redaction pattern must compile")
@@ -1011,7 +1011,7 @@ fn tenant_field_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<field>\b(?:AAD)?Tenant\s*Id\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?|\[[^\]\r\n]*\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
+            r#"(?i)(?P<field>\b(?:AAD)?Tenant\s*Id\s*["']?\s*[:=]\s*)(?P<value>\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>]*(?P<delimiter>[,;])|\[[a-z]+:[0-9a-f]{16}\][^\r\n,;:=\x22<>]*$|\[[a-z]+:[0-9a-f]{16}\]|\{[^\S\r\n]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[^\S\r\n]*\}|\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?|\[[^\]\r\n]*\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]<>(][^\s,;}\]<>]*)"#,
         )
         .expect("tenant field regex must compile")
     })
@@ -1924,26 +1924,29 @@ fn redact_preprocessed(source: RedactedText) -> RedactedText {
         return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     }
     let original = source.text.clone();
-    redact_tracked(source, &original)
+    redact_tracked(source, &original, None)
 }
 
 fn redact_text_with_spans(value: &str) -> RedactedText {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     }
-    redact_tracked(RedactedText::source(value), value)
+    redact_tracked(RedactedText::source(value), value, None)
 }
+
+type IdentityToken<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
 
 /// Classify ordered, disjoint field ranges after XML and rendered labels have
 /// been masked. Their replacements can change every subsequent byte offset.
 pub(crate) fn redact_text_with_field_spans(
     value: &str,
+    identity_token: Option<&IdentityToken<'_>>,
     classify: impl FnOnce(&str) -> Vec<(std::ops::Range<usize>, String)>,
 ) -> RedactedText {
     if value.len() > MAX_REDACTION_TEXT_BYTES {
         return RedactedText::generated(REDACTION_OVERSIZE_MARKER, "");
     }
-    let prepared = if value.contains('<') {
+    let prepared = if crate::diagnosis::contains_xml_markup(value) {
         xml_security_fields(&crate::diagnosis::mask_sensitive_xml(value), None)
     } else {
         redact_security_event_fields(RedactedText::source(value))
@@ -1959,10 +1962,14 @@ pub(crate) fn redact_text_with_field_spans(
         cursor = range.end;
     }
     source.copy_from(&prepared, cursor..prepared.text.len());
-    redact_tracked(source, &prepared.text)
+    redact_tracked(source, &prepared.text, identity_token)
 }
 
-fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {
+fn redact_tracked(
+    source: RedactedText,
+    value: &str,
+    identity_token: Option<&IdentityToken<'_>>,
+) -> RedactedText {
     // Mask numeric members before an unquoted assignment can consume the next key.
     let source = mask_numeric_provider_fields(source);
     let masked = redact_secret_and_upn_tokens(source);
@@ -2029,14 +2036,27 @@ fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {
             output
         })
     });
+    // Resolve an identity only after credential masking and field matching. An early
+    // substitution would let the raw-token rule swallow text following a GUID.
+    let project_identity =
+        |source: &RedactedText, caps: &regex::Captures<'_>, kind: &str, preserve| {
+            source.replace_value(caps, "value", |value| {
+                project_delimited(
+                    value,
+                    caps.name("delimiter").map_or("", |m| m.as_str()),
+                    |value| {
+                        if let Some(token) =
+                            identity_token.and_then(|resolve| resolve(&caps["field"], &value.text))
+                        {
+                            return RedactedText::generated(&token, &value.text);
+                        }
+                        project_quoted(value, kind, preserve)
+                    },
+                )
+            })
+        };
     let masked = masked.replace_all(tenant_field_re(), |source, caps| {
-        source.replace_value(caps, "value", |value| {
-            project_delimited(
-                value,
-                caps.name("delimiter").map_or("", |m| m.as_str()),
-                |value| project_quoted(value, "tenant", true),
-            )
-        })
+        project_identity(source, caps, "tenant", true)
     });
     let masked = masked.replace_all(sensitive_field_re(), |source, caps| {
         if caps["field"].contains(['\r', '\n']) {
@@ -2045,13 +2065,7 @@ fn redact_tracked(source: RedactedText, value: &str) -> RedactedText {
                 return source.slice(caps.get(0).expect("whole sensitive field").range());
             }
         }
-        source.replace_value(caps, "value", |value| {
-            project_delimited(
-                value,
-                caps.name("delimiter").map_or("", |m| m.as_str()),
-                |value| project_quoted(value, "sensitive", false),
-            )
-        })
+        project_identity(source, caps, "sensitive", false)
     });
     let masked = masked.replace_all(host_field_re(), |source, caps| {
         source.replace_value(caps, "value", |value| {
