@@ -542,12 +542,13 @@ function inferTailHoles(
 }
 
 function repairTailReceipt(
-  coverage: readonly EvtxCoverageGap[],
+  coverage: EvtxCoverageGap[],
   batchCoverage: readonly EvtxCoverageGap[],
   owner: TailCoverageOwner,
   previousNextSequence: number,
   sequence: number,
 ): EvtxCoverageGap[] {
+  if (previousNextSequence === sequence && batchCoverage.length === 0) return coverage;
   const reported = reportedTailRanges(batchCoverage, owner);
   if (reported.length === 0 && previousNextSequence === sequence) {
     return mergeTailCoverageDelivery(coverage, batchCoverage);

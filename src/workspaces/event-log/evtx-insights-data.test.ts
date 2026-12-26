@@ -702,6 +702,66 @@ describe("scopeForFinding", () => {
     expect(scopeForFinding(wrong, buildEvidenceIndex(loaded, []), false).counts.notLoaded).toBe(1);
   });
 
+  it.each([true, false])("never links a failure solely to a literal-token twin after peer pruning (visible=%s)", (visible) => {
+    const machine = "[host:4c4889193dc44f6a]";
+    const host = "[host:7294d77db181ded2]";
+    const padding = "y".repeat(4200);
+    const text = "xserverx server SERVER";
+    const raw = visible ? `${text} ${padding}` : `${padding} ${text}`;
+    const literal = raw.replaceAll("server", host);
+    const provider = displayReference(literal);
+    expect(provider.includes(host)).toBe(visible);
+    const ref = evidence({ machine, provider });
+    const finding = findingWith(ref);
+    const failure = record(1, { computer: "upn", provider: raw, message: "failure" });
+    const success = record(2, { computer: "upn", eventRecordId: 1001, provider: literal, message: "success" });
+    const peer = record(101, { computer: "server" });
+    // The native engine masks all machines before retaining at most 100 events.
+    // Only these two retained rows have the cited coordinates.
+    const events: DiagnosisSummary["events"] = [finding, null].map((item) => ({
+      family: "mdmEnrollment" as const, findings: item ? [item] : [], errorTokens: [], evidence: [ref],
+    }));
+    const loaded = [failure, success, peer];
+    const scope = scopeForFinding(finding, buildEvidenceIndex(loaded, events), true);
+    expect.soft(findingForRecord([finding], success, loaded, events)).toBeNull();
+    expect.soft(findingForRecord([finding], failure, loaded, events)).toBeNull();
+    expect.soft(names(scope.records)).toEqual(visible ? [1, 2] : []);
+    expect.soft(scope.counts).toMatchObject({ ambiguous: visible ? 1 : 0, notLoaded: visible ? 0 : 1 });
+
+    // With the peer still in the preview, the two projections coincide even
+    // when the only occurrence falls beyond the displayed prefix.
+    const complete = [...events, { ...events[1], evidence: [evidence({ machine: host, recordId: 1101 })] }];
+    expect.soft(scopeForFinding(finding, buildEvidenceIndex(loaded, complete), true).counts.ambiguous).toBe(1);
+    expect.soft(findingForRecord([finding], failure, loaded, complete)).toBeNull();
+    if (visible) {
+      const retained = events.slice(0, 1);
+      const single = [failure, peer];
+      expect.soft(findingForRecord([finding], failure, single, retained)).toBe(finding);
+      expect(names(scopeForFinding(finding, buildEvidenceIndex(single, retained), true).records)).toEqual([1]);
+    }
+  });
+
+  it.each(["copy", "unc"])("never assigns shared native evidence to the only matching twin (%s)", (variant) => {
+    const machine = "[host:4c4889193dc44f6a]";
+    const host = "[host:7294d77db181ded2]";
+    const padding = "y".repeat(4200);
+    const original = variant === "copy" ? padding + " server" : padding + " \\\\" + host + "\\share";
+    const provider = displayReference(original.replace("server", host));
+    const other = variant === "copy" ? provider : original.replace(host, "server");
+    const ref = evidence({ machine, provider });
+    const finding = findingWith(ref);
+    const failure = record(1, { computer: "upn", provider: original, message: "failure" });
+    const success = record(2, { computer: "upn", eventRecordId: 1001, provider: other, message: "success" });
+    const loaded = [failure, success, record(101, { computer: "server" })];
+    const events: DiagnosisSummary["events"] = [finding, null].map((item) => ({
+      family: "mdmEnrollment" as const, findings: item ? [item] : [], errorTokens: [], evidence: [ref],
+    }));
+    expect.soft(findingForRecord([finding], success, loaded, events)).toBeNull();
+    expect.soft(findingForRecord([finding], failure, loaded, events)).toBeNull();
+    const scope = scopeForFinding(finding, buildEvidenceIndex(loaded, events), true);
+    expect(scope.records).not.toHaveLength(1);
+  });
+
   it("uses the longest diagnosed machine name and requires the record's own host to agree", () => {
     const host = "[host:7294d77db181ded2]";
     const machine = "[host:4c4889193dc44f6a]";

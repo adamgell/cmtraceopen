@@ -300,7 +300,15 @@ function machineNames(records: readonly EvtxRecord[], events: DiagnosisSummary["
       const tokens = new Set<string>();
       for (const event of events) {
         for (const ref of event.evidence) {
-          if (ref.kind === "event" && ref.value.machine) tokens.add(ref.value.machine);
+          if (ref.kind !== "event") continue;
+          const { machine, provider, channel, source } = ref.value;
+          if (machine) tokens.add(machine);
+          // Hosts are masked before the event preview is trimmed. A surviving
+          // field can still identify a peer whose own event is outside it.
+          for (const field of [provider, channel, source]) {
+            if (!field || !ENGINE_DISPLAY_SUFFIX.test(field)) continue;
+            for (const token of field.matchAll(/\[host:[0-9a-f]{16}\]/g)) tokens.add(token[0]);
+          }
         }
       }
       if (tokens.size) {
@@ -394,6 +402,14 @@ function isDisplayCompactionOf(compacted: string, raw: string, machines: readonl
   const limit = ENGINE_DIAGNOSIS_DISPLAY_TEXT_BYTES;
   const found = ENGINE_DISPLAY_SUFFIX.exec(compacted);
   if (!found) return null;
+  // A literal token can mimic a different row's generated mask. A matching
+  // digest cannot resolve it if the diagnosis no longer identifies that host.
+  if (machines.length && raw.includes("[host:")) {
+    const known = new Set(machines.map((name) => displayToken("host", name)));
+    for (const [token] of raw.matchAll(/\[host:[0-9a-f]{16}\]/g)) {
+      if (!known.has(token)) return false;
+    }
+  }
   // A literal suffix survives when the exact text fits after identifier redaction.
   const projected = projectDisplayIdentifiers(raw, machines);
   if (compacted === projected) {
@@ -559,6 +575,7 @@ export function findingForRecord(
   events: DiagnosisSummary["events"] = [],
 ): DiagnosisFinding | null {
   const getMachines = machineNames(loaded, events);
+  const shared = sharedDisplayReferences(events);
   for (const finding of findings) {
     for (const evidence of finding.evidence) {
       if (evidence.kind !== "event" || !evidenceMatchesRecord(evidence.value, record, getMachines)) continue;
@@ -566,7 +583,7 @@ export function findingForRecord(
       for (const other of loaded) {
         if (evidenceMatchesRecord(evidence.value, other, getMachines) && ++candidates > 1) break;
       }
-      if (candidates === 1) return finding;
+      if (candidates === 1 && !shared.has(referenceKey(evidence.value))) return finding;
     }
   }
   return null;
@@ -592,6 +609,7 @@ export function summaryIsBounded(summary: DiagnosisSummary): boolean {
 export interface EvidenceIndex {
   readonly byIdentity: ReadonlyMap<string, readonly EvtxRecord[]>;
   readonly machines: (own: string) => readonly string[];
+  readonly shared: ReadonlySet<string>;
 }
 
 const identityKey = (eventId: number, identity: string) => `${eventId}\u0000${identity}`;
@@ -623,7 +641,7 @@ export function buildEvidenceIndex(
       add(originIdentityKey(eventId, originIdentity), record);
     }
   }
-  return { byIdentity: index, machines: machineNames(records, events) };
+  return { byIdentity: index, machines: machineNames(records, events), shared: sharedDisplayReferences(events) };
 }
 
 /**
@@ -688,7 +706,7 @@ export interface FindingScope {
  * Two references are the same when everything the matcher reads from them is the same: citing one
  * event twice is one reference, while the same record ID from two sources is two.
  */
-function referenceKey(value: DiagnosisEventEvidence, identity: string | null): string {
+function referenceKey(value: DiagnosisEventEvidence, identity = evidenceIdentityText(value)): string {
   return JSON.stringify([
     value.eventId,
     identity,
@@ -698,6 +716,28 @@ function referenceKey(value: DiagnosisEventEvidence, identity: string | null): s
     value.machine ?? null,
     value.source ?? null,
   ]);
+}
+
+// Different diagnosed events can collapse to one display reference. A missing
+// mask or a pruned row must never make its surviving twin a unique match.
+function sharedDisplayReferences(events: DiagnosisSummary["events"]): Set<string> {
+  const seen = new Set<string>();
+  const shared = new Set<string>();
+  for (const event of events) {
+    const keys = new Set<string>();
+    for (const ref of event.evidence) {
+      if (ref.kind !== "event") continue;
+      const { provider, channel, source } = ref.value;
+      if ([provider, channel, source].some((field) => field && ENGINE_DISPLAY_SUFFIX.test(field))) {
+        keys.add(referenceKey(ref.value));
+      }
+    }
+    for (const key of keys) {
+      if (seen.has(key)) shared.add(key);
+      seen.add(key);
+    }
+  }
+  return shared;
 }
 
 /**
@@ -732,6 +772,10 @@ export function scopeForFinding(
     const matches = recordsForIdentity(index, evidence.value.eventId, identity).filter(
       (record) => evidenceMatchesRecord(evidence.value, record, index.machines),
     );
+    if (matches.length === 1 && index.shared.has(key)) {
+      references.push([]);
+      continue;
+    }
     references.push(matches);
     for (const record of matches) records.add(record);
   }

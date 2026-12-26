@@ -105,12 +105,10 @@ export async function groupedLinkedRecordIds(
 
   const ambiguous = new Set<string>();
   const byKey = new Map<string, EvtxRecord>();
-  const gridCounts = new Map<number, number>();
   let eventCount = 0;
   for (const record of records) {
     if (record.originKind === "log") continue;
     eventCount++;
-    gridCounts.set(record.id, (gridCounts.get(record.id) ?? 0) + 1);
     indexRecord(record, byKey, ambiguous);
   }
   const unplacedEvents = first.unplacedPreview.filter(item => item.origin.kind === "event").length;
@@ -141,7 +139,7 @@ export async function groupedLinkedRecordIds(
       seenKeys.set(record, key);
     }
     const resolved = unique && !origin.identityConflicts?.length && record &&
-      gridCounts.get(record.id) === 1 && timelineTextMatches(origin.provider, record.provider, "provider") &&
+      timelineTextMatches(origin.provider, record.provider, "provider") &&
       Boolean(record.providerMissing) === Boolean(origin.providerMissing) &&
       Boolean(record.eventIdMissing) === Boolean(origin.eventIdMissing) &&
       record.eventId === origin.eventId && record.timestampEpoch === at;
@@ -172,10 +170,17 @@ export async function groupedLinkedRecordIds(
     if (observedKey !== undefined) ambiguous.add(observedKey);
     ambiguous.add(key);
   }
+  // A live prepend can renumber records during a page read. Check uniqueness
+  // against the same IDs we return, after the final await.
+  const gridCounts = new Map<number, number>();
+  for (const record of records) {
+    if (record.originKind !== "log") gridCounts.set(record.id, (gridCounts.get(record.id) ?? 0) + 1);
+  }
   function resolve(id: string): number | null | undefined {
     const key = origins.get(id);
     if (key == null) return key;
-    return ambiguous.has(key) ? undefined : byKey.get(key)?.id;
+    const row = byKey.get(key);
+    return row && !ambiguous.has(key) && gridCounts.get(row.id) === 1 ? row.id : undefined;
   }
   for (const [left, right] of pairs) {
     const a = resolve(left);

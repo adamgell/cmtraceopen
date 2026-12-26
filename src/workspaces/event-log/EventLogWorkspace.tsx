@@ -497,7 +497,7 @@ export function EventLogWorkspace() {
     ? analysis : null;
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
-    ids: ReadonlySet<number>;
+    rows: readonly EvtxRecord[];
   }>();
   const linkRecords = groupedAnalysis?.snapshot.records;
   const linkStatus = groupedAnalysis?.status;
@@ -507,14 +507,20 @@ export function EventLogWorkspace() {
     let cancelled = false;
     void groupedLinkedRecordIds(linkRecords, linkStatus, linkPage, () => cancelled)
       .then((ids) => {
-        if (!cancelled && ids) setLinks({ status: linkStatus, ids });
+        if (!cancelled && ids) {
+          setLinks({ status: linkStatus, rows: linkRecords.filter((row) => ids.has(row.id)) });
+        }
       })
       .catch(() => {
         // A failed continuation leaves the link index unknown. Never publish a prefix.
       });
     return () => { cancelled = true; };
   }, [linkRecords, linkStatus, linkPage, links?.status]);
-  const linkedRecordIds = links?.status === linkStatus ? links?.ids : undefined;
+  // A hidden earlier event can renumber grid IDs without changing the analyzed rows.
+  const linkedRecordIds = useMemo(
+    () => links && links.status === linkStatus ? new Set(links.rows.map((row) => row.id)) : undefined,
+    [links, linkStatus, records],
+  );
   const panels = useEvtxLayoutStore((s) => s.panels);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
