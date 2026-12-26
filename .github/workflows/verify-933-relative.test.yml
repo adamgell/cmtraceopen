@@ -1,0 +1,99 @@
+name: Verify 933 relative event filtering
+
+on:
+  push:
+    branches: [codex/933-relative-5fc8ac65]
+
+permissions:
+  contents: read
+
+jobs:
+  relative:
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare delayed first read with a paused reverse scan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Open-ProbeReader($xpath) {
+            $query = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new('System', [System.Diagnostics.Eventing.Reader.PathType]::LogName, $xpath)
+            $query.ReverseDirection = $true
+            $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($query)
+            $reader.BatchSize = 1
+            return $reader
+          }
+          function Read-ProbeRow($reader) {
+            $row = $reader.ReadEvent()
+            if ($null -eq $row) { return $null }
+            try {
+              if ($null -eq $row.RecordId -or $null -eq $row.TimeCreated) { throw 'Missing identity' }
+              return [pscustomobject]@{ Number = $row.RecordId; Created = $row.TimeCreated.ToUniversalTime() }
+            } finally { $row.Dispose() }
+          }
+          function Find-ProbePosition($reader, $alreadyRead = 0) {
+            for ($i = $alreadyRead + 1; $i -le 4096; $i++) {
+              $item = Read-ProbeRow $reader
+              if ($null -eq $item) { return 0 }
+              if ($item.Number -eq $target.Number) {
+                if ($item.Created -ne $target.Created) { throw 'Identity changed' }
+                return $i
+              }
+            }
+            throw 'Scan limit reached'
+          }
+          function Measure-FreshPosition($xpath) {
+            $reader = Open-ProbeReader $xpath
+            try { return Find-ProbePosition $reader } finally { $reader.Dispose() }
+          }
+
+          $stage = 'target selection'
+          try {
+            $sample = Open-ProbeReader '*'
+            try {
+              for ($i = 1; $i -le 513; $i++) {
+                $item = Read-ProbeRow $sample
+                if ($null -eq $item) { break }
+                $target = $item
+              }
+              if ($i -le 257) { throw 'Insufficient depth' }
+            } finally { $sample.Dispose() }
+
+            $stage = 'immediate positive control'
+            $age = [long][Math]::Ceiling(([DateTime]::UtcNow - $target.Created).TotalMilliseconds)
+            if ($age -lt 0) { throw 'Future target' }
+            $limit = $age + 12000
+            $expiry = $target.Created.AddMilliseconds($limit)
+            $xpath = "*[System[TimeCreated[timediff(@SystemTime) <= $limit]]]"
+            $immediate = Measure-FreshPosition $xpath
+            if ($immediate -le 256) { throw 'No deep positive control' }
+
+            $stage = 'opening and first batch'
+            $delayed = Open-ProbeReader $xpath
+            try {
+              $paused = Open-ProbeReader $xpath
+              try {
+                $first = Read-ProbeRow $paused
+                if ($null -eq $first -or $first.Number -le $target.Number -or [DateTime]::UtcNow -ge $expiry) { throw 'Invalid first batch' }
+                $stage = 'expiry and fresh negative control'
+                Start-Sleep -Seconds 15
+                if ([DateTime]::UtcNow -le $expiry) { throw 'Clock did not cross expiry' }
+                $fresh = Measure-FreshPosition $xpath
+                if ($fresh -ne 0) { throw 'Fresh query still matched' }
+                $stage = 'delayed first read'
+                $late = Find-ProbePosition $delayed
+                $stage = 'resumed scan'
+                $resumed = Find-ProbePosition $paused 1
+              } finally { $paused.Dispose() }
+            } finally { $delayed.Dispose() }
+
+            $stage = 'record retention control'
+            $retained = Measure-FreshPosition "*[System[EventRecordID=$($target.Number)]]"
+            if ($retained -ne 1 -or [DateTime]::UtcNow -le $expiry) { throw 'Retention or clock changed' }
+            Write-Host "BatchSize=1 immediatePosition=$immediate freshExpiredPosition=$fresh retained=true"
+            Write-Host "delayedFirstReadPosition=$late resumedScanPosition=$resumed (zero means absent at end of scan)"
+            Write-Host 'A retained match is consistent with earlier evaluation. Native prefetch cannot be excluded.'
+          } catch {
+            Write-Host "::error::Inconclusive probe during $stage"
+            exit 1
+          }
