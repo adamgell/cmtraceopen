@@ -86,6 +86,29 @@ fn os_claims_require_agreement_across_machine_hive_aliases() {
 }
 
 #[test]
+fn os_claims_treat_only_valid_blank_primary_builds_as_equivalent() {
+    let short = ROOT.replace("HKEY_LOCAL_MACHINE", "HKLM");
+    let section = |key: &str, primary: &str| {
+        format!(
+            r#"[{key}]
+"CurrentBuild"={primary}
+"CurrentBuildNumber"="26100""#
+        )
+    };
+    let root = section(ROOT, "\"\"");
+    for (primary, expected) in [
+        ("\"22631\"", None),
+        ("22631", None),
+        ("\" \t \"", Some("26100".into())),
+    ] {
+        let alias = section(&short, primary);
+        for body in [format!("{root}\n{alias}"), format!("{alias}\n{root}")] {
+            assert_eq!(load_build(&body).0, expected, "{body}");
+        }
+    }
+}
+
+#[test]
 fn os_claims_ignore_unquoted_build_number_after_blank_build() {
     let body = format!(
         r#"[{ROOT}]

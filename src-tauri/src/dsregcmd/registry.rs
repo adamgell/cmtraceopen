@@ -238,7 +238,14 @@ pub fn load_os_version_evidence(bundle_path: &Path) -> Option<DsregcmdOsVersionE
             continue;
         }
         let field = match name.trim_matches('"').to_ascii_lowercase().as_str() {
-            "currentbuild" => &mut build,
+            "currentbuild" => {
+                let primary = match raw.and_then(exported_string) {
+                    Some(text) if text.trim().is_empty() => Some(String::new()),
+                    value => value,
+                };
+                record_vote(&mut build, primary);
+                continue;
+            }
             "currentbuildnumber" => &mut number,
             "displayversion" if raw.is_some() => &mut display,
             "productname" if raw.is_some() => &mut product,
@@ -269,7 +276,7 @@ pub fn load_os_version_evidence(bundle_path: &Path) -> Option<DsregcmdOsVersionE
 
     let current_build = match build {
         Some(None) => None,
-        Some(Some(text)) if !text.trim().is_empty() => Some(text),
+        Some(Some(text)) if !text.is_empty() => Some(text),
         _ => number.flatten().filter(|text| !text.trim().is_empty()),
     };
     Some(DsregcmdOsVersionEvidence {
