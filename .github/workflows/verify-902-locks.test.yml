@@ -35,6 +35,8 @@ jobs:
                   'ManifestTests', 'WindowsLockBranchTests', 'PosixLockHelperTests',
                   'MutationRetryTests', 'WorktreeIdentityTests',
                   'RootSnapshotTests.test_root_artifact_is_chunk_hashed_inside_manifest_mutation',
+                  'EvidenceTests.test_artifact_read_excludes_writers_between_chunks',
+                  'EvidenceTests.test_artifact_read_rejects_existing_writer_until_closed',
               ])
           with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as root:
               env = dict(os.environ, TMPDIR=root, TMP=root, TEMP=root)

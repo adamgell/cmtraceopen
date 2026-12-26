@@ -1715,6 +1715,45 @@ class FeatureOwnerTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
+    def test_artifact_read_excludes_writers_between_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            content = b" " * lane_state.ARTIFACT_HASH_CHUNK_SIZE + b"{}"
+            path.write_bytes(content)
+            real_read = os.read
+            calls = 0
+
+            def checked_read(fd: int, size: int) -> bytes:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    with path.open("rb") as reader:
+                        self.assertEqual(b" ", reader.read(1))
+                    with self.assertRaises(PermissionError):
+                        with path.open("r+b"):
+                            pass
+                return real_read(fd, size)
+
+            with mock.patch.object(lane_state.os, "read", side_effect=checked_read):
+                result = lane_state._read_artifact_bytes(path, "evidence")
+            self.assertGreaterEqual(calls, 3)
+            self.assertEqual((hashlib.sha256(content).hexdigest(), content), result)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
+    def test_artifact_read_rejects_existing_writer_until_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            path.write_bytes(b"{}")
+            with path.open("r+b"):
+                with self.assertRaisesRegex(ValueError, "cannot read evidence") as error:
+                    lane_state._read_artifact_bytes(path, "evidence")
+                self.assertEqual(32, getattr(error.exception.__cause__, "winerror", None))
+            self.assertEqual(
+                (hashlib.sha256(b"{}").hexdigest(), b"{}"),
+                lane_state._read_artifact_bytes(path, "evidence"),
+            )
+
     def test_observation_requires_command_or_scenario_exit_code_time_and_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             required_variants = (
