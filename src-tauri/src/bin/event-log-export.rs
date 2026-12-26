@@ -22,7 +22,6 @@ use app_lib::event_log::parser::{
 use app_lib::event_log::provider_db::ProviderStore;
 use cmtraceopen_parser::eventmap::MapRegistry;
 
-use chrono::TimeZone;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Filter {
     channels: Option<Vec<String>>,
@@ -175,6 +174,9 @@ impl Cli {
                     SourceCoverage::Unsupported { reason, .. }
                     | SourceCoverage::AccessDenied { reason, .. }
                     | SourceCoverage::Missing { reason, .. }
+                    | SourceCoverage::UnmatchedWildcard { reason, .. }
+                    | SourceCoverage::WildcardUnsupported { reason, .. }
+                    | SourceCoverage::WildcardAccessDenied { reason, .. }
                     | SourceCoverage::Empty { reason, .. }
                     | SourceCoverage::InvalidPattern { reason, .. }
                     | SourceCoverage::LimitReached { reason, .. } => reason.trim().is_empty(),
@@ -742,16 +744,17 @@ fn validate_quick_filter(quick_filter: &QuickFilter) -> Result<(), String> {
 }
 
 fn displayed_timestamp(record: &EvtxRecord) -> String {
-    if record.timestamp_epoch == 0 {
-        return String::new();
-    }
-    let Some(timestamp) = chrono::Utc
-        .timestamp_millis_opt(record.timestamp_epoch)
-        .single()
-    else {
+    let Some(epoch) = record.timestamp_epoch else {
+        return if record.origin_kind == app_lib::event_log::models::EvtxOriginKind::Log {
+            record.timestamp.clone()
+        } else {
+            String::new()
+        };
+    };
+    let Ok(timestamp) = jiff::Timestamp::from_millisecond(epoch) else {
         return String::new();
     };
-    let mut displayed = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut displayed = timestamp.strftime("%Y-%m-%d %H:%M:%S").to_string();
     let fraction = record
         .timestamp
         .split_once('.')
@@ -763,7 +766,7 @@ fn displayed_timestamp(record: &EvtxRecord) -> String {
         displayed.push('.');
         displayed.push_str(fraction);
     } else {
-        displayed.push_str(&timestamp.format(".%3f").to_string());
+        displayed.push_str(&timestamp.strftime("%.3f").to_string());
     }
     displayed
 }
@@ -773,6 +776,9 @@ fn source_coverage_path(coverage: &SourceCoverage) -> &str {
         SourceCoverage::Unsupported { path, .. }
         | SourceCoverage::AccessDenied { path, .. }
         | SourceCoverage::Missing { path, .. }
+        | SourceCoverage::UnmatchedWildcard { path, .. }
+        | SourceCoverage::WildcardUnsupported { path, .. }
+        | SourceCoverage::WildcardAccessDenied { path, .. }
         | SourceCoverage::Empty { path, .. }
         | SourceCoverage::InvalidPattern { path, .. }
         | SourceCoverage::LimitReached { path, .. } => path,
@@ -787,6 +793,9 @@ fn source_coverage_message(coverage: &SourceCoverage) -> String {
             SourceCoverage::Unsupported { reason, .. }
             | SourceCoverage::AccessDenied { reason, .. }
             | SourceCoverage::Missing { reason, .. }
+            | SourceCoverage::UnmatchedWildcard { reason, .. }
+            | SourceCoverage::WildcardUnsupported { reason, .. }
+            | SourceCoverage::WildcardAccessDenied { reason, .. }
             | SourceCoverage::Empty { reason, .. }
             | SourceCoverage::InvalidPattern { reason, .. }
             | SourceCoverage::LimitReached { reason, .. } => reason,
@@ -1115,6 +1124,17 @@ fn record_values(
             .filter(|column| column.complete && include_mapped(&column.property))
             .map(|column| column.text.clone()),
     );
+    if let Some(insertions) = &record.insertion_strings {
+        // Match the UI's String 1-10 columns without compacting empty positions.
+        values.extend(
+            insertions
+                .iter()
+                .take(10)
+                .enumerate()
+                .filter(|(index, _)| include(&format!("string:{}", index + 1)))
+                .map(|(_, value)| value.clone()),
+        );
+    }
     if include_event_data {
         values.extend(record.event_data.iter().map(|field| field.value.clone()));
     }
@@ -1257,9 +1277,9 @@ impl PreparedFilter {
                     .iter()
                     .any(|value| value.to_lowercase().contains(search))
             })
-            && self
-                .time_window
-                .is_none_or(|(start, _end)| record.timestamp_epoch >= start)
+            && self.time_window.is_none_or(|(start, _end)| {
+                record.timestamp_epoch.is_some_and(|epoch| epoch >= start)
+            })
             && self.filter.quick_filter.as_ref().is_none_or(|quick| {
                 quick_filter_matches(
                     record,
@@ -1303,7 +1323,7 @@ fn filtered_records(records: Vec<EvtxRecord>, filter: &Filter) -> Result<Vec<Evt
 }
 
 fn parse_time_window(value: &str) -> Result<Option<(i64, i64)>, String> {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let milliseconds = match value {
         "1h" => 60 * 60 * 1000,
         "24h" => 24 * 60 * 60 * 1000,
@@ -1628,14 +1648,20 @@ mod tests {
             event_record_id: 1,
             event_record_id_text: Some("1".into()),
             timestamp: String::new(),
-            timestamp_epoch: 0,
+            timestamp_epoch: None,
             provider: "Provider".into(),
             channel: "Application".into(),
+            event_channel: None,
+            computer_missing: false,
+            provider_missing: false,
+            event_descriptor_missing: false,
             event_id: 1,
+            event_id_missing: false,
             level: EvtxLevel::Error,
             computer: "HOST".into(),
             message: "message".into(),
             event_data: Vec::new(),
+            insertion_strings: None,
             raw_xml: "<Event />".into(),
             source_label: "source".into(),
             origin_kind: app_lib::event_log::models::EvtxOriginKind::Event,
@@ -1669,7 +1695,7 @@ mod tests {
     #[test]
     fn displayed_timestamp_formats_epoch_in_utc() {
         let mut record = make_record();
-        record.timestamp_epoch = 1_786_276_800_000;
+        record.timestamp_epoch = Some(1_786_276_800_000);
         assert_eq!(displayed_timestamp(&record), "2026-08-09 12:00:00.000");
     }
 
@@ -1677,7 +1703,7 @@ mod tests {
     fn displayed_timestamp_preserves_source_fractional_precision() {
         let mut record = make_record();
         record.timestamp = "2026-08-09T12:00:00.123456Z".into();
-        record.timestamp_epoch = 1_786_276_800_123;
+        record.timestamp_epoch = Some(1_786_276_800_123);
         assert_eq!(displayed_timestamp(&record), "2026-08-09 12:00:00.123456");
     }
     #[test]
@@ -1759,14 +1785,20 @@ mod tests {
             event_record_id: id as u64,
             event_record_id_text: Some(id.to_string()),
             timestamp: String::new(),
-            timestamp_epoch: id as i64,
+            timestamp_epoch: Some(id as i64),
             provider: "Provider".into(),
             channel: "Application".into(),
+            event_channel: None,
+            computer_missing: false,
+            provider_missing: false,
+            event_descriptor_missing: false,
             event_id: id,
+            event_id_missing: false,
             level: EvtxLevel::Error,
             computer: "HOST".into(),
             message: message.into(),
             event_data: Vec::new(),
+            insertion_strings: None,
             raw_xml: "<Event />".into(),
             source_label: "source".into(),
             origin_kind: app_lib::event_log::models::EvtxOriginKind::Event,
@@ -2044,6 +2076,191 @@ mod tests {
     }
 
     #[test]
+    fn insertion_strings_manifest_filter_uses_canonical_visible_positions() {
+        let mut record = make_record();
+        let mut insertions = vec![String::new(); 11];
+        insertions[0] = "alpha".into();
+        insertions[2] = "gamma".into();
+        insertions[9] = "tenth".into();
+        insertions[10] = "beyond-cap".into();
+        record.insertion_strings = Some(insertions);
+
+        for (column, query, matches) in [
+            ("string:1", "alpha", true),
+            ("string:3", "gamma", true),
+            ("string:2", "gamma", false),
+            ("string:1", "gamma", false),
+            ("string:10", "tenth", true),
+            ("string:11", "beyond-cap", false),
+            ("string:0", "alpha", false),
+            ("string:01", "alpha", false),
+            ("string:1.0", "alpha", false),
+            ("string:1e0", "alpha", false),
+            ("string: 1", "alpha", false),
+        ] {
+            for action in ["show", "hide"] {
+                let cli = Cli::from_manifest_json(
+                    &serde_json::json!({
+                        "records": [record.clone()],
+                        "filter": {
+                            "visibleColumns": [column],
+                            "quickFilter": {
+                                "mode": "oneString", "query": query,
+                                "scope": "visibleColumns", "action": action
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+                .expect("insertion-column manifest");
+                let selected = filtered_records(cli.records, &cli.filter).expect("filter");
+                assert_eq!(
+                    !selected.is_empty(),
+                    matches != (action == "hide"),
+                    "{action} {query:?} in {column}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn insertion_strings_all_columns_ignores_visibility_but_keeps_the_ui_cap() {
+        let mut record = make_record();
+        record.insertion_strings = Some(
+            (1..=11)
+                .map(|position| format!("position-{position}-only"))
+                .collect(),
+        );
+        // The UI discovers String 1-10 for allColumns and for an omitted
+        // visible-column list. An explicit empty list searches no columns.
+        for (scope, columns, query, matches) in [
+            (
+                "allColumns",
+                Some(vec!["string:1"]),
+                "position-10-only",
+                true,
+            ),
+            ("allColumns", Some(vec![]), "position-10-only", true),
+            ("allColumns", None, "position-11-only", false),
+            ("visibleColumns", None, "position-10-only", true),
+            ("visibleColumns", Some(vec![]), "position-10-only", false),
+        ] {
+            let cli = Cli::from_manifest_json(
+                &serde_json::json!({
+                    "records": [record.clone()],
+                    "filter": {
+                        "visibleColumns": columns,
+                        "quickFilter": {
+                            "mode": "oneString", "query": query,
+                            "scope": scope, "action": "show"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("scope manifest");
+            let selected = filtered_records(cli.records, &cli.filter).expect("filter");
+            assert_eq!(!selected.is_empty(), matches, "{scope} {columns:?} {query}");
+        }
+    }
+
+    #[test]
+    fn insertion_strings_short_or_missing_records_do_not_invent_filter_values() {
+        let mut sparse = make_record();
+        sparse.insertion_strings = Some(vec!["alpha".into(), "".into(), "gamma".into()]);
+        let mut short = make_record();
+        short.id = 2;
+        short.insertion_strings = Some(vec!["alpha".into()]);
+        // Display fields are not authoritative insertion positions.
+        short.event_data = vec![EvtxField {
+            name: "third".into(),
+            value: "gamma".into(),
+        }];
+        let mut empty = make_record();
+        empty.id = 3;
+        empty.insertion_strings = Some(vec![]);
+        let mut missing = make_record();
+        missing.id = 4;
+        for (column, query, action, expected) in [
+            ("string:3", "gamma", "show", vec![1]),
+            ("string:3", "gamma", "hide", vec![2, 3, 4]),
+            ("string:2", "gamma", "show", vec![]),
+            ("string:3", "Unavailable", "show", vec![]),
+        ] {
+            let cli = Cli::from_manifest_json(
+                &serde_json::json!({
+                    "records": [sparse.clone(), short.clone(), empty.clone(), missing.clone()],
+                    "filter": {
+                        "visibleColumns": [column],
+                        "quickFilter": {
+                            "mode": "oneString", "query": query,
+                            "scope": "visibleColumns", "action": action
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("mixed insertion coverage manifest");
+            let selected = filtered_records(cli.records, &cli.filter).expect("filter");
+            assert_eq!(
+                selected.iter().map(|record| record.id).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn insertion_strings_cli_filters_before_authoritative_export_omission() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let manifest_path = directory.path().join("manifest.json");
+        let mut keep = make_record();
+        keep.insertion_strings = Some(vec!["alpha".into(), "insertion-only-secret".into()]);
+        let mut drop = make_record();
+        drop.id = 2;
+        drop.insertion_strings = Some(vec!["alpha".into(), "different".into()]);
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "records": [keep, drop],
+                "filter": {
+                    "visibleColumns": ["string:2"],
+                    "quickFilter": {
+                        "mode": "oneString", "query": "insertion-only-secret",
+                        "scope": "visibleColumns", "action": "show"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("manifest");
+        let mut stdout = Vec::new();
+        run_with_args(
+            [
+                "event-log-export",
+                "--manifest",
+                manifest_path.to_str().expect("path"),
+                "--format",
+                "json",
+                "--output",
+                "-",
+            ],
+            &mut stdout,
+        )
+        .expect("CLI export");
+        let output: Vec<serde_json::Value> = serde_json::from_slice(&stdout).expect("JSON");
+        assert_eq!(
+            output.len(),
+            1,
+            "the matching record must survive filtering"
+        );
+        assert_eq!(output[0]["id"], 1);
+        assert!(output[0].get("insertionStrings").is_none());
+        assert!(!String::from_utf8(stdout)
+            .expect("UTF-8")
+            .contains("insertion-only-secret"));
+    }
+
+    #[test]
     fn quick_filter_keywords_matches_all_and_visible_columns() {
         let mut record = make_record();
         record.keywords = Some("keyword-token".into());
@@ -2305,15 +2522,15 @@ mod tests {
 
     #[test]
     fn one_hour_window_uses_epoch_milliseconds_and_all_is_unbounded() {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let mut recent = make_record();
-        recent.timestamp_epoch = now - 30 * 60 * 1000;
+        recent.timestamp_epoch = Some(now - 30 * 60 * 1000);
         let mut old = make_record();
         old.id = 2;
-        old.timestamp_epoch = now - 2 * 60 * 60 * 1000;
+        old.timestamp_epoch = Some(now - 2 * 60 * 60 * 1000);
         let mut future = make_record();
         future.id = 3;
-        future.timestamp_epoch = now + 2 * 60 * 60 * 1000;
+        future.timestamp_epoch = Some(now + 2 * 60 * 60 * 1000);
 
         let selected = filtered_records(
             vec![recent.clone(), old.clone(), future.clone()],
@@ -2423,7 +2640,7 @@ mod tests {
     fn quick_filter_matches_the_displayed_timestamp_but_not_hidden_identity_fields() {
         let mut record = make_record();
         record.timestamp = "raw-timestamp-only".into();
-        record.timestamp_epoch = 946_728_000_000;
+        record.timestamp_epoch = Some(946_728_000_000);
         record.user_sid = Some("hidden-user-sid-only".into());
         record.source_label = "hidden-source-label-only".into();
 
@@ -2691,7 +2908,7 @@ mod tests {
             .map(|index| {
                 let mut record = make_record();
                 record.id = 10_000 + (BATCH_COUNT - index) as u64;
-                record.timestamp_epoch = 42;
+                record.timestamp_epoch = Some(42);
                 record.message = format!("batch-{index}");
                 record.raw_xml = format!("<Event><Data>{index}</Data></Event>");
                 if index == 0 || index + 1 == BATCH_COUNT {
@@ -2780,7 +2997,7 @@ mod tests {
     #[test]
     fn multi_batch_spool_matches_the_in_memory_export_and_mapped_column_union() {
         let mut later = make_record();
-        later.timestamp_epoch = 30;
+        later.timestamp_epoch = Some(30);
         later.message = "later".into();
         later.mapped = vec![MappedColumn {
             property: "LaterColumn".into(),
@@ -2788,7 +3005,7 @@ mod tests {
             complete: true,
         }];
         let mut first_tie = make_record();
-        first_tie.timestamp_epoch = 20;
+        first_tie.timestamp_epoch = Some(20);
         first_tie.message = "first-tie".into();
         first_tie.mapped = vec![MappedColumn {
             property: "FirstTieColumn".into(),
@@ -2796,7 +3013,7 @@ mod tests {
             complete: true,
         }];
         let mut early = make_record();
-        early.timestamp_epoch = 10;
+        early.timestamp_epoch = Some(10);
         early.message = "early".into();
         early.mapped = vec![MappedColumn {
             property: "EarlyColumn".into(),
@@ -2804,7 +3021,7 @@ mod tests {
             complete: true,
         }];
         let mut second_tie = make_record();
-        second_tie.timestamp_epoch = 20;
+        second_tie.timestamp_epoch = Some(20);
         second_tie.message = "second-tie".into();
 
         let first_batch = vec![later.clone(), first_tie.clone()];
@@ -2854,11 +3071,11 @@ mod tests {
     #[test]
     fn multi_batch_spool_is_byte_identical_for_every_export_format() {
         let mut first = make_record();
-        first.timestamp_epoch = 20;
+        first.timestamp_epoch = Some(20);
         first.message = "first equal timestamp".into();
         first.raw_xml = "<Event><Data>first</Data></Event>".into();
         let mut earlier = make_record();
-        earlier.timestamp_epoch = 10;
+        earlier.timestamp_epoch = Some(10);
         earlier.message = "earlier".into();
         earlier.raw_xml = "<Event><Data>earlier</Data></Event>".into();
         earlier.mapped = vec![MappedColumn {
@@ -2867,7 +3084,7 @@ mod tests {
             complete: true,
         }];
         let mut second = make_record();
-        second.timestamp_epoch = 20;
+        second.timestamp_epoch = Some(20);
         second.message = "second equal timestamp".into();
         second.raw_xml = "<Event><Data>second</Data></Event>".into();
 
@@ -2944,10 +3161,10 @@ mod tests {
         let source = directory.path().join("events.evtx");
         std::fs::write(&source, b"placeholder source").expect("source");
         let mut later = make_record();
-        later.timestamp_epoch = 20;
+        later.timestamp_epoch = Some(20);
         later.message = "later".into();
         let mut earlier = make_record();
-        earlier.timestamp_epoch = 10;
+        earlier.timestamp_epoch = Some(10);
         earlier.message = "earlier".into();
         let mut stdout = Vec::new();
 
@@ -3014,11 +3231,11 @@ mod tests {
         )
         .expect("manifest");
         let mut dropped = make_record();
-        dropped.timestamp_epoch = 20;
+        dropped.timestamp_epoch = Some(20);
         dropped.channel = "Drop".into();
         dropped.message = "first equal timestamp".into();
         let mut kept = make_record();
-        kept.timestamp_epoch = 20;
+        kept.timestamp_epoch = Some(20);
         kept.channel = "Keep".into();
         kept.message = "second equal timestamp".into();
         let mut stdout = Vec::new();

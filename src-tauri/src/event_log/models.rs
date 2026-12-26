@@ -11,8 +11,13 @@ pub enum EvtxCoverageGapKind {
     Unsupported,
     AccessDenied,
     Missing,
+    UnmatchedWildcard,
+    WildcardUnsupported,
+    WildcardAccessDenied,
     InvalidPattern,
     LimitReached,
+    /// A per-source total of diagnostics coalesced by the Live Tail coverage bound.
+    TailDiagnosticsCoalesced,
     Empty,
     File,
     /// A rejected, truncated, or zero-filled EVTX chunk. `chunk_id` identifies its region.
@@ -24,6 +29,13 @@ pub enum EvtxCoverageGapKind {
     /// The operator stopped an in-flight live channel read. The records fetched before the stop
     /// are real and are shown; the rest of the channel was deliberately not read.
     Cancelled,
+    TailDelivery,
+    /// The frontend has not received a numbered delivery yet.
+    TailReceiptMissing,
+    /// The service is delivering events by polling because subscription is unavailable.
+    TailPollingFallback,
+    TailStart,
+    TailStop,
 }
 
 /// Native Windows API stage that could not produce a provider message.
@@ -66,6 +78,25 @@ pub struct EvtxCoverageGap {
     pub source: String,
     pub kind: EvtxCoverageGapKind,
     pub reason: String,
+    /// Requested live channel that the Event Log service could not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_channel: Option<String>,
+    /// The normalized machine qualifying this live coverage source at Diagnosis input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_machine: Option<String>,
+    /// A canonical decimal count preserves precision through JavaScript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesced_count: Option<String>,
+    /// Watch lifetime, assigned after frontend ownership validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_watch_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_last_sequence: Option<u64>,
+    /// Records in a batch that arrived after the frontend retired its watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_excluded_records: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,11 +117,38 @@ impl EvtxCoverageGap {
             source: source.into(),
             kind,
             reason: reason.into(),
+            unread_channel: None,
+            remote_machine: None,
+            coalesced_count: None,
+            tail_watch_generation: None,
+            tail_sequence: None,
+            tail_last_sequence: None,
+            tail_excluded_records: None,
             chunk_id: None,
             event_record_id: None,
             event_record_id_text: None,
             provider_message: None,
         }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn tail_diagnostics_summary(source: &str, count: u128) -> Self {
+        let mut gap = Self::new(
+            source,
+            EvtxCoverageGapKind::TailDiagnosticsCoalesced,
+            format!("{count} additional live tail diagnostics were coalesced"),
+        );
+        gap.coalesced_count = Some(count.to_string());
+        gap
+    }
+
+    pub(crate) fn tail_diagnostics_count(&self) -> Option<u128> {
+        if self.kind != EvtxCoverageGapKind::TailDiagnosticsCoalesced {
+            return None;
+        }
+        let text = self.coalesced_count.as_deref()?;
+        let count = text.parse::<u128>().ok()?;
+        (count > 0 && count.to_string() == text).then_some(count)
     }
 
     pub fn set_event_record_id(&mut self, event_record_id: u64) {
@@ -125,15 +183,37 @@ pub struct EvtxRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_record_id_text: Option<String>,
     pub timestamp: String,
-    pub timestamp_epoch: i64,
+    /// Absolute milliseconds when known. A real Unix epoch timestamp is Some(0).
+    pub timestamp_epoch: Option<i64>,
     pub provider: String,
+    /// True when a Windows event lacked both a manifest provider name and a classic source name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_missing: bool,
+    /// The log the record was read from: the channel that was queried, or for an `.evtx` file the
+    /// event's own channel. A collector log such as ForwardedEvents holds events from other logs,
+    /// so for those this is the collector, and `event_channel` names where the event came from.
     pub channel: String,
+    /// The event's own `System/Channel`, `None` when the XML names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_channel: Option<String>,
     pub event_id: u32,
+    /// System/EventID was absent or could not be parsed. Zero itself is valid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_id_missing: bool,
     pub level: EvtxLevel,
     pub computer: String,
+    /// True when the parser supplied the display placeholder for an absent System/Computer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub computer_missing: bool,
+    /// True when the provider or EventID was unavailable before display defaults were applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_descriptor_missing: bool,
     pub message: String,
     #[serde(default)]
     pub event_data: Vec<EvtxField>,
+    /// Observed insertion positions, including empty slots; None means unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insertion_strings: Option<Vec<String>>,
     /// The provider's own XML.
     ///
     /// Defaulted so a caller can omit it. The export command receives records over IPC, and this
@@ -289,12 +369,15 @@ pub enum EvtxArchiveMemberKind {
     Text,
     Registry,
     Binary,
+    Directory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EvtxArchiveMemberOutcome {
     Parsed,
+    /// A directory or successfully inventoried file outside the event sources.
+    InventoryOnly,
     Unsupported,
     Malformed,
     Duplicate,
@@ -309,6 +392,9 @@ pub struct EvtxArchiveMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub outcome: EvtxArchiveMemberOutcome,
+    /// Only the bounded metadata summary represents more than one member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,7 +444,7 @@ pub struct EvtxTailStatus {
     pub mode: EvtxLiveMode,
     pub active: bool,
     pub next_sequence: u64,
-    pub coverage_gaps: Vec<String>,
+    pub coverage_gaps: Vec<EvtxCoverageGap>,
 }
 
 /// Structured result for a destructive channel clear request.
@@ -388,7 +474,7 @@ pub struct EvtxTailBatch {
     pub sequence: u64,
     pub mode: EvtxLiveMode,
     pub records: Vec<EvtxRecord>,
-    pub coverage_gaps: Vec<String>,
+    pub coverage_gaps: Vec<EvtxCoverageGap>,
 }
 
 #[cfg(test)]

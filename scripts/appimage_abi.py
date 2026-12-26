@@ -16,17 +16,26 @@ from pathlib import Path
 
 LAUNCHER_SHA256 = "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f"
 BUNDLE_ROOT = "src-tauri/target/x86_64-unknown-linux-gnu/release/bundle"
+LINUXDEPLOY = "linuxdeploy-07333c6-x86_64.AppImage"
+APPIMAGE_PLUGIN = "linuxdeploy-plugin-appimage.AppImage"
 # The search order is encoded in the checksum-pinned AppRun.wrapped. It is
 # supplied to auditwheel's static resolver for RPATH/RUNPATH and DT_NEEDED.
 LAUNCHER_LIBRARY_DIRS = ["usr/lib", "usr/lib/i386-linux-gnu", "usr/lib/x86_64-linux-gnu", "usr/lib32", "usr/lib64", "lib", "lib/i386-linux-gnu", "lib/x86_64-linux-gnu", "lib32", "lib64"]
 
 
 def select_artifact(root, version, before_build=False):
+    tools = root / "appimage/tools"
+    if tools.is_symlink():
+        raise ValueError("AppImage tools directory is a symlink")
     artifacts = []
     for path in root.rglob("*"):
         if path.suffix.lower() == ".appimage":
             if path.is_symlink():
                 raise ValueError(f"AppImage is a symlink: {path}")
+            # Tauri CLI 2.13 stages its own executables beside the AppDir.
+            if (not before_build and path.parent == tools
+                    and path.name in (LINUXDEPLOY, APPIMAGE_PLUGIN) and path.is_file()):
+                continue
             artifacts.append(path)
     if before_build:
         if artifacts:
@@ -347,25 +356,31 @@ def build_context():
     return context, cache
 
 
-def tool_hashes():
-    # These are the resolved cached inputs, after Tauri's linuxdeploy marker
-    # patch. Recording mutable master/continuous bytes is not reproducibility.
+def tool_hashes(root):
     config = json.loads(Path("src-tauri/tauri.conf.json").read_text())
     if config.get("bundle", {}).get("useLocalToolsDir"):
         raise ValueError("workflow tool provenance requires the configured global Tauri cache")
-    xdg = Path(os.environ.get("XDG_CACHE_HOME", ""))
-    cache = (xdg if xdg.is_absolute() else Path.home() / ".cache") / "tauri"
-    names = ["AppRun-x86_64", "linuxdeploy-x86_64.AppImage", "linuxdeploy-plugin-gtk.sh", "linuxdeploy-plugin-gstreamer.sh", "linuxdeploy-plugin-appimage.AppImage"]
+    # Tauri patches the staged linuxdeploy executable, leaving the cached copy unchanged.
+    tools = root / "appimage/tools"
+    names = [
+        "AppRun-x86_64",
+        LINUXDEPLOY,
+        "linuxdeploy-plugin-gtk.sh",
+        "linuxdeploy-plugin-gstreamer.sh",
+        APPIMAGE_PLUGIN,
+    ]
     result = {}
     for name in names:
-        path = cache / name
+        path = tools / name
+        if path.is_symlink():
+            raise ValueError(f"bundler input is a symlink: {name}")
         if not path.is_file():
-            if name == "linuxdeploy-plugin-appimage.AppImage":
+            if name == APPIMAGE_PLUGIN and not path.exists():
                 result[name] = dict(present=False, note="Tauri may use linuxdeploy's built-in plugin")
                 continue
             raise ValueError(f"missing bundler input provenance: {name}")
         result[name] = dict(present=True, sha256=sha256(path), bytes=path.stat().st_size)
-    return dict(stage="cached bytes after bundling", mutable_inputs=True, files=result)
+    return dict(stage="staged bytes after bundling", mutable_inputs=True, files=result)
 
 
 def inspect_artifact(artifact, cache):
@@ -453,7 +468,7 @@ def main():
         if json.loads(pending.read_text()) != context:
             raise ValueError("build context changed since AppImage preflight")
         artifact = select_artifact(root, context["version"])
-        report = dict(build=context, bundler_tools=tool_hashes(), inspection=inspect_artifact(artifact, cache))
+        report = dict(build=context, bundler_tools=tool_hashes(root), inspection=inspect_artifact(artifact, cache))
         (report_dir / "appimage-abi.json").write_text(json.dumps(report, indent=2) + "\n")
         pending.unlink()
         print(f"AppImage ABI inspection passed: {report['inspection']['sha256']}; runtime untested")

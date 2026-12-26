@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::intune::common::RecordedInstant;
 
 use super::models::{EspObservationContext, EspTimelineEntry};
 
@@ -36,7 +36,7 @@ pub(crate) fn sort_timeline_entries(
 
 /// Primary chronological ordering key for a timeline entry.
 ///
-/// `normalized_utc` producers standardize on `SecondsFormat::AutoSi`, but raw
+/// `normalized_utc` producers use whole seconds or 3, 6 or 9 fractional digits, but raw
 /// evidence can still carry mixed fractional-second widths (e.g. `...05Z` vs
 /// `...05.250Z`). Comparing the parsed instant instead of the RFC 3339 string
 /// keeps sub-second events in true chronological order — a lexicographic
@@ -45,7 +45,7 @@ pub(crate) fn sort_timeline_entries(
 /// the overall ordering stays total and deterministic.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum TimelineInstant {
-    At(DateTime<Utc>),
+    At(RecordedInstant),
     Unresolved(String),
 }
 
@@ -54,9 +54,9 @@ fn timeline_instant(entry: &EspTimelineEntry) -> TimelineInstant {
         .timestamp
         .normalized_utc
         .as_deref()
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .and_then(RecordedInstant::parse_normalized_utc)
     {
-        Some(parsed) => TimelineInstant::At(parsed.with_timezone(&Utc)),
+        Some(parsed) => TimelineInstant::At(parsed),
         None => TimelineInstant::Unresolved(
             entry
                 .timestamp

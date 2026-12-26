@@ -66,7 +66,7 @@ function globalStateCopy(
     return {
       title: "Graph unavailable on this platform",
       detail:
-        "The existing Windows WAM connection is required. Local evidence remains available.",
+        "Microsoft Graph enrichment for ESP diagnostics is available on Windows.",
       tone: "warning",
     };
   }
@@ -84,7 +84,7 @@ function globalStateCopy(
       return {
         title: "Ready for explicit refresh",
         detail:
-          "The existing WAM connection is ready. Refresh adds remote context without replacing local evidence.",
+          "The Microsoft Graph connection is ready. Refresh to fetch remote context.",
         tone: "brand",
       };
     case "loading":
@@ -460,7 +460,7 @@ export function GraphEnrichmentPanel({
               textTransform: "uppercase",
             }}
           >
-            Optional · existing WAM connection · read-only
+            Optional · Microsoft Graph · read-only
           </div>
           <h2
             id="esp-graph-enrichment-heading"

@@ -37,6 +37,15 @@ describe("buildGroupedRows", () => {
     expect(rows.every((r) => r.kind === "record")).toBe(true);
   });
 
+  it("groups archive lines separately from genuine Event ID zero", () => {
+    const log = record({ id: 1, originKind: "log", eventRecordId: 42, eventId: 0 });
+    const event = record({ id: 2, originKind: "event", eventId: 0 });
+    const headers = (input: EvtxRecord[]) => groups(buildGroupedRows(input, ["eventId"], new Set()))
+      .map(({ label, count }) => [label, count]);
+    expect.soft(headers([log])).toEqual([["(no Event ID)", 1]]);
+    expect(headers([log, event])).toEqual([["(no Event ID)", 1], ["0", 1]]);
+  });
+
   it("emits a header per distinct value with its record count", () => {
     const rows = buildGroupedRows(
       [
@@ -206,6 +215,24 @@ describe("group key encoding", () => {
 });
 
 describe("day grouping honours the time zone", () => {
+  it("keeps a yearless archive row out of the genuine epoch-zero day", () => {
+    const source = "logs.zip::mixed.log";
+    const yearless = record({
+      id: 1, originKind: "log", sourceLabel: source, channel: source, eventRecordId: 3,
+      timestamp: "Jul 29 09:15:32", timestampEpoch: null,
+    });
+    const epoch = record({
+      id: 2, originKind: "log", sourceLabel: source, channel: source, eventRecordId: 1,
+      timestamp: "1970-01-01 01:00:00.000", timestampEpoch: 0,
+    });
+    const rows = buildGroupedRows([yearless, epoch], ["day"], new Set(), "utc");
+    expect(records(rows).map((row) => row.record)).toEqual([yearless, epoch]);
+    const headers = groups(rows);
+    expect(headers).toHaveLength(2);
+    expect(headers[0].label).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+    expect(headers[1]).toMatchObject({ label: "1970-01-01", count: 1 });
+  });
+
   it("buckets by UTC date when asked for UTC", () => {
     // Every other test here relies on the default, so a regression that ignored the argument and
     // always bucketed by local date would pass the whole file. This instant sits on either side of

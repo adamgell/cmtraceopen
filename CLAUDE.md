@@ -46,7 +46,7 @@ npx tsc --noEmit
 
 Six required status checks — the `Protect` ruleset over `main`:
 
-1. **Check & Test (Rust)** — `cargo check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, then the same with `--no-default-features` for the Lite edition, then the parser crate's tests and clippy, then `cargo deny check` and `cargo audit`.
+1. **Check & Test (Rust)** — `cargo check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, then the same with `--no-default-features` for the Lite edition, then the parser crate's tests and clippy, then `cargo deny check` and `python3 .github/scripts/audit-cargo-lockfile.py`.
 2. **TypeScript Check** — `npx tsc --noEmit`, `npm run test`, `TZ=UTC npm run test -- src/lib/date-time-format.test.ts`, `TZ=Europe/London npm run test -- src/lib/date-time-format.test.ts`, CI bundle-output and release-script contract tests via `node --test`, and `npm audit --audit-level=high` (the audit is advisory).
 3. **E2E (Playwright)** — `npm run test:e2e`.
 4. **Build** — macOS-arm64, Windows-x64 and Linux-x64, three separate required contexts.
@@ -54,7 +54,7 @@ Six required status checks — the `Protect` ruleset over `main`:
 Three more jobs run on every PR but are not required to merge:
 
 - **Source Quality** — `cargo fmt --all -- --check`, changed-range whitespace, and `cargo check --locked -p cmtraceopen-parser --target wasm32-unknown-unknown`. The wasm check is a purity constraint rather than a formality: the parser crate must stay wasm32-compatible.
-- **Rust MSRV (1.89)** — on Ubuntu and Windows. Desktop/plugin changes must build on Rust 1.89; `cmtraceopen-parser` changes must retain its separate Rust 1.88 floor. CI checks the workspace on 1.89 and the parser alone on 1.88; neither may rely solely on the pinned toolchain.
+- **Rust MSRV (1.94)** — CI checks the desktop and plugin in the workspace on Rust 1.94 and `cmtraceopen-parser` separately on Rust 1.88, on both Ubuntu and Windows. The development toolchain remains pinned to 1.98.1.
 - **ESP Diagnostics (Windows)** — the Windows-only diagnostics suite.
 
 Build the Lite edition locally with `npm run app:build:lite` (`--no-default-features`).
@@ -156,7 +156,7 @@ Format detection (`detect.rs`) samples the first lines of a file to auto-select 
 ## Prerequisites
 
 - Node.js 18+ (v20 LTS recommended)
-- Rust 1.89+ (MSVC toolchain on Windows)
+- Rust 1.94+ (MSVC toolchain on Windows)
 - Windows: Visual Studio Build Tools with C++ workload + Windows SDK + WebView2 Runtime
 - Automated Windows setup: `powershell -ExecutionPolicy Bypass -File .\scripts\Install-CMTraceOpenBuildPrereqs.ps1`
 

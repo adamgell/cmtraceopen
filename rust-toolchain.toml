@@ -10,10 +10,8 @@
 # green, because this workstation sat on a nine-month-old stable. A gate that only
 # one side can see is not a gate.
 #
-# The MSRV floor is separate and deliberately lower: `src-tauri/Cargo.toml`
-# declares `rust-version = "1.89"`, and the MSRV job installs 1.89 explicitly
-# through a `toolchain:` input — which is why that one step keeps the
-# input-accepting `stable` ref rather than a version ref.
+# The MSRV job checks the workspace on Rust 1.94 and the parser alone on 1.88.
+# Both setup steps use the input-accepting `stable` ref with explicit versions.
 [toolchain]
 channel = "1.98.1"
 components = ["clippy"]

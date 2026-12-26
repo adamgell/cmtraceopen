@@ -15,6 +15,8 @@ test("synthetic firewall open, raw fields, coverage, replacement and empty reset
     snapshot.firewallCoverage = firewallCoverage({ padding: { count: "12", lines: [1] }, unplacedTimestamps: { count: "1", lines: [4] } });
     const testWindow = window as typeof window & { firewallControl?: unknown; copiedRaw?: string };
     window.__e2e_ipc_overrides__["open_log_file"] = () => snapshot;
+    let watchEpoch = 0;
+    window.__e2e_ipc_overrides__["allocate_tail_watch_epoch"] = () => ++watchEpoch;
     window.__e2e_ipc_overrides__["start_tail"] = (args: { firewallControl: unknown }) => { testWindow.firewallControl = args.firewallControl; };
     window.__e2e_ipc_overrides__["stop_tail"] = () => {};
     window.__e2e_ipc_overrides__["resume_tail"] = () => {};
@@ -64,11 +66,15 @@ test("synthetic timeline exclusions and changed source stay visible until rebuil
     useUiStore.getState().setEnabledWorkspaces([...(useUiStore.getState().enabledWorkspaces ?? []), "timeline"]);
     useUiStore.getState().setActiveWorkspace("timeline");
   });
-  await expect(page.getByText(/3 firewall records were excluded/)).toBeVisible();
+  const exclusionNotice = page.getByText(
+    "Excluded 3 records from Synthetic firewall because they have no absolute timestamp. They remain available in Log Explorer.",
+    { exact: true },
+  );
+  await expect(exclusionNotice).toBeVisible();
   await expect(page.getByText("Source changed. Rebuild the timeline to continue.", { exact: true })).toBeVisible();
   await expect(page.getByText("Counts and lanes are stale until the timeline is rebuilt.")).toBeVisible();
   await page.evaluate(() => { window.__e2e_ipc_overrides__["query_timeline_entries_cmd"] = () => []; });
   await page.getByRole("button", { name: "Rebuild timeline", exact: true }).click();
   await expect(page.getByText("Source changed. Rebuild the timeline to continue.", { exact: true })).toHaveCount(0);
-  await expect(page.getByText(/3 firewall records were excluded/)).toBeVisible();
+  await expect(exclusionNotice).toBeVisible();
 });

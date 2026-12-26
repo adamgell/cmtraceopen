@@ -1,41 +1,33 @@
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::NaiveDateTime;
+use jiff::{civil::DateTime, tz::Offset};
 
 use super::models::{IntuneEvent, IntuneEventType, IntuneStatus, IntuneTimestampBounds};
+use crate::timestamp::{
+    clock_has_leap_second, parse_rfc3339_with_leap, truncate_fraction_to_nanoseconds,
+    EvidenceTimestamp,
+};
 
 struct TimelineEvent {
     event: IntuneEvent,
-    parsed_time: Option<NaiveDateTime>,
-    source_identity: String,
-}
-
-#[derive(Hash, PartialEq, Eq)]
-struct PairedEventKey {
-    guid: Option<String>,
-    event_type: IntuneEventType,
-    source_identity: String,
+    parsed_time: Option<EvidenceTimestamp>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
 struct ExactEventKey {
-    source_identity: String,
+    source_identity: std::path::PathBuf,
+    origin: super::models::EventOrigin,
     event_type: IntuneEventType,
     status: IntuneStatus,
     start_time: Option<String>,
     end_time: Option<String>,
     guid: Option<String>,
-    name: String,
-    detail: String,
+    display: Option<(String, String)>,
 }
 
-/// Sort events chronologically and deduplicate paired events.
-/// After `event_tracker::extract_events` has already paired start/end events,
-/// this function cleans up the timeline by:
-/// 1. Removing "end" events that were consumed by pairing
-/// 2. Sorting by start_time
-/// 3. Re-assigning sequential IDs
+/// Sort extracted events, deduplicate timestamped copies and assign sequential IDs.
 pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
     let mut timeline = deduplicate_events(events);
 
@@ -56,86 +48,104 @@ pub fn build_timeline(events: Vec<IntuneEvent>) -> Vec<IntuneEvent> {
             .start_time
             .as_deref()
             .and_then(parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .map(EvidenceTimestamp::epoch_millis);
         entry.event.end_time_epoch = entry
             .event
             .end_time
             .as_deref()
             .and_then(parse_timestamp)
-            .map(|dt| dt.and_utc().timestamp_millis());
+            .map(EvidenceTimestamp::epoch_millis);
     }
 
     timeline.into_iter().map(|entry| entry.event).collect()
 }
 
-/// Remove duplicate or already-consumed events before timeline ordering.
-/// This keeps paired start events, drops consumed completion rows when they
-/// still leak through, and removes exact duplicate entries from the same file.
+fn rotation_family(event: &IntuneEvent) -> std::path::PathBuf {
+    Path::new(&event.source_file).with_file_name(normalized_source_identity(&event.source_file))
+}
+
+// Prefer more context rows, independent of the width of rendered line numbers.
+// Keep one whole observation so its detail and source location stay together.
+fn rotation_copy_rank(event: &IntuneEvent) -> (Reverse<usize>, &str, u32, &str, &str) {
+    (
+        Reverse(event.detail.lines().count()),
+        &event.source_file,
+        event.line_number,
+        &event.name,
+        &event.detail,
+    )
+}
+
+/// An overlapping rotation can carry just the terminal row of a complete pair.
+/// Prefer that pair regardless of the order in which the files were read.
 fn deduplicate_events(events: Vec<IntuneEvent>) -> Vec<TimelineEvent> {
-    let prepared_events: Vec<TimelineEvent> = events
+    let consumed: HashSet<_> = events
+        .iter()
+        .filter_map(|event| {
+            let terminal = event.origin.completion?.record?;
+            Some((
+                rotation_family(event),
+                terminal,
+                event.event_type,
+                event.guid.clone(),
+            ))
+        })
+        .collect();
+    let mut seen = HashMap::with_capacity(events.len());
+    let mut retained = Vec::with_capacity(events.len());
+    for event in events {
+        let source_identity = rotation_family(&event);
+        if event.origin.completion.is_none() {
+            if let Some(record) = event.origin.record {
+                if consumed.contains(&(
+                    source_identity.clone(),
+                    record,
+                    event.event_type,
+                    event.guid.clone(),
+                )) {
+                    continue;
+                }
+            }
+        }
+        // A start row alone cannot prove two clockless outcomes are copies.
+        let uncertain = event
+            .origin
+            .completion
+            .is_some_and(|end| end.record.is_none())
+            || (event.start_time.is_none() && event.origin.record.is_none());
+        if !uncertain {
+            let key = ExactEventKey {
+                source_identity,
+                origin: event.origin,
+                event_type: event.event_type,
+                status: event.status,
+                start_time: event.start_time.clone(),
+                end_time: event.end_time.clone(),
+                guid: event.guid.clone(),
+                // Rendered context can include segment-specific line numbers.
+                display: event
+                    .origin
+                    .record
+                    .is_none()
+                    .then(|| (event.name.clone(), event.detail.clone())),
+            };
+            let index = *seen.entry(key).or_insert(retained.len());
+            if let Some(current) = retained.get_mut(index) {
+                if rotation_copy_rank(&event) < rotation_copy_rank(current) {
+                    *current = event;
+                }
+                continue;
+            }
+        }
+        retained.push(event);
+    }
+    retained
         .into_iter()
         .map(|event| TimelineEvent {
             parsed_time: parsed_event_time(&event),
-            source_identity: normalized_source_identity(&event.source_file),
             event,
         })
-        .collect();
-
-    let mut paired_keys: HashSet<PairedEventKey> = HashSet::with_capacity(prepared_events.len());
-    for prepared_event in &prepared_events {
-        if prepared_event.event.end_time.is_some() {
-            paired_keys.insert(PairedEventKey {
-                guid: prepared_event.event.guid.clone(),
-                event_type: prepared_event.event.event_type,
-                source_identity: prepared_event.source_identity.clone(),
-            });
-        }
-    }
-
-    let mut seen_exact: HashSet<ExactEventKey> = HashSet::with_capacity(prepared_events.len());
-    let mut result = Vec::with_capacity(prepared_events.len());
-    for prepared_event in prepared_events {
-        let exact_key = ExactEventKey {
-            source_identity: prepared_event.source_identity.clone(),
-            event_type: prepared_event.event.event_type,
-            status: prepared_event.event.status,
-            start_time: prepared_event.event.start_time.clone(),
-            end_time: prepared_event.event.end_time.clone(),
-            guid: prepared_event.event.guid.clone(),
-            name: prepared_event.event.name.clone(),
-            detail: prepared_event.event.detail.clone(),
-        };
-
-        if !seen_exact.insert(exact_key) {
-            continue;
-        }
-
-        if prepared_event.event.end_time.is_some() {
-            result.push(prepared_event);
-            continue;
-        }
-
-        if prepared_event.event.guid.is_none() {
-            result.push(prepared_event);
-            continue;
-        }
-
-        let key = PairedEventKey {
-            guid: prepared_event.event.guid.clone(),
-            event_type: prepared_event.event.event_type,
-            source_identity: prepared_event.source_identity.clone(),
-        };
-        let is_consumed_end = matches!(
-            prepared_event.event.status,
-            IntuneStatus::Success | IntuneStatus::Failed | IntuneStatus::Timeout
-        ) && paired_keys.contains(&key);
-
-        if !is_consumed_end {
-            result.push(prepared_event);
-        }
-    }
-
-    result
+        .collect()
 }
 
 pub fn normalized_source_identity(source_file: &str) -> String {
@@ -172,7 +182,7 @@ fn is_rotation_suffix(value: &str) -> bool {
     normalized.len() == 8 && normalized.chars().all(|ch| ch.is_ascii_digit())
 }
 
-fn parsed_event_time(event: &IntuneEvent) -> Option<NaiveDateTime> {
+fn parsed_event_time(event: &IntuneEvent) -> Option<EvidenceTimestamp> {
     event
         .start_time
         .as_deref()
@@ -180,29 +190,31 @@ fn parsed_event_time(event: &IntuneEvent) -> Option<NaiveDateTime> {
         .or_else(|| event.end_time.as_deref().and_then(parse_timestamp))
 }
 
-pub fn parse_timestamp(value: &str) -> Option<NaiveDateTime> {
+/// Interpret IME display clocks on the UTC calculation axis and preserve explicit offsets.
+pub fn parse_timestamp(value: &str) -> Option<EvidenceTimestamp> {
     const FORMATS: &[&str] = &[
         "%m-%d-%Y %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y/%m/%d %H:%M:%S%.f",
     ];
 
+    let parsing_text = truncate_fraction_to_nanoseconds(value);
     for format in FORMATS {
-        if let Ok(parsed) = NaiveDateTime::parse_from_str(value, format) {
-            return Some(parsed);
+        if let Ok(parsed) = DateTime::strptime(format, parsing_text.as_ref()) {
+            let instant = Offset::UTC.to_timestamp(parsed).ok()?;
+            return EvidenceTimestamp::new(instant, clock_has_leap_second(value));
         }
     }
 
     // RFC 3339 / ISO 8601 with timezone (e.g. "2024-01-15T10:30:00.000Z")
-    // IME parser produces timestamp_utc in this format via to_rfc3339_opts().
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.naive_utc())
-        .ok()
+    // IME parser produces timestamp_utc in this format as UTC.
+    let (instant, leap) = parse_rfc3339_with_leap(value).ok()?;
+    EvidenceTimestamp::new(instant, leap)
 }
 
 pub fn calculate_timestamp_bounds(events: &[IntuneEvent]) -> Option<IntuneTimestampBounds> {
-    let mut earliest: Option<(NaiveDateTime, String)> = None;
-    let mut latest: Option<(NaiveDateTime, String)> = None;
+    let mut earliest = None;
+    let mut latest = None;
 
     for event in events {
         if let Some(timestamp) = event.start_time.as_deref() {
@@ -224,8 +236,8 @@ pub fn calculate_timestamp_bounds(events: &[IntuneEvent]) -> Option<IntuneTimest
 }
 
 fn update_timestamp_bounds(
-    earliest: &mut Option<(NaiveDateTime, String)>,
-    latest: &mut Option<(NaiveDateTime, String)>,
+    earliest: &mut Option<(EvidenceTimestamp, String)>,
+    latest: &mut Option<(EvidenceTimestamp, String)>,
     value: &str,
 ) {
     let Some(parsed) = parse_timestamp(value) else {
@@ -251,7 +263,7 @@ pub fn calculate_time_span(events: &[IntuneEvent]) -> Option<String> {
     let bounds = calculate_timestamp_bounds(events)?;
     let start = parse_timestamp(bounds.first_timestamp.as_deref()?)?;
     let end = parse_timestamp(bounds.last_timestamp.as_deref()?)?;
-    let duration = end.signed_duration_since(start).num_milliseconds() as f64 / 1000.0;
+    let duration = end.duration_since(start).as_millis() as f64 / 1000.0;
 
     if duration < 0.0 {
         None
@@ -306,7 +318,6 @@ fn format_duration(total_secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
 
     #[test]
     fn test_format_duration() {
@@ -348,6 +359,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -366,6 +378,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ])
         .expect("timestamp bounds");
@@ -400,6 +413,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -418,6 +432,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ];
 
@@ -447,6 +462,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -465,6 +481,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -491,6 +508,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         };
 
         let timeline = build_timeline(vec![event.clone(), event]);
@@ -516,6 +534,7 @@ mod tests {
             end_time_epoch: None,
             script_body: None,
             parent_app_guid: None,
+            origin: Default::default(),
         };
 
         let mut rotated = event.clone();
@@ -547,6 +566,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -565,6 +585,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -587,7 +608,7 @@ mod tests {
     fn parse_timestamp_handles_rfc3339() {
         let result = parse_timestamp("2024-01-15T10:30:00.000Z");
         assert!(result.is_some());
-        let dt = result.unwrap();
+        let dt = Offset::UTC.to_datetime(result.unwrap().instant());
         assert_eq!(dt.hour(), 10);
         assert_eq!(dt.minute(), 30);
     }
@@ -596,7 +617,7 @@ mod tests {
     fn parse_timestamp_handles_rfc3339_with_offset() {
         let result = parse_timestamp("2024-01-15T10:30:00.000+05:00");
         assert!(result.is_some());
-        let dt = result.unwrap();
+        let dt = Offset::UTC.to_datetime(result.unwrap().instant());
         // naive_utc converts to UTC: 10:30 +05:00 = 05:30 UTC
         assert_eq!(dt.hour(), 5);
         assert_eq!(dt.minute(), 30);
@@ -622,6 +643,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 1,
@@ -640,6 +662,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 
@@ -672,6 +695,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
             IntuneEvent {
                 id: 99,
@@ -690,6 +714,7 @@ mod tests {
                 end_time_epoch: None,
                 script_body: None,
                 parent_app_guid: None,
+                origin: Default::default(),
             },
         ]);
 

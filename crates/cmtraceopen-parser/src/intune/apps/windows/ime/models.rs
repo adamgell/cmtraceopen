@@ -118,6 +118,20 @@ pub enum IntuneStatus {
     Unknown,
 }
 
+/// In-memory identity of the source rows, before timezone conversion and pairing.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct EventOrigin {
+    pub(super) record: Option<[u8; 32]>,
+    pub(super) completion: Option<CompletionOrigin>,
+}
+
+/// A matched terminal row may lack the clock needed to recognize a rotated copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct CompletionOrigin {
+    pub(super) record: Option<[u8; 32]>,
+}
+
 /// A single Intune event extracted from log analysis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,12 +170,25 @@ pub struct IntuneEvent {
     /// GUID of the parent Win32App this script detection belongs to
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_app_guid: Option<String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub origin: EventOrigin,
 }
 
 impl IntuneEvent {
     /// Is this event in a failed state?
     pub fn status_is_failed(&self) -> bool {
         matches!(self.status, IntuneStatus::Failed)
+    }
+
+    /// A paired outcome is observed on the terminal row. Its clock can be
+    /// ambiguous even when the original start has an explicit UTC offset.
+    pub fn outcome_time(&self) -> Option<&str> {
+        if self.origin.completion.is_some() {
+            self.end_time.as_deref()
+        } else {
+            self.start_time.as_deref().or(self.end_time.as_deref())
+        }
     }
 
     /// Start time as epoch milliseconds, if known.

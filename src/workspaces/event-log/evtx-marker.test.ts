@@ -19,6 +19,7 @@ import {
   evtxQuickFilterTerms,
   getEvtxMarker,
   loadEvtxMarkers,
+  toggleEvtxBookmark,
   toggleEvtxTag,
 } from "./evtx-marker-adapter";
 import { useMarkerStore } from "../../stores/marker-store";
@@ -78,7 +79,28 @@ describe("EVTX marker identity adapter", () => {
 
     expect(evtxMarkerKey(original)).toBe(evtxMarkerKey(reordered));
     expect(evtxMarkerLineId(original)).toBe(evtxMarkerLineId(reordered));
-    expect(evtxMarkerFileKey(original.sourceLabel)).toContain("event-log:");
+  });
+
+  it("loads, resolves and saves event markers only in the v2 namespace", () => {
+    const row = record();
+    const oldKey = `event-log:${row.sourceLabel}`;
+    const currentKey = `event-log-v2:${row.sourceLabel}`;
+    const lineId = evtxMarkerLineId(row);
+    const identity = evtxMarkerKey(row);
+    const store = useMarkerStore.getState();
+    store.toggleMarker(oldKey, lineId, identity);
+    const oldMarkers = useMarkerStore.getState().markersByFile;
+
+    loadEvtxMarkers([row.sourceLabel]);
+    expect(store.loadMarkers).toHaveBeenCalledExactlyOnceWith(currentKey);
+    expect(getEvtxMarker(row, oldMarkers)).toBeNull();
+
+    toggleEvtxTag(row);
+    const { markersByFile } = useMarkerStore.getState();
+    expect(store.saveMarkers).toHaveBeenCalledExactlyOnceWith(currentKey);
+    expect(markersByFile.get(oldKey)).toBe(oldMarkers.get(oldKey));
+    expect(markersByFile.get(currentKey)?.get(lineId)?.identity).toBe(identity);
+    expect(getEvtxMarker(row, markersByFile)).toBe(markersByFile.get(currentKey)?.get(lineId));
   });
 
   it("separates equal record IDs from different source labels and channels", () => {
@@ -264,6 +286,36 @@ describe("EVTX marker identity adapter", () => {
         .markersByFile.get(evtxMarkerFileKey(current.sourceLabel))
         ?.get(lineId)
     ).toMatchObject({ category: "bug", identity });
+  });
+
+  it("persists independent bookmarks for events sharing a producer number and instant", async () => {
+    const later = record({ id: 2, timestampEpoch: 2000, message: "Later event" });
+    const peer = { ...later, id: 3, message: "Second event at the same instant" };
+    const fileKey = evtxMarkerFileKey(later.sourceLabel);
+    useMarkerStore.setState({ loadMarkers: productionLoadMarkers, saveMarkers: productionSaveMarkers });
+    invoke.mockResolvedValueOnce(null).mockResolvedValueOnce(undefined);
+    toggleEvtxBookmark(later);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(invoke.mock.calls[1][0]).toBe("save_markers");
+    const saved = (invoke.mock.calls[1][1] as { markerFile: MarkerFile }).markerFile;
+    expect(saved.markers[0].identity).not.toContain(later.message);
+
+    useMarkerStore.setState({
+      markersByFile: new Map(),
+      markerPersistenceByFile: new Map(),
+      saveMarkers: vi.fn().mockResolvedValue("saved"),
+    });
+    invoke.mockResolvedValueOnce(saved);
+    await productionLoadMarkers(fileKey);
+    const refetched = { ...later, id: 99, eventRecordIdText: "00042" };
+    const markers = () => useMarkerStore.getState().markersByFile;
+    expect(getEvtxMarker(refetched, markers())?.category).toBe("bookmark");
+    expect(getEvtxMarker(peer, markers())).toBeNull();
+    toggleEvtxBookmark(peer);
+    expect(markers().get(fileKey)?.size).toBe(2);
+    toggleEvtxBookmark(refetched);
+    expect(getEvtxMarker(peer, markers())?.category).toBe("bookmark");
+    expect(getEvtxMarker(refetched, markers())).toBeNull();
   });
 
   it("persists loaded disk markers together with an edit made while loading", async () => {
@@ -493,7 +545,7 @@ describe("EVTX marker identity adapter", () => {
       query: "setup failure",
       highlight: true,
     };
-    expect(evtxQuickFilterTerms(quickFilter)).toEqual(["setup", "failure"]);
+    expect(evtxQuickFilterTerms(quickFilter)).toEqual({ text: ["setup", "failure"], columns: {} });
   });
 
   it.each(["Boot\rcompleted", "Boot\r\ncompleted"])(
@@ -506,7 +558,43 @@ describe("EVTX marker identity adapter", () => {
           query,
           highlight: true,
         }),
-      ).toEqual(["Boot", "completed"]);
+      ).toEqual({ text: ["Boot", "completed"], columns: {} });
     },
   );
+
+  it("marks a field query's free text in any cell and each field value only in its own column", () => {
+    expect(
+      evtxQuickFilterTerms({
+        ...DEFAULT_EVTX_QUICK_FILTER,
+        mode: "fieldQuery",
+        query:
+          'token "broker error" provider:AAD channel:Operational computer:PC-01 source:dm.evtx ' +
+          "data.ErrorCode:0x8018 id:1098 level:error provider:Broker -provider:Kernel OR -noise",
+        highlight: true,
+      }),
+    ).toEqual({
+      text: ["token", "broker error"],
+      // source: and data.<Name>: have no grid column; id:, level: and negated terms mark nothing.
+      columns: {
+        provider: ["AAD", "Broker"],
+        channel: ["Operational"],
+        computer: ["PC-01"],
+      },
+    });
+  });
+
+  it.each(["token provider:AAD id:12x", "token provider:AAD level:erro"])(
+    "marks no fragments of a semantically invalid field query: %s",
+    (query) => {
+      expect(
+        evtxQuickFilterTerms({ ...DEFAULT_EVTX_QUICK_FILTER, mode: "fieldQuery", query }),
+      ).toEqual({ text: [], columns: {} });
+    },
+  );
+
+  it("marks nothing for a field query that does not parse", () => {
+    expect(
+      evtxQuickFilterTerms({ ...DEFAULT_EVTX_QUICK_FILTER, mode: "fieldQuery", query: 'token "open' }),
+    ).toEqual({ text: [], columns: {} });
+  });
 });
