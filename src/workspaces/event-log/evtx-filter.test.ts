@@ -1212,6 +1212,12 @@ describe("countScopeReferences", () => {
   const one = [record({ id: 1 })];
   const two = [record({ id: 2 }), record({ id: 3 })];
 
+  it("counts a conflicting origin once while any candidate remains", () => {
+    expect(countScopeReferences([one, [], two], 0, false, 0, new Set([0, 1, 2]))).toEqual({
+      notLoaded: 1, noUsableIdentity: 0, ambiguous: 2, bounded: false,
+    });
+  });
+
   it("counts a reference that names no record as not loaded, and one that names several as ambiguous", () => {
     expect(countScopeReferences([one, [], two], 0, false)).toEqual({
       notLoaded: 1,

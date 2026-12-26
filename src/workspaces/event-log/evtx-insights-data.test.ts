@@ -678,6 +678,43 @@ describe("scopeForFinding", () => {
     expect(find(finding, [stale]).counts.notLoaded).toBe(1);
   });
 
+  it("links a short masked UNC path ending in a literal display suffix only to its original host", () => {
+    // Native UNC vector in intune/apps/windows/common/redaction.rs.
+    const sourceLabel = "\\\\server\\share\\capture.evtx...[1 bytes; digest=deadbeef]";
+    const source = sourceLabel.replace("server", "[host:7294d77db181ded2]");
+    const finding = findingWith(evidence({ source }));
+    const original = record(1, { sourceLabel });
+    const other = record(2, { eventRecordId: 1001, sourceLabel: sourceLabel.replace("server", "other") });
+    const loaded = [original, other];
+    expect(redactedValueMatches(source, other.sourceLabel)).toBe(true);
+    expect.soft(findingForRecord([finding], original, loaded)).toBe(finding);
+    expect.soft(findingForRecord([finding], other, loaded)).toBeNull();
+    const scope = find(finding, loaded);
+    expect.soft(scope.records).toEqual([original]);
+    expect(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
+  });
+
+  it("projects an escaped UNC host and profile together before checking a literal display suffix", () => {
+    const sourceLabel = "source=\\\\\\\\server\\\\share\\\\Users\\\\alice\\\\capture.evtx...[1 bytes; digest=deadbeef]";
+    const source = sourceLabel.replace("server", "[host:7294d77db181ded2]").replace("alice", "[user:508b2abb65a03907]");
+    const finding = findingWith(evidence({ source }));
+    const original = record(1, { sourceLabel });
+    expect(findingForRecord([finding], original, [original])).toBe(finding);
+    expect(find(finding, [original]).records).toEqual([original]);
+  });
+
+  it("does not accept a UNC host token after a drive colon or an ordinary path component", () => {
+    for (const prefix of ["C:", "folder"]) {
+      const sourceLabel = prefix + "\\\\server\\share\\capture.evtx...[1 bytes; digest=deadbeef]";
+      const source = sourceLabel.replace("server", "[host:7294d77db181ded2]");
+      const finding = findingWith(evidence({ source }));
+      const original = record(1, { sourceLabel });
+      expect(redactedValueMatches(source, sourceLabel)).toBe(true);
+      expect(findingForRecord([finding], original, [original])).toBeNull();
+      expect(find(finding, [original]).counts.notLoaded).toBe(1);
+    }
+  });
+
   it("links a short masked profile path ending in a literal display suffix", () => {
     const sourceLabel = "C:\\Users\\alice\\capture.evtx...[1 bytes; digest=deadbeef]";
     const source = sourceLabel.replace("alice", "[user:508b2abb65a03907]");
@@ -992,7 +1029,7 @@ describe("describeScopeCounts", () => {
         "2 events of this chain are not loaded.",
         "1 event of this chain cannot be matched to a loaded event: no usable record identity.",
         "4 entries of this chain could not be matched to a record because their timeline items were not read.",
-        "3 entries of this chain match more than one loaded event. Every match is included.",
+        "3 entries of this chain have an ambiguous event identity. Every loaded match is included.",
         "Edges were not all loaded, so this chain may include more events.",
       ]);
     });
@@ -1003,7 +1040,7 @@ describe("describeScopeCounts", () => {
         "1 entry of this chain could not be matched to a record because its timeline item was not read.",
       ]);
       expect(describeScopeCounts(counts({ ambiguous: 1 }), "chain")).toEqual([
-        "1 entry of this chain matches more than one loaded event. Every match is included.",
+        "1 entry of this chain has an ambiguous event identity. Every loaded match is included.",
       ]);
     });
 
