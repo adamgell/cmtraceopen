@@ -98,6 +98,7 @@ export function buildNgcRows(
     },
     {
       label: "PreReq Result",
+      evidenceKey: "PreReqResult",
       value: facts.registration.preReqResult,
       tone: toneForNgcReadiness(result),
     },
@@ -133,6 +134,7 @@ export function buildNgcRows(
   if (facts.registration.logonCertTemplateReady) {
     ngcRows.push({
       label: "Logon Cert Template",
+      evidenceKey: "LogonCertTemplateReady",
       value: facts.registration.logonCertTemplateReady,
       tone: facts.registration.logonCertTemplateReady.includes("StateReady")
         ? "good"
@@ -143,6 +145,7 @@ export function buildNgcRows(
   if (facts.postJoinDiagnostics.keySignTest != null) {
     ngcRows.push({
       label: "Key Sign Test",
+      evidenceKey: "KeySignTest",
       value: formatValue(facts.postJoinDiagnostics.keySignTest),
       tone: facts.postJoinDiagnostics.keySignTest.toLowerCase().includes("pass")
         ? "good"
@@ -203,30 +206,37 @@ export function buildPhaseEvidenceGroup(
       },
       {
         label: "Client Error",
+        evidenceKey: "Client ErrorCode",
         value: facts.registration.clientErrorCode,
       },
       {
         label: "DRS Discovery",
+        evidenceKey: "DRS Discovery Test",
         value: facts.preJoinTests.drsDiscoveryTest,
       },
       {
         label: "Token Acquisition",
+        evidenceKey: "Token Acquisition Test",
         value: facts.preJoinTests.tokenAcquisitionTest,
       },
       {
         label: "Attempt Status",
+        evidenceKey: "Attempt Status",
         value: facts.diagnostics.attemptStatus,
       },
       {
         label: "HTTP Status",
+        evidenceKey: "HTTP Status",
         value: facts.diagnostics.httpStatus,
       },
       {
         label: "Endpoint URI",
+        evidenceKey: "Endpoint URI",
         value: facts.diagnostics.endpointUri,
       },
       {
         label: "User Context",
+        evidenceKey: "User Context",
         value: facts.diagnostics.userContext,
       },
     ]),
@@ -273,6 +283,7 @@ export function buildJoinStateGroup(
       },
       {
         label: "Device Auth Status",
+        evidenceKey: "DeviceAuthStatus",
         value: facts.deviceDetails.deviceAuthStatus,
         tone:
           facts.deviceDetails.deviceAuthStatus?.toUpperCase() === "SUCCESS"
@@ -300,6 +311,7 @@ export function buildTenantDeviceGroup(
     rows: withNotReportedMetadata([
       {
         label: "Tenant Id",
+        evidenceKey: "TenantId",
         value: facts.tenantDetails.tenantId,
       },
       {
@@ -312,6 +324,7 @@ export function buildTenantDeviceGroup(
       },
       {
         label: "Device Id",
+        evidenceKey: "DeviceId",
         value: facts.deviceDetails.deviceId,
       },
       {
@@ -325,6 +338,7 @@ export function buildTenantDeviceGroup(
       },
       {
         label: "Certificate Validity",
+        evidenceKey: "DeviceCertificateValidity",
         value: formatCertificateValidityRange(
           facts.deviceDetails.deviceCertificateValidity,
           derived.certificateValidFrom,
@@ -357,11 +371,13 @@ export function buildManagementGroup(
       },
       {
         label: "MDM URL",
+        evidenceKey: "MdmUrl",
         value: facts.managementDetails.mdmUrl,
         tone: derived.missingMdm ? "neutral" : "neutral",
       },
       {
         label: "Compliance URL",
+        evidenceKey: "MdmComplianceUrl",
         value: facts.managementDetails.mdmComplianceUrl,
         tone: derived.missingComplianceUrl ? "neutral" : "neutral",
       },
@@ -402,6 +418,7 @@ export function buildSsoGroup(
       },
       {
         label: "PRT Update Time",
+        evidenceKey: "AzureAdPrtUpdateTime",
         value: formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime),
         tone: derived.stalePrt ? "warn" : "neutral",
       },
@@ -422,6 +439,7 @@ export function buildSsoGroup(
       },
       {
         label: "User Context",
+        evidenceKey: "User Context",
         value: facts.diagnostics.userContext,
         tone: derived.remoteSessionSystem ? "warn" : "neutral",
       },
@@ -444,18 +462,22 @@ export function buildDiagnosticsGroup(
     rows: withNotReportedMetadata([
       {
         label: "Attempt Status",
+        evidenceKey: "Attempt Status",
         value: facts.diagnostics.attemptStatus,
       },
       {
         label: "HTTP Error",
+        evidenceKey: "HTTP Error",
         value: facts.diagnostics.httpError,
       },
       {
         label: "HTTP Status",
+        evidenceKey: "HTTP Status",
         value: facts.diagnostics.httpStatus,
       },
       {
         label: "Endpoint URI",
+        evidenceKey: "Endpoint URI",
         value: facts.diagnostics.endpointUri,
       },
       {
@@ -468,14 +490,17 @@ export function buildDiagnosticsGroup(
       },
       {
         label: "Client Error",
+        evidenceKey: "Client ErrorCode",
         value: facts.registration.clientErrorCode,
       },
       {
         label: "Server Error",
+        evidenceKey: "Server ErrorCode",
         value: facts.registration.serverErrorCode,
       },
       {
         label: "Server Message",
+        evidenceKey: "Server Message",
         value: facts.registration.serverMessage,
       },
     ]),
@@ -497,26 +522,32 @@ export function buildPreJoinGroup(
     rows: withNotReportedMetadata([
       {
         label: "AD Connectivity",
+        evidenceKey: "AD Connectivity Test",
         value: facts.preJoinTests.adConnectivityTest,
       },
       {
         label: "AD Configuration",
+        evidenceKey: "AD Configuration Test",
         value: facts.preJoinTests.adConfigurationTest,
       },
       {
         label: "DRS Discovery",
+        evidenceKey: "DRS Discovery Test",
         value: facts.preJoinTests.drsDiscoveryTest,
       },
       {
         label: "DRS Connectivity",
+        evidenceKey: "DRS Connectivity Test",
         value: facts.preJoinTests.drsConnectivityTest,
       },
       {
         label: "Token Acquisition",
+        evidenceKey: "Token Acquisition Test",
         value: facts.preJoinTests.tokenAcquisitionTest,
       },
       {
         label: "Fallback to Sync-Join",
+        evidenceKey: "Fallback to Sync-Join",
         value: facts.preJoinTests.fallbackToSyncJoin,
       },
       {
@@ -525,6 +556,7 @@ export function buildPreJoinGroup(
       },
       {
         label: "Logon Cert Template",
+        evidenceKey: "LogonCertTemplateReady",
         value: facts.registration.logonCertTemplateReady,
       },
     ]),
@@ -587,6 +619,7 @@ export function buildPolicyEvidenceGroup(
       },
       {
         label: "Use Cloud Trust",
+        evidenceKey: "UseCloudTrustForOnPremAuth",
         value: formatPolicyEvidenceValue(
           result.policyEvidence.useCloudTrustForOnPremAuth,
         ),
@@ -673,6 +706,7 @@ export function buildOsVersionGroup(
         },
         {
           label: "Current Build",
+          evidenceKey: "CurrentBuild",
           value: result.osVersion.currentBuild,
         },
         {
@@ -713,6 +747,7 @@ export function buildProxyConfigGroup(
         },
         {
           label: "Proxy Server",
+          evidenceKey: "ProxyServer",
           value: result.proxyEvidence.proxyServer,
         },
         {
@@ -721,6 +756,7 @@ export function buildProxyConfigGroup(
         },
         {
           label: "Auto Config URL",
+          evidenceKey: "AutoConfigURL",
           value: result.proxyEvidence.autoConfigUrl,
         },
         {

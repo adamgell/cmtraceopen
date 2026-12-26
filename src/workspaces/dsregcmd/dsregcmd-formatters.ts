@@ -35,6 +35,8 @@ export interface FactRow {
   label: string;
   value: string;
   tone?: "neutral" | "good" | "warn" | "bad";
+  /** Exact key used in parser diagnostic evidence, independent of the display label. */
+  evidenceKey?: string;
   isNotReported?: boolean;
 }
 

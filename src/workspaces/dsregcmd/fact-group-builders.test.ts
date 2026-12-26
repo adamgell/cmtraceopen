@@ -4,9 +4,14 @@ import {
   buildEndpointConnectivityGroup,
   buildEnrollmentStatusGroup,
   buildEnterpriseMgmtTasksGroup,
+  buildManagementGroup,
+  buildPhaseEvidenceGroup,
   buildProxyConfigGroup,
+  buildSsoGroup,
   buildTenantDeviceGroup,
 } from "./fact-group-builders";
+import { getDisplayConfidenceAssessment, getDisplayPhaseAssessment } from "./dsregcmd-formatters";
+import { sourceContext } from "./dsregcmd-test-fixtures";
 import {
   buildAnalysisResult,
   buildDerived,
@@ -33,6 +38,39 @@ function resultWith(
     ...overrides,
   };
 }
+
+describe("diagnostic evidence keys", () => {
+  const result = buildAnalysisResult();
+  const capture = buildPhaseEvidenceGroup(
+    result,
+    getDisplayPhaseAssessment(result, 0, 0),
+    getDisplayConfidenceAssessment(result, sourceContext("file")),
+  );
+  const device = buildTenantDeviceGroup(result);
+  const diagnostics = buildDiagnosticsGroup(result);
+  const management = buildManagementGroup(result);
+  const sso = buildSsoGroup(result, null);
+
+  it.each([
+    [device, "Tenant Id", "TenantId"],
+    [device, "Device Id", "DeviceId"],
+    [capture, "Client Error", "Client ErrorCode"],
+    [diagnostics, "Client Error", "Client ErrorCode"],
+    [diagnostics, "Server Error", "Server ErrorCode"],
+    [diagnostics, "Server Message", "Server Message"],
+    [management, "MDM URL", "MdmUrl"],
+    [management, "Compliance URL", "MdmComplianceUrl"],
+    [capture, "User Context", "User Context"],
+    [sso, "User Context", "User Context"],
+    [sso, "PRT Update Time", "AzureAdPrtUpdateTime"],
+  ] as const)("keeps the exact citation key for %s / %s", (group, label, evidenceKey) => {
+    expect(group.rows.find((row) => row.label === label)).toMatchObject({
+      value: "Not reported",
+      isNotReported: true,
+      evidenceKey,
+    });
+  });
+});
 
 describe("reported fact values", () => {
   it.each([
