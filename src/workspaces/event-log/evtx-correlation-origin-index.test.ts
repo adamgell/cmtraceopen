@@ -168,6 +168,15 @@ describe("resolveOriginRecords: the strict field join", () => {
     },
   );
 
+  it("does not join a missing provider to literal Unknown in either direction", () => {
+    const literal = record(42, { provider: "Unknown" });
+    const missing = { ...literal, id: 43, providerMissing: true };
+    const literalOrigin = originOf(literal);
+    const missingOrigin = { ...literalOrigin, providerMissing: true };
+    expect(soleRecordForOrigin(literalOrigin, indexOf([missing]))).toBeNull();
+    expect(soleRecordForOrigin(missingOrigin, indexOf([literal]))).toBeNull();
+  });
+
   it("never reads the stable id: a lying one changes nothing", () => {
     const wanted = record(42);
     const index = indexOf([wanted]);
@@ -1152,6 +1161,18 @@ describe("linkCountsByRecord", () => {
       }
     });
 
+    it.each(["placed", "unplaced"])("keeps a missing-provider gap after literal Unknown with the same %s origin ID", (placement) => {
+      const literal = originOf(record(0, { provider: "Unknown", eventRecordIdText: null }), { stableId: "no-id" });
+      const candidates = [literal, { ...literal, providerMissing: true }];
+      const origins = placement === "placed"
+        ? originLookup(candidates.map((origin) => itemOf(origin)), [])
+        : originLookup([], candidates.map((origin) => ({ origin, message: "m", reason: "missingTimestamp" as const })));
+      const loaded = [record(39), record(40, { eventId: 101 })];
+      const gaps = classifyCoverageGaps([gapOn("no-id")], 1);
+      const result = linkCountsByRecord(new Map(), origins, indexOf(loaded), complete(loaded, gaps));
+      expect(loaded.map((row) => recordLinkStatus(result, row).kind)).toEqual(["unknown", "none"]);
+    });
+
     it("makes the records of an origin a fan-out gap names unknown, though it has no edge at all", () => {
       const { uncorrelated, quiet, loaded, origins, partners } = setup();
       const gaps = classifyCoverageGaps([gapOn(rid(5))], 1);
@@ -1249,6 +1270,79 @@ describe("linkCountsByRecord", () => {
       expect(recordLinkStatus(result, sameType)).toEqual({ kind: "unknown" });
       expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: quietKind });
       expect(recordLinkStatus(result, otherChannel)).toEqual({ kind: "none" });
+    });
+
+    it.each(["DESKTOP-01", ""])("distinguishes a missing provider from literal Unknown for an identity-less gap on machine '%s'", (computer) => {
+      const missing = record(39, { provider: "Unknown", providerMissing: true });
+      const literal = record(40, { provider: "Unknown" });
+      const otherEvent = record(41, { provider: "Unknown", providerMissing: true, eventId: 101 });
+      const loaded = [missing, literal, otherEvent];
+      const origin = originOf(
+        record(0, { computer, eventRecordIdText: null }),
+        { stableId: "no-id" },
+      );
+      const gaps = classifyCoverageGaps([gapOn("no-id")], 1);
+      const result = linkCountsByRecord(
+        new Map(),
+        originLookup([itemOf(origin)], []),
+        indexOf(loaded),
+        complete(loaded, gaps),
+      );
+      expect(result.complete).toBe(true);
+      expect(recordLinkStatus(result, missing)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(result, literal)).toEqual({ kind: "none" });
+      expect(recordLinkStatus(result, otherEvent)).toEqual({ kind: "none" });
+    });
+
+    it.each([
+      { providerMissing: true, expected: "unknown" },
+      { providerMissing: false, expected: "none" },
+    ])("distinguishes an identity-less Unknown origin with providerMissing=$providerMissing", ({ providerMissing, expected }) => {
+      const compatible = record(39);
+      const otherEvent = record(40, { eventId: 101 });
+      const loaded = [compatible, otherEvent];
+      const origin = {
+        ...originOf(
+          record(0, { provider: "Unknown", computer: "", eventRecordIdText: null }),
+          { stableId: "no-id" },
+        ),
+        ...(providerMissing ? { providerMissing: true } : {}),
+      };
+      const gaps = classifyCoverageGaps([gapOn("no-id")], 1);
+      const result = linkCountsByRecord(
+        new Map(),
+        originLookup([itemOf(origin)], []),
+        indexOf(loaded),
+        complete(loaded, gaps),
+      );
+      expect(result.complete).toBe(true);
+      expect(recordLinkStatus(result, compatible)).toEqual({ kind: expected });
+      expect(recordLinkStatus(result, otherEvent)).toEqual({ kind: "none" });
+    });
+
+    it.each([
+      { provider: "Provider", otherKind: "none" },
+      { provider: "", otherKind: "unknown" },
+    ])("uses the provider of an identity-less gap with unknown machine ($provider)", ({ provider, otherKind }) => {
+      const sameProvider = record(39, { provider: "Provider" });
+      const otherProvider = record(40, { provider: "Other" });
+      const loaded = [sameProvider, otherProvider];
+      const origin = originOf(
+        record(0, { provider, computer: "", eventRecordIdText: null }),
+        { stableId: "no-id" },
+      );
+      const gaps = classifyCoverageGaps([
+        gapOn("no-id", "machine identity unavailable; exact correlation is restricted"),
+      ], 1);
+      const result = linkCountsByRecord(
+        new Map(),
+        originLookup([itemOf(origin)], []),
+        indexOf(loaded),
+        complete(loaded, gaps),
+      );
+      expect(result.complete).toBe(true);
+      expect(recordLinkStatus(result, sameProvider)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(result, otherProvider)).toEqual({ kind: otherKind });
     });
 
     it.each(["links", "gaps"])("keeps distinct identity-less origins in one lane from %s in either order", (input) => {
