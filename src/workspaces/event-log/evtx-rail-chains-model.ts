@@ -172,7 +172,7 @@ export interface RailChainsReady {
   readingText: string | null;
   /** A failure to update the model on show. */
   error: string | null;
-  /** The edges or the timeline read stopped early: Retry runs the steps again. */
+  /** A settled failure or stopped read that the shared correlation hook can retry. */
   retry: boolean;
   notices: string[];
   legend: RailLegend | null;
@@ -254,7 +254,7 @@ export function buildRailChains(input: RailChainsInput): RailChainsModel {
     gaps: data.gaps,
   });
   const reading = data.nextScan?.state === "running" || data.stage === "scanning";
-  const progress = (data.nextScan ?? data.scan).progress;
+  const progress = data.nextScan?.progress ?? null;
   const listed = listedRows(model, input.selectedRowId);
 
   const buildRow = (chain: CorrelationChain): RailRow => {
@@ -343,7 +343,14 @@ export function buildRailChains(input: RailChainsInput): RailChainsModel {
     statusText: data.updating ? UPDATING_CORRELATION_TEXT : null,
     readingText: reading ? timelineReadingText(progress) : null,
     error: data.error === null ? null : correlationFailureText(data.error, "updated"),
-    retry: data.edges.error !== null || data.scan.state === "incomplete",
+    retry: !reading && (
+      data.error !== null ||
+      (!data.updating && (
+        data.edges.error !== null ||
+        data.scan.state === "incomplete" ||
+        (!data.gaps.global && (data.gaps.sourceLoadFailed === true || data.gaps.sourcePageRejected === true))
+      ))
+    ),
     notices,
     legend:
       rows.length === 0 && context.length === 0

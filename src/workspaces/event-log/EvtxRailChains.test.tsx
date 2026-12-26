@@ -135,6 +135,98 @@ afterEach(() => {
   useUiStore.setState({ logListFontSize: INITIAL_FONT_SIZE, themeId: INITIAL_THEME_ID });
 });
 
+describe("Chains Retry", () => {
+  const retryButton = () => screen.getByRole("button", { name: "Retry" });
+  const noRetry = () => expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  function pressEnter(button: HTMLElement) {
+    if (fireEvent.keyDown(button, { key: "Enter", code: "Enter" })) {
+      fireEvent.click(button, { detail: 0 });
+    }
+    fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
+  }
+
+  it.each(["build", "read"] as const)("keeps keyboard focus through a %s retry, pending and empty", (kind) => {
+    const retry = vi.fn(() => document.activeElement);
+    const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
+    const outside = armTab("table");
+    outside.focus();
+    const { update } = show(kind === "build"
+      ? { ...pending, error: "build down" }
+      : pair({ edgeState: { error: "edges down", complete: false }, retry }));
+    const panel = screen.getByTestId("rail-chains");
+    expect(outside).toHaveFocus();
+    const button = retryButton();
+    button.focus();
+    pressEnter(button);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry.mock.results[0]?.value).toBe(panel);
+    expect(panel).toHaveAccessibleName();
+    update(pending);
+    noRetry();
+    expect(panel).toHaveTextContent(READING_EDGES_TEXT);
+    expect(panel).toHaveFocus();
+    update(makeData({ items: [], edges: [] }));
+    expect(screen.getByTestId("rail-chains-empty")).toHaveTextContent(NO_LINKED_EVENTS_TEXT);
+    expect(panel.contains(document.activeElement)).toBe(true);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBeNull();
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+  });
+
+  it("respects focus leaving during a retry and selects no returned chain", () => {
+    const outside = armTab("table");
+    const { update } = show(pair({ edgeState: { error: "edges down", complete: false } }));
+    const button = retryButton();
+    button.focus();
+    pressEnter(button);
+    update({ ...UNAVAILABLE_CORRELATION, stage: "pending" });
+    outside.focus();
+    update(mixed());
+    expect(outside).toHaveFocus();
+    expect(rowsOf().length).toBeGreaterThan(0);
+    expect(rowsOf().some((row) => row.hasAttribute("aria-current"))).toBe(false);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBeNull();
+  });
+
+  it.each([false, true])("retries a settled lookup error with retained detail=%s", (retained) => {
+    const retry = vi.fn();
+    show(pair({ stage: retained ? "pending" : "edgesOnly", hasItems: retained, updating: retained,
+      nextScan: null, error: "lookup yield failed", retry }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Correlation could not be updated: lookup yield failed");
+    fireEvent.click(retryButton());
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["sourceLoadFailed", "sourcePageRejected"] as const)("retries a settled non-global gap failure (%s)", (flag) => {
+    const retry = vi.fn();
+    const gaps = { ...classifyCoverageGaps([{ source: rid(1) }], 2), [flag]: true };
+    const { update } = show(pair({ gaps, retry }));
+    const notices = screen.getByTestId("rail-chains-notices");
+    if (flag === "sourceLoadFailed") expect(notices).toHaveTextContent(/after repeated attempts/);
+    else expect(notices).not.toHaveTextContent(/after repeated attempts/);
+    fireEvent.click(retryButton());
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(pair({ retry }));
+    noRetry();
+    update(pair({ gaps: { ...gaps, global: true }, retry }));
+    noRetry();
+    update(pair({ gaps: classifyCoverageGaps([], 2), retry }));
+    noRetry();
+  });
+
+  it("cannot retry a previous read while a refresh is running", () => {
+    const retry = vi.fn();
+    show(pair({ updating: true, edgeState: { error: "old edges", complete: false },
+      nextScan: { state: "running", progress: null, stoppedBy: null, error: null }, retry }));
+    expect(screen.getByTestId("rail-chains")).toHaveAttribute("aria-busy", "true");
+    const button = screen.queryByRole("button", { name: "Retry" });
+    if (button) {
+      expect(button.matches(":disabled, [aria-disabled='true']")).toBe(true);
+      fireEvent.click(button);
+    }
+    expect(retry).not.toHaveBeenCalled();
+  });
+});
+
 describe("without a model", () => {
   it("says there is no analysis when none exists, claims nothing, and draws no list", () => {
     show(UNAVAILABLE_CORRELATION);
