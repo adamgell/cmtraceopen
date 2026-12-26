@@ -56,6 +56,58 @@ fn public_analysis_uses_the_supplied_instant_at_existing_freshness_boundaries() 
 }
 
 #[test]
+fn historical_time_sync_evidence_does_not_claim_proximity_to_join_failures() {
+    use cmtraceopen_parser::intune::apps::windows::ime::models::{
+        EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogEntry, EventLogSeverity,
+    };
+
+    let capture =
+        "\n AzureAdJoined : NO\n DomainJoined : YES\n Client Time : 2026-03-10 10:30:00.000 UTC\n";
+    let evidence = DsregcmdBundleEvidence {
+        event_log_analysis: Some(EventLogAnalysis {
+            source_kind: EventLogAnalysisSource::Bundle,
+            entries: vec![EventLogEntry {
+                id: 1,
+                channel: EventLogChannel::SystemLog,
+                channel_display: "System".to_string(),
+                provider: "Microsoft-Windows-Time-Service".to_string(),
+                event_id: 36,
+                severity: EventLogSeverity::Warning,
+                timestamp: "2025-03-10T10:30:00Z".to_string(),
+                computer: None,
+                message: "Time synchronization failed".to_string(),
+                correlation_activity_id: None,
+                source_file: "System.evtx".to_string(),
+            }],
+            parsed_file_count: 1,
+            total_entry_count: 1,
+            warning_entry_count: 1,
+            ..EventLogAnalysis::default()
+        }),
+        ..DsregcmdBundleEvidence::default()
+    };
+    let result =
+        analyze_text_with_evidence(capture, evidence, captured_at()).expect("capture parses");
+    assert!(result.diagnostics.iter().any(|d| d.id == "not-aadj"));
+    let events = result
+        .event_log_analysis
+        .as_ref()
+        .expect("event evidence retained");
+    assert_eq!(events.entries.len(), 1);
+    assert!(events.correlation_links.is_empty());
+    let finding = result
+        .diagnostics
+        .iter()
+        .find(|d| d.id == "event-log-time-skew")
+        .expect("time synchronization evidence retained");
+    assert_eq!(finding.title, "Event logs mention time synchronization");
+    assert_eq!(
+        finding.summary,
+        "An event log message mentions time synchronization. Its timing relative to the join was not established."
+    );
+}
+
+#[test]
 fn explicit_time_preserves_parse_errors_at_both_public_entry_points() {
     assert!(analyze_text("", captured_at()).is_err());
     assert!(

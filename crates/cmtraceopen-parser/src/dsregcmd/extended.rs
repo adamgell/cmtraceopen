@@ -479,8 +479,8 @@ pub fn build_event_log_diagnostics(
 
     let has_tpm_errors = result.diagnostics.iter().any(|d| d.id.starts_with("tpm-"));
 
-    // Check for time sync issues near join failures
-    let time_sync_errors = event_log.entries.iter().any(|e| {
+    // A time synchronization message alone establishes neither failure nor timing.
+    let mentions_time_sync = event_log.entries.iter().any(|e| {
         let channel_display = e.channel_display.to_ascii_lowercase();
         let message_lower = e.message.to_ascii_lowercase();
         (channel_display.contains("time service") || channel_display.contains("system"))
@@ -488,19 +488,19 @@ pub fn build_event_log_diagnostics(
                 || message_lower.contains("time synchronization"))
     });
 
-    if time_sync_errors && has_join_failures {
+    if mentions_time_sync && has_join_failures {
         diagnostics.push(issue(
             "event-log-time-skew",
             IntuneDiagnosticSeverity::Warning,
             "configuration",
-            "Event logs show time synchronization issues near join failures",
-            "The Windows event logs contain time sync or clock skew events that may correlate with authentication or join failures.",
-            vec!["Time sync events detected in System or Time Service logs.".to_string()],
+            "Event logs mention time synchronization",
+            "An event log message mentions time synchronization. Its timing relative to the join was not established.",
+            vec!["A System or Time Service log message mentions time synchronization or time skew.".to_string()],
             vec![
                 "Check device clock accuracy and NTP configuration.".to_string(),
-                "Review whether time skew is causing certificate validation or token failures.".to_string(),
+                "Compare the event timestamp with any recorded join attempt.".to_string(),
             ],
-            vec!["Fix time synchronization before retrying device registration.".to_string()],
+            vec!["Correct the device clock if you confirm it is inaccurate.".to_string()],
         ));
     }
 
