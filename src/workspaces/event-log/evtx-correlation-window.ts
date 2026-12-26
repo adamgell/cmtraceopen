@@ -389,7 +389,11 @@ async function readCorrelationWindow(
       input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0] &&
       lastReply && last && last.timestampMs < centerMs &&
       remaining > limit &&
-      (slotsFromCenter <= 0 || (limit >= DETAIL_CONTEXT_ROW_CAP && slotsFromCenter < DETAIL_CONTEXT_ROW_CAP))
+      (slotsFromCenter <= 0 || (
+        limit >= DETAIL_CONTEXT_ROW_CAP && slotsFromCenter < DETAIL_CONTEXT_ROW_CAP &&
+        // Narrowing excludes the last timestamp. Preserve a short tie when paging can reach the center.
+        items[items.length - DETAIL_CONTEXT_ROW_CAP]?.timestampMs === last.timestampMs
+      ))
     ) {
       const narrower = await readCorrelationWindow({
         ...input,
