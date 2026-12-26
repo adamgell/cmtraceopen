@@ -302,6 +302,35 @@ describe("DsregcmdWorkspace export boundary", () => {
     expect(writes).toHaveLength(0);
   });
 
+  it.each([
+    { switched: true, expected: "hides" },
+    { switched: false, expected: "shows" },
+  ])("DSREG-010 $expected a save dialog error when switched=$switched", async ({ switched }) => {
+    seedFileAnalysis();
+    const message = "Could not open the save dialog for case865@example.invalid.";
+    let rejectSave!: (error: Error) => void;
+    vi.mocked(save).mockClear().mockReturnValueOnce(new Promise<string>((_, reject) => {
+      rejectSave = reject;
+    }));
+    vi.mocked(invoke).mockClear();
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save summary..." }));
+    expect(save).toHaveBeenCalledTimes(1);
+    if (switched) act(() => seedReady());
+    await act(async () => {
+      rejectSave(new Error(message));
+    });
+
+    const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
+    expect(writes).toHaveLength(0);
+    if (switched) {
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText(message)).toBeInTheDocument();
+    }
+  });
+
   it("DSREG-007 projects the raw status text before it reaches the clipboard", async () => {
     useDsregcmdStore
       .getState()

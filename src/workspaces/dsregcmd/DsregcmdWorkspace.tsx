@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -209,13 +208,22 @@ export function DsregcmdWorkspace() {
     clearPendingScroll();
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
-  const setExportSuccess = useCallback((message: string) => {
-    setExportStatus({ tone: "success", message });
-  }, []);
+  useLayoutEffect(() => {
+    setExportStatus(null);
+  }, [result, resultRevision]);
 
-  const setExportError = useCallback((message: string) => {
-    setExportStatus({ tone: "error", message });
-  }, []);
+  const isCurrentAnalysis = () => {
+    const current = useDsregcmdStore.getState();
+    return current.result === result && current.resultRevision === resultRevision;
+  };
+
+  const setExportSuccess = (message: string) => {
+    if (isCurrentAnalysis()) setExportStatus({ tone: "success", message });
+  };
+
+  const setExportError = (message: string) => {
+    if (isCurrentAnalysis()) setExportStatus({ tone: "error", message });
+  };
 
   const handleCopyJson = async () => {
     if (!result) {
@@ -274,7 +282,9 @@ export function DsregcmdWorkspace() {
       // workspace holds unprojected. The projection is asked for rather than
       // applied here: masking at this call site is the per-lane hygiene rule
       // issue #556 rejects.
-      await writeText(await redactDsregcmdStatusText(rawInput));
+      const redacted = await redactDsregcmdStatusText(rawInput);
+      if (!isCurrentAnalysis()) return;
+      await writeText(redacted);
       setExportSuccess("Copied dsregcmd status text to the clipboard.");
     } catch (error) {
       console.error("[dsregcmd] failed to copy raw status", { error });
@@ -303,12 +313,7 @@ export function DsregcmdWorkspace() {
             : [{ name: "Text", extensions: ["txt"] }],
       });
 
-      const current = useDsregcmdStore.getState();
-      if (
-        !destination ||
-        current.result !== result ||
-        current.resultRevision !== resultRevision
-      ) {
+      if (!destination || !isCurrentAnalysis()) {
         return;
       }
 
