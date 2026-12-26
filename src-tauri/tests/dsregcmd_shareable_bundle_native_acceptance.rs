@@ -319,6 +319,64 @@ mod joininfo_controls {
         );
     }
 
+    fn assert_unrepresentable_name_refused(name: &std::ffi::OsStr) {
+        let bundle = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = bundle.path().join("private-source-645");
+        let evidence = root.join("evidence");
+        fs::create_dir_all(&evidence).unwrap();
+        fs::write(root.join("manifest.json"), "{}").unwrap();
+        fs::write(root.join("dsregcmd-status.txt"), "AzureAdJoined : NO\n").unwrap();
+        fs::write(
+            evidence.join(name),
+            r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
+        )
+        .unwrap();
+        assert!(!evidence
+            .join("scheduled-tasks/enterprise-mgmt-tasks.json")
+            .exists());
+        let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+            root.to_string_lossy().into_owned(),
+            destination.path().to_string_lossy().into_owned(),
+        ));
+        let Err(error) = result else {
+            panic!("export published a rewritten artifact name");
+        };
+        assert!(fs::read_dir(destination.path()).unwrap().next().is_none());
+        let display = error.to_string();
+        let payload = tauri::ipc::InvokeError::from(error).0;
+        for message in [display, payload.to_string()] {
+            assert!(!message.contains("private-source-645"));
+            assert!(!message.contains("scheduled-tasks"));
+            assert!(!message.contains("private-name"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn share_io_refuses_rewritten_task_name() {
+        assert_unrepresentable_name_refused(r"scheduled-tasks\enterprise-mgmt-tasks.json".as_ref());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn share_io_refuses_rewritten_non_unicode_name() {
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"private-name\xff.json".to_vec())
+        };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut units: Vec<_> = "private-name".encode_utf16().collect();
+            units.push(0xd800);
+            units.extend(".json".encode_utf16());
+            std::ffi::OsString::from_wide(&units)
+        };
+        assert_unrepresentable_name_refused(&name);
+    }
+
     #[test]
     fn share_io_refuses_utf16_tasks_before_publication() {
         const TASKS: &str = "evidence/scheduled-tasks/enterprise-mgmt-tasks.json";

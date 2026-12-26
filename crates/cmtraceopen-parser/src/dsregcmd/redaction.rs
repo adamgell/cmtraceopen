@@ -1553,6 +1553,13 @@ fn bundle_projection(
     for artifact in artifacts {
         let path = &artifact.relative_path;
         if is_json_artifact(path) {
+            // Validate before Value collapses duplicate task evidence fields.
+            if normalize_artifact_separators(path)
+                .eq_ignore_ascii_case("evidence/scheduled-tasks/enterprise-mgmt-tasks.json")
+            {
+                serde_json::from_str::<DsregcmdScheduledTaskEvidence>(&artifact.text)
+                    .map_err(|_| "Cannot export invalid scheduled task evidence")?;
+            }
             let value =
                 serde_json::from_str(&std::mem::take(&mut artifact.text)).map_err(|_| {
                     if path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {

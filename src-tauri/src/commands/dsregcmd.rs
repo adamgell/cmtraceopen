@@ -361,8 +361,20 @@ fn read_bundle_text_artifacts(
             .map_err(|_| {
                 crate::error::AppError::Internal("Failed to resolve a bundle-relative path.".into())
             })?
-            .to_string_lossy()
-            .replace('\\', "/");
+            .components()
+            .map(|component| {
+                component
+                    .as_os_str()
+                    .to_str()
+                    .filter(|name| !name.contains('\\'))
+                    .ok_or_else(|| {
+                        crate::error::AppError::InvalidInput(
+                            "A bundle artifact name cannot be represented safely.".into(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join("/");
 
         let text = read_bundle_artifact_text(&path)?;
 

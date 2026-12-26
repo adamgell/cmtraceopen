@@ -278,6 +278,31 @@ fn project_one_artifact(path: &str, text: &str) -> String {
 }
 
 #[test]
+fn scheduled_task_projection_rejects_duplicate_query_outcomes() {
+    let path = "evidence/scheduled-tasks/enterprise-mgmt-tasks.json";
+    let valid = r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#;
+    let projected = project_one_artifact(path, valid);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&projected).unwrap(),
+        serde_json::from_str::<serde_json::Value>(valid).unwrap()
+    );
+
+    let source = r#"{"enterpriseMgmtGuids":[],"querySucceeded":false,"querySucceeded":true}"#;
+    let Err(error) = redacted_bundle_artifacts(
+        "AzureAdJoined : YES\n",
+        Default::default(),
+        vec![DsregcmdBundleArtifact {
+            relative_path: path.into(),
+            text: source.into(),
+        }],
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    ) else {
+        panic!("duplicate query outcomes must block export");
+    };
+    assert!(!error.contains(source));
+}
+
+#[test]
 fn nested_review_notes_mask_identities_by_field_name() {
     let tenant = "99999999-8888-4777-8666-555555555555";
     let app = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
