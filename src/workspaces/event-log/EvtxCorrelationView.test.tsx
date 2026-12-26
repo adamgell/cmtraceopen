@@ -157,6 +157,44 @@ describe("without a model", () => {
     expect(document.body.textContent).not.toMatch(/\b0 chains\b/);
   });
 
+  it.each(["owned", "outside", "blur", "background", "moved while pending", "empty to error"] as const)(
+    "respects focus when a new arrival removes Retry without activation (%s)",
+    (mode) => {
+      const retry = vi.fn();
+      const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
+      render(<button type="button">Outside Correlation</button>);
+      const outside = screen.getByRole("button", { name: "Outside Correlation" });
+      const { update } = show(pairData());
+      screen.getByRole("listbox").focus();
+      const active = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      try {
+        if (mode === "empty to error") {
+          update(makeData({ items: [], edges: [], builtFor: "session:2" }));
+          expect(screen.getByText("No correlation chains were found in this session.")).toHaveFocus();
+        }
+        update({ ...pending, error: "boom" });
+        const button = screen.getByRole("button", { name: "Retry" });
+        expect(button).toHaveFocus();
+        if (mode === "outside") outside.focus();
+        if (mode === "blur") button.blur();
+        if (mode === "background") active.mockReturnValue(false);
+
+        update(pending);
+        expect(button).not.toBeInTheDocument();
+        expect(retry).not.toHaveBeenCalled();
+        if (mode === "moved while pending") outside.focus();
+        active.mockReturnValue(true);
+        update(makeData({ items: [], edges: [], builtFor: "session:3" }));
+        const empty = screen.getByText("No correlation chains were found in this session.");
+        if (mode === "owned" || mode === "empty to error") expect(empty).toHaveFocus();
+        else if (mode === "outside" || mode === "moved while pending") expect(outside).toHaveFocus();
+        else expect(document.activeElement).toBe(document.body);
+      } finally {
+        active.mockRestore();
+      }
+    },
+  );
+
   it("keeps keyboard focus through a first-build retry and repeated failure", () => {
     const retry = vi.fn();
     const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
@@ -214,6 +252,37 @@ describe("the chain list (spec 8.11)", () => {
     fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
     expect(rows()[count + 1]).toHaveAttribute("aria-selected", "true");
   });
+
+  it.each(["owned", "outside", "blur", "background", "moved while pending", "direct"] as const)(
+    "respects listbox focus when a pending update returns no chains (%s)",
+    (mode) => {
+      render(<button type="button">Outside Correlation</button>);
+      const outside = screen.getByRole("button", { name: "Outside Correlation" });
+      const { update } = show(pairData());
+      const list = screen.getByRole("listbox");
+      list.focus();
+      expect(list).toHaveFocus();
+      if (mode === "outside") outside.focus();
+      if (mode === "blur") list.blur();
+      const active = vi.spyOn(document, "hasFocus").mockReturnValue(mode !== "background");
+      try {
+        if (mode === "direct") {
+          update({ ...pairData(), updating: true });
+        } else {
+          update({ ...UNAVAILABLE_CORRELATION, stage: "pending" });
+          expect(list).not.toBeInTheDocument();
+        }
+        if (mode === "moved while pending") outside.focus();
+        update(makeData({ items: [], edges: [], builtFor: "session:2" }));
+        const empty = screen.getByText("No correlation chains were found in this session.");
+        if (mode === "owned" || mode === "direct") expect(empty).toHaveFocus();
+        else if (mode === "outside" || mode === "moved while pending") expect(outside).toHaveFocus();
+        else expect(document.activeElement).toBe(document.body);
+      } finally {
+        active.mockRestore();
+      }
+    },
+  );
 
   it("lists the rows in the model's own order, strongest first, in a labelled listbox", () => {
     const data = mixedData();
@@ -890,17 +959,23 @@ describe("the notices", () => {
     expect(screen.queryByTestId("correlation-notices")).toBeNull();
   });
 
-  it("says how many events could not be fully correlated when a gap names an origin, though the gaps clear nothing (#841, review M1)", () => {
-    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
-    const notices = screen.getByTestId("correlation-notices");
-    expect(notices).toHaveTextContent("1 event could not be fully correlated, so links involving it may be missing.");
-    // The gaps clear no completeness, so the coverage-gap notice stays out: this is the only note.
-    expect(notices).not.toHaveTextContent("The engine limited correlation");
-    cleanup();
-    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 40) }));
-    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
-      "At least 1 event could not be fully correlated, so links involving it may be missing.",
-    );
+  it.each(["owned", "outside"] as const)("respects focus when an update removes read Retry without activation (%s)", (mode) => {
+    const retry = vi.fn();
+    const data = pairData({ edgeState: { error: "edges down", complete: false }, retry });
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const { update } = show(data);
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    expect(button).toHaveFocus();
+    if (mode === "outside") outside.focus();
+
+    update({ ...data, stage: "pending", updating: true });
+    expect(button).not.toBeInTheDocument();
+    expect(retry).not.toHaveBeenCalled();
+    const list = screen.getByRole("listbox");
+    expect(list).toHaveAttribute("aria-busy", "true");
+    expect(mode === "owned" ? list : outside).toHaveFocus();
   });
 
   it("keeps keyboard focus in the view when a read retry removes its button", () => {
@@ -929,6 +1004,19 @@ describe("the notices", () => {
     outside.focus();
     update(pairData());
     expect(outside).toHaveFocus();
+  });
+
+  it("says how many events could not be fully correlated when a gap names an origin, though the gaps clear nothing (#841, review M1)", () => {
+    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
+    const notices = screen.getByTestId("correlation-notices");
+    expect(notices).toHaveTextContent("1 event could not be fully correlated, so links involving it may be missing.");
+    // The gaps clear no completeness, so the coverage-gap notice stays out: this is the only note.
+    expect(notices).not.toHaveTextContent("The engine limited correlation");
+    cleanup();
+    show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 40) }));
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
+      "At least 1 event could not be fully correlated, so links involving it may be missing.",
+    );
   });
 
   it("shows a stopped read and an edge failure, each with a Retry that calls the hook's retry", () => {
@@ -3014,12 +3102,13 @@ describe("a lost selection is an event, said once and by what exists (the sticky
 
       view.update(zeroChains({ builtFor: "session:2", totalEdges: 2 }));
       expect(screen.queryByRole("listbox")).toBeNull();
-      expect(screen.getByRole("region", { name: "Correlation" })).toHaveFocus();
+      expect(screen.getByText("No chains were found among the edges that were loaded.")).toHaveFocus();
 
       view.update(full("session:2"));
       expect(optionFor(openedId)).toHaveAttribute("aria-selected", "true");
       const remountedListbox = screen.getByRole("listbox");
-      remountedListbox.focus();
+      expect(remountedListbox).toHaveFocus();
+      expect(remountedListbox).toHaveAttribute("aria-activedescendant", optionFor(openedId).id);
 
       view.update(replacement("session:3", 2));
       fireEvent.keyDown(remountedListbox, { key: "ArrowDown" });

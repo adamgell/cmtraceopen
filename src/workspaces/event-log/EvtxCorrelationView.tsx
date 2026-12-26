@@ -468,9 +468,21 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const openedCount = useEvtxCorrelationStore((s) => s.openedCount);
   const listRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
-  const initialRetryRef = useRef<HTMLButtonElement>(null);
-  const emptyResultRef = useRef<HTMLDivElement>(null);
-  const retryOwner = useRef<typeof data | null>(null);
+  const retryRef = useRef<HTMLButtonElement>(null);
+  const emptyResultNode = useRef<HTMLDivElement>(null);
+  const detachedTarget = useRef<HTMLElement | null>(null);
+  // React clears each ref before the focused element leaves the document.
+  const { bindList, bindRetry, emptyResultRef } = useMemo(() => {
+    const bind = <T extends HTMLElement,>(ref: { current: T | null }) => (node: T | null) => {
+      const previous = ref.current;
+      if (!node && previous && previous.ownerDocument.activeElement === previous && previous.ownerDocument.hasFocus()) {
+        detachedTarget.current = previous;
+      }
+      ref.current = node;
+    };
+    return { bindList: bind(listRef), bindRetry: bind(retryRef), emptyResultRef: bind(emptyResultNode) };
+  }, []);
+  const initialRetryOwner = useRef<typeof data | null>(null);
   const palette = useMemo<Palette>(
     () => ({
       sizes,
@@ -485,16 +497,30 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // One snapshot: all of these were stored together with the model.
   const { model, itemsById, origins, gaps, scan, unplaced, edges, hasItems } = data;
   useLayoutEffect(() => {
-    if (retryOwner.current === null || retryOwner.current === data) return;
-    if (document.activeElement !== viewRef.current || data.stage === "unavailable") {
-      retryOwner.current = null;
+    const previous = detachedTarget.current;
+    detachedTarget.current = null;
+    const view = viewRef.current;
+    if (!view || data.stage === "unavailable") {
+      initialRetryOwner.current = null;
       return;
     }
-    if (model === null && data.error === null) return;
-
-    retryOwner.current = null;
-    const target = model === null ? initialRetryRef.current : listRef.current ?? emptyResultRef.current;
-    target?.focus({ preventScroll: true });
+    const doc = view.ownerDocument;
+    const detached = previous && !previous.isConnected && doc.activeElement === doc.body;
+    if (!detached) {
+      if (initialRetryOwner.current === null || initialRetryOwner.current === data) return;
+      if (doc.activeElement !== view || !doc.hasFocus()) {
+        initialRetryOwner.current = null;
+        return;
+      }
+    }
+    const target = model === null ? retryRef.current : listRef.current ?? emptyResultNode.current;
+    if (target) {
+      initialRetryOwner.current = null;
+      target.focus();
+    } else if (detached && data.stage === "pending") {
+      view.focus({ preventScroll: true });
+      initialRetryOwner.current = doc.activeElement === view ? data : null;
+    }
   }, [data, model]);
   // The rows the list shows: the model's capped rows, and the selected row after them when the cap
   // dropped it (the dock and the rail open a row by id, and it can be one of thousands).
@@ -622,7 +648,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     if (!previous || previous.isConnected) return;
     const doc = previous.ownerDocument;
     if (doc.activeElement !== null && doc.activeElement !== doc.body) return;
-    (listRef.current ?? emptyResultRef.current ?? viewRef.current)?.focus();
+    (listRef.current ?? emptyResultNode.current ?? viewRef.current)?.focus();
   }, [plot]);
   const sequence = useMemo(
     () => (chain !== null && hasItems ? chainSequence(chain, itemsById) : null),
@@ -934,7 +960,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   );
   const retryFrom = (button: HTMLElement) => {
     if (button.ownerDocument.activeElement === button) {
-      retryOwner.current = data;
+      initialRetryOwner.current = data;
       viewRef.current?.focus({ preventScroll: true });
     }
     data.retry();
@@ -947,7 +973,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         viewRef={viewRef}
         style={rootStyle}
         describedBy={initialStatusId}
-        onRegionBlur={() => { retryOwner.current = null; }}
+        onRegionBlur={() => { initialRetryOwner.current = null; }}
       >
         {announcer}
         {data.error !== null ? (
@@ -957,7 +983,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           >
             <div id={initialStatusId} style={{ marginBottom: "8px" }}>{correlationFailureText(data.error, "built")}</div>
             <Button
-              ref={initialRetryRef}
+              ref={bindRetry}
               size="small"
               appearance="secondary"
               onClick={(event) => retryFrom(event.currentTarget)}
@@ -1012,7 +1038,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       removedFocusRef={removedFocusRef}
       viewRef={viewRef}
       style={rootStyle}
-      onRegionBlur={() => { retryOwner.current = null; }}
+      onRegionBlur={() => { initialRetryOwner.current = null; }}
     >
       {announcer}
       <div
@@ -1038,14 +1064,14 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         >
           {chainLabel} · strongest first{groupLabels && `. ${groupLabels}`}
         </div>
-        {model.chains.length === 0 && (
+        {model.chains.length === 0 ? (
           <div ref={emptyResultRef} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
             {noChainsFoundText(speaksForAbsence)}
           </div>
-        )}
+        ) : null}
         {(model.chains.length > 0 || unplacedPresent) && (
           <div
-            ref={listRef}
+            ref={bindList}
             role="listbox"
             aria-busy={data.updating || reading || undefined}
             tabIndex={0}
@@ -1111,7 +1137,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           ))
         ) && (
           <div>
-            <Button size="small" appearance="secondary" onClick={(event) => retryFrom(event.currentTarget)}>
+            <Button ref={bindRetry} size="small" appearance="secondary" onClick={(event) => retryFrom(event.currentTarget)}>
               Retry
             </Button>
           </div>
