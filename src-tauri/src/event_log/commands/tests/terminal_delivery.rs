@@ -94,6 +94,27 @@ fn delayed_projected_reads_cannot_reopen_retired_queries() {
 }
 
 #[test]
+fn duplicate_registration_cannot_reopen_a_retired_query_while_workers_drain() {
+    use super::super::{
+        acquire_query_worker, register_owned_query, release_query_cancel, retire_registered_queries,
+    };
+    use std::sync::atomic::Ordering;
+
+    let mut registry = std::collections::HashMap::new();
+    let owner = Some(("main", "events"));
+    register_owned_query(&mut registry, "group", "main", "events");
+    let worker = acquire_query_worker(&mut registry, "group", owner).unwrap();
+    retire_registered_queries(&mut registry, "main", Some("events"));
+
+    register_owned_query(&mut registry, "group", "main", "events");
+    assert!(acquire_query_worker(&mut registry, "group", owner).is_err());
+    assert!(worker.flag.load(Ordering::Relaxed));
+    assert_eq!(worker.in_flight.load(Ordering::Relaxed), 1);
+    assert!(release_query_cancel(&mut registry, "group"));
+    assert!(registry.is_empty());
+}
+
+#[test]
 fn only_the_owning_window_and_webview_can_cancel_a_comparison() {
     use super::super::{acquire_query_worker, cancel_registered_query, register_owned_query};
     use std::sync::atomic::Ordering;

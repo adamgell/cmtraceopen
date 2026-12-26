@@ -686,13 +686,13 @@ fn register_owned_query(
     window: &str,
     webview: &str,
 ) {
-    let entry = registry.entry(request_id.to_owned()).or_insert_with(|| {
+    registry.entry(request_id.to_owned()).or_insert_with(|| {
         Arc::new(EventLogQueryCancel {
             owner: Some((window.to_owned(), webview.to_owned())),
+            registered: std::sync::atomic::AtomicBool::new(true),
             ..Default::default()
         })
     });
-    entry.registered.store(true, Ordering::Relaxed);
 }
 
 fn release_query_registration(
