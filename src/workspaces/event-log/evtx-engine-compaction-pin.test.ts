@@ -271,25 +271,38 @@ fn compact_identity_field(value: &mut String, fold_ascii: bool) -> bool {
   it("compacts an event origin after origin_of has normalized it, not before", () => {
     expect(squash(itemText(timelineSource, "pub(crate) fn push_event_record("))).toBe(squash(`
     pub(crate) fn push_event_record(&mut self, record: &EvtxRecord) {
-        self.push_analysis_record(record, false);
+        self.push_analysis_record(record, false, false);
     }
     `));
-    expect(squash(itemText(timelineSource, "pub(crate) fn push_analysis_record("))).toContain(squash(`
-    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
-        let mut origin = origin_of(record, 0);
-        if projected && !is_transport_projected(&origin) {
-            if let TimelineOrigin::Event {
-                observation_digest,
-                identity_conflicts,
-                ..
-            } = &mut origin
-            {
-                *observation_digest = None;
-                identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());
-            }
-        }
-        let origin_was_compacted = compact_timeline_origin(&mut origin);
-    `));
+    const push = squash(itemText(timelineSource, "pub(crate) fn push_analysis_record("));
+    const finish = squash(itemText(timelineSource, "fn finish_with_prior_gaps("));
+    function expectInOrder(source: string, ...steps: string[]) {
+      let previous = -1;
+      for (const step of steps) {
+        const at = source.indexOf(squash(step));
+        expect(at, step).toBeGreaterThan(previous);
+        previous = at;
+      }
+    }
+
+    expectInOrder(push,
+      "let mut origin = origin_of(record, 0);",
+      "identity_conflicts.retain(|field| field != TRANSPORT_PROJECTED_EVENT)",
+      "let origin_was_compacted = compact_timeline_origin(&mut origin);",
+      "from_event_with_timestamp(record, origin,",
+    );
+    const clearDigest = "*observation_digest = None;";
+    const markProjected = "identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());";
+    for (const step of [clearDigest, markProjected]) {
+      expect(push).not.toContain(squash(step));
+      expectInOrder(finish,
+        "self.events.sort_by(",
+        "left.digest().cmp(&right.digest())",
+        "if !event.transport_projected { continue; }",
+        step,
+        "event_occurrences(",
+      );
+    }
   });
 });
 
@@ -389,14 +402,18 @@ fn compact_display_text(value: &mut String, stats: &mut DiagnosisDisplayProjecti
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_analysis_record(&record, true);
+                        .push_analysis_record(&record, true, message_omitted);
                     continue;
                 }
             }
             self.builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_analysis_record(&record, original_serialized_bytes.is_some());
+                .push_analysis_record(
+                    &record,
+                    original_serialized_bytes.is_some(),
+                    message_omitted,
+                );
     `));
   });
 });

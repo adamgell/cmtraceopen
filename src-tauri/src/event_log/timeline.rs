@@ -10,11 +10,10 @@ use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_copy_priority,
     event_origin_base_id, event_record_fields, event_record_reuse_gap, from_log_entry,
-    has_reused_event_record_numbers, is_transport_projected, merge, origin_sort_cmp,
+    has_reused_event_record_numbers, is_transport_projected, merge_projected, origin_sort_cmp,
     retained_omissions, timeline_rows, TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem,
     TimelineOmission, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
-    UnplacedReason, MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID,
-    TRANSPORT_PROJECTED_EVENT,
+    MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -23,7 +22,7 @@ use super::event_node::extract_event_identity;
 use super::models::{EvtxLevel, EvtxOriginKind, EvtxRecord};
 
 const TIMELINE_CORRELATION_PROJECTION_SOURCE: &str = "timeline-correlation-projection";
-pub(crate) const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
+pub(crate) use cmtraceopen_parser::unified_timeline::MAX_TIMELINE_MESSAGE_BYTES;
 const MAX_TIMELINE_MESSAGE_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SERIALIZED_TIMELINE_ITEM_BYTES: usize = 128 * 1024;
 const MAX_TIMELINE_IDENTITY_TEXT_BYTES: usize = 256;
@@ -207,7 +206,7 @@ fn compact_timeline_item(item: &mut TimelineItem) -> bool {
 }
 
 fn compact_unplaced_item(item: &mut UnplacedItem) -> bool {
-    compact_timeline_origin(&mut item.origin)
+    compact_timeline_origin(&mut item.origin) || item.message_compacted
 }
 fn missing_record_digest(record: &EvtxRecord) -> String {
     let mut first = 2_166_136_261_u32;
@@ -530,11 +529,10 @@ fn from_event_with_timestamp(
     timestamp_ms: Option<i64>,
 ) -> Result<TimelineItem, Box<UnplacedItem>> {
     let Some(timestamp_ms) = timestamp_ms else {
-        return Err(Box::new(UnplacedItem {
+        return Err(Box::new(UnplacedItem::missing_timestamp(
             origin,
-            reason: UnplacedReason::MissingTimestamp,
-            omission: None,
-        }));
+            &record.message,
+        )));
     };
 
     Ok(TimelineItem {
@@ -932,16 +930,23 @@ enum PendingEventItem {
 struct PendingEvent {
     sort_timestamp: Option<i64>,
     sort_severity: TimelineSeverity,
+    transport_projected: bool,
     item: PendingEventItem,
 }
 
 impl PendingEvent {
+    #[cfg(test)]
     fn message(&self) -> &str {
         match &self.item {
             PendingEventItem::Placed(item) => &item.message,
-            // Unplaced events do not render a message. For missing-record identities, the stable
-            // base already includes the message digest.
-            PendingEventItem::Unplaced(_) => "",
+            PendingEventItem::Unplaced(item) => &item.message,
+        }
+    }
+
+    fn message_projected(&self) -> bool {
+        match &self.item {
+            PendingEventItem::Placed(item) => item.message_projected,
+            PendingEventItem::Unplaced(item) => item.message_projected,
         }
     }
 
@@ -1010,38 +1015,79 @@ impl Default for TimelineBuilder {
 }
 
 impl TimelineBuilder {
-    fn retain_or_project_message(&mut self, item: &mut TimelineItem, original_message: &str) {
-        if self
+    fn message_placeholder(
+        &mut self,
+        preview_bytes: usize,
+        original_bytes: usize,
+        digest_text: &str,
+    ) -> Option<String> {
+        let retained = self
             .retained_message_preview_bytes
-            .saturating_add(item.message.len())
-            <= self.message_preview_byte_limit
-        {
-            self.retained_message_preview_bytes = self
-                .retained_message_preview_bytes
-                .saturating_add(item.message.len());
-            return;
+            .saturating_add(preview_bytes);
+        if retained <= self.message_preview_byte_limit {
+            self.retained_message_preview_bytes = retained;
+            return None;
         }
         let projected = format!(
             "Message available in event grid/log view [{} bytes; digest={}]",
-            original_message.len(),
-            compact_text_digest(original_message),
+            original_bytes,
+            compact_text_digest(digest_text),
         );
         self.projected_message_count += 1;
         self.projected_message_original_bytes = self
             .projected_message_original_bytes
-            .saturating_add(original_message.len());
+            .saturating_add(original_bytes);
         self.projected_message_bytes = self.projected_message_bytes.saturating_add(projected.len());
-        item.message = projected;
-        item.message_projected = true;
+        Some(projected)
+    }
+
+    fn retain_or_project_message(
+        &mut self,
+        item: &mut TimelineItem,
+        original_message: &str,
+        message_omitted: bool,
+    ) {
+        if message_omitted {
+            item.message_projected = true;
+            return;
+        }
+        if let Some(placeholder) =
+            self.message_placeholder(item.message.len(), original_message.len(), original_message)
+        {
+            item.message = placeholder;
+            item.message_projected = true;
+        }
+    }
+
+    fn retain_unplaced_message(
+        &mut self,
+        item: &mut UnplacedItem,
+        original_bytes: usize,
+        message_omitted: bool,
+    ) {
+        if message_omitted {
+            item.message_projected = true;
+            return;
+        }
+        if let Some(placeholder) =
+            self.message_placeholder(item.message.len(), original_bytes, &item.message)
+        {
+            item.message = placeholder;
+            item.message_projected = true;
+        }
     }
 
     pub(crate) fn push_log_entry(&mut self, entry: &LogEntry) {
+        self.push_analysis_log_entry(entry, false);
+    }
+
+    pub(crate) fn push_analysis_log_entry(&mut self, entry: &LogEntry, message_omitted: bool) {
         match from_log_entry(entry) {
             Ok(mut item) => {
                 if compact_timeline_item(&mut item) {
                     self.bounded_projection_item_count += 1;
                 }
-                self.retain_or_project_message(&mut item, &entry.message);
+                self.retain_or_project_message(&mut item, &entry.message, message_omitted);
                 self.placed_log_count += 1;
                 self.log_placed.push(item);
             }
@@ -1050,28 +1096,34 @@ impl TimelineBuilder {
                     self.bounded_projection_item_count += 1;
                 }
                 self.unplaced_count += 1;
+                self.retain_unplaced_message(&mut item, entry.message.len(), message_omitted);
                 self.log_unplaced.push(*item);
             }
         }
     }
 
     pub(crate) fn push_event_record(&mut self, record: &EvtxRecord) {
-        self.push_analysis_record(record, false);
+        self.push_analysis_record(record, false, false);
     }
 
-    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
+    pub(crate) fn push_analysis_record(
+        &mut self,
+        record: &EvtxRecord,
+        projected: bool,
+        message_omitted: bool,
+    ) {
         let mut origin = origin_of(record, 0);
-        if projected && !is_transport_projected(&origin) {
-            if let TimelineOrigin::Event {
-                observation_digest,
-                identity_conflicts,
-                ..
-            } = &mut origin
-            {
-                *observation_digest = None;
-                identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());
+        let projected = projected || is_transport_projected(&origin);
+        let transport_projected = match &mut origin {
+            TimelineOrigin::Event {
+                identity_conflicts, ..
+            } if projected => {
+                // Only source conflicts consume the four-field budget.
+                identity_conflicts.retain(|field| field != TRANSPORT_PROJECTED_EVENT);
+                true
             }
-        }
+            _ => false,
+        };
         let origin_was_compacted = compact_timeline_origin(&mut origin);
         let parsed_timestamp = parsed_timestamp_epoch(record);
         let sort_severity = severity_of(record.level);
@@ -1082,7 +1134,7 @@ impl TimelineBuilder {
                 if origin_was_compacted || message_was_compacted || item_was_compacted {
                     self.bounded_projection_item_count += 1;
                 }
-                self.retain_or_project_message(&mut item, &record.message);
+                self.retain_or_project_message(&mut item, &record.message, message_omitted);
                 match record.origin_kind {
                     EvtxOriginKind::Event => self.placed_event_count += 1,
                     EvtxOriginKind::Log => self.placed_log_count += 1,
@@ -1095,12 +1147,14 @@ impl TimelineBuilder {
                     self.bounded_projection_item_count += 1;
                 }
                 self.unplaced_count += 1;
+                self.retain_unplaced_message(&mut item, record.message.len(), message_omitted);
                 PendingEventItem::Unplaced(*item)
             }
         };
         self.events.push(PendingEvent {
             sort_timestamp: parsed_timestamp,
             sort_severity,
+            transport_projected,
             item,
         });
     }
@@ -1122,18 +1176,31 @@ impl TimelineBuilder {
         prior: &[TimelineCoverageGap],
         prior_edges: &[TimelineCorrelationEdge],
     ) -> UnifiedTimeline {
-        self.events.sort_by(|left, right| {
-            left.message()
-                .cmp(right.message())
-                .then_with(|| left.sort_severity.cmp(&right.sort_severity))
-                // Equal previews can describe different native observations.
-                .then_with(|| left.digest().cmp(&right.digest()))
-        });
+        // Preview budget pressure must not change navigation suffixes.
         self.events.sort_by(|left, right| {
             left.sort_timestamp
                 .cmp(&right.sort_timestamp)
                 .then_with(|| origin_sort_cmp(left.origin(), right.origin()))
+                .then_with(|| left.sort_severity.cmp(&right.sort_severity))
+                .then_with(|| left.digest().cmp(&right.digest()))
+                .then_with(|| left.transport_projected.cmp(&right.transport_projected))
+                .then_with(|| left.message_projected().cmp(&right.message_projected()))
         });
+        // A transport projection can order rows but cannot prove observation identity.
+        for event in &mut self.events {
+            if !event.transport_projected {
+                continue;
+            }
+            if let TimelineOrigin::Event {
+                observation_digest,
+                identity_conflicts,
+                ..
+            } = event.origin_mut()
+            {
+                *observation_digest = None;
+                identity_conflicts.insert(0, TRANSPORT_PROJECTED_EVENT.to_owned());
+            }
+        }
         let mut placed = self.log_placed;
         let mut unplaced = self.log_unplaced;
         let rows = placed
@@ -1216,7 +1283,7 @@ impl TimelineBuilder {
             }
         }
 
-        let mut timeline = merge(placed, unplaced);
+        let mut timeline = merge_projected(placed, unplaced);
         refresh_correlations_with_limit(
             &mut timeline,
             MAX_TIMELINE_CORRELATION_ORIGINS,
@@ -1266,7 +1333,9 @@ impl TimelineBuilder {
     #[cfg(test)]
     fn retained_sort_metadata_bytes(&self) -> usize {
         self.events.len()
-            * (std::mem::size_of::<Option<i64>>() + std::mem::size_of::<TimelineSeverity>())
+            * (std::mem::size_of::<Option<i64>>()
+                + std::mem::size_of::<TimelineSeverity>()
+                + std::mem::size_of::<bool>())
     }
 
     #[cfg(test)]
@@ -1295,6 +1364,13 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
         .iter()
         .filter(|item| !item.message_projected)
         .map(|item| item.message.len())
+        .chain(
+            timeline
+                .unplaced
+                .iter()
+                .filter(|item| !item.message_projected)
+                .map(|item| item.message.len()),
+        )
         .sum();
     let mut builder = TimelineBuilder {
         retained_message_preview_bytes: retained.min(MAX_TIMELINE_MESSAGE_PREVIEW_BYTES),
@@ -1350,6 +1426,7 @@ mod tests {
     mod timeline_projection;
 
     use super::*;
+    use cmtraceopen_parser::unified_timeline::UnplacedReason;
     fn record(
         timestamp_epoch: impl Into<Option<i64>>,
         message: &str,
