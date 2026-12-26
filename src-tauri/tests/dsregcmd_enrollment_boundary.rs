@@ -26,6 +26,12 @@ fn enrollments_export_joined_headers_without_closing_bracket_are_inconclusive() 
     let damaged = intact.replacen("Context]\r\n[", "Context[", 1);
     assert_eq!(read(&damaged), None);
 
+    let bare = "AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB";
+    let joined = format!(
+        "Windows Registry Editor Version 5.00\r\n\r\n[{root}]\r\n\r\n[{root}\\{bare}[HKEY_LOCAL_MACHINE\\Settings]\r\n"
+    );
+    assert_eq!(read(&joined), None);
+
     let metadata = format!("{intact}[{root}\\Context[HKEY_LOCAL_MACHINE\\Settings]\r\n");
     let evidence = read(&metadata).expect("literal bracket in metadata");
     assert_eq!(evidence.enrollment_count, 1);

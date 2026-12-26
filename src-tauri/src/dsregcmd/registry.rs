@@ -354,7 +354,13 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             let segment = child.split('\\').next().unwrap_or_default();
             // Ignore stray brackets only to detect damage. A repaired name must
             // never be counted as an enrollment or matched to a task.
-            if segment.contains(['{', '}'])
+            if segment.split_once('[').is_some_and(|(prefix, hive)| {
+                unbraced_guid(prefix).is_some()
+                    && hive
+                        .trim_start()
+                        .get(..5)
+                        .is_some_and(|token| token.eq_ignore_ascii_case("HKEY_"))
+            }) || segment.contains(['{', '}'])
                 || (segment.len() == 32 && segment.bytes().all(|b| b.is_ascii_hexdigit()))
                 || (segment.contains(['[', ']']) && {
                     let stripped = segment.replace(['[', ']'], "");
