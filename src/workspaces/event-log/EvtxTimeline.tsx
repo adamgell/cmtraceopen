@@ -29,16 +29,17 @@ import { evtxRowMinWidth, EvtxTimelineHeader, EvtxTimelineRow } from "./EvtxTime
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { sortForGrid } from "./evtx-row-order";
 
-function evtxRowKeys(rows: readonly EvtxRow[]): string[] {
+function evtxRecordKeys(records: readonly EvtxRecord[]): Map<number, string> {
+  const keys = new Map<number, string>();
   const occurrencesByFingerprint = new Map<string, number>();
-  return rows.map((row) => {
-    if (row.kind === "group") return `group:${row.key}`;
-    const key = `event:${evtxMarkerKey(row.record)}`;
+  for (const record of records) {
+    const key = `event:${evtxMarkerKey(record)}`;
     // Identical copies share a bookmark but each needs its own keyboard stop.
     const occurrence = occurrencesByFingerprint.get(key) ?? 0;
     occurrencesByFingerprint.set(key, occurrence + 1);
-    return `${key}:occurrence:${occurrence}`;
-  });
+    keys.set(record.id, `${key}:occurrence:${occurrence}`);
+  }
+  return keys;
 }
 export function EvtxTimeline({
   nowEpoch,
@@ -150,7 +151,12 @@ export function EvtxTimeline({
     () => buildGroupedRows(sortedRecords, groupBy, collapsedGroups, timeZoneMode),
     [sortedRecords, groupBy, collapsedGroups, timeZoneMode]
   );
-  const uiRowKeys = useMemo(() => evtxRowKeys(rows), [rows]);
+  // Collapsing a group hides rows but keeps its records. A time brush removes them from the grid.
+  const recordKeys = useMemo(() => evtxRecordKeys(filteredRecords), [filteredRecords]);
+  const uiRowKeys = useMemo(
+    () => rows.map((row) => row.kind === "group" ? `group:${row.key}` : recordKeys.get(row.record.id)!),
+    [rows, recordKeys]
+  );
   const uiRowIndexByKey = useMemo(
     () => new Map(uiRowKeys.map((key, index) => [key, index])),
     [uiRowKeys]
@@ -169,27 +175,22 @@ export function EvtxTimeline({
     },
     [uiRowKeys]
   );
+  const selectedRowKey = selectedRecordId === null ? undefined : recordKeys.get(selectedRecordId);
+  const selectedRowIndex = selectedRowKey === undefined ? undefined : uiRowIndexByKey.get(selectedRowKey);
+  const hasActiveRow = activeRowKey !== null && uiRowIndexByKey.has(activeRowKey);
+  const firstRowKey = uiRowKeys[0] ?? null;
+  const lastSelectionRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (rows.length === 0) {
-      if (activeRowKey !== null) setActiveRowKey(null);
+    const changed = lastSelectionRef.current !== selectedRowKey;
+    if (selectedRowKey !== undefined && selectedRowIndex !== undefined) {
+      lastSelectionRef.current = selectedRowKey;
+      if (!hasActiveRow || changed) setActiveRowKey(selectedRowKey);
       return;
     }
-    if (activeRowKey === null || !uiRowIndexByKey.has(activeRowKey)) {
-      setActiveRowKey(uiRowKeys[0]);
-    }
-  }, [activeRowKey, rows.length, uiRowIndexByKey, uiRowKeys]);
-  const rowIndexByRecordId = useMemo(() => {
-    const indexes = new Map<number, number>();
-    rows.forEach((row, index) => {
-      if (row.kind === "record") indexes.set(row.record.id, index);
-    });
-    return indexes;
-  }, [rows]);
-  useEffect(() => {
-    if (selectedRecordId === null) return;
-    const selectedRowIndex = rowIndexByRecordId.get(selectedRecordId);
-    if (selectedRowIndex !== undefined) setActiveRowIndex(selectedRowIndex);
-  }, [rowIndexByRecordId, selectedRecordId, setActiveRowIndex]);
+    // Keep the header active only if the same selected child is still in the grid.
+    if (changed) lastSelectionRef.current = undefined;
+    if (!hasActiveRow) setActiveRowKey(firstRowKey);
+  }, [firstRowKey, hasActiveRow, selectedRowIndex, selectedRowKey]);
   const sourceLabels = useMemo(
     () => [...new Set(records.map((record) => record.sourceLabel).filter(Boolean))],
     [records]
@@ -226,14 +227,14 @@ export function EvtxTimeline({
   });
   const measureRow = useCallback(
     (node: HTMLElement | null) => {
-      if (node) {
-        rowElementsRef.current.add(node);
-      } else {
-        for (const element of rowElementsRef.current) {
-          if (!element.isConnected) rowElementsRef.current.delete(element);
-        }
-      }
+      if (!node) return;
+      const elements = rowElementsRef.current;
+      elements.add(node);
       virtualizer.measureElement(node);
+      return () => {
+        elements.delete(node);
+        virtualizer.measureElement(null);
+      };
     },
     [virtualizer.measureElement]
   );
@@ -281,21 +282,24 @@ export function EvtxTimeline({
   // scroll the grid when only the numbering changed.
   const lastScrolledRowKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    const selectedRowIndex =
-      selectedRecordId === null ? undefined : rowIndexByRecordId.get(selectedRecordId);
-    if (selectedRowIndex === undefined) {
+    if (selectedRowIndex === undefined || selectedRowKey === undefined) {
       lastScrolledRowKeyRef.current = null;
       return;
     }
     // Table stays mounted in other views. Defer the scroll until its viewport is visible.
     if (!isTableActive) return;
-    const key = uiRowKeys[selectedRowIndex];
-    if (lastScrolledRowKeyRef.current === key) return;
-    lastScrolledRowKeyRef.current = key;
+    if (lastScrolledRowKeyRef.current === selectedRowKey) return;
+    lastScrolledRowKeyRef.current = selectedRowKey;
     virtualizer.scrollToIndex(selectedRowIndex, { align: "auto" });
-  }, [isTableActive, rowIndexByRecordId, selectedRecordId, uiRowKeys, virtualizer]);
+  }, [isTableActive, selectedRowIndex, selectedRowKey, virtualizer]);
 
   const virtualRows = virtualizer.getVirtualItems();
+  // Focusing an overscan row on Tab would scroll it into view.
+  const { range } = virtualizer;
+  const tabStopIndex =
+    range && (activeRowIndex < range.startIndex || activeRowIndex > range.endIndex)
+      ? range.startIndex
+      : activeRowIndex;
 
   const fontSize = metrics.fontSize;
   const smallFontSize = Math.max(9, fontSize - 3);
@@ -331,7 +335,6 @@ export function EvtxTimeline({
           : null;
       const focusedIndex = focusedElement ? Number(focusedElement.dataset.index) : NaN;
       const targetIndex =
-        groupBy.length > 0 &&
         Number.isInteger(focusedIndex) &&
         focusedIndex >= 0 &&
         focusedIndex < rows.length
@@ -446,7 +449,7 @@ export function EvtxTimeline({
                   aria-level={row.depth + 1}
                   // Focusable and activated by keyboard. It was reachable only by pointer, so a
                   // keyboard user could not expand or collapse a group at all.
-                  tabIndex={activeRowIndex === virtualRow.index ? 0 : -1}
+                  tabIndex={tabStopIndex === virtualRow.index ? 0 : -1}
                   aria-expanded={!row.collapsed}
                   onFocus={() => setActiveRowIndex(virtualRow.index)}
                   onClick={() => {
@@ -528,7 +531,7 @@ export function EvtxTimeline({
                 quickFilterMatch={quickFilterMatch}
                 grouped={groupBy.length > 0}
                 depth={row.depth}
-                tabIndex={activeRowIndex === virtualRow.index ? 0 : -1}
+                tabIndex={tabStopIndex === virtualRow.index ? 0 : -1}
                 onFocus={() => setActiveRowIndex(virtualRow.index)}
                 onTag={handleTag}
                 onBookmark={handleBookmark}
