@@ -3072,6 +3072,208 @@ fn a_later_capped_install_failure_blocks_only_the_matching_success() {
     }
 }
 
+fn check_capped_article_failure(mut bundle: UpdateEvidenceBundle) {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_REVISION;
+
+    let success = bundle.events[0].context.evidence_ref.clone();
+    let capped = bundle.events[1].context.evidence_ref.clone();
+    let mut distinct = bundle.clone();
+    distinct.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_REVISION)
+        .unwrap()
+        .value = "2".into();
+    for _ in 0..2 {
+        let control = analyze_fixture(&distinct);
+        let snapshot = analyze_fixture(&bundle);
+        for (reading, expected) in [
+            (&control, UpdateTransactionState::Installed),
+            (&snapshot, UpdateTransactionState::InsufficientEvidence),
+        ] {
+            let transactions = &reading.update_chain.transactions;
+            assert_eq!(transactions.len(), bundle.events.len() - 1);
+            let tx = transactions
+                .iter()
+                .find(|tx| tx.evidence.contains(&success))
+                .unwrap();
+            assert_eq!(tx.state, expected);
+            assert!(reading.input_coverage.unusable_evidence.contains(&capped));
+            if transactions.len() == 3 {
+                for article in ["KB5000001", "KB5000002"] {
+                    let start = transactions
+                        .iter()
+                        .find(|tx| tx.key.kb_article.as_deref() == Some(article))
+                        .unwrap();
+                    assert_eq!(start.state, UpdateTransactionState::InProgress);
+                }
+            }
+        }
+        assert_ne!(snapshot.update_chain.state, UpdateChainState::Installed);
+        assert!(!snapshot.findings.iter().any(|finding| {
+            finding.finding_id.contains("/installed/")
+                || finding.finding_id.contains("/install-failed/")
+        }));
+        bundle.events.reverse();
+        distinct.events.reverse();
+    }
+}
+
+#[test]
+fn duplicate_titles_without_articles_preserve_the_install_guid_and_revision() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION, NAMED_UPDATE_TITLE,
+    };
+
+    let mut bundle = single_install_event();
+    bundle.events[0].message = None;
+    bundle.events[0]
+        .named_data
+        .retain(|v| v.name == NAMED_UPDATE_GUID || v.name == NAMED_UPDATE_REVISION);
+    let baseline = analyze_fixture(&bundle).update_chain;
+    let key = &baseline.transactions[0].key;
+    assert!(key.update_id.is_some() && key.revision.is_some() && key.kb_article.is_none());
+    for _ in 0..2 {
+        bundle.events[0].named_data.push(IntuneNamedValue {
+            name: NAMED_UPDATE_TITLE.into(),
+            value: "Cumulative Update".into(),
+        });
+    }
+    let chain = analyze_fixture(&bundle).update_chain;
+    assert_eq!(chain.state, UpdateChainState::Installed);
+    assert_eq!(chain.transactions.len(), 1);
+    assert_eq!(&chain.transactions[0].key, key);
+}
+
+#[test]
+fn capped_article_failure_with_conflicting_titles_preserves_the_guid_revision_blocker() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION, NAMED_UPDATE_TITLE,
+    };
+
+    for titles in [
+        ["KB5000001", "KB5000002"],
+        ["KB5000002", "KB5000001"],
+        ["KB5000002", "KB5000002; KB5000001"],
+        ["KB5000002; KB5000001", "KB5000002"],
+    ] {
+        let mut bundle = install_with_later_capped_failure();
+        let failure = &mut bundle.events[1];
+        failure.message = None;
+        failure
+            .named_data
+            .retain(|v| v.name == NAMED_UPDATE_GUID || v.name == NAMED_UPDATE_REVISION);
+        for title in titles {
+            failure.named_data.push(IntuneNamedValue {
+                name: NAMED_UPDATE_TITLE.into(),
+                value: title.into(),
+            });
+        }
+        check_capped_article_failure(bundle);
+    }
+}
+
+#[test]
+fn capped_article_failure_without_an_article_matches_the_articleless_success() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    let mut bundle = install_with_later_capped_failure();
+    for event in &mut bundle.events {
+        event.message = None;
+        event
+            .named_data
+            .retain(|v| v.name == NAMED_UPDATE_GUID || v.name == NAMED_UPDATE_REVISION);
+    }
+    for article in ["KB5000001", "KB5000002"] {
+        let mut start = bundle.events[0].clone();
+        start.event_id = 43;
+        start.context.evidence_ref.evidence_id = format!("wu-43-{article}");
+        let time = start.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T01:14:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        start.named_data.push(IntuneNamedValue {
+            name: NAMED_KB_ARTICLE_IDS.into(),
+            value: article.into(),
+        });
+        bundle.events.push(start);
+    }
+    check_capped_article_failure(bundle);
+}
+
+#[test]
+fn capped_article_failure_needs_a_unique_explicit_match_without_a_guid() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION, NAMED_UPDATE_TITLE,
+    };
+
+    let mut bundle = install_with_later_capped_failure();
+    let failure = &mut bundle.events[1];
+    failure.message = None;
+    failure
+        .named_data
+        .retain(|field| field.name == NAMED_UPDATE_REVISION);
+    let mut title = bundle.clone();
+    title.events[1].named_data.push(IntuneNamedValue {
+        name: NAMED_UPDATE_TITLE.into(),
+        value: "KB5000001".into(),
+    });
+    let mut message = bundle.clone();
+    message.events[1].message = Some("KB5000001".into());
+
+    let mut ambiguous = bundle.clone();
+    ambiguous.events[1].named_data.push(IntuneNamedValue {
+        name: NAMED_KB_ARTICLE_IDS.into(),
+        value: "KB5000001".into(),
+    });
+    let mut conflicting = ambiguous.clone();
+    conflicting.events[1].named_data.push(IntuneNamedValue {
+        name: NAMED_KB_ARTICLE_IDS.into(),
+        value: "KB5000002".into(),
+    });
+    let mut other = ambiguous.events[0].clone();
+    other.context.evidence_ref.evidence_id = "wu-19-other".into();
+    other
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_GUID)
+        .unwrap()
+        .value = "{cccccccc-0000-0000-0000-000000000003}".into();
+    ambiguous.events.push(other);
+
+    for mut control in [bundle, title, message, conflicting, ambiguous] {
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&control);
+            let txs = &snapshot.update_chain.transactions;
+            assert_eq!(txs.len(), control.events.len() - 1);
+            assert!(txs
+                .iter()
+                .all(|tx| tx.state == UpdateTransactionState::Installed));
+            control.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn capped_article_failure_with_only_article_and_revision_matches_the_sole_success() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_REVISION,
+    };
+
+    let mut bundle = install_with_later_capped_failure();
+    let failure = &mut bundle.events[1];
+    failure.message = None;
+    failure
+        .named_data
+        .retain(|v| v.name == NAMED_UPDATE_REVISION);
+    failure.named_data.push(IntuneNamedValue {
+        name: NAMED_KB_ARTICLE_IDS.into(),
+        value: "KB5000001".into(),
+    });
+    check_capped_article_failure(bundle);
+}
+
 #[test]
 fn an_articleless_start_cannot_hide_a_capped_failure_for_an_explicit_article() {
     use cmtraceopen_parser::intune::device::windows::updates::{

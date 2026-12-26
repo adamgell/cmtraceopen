@@ -437,7 +437,19 @@ fn agreed_field(
 
 /// A conflicting article cannot establish a transaction. An independent
 /// GUID and revision may still contradict a success for that exact update.
-pub(super) fn failure_identity(named_data: &[IntuneNamedValue]) -> Option<UpdateKey> {
+pub(super) fn failure_identity(failure: &UpdateObservation) -> Option<UpdateKey> {
+    let named_data = &failure.named_data;
+    if failure.key.is_identified() {
+        if failure.key.update_id.is_some() {
+            return Some(failure.key.clone());
+        }
+        // Without a GUID, only an explicit article and revision can block a success.
+        if failure.key.revision.is_none() || named(named_data, NAMED_UPDATE_GUID).is_some() {
+            return None;
+        }
+        agreed_field(named_data, NAMED_KB_ARTICLE_IDS, first_kb).ok()??;
+        return Some(failure.key.clone());
+    }
     let (Ok(Some(update_id)), Ok(Some(revision))) = (
         agreed_field(named_data, NAMED_UPDATE_GUID, normalize_guid),
         agreed_field(named_data, NAMED_UPDATE_REVISION, normalize_revision),
@@ -477,15 +489,25 @@ pub fn update_key_from(named_data: &[IntuneNamedValue], text: Option<&str>) -> U
             }
         }
     }
+    let kb_article = match kb_article {
+        Some(article) => Some(article),
+        None => {
+            let mut articles = named_data
+                .iter()
+                .filter(|field| field.name.eq_ignore_ascii_case(NAMED_UPDATE_TITLE))
+                .flat_map(|field| kb_re().captures_iter(&field.value));
+            let article = articles.next().map(|caps| format!("KB{}", &caps[1]));
+            if let Some(first) = &article {
+                if articles.any(|caps| caps[1] != first[2..]) {
+                    return UpdateKey::default();
+                }
+            }
+            article.or_else(|| text.and_then(first_kb))
+        }
+    };
     UpdateKey {
         update_id,
-        kb_article: kb_article
-            .or_else(|| {
-                named(named_data, NAMED_UPDATE_TITLE)
-                    .as_deref()
-                    .and_then(first_kb)
-            })
-            .or_else(|| text.and_then(first_kb)),
+        kb_article,
         revision,
     }
 }

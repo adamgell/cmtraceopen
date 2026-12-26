@@ -38,11 +38,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     let mut client_record_gap = false;
     let mut excluded_install_failures = Vec::new();
     let mut record_blocker = |failure: &UpdateObservation| {
-        let key = if failure.key.is_identified() {
-            failure.key.clone()
-        } else if let Some(key) = super::sources::failure_identity(&failure.named_data) {
-            key
-        } else {
+        let Some(key) = super::sources::failure_identity(failure) else {
             return;
         };
         excluded_install_failures.push((
@@ -754,12 +750,15 @@ fn build_update_chain(
     let mut blockers: BTreeMap<UpdateKey, Vec<_>> = BTreeMap::new();
     for (failure, blocker) in excluded_install_failures {
         if failure.update_id.is_none() {
+            if let Some(key) = target(&failure).filter(|key| key.revision == failure.revision) {
+                blockers.entry(key).or_default().push(blocker);
+            }
             continue;
         }
         // A revisionless reading cannot obscure an explicit revision match.
         let exact = failure.revision.as_ref().and_then(|revision| {
-            if let Some(full) = clients.get(&failure).filter(|key| key.kb_article.is_some()) {
-                return Some(full.clone());
+            if let Some(identity) = clients.get(&failure) {
+                return Some(identity.clone());
             }
             let mut candidates = clients.iter().filter(|key| {
                 key.update_id.is_some()
