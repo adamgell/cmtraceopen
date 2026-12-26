@@ -666,6 +666,7 @@ describe("no string claims an entry is unplaced without proof", () => {
     "evidenceForEdge",
     "isPartialChain",
     "isProvenUnplaced",
+    "isLinkingStrength",
     "laneKeyOf",
     "levelOfSeverity",
     "listedRows",

@@ -75,6 +75,7 @@ import {
   isPartialChain,
   keyHeader,
   listedRows,
+  isLinkingStrength,
   memberLinkSummary,
   reconcileSelection,
   spanText,
@@ -501,7 +502,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       chainIds: listed.rows.map((row) => row.id),
       showPane,
       unplacedPresent,
-      chainShown: chain !== null,
+      chainShown: chain !== null && isLinkingStrength(chain.strength),
     }),
     [listed, showPane, unplacedPresent, chain],
   );
@@ -628,6 +629,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       ? "Coverage gaps mean some entries may not have been correlated."
       : null
   );
+  const { exact = 0, candidate = 0, ambiguous = 0, coverageBlocked = 0 } = model?.counts ?? {};
+  const chainCount = exact + candidate;
+  const chainLabel = `${chainCount.toLocaleString()} ${chainCount === 1 ? "chain" : "chains"}`;
+  const groupLabels = [
+    ambiguous > 0 ? `${ambiguous.toLocaleString()} ambiguous ${ambiguous === 1 ? "group" : "groups"}` : null,
+    coverageBlocked > 0 ? `${coverageBlocked.toLocaleString()} coverage blocked ${coverageBlocked === 1 ? "group" : "groups"}` : null,
+  ].filter(Boolean).join(". ");
   const announcement = useMemo(() => {
     if (model === null) {
       // Without a model the one polite status says where things stand; a failure is an alert.
@@ -635,7 +643,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       return data.stage === "unavailable" ? NO_ANALYSIS_TEXT : READING_EDGES_TEXT;
     }
     return [
-      `${model.totalCount.toLocaleString()} ${model.totalCount === 1 ? "chain" : "chains"}`,
+      chainLabel,
+      groupLabels || null,
       model.edgeInputComplete ? null : "Correlation edges are partial",
       lossSentence,
       data.updating ? "Updating" : null,
@@ -643,7 +652,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     ]
       .filter((part): part is string => part !== null)
       .join(". ");
-  }, [model, lossSentence, data.updating, data.error, data.stage, gapNotice]);
+  }, [model, chainLabel, groupLabels, lossSentence, data.updating, data.error, data.stage, gapNotice]);
   const spoken = useThrottledValue(announcement, CORRELATION_ANNOUNCE_MS);
   // The publications of the throttle, counted here because the throttle does not report them (it is
   // shared and stays as it is): the region's text changes exactly when it publishes.
@@ -950,7 +959,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             color: palette.listSecondary,
           }}
         >
-          Chains {"·"} strongest first
+          {chainLabel} · strongest first{groupLabels && `. ${groupLabels}`}
         </div>
         {model.chains.length === 0 && (
           <div ref={emptyResultRef} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>

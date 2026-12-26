@@ -874,7 +874,7 @@ function TopEventIdsCard({
  *   headline is "unknown", never 0;
  * - when edges were not all loaded the counts are of the loaded ones and the shortfall is stated
  *   in the Correlation view's own words;
- * - a coverage blocked row is a coverage state and is counted apart, never as a correlation;
+ * - only exact and candidate rows are chains. Ambiguous and coverage blocked rows are counted separately;
  * - a session known to hold no edge at all has nothing to summarise, so there is no card.
  */
 function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boolean }) {
@@ -896,7 +896,7 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
     return null;
   }
   const rows = counts?.model.counts;
-  const correlations = rows === undefined ? 0 : rows.exact + rows.candidate + rows.ambiguous;
+  const correlations = rows === undefined ? 0 : rows.exact + rows.candidate;
   const shortfall =
     counts === null
       ? null
@@ -917,8 +917,12 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
       </div>
       {known && rows !== undefined && correlations > 0 && (
         <div style={lineStyle}>
-          <Count value={rows.exact} /> exact {"\u00b7"} <Count value={rows.candidate} /> candidate{" "}
-          {"\u00b7"} <Count value={rows.ambiguous} /> ambiguous
+          <Count value={rows.exact} /> exact {"\u00b7"} <Count value={rows.candidate} /> candidate
+        </div>
+      )}
+      {known && rows !== undefined && rows.ambiguous > 0 && (
+        <div style={mutedStyle}>
+          <Count value={rows.ambiguous} /> ambiguous
         </div>
       )}
       {known && rows !== undefined && rows.coverageBlocked > 0 && (
