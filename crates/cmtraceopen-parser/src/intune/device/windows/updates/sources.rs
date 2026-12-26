@@ -152,6 +152,45 @@ pub fn source_for_service_id(raw: &str) -> Option<UpdateSource> {
         .or_else(|| Some(UpdateSource::Unknown(raw.to_owned())))
 }
 
+/// An error denotes disagreement between two valid service GUIDs.
+pub(super) fn client_service_source(
+    event: &NormalizedWindowsEvent,
+) -> Result<Option<UpdateSource>, ()> {
+    if !matches!(
+        (event.event_version, event.event_id),
+        (None | Some(1), 19 | 20 | 25 | 26)
+    ) {
+        return Ok(None);
+    }
+
+    let mut found: Option<(&str, &str)> = None;
+    let mut malformed = false;
+    for raw in event
+        .named_data
+        .iter()
+        .filter(|value| value.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID))
+        .map(|value| value.value.trim())
+    {
+        let Some(id) = nonzero_guid_body(raw) else {
+            malformed = true;
+            continue;
+        };
+        if let Some((first, chosen)) = found {
+            if !first.eq_ignore_ascii_case(id) {
+                return Err(());
+            }
+            // Equivalent GUIDs retain a captured spelling independent of field order.
+            found = Some((first, chosen.min(raw)));
+        } else {
+            found = Some((id, raw));
+        }
+    }
+    if malformed {
+        return Ok(None);
+    }
+    Ok(found.and_then(|(_, raw)| source_for_service_id(raw)))
+}
+
 // ── Event tables ────────────────────────────────────────────────────────────
 
 /// `Microsoft-Windows-WindowsUpdateClient/Operational` ids this build maps.
@@ -754,12 +793,7 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
         error,
         activity_id: event.activity_id.clone(),
         event_id: Some(event.event_id),
-        source: match (event.event_version, event.event_id) {
-            (None | Some(1), 19 | 20 | 25 | 26) => named(&event.named_data, NAMED_SERVICE_GUID)
-                .as_deref()
-                .and_then(source_for_service_id),
-            _ => None,
-        },
+        source: client_service_source(event).ok().flatten(),
         title: named(&event.named_data, NAMED_UPDATE_TITLE),
         supplemental: None,
         named_data: event.named_data.clone(),

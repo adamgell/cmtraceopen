@@ -425,6 +425,8 @@ pub struct EffectiveSourceAssessment {
     /// What the update client actually scanned, from its own `serviceGuid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned: Option<UpdateSource>,
+    /// Whether the reading that established `scanned` has a usable timestamp.
+    pub scanned_is_placed: bool,
     /// Whether the effective source satisfies `expected`.
     ///
     /// Prefer the service named by detection. When detection names none, use
@@ -606,6 +608,8 @@ pub struct UpdatePhaseRecord {
     pub phase: UpdatePhase,
     pub outcome: UpdateOutcome,
     pub evidence: IntuneEvidenceRef,
+    /// Whether this reading has a usable timestamp.
+    pub is_placed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supplemental: Option<SupplementalLogKind>,
 }

@@ -104,38 +104,43 @@ fn policy_evidence(snapshot: &UpdateSnapshot, signal: PolicySignal) -> Vec<Intun
         .collect()
 }
 
-/// Update-client evidence for a given phase and outcome, from both the unkeyed
-/// device-level readings and every transaction's phase list.
-///
-/// Supplemental readings are excluded by construction: this is what keeps a CBS
-/// line from ever being the sole citation behind an execution claim.
+/// Active device-wide scan evidence and placed readings from matching transactions.
+/// A contributing transaction with mixed placement lowers the finding's confidence.
 fn client_evidence(
     snapshot: &UpdateSnapshot,
-    phase: UpdatePhase,
+    transaction_state: UpdateTransactionState,
+    phases: &[UpdatePhase],
     outcome: UpdateOutcome,
-) -> Vec<IntuneEvidenceRef> {
-    let from_unkeyed = snapshot
-        .update_chain
-        .unkeyed_observations
-        .iter()
-        .filter(|observation| {
-            observation.is_update_client_evidence()
-                && observation.phase == phase
-                && observation.outcome == outcome
-        })
-        .map(|observation| observation.context.evidence_ref.clone());
+) -> (Vec<IntuneEvidenceRef>, IntuneFindingConfidence) {
+    let unkeyed = &snapshot.update_chain.unkeyed_observations;
+    let device = super::reducer::device_level_signals(unkeyed);
+    let active_scan = match transaction_state {
+        UpdateTransactionState::ScanFailed => device.scan_failed,
+        UpdateTransactionState::NoApplicableUpdate => device.no_applicable_update,
+        _ => None,
+    };
+    let mut evidence: Vec<_> = active_scan.into_iter().collect();
 
-    let from_transactions = snapshot
-        .update_chain
-        .transactions
-        .iter()
-        .flat_map(|transaction| transaction.phases.iter())
-        .filter(|record| {
-            record.supplemental.is_none() && record.phase == phase && record.outcome == outcome
-        })
-        .map(|record| record.evidence.clone());
-
-    from_unkeyed.chain(from_transactions).collect()
+    let mut confidence = IntuneFindingConfidence::High;
+    for transaction in &snapshot.update_chain.transactions {
+        if transaction.state != transaction_state {
+            continue;
+        }
+        // The reducer has resolved same-instant disagreements. Cite the latest
+        // placed reading that supports its terminal state.
+        if let Some(record) = transaction.phases.iter().rev().find(|record| {
+            record.is_placed
+                && record.supplemental.is_none()
+                && phases.contains(&record.phase)
+                && record.outcome == outcome
+        }) {
+            evidence.push(record.evidence.clone());
+            if !transaction.readings_are_placed {
+                confidence = IntuneFindingConfidence::Medium;
+            }
+        }
+    }
+    (evidence, confidence)
 }
 
 /// Families whose artifacts could have carried policy evidence.
@@ -343,25 +348,42 @@ fn push_effective_source_mismatch(snapshot: &UpdateSnapshot, findings: &mut Vec<
         return;
     }
 
-    // The source is a property of the policy chain, but when the *scanned*
-    // source is what proved the mismatch the claim rests on update-client
-    // evidence and is stated with higher confidence.
-    let confidence = if assessment.scanned.is_some() {
-        IntuneFindingConfidence::High
+    let expected = source_text(expected);
+    let effective = source_text(effective);
+    let (confidence, title, summary) = if assessment.scanned.is_some()
+        && assessment.scanned_is_placed
+    {
+        (
+            IntuneFindingConfidence::High,
+            "The device is not using the expected update source",
+            format!(
+                "Expected update source '{expected}', observed '{effective}'. Update-ring deferral and deadline settings do not apply to updates obtained from a different source."
+            ),
+        )
+    } else if assessment.scanned.is_some() {
+        (
+            IntuneFindingConfidence::Medium,
+            "An undated update client record reported a different update source",
+            format!(
+                "An undated update client record reported '{effective}'. The expected update source is '{expected}'."
+            ),
+        )
     } else {
-        IntuneFindingConfidence::Medium
+        (
+            IntuneFindingConfidence::Medium,
+            "The configured update source differs from the expected source",
+            format!(
+                "Configured source '{effective}', expected '{expected}'. The scan source is unknown."
+            ),
+        )
     };
 
     findings.push(finding(
         format!("{POLICY_FINDING_PREFIX}/effective-source-mismatch"),
         IntuneFindingSeverity::Error,
         confidence,
-        "The device is not using the expected update source",
-        format!(
-            "Expected update source '{}', observed '{}'. Update-ring deferral and deadline settings do not apply to updates obtained from a different source.",
-            source_text(expected),
-            source_text(effective)
-        ),
+        title,
+        summary,
         &[
             "Check WUServer and UseWUServer under the WindowsUpdate policy key",
             "Check the SetPolicyDrivenUpdateSourceFor* values and UpdateServiceUrl",
@@ -428,14 +450,19 @@ fn push_scan_failure(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFinding
     if snapshot.update_chain.state != UpdateChainState::ScanFailed {
         return;
     }
-    let evidence = client_evidence(snapshot, UpdatePhase::Scan, UpdateOutcome::Failed);
+    let (evidence, confidence) = client_evidence(
+        snapshot,
+        UpdateTransactionState::ScanFailed,
+        &[UpdatePhase::Scan],
+        UpdateOutcome::Failed,
+    );
     if evidence.is_empty() {
         return;
     }
     findings.push(finding(
         format!("{UPDATE_FINDING_PREFIX}/scan-failed"),
         IntuneFindingSeverity::Error,
-        IntuneFindingConfidence::High,
+        confidence,
         "The Windows Update client could not complete a scan",
         "The update client reported a detection failure. No applicability, download, or install conclusion can be drawn until scanning succeeds."
             .to_owned(),
@@ -452,27 +479,21 @@ fn push_no_applicable_update(snapshot: &UpdateSnapshot, findings: &mut Vec<Intun
     if snapshot.update_chain.state != UpdateChainState::NoApplicableUpdate {
         return;
     }
-    // One verdict, two spellings: an adapter may report that detection found
-    // nothing applicable as a scan outcome rather than an applicability one, and
-    // the chain state is the same either way. Reading only the applicability
-    // phase left the state reported with no finding to explain it.
-    let mut evidence = client_evidence(
+    // Device-wide evidence comes from the reducer's scan selector.
+    // A keyed transaction reaches this state through applicability.
+    let (evidence, confidence) = client_evidence(
         snapshot,
-        UpdatePhase::Applicability,
+        UpdateTransactionState::NoApplicableUpdate,
+        &[UpdatePhase::Applicability],
         UpdateOutcome::NotApplicable,
     );
-    evidence.extend(client_evidence(
-        snapshot,
-        UpdatePhase::Scan,
-        UpdateOutcome::NotApplicable,
-    ));
     if evidence.is_empty() {
         return;
     }
     findings.push(finding(
         format!("{UPDATE_FINDING_PREFIX}/no-applicable-update"),
         IntuneFindingSeverity::Info,
-        IntuneFindingConfidence::High,
+        confidence,
         "The scan succeeded and found no applicable update",
         "The update client completed detection and reported zero applicable updates. This is a successful scan, not a failure, and it is unrelated to whether update policy was delivered."
             .to_owned(),
@@ -843,24 +864,33 @@ fn push_unusable_records(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFin
     ));
 }
 
+pub(super) fn coverage_gap_summary(
+    entry: &crate::intune::evidence::IntuneArtifactCoverage,
+) -> String {
+    let status = serde_json::to_value(&entry.status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    format!(
+        "Artifact '{}' (family '{}') reported status '{}', so any signal it would have carried is unknown rather than absent.",
+        entry.artifact_id, entry.family, status
+    )
+}
+
 fn push_coverage_gaps(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFinding>) {
     for entry in &snapshot.coverage {
         if entry.status == IntuneArtifactStatus::Available {
             continue;
         }
-        let status = serde_json::to_value(&entry.status)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_else(|| "unknown".to_owned());
         findings.push(finding(
-            format!("{EVIDENCE_FINDING_PREFIX}/coverage-gap/{}", entry.artifact_id),
+            format!(
+                "{EVIDENCE_FINDING_PREFIX}/coverage-gap/{}",
+                entry.artifact_id
+            ),
             IntuneFindingSeverity::Info,
             IntuneFindingConfidence::High,
             "Expected update evidence was not usable",
-            format!(
-                "Artifact '{}' (family '{}') reported status '{}', so any signal it would have carried is unknown rather than absent.",
-                entry.artifact_id, entry.family, status
-            ),
+            coverage_gap_summary(entry),
             &["Re-collect the named artifact and re-run the analysis"],
             entry.evidence.clone(),
             vec![entry.artifact_id.clone()],

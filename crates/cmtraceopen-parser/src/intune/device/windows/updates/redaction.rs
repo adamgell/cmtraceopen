@@ -323,8 +323,23 @@ fn project_artifact_references(
     citations(&mut out.linkage.evidence)?;
     citations(&mut out.input_coverage.evidence)?;
     citations(&mut out.input_coverage.unusable_evidence)?;
+    let public_families = [
+        "mdmDiagnostics",
+        "registry",
+        "serviceReport",
+        "servicing",
+        "suppliedFact",
+        "windowsUpdateAgent",
+        "windowsUpdateClient",
+    ];
     for row in &mut out.coverage {
         row.artifact_id = artifact(&row.artifact_id)?;
+        if !public_families
+            .iter()
+            .any(|family| row.family.eq_ignore_ascii_case(family))
+        {
+            row.family = REDACTED.to_owned();
+        }
         citations(&mut row.evidence)?;
     }
     let prefix = format!("{}/coverage-gap/", super::rules::EVIDENCE_FINDING_PREFIX);
@@ -334,15 +349,15 @@ fn project_artifact_references(
             if finding.coverage_gap_ids.len() != 1 || finding.coverage_gap_ids[0] != raw {
                 return Err(UnsafeExportReference);
             }
-            if !plain_reference(raw) {
-                let target = artifact(raw)?;
-                let lead = format!("Artifact '{raw}'");
-                let rest = finding
-                    .summary
-                    .strip_prefix(lead.as_str())
-                    .ok_or(UnsafeExportReference)?;
-                finding.summary = format!("Artifact '{target}'{rest}");
-                finding.finding_id = format!("{prefix}{target}");
+            let index = *rows.get(raw).ok_or(UnsafeExportReference)?;
+            let original_row = &original.coverage[index];
+            let projected_row = &out.coverage[index];
+            if projected_row.artifact_id != raw || projected_row.family != original_row.family {
+                if finding.summary != super::rules::coverage_gap_summary(original_row) {
+                    return Err(UnsafeExportReference);
+                }
+                finding.summary = super::rules::coverage_gap_summary(projected_row);
+                finding.finding_id = format!("{prefix}{}", projected_row.artifact_id);
             }
         }
         for id in &mut finding.coverage_gap_ids {

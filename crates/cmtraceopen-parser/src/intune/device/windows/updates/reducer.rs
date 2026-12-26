@@ -32,6 +32,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     let mut input_coverage = UpdateInputCoverage::default();
     let mut policy_observations = Vec::new();
     let mut update_observations = Vec::new();
+    let mut conflicting_client_sources = Vec::new();
     let mut unknown_providers = BTreeSet::new();
     let mut unmapped_ids = BTreeSet::new();
     let mut client_record_gap = false;
@@ -61,7 +62,14 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         }
         match classify_event(event) {
             EventClassification::Policy(observation) => policy_observations.push(*observation),
-            EventClassification::Update(observation) => update_observations.push(*observation),
+            EventClassification::Update(observation) => {
+                if observation.source.is_none()
+                    && super::sources::client_service_source(event).is_err()
+                {
+                    conflicting_client_sources.push((observation.phase, &event.context));
+                }
+                update_observations.push(*observation);
+            }
             EventClassification::UnmappedEventId(event_id) => {
                 client_record_gap |= is_client;
                 input_coverage.unmapped_event_ids += 1;
@@ -159,7 +167,12 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         .cloned()
         .collect();
 
-    let policy_chain = build_policy_chain(&device, &policy_observations, &client_observations);
+    let policy_chain = build_policy_chain(
+        &device,
+        &policy_observations,
+        &client_observations,
+        &conflicting_client_sources,
+    );
     let update_chain = build_update_chain(
         bundle,
         update_observations,
@@ -295,6 +308,7 @@ fn build_policy_chain(
     device: &UpdateDeviceFacts,
     observations: &[PolicyObservation],
     client_observations: &[UpdateObservation],
+    conflicting_client_sources: &[(UpdatePhase, &IntuneObservationContext)],
 ) -> PolicyChain {
     let workload_owner = device
         .update_workload_owner
@@ -303,7 +317,12 @@ fn build_policy_chain(
         .unwrap_or_default();
 
     let conflicts = collect_conflicts(observations);
-    let effective_source = assess_effective_source(device, observations, client_observations);
+    let effective_source = assess_effective_source(
+        device,
+        observations,
+        client_observations,
+        conflicting_client_sources,
+    );
 
     let mut evidence: Vec<IntuneEvidenceRef> = observations
         .iter()
@@ -455,7 +474,18 @@ impl LatestSource {
             self.source = None;
         }
     }
+
+    // Conflicts are folded in after observations with a usable source.
+    fn observe_conflict(&mut self, context: &IntuneObservationContext) {
+        let instant = context_instant(context);
+        if !self.seen || instant >= self.instant {
+            self.seen = true;
+            self.instant = instant;
+            self.source = None;
+        }
+    }
 }
+
 /// Decide what source the device is *configured* for, and what it actually
 /// scanned.
 ///
@@ -468,6 +498,7 @@ fn assess_effective_source(
     device: &UpdateDeviceFacts,
     policy_observations: &[PolicyObservation],
     update_observations: &[UpdateObservation],
+    conflicting_client_sources: &[(UpdatePhase, &IntuneObservationContext)],
 ) -> EffectiveSourceAssessment {
     let mut configured_evidence = Vec::new();
     let mut use_wu_server = LatestSource::default();
@@ -533,16 +564,25 @@ fn assess_effective_source(
     let detection = |phase| matches!(phase, UpdatePhase::Scan | UpdatePhase::Applicability);
     let has_detection_source = update_observations
         .iter()
-        .any(|reading| detection(reading.phase) && reading.source.is_some());
+        .any(|reading| detection(reading.phase) && reading.source.is_some())
+        || conflicting_client_sources
+            .iter()
+            .any(|(phase, _)| detection(*phase));
+    let counts_for_scan =
+        |phase| detection(phase) || (!has_detection_source && phase == UpdatePhase::Install);
     for observation in update_observations {
-        if !detection(observation.phase)
-            && (has_detection_source || observation.phase != UpdatePhase::Install)
-        {
+        if !counts_for_scan(observation.phase) {
             continue;
         }
         if let Some(source) = &observation.source {
             scans.observe(&observation.context, source);
             scanned_evidence.push(observation.context.evidence_ref.clone());
+        }
+    }
+    for &(phase, context) in conflicting_client_sources {
+        if counts_for_scan(phase) {
+            scans.observe_conflict(context);
+            scanned_evidence.push(context.evidence_ref.clone());
         }
     }
     let scanned = scans.source;
@@ -562,6 +602,7 @@ fn assess_effective_source(
     EffectiveSourceAssessment {
         expected,
         configured,
+        scanned_is_placed: scanned.is_some() && scans.instant.is_some(),
         scanned,
         matches_expectation,
         configured_evidence,
@@ -783,14 +824,14 @@ fn build_update_chain(
 /// about a particular update, so it legitimately has no key. Attaching it to
 /// whichever update happened to be in flight would be the time-only correlation
 /// the issue forbids.
-struct DeviceSignals {
-    scan_failed: Option<IntuneEvidenceRef>,
-    no_applicable_update: Option<IntuneEvidenceRef>,
+pub(super) struct DeviceSignals {
+    pub(super) scan_failed: Option<IntuneEvidenceRef>,
+    pub(super) no_applicable_update: Option<IntuneEvidenceRef>,
     reboot_pending: Option<IntuneEvidenceRef>,
     client_evidence_present: bool,
 }
 
-fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
+pub(super) fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
     let mut signals = DeviceSignals {
         scan_failed: None,
         no_applicable_update: None,
@@ -813,15 +854,17 @@ fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
             | (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
                 // Event 26 with zero updates is also a successful detection.
                 // Only a later instant can resolve contradictory outcomes.
-                let instant = context_instant(&observation.context);
-                if scan_outcome.is_some() && instant == scan_time {
+                let Some(instant) = context_instant(&observation.context) else {
+                    continue;
+                };
+                if scan_time == Some(instant) {
                     if scan_outcome != Some(observation.outcome) {
                         signals.scan_failed = None;
                         signals.no_applicable_update = None;
                     }
                     continue;
                 }
-                scan_time = instant;
+                scan_time = Some(instant);
                 scan_outcome = Some(observation.outcome);
                 signals.scan_failed =
                     (observation.outcome == UpdateOutcome::Failed).then(|| reference.clone());
@@ -911,6 +954,7 @@ fn build_transaction(
             phase: observation.phase,
             outcome: observation.outcome,
             evidence: observation.context.evidence_ref.clone(),
+            is_placed: context_instant(&observation.context).is_some(),
             supplemental: observation.supplemental.clone(),
         })
         .collect();
@@ -943,10 +987,10 @@ fn build_transaction(
         state = UpdateTransactionState::InsufficientEvidence;
     }
     let error = terminal_error(observations, state);
-    let readings_are_placed = observations
+    let readings_are_placed = phases
         .iter()
-        .filter(|observation| observation.is_update_client_evidence())
-        .all(|observation| context_instant(&observation.context).is_some());
+        .filter(|phase| phase.supplemental.is_none())
+        .all(|phase| phase.is_placed);
     let title = observations
         .iter()
         .find_map(|observation| observation.title.clone());
@@ -1454,7 +1498,7 @@ mod tests {
         // Readings reach this function in canonical order, which is the contract
         // its own comment states.
         let assessment =
-            assess_effective_source(&UpdateDeviceFacts::default(), &[], &[older, newer]);
+            assess_effective_source(&UpdateDeviceFacts::default(), &[], &[older, newer], &[]);
 
         assert_eq!(
             assessment.scanned,
