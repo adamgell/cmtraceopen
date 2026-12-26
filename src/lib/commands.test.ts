@@ -2950,6 +2950,7 @@ describe("event-log analysis window and edge IPC boundary", () => {
     nextOffset: 12,
     totalItems: 50,
     windowItems: 5,
+    windowItemsBeforeCenter: 1,
     omittedItems: 3,
     items: [eventItem(100, 11), eventItem(300, 12)],
     serializedBytes: 2_048,
@@ -2999,6 +3000,7 @@ describe("event-log analysis window and edge IPC boundary", () => {
       ...windowReply,
       items: [],
       windowItems: 0,
+      windowItemsBeforeCenter: 0,
       omittedItems: 0,
       nextOffset: null,
     });
@@ -3018,6 +3020,42 @@ describe("event-log analysis window and edge IPC boundary", () => {
   });
 
   it.each([
+    ["includes omitted rows before the midpoint", 100, 150, 4],
+    ["excludes rows tied at the midpoint", 200, 200, 0],
+  ] as const)("preserves the window count that %s", async (_label, first, second, windowItemsBeforeCenter) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...windowReply,
+      items: [eventItem(first, 11), eventItem(second, 12)],
+      windowItemsBeforeCenter,
+    });
+
+    await expect(
+      queryEventLogAnalysisTimelineWindow("analysis-session", 100, 300, 2),
+    ).resolves.toMatchObject({ windowItemsBeforeCenter });
+  });
+
+  it.each([
+    ["midpoint count", { windowItemsBeforeCenter: 0 }],
+    ["items array", { items: null }],
+    ["item", { items: [{ ...eventItem(100, 11), severity: "invalid" }, eventItem(300, 12)] }],
+  ] as const)("does not treat a malformed window %s as a transport error", async (_part, patch) => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...windowReply, ...patch });
+
+    await expect(
+      queryEventLogAnalysisTimelineWindow("analysis-session", 100, 300, 500),
+    ).rejects.toBeInstanceOf(InvalidCommandResponseError);
+  });
+
+  it.each([
+    ["a missing midpoint count", { windowItemsBeforeCenter: undefined }],
+    ["a fractional midpoint count", { windowItemsBeforeCenter: 1.5 }],
+    ["a midpoint count larger than the window", { windowItemsBeforeCenter: 6 }],
+    ["a midpoint count below the returned prefix count", { windowItemsBeforeCenter: 0 }],
+    ["more pre-center rows than the prefix and omitted rows allow", { windowItemsBeforeCenter: 5 }],
+    ["an omitted pre-center row after a midpoint tie", {
+      items: [eventItem(100, 11), eventItem(200, 12)],
+      windowItemsBeforeCenter: 2,
+    }],
     ["an item outside the closed window", { items: [eventItem(301, 12)] }],
     ["a left-out count that does not add up", { omittedItems: 2 }],
     ["a continuation that skips rows", { nextOffset: 13 }],
@@ -3156,6 +3194,7 @@ describe("event-log session id rules shared with the backend", () => {
       nextOffset: null,
       totalItems: 0,
       windowItems: 0,
+      windowItemsBeforeCenter: 0,
       omittedItems: 0,
       items: [],
       serializedBytes: 100,

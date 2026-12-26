@@ -19,7 +19,7 @@ describe("the engine's preview limit", () => {
     expect(engine).not.toBeNull();
     expect(EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT).toBe(Number(engine?.[1]));
     // bounded_preview applies it to all three previews, so one number is right for all three.
-    const previews = [...analysisSessionSource.matchAll(/bounded_preview\(timeline\.(\w+)\.iter\(\)/g)].map(
+    const previews = [...analysisSessionSource.matchAll(/bounded_preview\(\s*timeline\.(\w+)\.iter\(\)/g)].map(
       (match) => match[1],
     );
     expect(previews).toEqual(["unplaced", "edges", "coverage_gaps"]);

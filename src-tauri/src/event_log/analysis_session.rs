@@ -149,6 +149,8 @@ pub struct EventLogAnalysisTimelineWindow {
     pub total_items: u64,
     /// Every item inside the window, returned or not.
     pub window_items: u64,
+    /// All in-window items strictly before the exact midpoint, including omitted items.
+    pub window_items_before_center: u64,
     /// In-window items left out by the item limit or the byte budget.
     pub omitted_items: u64,
     pub items: Vec<TimelineItem>,
@@ -390,9 +392,14 @@ impl EventLogAnalysisSession {
                         *self.diagnosis_input_gap_counts.entry(detail).or_default() += 1;
                         continue;
                     }
-                    if let Some(finding) =
+                    let archive_record_id = record.id;
+                    if let Some(mut finding) =
                         cmtraceopen_parser::diagnosis::adapt_log_entry(evtx_log_entry(record))
                     {
+                        if let Some(EvidenceRef::TextLog(reference)) = finding.evidence.first_mut()
+                        {
+                            reference.archive_record_id = Some(archive_record_id);
+                        }
                         self.retain_text_finding(finding)?;
                     }
                 }
@@ -541,21 +548,43 @@ impl EventLogAnalysisSession {
         let status = self.status();
         let include_previews = offset == 0;
         let mut preview_bytes = MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES.saturating_sub(4_096);
-        let unplaced_preview = if include_previews {
-            bounded_preview(timeline.unplaced.iter(), &mut preview_bytes)
+        let mut unplaced_preview = if include_previews {
+            bounded_preview(
+                timeline.unplaced.iter().map(|item| UnplacedItem {
+                    origin: item.origin.clone(),
+                    reason: item.reason,
+                    message: None,
+                    omission: item.omission,
+                }),
+                &mut preview_bytes,
+            )
         } else {
             Vec::new()
         };
         let edges_preview = if include_previews {
-            bounded_preview(timeline.edges.iter(), &mut preview_bytes)
+            bounded_preview(timeline.edges.iter().cloned(), &mut preview_bytes)
         } else {
             Vec::new()
         };
         let coverage_gaps_preview = if include_previews {
-            bounded_preview(timeline.coverage_gaps.iter(), &mut preview_bytes)
+            bounded_preview(timeline.coverage_gaps.iter().cloned(), &mut preview_bytes)
         } else {
             Vec::new()
         };
+        // Spend the shared budget on origins, edges, and gaps before adding message text.
+        for (shown, source) in unplaced_preview.iter_mut().zip(&timeline.unplaced) {
+            let Some(message) = source.message.as_ref() else {
+                continue;
+            };
+            let Ok(encoded) = serde_json::to_vec(message) else {
+                continue;
+            };
+            let extra_bytes = encoded.len().saturating_sub("null".len());
+            if extra_bytes <= preview_bytes {
+                shown.message = Some(message.clone());
+                preview_bytes -= extra_bytes;
+            }
+        }
         let mut page = EventLogAnalysisTimelinePage {
             session_id: status.session_id,
             revision: status.revision,
@@ -639,6 +668,9 @@ impl EventLogAnalysisSession {
         let after_last = timeline
             .items
             .partition_point(|item| item.timestamp_ms <= end_ms);
+        let twice_center = i128::from(start_ms) + i128::from(end_ms);
+        let before_center = timeline.items[first..after_last]
+            .partition_point(|item| 2 * i128::from(item.timestamp_ms) < twice_center);
         let requested_end = first.saturating_add(limit).min(after_last);
         let status = self.status();
         let mut window = EventLogAnalysisTimelineWindow {
@@ -652,6 +684,7 @@ impl EventLogAnalysisSession {
             next_offset: Some(u64::MAX),
             total_items: status.total_items,
             window_items: usize_to_u64(after_last - first),
+            window_items_before_center: usize_to_u64(before_center),
             omitted_items: u64::MAX,
             items: Vec::new(),
             serialized_bytes: u64::MAX,
@@ -1681,20 +1714,20 @@ fn project_coverage_gap_sources(
     })
 }
 
-fn bounded_preview<'a, T: Clone + Serialize + 'a>(
-    rows: impl IntoIterator<Item = &'a T>,
+fn bounded_preview<T: Serialize>(
+    rows: impl IntoIterator<Item = T>,
     remaining_bytes: &mut usize,
 ) -> Vec<T> {
     let mut preview = Vec::new();
     for row in rows.into_iter().take(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS) {
-        let Ok(encoded) = serde_json::to_vec(row) else {
+        let Ok(encoded) = serde_json::to_vec(&row) else {
             break;
         };
         let row_bytes = encoded.len().saturating_add(1);
         if row_bytes > *remaining_bytes {
             break;
         }
-        preview.push(row.clone());
+        preview.push(row);
         *remaining_bytes = remaining_bytes.saturating_sub(row_bytes);
     }
     preview
@@ -1964,6 +1997,7 @@ mod tests {
 
     use super::*;
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
+    use cmtraceopen_parser::unified_timeline::MAX_TIMELINE_MESSAGE_BYTES;
 
     mod remote_publication;
 
@@ -2005,6 +2039,95 @@ mod tests {
             keywords: None,
             mapped: Vec::new(),
         }
+    }
+
+    #[test]
+    fn unplaced_event_and_log_messages_remain_bounded_in_the_preview() {
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        let mut event = record(1, 0, "Untimed event message");
+        event.timestamp.clear();
+        event.timestamp_epoch = None;
+        let log = LogEntry {
+            id: 2,
+            file_path: "synthetic.log".into(),
+            line_number: 7,
+            message: "界".repeat(4_096),
+            ..Default::default()
+        };
+        session.append(vec![event], vec![log]).unwrap();
+        session.finalize().unwrap();
+        let page = session.page(0, 1).unwrap();
+        let preview = serde_json::to_value(page.unplaced_preview).unwrap();
+        let messages: Vec<_> = preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["message"].as_str())
+            .collect();
+        assert!(messages.contains(&"Untimed event message"));
+        let log_message = messages
+            .into_iter()
+            .find(|message| message.starts_with('界'))
+            .unwrap();
+        assert!(log_message.ends_with('…'));
+        assert!(log_message.len() <= MAX_TIMELINE_MESSAGE_BYTES);
+        assert_eq!(page.total_unplaced, 2);
+    }
+
+    #[test]
+    fn unplaced_messages_do_not_displace_counted_origins_or_coverage() {
+        let mut session = EventLogAnalysisSession::new("test-session".to_string());
+        let log_entries = (1..=MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS as u32)
+            .map(|line_number| LogEntry {
+                id: u64::from(line_number),
+                file_path: "synthetic.log".into(),
+                line_number,
+                message: "\t".repeat(MAX_TIMELINE_MESSAGE_BYTES),
+                ..Default::default()
+            })
+            .collect();
+        session.append(Vec::new(), log_entries).unwrap();
+        session.finalize().unwrap();
+        session
+            .timeline
+            .as_mut()
+            .unwrap()
+            .coverage_gaps
+            .push(TimelineCoverageGap {
+                source: "synthetic.log".into(),
+                reason: "The latter part of this synthetic fixture was not read.".into(),
+            });
+
+        let page = session.page(0, 1).unwrap();
+        let preview = serde_json::to_value(&page.unplaced_preview).unwrap();
+        assert_eq!(
+            page.total_unplaced as usize,
+            MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS
+        );
+        assert_eq!(
+            page.unplaced_preview.len(),
+            MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS
+        );
+        assert!(page
+            .coverage_gaps_preview
+            .iter()
+            .any(|gap| gap.source == "synthetic.log"));
+        assert!(preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["message"].is_string()));
+        assert!(preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["message"].is_null()));
+        let bytes = serde_json::to_vec(&page.unplaced_preview).unwrap().len()
+            + serde_json::to_vec(&page.edges_preview).unwrap().len()
+            + serde_json::to_vec(&page.coverage_gaps_preview)
+                .unwrap()
+                .len();
+        assert!(bytes <= MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES);
     }
 
     fn mdm_success_record(id: u64) -> EvtxRecord {
@@ -2186,7 +2309,7 @@ mod tests {
         assert_eq!(status.total_items, 1);
         let page = session.page(0, 1).unwrap();
         assert_eq!(page.items.len(), 1);
-        assert!(page.items[0].message.len() <= super::super::timeline::MAX_TIMELINE_MESSAGE_BYTES);
+        assert!(page.items[0].message.len() <= MAX_TIMELINE_MESSAGE_BYTES);
         assert!(page
             .coverage_gaps_preview
             .iter()
@@ -2515,22 +2638,29 @@ mod tests {
         let event = mdm_success_record(1);
         let mut archive = record(2, 2, "Enrollment failed with error 0x80070005");
         archive.origin_kind = EvtxOriginKind::Log;
-        archive.source_label = "Application.evtx".into();
+        archive.source_label = r"C:\Users\Synthetic Lab\archive.zip::Client.log".into();
+        archive.id = 42;
 
         session.append(vec![event, archive], Vec::new()).unwrap();
         session.finalize().unwrap();
         let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
 
         assert_eq!(summary.events.len(), 1);
-        assert!(summary.findings.iter().any(|finding| {
-            finding.evidence.iter().any(|evidence| {
-                matches!(
-                    evidence,
-                    EvidenceRef::TextLog(value)
-                        if value.source == "Application.evtx" && value.entry_id == 2
-                )
+        let archive_evidence = summary
+            .findings
+            .iter()
+            .flat_map(|finding| &finding.evidence)
+            .find_map(|evidence| match evidence {
+                EvidenceRef::TextLog(value) if value.entry_id == 2 => Some(value),
+                _ => None,
             })
-        }));
+            .expect("archive finding retains its original text coordinates");
+        assert_eq!(
+            serde_json::to_value(archive_evidence).unwrap()["archiveRecordId"],
+            42
+        );
+        assert!(!archive_evidence.source.contains("Synthetic Lab"));
+        assert!(!archive_evidence.file_path.contains("Synthetic Lab"));
     }
 
     #[test]
@@ -3030,6 +3160,19 @@ mod tests {
         session.finalize().unwrap();
 
         // 1_000: 3 events + 2 log rows; 2_000: 2 events + 1 log row.
+        for (start, end, expected) in [
+            (1_000, 3_000, 5),
+            (1_000, 3_001, 8),
+            (1_000, 1_000, 0),
+            (i64::MIN, i64::MAX, 0),
+            (1_000, i64::MAX, 10),
+        ] {
+            let window = session.window(start, end, 1).unwrap();
+            assert!(window.omitted_items > 0);
+            let json = serde_json::to_value(&window).unwrap();
+            assert_eq!(json["windowItemsBeforeCenter"], expected, "{start}..={end}");
+        }
+
         let full = session.window(1_000, 2_000, 1_000).unwrap();
         assert_eq!(full.offset, 1);
         assert_eq!(full.window_items, 8);
@@ -4160,6 +4303,7 @@ mod screenshot_replies {
     /// directly (no Tauri runtime).
     fn engine_replies_for_input(input: &serde_json::Value) -> serde_json::Value {
         let records: Vec<EvtxRecord> = serde_json::from_value(input["records"].clone()).unwrap();
+        let entries: Vec<LogEntry> = serde_json::from_value(input["entries"].clone()).unwrap();
         let gaps: Vec<EvtxCoverageGap> =
             serde_json::from_value(input["coverageGaps"].clone()).unwrap();
         let chunk_limit = input["chunkRecordLimit"].as_u64().unwrap() as usize;
@@ -4181,6 +4325,17 @@ mod screenshot_replies {
                 .collect();
             append.push(session.append_inputs(inputs, Vec::new()).unwrap());
             chunk_counts.push(chunk.len());
+        }
+        let mut entry_counts = vec![0; chunk_counts.len()];
+        for chunk in entries.chunks(chunk_limit) {
+            let inputs = chunk
+                .iter()
+                .cloned()
+                .map(EventLogAnalysisLogEntryInput::complete)
+                .collect();
+            append.push(session.append_inputs(Vec::new(), inputs).unwrap());
+            chunk_counts.push(0);
+            entry_counts.push(chunk.len());
         }
         let finalize = session.finalize().unwrap();
         let mut pages = Vec::new();
@@ -4225,6 +4380,7 @@ mod screenshot_replies {
         serde_json::json!({
             "sessionId": session_id,
             "appendChunkRecordCounts": chunk_counts,
+            "appendChunkEntryCounts": entry_counts,
             "diagnoseCoverageGaps": gaps,
             "create": create,
             "append": append,
@@ -4372,6 +4528,7 @@ mod screenshot_replies {
             "-resize-start",
             "-resize-end",
             "-finding",
+            "-brush-text",
             "-triage",
         ] {
             assert_engine_replies(

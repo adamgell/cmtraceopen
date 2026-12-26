@@ -23,6 +23,10 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
+import { EvtxArchiveRecordAction } from "./EvtxArchiveRecordAction";
+import { timelineTextMatches } from "./evtx-insights-data";
+import { showArchiveRecord } from "./evtx-select-record";
+import { useEvtxStore } from "./evtx-store";
 import type { CorrelationSizes } from "./evtx-correlation-sizes";
 import {
   OPEN_IN_LOG_VIEWER_LABEL,
@@ -33,12 +37,13 @@ import {
   openAtLineAvailability,
   unplacedCopyText,
   unplacedHeader,
+  unplacedMessageNotice,
   unplacedOmittedNotice,
   type UnplacedListInput,
   type UnplacedRow,
 } from "./evtx-unplaced";
+import { EvtxKindChip } from "./EvtxKindChip";
 import { useRailTextColors } from "./evtx-rail-text";
-import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 
 interface EvtxUnplacedListProps {
   /** The engine's unplaced list and its count, from the model on show. Null is no run: nothing to show. */
@@ -54,8 +59,20 @@ interface EvtxUnplacedListProps {
   onEscape: () => void;
 }
 
+function archiveSourceMatcher({ records, archiveMembers }: Pick<ReturnType<typeof useEvtxStore.getState>, "records" | "archiveMembers">) {
+  const paths = new Set(archiveMembers.filter((member) => member.kind === "text").map((member) => member.path));
+  for (const record of records) {
+    if (record.originKind === "log") paths.add(record.sourceLabel);
+  }
+  return (file: string) => {
+    if (paths.has(file)) return true;
+    for (const path of paths) {
+      if (timelineTextMatches(file, path)) return true;
+    }
+    return false;
+  };
+}
 export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEscape }: EvtxUnplacedListProps) {
-  const visuals = useEvtxVisualTokens();
   const { cardSecondary } = useRailTextColors();
   const view = useMemo(() => describeUnplaced(list), [list]);
   const copyRequest = useRef(0);
@@ -65,6 +82,12 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
   const openFilePath = useLogStore((s) => s.openFilePath);
   const sourceOpenMode = useLogStore((s) => s.sourceOpenMode);
   const entries = useLogStore((s) => s.entries);
+  const records = useEvtxStore((s) => s.records);
+  const archiveMembers = useEvtxStore((s) => s.archiveMembers);
+  const isArchiveSource = useMemo(
+    () => archiveSourceMatcher({ records, archiveMembers }),
+    [records, archiveMembers],
+  );
 
   const viewer = useMemo(
     () => logViewerLines(openFilePath, sourceOpenMode, entries, view.rows),
@@ -73,12 +96,19 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
 
   if (!view.present) return null;
 
-  const chipSize = sizes.tick;
   const open = (row: UnplacedRow) => {
     if (row.file === null || row.line === null) return;
     // Judged again from the store as it is NOW, never from the render's copy or a derived list.
     // `updating` is the committed render's: a button drawn for stale data is disabled, and a disabled
     // button does not click.
+    const latest = useEvtxStore.getState();
+    const isArchiveNow = latest.records === records && latest.archiveMembers === archiveMembers
+      ? isArchiveSource
+      : archiveSourceMatcher(latest);
+    if (isArchiveNow(row.file)) {
+      onFail("Not opened: this line belongs to an archive. Use Show in table.");
+      return;
+    }
     const state = useLogStore.getState();
     const now = logViewerLines(state.openFilePath, state.sourceOpenMode, state.entries, [row]);
     const result = openAtLineAvailability(now, row.file, row.line, updating);
@@ -116,6 +146,7 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
   };
 
   const omitted = unplacedOmittedNotice(view);
+  const missingMessages = unplacedMessageNotice(view);
   const buttonFont = { fontSize: `${sizes.lane}px` };
   return (
     <section
@@ -149,12 +180,8 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
         style={{ listStyle: "none", margin: 0, padding: 0, display: "grid", fontSize: `${sizes.lane}px` }}
       >
         {view.rows.map((row) => {
-          const chip =
-            row.kind === "event"
-              ? { backgroundColor: visuals.selection.background, color: visuals.selection.foreground }
-              : // Spec 8.13 puts LOG on bg4; Foreground2 on bg4 measures 4.36:1 in solarized-dark, so
-                // it is bg3 (at least 4.86:1 in every theme).
-                { backgroundColor: tokens.colorNeutralBackground3, color: tokens.colorNeutralForeground2 };
+          const logOrigin = row.logOrigin;
+          const isArchiveLog = logOrigin !== null && isArchiveSource(logOrigin.file);
           const availability =
             row.file === null || row.line === null
               ? null
@@ -173,25 +200,22 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
                 color: tokens.colorNeutralForeground1,
               }}
             >
-              <span
-                data-chip={row.chip}
-                style={{
-                  ...chip,
-                  fontFamily: tokens.fontFamilyBase,
-                  fontSize: `${chipSize}px`,
-                  fontWeight: 700,
-                  padding: "1px 6px",
-                  borderRadius: "4px",
-                }}
-              >
-                {row.chip}
-              </span>
+              <EvtxKindChip chip={row.chip} />
               <span style={{ fontFamily: tokens.fontFamilyNumeric }}>{row.label}</span>
               <span style={{ color: cardSecondary }}>{row.context}</span>
               <span style={{ fontFamily: tokens.fontFamilyNumeric, color: tokens.colorNeutralForeground2 }}>
                 {row.position}
               </span>
-              {availability !== null && (
+              {isArchiveLog && (
+                <EvtxArchiveRecordAction
+                  origin={logOrigin}
+                  label={`${row.label}, ${row.position}`}
+                  updating={updating}
+                  fontSize={sizes.lane}
+                  navigation={{ records, show: showArchiveRecord, untimedOnly: true }}
+                />
+              )}
+              {!isArchiveLog && availability !== null && (
                 <Button
                   appearance="subtle"
                   size="small"
@@ -206,6 +230,11 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
                   {OPEN_IN_LOG_VIEWER_LABEL}
                 </Button>
               )}
+              {row.message && (
+                <span style={{ flexBasis: "100%", color: cardSecondary, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                  {row.message}
+                </span>
+              )}
             </li>
           );
         })}
@@ -214,6 +243,9 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
         <div data-testid="unplaced-omitted" style={{ fontSize: `${sizes.lane}px`, color: tokens.colorNeutralForeground2 }}>
           {omitted}
         </div>
+      )}
+      {missingMessages !== null && (
+        <div style={{ fontSize: `${sizes.label}px`, color: cardSecondary }}>{missingMessages}</div>
       )}
     </section>
   );

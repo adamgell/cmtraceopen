@@ -802,7 +802,7 @@ describe("the row of the selected event", () => {
   it("lists the steps in time order, four at most, and counts the rest", () => {
     const record = recordFor(1);
     const edges = [1, 2, 3, 4, 5, 6].slice(1).map((n) => synthetic(`e${n}`, rid(1), rid(n + 0)));
-    const items = [1, 2, 3, 4, 5, 6].map((n) => eventItem(n, record.timestampEpoch + (6 - n) * 1_000));
+    const items = [1, 2, 3, 4, 5, 6].map((n) => eventItem(n, record.timestampEpoch - (n - 1) * 1_000));
     const model = ready({ record, window: windowAround(record, items), counts: counts(edges), unreadSources: false });
     expect(model.steps).toHaveLength(4);
     expect(model.steps.map((step) => step.timestampMs)).toEqual([...model.steps.map((s) => s.timestampMs)].sort((a, b) => a - b));
@@ -862,7 +862,7 @@ describe("a window that was not read whole makes no definite claim about the res
   it("words the counts of what the lists leave out as lower bounds, and as exact ones for a window read whole", () => {
     const members = [1, 2, 3, 4, 5, 6];
     const edges = members.slice(1).map((n) => synthetic(`e${n}`, rid(1), rid(n)));
-    const items = members.map((n) => eventItem(n, t + (6 - n) * 1_000));
+    const items = members.map((n) => eventItem(n, t - (n - 1) * 1_000));
     const context = [20, 21, 22, 23, 24, 25].map((n, i) => eventItem(n, t + 10_000 + i * 1_000));
     const whole = ready({ record, window: windowAround(record, [...items, ...context]), counts: counts(edges), unreadSources: false });
     expect(whole.complete).toBe(true);
@@ -1266,6 +1266,7 @@ describe("what the dock does not claim", () => {
 
   it.each([
     ["the view is narrowed", { scope: { visibleCount: 1, loadedCount: 9, textLogCount: 0 } }, false, /Events hidden by the current filters/],
+    ["only open text logs are scoped", { scope: { visibleCount: 1, loadedCount: 1, textLogCount: 0, textLogsScoped: true } }, false, /No other visible sources/],
     ["the scope is not known", { scope: null }, false, /Events hidden by the current filters/],
     ["a source was not fully read", {}, true, /Some sources were not fully read/],
   ] as [string, CountsOptions, boolean, RegExp][])("qualifies the claim when %s", (_why, extra, unread, text) => {

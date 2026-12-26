@@ -49,6 +49,8 @@ import { useCoverageClaim } from "./evtx-coverage-claims";
 import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useRailTextColors } from "./evtx-rail-text";
+import { EvtxArchiveRecordAction, type ArchiveRecordNavigation } from "./EvtxArchiveRecordAction";
+import { archiveLogOrigin } from "./evtx-correlation-origin-index";
 import { edgeInputNotice } from "./evtx-correlation-copy";
 import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { describeUnplaced, unplacedCardLine } from "./evtx-unplaced";
@@ -110,6 +112,9 @@ const CLASS_LABELS: Record<DiagnosisFindingClass, string> = {
 };
 
 interface EventDiagnosisPanelProps {
+  archiveNavigation?: ArchiveRecordNavigation & {
+    inputRecordsById: ReadonlyMap<number, EvtxRecord> | undefined;
+  };
   summary: DiagnosisSummary | null;
   /**
    * The records the summary was built from (the visible set). Feeds the level mix and the top
@@ -232,7 +237,7 @@ function evidenceLabel(evidence: DiagnosisEvidence, includeOrigin = false): stri
   if (value && typeof value === "object") {
     const details = Object.entries(value)
       .filter(
-        ([, field]) => typeof field === "string" || typeof field === "number",
+        ([key, field]) => key !== "archiveRecordId" && (typeof field === "string" || typeof field === "number"),
       )
       .map(([field, fieldValue]) => `${field}=${String(fieldValue)}`)
       .join(", ");
@@ -307,6 +312,7 @@ function FindingCard({
   visuals,
   scope,
   onFilter,
+  archiveNavigation,
 }: {
   finding: DiagnosisFinding;
   includeOrigin: boolean;
@@ -316,6 +322,7 @@ function FindingCard({
   /** What the finding's event evidence resolves to; null when the panel has no way to filter. */
   scope: FindingScope | null;
   onFilter?: (finding: DiagnosisFinding, scope: FindingScope) => void;
+  archiveNavigation?: EventDiagnosisPanelProps["archiveNavigation"];
 }) {
   const [checksExpanded, setChecksExpanded] = useState(false);
   const { cardSecondary } = useRailTextColors();
@@ -407,9 +414,26 @@ function FindingCard({
             wordBreak: "break-word",
           }}
         >
-          {shownEvidence.map((item, index) => (
-            <div key={index}>{evidenceLabel(item, includeOrigin)}</div>
-          ))}
+          {shownEvidence.map((item, index) => {
+            const archiveId = item.kind === "textLog" ? item.value.archiveRecordId : undefined;
+            const record = archiveId === undefined ? undefined : archiveNavigation?.inputRecordsById?.get(archiveId);
+            const label = evidenceLabel(item, includeOrigin);
+            return (
+              <div key={index}>
+                {label}
+                {archiveId !== undefined && archiveNavigation !== undefined && (
+                  <EvtxArchiveRecordAction
+                    origin={archiveLogOrigin(record)}
+                    label={label}
+                    updating={stale}
+                    fontSize={sizes.small}
+                    navigation={archiveNavigation}
+                    citedRecord={record}
+                  />
+                )}
+              </div>
+            );
+          })}
           {omittedEvidence > 0 && (
             <div style={{ color: cardSecondary }}>
               {omittedLabel(omittedEvidence, "evidence reference")}
@@ -1068,6 +1092,7 @@ function Disclosure({
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   summary,
   records,
+  archiveNavigation,
   updating = false,
   error = null,
   scopeCount,
@@ -1237,6 +1262,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
                 evidenceIndex ? scopeForFinding(finding, evidenceIndex, engineBounded) : null
               }
               onFilter={onFilterToFinding}
+              archiveNavigation={archiveNavigation}
             />
           ))}
           <OmittedRows

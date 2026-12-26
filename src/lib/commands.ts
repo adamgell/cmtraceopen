@@ -1826,7 +1826,8 @@ function isDiagnosisEvidence(value: unknown): value is DiagnosisEvidence {
         isDiagnosisIdentityString(evidence.filePath) &&
         isDiagnosisInteger(evidence.lineNumber) &&
         evidence.lineNumber > 0 &&
-        isDiagnosisInteger(evidence.entryId)
+        isDiagnosisInteger(evidence.entryId) &&
+        (evidence.archiveRecordId === undefined || isDiagnosisInteger(evidence.archiveRecordId))
       );
     case "event": {
       if (
@@ -2281,6 +2282,8 @@ export interface EventLogAnalysisTimelineWindow {
   totalItems: number;
   /** Every item inside the closed window, returned or not. */
   windowItems: number;
+  /** All in-window items strictly before the midpoint, including omitted items. */
+  windowItemsBeforeCenter: number;
   omittedItems: number;
   items: TimelineItem[];
   serializedBytes: number;
@@ -2313,7 +2316,7 @@ export interface EventLogAnalysisEdgePage {
   serializedBytes: number;
 }
 
-const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
+export const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
 const EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT = 5_000;
 
 function analysisCount(value: unknown, path: string): number {
@@ -2470,7 +2473,7 @@ function decodeEventLogAnalysisTimelinePage(
 
 function analysisInteger(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2488,19 +2491,28 @@ function decodeEventLogAnalysisTimelineWindow(
   const window = analysisRecord(value, "window");
   const sessionId = analysisSessionId(window.sessionId, "window.sessionId");
   if (!Array.isArray(window.items)) {
-    throw new Error("Invalid event-log analysis response: window.items");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: window.items");
   }
-  const items = assertUnifiedTimelineShape({
-    items: window.items,
-    unplaced: [],
-    edges: [],
-    coverageGaps: [],
-  }).items;
+  let items: EventLogAnalysisTimelineWindow["items"];
+  try {
+    items = assertUnifiedTimelineShape({
+      items: window.items,
+      unplaced: [],
+      edges: [],
+      coverageGaps: [],
+    }).items;
+  } catch {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: window.items");
+  }
   const startMs = analysisInteger(window.startMs, "window.startMs");
   const endMs = analysisInteger(window.endMs, "window.endMs");
   const offset = analysisCount(window.offset, "window.offset");
   const totalItems = analysisCount(window.totalItems, "window.totalItems");
   const windowItems = analysisCount(window.windowItems, "window.windowItems");
+  const windowItemsBeforeCenter = analysisCount(
+    window.windowItemsBeforeCenter,
+    "window.windowItemsBeforeCenter",
+  );
   const omittedItems = analysisCount(
     window.omittedItems,
     "window.omittedItems",
@@ -2514,14 +2526,19 @@ function decodeEventLogAnalysisTimelineWindow(
     startMs > endMs ||
     offset + windowItems > totalItems ||
     items.length + omittedItems !== windowItems ||
+    windowItemsBeforeCenter > windowItems ||
     items.some(
-      (item) => item.timestampMs < startMs || item.timestampMs > endMs,
+      (item, index) =>
+        item.timestampMs < startMs ||
+        item.timestampMs > endMs ||
+        (item.timestampMs - startMs < endMs - item.timestampMs) !==
+          (index < windowItemsBeforeCenter),
     ) ||
     (omittedItems > 0 && nextOffset !== consumedOffset) ||
     (omittedItems === 0 && nextOffset !== null) ||
     (windowItems > 0 && items.length === 0)
   ) {
-    throw new Error("Invalid event-log analysis response: window.nextOffset");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: window.nextOffset");
   }
   return {
     sessionId,
@@ -2532,6 +2549,7 @@ function decodeEventLogAnalysisTimelineWindow(
     nextOffset,
     totalItems,
     windowItems,
+    windowItemsBeforeCenter,
     omittedItems,
     items,
     serializedBytes: analysisPageSerializedBytes(window.serializedBytes),

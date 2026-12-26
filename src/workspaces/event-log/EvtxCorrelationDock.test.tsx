@@ -78,7 +78,7 @@ const T = RECORD.timestampEpoch;
 const scene = (): TimelineItem[] => [
   eventItem(1, T, "error", "the selected event failed"),
   eventItem(2, T + 6_000),
-  eventItem(9, T + 3_000, "warning", "context"),
+  eventItem(9, recordFor(9).timestampEpoch, "warning", "context"),
   eventItem(10, T + 4_000),
 ];
 const sceneEdges = () => [...fixtureEdges("exactPair"), synthetic("o", rid(10), rid(11))];
@@ -97,6 +97,7 @@ function windowReply(items: readonly TimelineItem[], startMs: number, endMs: num
     nextOffset: null,
     totalItems: items.length,
     windowItems: inside.length,
+    windowItemsBeforeCenter: inside.filter((item) => item.timestampMs - startMs < endMs - item.timestampMs).length,
     omittedItems: 0,
     items: inside,
     serializedBytes: 1_000,
