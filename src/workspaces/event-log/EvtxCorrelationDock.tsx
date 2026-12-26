@@ -61,7 +61,7 @@ import {
 } from "./evtx-correlation-dock-model";
 import { analysisSessionState, useEvtxAnalysisSession, type EvtxAnalysisSession } from "./evtx-analysis-session";
 import { openChainInCorrelationView } from "./evtx-correlation-actions";
-import { itemsByOriginId } from "./evtx-correlation-origin-index";
+
 import { visibleCorrelationWindow, type CorrelationWindowDeps, type LoadedCorrelationWindow } from "./evtx-correlation-window";
 import {
   EVTX_DOCK_WINDOW_OPTIONS_MS,
@@ -184,13 +184,10 @@ export default function EvtxCorrelationDock({
   }), []);
   const inputRecords = ready?.paired ? dockCounts?.inputRecords : undefined;
   const clickResults = clicks.window === window && clicks.inputRecords === inputRecords ? clicks.byId : NO_CLICKS;
-  const windowItems = useMemo(
-    () => (window === null ? new Map() : itemsByOriginId(window.items)),
-    [window],
-  );
+  const windowItems = ready?.markerItems;
   const activateMarker = useCallback(
     (marker: PlotMarker) => {
-      const item = windowItems.get(marker.id);
+      const item = windowItems?.get(marker.id);
       if (item === undefined || ready === null) return;
       const selectability = ready.facts.get(marker.id)?.selectability;
       if (selectability === "selected" || (item.origin.kind === "log" && selectability !== "logLine")) return;

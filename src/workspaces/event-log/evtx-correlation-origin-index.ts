@@ -63,10 +63,11 @@ function joinEventId(event: EventOrigin | EvtxRecord): number | null {
 /** Pick the same representative for a placed origin as the chain title. */
 export function itemsByOriginId(
   items: readonly TimelineItem[],
+  idOf: (item: TimelineItem) => string = (item) => timelineOriginId(item.origin),
 ): Map<string, TimelineItem> {
   const byId = new Map<string, TimelineItem>();
   for (const item of items) {
-    const id = timelineOriginId(item.origin);
+    const id = idOf(item);
     const existing = byId.get(id);
     byId.set(id, existing === undefined ? item : preferItem(existing, item));
   }
@@ -80,6 +81,29 @@ export function repeatedItems(
 ): TimelineItem[] {
   const kept = new Set(representatives.values());
   return items.filter((item) => !kept.delete(item));
+}
+
+// The stable ID omits provider and event ID. Compare the same record join across pages and windows.
+function joinKey(origin: TimelineOrigin): string {
+  const id = timelineOriginId(origin);
+  return origin.kind === "event"
+    ? JSON.stringify([id, origin.inputOrdinal, joinEventId(origin), originIdentityText(origin),
+        Boolean(origin.providerMissing), origin.provider, origin.channel, origin.source, origin.machine])
+    : JSON.stringify([id]);
+}
+
+/** Null marks a log or conflicting record identities. Repeated observations of one event agree. */
+export function eventWitnesses(items: readonly TimelineItem[], unplaced: readonly UnplacedItem[]) {
+  const keys = new Map<string, string | null>();
+  const add = ({ origin }: { origin: TimelineOrigin }) => {
+    const id = timelineOriginId(origin);
+    const key = origin.kind === "event" ? joinKey(origin) : null;
+    const previous = keys.get(id);
+    keys.set(id, previous === undefined || previous === key ? key : null);
+  };
+  items.forEach(add);
+  unplaced.forEach(add);
+  return keys;
 }
 
 /** Timeline origins by the origin id the edges name them with. */
@@ -108,15 +132,6 @@ export function originLookup(
     }
   };
 
-  // The stable ID omits provider and event ID. Collapse only occurrences
-  // that resolve by the same fields, using the chain's preferred item.
-  const joinKey = (origin: TimelineOrigin) => {
-    const id = timelineOriginId(origin);
-    return origin.kind === "event"
-      ? JSON.stringify([id, origin.inputOrdinal, joinEventId(origin), originIdentityText(origin),
-          Boolean(origin.providerMissing), origin.provider, origin.channel, origin.source, origin.machine])
-      : JSON.stringify([id]);
-  };
   const placed = new Map<string, TimelineItem>();
   for (const item of items) {
     const key = joinKey(item.origin);

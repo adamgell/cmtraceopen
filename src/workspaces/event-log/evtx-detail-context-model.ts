@@ -288,7 +288,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   const { window, pairedCounts, paired, updating, usable, selected, originId } = read;
   const subject = read.record.originKind === "log" ? "this log line" : "this event";
   const center = window.centerMs;
-  const idOf = (item: TimelineItem) => timelineOriginId(item.origin);
+  const { idOf, sharedLogIds } = read;
   // The entries read again under an origin already read: counted in the window, with no row of their own.
   const repeats = repeatedItems(window.items, read.byId).filter((item) => !read.conflicts.has(idOf(item)));
 
@@ -299,9 +299,10 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   const chosen = selectedItem === null ? chosenOthers : [selectedItem, ...chosenOthers];
 
   // ---- which of them share a direct Exact or Candidate edge with the event ----
-  const unverified = unverifiedLinks(chosen, pairedCounts);
-  const canLink = (id: string) =>
-    originId !== null && unverified !== null && !unverified.has(originId) && !unverified.has(id);
+  const unverified = unverifiedLinks(chosen, pairedCounts, sharedLogIds);
+  const canLink = (item: TimelineItem) =>
+    selected.status === "found" && unverified !== null && !unverified.has(selected.originId) &&
+    !unverified.has(timelineOriginId(item.origin));
   const rowsOfEvent =
     pairedCounts !== null && originId !== null ? (pairedCounts.model.rowsByMember.get(originId) ?? []) : [];
   const partners = originId === null ? new Map<string, DirectLink>() : directLinks(rowsOfEvent, originId);
@@ -313,7 +314,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
       const id = idOf(item);
       const isSelected = id === originId;
       const offsetMs = item.timestampMs - center;
-      const partner = canLink(id) ? partners.get(id) : undefined;
+      const partner = canLink(item) ? partners.get(id) : undefined;
       const lane = lanes.get(laneKeyOf(item.origin));
       return {
         id,
@@ -388,8 +389,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
 
   // The absence of an icon is not a claim, unless the session could not have shown a link that
   // exists. That is the plot's rule for "Not linked", plus any gap that names a listed entry.
-  const listedOthers = rows.filter((row) => !row.isSelected);
-  if (selected.status === "found" && listedOthers.length > 0) {
+  if (selected.status === "found" && chosenOthers.length > 0) {
     const speaks =
       pairedCounts !== null &&
       sessionSpeaksForAbsence({
@@ -400,7 +400,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
         gaps: pairedCounts.gaps,
         memberIds: [originId as string, ...rowsOfEvent.flatMap((row) => [...row.memberIds, ...row.unresolvedMemberIds])],
       }) &&
-      !listedOthers.some((row) => !canLink(row.id) || pairedCounts.gaps.originIds.has(row.id));
+      !chosenOthers.some((item) => !canLink(item) || pairedCounts.gaps.originIds.has(timelineOriginId(item.origin)));
     if (!speaks) push(missingLinks(subject));
   }
 

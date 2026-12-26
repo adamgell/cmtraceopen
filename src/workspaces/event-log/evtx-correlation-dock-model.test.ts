@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import modelSource from "./evtx-correlation-dock-model.ts?raw";
 import windowSource from "./evtx-correlation-window.ts?raw";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { DETAIL_CONTEXT_HALF_WIDTH_MS, buildDetailContext } from "./evtx-detail-context-model";
 import {
   DOCK_SCOPE_NOTE,
   LINKS_LOADING_TEXT,
@@ -470,6 +471,84 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
       expect.soft(model.selected.status).not.toBe("found");
       expect.soft(model.plot.members).toHaveLength(0);
       expect.soft(click(replacement)).toEqual({ kind: "nothing", selectability: "notLoaded" });
+    });
+
+    it("keeps the other archive component nearby when both share a line and instant", () => {
+      const item = logItemFor(7, t);
+      if (item.origin.kind !== "log") throw new Error("expected a log origin");
+      const other: TimelineItem = {
+        ...item, severity: "error", message: "wrong component",
+        origin: { ...item.origin, component: "Other" },
+      };
+      expect(timelineOriginId(other.origin)).toBe(timelineOriginId(item.origin));
+      const first = { ...row, message: item.message };
+      const second = logRow(7, t, { id: 905, provider: "Other", message: other.message });
+      const scope = { visibleCount: null, loadedCount: 0, visibleTextCount: 2, textLogCount: 0 };
+      const paired = { ...counts([], { scope }), inputRecords: [first, second] };
+      const window = windowAround(first, [other, item, logItemFor(7, t)]);
+      for (const [record, neighbor] of [[first, second], [second, first]] as const) {
+        const input = { record, window, counts: paired, unreadSources: false };
+        const dock = ready(input);
+        expect.soft(dock.selected.status).toBe("found");
+        expect.soft(dock.row).toBeNull();
+        expect.soft(dock.plot.members.map((marker) => marker.message)).toEqual([record.message]);
+        expect.soft(dock.plot.nearby.map((marker) => marker.message)).toEqual([neighbor.message]);
+        expect.soft(dock.nearby).toHaveLength(1);
+        const details = buildDetailContext({
+          ...input,
+          session: "available",
+          window: {
+            ...window,
+            halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
+            startMs: t - DETAIL_CONTEXT_HALF_WIDTH_MS,
+            endMs: t + DETAIL_CONTEXT_HALF_WIDTH_MS,
+          },
+        });
+        if (details.kind !== "ready") throw new Error("expected ready context");
+        expect.soft(details.empty).toBeNull();
+        expect.soft(details.rows.filter((entry) => entry.isSelected).map((entry) => entry.message)).toEqual([record.message]);
+        expect.soft(details.rows.filter((entry) => !entry.isSelected)).toMatchObject([
+          { message: neighbor.message, link: null, offsetMs: 0 },
+        ]);
+      }
+    });
+
+    it("withholds only the unresolved archive component and qualifies nearer entries", () => {
+      const a = logItemFor(7, t);
+      if (a.origin.kind !== "log") throw new Error("expected a log origin");
+      const b = { ...a, message: "wrong component", origin: { ...a.origin, component: "Other" } };
+      const c = { ...a, timestampMs: t + 1_000, origin: { ...a.origin, component: "AppEnforce" } };
+      const record = { ...row, message: a.message };
+      const inputRecords = [
+        record, { ...record, id: 905 },
+        logRow(7, t, { id: 906, provider: b.origin.component, message: b.message }),
+        logRow(7, c.timestampMs, { id: 907, provider: c.origin.component, message: c.message }),
+      ];
+      const scope = { visibleCount: null, loadedCount: 0, visibleTextCount: 4, textLogCount: 0 };
+      const paired = { ...counts([], { scope }), inputRecords };
+      const window = windowAround(record, [a, logItemFor(7, t), b, c], {
+        halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
+        startMs: t - DETAIL_CONTEXT_HALF_WIDTH_MS,
+        endMs: t + DETAIL_CONTEXT_HALF_WIDTH_MS,
+      });
+      for (const snapshot of [paired, null]) {
+        const input = { record, window, counts: snapshot, unreadSources: false };
+        const dock = ready(input);
+        expect.soft(dock.selected.status).toBe("unresolvedInput");
+        expect.soft(dock.plot.members).toHaveLength(0);
+        expect.soft(dock.plot.nearby).toMatchObject([
+          { message: b.message, timestampMs: t }, { message: c.message, timestampMs: c.timestampMs },
+        ]);
+        const details = buildDetailContext({ ...input, session: "available" });
+        if (details.kind !== "ready") throw new Error("expected ready context");
+        expect.soft(details.rows).toMatchObject([
+          { message: b.message, offsetMs: 0, isSelected: false, link: null },
+          { message: c.message, offsetMs: 1_000, isSelected: false, link: null },
+        ]);
+        expect.soft(details.caption).toBe(
+          "The 2 nearest, apart from the 1 that may be this log line and counting repeats once, of 4 entries within ±5 min",
+        );
+      }
     });
 
     it("bounds session input reads for repeated centered archive entries", () => {
