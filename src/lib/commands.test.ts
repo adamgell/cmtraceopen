@@ -1665,6 +1665,8 @@ describe("event-log manifest commands", () => {
     ["absent", {}],
     ["null", { eventRecordIdText: null }],
     ["string", { eventRecordIdText: "42" }],
+    ["independent file header", { eventRecordIdText: "42", fileHeaderRecordIdText: "18446744073709551615" }],
+    ["missing XML ID", { eventRecordId: 0, fileHeaderRecordIdText: "7" }],
   ] as const)(
     "accepts %s eventRecordIdText values",
     async (_label, identity) => {
@@ -1689,6 +1691,10 @@ describe("event-log manifest commands", () => {
     ["unsafe record ID without exact text", { eventRecordId: Number.MAX_SAFE_INTEGER + 1 }],
     ["noncanonical record ID text", { eventRecordIdText: "0042" }],
     ["mismatched record ID text", { eventRecordIdText: "43" }],
+    ["header substituted for missing XML ID", { fileHeaderRecordIdText: "42" }],
+    ["numeric file header", { eventRecordIdText: "42", fileHeaderRecordIdText: 7 }],
+    ["noncanonical file header", { eventRecordIdText: "42", fileHeaderRecordIdText: "007" }],
+    ["file header above u64", { eventRecordIdText: "42", fileHeaderRecordIdText: "18446744073709551616" }],
     ["record ID above u64", {
       eventRecordId: Number("18446744073709551616"),
       eventRecordIdText: "18446744073709551616",

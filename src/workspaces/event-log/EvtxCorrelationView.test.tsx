@@ -157,6 +157,44 @@ describe("without a model", () => {
     expect(document.body.textContent).not.toMatch(/\b0 chains\b/);
   });
 
+  it.each(["owned", "outside", "blur", "background", "moved while pending", "empty to error"] as const)(
+    "respects focus when a new arrival removes Retry without activation (%s)",
+    (mode) => {
+      const retry = vi.fn();
+      const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
+      render(<button type="button">Outside Correlation</button>);
+      const outside = screen.getByRole("button", { name: "Outside Correlation" });
+      const { update } = show(pairData());
+      screen.getByRole("listbox").focus();
+      const active = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      try {
+        if (mode === "empty to error") {
+          update(makeData({ items: [], edges: [], builtFor: "session:2" }));
+          expect(screen.getByText("No correlation chains were found in this session.")).toHaveFocus();
+        }
+        update({ ...pending, error: "boom" });
+        const button = screen.getByRole("button", { name: "Retry" });
+        expect(button).toHaveFocus();
+        if (mode === "outside") outside.focus();
+        if (mode === "blur") button.blur();
+        if (mode === "background") active.mockReturnValue(false);
+
+        update(pending);
+        expect(button).not.toBeInTheDocument();
+        expect(retry).not.toHaveBeenCalled();
+        if (mode === "moved while pending") outside.focus();
+        active.mockReturnValue(true);
+        update(makeData({ items: [], edges: [], builtFor: "session:3" }));
+        const empty = screen.getByText("No correlation chains were found in this session.");
+        if (mode === "owned" || mode === "empty to error") expect(empty).toHaveFocus();
+        else if (mode === "outside" || mode === "moved while pending") expect(outside).toHaveFocus();
+        else expect(document.activeElement).toBe(document.body);
+      } finally {
+        active.mockRestore();
+      }
+    },
+  );
+
   it("keeps keyboard focus through a first-build retry and repeated failure", () => {
     const retry = vi.fn();
     const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
@@ -214,6 +252,37 @@ describe("the chain list (spec 8.11)", () => {
     fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
     expect(rows()[count + 1]).toHaveAttribute("aria-selected", "true");
   });
+
+  it.each(["owned", "outside", "blur", "background", "moved while pending", "direct"] as const)(
+    "respects listbox focus when a pending update returns no chains (%s)",
+    (mode) => {
+      render(<button type="button">Outside Correlation</button>);
+      const outside = screen.getByRole("button", { name: "Outside Correlation" });
+      const { update } = show(pairData());
+      const list = screen.getByRole("listbox");
+      list.focus();
+      expect(list).toHaveFocus();
+      if (mode === "outside") outside.focus();
+      if (mode === "blur") list.blur();
+      const active = vi.spyOn(document, "hasFocus").mockReturnValue(mode !== "background");
+      try {
+        if (mode === "direct") {
+          update({ ...pairData(), updating: true });
+        } else {
+          update({ ...UNAVAILABLE_CORRELATION, stage: "pending" });
+          expect(list).not.toBeInTheDocument();
+        }
+        if (mode === "moved while pending") outside.focus();
+        update(makeData({ items: [], edges: [], builtFor: "session:2" }));
+        const empty = screen.getByText("No correlation chains were found in this session.");
+        if (mode === "owned" || mode === "direct") expect(empty).toHaveFocus();
+        else if (mode === "outside" || mode === "moved while pending") expect(outside).toHaveFocus();
+        else expect(document.activeElement).toBe(document.body);
+      } finally {
+        active.mockRestore();
+      }
+    },
+  );
 
   it("lists the rows in the model's own order, strongest first, in a labelled listbox", () => {
     const data = mixedData();
@@ -650,6 +719,25 @@ describe("the notices", () => {
     expect(screen.queryByTestId("correlation-notices")).toBeNull();
   });
 
+  it.each(["owned", "outside"] as const)("respects focus when an update removes read Retry without activation (%s)", (mode) => {
+    const retry = vi.fn();
+    const data = pairData({ edgeState: { error: "edges down", complete: false }, retry });
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const { update } = show(data);
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    expect(button).toHaveFocus();
+    if (mode === "outside") outside.focus();
+
+    update({ ...data, stage: "pending", updating: true });
+    expect(button).not.toBeInTheDocument();
+    expect(retry).not.toHaveBeenCalled();
+    const list = screen.getByRole("listbox");
+    expect(list).toHaveAttribute("aria-busy", "true");
+    expect(mode === "owned" ? list : outside).toHaveFocus();
+  });
+
   it("keeps keyboard focus in the view when a read retry removes its button", () => {
     const retry = vi.fn(() => document.activeElement);
     const { update } = show(pairData({ edgeState: { error: "edges down", complete: false }, retry }));
@@ -803,6 +891,28 @@ describe("the evidence and the sequence", () => {
     expect(screen.getByText(/same timestamp as the entry above; their order is not established/)).toBeInTheDocument();
   });
 
+  it.each([
+    ["Why these are linked", "tbody tr", 438],
+    ["Sequence", "[data-sequence-entry]", 220],
+  ] as const)("keeps reader focus in %s when Show all disappears", (name, selector, total) => {
+    const items = Array.from({ length: 220 }, (_, i) => eventItem(i + 1, T0 + i * 1_000));
+    const edges = Array.from({ length: 219 }, (_, i) => synthetic(`e${i + 2}`, rid(i + 1), rid(i + 2)));
+    show(makeData({ items, edges }));
+    const section = screen.getByRole("region", { name });
+    const button = within(section).getByRole("button", { name: `Show all ${total}` });
+    const selected = useEvtxCorrelationStore.getState().selectedChainId;
+    expect(section.querySelectorAll(selector)).toHaveLength(200);
+    button.focus();
+    expect(button).toHaveFocus();
+    pressEnter(button);
+    expect(button).not.toBeInTheDocument();
+    expect(section.querySelectorAll(selector)).toHaveLength(total);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(section.contains(document.activeElement)).toBe(true);
+    expect(section.querySelectorAll(selector)[200]).toHaveFocus();
+  });
+
   it("shows the first 200 entries and the rest after 'Show all'", () => {
     const items: TimelineItem[] = [];
     const edges: TimelineCorrelationEdge[] = [];
@@ -812,7 +922,16 @@ describe("the evidence and the sequence", () => {
     }
     show(makeData({ items, edges }));
     expect(document.querySelectorAll("[data-sequence-entry]")).toHaveLength(200);
-    fireEvent.click(screen.getByRole("button", { name: "Show all 220" }));
+    const button = screen.getByRole("button", { name: "Show all 220" });
+    button.focus();
+    expect(button).toHaveFocus();
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    try {
+      fireEvent.click(button);
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      hasFocus.mockRestore();
+    }
     expect(document.querySelectorAll("[data-sequence-entry]")).toHaveLength(220);
     expect(screen.queryByRole("button", { name: "Show all 220" })).toBeNull();
   });
@@ -1279,6 +1398,28 @@ describe("selecting an entry's record from the plot", () => {
     fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     expect(status()).toHaveTextContent("2 loaded events match this entry, so none is selected.");
+  });
+
+  it.each(["empty", "edgesOnly", "outside", "blur"] as const)("respects marker focus when the whole plot unmounts (%s)", (mode) => {
+    seedStore([recordFor(1)]);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    render(<button type="button">Outside the view</button>);
+    const outside = screen.getByRole("button", { name: "Outside the view" });
+    const { update } = show(pairData());
+    const marker = requireFixture(document.querySelector<HTMLButtonElement>(`[data-marker="${rid(1)}"]`));
+    act(() => marker.focus());
+    expect(marker).toHaveFocus();
+    if (mode === "outside") outside.focus();
+    if (mode === "blur") marker.blur();
+    update(mode === "edgesOnly" ? pairData({ hasItems: false, stage: "edgesOnly" }) : makeData({ items: [], edges: [] }));
+    expect(marker).not.toBeInTheDocument();
+    expect(screen.queryByTestId("lane-plot")).toBeNull();
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    if (mode === "outside") expect(outside).toHaveFocus();
+    else if (mode === "blur") expect(document.activeElement).toBe(document.body);
+    else if (mode === "edgesOnly") expect(screen.getByRole("listbox")).toHaveFocus();
+    else expect(screen.getByText("No correlation chains were found in this session.")).toHaveFocus();
   });
 
   it("moves focus back to the chain list on Escape, without clearing a time range", () => {

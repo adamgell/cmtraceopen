@@ -853,6 +853,7 @@ fn text_entry_to_record(entry: LogEntry, source_label: &str) -> EvtxRecord {
         id: 0,
         event_record_id,
         event_record_id_text: Some(event_record_id.to_string()),
+        file_header_record_id_text: None,
         timestamp: entry.timestamp_display.unwrap_or_default(),
         timestamp_epoch: entry.timestamp,
         provider,

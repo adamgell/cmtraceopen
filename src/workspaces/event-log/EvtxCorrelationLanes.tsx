@@ -300,6 +300,8 @@ export interface EvtxCorrelationLanesProps {
   onActivate?: (marker: PlotMarker) => void;
   /** Escape on a marker: the view moves focus back to the chain list. */
   onEscape?: () => void;
+  /** The parent restores focus when the entire plot disappears. */
+  detachedMarkerRef?: { current: HTMLButtonElement | null };
 }
 
 /** The lane plot. A chain with no placed entry draws a sentence instead, never an empty frame. */
@@ -311,6 +313,7 @@ export function EvtxCorrelationLanes({
   markerName,
   onActivate,
   onEscape,
+  detachedMarkerRef,
 }: EvtxCorrelationLanesProps) {
   const styles = useStyles();
   const visuals = useEvtxVisualTokens();
@@ -319,6 +322,8 @@ export function EvtxCorrelationLanes({
   const ordered = useMemo(() => [...plot.members, ...plot.nearby], [plot.members, plot.nearby]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
+  const localDetachedFocus = useRef<HTMLButtonElement | null>(null);
+  const detachedFocus = detachedMarkerRef ?? localDetachedFocus;
   const tabStopId =
     focusedId !== null && ordered.some((marker) => marker.id === focusedId)
       ? focusedId
@@ -345,6 +350,18 @@ export function EvtxCorrelationLanes({
     observer.observe(axis);
     return () => observer.disconnect();
   }, [hasWindow]);
+
+  // A callback ref can detach during an ordinary rerender. Restore focus
+  // only if the focused marker actually left the document.
+  useLayoutEffect(() => {
+    const previous = detachedFocus.current;
+    detachedFocus.current = null;
+    if (!previous || previous.isConnected) return;
+    const doc = previous.ownerDocument;
+    if (doc.activeElement !== null && doc.activeElement !== doc.body) return;
+    if (tabStopId === null) onEscape?.();
+    else buttons.current.get(tabStopId)?.focus();
+  });
 
   if (plot.window === null) {
     return (
@@ -503,8 +520,15 @@ export function EvtxCorrelationLanes({
                         <button
                           type="button"
                           ref={(node) => {
-                            if (node === null) buttons.current.delete(marker.id);
-                            else buttons.current.set(marker.id, node);
+                            if (node === null) {
+                              const previous = buttons.current.get(marker.id);
+                              if (previous && previous.ownerDocument.activeElement === previous && previous.ownerDocument.hasFocus()) {
+                                detachedFocus.current = previous;
+                              }
+                              buttons.current.delete(marker.id);
+                            } else {
+                              buttons.current.set(marker.id, node);
+                            }
                           }}
                           className={styles.marker}
                           data-marker={marker.id}

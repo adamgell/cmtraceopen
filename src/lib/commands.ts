@@ -40,6 +40,7 @@ import type {
 } from "../workspaces/event-log/types";
 import {
   assertParseResultShape,
+  isCanonicalRecordId,
   isNativeCoverageGap,
   parseU64Text,
 } from "../workspaces/event-log/evtx-coverage";
@@ -453,9 +454,7 @@ function isEvtxFieldResponse(value: unknown): boolean {
 function isEventRecordIdResponse(value: unknown, text: unknown): boolean {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return false;
   if (text == null) return Number.isSafeInteger(value);
-  if (typeof text !== "string" || text.length > 20) return false;
-  const exactId = parseU64Text(text);
-  return exactId !== null && exactId.toString() === text && Number(exactId) === value;
+  return isCanonicalRecordId(text, value);
 }
 
 function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
@@ -463,6 +462,9 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
     !isCommandRecord(value) ||
     !isNonNegativeCommandCount(value.id) ||
     !isEventRecordIdResponse(value.eventRecordId, value.eventRecordIdText) ||
+    (value.fileHeaderRecordIdText !== undefined &&
+      (!isCanonicalRecordId(value.fileHeaderRecordIdText) ||
+        (value.eventRecordIdText == null && value.eventRecordId !== 0))) ||
     typeof value.timestamp !== "string" ||
     !(value.timestampEpoch === null || isFiniteCommandNumber(value.timestampEpoch)) ||
     typeof value.provider !== "string" ||

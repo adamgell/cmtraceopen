@@ -397,7 +397,9 @@ describe("structural correlation coverage", () => {
       coverageGapSources: { sources: [], totalSources: 0 },
     });
     const { result } = renderHook(() => useEvtxCorrelation({ ...props, needItems: false }));
-    await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+    await waitFor(() => expect(result.current.stage).toBe("unavailable"));
+    expect(result.current.builtFor).toBeNull();
+    expect(result.current.counts).toBeNull();
     expect(result.current.gaps.previewCut).toBe(true);
   });
 });
