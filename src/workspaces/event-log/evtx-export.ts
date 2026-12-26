@@ -1,3 +1,4 @@
+import { isCanonicalRecordId } from "./evtx-coverage";
 import type { EvtxRecord } from "./types";
 
 export const EVTX_EXPORT_FORMATS = [
@@ -25,7 +26,11 @@ export interface EvtxExportChunk {
   completedRecords: number;
 }
 
-type EvtxReducedRecord = Omit<EvtxRecord, "rawXml" | "eventData" | "insertionStrings">;
+type EvtxExportRecord = Omit<
+  EvtxRecord,
+  "eventRecordId" | "insertionStrings" | "fileHeaderRecordIdText"
+> & { eventRecordId: number | string };
+type EvtxReducedRecord = Omit<EvtxExportRecord, "rawXml" | "eventData">;
 const REDUCED_EXPORT_FORMATS = new Set<EvtxExportFormatValue>([
   "csv",
   "tsv",
@@ -35,9 +40,24 @@ const REDUCED_EXPORT_FORMATS = new Set<EvtxExportFormatValue>([
 function projectRecord(
   format: EvtxExportFormatValue,
   record: EvtxRecord,
-): EvtxRecord | EvtxReducedRecord {
-  // Unlabelled positional copies must not bypass the native label-aware redaction boundary.
-  const { insertionStrings: _insertionStrings, ...exportable } = record;
+): EvtxExportRecord | EvtxReducedRecord {
+  // Keep positional copies and physical file locations out of the export spool.
+  const {
+    insertionStrings: _insertionStrings,
+    fileHeaderRecordIdText: _fileHeaderRecordIdText,
+    ...fields
+  } = record;
+  const exportable: EvtxExportRecord = fields;
+  const { eventRecordId, eventRecordIdText } = record;
+  if (!Number.isInteger(eventRecordId) || eventRecordId < 0) {
+    throw new Error("EventRecordID must be a non-negative integer.");
+  }
+  if (!Number.isSafeInteger(eventRecordId)) {
+    if (!isCanonicalRecordId(eventRecordIdText, eventRecordId)) {
+      throw new Error("EventRecordID requires matching exact decimal text for export.");
+    }
+    exportable.eventRecordId = eventRecordIdText;
+  }
   if (!REDUCED_EXPORT_FORMATS.has(format)) return exportable;
   const { rawXml: _rawXml, eventData: _eventData, ...projected } = exportable;
   return projected;

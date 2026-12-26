@@ -379,6 +379,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         mapped: _,
         event_record_id: _,
         event_record_id_text: _,
+        file_header_record_id_text: _,
         timestamp,
         timestamp_epoch,
         provider,
@@ -1364,6 +1365,7 @@ mod tests {
             // Distinct from event_id below, so a test cannot pass while reading the wrong one.
             event_record_id: 1234,
             event_record_id_text: None,
+            file_header_record_id_text: None,
             timestamp: String::new(),
             timestamp_epoch: timestamp_epoch.into(),
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"

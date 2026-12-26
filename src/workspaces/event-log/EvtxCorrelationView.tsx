@@ -565,6 +565,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         : null,
     [chain, model, hasItems, showPane, itemsById, narrowed, gaps, nearby, zoomWindow],
   );
+  const detachedMarkerRef = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    if (plot !== null) return;
+    const previous = detachedMarkerRef.current;
+    detachedMarkerRef.current = null;
+    if (!previous || previous.isConnected) return;
+    const doc = previous.ownerDocument;
+    if (doc.activeElement !== null && doc.activeElement !== doc.body) return;
+    (listRef.current ?? emptyResultRef.current ?? viewRef.current)?.focus();
+  }, [plot]);
   const sequence = useMemo(
     () => (chain !== null && hasItems ? chainSequence(chain, itemsById) : null),
     [chain, hasItems, itemsById],
@@ -580,6 +590,23 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   const [showAllSequence, setShowAllSequence] = useState(false);
   const [showAllWhy, setShowAllWhy] = useState(false);
+  const firstNewWhy = useRef<HTMLTableRowElement>(null);
+  const firstNewSequence = useRef<HTMLLIElement>(null);
+  const expansion = useRef<{ section: "why" | "sequence"; chainId: string | undefined } | null>(null);
+  const expand = (button: HTMLElement, section: "why" | "sequence") => {
+    expansion.current = button.ownerDocument.activeElement === button && button.ownerDocument.hasFocus()
+      ? { section, chainId: chain?.id }
+      : null;
+    if (section === "why") setShowAllWhy(true);
+    else setShowAllSequence(true);
+  };
+  useLayoutEffect(() => {
+    const pending = expansion.current;
+    expansion.current = null;
+    if (!pending || pending.chainId !== chain?.id) return;
+    const target = pending.section === "why" ? firstNewWhy.current : firstNewSequence.current;
+    if (target && target.ownerDocument.activeElement === target.ownerDocument.body) target.focus();
+  }, [chain?.id, showAllWhy, showAllSequence]);
   // What the last action said: a reply to something the operator did (a marker that selected
   // nothing, a copy that worked), or a failure of it (a table that was not filtered, a copy that
   // failed). It is shown under the plot and is never kept for another chain.
@@ -1121,6 +1148,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                   markerName={markerName}
                   onActivate={activateMarker}
                   onEscape={() => listRef.current?.focus()}
+                  detachedMarkerRef={detachedMarkerRef}
                 />
                 {plotNotice !== null && (
                   <div data-testid="plot-omission" style={{ fontSize: `${sizes.lane}px`, color: palette.caption }}>
@@ -1168,8 +1196,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                       </tr>
                     </thead>
                     <tbody>
-                      {visibleWhy.map((row) => (
-                        <tr key={`${row.originId}|${row.field}|${row.value}`}>
+                      {visibleWhy.map((row, index) => (
+                        <tr
+                          key={`${row.originId}|${row.field}|${row.value}`}
+                          ref={index === CORRELATION_SEQUENCE_INITIAL ? firstNewWhy : undefined}
+                          tabIndex={index === CORRELATION_SEQUENCE_INITIAL ? -1 : undefined}
+                        >
                           <td style={{ padding: "3px 6px", color: tokens.colorNeutralForeground1, fontFamily: tokens.fontFamilyNumeric }}>
                             {row.entry}
                           </td>
@@ -1188,7 +1220,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                   </div>
                 )}
                 {why.length > CORRELATION_SEQUENCE_INITIAL && !showAllWhy && (
-                  <Button size="small" appearance="subtle" onClick={() => setShowAllWhy(true)}>
+                  <Button size="small" appearance="subtle" onClick={(event) => expand(event.currentTarget, "why")}>
                     {`Show all ${why.length.toLocaleString()}`}
                   </Button>
                 )}
@@ -1214,6 +1246,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                       <li
                         key={entry.id}
                         data-sequence-entry={entry.id}
+                        ref={entry.index === CORRELATION_SEQUENCE_INITIAL ? firstNewSequence : undefined}
+                        tabIndex={entry.index === CORRELATION_SEQUENCE_INITIAL ? -1 : undefined}
                         style={{ color: tokens.colorNeutralForeground1, fontWeight: entry.highestSeverity ? 600 : 400 }}
                       >
                         <span style={{ fontFamily: tokens.fontFamilyNumeric, fontVariantNumeric: "tabular-nums" }}>
@@ -1236,7 +1270,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                   })}
                 </ol>
                 {sequence !== null && sequence.entries.length > CORRELATION_SEQUENCE_INITIAL && !showAllSequence && (
-                  <Button size="small" appearance="subtle" onClick={() => setShowAllSequence(true)}>
+                  <Button size="small" appearance="subtle" onClick={(event) => expand(event.currentTarget, "sequence")}>
                     {`Show all ${sequence.entries.length.toLocaleString()}`}
                   </Button>
                 )}
