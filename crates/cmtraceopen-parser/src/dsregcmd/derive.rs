@@ -85,7 +85,10 @@ pub(super) fn derive_facts(
         }
         _ => None,
     };
-    let stale_prt = prt_age_hours.map(|hours| hours > 4.0);
+    let stale_prt = match (azure_ad_prt_present, prt_age_hours) {
+        (Some(true), Some(hours)) => Some(hours > 4.0),
+        _ => None,
+    };
     let tpm_protected = facts.device_details.tpm_protected;
     let (certificate_valid_from, certificate_valid_to) = facts
         .device_details

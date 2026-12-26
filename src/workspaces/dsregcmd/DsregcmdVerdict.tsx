@@ -233,9 +233,13 @@ export function DsregcmdVerdict({
           auth === null ? "neutral" : auth.toUpperCase() === "SUCCESS" ? "good" : "bad",
           qualify("Device authentication status comes from DeviceAuthStatus in Device Details."))}
         {chip("PRT", prt, toneForPrtState(azureAdPrtPresent, stalePrt),
-          qualify(stalePrt
-            ? `PRT looks stale by ${formatHourDuration(prtAgeHours)}.`
-            : "Primary Refresh Token presence was derived from SSO state."),
+          qualify(azureAdPrtPresent === null
+            ? "The SSO state did not report whether a Primary Refresh Token is present."
+            : !azureAdPrtPresent
+              ? "The SSO state reports no Primary Refresh Token for this sign-in."
+              : stalePrt
+                ? `PRT looks stale by ${formatHourDuration(prtAgeHours)}.`
+                : "Primary Refresh Token presence was derived from SSO state."),
           azureAdPrtPresent === true && stalePrt === true && prtAgeHours !== null)}
         {chip("MDM", mdm.label, mdm.tone === "pass" ? "good" : mdm.tone,
           qualify(mdm.kind === "no-urls"

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildTimelineItems,
   enrollmentGuidKey,
   getMdmVisibilityLabel,
   selectTopFindings,
@@ -204,6 +205,33 @@ describe("selectTopFindings", () => {
 
   it("is safe on an empty list", () => {
     expect(selectTopFindings([], 8)).toEqual([]);
+  });
+});
+
+describe("buildTimelineItems", () => {
+  it.each([
+    { present: false, stale: null, age: 6, tone: "neutral" },
+    { present: null, stale: null, age: 6, tone: "neutral" },
+    { present: true, stale: null, age: null, tone: "neutral" },
+    { present: true, stale: false, age: 0, tone: "good" },
+    { present: true, stale: true, age: 6, tone: "warn" },
+  ])("tones the PRT update $tone for presence $present and freshness $stale", ({ present, stale, age, tone }) => {
+    const update = "2026-01-01T04:30:00Z";
+    const reference = age === null ? null : age === 0 ? update : "2026-01-01T10:30:00Z";
+    const result = buildAnalysisResult({
+      derived: buildDerived({
+        azureAdPrtPresent: present,
+        stalePrt: stale,
+        prtAgeHours: age,
+        prtLastUpdate: update,
+        prtReferenceTime: reference,
+      }),
+    });
+    result.facts.ssoState.azureAdPrt = present;
+    result.facts.ssoState.azureAdPrtUpdateTime = update;
+    result.facts.diagnostics.clientTime = reference;
+    const item = buildTimelineItems(result.facts, result).find((row) => row.id === "prt-update");
+    expect(item).toMatchObject({ value: expect.any(String), tone });
   });
 });
 

@@ -123,6 +123,32 @@ describe("DsregcmdWorkspace fixtures", () => {
     },
   );
 
+  it.each([
+    { present: false, label: "Missing", icon: "Bad" },
+    { present: null, label: "Not reported", icon: "Neutral" },
+    { present: true, label: "Present · stale 6 h", icon: "Warn" },
+  ])("keeps the PRT verdict tooltip consistent with $label despite an old update time", ({ present, label, icon }) => {
+    const result = analysisResult();
+    result.facts.ssoState.azureAdPrt = present;
+    result.derived.azureAdPrtPresent = present;
+    expect(result.derived.stalePrt).toBe(true);
+    expect(result.derived.prtAgeHours).toBe(6);
+    useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const status = within(screen.getByRole("list", { name: "Status" }));
+    const chip = status.getByText("PRT").closest<HTMLElement>('[role="listitem"]')!;
+    expect(chip).toHaveTextContent(label);
+    expect(within(chip).getByRole("img", { name: icon })).toBeVisible();
+    const caption = chip.getAttribute("aria-description");
+    expect(caption).toBeTruthy();
+    if (present) {
+      expect(caption).toMatch(/stale.*6 hr/i);
+    } else {
+      expect(caption).not.toMatch(/stale|6 hr/i);
+    }
+  });
+
   it("DSREG-003 shows the verdict and the issues overview", () => {
     seedReady();
     render(<DsregcmdWorkspace />);

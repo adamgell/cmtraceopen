@@ -824,7 +824,11 @@ export function buildTimelineItems(
       id: "prt-update",
       label: "Azure AD PRT update",
       value: formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime),
-      tone: result.derived.stalePrt ? ("warn" as const) : ("good" as const),
+      tone: result.derived.stalePrt === null
+        ? ("neutral" as const)
+        : result.derived.stalePrt
+          ? ("warn" as const)
+          : ("good" as const),
     },
     {
       id: "client-time",
