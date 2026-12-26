@@ -299,15 +299,31 @@ export function soleRecordForOrigin(
     : null;
 }
 
+type UnknownLane = Pick<EventOrigin, "source" | "channel" | "machine"> & {
+  eventIds: Set<number | null>;
+};
+
+function addUnknownLane(lanes: Map<string, UnknownLane> | undefined, origin: EventOrigin): void {
+  if (lanes === undefined) return;
+  const { source, channel, machine } = origin;
+  const key = JSON.stringify([source, channel, machine]);
+  let lane = lanes.get(key);
+  if (lane === undefined) {
+    lane = { source, channel, machine, eventIds: new Set() };
+    lanes.set(key, lane);
+  }
+  lane.eventIds.add(origin.eventIdMissing ? null : origin.eventId);
+}
+
 function resolveLookupOrigin(
   origin: LookupOrigin,
   index: EvidenceIndex,
-  unknownLanes?: Map<string, EventOrigin>,
+  unknownLanes?: Map<string, UnknownLane>,
 ): OriginResolution {
   if (!Array.isArray(origin)) {
     const result = resolveOriginRecords(origin, index);
     if (origin.kind === "event" && result.kind === "noUsableIdentity") {
-      unknownLanes?.set(JSON.stringify([origin.source, origin.channel, origin.machine]), origin);
+      addUnknownLane(unknownLanes, origin);
     }
     return result;
   }
@@ -320,7 +336,7 @@ function resolveLookupOrigin(
   for (const candidate of origin) {
     const identity = originIdentityText(candidate);
     if (identity === null) {
-      unknownLanes?.set(JSON.stringify([candidate.source, candidate.channel, candidate.machine]), candidate);
+      addUnknownLane(unknownLanes, candidate);
       continue;
     }
     const eventId = candidate.eventIdMissing ? null : candidate.eventId;
@@ -508,7 +524,7 @@ export function linkCountsByRecord(
 ): RecordLinkCounts {
   const counts = new Map<EvtxRecord, number>();
   const unknownRecords = new Set<EvtxRecord>();
-  const unknownLanes = new Map<string, EventOrigin>();
+  const unknownLanes = new Map<string, UnknownLane>();
   let unmatchedOrigins = 0;
   let ambiguousOrigins = 0;
   let unloadedOrigins = 0;
@@ -547,11 +563,12 @@ export function linkCountsByRecord(
   if (unknownLanes.size > 0) {
     for (const record of options.records) {
       if (record.originKind === "log") continue;
-      for (const origin of unknownLanes.values()) {
+      for (const { source, channel, machine, eventIds } of unknownLanes.values()) {
         if (
-          timelineTextMatches(origin.source, record.sourceLabel) &&
-          timelineTextMatches(origin.channel, record.channel, "channel") &&
-          (origin.machine === null || provenanceAgrees(origin.machine, record.computer))
+          (record.eventIdMissing || eventIds.has(null) || eventIds.has(record.eventId)) &&
+          timelineTextMatches(source, record.sourceLabel) &&
+          timelineTextMatches(channel, record.channel, "channel") &&
+          (machine === null || provenanceAgrees(machine, record.computer))
         ) {
           unknownRecords.add(record);
           break;
