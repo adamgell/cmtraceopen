@@ -116,6 +116,87 @@ fn explicit_time_preserves_parse_errors_at_both_public_entry_points() {
 }
 
 #[test]
+fn dpapi_finding_requires_failure_evidence_alongside_the_tpm_diagnostic() {
+    use cmtraceopen_parser::intune::apps::windows::ime::models::{
+        EventLogAnalysis, EventLogAnalysisSource, EventLogChannel, EventLogCorrelationKind,
+        EventLogEntry, EventLogSeverity,
+    };
+
+    let capture = "\n AzureAdJoined : NO\n DomainJoined : YES\n Server ErrorCode : 0x80090016\n";
+    for (severity, message, expected, linked) in [
+        (
+            EventLogSeverity::Error,
+            "Key protection failed",
+            true,
+            false,
+        ),
+        (
+            EventLogSeverity::Information,
+            "Operation completed without error",
+            false,
+            false,
+        ),
+        (
+            EventLogSeverity::Error,
+            "Key protection failed: 0x80090016",
+            true,
+            true,
+        ),
+    ] {
+        let channel = EventLogChannel::CryptoDpapiOperational;
+        let evidence = DsregcmdBundleEvidence {
+            event_log_analysis: Some(EventLogAnalysis {
+                source_kind: EventLogAnalysisSource::Bundle,
+                entries: vec![EventLogEntry {
+                    id: 1,
+                    channel_display: channel.display_name().to_string(),
+                    channel,
+                    provider: "Microsoft-Windows-Crypto-DPAPI".to_string(),
+                    event_id: 36,
+                    severity,
+                    timestamp: "2025-03-10T10:30:00Z".to_string(),
+                    computer: None,
+                    message: message.to_string(),
+                    correlation_activity_id: None,
+                    source_file: "Microsoft-Windows-Crypto-DPAPI-Operational.evtx".to_string(),
+                }],
+                parsed_file_count: 1,
+                total_entry_count: 1,
+                error_entry_count: u32::from(severity == EventLogSeverity::Error),
+                ..EventLogAnalysis::default()
+            }),
+            ..DsregcmdBundleEvidence::default()
+        };
+        let result = analyze_text_with_evidence(capture, evidence, captured_at()).unwrap();
+        assert!(result.diagnostics.iter().any(|d| d.id == "tpm-bad-keyset"));
+        let events = result.event_log_analysis.as_ref().unwrap();
+        assert_eq!(events.entries.len(), 1);
+        let finding = result
+            .diagnostics
+            .iter()
+            .find(|d| d.id == "event-log-dpapi-failure");
+        assert_eq!(finding.is_some(), expected, "{severity:?}: {message}");
+        if linked {
+            assert_eq!(events.correlation_links.len(), 1);
+            let link = &events.correlation_links[0];
+            assert_eq!(link.event_log_entry_id, events.entries[0].id);
+            assert_eq!(link.linked_diagnostic_id.as_deref(), Some("tpm-bad-keyset"));
+            assert_eq!(
+                link.correlation_kind,
+                EventLogCorrelationKind::ErrorCodeMatch
+            );
+            assert_eq!(link.time_delta_secs, None);
+            assert_eq!(
+                finding.unwrap().summary,
+                "The capture also contains a TPM diagnostic. These observations do not establish what caused the DPAPI error."
+            );
+        } else {
+            assert!(events.correlation_links.is_empty());
+        }
+    }
+}
+
+#[test]
 fn published_derived_timestamps_preserve_utc_precision_and_nulls() {
     let capture = INTERACTIVE_CAPTURE.replace("10:30:00.000 UTC", "10:30:00.120 UTC");
     let analysis = analyze_text(&capture, captured_at()).expect("fixture parses");
