@@ -699,6 +699,35 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
 }
 
 #[test]
+fn item08_empty_category_cannot_split_a_subsystem_token_into_portal_evidence() {
+    // Keep the blank category and message offset from the existing synthetic row.
+    // There is no delimiter between the namespace prefix and the _x suffix.
+    let row = V2_EMPTY_CATEGORY
+        .replacen(
+            "com.microsoft.CompanyPortal  ",
+            "com.microsoft.CompanyPortal_x",
+            1,
+        )
+        .replacen("CompanyPortal:", "profiled:", 1);
+    let raw = format!("{row}\n\tCompanyPortal: continuation payload");
+    let capture = parse_console_export(&format!("{V2_HEADER}\n{raw}\n"));
+
+    assert_eq!(capture.totals.total_records, 1);
+    let record = record_at(&capture, 0);
+    assert_eq!(record.parse_state, PortalConsoleParseState::Malformed);
+    assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(record.source.subsystem, None);
+    assert_eq!(record.source.category, None);
+    assert_eq!(capture.totals.company_portal_records, 0);
+    assert_eq!(record.continuation_line_count, 1);
+    assert_eq!(record.raw_text, raw);
+    assert!(capture
+        .coverage
+        .iter()
+        .any(|entry| entry.kind == PortalConsoleCoverageKind::MalformedRecord));
+}
+
+#[test]
 fn item08_a_subsystem_that_overflows_its_cell_still_parses() {
     // The shipped fixture's third row carries a 30-character subsystem in a 29-character
     // cell, so Console lets it overflow and every later column shifts right. That is why the

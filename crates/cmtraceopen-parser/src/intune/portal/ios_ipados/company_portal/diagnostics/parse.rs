@@ -617,8 +617,11 @@ fn extract_columns(head: &str, layout: &[PortalConsoleColumn]) -> Option<Columns
             }
             PortalConsoleColumn::Subsystem => {
                 let matched = subsystem_pattern().find(rest)?;
-                columns.subsystem = Some(matched.as_str().to_string());
                 rest = &rest[matched.end()..];
+                if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                columns.subsystem = Some(matched.as_str().to_string());
             }
             PortalConsoleColumn::Category => {
                 let captures = category_pattern().captures(rest)?;
