@@ -20,7 +20,7 @@ import {
   type UnifiedTimeline,
 } from "./unified-timeline";
 import { timelineStripLayout } from "./evtx-timeline-strip";
-import { unplacedMessageNotice } from "./evtx-unplaced";
+import { messagePreviewProps, unplacedMessageNotice } from "./evtx-unplaced";
 
 /**
  * Evidence rows listed under one correlation edge. A display cap of this view: an edge's evidence is
@@ -464,7 +464,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                       {originContext(entry.origin)}
                     </span>
                     <span style={{ color: tokens.colorNeutralForeground3 }}>No timestamp</span>
-                    {entry.message && <div style={unplacedMessageStyle}>{entry.message}</div>}
+                    {entry.message && <div {...messagePreviewProps(entry)} style={unplacedMessageStyle}>{entry.message}</div>}
                   </div>
                 ))}
               </div>
@@ -621,7 +621,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                       whiteSpace: "nowrap",
                       color: tokens.colorNeutralForeground1,
                     }}
-                    title={item.message}
+                    {...messagePreviewProps(item, item.message)}
                   >
                     {item.message}
                   </span>
@@ -645,7 +645,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                 >
                   {isEventOrigin(unplaced.origin) ? "Unplaced event" : "Unplaced log"}: no timestamp ·{" "}
                   {originContext(unplaced.origin)}
-                  {unplaced.message && <div style={unplacedMessageStyle}>{unplaced.message}</div>}
+                  {unplaced.message && <div {...messagePreviewProps(unplaced)} style={unplacedMessageStyle}>{unplaced.message}</div>}
                 </div>
               ))}
               {messageNotice && <div style={{ fontSize: `${smallFontSize}px` }}>{messageNotice}</div>}

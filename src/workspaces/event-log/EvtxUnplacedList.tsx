@@ -29,6 +29,7 @@ import {
   WAIT_FOR_UPDATE_REASON,
   describeUnplaced,
   logViewerLines,
+  messagePreviewProps,
   notPlacedCaption,
   openAtLineAvailability,
   unplacedCopyText,
@@ -209,7 +210,7 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
                 </Button>
               )}
               {row.message && (
-                <span style={{ flexBasis: "100%", minWidth: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                <span {...messagePreviewProps(row)} style={{ flexBasis: "100%", minWidth: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
                   {row.message}
                 </span>
               )}

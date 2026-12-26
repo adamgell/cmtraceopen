@@ -173,6 +173,17 @@ export function unplacedHeader(view: UnplacedView): string {
     : `${count(view.total)} items carry no timestamp. ${NO_ORDER}`;
 }
 
+const PROJECTED_MESSAGE_NOTE = "The displayed message is a placeholder.";
+
+export function messagePreviewProps(row: Pick<UnplacedItem, "messageProjected">, title?: string) {
+  if (row.messageProjected !== true) return { title };
+  return {
+    role: "note",
+    "aria-description": PROJECTED_MESSAGE_NOTE,
+    title: title ? `${PROJECTED_MESSAGE_NOTE}\n${title}` : PROJECTED_MESSAGE_NOTE,
+  };
+}
+
 /** Count visible messages only. Unlisted rows have their own omission notice. */
 export function unplacedMessageNotice(
   rows: readonly Pick<UnplacedItem, "message" | "messageProjected">[],
@@ -180,7 +191,7 @@ export function unplacedMessageNotice(
   const shown = rows.filter((row) => row.message.length > 0);
   const projected = shown.filter((row) => row.messageProjected).length;
   if (projected === 0) return null;
-  if (shown.length === 1) return "The displayed message is a placeholder.";
+  if (shown.length === 1) return PROJECTED_MESSAGE_NOTE;
   const noun = projected === 1 ? "is a placeholder" : "are placeholders";
   return `${count(projected)} of ${count(shown.length)} displayed messages ${noun}.`;
 }

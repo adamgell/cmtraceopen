@@ -245,6 +245,27 @@ describe("UnifiedTimelineView", () => {
     expect(screen.queryByText("0 events")).not.toBeInTheDocument();
   });
 
+  it.each(["unplaced", "mixed", "placed"] as const)("distinguishes an individual placeholder from identical genuine timeline text (%s)", (mode) => {
+    const message = "Message omitted by the preview limit";
+    const flags = [{ messageProjected: false }, { messageProjected: true }, {}];
+    const items = mode === "placed"
+      ? flags.map((flag, i) => ({ ...timeline.items[0], timestampMs: i + 1, message, ...flag }))
+      : mode === "mixed" ? timeline.items : [];
+    const unplaced = mode === "placed" ? [] : flags.map((flag) => ({ ...timeline.unplaced[0], message, ...flag }));
+    render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, items, unplaced })} />);
+    const texts = screen.getAllByText(message);
+    expect(texts).toHaveLength(3);
+    texts.forEach((text, index) => {
+      expect(text.textContent).toBe(message);
+      expect.soft(text.getAttribute("aria-description") ?? "").toMatch(index === 1 ? /placeholder/i : /^$/);
+      expect.soft(/placeholder/i.test(text.title)).toBe(index === 1);
+      expect(text.getAttribute("role")).toBe(index === 1 ? "note" : null);
+      expect(text).not.toHaveAttribute("tabindex");
+      if (mode === "placed") expect(text.title).toContain(message);
+    });
+    if (mode !== "placed") expect(screen.getByText("1 of 3 displayed messages is a placeholder.")).toBeInTheDocument();
+  });
+
   it("reports genuine zero counts for a completed empty timeline", () => {
     render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, items: [], unplaced: [] })} />);
     expect(screen.getByText("0 log lines")).toBeInTheDocument();

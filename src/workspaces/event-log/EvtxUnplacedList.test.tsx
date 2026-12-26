@@ -134,6 +134,30 @@ describe("what it shows", () => {
     expect(rows[2]).toHaveTextContent("record 88001");
   });
 
+  it("distinguishes an individual placeholder from identical genuine unplaced text", async () => {
+    const message = "Message omitted by the preview limit";
+    const items = [
+      { ...eventItem(1), message, messageProjected: false },
+      { ...eventItem(2), message, messageProjected: true },
+      { ...logItem(7), message },
+    ];
+    mount({ list: { items, total: 3 } });
+    const rows = within(screen.getByRole("list", { name: "Unplaced entries" })).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    expect(screen.getByText("1 of 3 displayed messages is a placeholder.")).toBeInTheDocument();
+    rows.forEach((row, index) => {
+      const text = within(row).getByText(message);
+      expect(text.textContent).toBe(message);
+      expect.soft(text.getAttribute("aria-description") ?? "").toMatch(index === 1 ? /placeholder/i : /^$/);
+      expect.soft(/placeholder/i.test(text.title)).toBe(index === 1);
+      expect(text.getAttribute("role")).toBe(index === 1 ? "note" : null);
+      expect(text).not.toHaveAttribute("tabindex");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(onReply).toHaveBeenCalled());
+    expect(writeText).toHaveBeenCalledWith(unplacedCopyText(describeUnplaced({ items: [eventItem(1), eventItem(2), logItem(7)], total: 3 })));
+  });
+
   it("shows projected messages with their origins while keeping copies and navigation scoped", async () => {
     singleFileViewer();
     const entries = useLogStore.getState().entries;
