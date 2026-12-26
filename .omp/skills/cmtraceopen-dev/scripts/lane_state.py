@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 from typing import Callable, Iterator, NamedTuple, NoReturn, Protocol, Sequence
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 FEATURE_OWNER_STATES = ("active", "blocked", "released")
@@ -396,6 +396,18 @@ def _read_hashed_json_uri(
 ) -> dict[str, object]:
     uri = _require_nonempty_string(uri_value, f"{label}.uri")
     expected_sha256 = _require_sha256(sha256_value, f"{label}.sha256")
+    path = _local_artifact_path(uri, label)
+    actual_sha256, content = _read_artifact_bytes(path, label)
+    if actual_sha256 != expected_sha256:
+        _fail(f"{label}.sha256 does not match artifact content")
+    try:
+        text = content.decode("utf-8")
+    except UnicodeError as error:
+        raise ValueError(f"{label} is not valid UTF-8") from error
+    return decode_json_object(text, uri)
+
+
+def _local_artifact_path(uri: str, label: str) -> Path:
     parsed = urlparse(uri)
     if (
         parsed.scheme != "file"
@@ -410,8 +422,14 @@ def _read_hashed_json_uri(
         raise ValueError(f"{label}.uri must identify a local path") from error
     if not path.is_absolute() or (os.name == "nt" and not re.fullmatch(r"[A-Za-z]:", path.drive)):
         _fail(f"{label}.uri must identify an absolute path on a local drive")
+    return path
+
+
+def _read_artifact_bytes(path: Path, label: str) -> tuple[str, bytes]:
     try:
         expected = path.lstat()
+        if stat.S_ISLNK(expected.st_mode):
+            _fail(f"{label} must not be a symlink")
         if not stat.S_ISREG(expected.st_mode):
             _fail(f"{label}.uri must identify a regular file")
         if os.name == "nt":
@@ -449,13 +467,7 @@ def _read_hashed_json_uri(
             _fail(f"{label} path changed while reading")
     except OSError as error:
         raise ValueError(f"cannot read {label}: {error}") from error
-    if digest.hexdigest() != expected_sha256:
-        _fail(f"{label}.sha256 does not match artifact content")
-    try:
-        text = b"".join(chunks).decode("utf-8")
-    except UnicodeError as error:
-        raise ValueError(f"{label} is not valid UTF-8") from error
-    return decode_json_object(text, uri)
+    return digest.hexdigest(), b"".join(chunks)
 
 
 def _read_observation_artifact(
@@ -1497,7 +1509,7 @@ def _worktree_path_identity(path: Path) -> dict[str, int]:
 def _registered_worktree_fields(repo: Path) -> dict[bytes, bytes]:
     output = _git_bytes(repo, "worktree", "list", "--porcelain", "-z")
     _normalized_worktree_registrations(output)
-    encoded_path = os.fsencode(str(repo))
+    encoded_path = os.fsencode(repo.as_posix())
     matches: list[dict[bytes, bytes]] = []
     for record in output[:-2].split(b"\0\0"):
         fields: dict[bytes, bytes] = {}
@@ -2086,8 +2098,8 @@ def _non_symlink_parent_chain(path: Path) -> tuple[tuple[int, int, int], ...]:
             raise ValueError(
                 f"cannot inspect protected control parent {current}: {error}"
             ) from error
-        if stat.S_ISLNK(info.st_mode):
-            _fail(f"protected control path contains symlink: {current}")
+        if stat.S_ISLNK(info.st_mode) or (os.name == "nt" and _is_reparse_point(info)):
+            _fail(f"protected control path contains symlink or reparse point: {current}")
         if not stat.S_ISDIR(info.st_mode):
             _fail(f"protected control parent is not a directory: {current}")
         identities.append((info.st_dev, info.st_ino, info.st_mode))
@@ -3747,58 +3759,10 @@ def _validate_root_snapshot_payload(snapshot: dict[str, object]) -> None:
 def _read_valid_root_snapshot_artifact(
     artifact_uri: str,
 ) -> tuple[str, dict[str, object]]:
-    parsed = urlparse(artifact_uri)
-    if (
-        parsed.scheme != "file"
-        or parsed.netloc not in {"", "localhost"}
-        or parsed.query
-        or parsed.fragment
-    ):
-        _fail("root snapshot artifact must be a local file:// URI")
-    artifact_path = Path(unquote(parsed.path))
+    label = "root snapshot artifact"
+    artifact_path = _local_artifact_path(artifact_uri, label)
     before_parents = _non_symlink_parent_chain(artifact_path)
-    file_descriptor: int | None = None
-    try:
-        expected = artifact_path.lstat()
-        if stat.S_ISLNK(expected.st_mode):
-            _fail("root snapshot artifact must not be a symlink")
-        if not stat.S_ISREG(expected.st_mode):
-            _fail("root snapshot artifact must be a regular file")
-        file_descriptor = os.open(
-            artifact_path,
-            os.O_RDONLY | os.O_NOFOLLOW,
-        )
-        opened = os.fstat(file_descriptor)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or _stable_stat_identity(expected)
-            != _stable_stat_identity(opened)
-        ):
-            _fail("root snapshot artifact changed while opening")
-        digest = hashlib.sha256()
-        content = bytearray()
-        while chunk := os.read(file_descriptor, ARTIFACT_HASH_CHUNK_SIZE):
-            digest.update(chunk)
-            content.extend(chunk)
-        if (
-            _stable_stat_identity(opened)
-            != _stable_stat_identity(os.fstat(file_descriptor))
-        ):
-            _fail("root snapshot artifact changed while reading")
-    except OSError as error:
-        raise ValueError(f"cannot read root snapshot artifact: {error}") from error
-    finally:
-        if file_descriptor is not None:
-            os.close(file_descriptor)
-    try:
-        current = artifact_path.lstat()
-    except OSError as error:
-        raise ValueError(f"cannot verify root snapshot artifact: {error}") from error
-    if (
-        _stable_stat_identity(expected)
-        != _stable_stat_identity(current)
-    ):
-        _fail("root snapshot artifact changed while reading")
+    digest, content = _read_artifact_bytes(artifact_path, label)
     if before_parents != _non_symlink_parent_chain(artifact_path):
         _fail("root snapshot artifact path changed while reading")
     try:
@@ -3809,7 +3773,7 @@ def _read_valid_root_snapshot_artifact(
         ) from error
     snapshot = decode_json_object(artifact_text, str(artifact_path))
     _validate_root_snapshot_payload(snapshot)
-    return digest.hexdigest(), snapshot
+    return digest, snapshot
 
 
 def record_root_snapshot(

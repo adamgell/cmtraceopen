@@ -2685,6 +2685,23 @@ class PathOwnershipTests(unittest.TestCase):
 
 
 class WorktreeIdentityTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Git for Windows")
+    def test_registered_worktree_matches_native_windows_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            primary, head_sha = create_git_repo(root)
+            worktree = root / "registered lane"
+            run_git(primary, "worktree", "add", "--quiet", "-b", "lane", str(worktree), head_sha)
+
+            try:
+                observed = lane_state.observe_lane_worktree(worktree)
+            except ValueError as error:
+                self.fail(f"Git-registered Windows worktree was rejected: {error}")
+
+            self.assertEqual(str(worktree), observed["worktree"])
+            self.assertEqual("lane", observed["branch"])
+            self.assertEqual(head_sha, observed["headSha"])
+
     def test_check_paths_rejects_symlink_replacement_without_touching_target(
         self,
     ) -> None:
@@ -3183,7 +3200,7 @@ class RootSnapshotTests(unittest.TestCase):
             root = Path(directory)
             manifest = lane_state.empty_manifest()
             path = write_manifest(root, manifest)
-            artifact = root / "large-snapshot.json"
+            artifact = root / "large snapshot %20.json"
             artifact_bytes = json.dumps(
                 root_snapshot_fixture(),
                 sort_keys=True,
