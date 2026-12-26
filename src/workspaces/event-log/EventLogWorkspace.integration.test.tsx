@@ -48,7 +48,7 @@ import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import { useEvtxStore } from "./evtx-store";
 import { EventLogWorkspace } from "./EventLogWorkspace";
-import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
+import { scopeDisclosure, type ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
@@ -416,6 +416,17 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       expect(await publishedScope()).toEqual({
         visibleCount: 1, loadedCount: 1, visibleTextCount: 1, textLogCount: 1,
       });
+    });
+
+    it("discloses filtered archive rows while all events and open logs remain visible", async () => {
+      seed([RECORD, { ...RECORD, id: 2, originKind: "log", eventRecordId: 0, eventId: 0 }]);
+      useLogStore.setState({ entries: [logEntry(1)], sourceOpenMode: "merged" });
+      useEvtxStore.setState({ filterEventIds: "42" });
+      render(<EventLogWorkspace />);
+      const scope = await publishedScope();
+      expect(scope).toMatchObject({ visibleCount: 1, loadedCount: 1, textLogCount: 1 });
+      expect(scope.textLogsScoped).toBeUndefined();
+      expect(scopeDisclosure(scope)?.strengthNote).toMatch(/archived text/i);
     });
 
     it("reports only the active file's analysis entries to the rail", async () => {

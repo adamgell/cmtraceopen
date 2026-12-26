@@ -3,7 +3,8 @@
  * 8.13, the Chains tab steps and the Details context rows). One component, so there is one pair of
  * colors to measure.
  *
- * EVT is the selection triplet's fill with its text (colorPaletteBlue Background2 / Foreground2).
+ * EVT uses the selection fill and text, with a `markOutline("selected")` boundary so the chip
+ * stays distinct when its row or card has the same selection fill.
  * LOG is colorNeutralBackground3 with Foreground2: the spec names bg4, but Foreground2 on bg4 is
  * 4.36:1 in solarized-dark, under the 4.5:1 text floor, and on bg3 it is at least 4.86:1 in every
  * theme. The kind is also said in words (`role="img"` with a name and a tooltip), since the three
@@ -31,7 +32,14 @@ export function EvtxKindChip({ chip }: EvtxKindChipProps) {
   const fontSize = Math.max(10, correlationSizes(useUiStore((s) => s.logListFontSize)).tick);
   const colors =
     chip === "EVT"
-      ? { backgroundColor: visuals.selection.background, color: visuals.selection.foreground }
+      ? {
+          backgroundColor: visuals.selection.background,
+          color: visuals.selection.foreground,
+          outlineColor: visuals.markOutline("selected"),
+          outlineStyle: "solid" as const,
+          outlineWidth: "1px",
+          outlineOffset: "-1px",
+        }
       : { backgroundColor: tokens.colorNeutralBackground3, color: tokens.colorNeutralForeground2 };
   return (
     <span
