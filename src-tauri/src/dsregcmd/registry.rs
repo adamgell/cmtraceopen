@@ -171,32 +171,113 @@ pub fn load_whfb_policy_evidence(bundle_path: &Path) -> DsregcmdWhfbPolicyEviden
     evidence
 }
 
+static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
+});
+static DWORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^dword:[0-9a-f]{8}$").expect("valid exported DWORD")
+});
+
+static HEX_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^hex(?:\([0-9a-f]{1,8}\))?:").expect("valid registry hex prefix")
+});
+static HEX_ROW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^[0-9a-f]{2}(?:,\s*[0-9a-f]{2})*(?:,\s*\\)?$")
+        .expect("valid registry hex row")
+});
+
+fn exported_dword(raw: &str) -> Option<u32> {
+    if !DWORD.is_match(raw) {
+        return None;
+    }
+    let (_, digits) = raw.split_once(':')?;
+    u32::from_str_radix(digits, 16).ok()
+}
+
+fn exported_string(raw: &str) -> Option<String> {
+    if !QUOTED.is_match(raw) {
+        return None;
+    }
+    match parse_registry_value(raw)? {
+        RegistryValue::String(text) => Some(text),
+        RegistryValue::Dword(_) => None,
+    }
+}
+
 pub fn load_os_version_evidence(bundle_path: &Path) -> Option<DsregcmdOsVersionEvidence> {
     let path = registry_file_path(bundle_path, OS_VERSION_FILE)?;
     let content = read_registry_export(&path, false)?;
-    let mut values = HashMap::new();
-    for (key, name, raw) in reg_named_values(&content) {
-        if !key.eq_ignore_ascii_case(
-            r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-        ) && !key.eq_ignore_ascii_case(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion")
-        {
+    let (mut build, mut number, mut ubr) = (None, None, None);
+    let (mut display, mut product, mut edition) = (None, None, None);
+    let mut in_root = false;
+    let mut continuing_hex = false;
+    for line in content.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with([';', '#']) {
             continue;
         }
-        if let Some(value) = raw.and_then(parse_registry_value) {
-            values.insert(name.trim_matches('"').to_ascii_lowercase(), value);
+        if let Some(key) = reg_key_header(line) {
+            continuing_hex = false;
+            in_root = key.eq_ignore_ascii_case(
+                r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            ) || key
+                .eq_ignore_ascii_case(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+            continue;
         }
+        if !in_root {
+            continue;
+        }
+        if continuing_hex {
+            in_root = HEX_ROW.is_match(line);
+            continuing_hex = line.ends_with('\\');
+            continue;
+        }
+        let (name, raw) = reg_field_or_damaged_name(line);
+        // Brackets outside a complete string can hide a damaged key boundary.
+        if raw.unwrap_or(line).contains(['[', ']']) && !raw.is_some_and(|v| QUOTED.is_match(v)) {
+            in_root = false;
+            continue;
+        }
+        let field = match name.trim_matches('"').to_ascii_lowercase().as_str() {
+            "currentbuild" => &mut build,
+            "currentbuildnumber" => &mut number,
+            "displayversion" if raw.is_some() => &mut display,
+            "productname" if raw.is_some() => &mut product,
+            "editionid" if raw.is_some() => &mut edition,
+            "ubr" => {
+                let revision = raw.and_then(|v| {
+                    exported_dword(v)
+                        .or_else(|| registry_dword(&RegistryValue::String(exported_string(v)?)))
+                });
+                record_vote(&mut ubr, revision);
+                continue;
+            }
+            _ => {
+                // An unrecognized row could be a header with both brackets missing.
+                in_root = raw.is_some_and(|value| {
+                    if let Some(prefix) = HEX_PREFIX.find(value) {
+                        let bytes = &value[prefix.end()..];
+                        continuing_hex = bytes.ends_with('\\');
+                        return bytes.is_empty() || HEX_ROW.is_match(bytes);
+                    }
+                    QUOTED.is_match(value) || DWORD.is_match(value)
+                });
+                continue;
+            }
+        };
+        record_vote(field, raw.and_then(exported_string));
     }
 
+    let current_build = match build {
+        Some(None) => None,
+        Some(Some(text)) if !text.trim().is_empty() => Some(text),
+        _ => number.flatten().filter(|text| !text.trim().is_empty()),
+    };
     Some(DsregcmdOsVersionEvidence {
-        current_build: ["CurrentBuild", "CurrentBuildNumber"]
-            .into_iter()
-            .find_map(|name| {
-                extract_string_value(&values, name).filter(|build| !build.trim().is_empty())
-            }),
-        display_version: extract_string_value(&values, "DisplayVersion"),
-        product_name: extract_string_value(&values, "ProductName"),
-        ubr: extract_dword_value(&values, "UBR"),
-        edition_id: extract_string_value(&values, "EditionID"),
+        current_build,
+        display_version: display.flatten(),
+        product_name: product.flatten(),
+        ubr: ubr.flatten(),
+        edition_id: edition.flatten(),
     })
 }
 
@@ -250,19 +331,6 @@ pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> 
 pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollmentEvidence> {
     let path = registry_file_path(bundle_path, ENROLLMENTS_FILE)?;
     let content = read_registry_export(&path, true)?;
-    static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"^"(?:\\.|[^"\\])*"$"#).expect("valid registry string")
-    });
-    static DWORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^dword:[0-9a-f]{8}$").expect("valid exported DWORD")
-    });
-    static HEX_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^hex(?:\([0-9a-f]{1,8}\))?:").expect("valid registry hex prefix")
-    });
-    static HEX_ROW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^[0-9a-f]{2}(?:,\s*[0-9a-f]{2})*(?:,\s*\\)?$")
-            .expect("valid registry hex row")
-    });
     let mut continuing_hex = false;
     let mut saw_key = false;
     let mut enrollment_key = false;
@@ -404,18 +472,10 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // A malformed name casts an unknown vote even alongside a valid duplicate.
             let state = value
                 .filter(|_| raw_name.eq_ignore_ascii_case("\"EnrollmentState\""))
-                .filter(|raw| DWORD.is_match(raw))
-                .and_then(|raw| raw.split_once(':'))
-                .and_then(|(_, digits)| u32::from_str_radix(digits, 16).ok());
+                .and_then(exported_dword);
             record_vote(&mut fields.state, state);
         } else if name.eq_ignore_ascii_case("UPN") || name.eq_ignore_ascii_case("ProviderID") {
-            let text = value
-                .filter(|raw| QUOTED.is_match(raw))
-                .and_then(parse_registry_value)
-                .and_then(|value| match value {
-                    RegistryValue::String(text) => Some(text),
-                    RegistryValue::Dword(_) => None,
-                });
+            let text = value.and_then(exported_string);
             let field = if name.eq_ignore_ascii_case("UPN") {
                 &mut fields.upn
             } else {

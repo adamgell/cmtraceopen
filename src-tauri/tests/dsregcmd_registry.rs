@@ -57,6 +57,71 @@ fn os_build_and_ubr_belong_only_to_the_current_version_root() {
 }
 
 #[test]
+fn os_claims_require_agreement_across_machine_hive_aliases() {
+    let short = ROOT
+        .replace("HKEY_LOCAL_MACHINE", "HKLM")
+        .to_ascii_lowercase();
+    for field in ["CurrentBuild", "CurrentBuildNumber"] {
+        let root = format!(
+            r#"[{ROOT}]
+"{field}"="26100"
+"UBR"=dword:00000000"#
+        );
+        for (build, ubr, expected) in [
+            ("26100", "00000000", (Some("26100".into()), Some(0))),
+            ("22631", "00000000", (None, Some(0))),
+            ("26100", "00000063", (Some("26100".into()), None)),
+        ] {
+            let alias = format!(
+                r#"[{short}]
+"{}"="{build}"
+"ubr"=dword:{ubr}"#,
+                field.to_ascii_lowercase()
+            );
+            for body in [format!("{root}\n{alias}"), format!("{alias}\n{root}")] {
+                assert_eq!(load_build(&body), expected, "{body}");
+            }
+        }
+    }
+}
+
+#[test]
+fn os_claims_ignore_unquoted_build_number_after_blank_build() {
+    let body = format!(
+        r#"[{ROOT}]
+"CurrentBuild"=""
+"CurrentBuildNumber"=26100
+"UBR"=dword:00000000"#
+    );
+    assert_eq!(load_build(&body), (None, Some(0)));
+}
+
+#[test]
+fn os_claims_stop_at_damaged_headers_and_repeated_preambles() {
+    let claims_after = |line: &str| {
+        load_build(&format!(
+            r#"[{ROOT}]
+{line}
+"CurrentBuild"="99999"
+"UBR"=dword:00000063"#
+        ))
+    };
+    assert_eq!(
+        claims_after(r#""ProductName"="Windows 11 [Enterprise]""#),
+        (Some("99999".into()), Some(99))
+    );
+    let child = format!(r"{ROOT}\Diagnostics");
+    for boundary in [
+        format!("{child}]"),
+        child.replace("HKEY", "HKE"),
+        child,
+        "REGEDIT4".into(),
+    ] {
+        assert_eq!(claims_after(&boundary), (None, None), "{boundary}");
+    }
+}
+
+#[test]
 fn blank_build_number_does_not_supply_a_missing_build() {
     let body = format!(
         r#"[{ROOT}]
