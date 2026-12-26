@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "privacy-safe-deterministic-export",
   "workload": "device/windows/updates",
   "description": "Tenant-shaped values reach the snapshot and must not survive the default export. The projection is a pure function of the snapshot.",

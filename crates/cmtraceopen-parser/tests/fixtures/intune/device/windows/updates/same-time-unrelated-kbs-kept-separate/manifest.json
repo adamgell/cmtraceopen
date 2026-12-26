@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "same-time-unrelated-kbs-kept-separate",
   "workload": "device/windows/updates",
   "description": "Two unrelated updates transact at the same instant. Shared timestamps never merge them; only explicit update identity does.",

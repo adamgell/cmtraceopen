@@ -14,15 +14,18 @@
 //! [`WU_CLIENT_EVENTS`] and [`MDM_EVENTS`] are the ids this build maps. An id
 //! outside them is *not* dropped: it is counted in
 //! [`super::models::UpdateInputCoverage`], so "this build does not understand
-//! this event" stays distinguishable from "nothing happened". Adapters that
-//! decode a newer schema can steer classification through the documented
-//! named-data keys below without this table changing.
+//! this event" stays distinguishable from "nothing happened". Adapter keys can
+//! describe an unmapped client id when the record has no template version.
+//! An explicit version must be supported for that particular event id.
 
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::intune::evidence::{IntuneErrorCode, IntuneNamedValue};
+use crate::intune::evidence::{
+    IntuneErrorCode, IntuneNamedValue, IntuneObservationContext, IntuneRegistryProvenance,
+    IntuneSourceKind,
+};
 use crate::intune::normalized::{
     NormalizedEventLevel, NormalizedSettingOutcome, NormalizedSettingReport, NormalizedWindowsEvent,
 };
@@ -67,8 +70,8 @@ pub const NAMED_ERROR_CODE: &str = "errorCode";
 /// Update service GUID, as the update client names it. This is the single most
 /// load-bearing field in the leaf: it is what the client *actually scanned*.
 ///
-/// Present only in the v1 templates of events 19, 20, 25, 26, 31, 41, and 44, so
-/// its absence is normal and never treated as a fault.
+/// Among the mapped templates, only version 1 of events 19, 20, 25 and 26
+/// carries this field. Its absence is normal.
 pub const NAMED_SERVICE_GUID: &str = "serviceGuid";
 /// Number of updates a successful detection found, as event 26 names it.
 pub const NAMED_UPDATE_COUNT: &str = "updateCount";
@@ -129,10 +132,10 @@ const UPDATE_SERVICE_IDS: [(&str, UpdateSource); 6] = [
     ("3da21691-e39d-4da6-8a4b-b43877bcb1b7", UpdateSource::Wsus),
 ];
 
-/// The all-zero service id the client emits when no service is specified. It
-/// names nothing, so it must not become an `Unknown` source that then
-/// participates in a mismatch comparison.
-const UNSPECIFIED_SERVICE_ID: &str = "00000000-0000-0000-0000-000000000000";
+/// An all-zero GUID identifies neither a service nor an activity.
+pub(super) fn nonzero_guid_body(raw: &str) -> Option<&str> {
+    guid_body(raw).filter(|id| *id != "00000000-0000-0000-0000-000000000000")
+}
 
 /// Resolve a service GUID to the source it identifies.
 ///
@@ -140,19 +143,52 @@ const UNSPECIFIED_SERVICE_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// discarded: the raw id is the only thing a human has to work from when
 /// Microsoft adds a service.
 pub fn source_for_service_id(raw: &str) -> Option<UpdateSource> {
-    let trimmed = raw.trim().trim_start_matches('{').trim_end_matches('}');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    if lowered == UNSPECIFIED_SERVICE_ID {
-        return None;
-    }
+    let raw = raw.trim();
+    let id = nonzero_guid_body(raw)?;
     UPDATE_SERVICE_IDS
         .iter()
-        .find(|(id, _)| *id == lowered)
+        .find(|(known, _)| known.eq_ignore_ascii_case(id))
         .map(|(_, source)| source.clone())
-        .or_else(|| Some(UpdateSource::Unknown(raw.trim().to_owned())))
+        .or_else(|| Some(UpdateSource::Unknown(raw.to_owned())))
+}
+
+/// An error denotes disagreement between two valid service GUIDs.
+pub(super) fn client_service_source(
+    event: &NormalizedWindowsEvent,
+) -> Result<Option<UpdateSource>, ()> {
+    if !matches!(
+        (event.event_version, event.event_id),
+        (None | Some(1), 19 | 20 | 25 | 26)
+    ) {
+        return Ok(None);
+    }
+
+    let mut found: Option<(&str, &str)> = None;
+    let mut malformed = false;
+    for raw in event
+        .named_data
+        .iter()
+        .filter(|value| value.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID))
+        .map(|value| value.value.trim())
+    {
+        let Some(id) = nonzero_guid_body(raw) else {
+            malformed = true;
+            continue;
+        };
+        if let Some((first, chosen)) = found {
+            if !first.eq_ignore_ascii_case(id) {
+                return Err(());
+            }
+            // Equivalent GUIDs retain a captured spelling independent of field order.
+            found = Some((first, chosen.min(raw)));
+        } else {
+            found = Some((id, raw));
+        }
+    }
+    if malformed {
+        return Ok(None);
+    }
+    Ok(found.and_then(|(_, raw)| source_for_service_id(raw)))
 }
 
 // ── Event tables ────────────────────────────────────────────────────────────
@@ -238,15 +274,15 @@ pub const WSUS_SERVER_VALUE: &str = "WUServer";
 /// Value name that turns the WSUS redirection on. Absent or `0` means the device
 /// scans Windows Update, not WSUS.
 pub const USE_WU_SERVER_VALUE: &str = "UseWUServer";
-/// Update CSP value that points update-for-Business scan-source policy at a
-/// WSUS server. Without it the four values below have no effect.
+/// Endpoint required for a policy-driven WSUS selection. A public selection
+/// needs no endpoint, and the endpoint alone does not select WSUS.
 pub const UPDATE_SERVICE_URL_VALUE: &str = "UpdateServiceUrl";
 
 /// Update-for-Business value names that select a policy-driven scan source.
 ///
 /// Documented semantics: `0` selects Windows Update, `1` (the default) selects
 /// Windows Server Update Services.
-const POLICY_DRIVEN_SOURCE_VALUES: [&str; 4] = [
+pub(super) const POLICY_DRIVEN_SOURCE_VALUES: [&str; 4] = [
     "SetPolicyDrivenUpdateSourceForQualityUpdates",
     "SetPolicyDrivenUpdateSourceForFeatureUpdates",
     "SetPolicyDrivenUpdateSourceForDriverUpdates",
@@ -260,12 +296,23 @@ fn kb_re() -> &'static Regex {
     CELL.get_or_init(|| Regex::new(r"(?i)\bKB\s*(\d{6,8})\b").unwrap())
 }
 
-fn guid_re() -> &'static Regex {
+pub(super) fn guid_body(raw: &str) -> Option<&str> {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(r"(?i)\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?")
-            .unwrap()
-    })
+    let pattern = CELL.get_or_init(|| {
+        Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").unwrap()
+    });
+    let raw = raw.trim();
+    let id = raw
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(raw);
+    pattern.is_match(id).then_some(id)
+}
+
+pub(super) fn valid_windows_build(value: &str) -> bool {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| Regex::new(r"^[0-9]{1,5}(?:\.[0-9]{1,5})?$").unwrap())
+        .is_match(value)
 }
 
 fn hresult_re() -> &'static Regex {
@@ -324,6 +371,23 @@ pub fn error_code(raw: &str) -> Option<IntuneErrorCode> {
     })
 }
 
+/// A supplied hex field must independently represent a Windows error code.
+pub(super) fn checked_error_hex(code: &IntuneErrorCode) -> Option<&str> {
+    let hex = code.hex.as_deref()?;
+    let digits = hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X"))?;
+    if !(1..=8).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let number = u32::from_str_radix(digits, 16).ok()?;
+    if code
+        .decimal
+        .is_some_and(|n| n != i64::from(number) && n != i64::from(number as i32))
+    {
+        return None;
+    }
+    Some(hex)
+}
+
 /// The revision number a named value states, or nothing when it states none.
 ///
 /// A revision is a number, so a value that is not one is not a revision: it would
@@ -339,39 +403,24 @@ fn normalize_revision(value: &str) -> Option<String> {
         .map(|number| number.to_string())
 }
 
-/// Extract an update identity from named data first, then from free text.
-///
-/// Named data wins because it is structured; free text is a fallback for
-/// supplemental formats that carry no schema at all.
+/// Read the update GUID only from `updateGuid`. A message can name an
+/// unrelated activity or service GUID, but can still supply a KB article.
 pub fn update_key_from(named_data: &[IntuneNamedValue], text: Option<&str>) -> UpdateKey {
-    let mut key = UpdateKey {
+    UpdateKey {
         update_id: named(named_data, NAMED_UPDATE_GUID).and_then(|value| normalize_guid(&value)),
         kb_article: named(named_data, NAMED_KB_ARTICLE_IDS)
             .as_deref()
-            .and_then(first_kb),
+            .and_then(first_kb)
+            .or_else(|| {
+                named(named_data, NAMED_UPDATE_TITLE)
+                    .as_deref()
+                    .and_then(first_kb)
+            })
+            .or_else(|| text.and_then(first_kb)),
         revision: named(named_data, NAMED_UPDATE_REVISION)
             .as_deref()
             .and_then(normalize_revision),
-    };
-
-    if let Some(text) = text {
-        if key.kb_article.is_none() {
-            key.kb_article = first_kb(text);
-        }
-        if key.update_id.is_none() {
-            key.update_id = guid_re()
-                .find(text)
-                .and_then(|found| normalize_guid(found.as_str()));
-        }
     }
-
-    if key.kb_article.is_none() {
-        if let Some(title) = named(named_data, NAMED_UPDATE_TITLE) {
-            key.kb_article = first_kb(&title);
-        }
-    }
-
-    key
 }
 
 /// Canonical form of a supplied update id, or `None` when it is not a GUID.
@@ -386,12 +435,7 @@ pub fn update_key_from(named_data: &[IntuneNamedValue], text: Option<&str>) -> U
 /// carry the same string. The value itself still reaches the export through the
 /// record's named data, so nothing is hidden by refusing to use it as a key.
 fn normalize_guid(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_start_matches('{').trim_end_matches('}');
-    let candidate = guid_re().find(trimmed)?;
-    if candidate.as_str().len() != trimmed.len() {
-        return None;
-    }
-    Some(format!("{{{}}}", trimmed.to_ascii_lowercase()))
+    Some(format!("{{{}}}", guid_body(raw)?.to_ascii_lowercase()))
 }
 
 fn first_kb(text: &str) -> Option<String> {
@@ -550,12 +594,24 @@ pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<Polic
     })
 }
 
+pub(super) fn machine_registry(
+    context: &IntuneObservationContext,
+) -> Option<&IntuneRegistryProvenance> {
+    if context.provenance.source_kind != IntuneSourceKind::Registry {
+        return None;
+    }
+    let registry = context.provenance.registry.as_ref()?;
+    (registry.hive.eq_ignore_ascii_case("HKLM")
+        || registry.hive.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE"))
+    .then_some(registry)
+}
+
 /// Classify one registry fact into a policy observation.
 ///
 /// Only the values that decide the effective update source are modeled. Others
 /// are retained by the caller as context but make no claim.
 pub fn classify_registry_fact(fact: &UpdateRegistryFact) -> Option<PolicyObservation> {
-    let registry = fact.context.provenance.registry.as_ref()?;
+    let registry = machine_registry(&fact.context)?;
     let key = registry.key.trim_start_matches('\\');
     let value_name = registry.value_name.as_deref().unwrap_or_default();
     let value = fact.value.as_deref().unwrap_or_default();
@@ -600,26 +656,18 @@ pub fn classify_registry_fact(fact: &UpdateRegistryFact) -> Option<PolicyObserva
         Some(UpdateSource::Wsus)
     } else {
         None
-    };
-
-    let signal = if source.is_some() {
-        PolicySignal::EffectiveSource
-    } else if key.eq_ignore_ascii_case(POLICY_MANAGER_UPDATE_KEY) {
-        PolicySignal::Applied
-    } else {
-        return None;
-    };
+    }?;
 
     Some(PolicyObservation {
         context: fact.context.clone(),
-        signal,
+        signal: PolicySignal::EffectiveSource,
         setting_uri: Some(format!("{}\\{}", registry.key, value_name)),
         setting_id: Some(value_name.to_owned()),
         policy_id: None,
         value: fact.value.clone(),
         error: None,
         event_id: None,
-        source,
+        source: Some(source),
         named_data: fact.named_data.clone(),
     })
 }
@@ -662,7 +710,7 @@ pub enum EventClassification {
     Policy(Box<PolicyObservation>),
     /// An update-chain reading, routed to the update chain.
     Update(Box<UpdateObservation>),
-    /// A modeled provider, but an event id this build does not map.
+    /// A modeled provider whose event id or template version is unmapped.
     UnmappedEventId(u32),
     /// A provider this leaf does not model at all.
     UnknownProvider(String),
@@ -698,13 +746,16 @@ pub fn classify_event(event: &NormalizedWindowsEvent) -> EventClassification {
 
 /// Classify one `Microsoft-Windows-WindowsUpdateClient` event.
 ///
-/// Returns `None` when neither the id table nor the documented adapter keys can
-/// say what phase the event belongs to. That `None` becomes an explicit unmapped
-/// count, never a silent drop.
+/// Unsupported templates return `None` so the caller records a coverage gap.
 pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<UpdateObservation> {
-    let (mut phase, mut outcome) = match wu_client_event(event.event_id) {
-        Some(mapped) => mapped,
-        None => adapter_phase(&event.named_data)?,
+    // Every mapped id has version 0. Only the listed ids also have version 1.
+    // https://github.com/repnz/etw-providers-docs/blob/d5f68e8acda5da154ab44e405b610dd8c2ba1164/Manifests-Win10-18990/Microsoft-Windows-WindowsUpdateClient.xml
+    let mapped = wu_client_event(event.event_id);
+    let (mut phase, mut outcome) = match event.event_version {
+        None => mapped.or_else(|| adapter_phase(&event.named_data))?,
+        Some(0) => mapped?,
+        Some(1) if matches!(event.event_id, 19 | 20 | 25 | 26 | 31 | 41 | 43 | 44) => mapped?,
+        _ => return None,
     };
 
     // Event 26 reports how many updates a successful detection found. Zero is
@@ -742,9 +793,7 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
         error,
         activity_id: event.activity_id.clone(),
         event_id: Some(event.event_id),
-        source: named(&event.named_data, NAMED_SERVICE_GUID)
-            .as_deref()
-            .and_then(source_for_service_id),
+        source: client_service_source(event).ok().flatten(),
         title: named(&event.named_data, NAMED_UPDATE_TITLE),
         supplemental: None,
         named_data: event.named_data.clone(),

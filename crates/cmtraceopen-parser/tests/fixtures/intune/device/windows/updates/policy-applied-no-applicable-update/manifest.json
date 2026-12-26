@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "policy-applied-no-applicable-update",
   "workload": "device/windows/updates",
   "description": "Policy is applied and the update client completes a scan that finds nothing applicable. A successful scan with zero results is not a failure.",

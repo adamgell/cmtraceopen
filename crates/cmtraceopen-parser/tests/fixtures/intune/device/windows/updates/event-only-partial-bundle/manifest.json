@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "event-only-partial-bundle",
   "workload": "device/windows/updates",
   "description": "Only update-client events were collected. The update chain is conclusive; the policy chain is unknown rather than absent.",

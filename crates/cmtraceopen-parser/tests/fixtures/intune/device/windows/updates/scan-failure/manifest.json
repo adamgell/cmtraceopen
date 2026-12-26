@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "scan-failure",
   "workload": "device/windows/updates",
   "description": "Update policy applied cleanly and the update client still could not detect. The two conclusions are independent and must not be merged.",

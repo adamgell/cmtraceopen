@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "download-failure",
   "workload": "device/windows/updates",
   "description": "The update was offered and detected, then failed to download. This is a delivery-of-bits failure, not a policy or applicability problem.",

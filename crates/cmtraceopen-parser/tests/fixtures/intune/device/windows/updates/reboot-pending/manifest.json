@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "reboot-pending",
   "workload": "device/windows/updates",
   "description": "The update installed and a restart is outstanding. The update is staged, not complete.",

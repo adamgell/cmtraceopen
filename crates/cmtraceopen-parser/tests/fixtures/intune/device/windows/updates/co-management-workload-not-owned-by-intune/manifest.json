@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "co-management-workload-not-owned-by-intune",
   "workload": "device/windows/updates",
   "description": "The device is Intune-enrolled but Configuration Manager owns the update workload. Delivered Intune update policy is inert.",

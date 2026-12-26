@@ -92,6 +92,7 @@ fn scenario_root(scenario: &str) -> PathBuf {
 fn build_bundle(scenario: &str, manifest: &Value) -> UpdateEvidenceBundle {
     let root = scenario_root(scenario);
     let mut bundle = UpdateEvidenceBundle {
+        extraction_profile: manifest["extractionProfile"].as_str().map(str::to_owned),
         generated_at_utc: manifest["generatedAtUtc"]
             .as_str()
             .unwrap_or_default()
@@ -680,10 +681,45 @@ fn the_serialized_snapshot_keeps_its_documented_camel_case_shape() {
 // ── Redacted export ─────────────────────────────────────────────────────────
 
 #[test]
+fn device_edition_export_preserves_windows_editions_without_publishing_identity() {
+    let scenario = "co-management-workload-not-owned-by-intune";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let editions = [
+        (IntuneSensitivity::Public, "Enterprise"),
+        (
+            IntuneSensitivity::Sensitive,
+            "fixture.owner@example.invalid",
+        ),
+        (IntuneSensitivity::Public, "ABC123XYZ"),
+        (IntuneSensitivity::Restricted, "SERIAL0123456789"),
+    ]
+    .map(|(sensitivity, edition)| {
+        bundle.device.context.as_mut().unwrap().sensitivity = sensitivity;
+        bundle.device.edition = Some(edition.into());
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.device.edition.as_deref(), Some(edition));
+        redacted_export_projection(&snapshot)
+            .unwrap()
+            .device
+            .edition
+    });
+    assert_eq!(
+        editions,
+        [
+            Some("Enterprise".into()),
+            Some(REDACTED.into()),
+            Some(REDACTED.into()),
+            Some(REDACTED.into())
+        ]
+    );
+}
+
+#[test]
 fn the_default_export_carries_no_policy_value_and_no_file_path() {
     for scenario in SCENARIOS {
         let (snapshot, _, _) = analyze(scenario);
-        let exported = redacted_export_projection(&snapshot);
+        let exported = redacted_export_projection(&snapshot).expect("traceable fixture references");
 
         for observation in &exported.policy_chain.observations {
             if let Some(value) = &observation.value {
@@ -723,8 +759,10 @@ fn the_export_removes_the_tenant_shaped_values_the_privacy_scenario_plants() {
         "{scenario} must plant a tenant-shaped value for the export to remove"
     );
 
-    let exported =
-        serde_json::to_string(&redacted_export_projection(&snapshot)).expect("export serializes");
+    let exported = serde_json::to_string(
+        &redacted_export_projection(&snapshot).expect("traceable fixture references"),
+    )
+    .expect("export serializes");
     assert!(
         !exported.contains("wsus.example.invalid"),
         "{scenario}: the planted value survived the export"
@@ -742,11 +780,275 @@ fn the_export_removes_the_tenant_shaped_values_the_privacy_scenario_plants() {
 }
 
 #[test]
+fn export_keeps_coverage_citations_without_publishing_a_private_artifact_path() {
+    let path = r"\\lab-pc-365.example.invalid\Users\fixture.user\WindowsUpdate.log";
+    let bundle = UpdateEvidenceBundle {
+        coverage: vec![
+            coverage_entry(
+                path,
+                "windowsUpdateClient",
+                IntuneArtifactStatus::PermissionDenied,
+            ),
+            coverage_entry("cbs-log", "servicing", IntuneArtifactStatus::Available),
+        ],
+        ..Default::default()
+    };
+    let snapshot = analyze_update_bundle(&bundle);
+    assert!(snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.contains(path)));
+
+    let exported = redacted_export_projection(&snapshot).expect("traceable fixture references");
+    let serialized = serde_json::to_string(&exported).unwrap();
+    assert!(!serialized.contains("lab-pc-365.example.invalid"));
+    assert!(!serialized.contains("fixture.user"));
+    assert!(exported.coverage.iter().any(|c| c.artifact_id == "cbs-log"));
+    let gap = exported
+        .coverage
+        .iter()
+        .find(|c| c.status == IntuneArtifactStatus::PermissionDenied)
+        .expect("denied artifact stays visible");
+    assert_eq!(gap.family, "windowsUpdateClient");
+    assert!(!gap.artifact_id.is_empty());
+    let id = format!("{EVIDENCE_FINDING_PREFIX}/coverage-gap/{}", gap.artifact_id);
+    let finding = exported
+        .findings
+        .iter()
+        .find(|f| f.finding_id == id)
+        .expect("the coverage finding still identifies its artifact");
+    assert_eq!(finding.coverage_gap_ids, vec![gap.artifact_id.clone()]);
+}
+
+#[test]
+fn artifact_export_keeps_distinct_coverage_rows_and_gap_citations() {
+    let bundle = UpdateEvidenceBundle {
+        coverage: [
+            r"C:\Users\fixture.one\a.log",
+            r"D:\Users\fixture.two\a.log",
+            "coverage[0]",
+        ]
+        .into_iter()
+        .map(|id| coverage_entry(id, "servicing", IntuneArtifactStatus::Missing))
+        .collect(),
+        ..Default::default()
+    };
+    let snapshot = analyze_update_bundle(&bundle);
+    let exported = redacted_export_projection(&snapshot).expect("distinct coverage rows");
+    let ids: BTreeSet<_> = exported
+        .coverage
+        .iter()
+        .map(|row| &row.artifact_id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    for id in ids {
+        let expected = format!("{EVIDENCE_FINDING_PREFIX}/coverage-gap/{id}");
+        let finding = exported
+            .findings
+            .iter()
+            .find(|f| f.finding_id == expected)
+            .unwrap();
+        assert_eq!(
+            finding.coverage_gap_ids.as_slice(),
+            std::slice::from_ref(id)
+        );
+    }
+    assert!(!serde_json::to_string(&exported)
+        .unwrap()
+        .contains("fixture."));
+}
+
+#[test]
+fn artifact_export_preserves_the_corroborating_line_and_finding_join() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let mut manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let row = manifest["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["artifactId"] == "cbs-log")
+        .unwrap();
+    let path = r"\\fixture-host\Users\fixture.user\CBS.log";
+    row["artifactId"] = Value::from(path);
+    let snapshot = analyze_update_bundle(&build_bundle(scenario, &manifest));
+    let index = snapshot
+        .coverage
+        .iter()
+        .position(|row| row.artifact_id == path)
+        .unwrap();
+    let raw = evidence_ref(&format!("{path}#2"), path);
+    assert!(snapshot.findings.iter().any(|f| f.evidence.contains(&raw)));
+    let exported = redacted_export_projection(&snapshot).expect("covered log");
+    let id = &exported.coverage[index].artifact_id;
+    let citation = evidence_ref(&format!("{id}#2"), id);
+    assert!(exported
+        .update_chain
+        .transactions
+        .iter()
+        .any(|t| t.corroborating_evidence.contains(&citation)));
+    assert!(exported
+        .findings
+        .iter()
+        .any(|f| f.evidence.contains(&citation)));
+    let text = serde_json::to_string(&exported).unwrap();
+    assert!(!text.contains("fixture-host") && !text.contains("fixture.user"));
+}
+
+#[test]
+fn export_masks_an_unknown_coverage_family_without_losing_the_gap() {
+    use cmtraceopen_parser::intune::evidence::IntuneEvidenceRef;
+
+    let private = "private-wufb-host.example.invalid";
+    let artifact_id = "policy-report-gap";
+    let citation = IntuneEvidenceRef {
+        evidence_id: "policy-report-citation".into(),
+        source_artifact_id: artifact_id.into(),
+    };
+    let mut gap = coverage_entry(artifact_id, private, IntuneArtifactStatus::Missing);
+    gap.evidence = vec![citation.clone()];
+    let snapshot = analyze_update_bundle(&UpdateEvidenceBundle {
+        coverage: vec![
+            gap,
+            coverage_entry(
+                "mdm-admin-events",
+                "mdmDiagnostics",
+                IntuneArtifactStatus::Available,
+            ),
+            coverage_entry("cbs-log", "servicing", IntuneArtifactStatus::Available),
+        ],
+        ..Default::default()
+    });
+    let finding_id = format!("{EVIDENCE_FINDING_PREFIX}/coverage-gap/{artifact_id}");
+    assert!(snapshot
+        .coverage
+        .iter()
+        .any(|row| row.artifact_id == artifact_id && row.family == private));
+    assert!(snapshot
+        .findings
+        .iter()
+        .any(|finding| finding.finding_id == finding_id && finding.summary.contains(private)));
+
+    let projected = redacted_export_projection(&snapshot).unwrap();
+    let gap = projected
+        .coverage
+        .iter()
+        .find(|row| row.artifact_id == artifact_id)
+        .unwrap();
+    assert_eq!(gap.status, IntuneArtifactStatus::Missing);
+    let finding = projected
+        .findings
+        .iter()
+        .find(|finding| finding.finding_id == finding_id)
+        .unwrap();
+    assert_eq!(finding.coverage_gap_ids, vec![artifact_id.to_owned()]);
+    assert_eq!(finding.evidence, vec![citation]);
+    for (id, family) in [
+        ("mdm-admin-events", "mdmDiagnostics"),
+        ("cbs-log", "servicing"),
+    ] {
+        assert!(projected
+            .coverage
+            .iter()
+            .any(|row| row.artifact_id == id && row.family == family));
+    }
+    assert!(!serde_json::to_string(&projected).unwrap().contains(private));
+}
+
+#[test]
+fn artifact_export_refuses_a_private_reference_without_a_coverage_row() {
+    let mut row = coverage_entry(
+        "wu-client-events",
+        "windowsUpdateClient",
+        IntuneArtifactStatus::Available,
+    );
+    row.evidence
+        .push(evidence_ref("wu-42", r"C:\Users\fixture.user\other.evtx"));
+    let snapshot = analyze_update_bundle(&UpdateEvidenceBundle {
+        coverage: vec![row],
+        ..Default::default()
+    });
+    assert_eq!(redacted_export_projection(&snapshot).unwrap_err(),
+        cmtraceopen_parser::intune::device::windows::updates::UpdateBundleError::UnsafeExportReference);
+}
+
+#[test]
+fn artifact_export_refuses_an_ambiguous_private_coverage_target() {
+    let path = r"C:\Users\fixture.user\events.evtx";
+    let row = coverage_entry(path, "windowsUpdateClient", IntuneArtifactStatus::Missing);
+    let snapshot = analyze_update_bundle(&UpdateEvidenceBundle {
+        coverage: vec![row.clone(), row],
+        ..Default::default()
+    });
+    assert_eq!(redacted_export_projection(&snapshot).unwrap_err(),
+        cmtraceopen_parser::intune::device::windows::updates::UpdateBundleError::UnsafeExportReference);
+}
+
+#[test]
+fn export_limits_registry_provenance_to_update_locations_and_safe_value_names() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    let mut snapshot = analyze_update_bundle(&bundle);
+    let original = snapshot.policy_chain.observations[0].context.clone();
+    let registry = original.provenance.registry.as_ref().unwrap();
+    let hive = registry.hive.as_str();
+    let key = registry.key.as_str();
+    let clean = serde_json::to_string(&redacted_export_projection(&snapshot).unwrap()).unwrap();
+    assert!(clean.contains(&serde_json::to_string(hive).unwrap()));
+    assert!(clean.contains(&serde_json::to_string(key).unwrap()));
+
+    let private = "alice@example.invalid";
+    for (candidate_hive, candidate_key, forbidden) in [
+        (private, key, private),
+        (hive, r"SOFTWARE\alice@example.invalid", private),
+        (hive, r"SOFTWARE\UnrelatedFixture", "UnrelatedFixture"),
+    ] {
+        let context = &mut snapshot.policy_chain.observations[0].context;
+        let location = context.provenance.registry.as_mut().unwrap();
+        location.hive = candidate_hive.to_owned();
+        location.key = candidate_key.to_owned();
+        let projected = redacted_export_projection(&snapshot).unwrap();
+        assert!(!serde_json::to_string(&projected)
+            .unwrap()
+            .contains(forbidden));
+    }
+
+    snapshot.policy_chain.observations[0].context = original.clone();
+    snapshot.device.context = Some(original.clone());
+    let projected = redacted_export_projection(&snapshot).unwrap();
+    assert_eq!(
+        projected
+            .device
+            .context
+            .unwrap()
+            .provenance
+            .registry
+            .as_ref(),
+        Some(registry)
+    );
+
+    for name in [private, "PRIVATE-SRV01"] {
+        let mut device = original.clone();
+        device.provenance.registry.as_mut().unwrap().value_name = Some(name.to_owned());
+        snapshot.device.context = Some(device);
+        let projected = redacted_export_projection(&snapshot).unwrap();
+        assert!(!serde_json::to_string(&projected).unwrap().contains(name));
+    }
+}
+
+#[test]
 fn the_export_is_a_pure_function_of_the_snapshot() {
     for scenario in SCENARIOS {
         let (snapshot, _, _) = analyze(scenario);
-        let first = serde_json::to_string(&redacted_export_projection(&snapshot)).unwrap();
-        let second = serde_json::to_string(&redacted_export_projection(&snapshot)).unwrap();
+        let first = serde_json::to_string(
+            &redacted_export_projection(&snapshot).expect("traceable fixture references"),
+        )
+        .unwrap();
+        let second = serde_json::to_string(
+            &redacted_export_projection(&snapshot).expect("traceable fixture references"),
+        )
+        .unwrap();
         assert_eq!(first, second, "{scenario}: export is not deterministic");
     }
 }
@@ -891,6 +1193,48 @@ fn has_policy_not_observed(snapshot: &UpdateSnapshot) -> bool {
         .any(|finding| finding.finding_id == "intune/windows/updates/policy/not-observed")
 }
 
+#[test]
+fn unsupported_extraction_preserves_installation_but_cannot_prove_restart_absence() {
+    use cmtraceopen_parser::intune::device::windows::updates::UPDATES_EXTRACTION_PROFILE;
+
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let baseline = analyze_update_bundle(&bundle);
+    assert_eq!(baseline.update_chain.reboot_pending, Some(false));
+    bundle.extraction_profile = None;
+    let undeclared = analyze_update_bundle(&bundle);
+    assert_eq!(undeclared.input_coverage.extraction_profile, None);
+    assert!(!undeclared.input_coverage.extraction_profile_unsupported);
+    assert_eq!(undeclared.update_chain.state, UpdateChainState::Installed);
+    assert_eq!(
+        undeclared.update_chain.transactions[0].evidence,
+        baseline.update_chain.transactions[0].evidence
+    );
+    assert_eq!(undeclared.update_chain.reboot_pending, None);
+
+    let pending = [UPDATES_EXTRACTION_PROFILE, "", "  ", "future-profile-v99"].map(|profile| {
+        bundle.extraction_profile = Some(profile.to_owned());
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(
+            snapshot.input_coverage.extraction_profile.as_deref(),
+            Some(profile)
+        );
+        assert_eq!(
+            snapshot.input_coverage.extraction_profile_unsupported,
+            profile != UPDATES_EXTRACTION_PROFILE
+        );
+        assert_eq!(snapshot.coverage, baseline.coverage);
+        assert_eq!(snapshot.update_chain.state, UpdateChainState::Installed);
+        assert_eq!(
+            snapshot.update_chain.evidence,
+            baseline.update_chain.evidence
+        );
+        snapshot.update_chain.reboot_pending
+    });
+    assert_eq!(pending, [Some(false), None, None, None]);
+}
+
 /// "No restart is pending" is withheld when the capture never described the
 /// client channel at all, not only when it described it as truncated.
 #[test]
@@ -910,6 +1254,103 @@ fn an_undescribed_client_capture_cannot_claim_no_restart_is_pending() {
         None,
         "{scenario}: an undescribed client channel is not an empty one"
     );
+}
+
+#[test]
+fn excluded_client_restart_records_prevent_a_negative_restart_claim() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let bundle = build_bundle(scenario, &manifest);
+    assert_eq!(
+        analyze_update_bundle(&bundle).update_chain.reboot_pending,
+        Some(true)
+    );
+
+    let mut undeclared = bundle.clone();
+    undeclared.extraction_profile = None;
+    assert_eq!(
+        analyze_update_bundle(&undeclared)
+            .update_chain
+            .reboot_pending,
+        Some(true)
+    );
+
+    let mut control = bundle.clone();
+    control.events.retain(|event| event.event_id != 21);
+    control
+        .events
+        .iter_mut()
+        .find(|event| event.event_id == 814)
+        .unwrap()
+        .context
+        .parse_state = IntuneParseState::Malformed;
+    assert_eq!(
+        analyze_update_bundle(&control).update_chain.reboot_pending,
+        Some(false)
+    );
+
+    let pending = ["unusable-records", "unknown-schema"].map(|gap| {
+        let mut incomplete = bundle.clone();
+        let restart = incomplete
+            .events
+            .iter_mut()
+            .find(|event| event.event_id == 21)
+            .unwrap();
+        if gap == "unusable-records" {
+            restart.context.parse_state = IntuneParseState::Malformed;
+        } else {
+            restart.event_version = Some(1);
+        }
+        let snapshot = analyze_update_bundle(&incomplete);
+        assert_eq!(snapshot.update_chain.state, UpdateChainState::Installed);
+        assert_eq!(
+            cited_evidence(&snapshot, &format!("intune/windows/updates/evidence/{gap}")),
+            vec!["wu-21"]
+        );
+        assert!(reboot_confidence(&snapshot).is_none());
+        snapshot.update_chain.reboot_pending
+    });
+    assert_eq!(pending, [None, None]);
+}
+
+#[test]
+fn an_undated_restart_survives_a_dated_install_and_incomplete_extraction() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.extraction_profile = Some("future-profile-v99".into());
+    bundle
+        .coverage
+        .iter_mut()
+        .find(|entry| entry.family == "windowsUpdateClient")
+        .unwrap()
+        .status = IntuneArtifactStatus::Capped;
+    let placed = analyze_update_bundle(&bundle);
+    assert!(placed.input_coverage.extraction_profile_unsupported);
+    assert_eq!(placed.update_chain.reboot_pending, Some(true));
+    assert!(reboot_confidence(&placed).is_some());
+
+    bundle
+        .events
+        .iter_mut()
+        .find(|event| event.event_id == 21)
+        .unwrap()
+        .context
+        .source_timestamp = None;
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+        assert_eq!(
+            reboot_confidence(&snapshot),
+            Some(IntuneFindingConfidence::Medium)
+        );
+        assert!(
+            cited_evidence(&snapshot, "intune/windows/updates/update/reboot-pending")
+                .iter()
+                .any(|id| id == "wu-21")
+        );
+        bundle.events.reverse();
+    }
 }
 
 /// A claim that turns on recency is only as good as the readings that make it.
@@ -967,6 +1408,1043 @@ fn an_unreadable_device_record_is_not_evidence_of_the_workload_owner() {
     );
 }
 
+#[test]
+fn duplicate_service_guid_fields_must_agree_to_name_the_scanned_source() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for (first, second, agree) in [
+        (
+            "{3DA21691-E39D-4da6-8A4B-B43877BCB1B7}",
+            "9482f4b4-e343-43b6-b170-9a65bc822c77",
+            false,
+        ),
+        (
+            "{ABCDEFAB-0000-4000-8000-000000000001}",
+            "abcdefab-0000-4000-8000-000000000001",
+            true,
+        ),
+    ] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        if agree {
+            bundle.device.expected_update_source = Some(UpdateSource::Unknown(second.into()));
+        }
+        let fields = &mut bundle.events[0].named_data;
+        fields
+            .iter_mut()
+            .find(|field| field.name == "serviceGuid")
+            .unwrap()
+            .value = first.into();
+        fields.push(IntuneNamedValue {
+            name: "SERVICEGUID".into(),
+            value: second.into(),
+        });
+
+        for reversed in [false, true] {
+            let snapshot = analyze_update_bundle(&bundle);
+            let source = &snapshot.policy_chain.effective_source;
+            assert_eq!(
+                source.scanned.is_some(),
+                agree,
+                "{first}, {second}, reversed={reversed}"
+            );
+            if agree {
+                assert_eq!(source.matches_expectation, Some(true));
+                assert_eq!(source.scanned_evidence.len(), 1);
+                assert_eq!(source.scanned_evidence[0].evidence_id, "wu-26");
+            }
+            bundle.events[0].named_data.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_source_mismatch_uses_configuration_wording_without_a_usable_scan() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let finding_id = format!("{POLICY_FINDING_PREFIX}/effective-source-mismatch");
+    for (version, parse_state, unusable_guid, scanned) in [
+        (1, IntuneParseState::Parsed, false, true),
+        (1, IntuneParseState::Malformed, false, false),
+        (1, IntuneParseState::Parsed, true, false),
+        (255, IntuneParseState::Parsed, false, false),
+    ] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        let event = &mut bundle.events[0];
+        event.event_version = Some(version);
+        event.context.parse_state = parse_state;
+        if unusable_guid {
+            event
+                .named_data
+                .iter_mut()
+                .find(|field| field.name == "serviceGuid")
+                .unwrap()
+                .value = "not-a-guid".into();
+        }
+
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(
+            snapshot.policy_chain.effective_source.scanned.is_some(),
+            scanned
+        );
+        let finding = snapshot
+            .findings
+            .iter()
+            .find(|finding| finding.finding_id == finding_id)
+            .expect("the configured WSUS source differs from the WUfB expectation");
+        let mut expected_evidence = vec!["reg-usewuserver", "reg-wuserver"];
+        if scanned {
+            expected_evidence.push("wu-26");
+            assert_eq!(finding.confidence, IntuneFindingConfidence::High);
+        } else {
+            assert_eq!(finding.confidence, IntuneFindingConfidence::Medium);
+            let wording = format!("{} {}", finding.title, finding.summary).to_ascii_lowercase();
+            assert!(wording.contains("configured"), "{wording}");
+            assert!(!wording.contains("observed '"), "{wording}");
+            assert!(!wording.contains("device is not using"), "{wording}");
+        }
+        assert_eq!(cited_evidence(&snapshot, &finding_id), expected_evidence);
+    }
+}
+
+#[test]
+fn an_undated_wsus_detection_has_at_most_medium_mismatch_confidence() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let mut fixture = build_bundle(
+        scenario,
+        &load_json(&scenario_root(scenario).join("manifest.json")),
+    );
+    let mut event = fixture.events.remove(0);
+    event.event_version = Some(1);
+    event.context.source_timestamp = None;
+    let snapshot = analyze_update_bundle(&UpdateEvidenceBundle {
+        device: fixture.device,
+        events: vec![event],
+        ..Default::default()
+    });
+
+    let source = &snapshot.policy_chain.effective_source;
+    assert_eq!(
+        source.expected,
+        Some(UpdateSource::WindowsUpdateForBusiness)
+    );
+    assert_eq!(source.scanned, Some(UpdateSource::Wsus));
+    assert_eq!(source.matches_expectation, Some(false));
+    let finding_id = format!("{POLICY_FINDING_PREFIX}/effective-source-mismatch");
+    let finding = snapshot
+        .findings
+        .iter()
+        .find(|f| f.finding_id == finding_id)
+        .expect("the undated detection still identifies a WSUS mismatch");
+    assert_eq!(cited_evidence(&snapshot, &finding_id), ["wu-26"]);
+    assert!(matches!(
+        finding.confidence,
+        IntuneFindingConfidence::Low | IntuneFindingConfidence::Medium
+    ));
+}
+
+#[test]
+fn a_newer_scan_with_conflicting_service_guids_cannot_inherit_an_older_source() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let mut newer = bundle.events[0].clone();
+    assert_eq!(newer.event_id, 26);
+    newer.context.evidence_ref.evidence_id = "wu-27".into();
+    let time = newer.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+
+    let mut control = bundle.clone();
+    let mut without_service = newer.clone();
+    without_service
+        .named_data
+        .retain(|field| !field.name.eq_ignore_ascii_case("serviceGuid"));
+    control.events.push(without_service);
+    let snapshot = analyze_update_bundle(&control);
+    let source = &snapshot.policy_chain.effective_source;
+    assert_eq!(source.scanned, Some(UpdateSource::Wsus));
+    assert_eq!(source.scanned_evidence.len(), 1);
+    assert_eq!(source.scanned_evidence[0].evidence_id, "wu-26");
+
+    newer.named_data.push(IntuneNamedValue {
+        name: "SERVICEGUID".into(),
+        value: "9482f4b4-e343-43b6-b170-9a65bc822c77".into(),
+    });
+    bundle.events.push(newer);
+    let snapshot = analyze_update_bundle(&bundle);
+    let source = &snapshot.policy_chain.effective_source;
+    assert_eq!(source.scanned, None);
+    assert_eq!(source.matches_expectation, None);
+    assert_eq!(
+        source
+            .scanned_evidence
+            .iter()
+            .map(|reference| reference.evidence_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["wu-26", "wu-27"]
+    );
+    assert!(!snapshot.findings.iter().any(|finding| {
+        finding.finding_id.ends_with("/effective-source-mismatch")
+            && finding.confidence == IntuneFindingConfidence::High
+    }));
+}
+
+#[test]
+fn service_guid_spelling_does_not_change_the_scanned_source() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let lower = "abcdefab-0000-4000-8000-000000000001";
+    let braced = "{ABCDEFAB-0000-4000-8000-000000000001}";
+    bundle.device.expected_update_source = Some(UpdateSource::Unknown(lower.into()));
+    bundle.events[0]
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == "serviceGuid")
+        .unwrap()
+        .value = braced.into();
+    let snapshot = analyze_update_bundle(&bundle);
+    let s = &snapshot.policy_chain.effective_source;
+    assert_eq!(s.scanned, Some(UpdateSource::Unknown(braced.into())));
+    assert_eq!(s.matches_expectation, Some(true));
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+
+    for (guid, same) in [
+        (lower, true),
+        ("abcdefab-0000-4000-8000-000000000002", false),
+    ] {
+        let mut peer = bundle.events[0].clone();
+        peer.context.evidence_ref.evidence_id = "wu-27".into();
+        peer.named_data
+            .iter_mut()
+            .find(|v| v.name == "serviceGuid")
+            .unwrap()
+            .value = guid.into();
+        bundle.events.push(peer);
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let s = &snapshot.policy_chain.effective_source;
+            assert_eq!(s.scanned.is_some(), same);
+            assert_eq!(s.matches_expectation, same.then_some(true));
+            assert_eq!(s.scanned_evidence.len(), 2);
+            bundle.events.reverse();
+        }
+        bundle.events.pop();
+    }
+}
+
+#[test]
+fn conflicting_scans_without_a_latest_service_cannot_prove_a_mismatch() {
+    use cmtraceopen_parser::intune::device::windows::updates::ChainLinkState;
+
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for timed in [true, false] {
+        for id in ["wu-25", "wu-27"] {
+            let mut bundle = build_bundle(scenario, &manifest);
+            let mut public = bundle.events[0].clone();
+            public.context.evidence_ref.evidence_id = id.into();
+            public
+                .named_data
+                .iter_mut()
+                .find(|v| v.name == "serviceGuid")
+                .unwrap()
+                .value = "9482f4b4-e343-43b6-b170-9a65bc822c77".into();
+            bundle.events.push(public);
+            if !timed {
+                for event in &mut bundle.events {
+                    event.context.source_timestamp = None;
+                }
+            }
+            let snapshot = analyze_update_bundle(&bundle);
+            let source = &snapshot.policy_chain.effective_source;
+            assert_eq!(source.configured, Some(UpdateSource::Wsus));
+            assert_eq!(source.scanned_evidence.len(), 2);
+            assert_eq!(source.scanned, None, "timed={timed}, id={id}");
+            assert_eq!(source.matches_expectation, None);
+            assert_eq!(snapshot.linkage.state, ChainLinkState::NotLinked);
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+
+            let mut later = bundle.events[1].clone();
+            later.context.evidence_ref.evidence_id = "a-later".into();
+            later.context.source_timestamp = build_bundle(scenario, &manifest).events[0]
+                .context
+                .source_timestamp
+                .clone();
+            let time = later.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = "2026-07-31T02:00:00Z".into();
+            time.normalized_utc = Some("2026-07-31T02:00:00Z".into());
+            bundle.events.insert(0, later);
+            let resolved = analyze_update_bundle(&bundle);
+            let source = &resolved.policy_chain.effective_source;
+            assert_eq!(source.scanned_evidence.len(), 3);
+            assert_eq!(source.scanned, Some(UpdateSource::WindowsUpdate));
+            assert_eq!(source.matches_expectation, Some(true));
+            assert_eq!(resolved.linkage.state, ChainLinkState::SourceDisagreement);
+        }
+    }
+}
+
+#[test]
+fn update_policy_requires_machine_registry_provenance() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    for (hive, kind) in [
+        ("HKCU", IntuneSourceKind::Registry),
+        ("HKEY_CURRENT_USER", IntuneSourceKind::Registry),
+        ("", IntuneSourceKind::Registry),
+        ("HKLM_BACKUP", IntuneSourceKind::Registry),
+        ("HKEY_LOCAL_MACHINE_OTHER", IntuneSourceKind::Registry),
+        ("HKLM", IntuneSourceKind::EventLog),
+    ] {
+        let provenance = &mut bundle.registry_facts[0].context.provenance;
+        provenance.registry.as_mut().unwrap().hive = hive.into();
+        provenance.source_kind = kind;
+        let policy = analyze_update_bundle(&bundle).policy_chain;
+        assert!(policy.observations.is_empty(), "hive={hive}");
+        assert!(policy.conflicts.is_empty());
+        assert_eq!(policy.effective_source.configured, None);
+    }
+}
+
+#[test]
+fn opposing_user_policy_cannot_override_or_conflict_with_machine_policy() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    let mut shadow = bundle.registry_facts[0].clone();
+    shadow.context.evidence_ref.evidence_id = "user-selector".into();
+    shadow.context.provenance.registry.as_mut().unwrap().hive = "HKCU".into();
+    shadow.value = Some("1".into());
+    bundle.registry_facts.push(shadow);
+    for hive in ["hKlM", "Hkey_Local_Machine"] {
+        let provenance = &mut bundle.registry_facts[0].context.provenance;
+        provenance.registry.as_mut().unwrap().hive = hive.into();
+        for _ in 0..2 {
+            let policy = analyze_update_bundle(&bundle).policy_chain;
+            assert_eq!(policy.observations.len(), 1);
+            assert!(policy.conflicts.is_empty());
+            assert_eq!(
+                policy.effective_source.configured,
+                Some(UpdateSource::WindowsUpdateForBusiness)
+            );
+            bundle.registry_facts.reverse();
+        }
+    }
+}
+
+#[test]
+fn policy_manager_requires_a_recognized_setting_with_a_usable_value() {
+    use cmtraceopen_parser::intune::device::windows::updates::POLICY_MANAGER_UPDATE_KEY;
+
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    let registry = bundle.registry_facts[0]
+        .context
+        .provenance
+        .registry
+        .as_mut()
+        .unwrap();
+    registry.key = POLICY_MANAGER_UPDATE_KEY.into();
+    let selector = registry.value_name.clone().unwrap();
+    for (name, value) in [
+        (Some("PRIVATE-SRV01"), Some("0")),
+        (None, Some("0")),
+        (Some(selector.as_str()), None),
+        (Some(selector.as_str()), Some("malformed")),
+    ] {
+        let fact = &mut bundle.registry_facts[0];
+        fact.context
+            .provenance
+            .registry
+            .as_mut()
+            .unwrap()
+            .value_name = name.map(str::to_owned);
+        fact.value = value.map(str::to_owned);
+        let snapshot = analyze_update_bundle(&bundle);
+        assert!(
+            snapshot.policy_chain.observations.is_empty(),
+            "{name:?}={value:?}"
+        );
+        assert_eq!(snapshot.policy_chain.state, PolicyChainState::NotObserved);
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("PRIVATE-SRV01"));
+    }
+}
+
+#[test]
+fn policy_manager_wsus_requires_both_the_selector_and_service_url() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        POLICY_MANAGER_UPDATE_KEY, UPDATE_SERVICE_URL_VALUE,
+    };
+
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    let mut public = bundle.registry_facts[0].clone();
+    let mut assess = |facts| {
+        bundle.registry_facts = facts;
+        let source = analyze_update_bundle(&bundle).policy_chain.effective_source;
+        (source.configured, source.matches_expectation)
+    };
+    let public_result = (Some(UpdateSource::WindowsUpdateForBusiness), Some(true));
+    assert_eq!(assess(vec![public.clone()]), public_result);
+    public.context.provenance.registry.as_mut().unwrap().key = POLICY_MANAGER_UPDATE_KEY.into();
+    let mut managed = public.clone();
+    managed.value = Some("1".into());
+    let mut url = public.clone();
+    url.context.evidence_ref.evidence_id = "reg-service-url".into();
+    url.context.provenance.registry.as_mut().unwrap().value_name =
+        Some(UPDATE_SERVICE_URL_VALUE.into());
+    url.value = Some("https://wsus.example.invalid".into());
+
+    assert_eq!(assess(vec![public.clone()]), public_result);
+    assert_eq!(
+        assess(vec![managed.clone(), url.clone()]),
+        (Some(UpdateSource::Wsus), Some(false))
+    );
+    assert_eq!(assess(vec![public, url.clone()]), public_result);
+    assert_eq!(
+        [assess(vec![url]), assess(vec![managed])],
+        [(None, None), (None, None)],
+        "neither an endpoint nor a WSUS selector establishes redirection alone"
+    );
+}
+#[test]
+fn a_wsus_url_alone_does_not_establish_active_redirection() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        ChainLinkState, USE_WU_SERVER_VALUE,
+    };
+
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let scans = std::mem::take(&mut bundle.events);
+    let switch = bundle
+        .registry_facts
+        .iter()
+        .position(|fact| {
+            fact.context
+                .provenance
+                .registry
+                .as_ref()
+                .unwrap()
+                .value_name
+                .as_deref()
+                == Some(USE_WU_SERVER_VALUE)
+        })
+        .unwrap();
+    for (value, expected, agrees) in [
+        ("1", UpdateSource::Wsus, false),
+        ("0", UpdateSource::WindowsUpdateForBusiness, true),
+    ] {
+        bundle.registry_facts[switch].value = Some(value.into());
+        let source = analyze_update_bundle(&bundle).policy_chain.effective_source;
+        assert_eq!(source.configured, Some(expected));
+        assert_eq!(source.matches_expectation, Some(agrees));
+    }
+
+    bundle.registry_facts.remove(switch);
+    let url_only = analyze_update_bundle(&bundle);
+    assert_eq!(url_only.policy_chain.effective_source.configured, None);
+    assert_eq!(
+        url_only.policy_chain.effective_source.matches_expectation,
+        None
+    );
+    assert!(!url_only
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+
+    bundle.events = scans;
+    let scanned = analyze_update_bundle(&bundle);
+    assert_eq!(
+        scanned.policy_chain.effective_source.scanned,
+        Some(UpdateSource::Wsus)
+    );
+    assert_eq!(
+        scanned.policy_chain.effective_source.matches_expectation,
+        Some(false)
+    );
+    assert_eq!(scanned.linkage.state, ChainLinkState::NotLinked);
+}
+#[test]
+fn simultaneous_opposing_registry_values_cannot_choose_a_configured_service() {
+    use cmtraceopen_parser::intune::device::windows::updates::{ChainLinkState, WSUS_POLICY_KEY};
+
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for driven in [false, true] {
+        for id in ["a-off", "z-off"] {
+            let mut bundle = build_bundle(scenario, &manifest);
+            let mut on = bundle.registry_facts[0].clone();
+            if driven {
+                let key = on.context.provenance.registry.as_mut().unwrap();
+                key.key = WSUS_POLICY_KEY.into();
+                key.value_name = Some("SetPolicyDrivenUpdateSourceForQualityUpdates".into());
+            }
+            let mut off = on.clone();
+            off.context.evidence_ref.evidence_id = id.into();
+            off.value = Some("0".into());
+            bundle.registry_facts = vec![on, off];
+            let snapshot = analyze_update_bundle(&bundle);
+            let source = &snapshot.policy_chain.effective_source;
+            assert_eq!(source.configured_evidence.len(), 2);
+            assert_eq!(source.configured, None, "driven={driven}, id={id}");
+            assert_eq!(source.scanned, Some(UpdateSource::Wsus));
+            assert_eq!(source.matches_expectation, Some(false));
+            assert_eq!(snapshot.linkage.state, ChainLinkState::NotLinked);
+
+            bundle.events.clear();
+            let policy_only = analyze_update_bundle(&bundle);
+            assert_eq!(
+                policy_only
+                    .policy_chain
+                    .effective_source
+                    .matches_expectation,
+                None
+            );
+            assert!(!policy_only
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+        }
+    }
+}
+#[test]
+fn conflicted_source_settings_do_not_establish_effective_configuration() {
+    let scenario = "conflicting-policy-sources";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    for (report, value) in bundle.setting_reports.iter_mut().zip(["1", "0"]) {
+        report.setting_uri = Some("./Device/Vendor/MSFT/Policy/Config/Update/SetPolicyDrivenUpdateSourceForQualityUpdates".into());
+        report.value = Some(value.into());
+    }
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_eq!(snapshot.policy_chain.state, PolicyChainState::Conflicted);
+    assert_eq!(snapshot.policy_chain.effective_source.configured, None);
+    assert_eq!(
+        snapshot.policy_chain.effective_source.matches_expectation,
+        None
+    );
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+}
+
+#[test]
+fn a_registry_gap_cannot_back_an_uncited_workload_owner_finding() {
+    let scenario = "co-management-workload-not-owned-by-intune";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.device.context = None;
+    bundle.coverage.push(coverage_entry(
+        "absent-registry",
+        "registry",
+        IntuneArtifactStatus::Missing,
+    ));
+    let snapshot = analyze_update_bundle(&bundle);
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/workload-not-owned-by-intune")));
+}
+#[test]
+fn scan_source_respects_the_client_template() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        classify_update_client_event, NAMED_SERVICE_GUID,
+    };
+
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let scan = bundle
+        .events
+        .iter_mut()
+        .find(|event| event.event_id == 26)
+        .expect("the WSUS fixture carries the client scan");
+    scan.named_data
+        .retain(|field| !field.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+    scan.named_data.push(IntuneNamedValue {
+        name: NAMED_SERVICE_GUID.to_owned(),
+        value: "{3DA21691-E39D-4da6-8A4B-B43877BCB1B7}".to_owned(),
+    });
+    for id in [19, 20, 25, 26, 31, 41, 43, 44, 16, 17, 18, 21, 22] {
+        scan.event_id = id;
+        for version in [None, Some(0), Some(1)] {
+            scan.event_version = version;
+            let observation = classify_update_client_event(scan);
+            if version == Some(1) && matches!(id, 16 | 17 | 18 | 21 | 22) {
+                assert!(observation.is_none(), "event {id}, version 1");
+                continue;
+            }
+            let carries_source = matches!(id, 19 | 20 | 25 | 26) && version != Some(0);
+            assert_eq!(
+                observation.expect("supported client template").source,
+                carries_source.then_some(UpdateSource::Wsus),
+                "event {id}, version {version:?}"
+            );
+        }
+    }
+
+    scan.event_id = 9999;
+    scan.event_version = None;
+    scan.named_data.push(IntuneNamedValue {
+        name: "cmtraceUpdatePhase".to_owned(),
+        value: "scan".to_owned(),
+    });
+    scan.named_data.push(IntuneNamedValue {
+        name: "cmtraceUpdateOutcome".to_owned(),
+        value: "succeeded".to_owned(),
+    });
+    let observation = classify_update_client_event(scan).expect("adapter supplies the phase");
+    assert_eq!(
+        observation.source, None,
+        "adapter hints cannot establish WSUS"
+    );
+}
+
+#[test]
+fn scan_source_requires_a_well_formed_service_guid() {
+    use cmtraceopen_parser::intune::device::windows::updates::source_for_service_id;
+
+    let unknown = "{00000000-0000-0000-0000-000000000009}";
+    assert_eq!(
+        source_for_service_id(unknown),
+        Some(UpdateSource::Unknown(unknown.to_owned()))
+    );
+    for malformed in [
+        "not-a-guid",
+        "{3DA21691-E39D-4da6-8A4B-B43877BCB1B7",
+        "3DA21691-E39D-4da6-8A4B-B43877BCB1B7}",
+        "{{3DA21691-E39D-4da6-8A4B-B43877BCB1B7}}",
+        "00000000-0000-0000-0000-00000000000Z",
+    ] {
+        assert_eq!(source_for_service_id(malformed), None, "{malformed}");
+    }
+}
+
+fn single_install_event() -> UpdateEvidenceBundle {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 19);
+    assert_eq!(bundle.events.len(), 1);
+    bundle
+        .coverage
+        .retain(|c| c.family == "windowsUpdateClient");
+    assert_eq!(bundle.coverage.len(), 1);
+    UpdateEvidenceBundle {
+        events: bundle.events,
+        coverage: bundle.coverage,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn single_install_event_does_not_install_an_activity_guid() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    let mut bundle = single_install_event();
+    let activity = "{bbbbbbbb-0000-0000-0000-000000000002}";
+    let event = &mut bundle.events[0];
+    event.activity_id = Some(activity.into());
+    event.message = Some(activity.into());
+    event.named_data.retain(|v| v.name == NAMED_UPDATE_GUID);
+    let control = analyze_update_bundle(&bundle);
+    let tx = &control.update_chain.transactions[0];
+    assert_eq!(
+        tx.key.update_id.as_deref(),
+        Some("{aaaaaaaa-0000-0000-0000-000000000001}")
+    );
+    assert_eq!(tx.state, UpdateTransactionState::Installed);
+    assert_eq!(tx.confidence, IntuneFindingConfidence::High);
+
+    bundle.events[0].named_data.clear();
+    let snapshot = analyze_update_bundle(&bundle);
+    assert!(
+        snapshot.update_chain.transactions.is_empty(),
+        "{:?}",
+        snapshot.update_chain.transactions
+    );
+    assert_eq!(snapshot.update_chain.unkeyed_observations.len(), 1);
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.contains("/installed/")));
+}
+
+#[test]
+fn single_install_event_cannot_establish_installation_when_the_record_is_capped() {
+    let mut bundle = single_install_event();
+    bundle.coverage[0].status = IntuneArtifactStatus::Capped;
+    let control = analyze_update_bundle(&bundle);
+    assert_eq!(control.update_chain.state, UpdateChainState::Installed);
+    assert_eq!(control.update_chain.reboot_pending, None);
+
+    bundle.events[0].context.access_state = IntuneAccessState::Capped;
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_eq!(snapshot.update_chain.state, UpdateChainState::NotObserved);
+    assert!(snapshot.update_chain.transactions.is_empty());
+    assert_eq!(snapshot.input_coverage.unusable_records, 1);
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.contains("/installed/")));
+}
+
+fn install_with_later_capped_failure() -> UpdateEvidenceBundle {
+    let mut bundle = single_install_event();
+    bundle.events[0].activity_id = Some("{bbbbbbbb-0000-0000-0000-000000000002}".into());
+    let mut failure = bundle.events[0].clone();
+    failure.event_id = 20;
+    failure.context.evidence_ref.evidence_id = "wu-20".into();
+    failure.context.access_state = IntuneAccessState::Capped;
+    let time = failure.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T01:16:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    bundle.events.push(failure);
+    bundle
+}
+
+#[test]
+fn unplaced_conflicting_install_outcomes_cannot_confirm_a_terminal_state() {
+    use UpdateTransactionState::{InstallFailed, Installed, InsufficientEvidence};
+
+    for (unplaced, same_result, expected) in [
+        (1, false, InsufficientEvidence),
+        (0, false, InsufficientEvidence),
+        (1, true, Installed),
+        (0, true, InstallFailed),
+    ] {
+        let mut bundle = install_with_later_capped_failure();
+        bundle.events[1].context.access_state = IntuneAccessState::Available;
+        bundle.events[1].activity_id = Some("{aaaaaaaa-0000-0000-0000-000000000001}".into());
+        bundle.events[unplaced].context.source_timestamp = None;
+        if same_result {
+            bundle.events[unplaced].event_id = bundle.events[1 - unplaced].event_id;
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            assert_eq!(snapshot.update_chain.transactions.len(), 1);
+            let tx = &snapshot.update_chain.transactions[0];
+            assert_eq!(tx.evidence.len(), 2);
+            assert_eq!(
+                tx.state, expected,
+                "unplaced={unplaced}, same_result={same_result}"
+            );
+            if !same_result {
+                assert!(tx.error.is_none());
+                assert!(!snapshot.findings.iter().any(|f| {
+                    f.finding_id.contains("/installed/")
+                        || f.finding_id.contains("/install-failed/")
+                }));
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn later_install_success_must_link_to_every_earlier_failure() {
+    let same = "BBBBBBBB-0000-0000-0000-000000000002";
+    let other = "{aaaaaaaa-0000-0000-0000-000000000001}";
+    for readable in [false, true] {
+        for (activity, add_linked_failure, cleared) in [
+            (Some(same), false, true),
+            (Some(other), false, false),
+            (None, false, false),
+            (Some("malformed"), false, false),
+            (Some("{00000000-0000-0000-0000-000000000000}"), false, false),
+            (Some(other), true, false),
+            (Some(same), true, true),
+        ] {
+            let mut bundle = install_with_later_capped_failure();
+            let failure = &mut bundle.events[1];
+            let time = failure.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = "2026-07-31T01:14:00Z".into();
+            time.normalized_utc = Some(time.raw_text.clone());
+            failure.activity_id = activity.map(str::to_owned);
+            if readable {
+                failure.context.access_state = IntuneAccessState::Available;
+            }
+            if add_linked_failure {
+                let mut peer = failure.clone();
+                peer.context.evidence_ref.evidence_id = "wu-20-peer".into();
+                peer.activity_id = Some(same.into());
+                bundle.events.push(peer);
+            }
+            for _ in 0..2 {
+                let snapshot = analyze_update_bundle(&bundle);
+                let tx = &snapshot.update_chain.transactions[0];
+                let expected = if cleared {
+                    UpdateTransactionState::Installed
+                } else {
+                    UpdateTransactionState::InsufficientEvidence
+                };
+                assert_eq!(
+                    tx.state, expected,
+                    "readable={readable}, activity={activity:?}, add_linked_failure={add_linked_failure}"
+                );
+                assert!(tx.error.is_none());
+                if readable {
+                    assert_eq!(tx.evidence.len(), bundle.events.len());
+                }
+                if !cleared {
+                    assert!(!snapshot
+                        .findings
+                        .iter()
+                        .any(|f| f.finding_id.contains("/installed/")));
+                }
+                bundle.events.reverse();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_later_capped_install_failure_blocks_only_the_matching_success() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    let bundle = install_with_later_capped_failure();
+    let capped = bundle.events[1].context.evidence_ref.clone();
+
+    let mut unrelated = bundle.clone();
+    unrelated.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_GUID)
+        .unwrap()
+        .value = "{cccccccc-0000-0000-0000-000000000003}".into();
+
+    let mut retry = bundle.clone();
+    let time = retry.events[1].context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T01:14:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    let mut revised = bundle.clone();
+    revised.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_REVISION)
+        .unwrap()
+        .value = "2".into();
+    let mut unsupported = bundle.clone();
+    unsupported.events[1].event_version = Some(255);
+    for mut control in [unrelated, retry, revised, unsupported] {
+        for _ in 0..2 {
+            assert_eq!(
+                analyze_update_bundle(&control).update_chain.state,
+                UpdateChainState::Installed
+            );
+            control.events.reverse();
+        }
+    }
+
+    let mut tied = bundle.clone();
+    tied.events[1].context.source_timestamp = bundle.events[0].context.source_timestamp.clone();
+    let mut undated = bundle.clone();
+    undated.events[1].context.source_timestamp = None;
+    let mut blocked = [bundle, tied, undated];
+    for _ in 0..2 {
+        let snapshots = blocked.each_ref().map(analyze_update_bundle);
+        assert_eq!(
+            snapshots.each_ref().map(|s| s.update_chain.state),
+            [UpdateChainState::InsufficientEvidence; 3],
+            "later, tied and undated failures"
+        );
+        for snapshot in snapshots {
+            assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+            assert_eq!(
+                snapshot.update_chain.transactions[0].state,
+                UpdateTransactionState::InsufficientEvidence
+            );
+            assert!(!snapshot.findings.iter().any(|finding| {
+                finding.finding_id.contains("/installed/")
+                    || finding.finding_id.contains("/install-failed/")
+            }));
+        }
+        for input in &mut blocked {
+            input.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_revisionless_install_cannot_hide_a_capped_failure_for_an_explicit_revision() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    let mut bundle = install_with_later_capped_failure();
+    let mut second = bundle.events[0].clone();
+    second.context.evidence_ref.evidence_id = "wu-19-rev2".into();
+    second
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_REVISION)
+        .unwrap()
+        .value = "2".into();
+    let mut partial = bundle.events[0].clone();
+    partial.context.evidence_ref.evidence_id = "wu-19-no-revision".into();
+    partial
+        .named_data
+        .retain(|v| v.name != NAMED_UPDATE_REVISION);
+    bundle.events.extend([second, partial]);
+
+    let mut without_kb = bundle.clone();
+    let first = &mut without_kb.events[0];
+    first.message = None;
+    first
+        .named_data
+        .retain(|v| v.name == NAMED_UPDATE_GUID || v.name == NAMED_UPDATE_REVISION);
+
+    for mut bundle in [bundle, without_kb] {
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            for (revision, expected) in [
+                ("1", UpdateTransactionState::InsufficientEvidence),
+                ("2", UpdateTransactionState::Installed),
+            ] {
+                let tx = snapshot
+                    .update_chain
+                    .transactions
+                    .iter()
+                    .find(|tx| tx.key.revision.as_deref() == Some(revision))
+                    .expect("each explicit revision keeps its own transaction");
+                assert_eq!(tx.state, expected, "revision {revision}");
+                let id = format!("{UPDATE_FINDING_PREFIX}/installed/{}", tx.key.label());
+                assert_eq!(
+                    snapshot
+                        .findings
+                        .iter()
+                        .any(|finding| finding.finding_id == id),
+                    expected == UpdateTransactionState::Installed,
+                    "revision {revision}"
+                );
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn client_template_versions_preserve_supported_install_events() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 19);
+    assert_eq!(bundle.events.len(), 1);
+    for version in [None, Some(0), Some(1)] {
+        bundle.events[0].event_version = version;
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.state, UpdateChainState::Installed);
+        assert_eq!(snapshot.input_coverage.unmapped_event_ids, 0);
+    }
+}
+
+#[test]
+fn client_template_versions_limit_adapter_hints_to_supported_inputs() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 19);
+    assert_eq!(bundle.events.len(), 1);
+    let event = &mut bundle.events[0];
+    let evidence_id = event.context.evidence_ref.evidence_id.clone();
+    event.named_data.push(IntuneNamedValue {
+        name: "cmtraceUpdatePhase".to_owned(),
+        value: "install".to_owned(),
+    });
+    event.named_data.push(IntuneNamedValue {
+        name: "cmtraceUpdateOutcome".to_owned(),
+        value: "succeeded".to_owned(),
+    });
+    event.event_id = 9999;
+    assert_eq!(
+        analyze_update_bundle(&bundle).update_chain.state,
+        UpdateChainState::Installed
+    );
+
+    for id in [16, 17, 18, 19, 20, 21, 22, 25, 26, 31, 41, 43, 44] {
+        bundle.events[0].event_id = id;
+        bundle.events[0].event_version = Some(0);
+        assert_eq!(
+            analyze_update_bundle(&bundle)
+                .input_coverage
+                .unmapped_event_ids,
+            0
+        );
+        bundle.events[0].event_version = Some(1);
+        let snapshot = analyze_update_bundle(&bundle);
+        if matches!(id, 19 | 20 | 25 | 26 | 31 | 41 | 43 | 44) {
+            assert_eq!(snapshot.input_coverage.unmapped_event_ids, 0);
+        } else {
+            assert_eq!(snapshot.update_chain.state, UpdateChainState::NotObserved);
+            assert_eq!(
+                cited_evidence(&snapshot, "intune/windows/updates/evidence/unknown-schema"),
+                vec![evidence_id.clone()]
+            );
+        }
+    }
+    for id in [19, 9999] {
+        bundle.events[0].event_id = id;
+        bundle.events[0].event_version = Some(255);
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.state, UpdateChainState::NotObserved);
+        assert_eq!(
+            cited_evidence(&snapshot, "intune/windows/updates/evidence/unknown-schema"),
+            vec![evidence_id.clone()]
+        );
+    }
+}
+
+#[test]
+fn an_unknown_client_event_version_cannot_establish_installation() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    assert_eq!(
+        analyze_update_bundle(&bundle).update_chain.state,
+        UpdateChainState::Installed
+    );
+
+    let install = bundle
+        .events
+        .iter_mut()
+        .find(|event| event.event_id == 19)
+        .expect("the successful install fixture carries event 19");
+    let evidence_id = install.context.evidence_ref.evidence_id.clone();
+    install.event_version = Some(255);
+
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_ne!(snapshot.update_chain.state, UpdateChainState::Installed);
+    assert!(snapshot
+        .update_chain
+        .transactions
+        .iter()
+        .all(|tx| tx.state != UpdateTransactionState::Installed));
+    assert_eq!(
+        cited_evidence(&snapshot, "intune/windows/updates/evidence/unknown-schema"),
+        vec![evidence_id]
+    );
+}
+
 /// The two evidence findings cite their own records: one is about records that
 /// were read and did not map, the other about records that could not be read.
 #[test]
@@ -1011,6 +2489,222 @@ fn unreadable_records_and_unmapped_records_are_not_pooled() {
         vec!["denied-1".to_owned()],
         "{scenario}: the unusable finding cites the record that was not"
     );
+}
+
+#[test]
+fn update_identity_bridges_only_unambiguous_partial_readings() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let template = bundle
+        .events
+        .iter()
+        .find(|event| event.event_id == 19)
+        .expect("the fixture supplies the installed event")
+        .clone();
+    let first = "{aaaaaaaa-0000-0000-0000-000000000001}";
+    let second = "{bbbbbbbb-0000-0000-0000-000000000002}";
+    let kb = "KB5000001";
+    let reading = |minute: u8, id: &str, guid: Option<&str>, article: Option<&str>| {
+        let mut event = template.clone();
+        event.context.evidence_ref.evidence_id = id.into();
+        event
+            .context
+            .source_timestamp
+            .as_mut()
+            .unwrap()
+            .normalized_utc = Some(format!("2026-01-01T00:{minute:02}:00Z"));
+        event.message = None;
+        event.named_data = [
+            (NAMED_UPDATE_REVISION, Some("1")),
+            (NAMED_UPDATE_GUID, guid),
+            (NAMED_KB_ARTICLE_IDS, article),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            Some(IntuneNamedValue {
+                name: name.into(),
+                value: value?.into(),
+            })
+        })
+        .collect();
+        event
+    };
+    bundle.events = vec![
+        reading(1, "guid", Some(first), None),
+        reading(2, "kb", None, Some(kb)),
+        reading(3, "both", Some(first), Some(kb)),
+    ];
+    let snapshot = analyze_update_bundle(&bundle);
+    let transactions = &snapshot.update_chain.transactions;
+    assert_eq!(
+        transactions.len(),
+        1,
+        "the later pair resolves both readings"
+    );
+    let tx = &transactions[0];
+    assert_eq!(tx.key.update_id.as_deref(), Some(first));
+    assert_eq!(tx.key.kb_article.as_deref(), Some(kb));
+    assert_eq!(tx.key.revision.as_deref(), Some("1"));
+    assert_eq!(
+        tx.phases
+            .iter()
+            .map(|phase| phase.evidence.evidence_id.as_str())
+            .collect::<Vec<_>>(),
+        ["guid", "kb", "both"]
+    );
+
+    // A later second GUID makes the KB-only reading ambiguous, even when the
+    // first pair was already available when that partial reading arrived.
+    for minute in [2, 5] {
+        bundle.events[1] = reading(minute, "kb", None, Some(kb));
+        bundle.events.truncate(3);
+        bundle
+            .events
+            .push(reading(4, "other", Some(second), Some(kb)));
+        let snapshot = analyze_update_bundle(&bundle);
+        let transactions = &snapshot.update_chain.transactions;
+        assert_eq!(transactions.len(), 3);
+        for (guid, ids) in [
+            (Some(first), &["guid", "both"][..]),
+            (Some(second), &["other"][..]),
+            (None, &["kb"][..]),
+        ] {
+            let tx = transactions
+                .iter()
+                .find(|tx| tx.key.update_id.as_deref() == guid)
+                .expect("each distinct identity keeps its own evidence");
+            assert_eq!(tx.key.kb_article.as_deref(), Some(kb));
+            assert_eq!(
+                tx.phases
+                    .iter()
+                    .map(|phase| phase.evidence.evidence_id.as_str())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+        }
+    }
+
+    let kb = "KB5000003";
+    bundle.events = vec![
+        reading(1, "first", Some(first), Some(kb)),
+        reading(2, "second", Some(second), Some(kb)),
+        reading(3, "partial", None, Some(kb)),
+    ];
+    for event in &mut bundle.events[..2] {
+        event.named_data.retain(|f| f.name != NAMED_UPDATE_REVISION);
+    }
+    let chain = analyze_update_bundle(&bundle).update_chain;
+    assert_eq!(chain.transactions.len(), 3);
+    let borrowed = chain
+        .transactions
+        .iter()
+        .filter(|tx| tx.key.update_id.is_some() && tx.key.revision.is_some())
+        .count();
+
+    // With no revisions, the partial client key exactly matches the raw
+    // servicing key. That coincidence must not bypass the ambiguous join.
+    bundle.events[2]
+        .named_data
+        .retain(|f| f.name != NAMED_UPDATE_REVISION);
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    bundle.supplemental_logs = build_bundle(scenario, &manifest).supplemental_logs;
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut report = build_bundle(scenario, &manifest).service_reports.remove(0);
+    report.key.update_id = Some("{cccccccc-0000-0000-0000-000000000003}".into());
+    report.key.kb_article = Some(kb.into());
+    report.key.revision = None;
+    bundle.service_reports = vec![report];
+    let chain = analyze_update_bundle(&bundle).update_chain;
+    let clients: Vec<_> = chain
+        .transactions
+        .iter()
+        .filter(|tx| !tx.evidence.is_empty())
+        .collect();
+    assert_eq!(clients.len(), 3);
+    let reported = clients
+        .iter()
+        .filter(|tx| !tx.service_evidence.is_empty())
+        .count();
+    let corroborated = clients
+        .iter()
+        .filter(|tx| !tx.corroborating_evidence.is_empty())
+        .count();
+    assert_eq!(
+        (borrowed, reported, corroborated),
+        (0, 0, 0),
+        "borrowed revisions, unrelated GUID reports, ambiguous servicing links"
+    );
+    let retained = chain
+        .transactions
+        .iter()
+        .map(|tx| tx.corroborating_evidence.len())
+        .sum::<usize>()
+        + chain
+            .unkeyed_observations
+            .iter()
+            .filter(|o| o.supplemental.is_some())
+            .count();
+    assert_eq!(retained, 2, "retain the CBS and DISM readings separately");
+
+    // The second GUID still names this KB even though its revision is unresolved.
+    bundle.service_reports[0].key.update_id = None;
+    bundle.events[0] = reading(1, "first", Some(first), Some(kb));
+    bundle.events[2] = reading(3, "second-r1", Some(second), None);
+    let mut later = reading(4, "second-r2", Some(second), None);
+    later
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_REVISION)
+        .unwrap()
+        .value = "2".into();
+    bundle.events.push(later);
+    for (count, expected) in [(4, (0, 0)), (1, (1, 2))] {
+        bundle.events.truncate(count);
+        let chain = analyze_update_bundle(&bundle).update_chain;
+        let tx = chain
+            .transactions
+            .iter()
+            .find(|tx| tx.key.update_id.as_deref() == Some(first))
+            .expect("the first client remains visible");
+        assert_eq!(
+            (tx.service_evidence.len(), tx.corroborating_evidence.len()),
+            expected,
+            "KB-only joins with {count} client readings"
+        );
+    }
+}
+
+#[test]
+fn conflicting_service_reports_do_not_choose_a_winner_by_input_order() {
+    use cmtraceopen_parser::intune::device::windows::updates::ServiceReportedState;
+
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let mut installed = bundle.service_reports[0].clone();
+    installed.context.evidence_ref.evidence_id = "service-installed".into();
+    installed.state = ServiceReportedState::Installed;
+    bundle.service_reports.push(installed);
+
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        let tx = &snapshot.update_chain.transactions[0];
+        assert_eq!(tx.state, UpdateTransactionState::Installed);
+        assert_eq!(tx.service_evidence.len(), 2);
+        assert_eq!(tx.service_state, None);
+        assert!(!snapshot
+            .findings
+            .iter()
+            .any(|finding| finding.finding_id.contains("reporting-mismatch")));
+        bundle.service_reports.reverse();
+    }
 }
 
 /// No collection times are compared, so the mismatch must not say which reading
@@ -1096,6 +2790,466 @@ fn an_unplaceable_reading_never_states_the_verdict() {
 }
 
 #[test]
+fn simultaneous_install_outcomes_cannot_be_ordered_by_evidence_id() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| event.context.evidence_ref.evidence_id == "wu-20");
+    assert_eq!(bundle.events.len(), 1);
+    let mut copy = bundle.events[0].clone();
+    copy.context.evidence_ref.evidence_id = "wu-19".into();
+    bundle.events.push(copy);
+    assert_eq!(
+        analyze_update_bundle(&bundle).update_chain.state,
+        UpdateChainState::InstallFailed
+    );
+
+    let success = &mut bundle.events[1];
+    success.event_id = 19;
+    success.message = None;
+    success
+        .named_data
+        .retain(|field| !field.name.eq_ignore_ascii_case("errorCode"));
+    for id in ["wu-19", "wu-21"] {
+        bundle.events[1].context.evidence_ref.evidence_id = id.into();
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("both outcomes refer to the same update");
+            };
+            assert_eq!(tx.evidence.len(), 2);
+            assert!(tx.readings_are_placed);
+            assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+            assert_eq!(tx.confidence, IntuneFindingConfidence::Low);
+            assert!(tx.error.is_none());
+            assert_eq!(
+                snapshot.update_chain.state,
+                UpdateChainState::InsufficientEvidence
+            );
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|finding| finding.finding_id.contains("install-failed")));
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn simultaneous_install_failures_require_agreement_on_the_error() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 20);
+    assert_eq!(bundle.events.len(), 1);
+    let mut copy = bundle.events[0].clone();
+    copy.context.evidence_ref.evidence_id = "wu-20-copy".into();
+    bundle.events.push(copy);
+    let agreed = analyze_update_bundle(&bundle);
+    let error = agreed.update_chain.transactions[0].error.as_ref().unwrap();
+    let other = if error.hex.as_deref() == Some("0x80240022") {
+        "0x82B00003"
+    } else {
+        "0x80240022"
+    };
+    bundle.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name.eq_ignore_ascii_case("errorCode"))
+        .unwrap()
+        .value = other.into();
+    let snapshot = analyze_update_bundle(&bundle);
+    let tx = &snapshot.update_chain.transactions[0];
+    assert_eq!(tx.state, UpdateTransactionState::InstallFailed);
+    assert_eq!(tx.evidence.len(), 2);
+    assert!(tx.error.is_none());
+}
+
+#[test]
+fn simultaneous_install_conflict_requires_a_later_decisive_reading() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let earlier = bundle
+        .events
+        .iter()
+        .find(|event| event.context.evidence_ref.evidence_id == "wu-43")
+        .unwrap()
+        .context
+        .source_timestamp
+        .clone();
+    bundle.events.retain(|event| event.event_id == 20);
+    assert_eq!(bundle.events.len(), 1);
+    let failure = &mut bundle.events[0];
+    let later = failure.context.source_timestamp.replace(earlier.unwrap());
+    let mut success = failure.clone();
+    success.event_id = 19;
+    success.message = None;
+    success
+        .named_data
+        .retain(|field| !field.name.eq_ignore_ascii_case("errorCode"));
+    for id in ["wu-19", "wu-21"] {
+        success.context.evidence_ref.evidence_id = id.into();
+        bundle.events.push(success.clone());
+    }
+    let tied = analyze_update_bundle(&bundle);
+    let tx = &tied.update_chain.transactions[0];
+    assert_eq!(tx.evidence.len(), 3);
+    assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+    assert!(tx.error.is_none());
+
+    success.context.evidence_ref.evidence_id = "wu-18".into();
+    success.context.source_timestamp = later;
+    bundle.events.push(success);
+    let unlinked = analyze_update_bundle(&bundle);
+    let tx = &unlinked.update_chain.transactions[0];
+    assert_eq!(tx.evidence.len(), 4);
+    assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+    assert!(tx.error.is_none());
+    assert!(!unlinked
+        .findings
+        .iter()
+        .any(|f| f.finding_id.contains("/installed/")));
+
+    for event in &mut bundle.events {
+        event.activity_id = Some("{bbbbbbbb-0000-0000-0000-000000000002}".into());
+    }
+    let resolved = analyze_update_bundle(&bundle);
+    let tx = &resolved.update_chain.transactions[0];
+    assert_eq!(tx.evidence.len(), 4);
+    assert_eq!(tx.state, UpdateTransactionState::Installed);
+    assert!(tx.error.is_none());
+}
+
+#[test]
+fn distinct_activity_order_preserves_other_contradictions() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for invalid_time in [false, true] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        bundle
+            .events
+            .retain(|event| matches!(event.event_id, 19 | 21));
+        let [install, restart] = bundle.events.as_mut_slice() else {
+            panic!("the fixture supplies one install and one restart");
+        };
+        assert_eq!((install.event_id, restart.event_id), (19, 21));
+        std::mem::swap(
+            &mut install.context.source_timestamp,
+            &mut restart.context.source_timestamp,
+        );
+        install.activity_id = Some("{aaaaaaaa-0000-0000-0000-000000000001}".to_owned());
+        restart.activity_id = Some("{bbbbbbbb-0000-0000-0000-000000000002}".to_owned());
+        if invalid_time {
+            let timestamp = bundle.events[0].context.source_timestamp.as_mut().unwrap();
+            timestamp.kind = IntuneTimestampKind::Invalid;
+            timestamp.normalized_utc = None;
+        } else {
+            let mut peer = restart.clone();
+            peer.context.evidence_ref.evidence_id = "wu-21-peer".to_owned();
+            peer.activity_id = install.activity_id.clone();
+            bundle.events.push(peer);
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            assert_eq!(snapshot.update_chain.transactions.len(), 1);
+            let tx = &snapshot.update_chain.transactions[0];
+            assert!(tx.order_contradiction, "invalid_time={invalid_time}");
+            assert_eq!(tx.confidence, IntuneFindingConfidence::Low);
+            assert!(snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.contains("/contradictory-order/")));
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn distinct_activity_order() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    let [install, restart] = bundle.events.as_mut_slice() else {
+        panic!("the fixture supplies one install and one restart");
+    };
+    assert_eq!((install.event_id, restart.event_id), (19, 21));
+    std::mem::swap(
+        &mut install.context.source_timestamp,
+        &mut restart.context.source_timestamp,
+    );
+    install.activity_id = Some("{aaaaaaaa-0000-0000-0000-000000000001}".to_owned());
+
+    for (activity_id, contradictory) in [
+        (Some("AAAAAAAA-0000-0000-0000-000000000001"), true),
+        (Some("malformed"), true),
+        (Some("{00000000-0000-0000-0000-000000000000}"), true),
+        (None, true),
+        (Some("{bbbbbbbb-0000-0000-0000-000000000002}"), false),
+    ] {
+        bundle.events[1].activity_id = activity_id.map(str::to_owned);
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            assert_eq!(snapshot.update_chain.transactions.len(), 1);
+            let tx = &snapshot.update_chain.transactions[0];
+            assert_eq!(tx.order_contradiction, contradictory, "{activity_id:?}");
+            assert_eq!(
+                snapshot
+                    .findings
+                    .iter()
+                    .any(|f| f.finding_id.contains("/contradictory-order/")),
+                contradictory,
+                "{activity_id:?}"
+            );
+            assert_eq!(tx.confidence, IntuneFindingConfidence::Low);
+            assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+            assert_eq!(
+                reboot_confidence(&snapshot),
+                Some(IntuneFindingConfidence::Medium)
+            );
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_later_install_does_not_confirm_an_earlier_pending_restart_completed() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    let [install, restart] = bundle.events.as_mut_slice() else {
+        panic!("the fixture supplies one install and one restart");
+    };
+    assert_eq!((install.event_id, restart.event_id), (19, 21));
+    std::mem::swap(
+        &mut install.context.source_timestamp,
+        &mut restart.context.source_timestamp,
+    );
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        assert!(snapshot.update_chain.transactions[0].order_contradiction);
+        assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+        let mut overridden = snapshot.clone();
+        overridden.update_chain.transactions[0].confidence = IntuneFindingConfidence::High;
+        overridden.findings = derive_findings(&overridden);
+        assert_eq!(
+            reboot_confidence(&overridden),
+            Some(IntuneFindingConfidence::Medium)
+        );
+        assert_eq!(
+            reboot_confidence(&snapshot),
+            Some(IntuneFindingConfidence::Medium)
+        );
+        assert!(
+            cited_evidence(&snapshot, "intune/windows/updates/update/reboot-pending")
+                .iter()
+                .any(|id| id == "wu-21")
+        );
+        bundle.events.reverse();
+    }
+}
+#[test]
+fn a_later_failure_or_deferral_does_not_complete_a_pending_restart() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_DEFERRAL_REASON;
+
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for (id, state, signal) in [
+        (20, UpdateTransactionState::InstallFailed, "install-failed"),
+        (43, UpdateTransactionState::Deferred, "deferred"),
+    ] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        bundle
+            .events
+            .retain(|event| matches!(event.event_id, 19 | 21));
+        let [install, restart] = bundle.events.as_mut_slice() else {
+            panic!("the fixture supplies one install and one restart");
+        };
+        assert_eq!((install.event_id, restart.event_id), (19, 21));
+        std::mem::swap(
+            &mut install.context.source_timestamp,
+            &mut restart.context.source_timestamp,
+        );
+        install.event_id = id;
+        let evidence = format!("wu-{id}");
+        install.context.evidence_ref.evidence_id = evidence.clone();
+        if id == 43 {
+            install.named_data.push(IntuneNamedValue {
+                name: NAMED_DEFERRAL_REASON.into(),
+                value: "ActiveHoursHold".into(),
+            });
+        }
+
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("both events identify the same update");
+            };
+            assert_eq!(tx.state, state);
+            let finding = format!("{UPDATE_FINDING_PREFIX}/{signal}/{}", tx.key.label());
+            assert!(cited_evidence(&snapshot, &finding).contains(&evidence));
+            assert_eq!(snapshot.update_chain.reboot_pending, Some(true), "{signal}");
+            assert!(
+                cited_evidence(&snapshot, "intune/windows/updates/update/reboot-pending")
+                    .iter()
+                    .any(|id| id == "wu-21")
+            );
+            bundle.events.reverse();
+        }
+    }
+}
+
+fn pending_then_completed_restart() -> UpdateEvidenceBundle {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE,
+    };
+
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    bundle.events.reverse();
+    let [pending, completed] = bundle.events.as_mut_slice() else {
+        panic!("the fixture supplies one restart and one install");
+    };
+    assert_eq!((pending.event_id, completed.event_id), (21, 19));
+    std::mem::swap(
+        &mut pending.context.source_timestamp,
+        &mut completed.context.source_timestamp,
+    );
+    // The versionless adapter can explicitly report a completed restart.
+    completed.event_id = 9999;
+    completed.event_version = None;
+    completed.context.evidence_ref.evidence_id = "wu-9999".into();
+    for (name, value) in [
+        (NAMED_ADAPTER_PHASE, "reboot"),
+        (NAMED_ADAPTER_OUTCOME, "succeeded"),
+    ] {
+        completed.named_data.push(IntuneNamedValue {
+            name: name.into(),
+            value: value.into(),
+        });
+    }
+    bundle
+}
+
+#[test]
+fn restart_history_requires_a_strictly_later_completion() {
+    use cmtraceopen_parser::intune::device::windows::updates::UpdateOutcome;
+
+    let mut bundle = pending_then_completed_restart();
+    let earlier = bundle.events[0].context.source_timestamp.take();
+    let tied = bundle.events[1].context.source_timestamp.clone();
+    for (at, outcome, flag) in [
+        (earlier, UpdateOutcome::Succeeded, Some(false)),
+        (tied, UpdateOutcome::Unknown, None),
+        (None, UpdateOutcome::Unknown, None),
+    ] {
+        bundle.events[0].context.source_timestamp = at;
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("both readings identify the same update");
+            };
+            assert_eq!(tx.restart_outcome, Some(outcome));
+            assert_eq!(snapshot.update_chain.reboot_pending, flag);
+            assert!(reboot_confidence(&snapshot).is_none());
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn restart_history_cites_only_the_reopened_requirement_after_a_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_TITLE;
+
+    let mut bundle = pending_then_completed_restart();
+    let reopened = bundle.events[0].clone();
+    let mut failure = bundle.events[1].clone();
+    failure.event_id = 20;
+    failure.named_data.retain(|v| v.name == NAMED_UPDATE_TITLE);
+    for (mut event, id, at) in [
+        (reopened, "wu-21-b", "2026-07-31T01:17:00Z"),
+        (failure, "wu-20", "2026-07-31T01:18:00Z"),
+    ] {
+        event.context.evidence_ref.evidence_id = id.into();
+        let time = event.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = at.into();
+        time.normalized_utc = Some(at.into());
+        bundle.events.push(event);
+    }
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.state, UpdateChainState::InstallFailed);
+        assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+        assert_eq!(
+            cited_evidence(&snapshot, "intune/windows/updates/update/reboot-pending"),
+            vec!["wu-21-b"]
+        );
+        bundle.events.reverse();
+    }
+}
+
+#[test]
+fn simultaneous_install_success_keeps_the_pending_restart_signal() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    let [install, restart] = bundle.events.as_mut_slice() else {
+        panic!("the fixture supplies one install and one restart");
+    };
+    assert_eq!((install.event_id, restart.event_id), (19, 21));
+    restart.context.source_timestamp = install.context.source_timestamp.clone();
+
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        let tx = &snapshot.update_chain.transactions[0];
+        assert_eq!(tx.evidence.len(), 2);
+        assert!(tx.readings_are_placed);
+        assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+        assert!(reboot_confidence(&snapshot).is_some());
+        bundle.events.reverse();
+    }
+}
+
+#[test]
+fn simultaneous_install_conflict_cannot_establish_a_service_mismatch() {
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 19);
+    assert_eq!(bundle.events.len(), 1);
+    let mut failure = bundle.events[0].clone();
+    failure.event_id = 20;
+    failure.message = None;
+    failure.context.evidence_ref.evidence_id = "wu-failed".into();
+    bundle.events.push(failure);
+
+    let snapshot = analyze_update_bundle(&bundle);
+    let tx = &snapshot.update_chain.transactions[0];
+    assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+    assert!(tx.service_state.is_some());
+    assert_eq!(tx.service_evidence.len(), 1);
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|finding| finding.finding_id.contains("reporting-mismatch")));
+}
+
+#[test]
 fn an_install_failure_without_usable_time_does_not_decide_the_update() {
     let scenario = "install-failure-with-servicing-corroboration";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
@@ -1136,6 +3290,319 @@ fn an_install_failure_without_usable_time_does_not_decide_the_update() {
         .any(|finding| finding.finding_id.contains("install-failed")));
 }
 
+fn failed_and_empty_scans() -> UpdateEvidenceBundle {
+    let read =
+        |name: &str| build_bundle(name, &load_json(&scenario_root(name).join("manifest.json")));
+    let mut bundle = read("scan-failure");
+    bundle.events.retain(|event| event.event_id == 25);
+    assert_eq!(bundle.events.len(), 1);
+    let empty = read("policy-applied-no-applicable-update")
+        .events
+        .into_iter()
+        .find(|event| event.event_id == 26)
+        .unwrap();
+    bundle.events.push(empty);
+    bundle
+}
+
+#[test]
+fn unplaced_device_scans_are_retained_without_deciding_the_chain() {
+    use cmtraceopen_parser::intune::device::windows::updates::UpdateOutcome;
+
+    for (event_id, outcome, state, suffix) in [
+        (
+            25,
+            UpdateOutcome::Failed,
+            UpdateChainState::ScanFailed,
+            "scan-failed",
+        ),
+        (
+            26,
+            UpdateOutcome::NotApplicable,
+            UpdateChainState::NoApplicableUpdate,
+            "no-applicable-update",
+        ),
+    ] {
+        let mut bundle = failed_and_empty_scans();
+        bundle.events.retain(|event| event.event_id == event_id);
+        let mut timed = bundle.events[0].clone();
+        timed.context.evidence_ref.evidence_id = "timed-scan".into();
+        bundle.events[0].context.source_timestamp = None;
+        let finding_id = format!("{UPDATE_FINDING_PREFIX}/{suffix}");
+
+        let snapshot = analyze_update_bundle(&bundle);
+        let readings = &snapshot.update_chain.unkeyed_observations;
+        assert_eq!(readings.len(), 1, "event {event_id}");
+        assert_eq!(readings[0].outcome, outcome, "event {event_id}");
+        assert_eq!(
+            snapshot.update_chain.state,
+            UpdateChainState::InsufficientEvidence,
+            "event {event_id} without a source timestamp"
+        );
+        assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding_id));
+
+        bundle.events.push(timed);
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.unkeyed_observations.len(), 2);
+        assert_eq!(snapshot.update_chain.state, state, "event {event_id}");
+        assert_eq!(cited_evidence(&snapshot, &finding_id), ["timed-scan"]);
+    }
+}
+
+#[test]
+fn an_unplaced_keyed_scan_is_not_cited_for_a_device_wide_scan_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    let mut bundle = failed_and_empty_scans();
+    bundle.events.retain(|event| event.event_id == 25);
+    let mut unplaced = bundle.events[0].clone();
+    let timed_id = unplaced.context.evidence_ref.evidence_id.clone();
+    unplaced.context.evidence_ref.evidence_id = "unplaced-keyed-scan".into();
+    unplaced.context.source_timestamp = None;
+    unplaced.named_data = vec![IntuneNamedValue {
+        name: NAMED_UPDATE_GUID.into(),
+        value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+    }];
+    bundle.events.push(unplaced);
+
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_eq!(snapshot.update_chain.state, UpdateChainState::ScanFailed);
+    assert_eq!(snapshot.update_chain.transactions.len(), 1);
+    let transaction = &snapshot.update_chain.transactions[0];
+    assert_eq!(
+        transaction.state,
+        UpdateTransactionState::InsufficientEvidence
+    );
+    assert_eq!(
+        transaction.phases[0].evidence.evidence_id,
+        "unplaced-keyed-scan"
+    );
+    assert_eq!(
+        cited_evidence(&snapshot, &format!("{UPDATE_FINDING_PREFIX}/scan-failed")),
+        [timed_id]
+    );
+}
+
+#[test]
+fn a_resolved_scan_is_not_the_cause_of_another_updates_scan_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    let mut bundle = failed_and_empty_scans();
+    let mut a_scan = bundle.events.remove(0);
+    a_scan.context.evidence_ref.evidence_id = "a-timed-scan".into();
+    a_scan.message = None;
+    a_scan.named_data = vec![IntuneNamedValue {
+        name: NAMED_UPDATE_GUID.into(),
+        value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+    }];
+    let mut a_unplaced = a_scan.clone();
+    a_unplaced.context.evidence_ref.evidence_id = "a-unplaced-scan".into();
+    a_unplaced.context.source_timestamp = None;
+
+    let mut b_scan = a_scan.clone();
+    b_scan.context.evidence_ref.evidence_id = "b-resolved-scan".into();
+    b_scan.named_data[0].value = "{bbbbbbbb-0000-0000-0000-000000000001}".into();
+    let mut b_install = single_install_event().events.into_iter().next().unwrap();
+    b_install.context.evidence_ref.evidence_id = "b-install".into();
+    b_install.named_data.clone_from(&b_scan.named_data);
+    b_install.message = None;
+    let time = b_install.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    bundle.events = vec![a_scan, a_unplaced, b_scan, b_install];
+
+    let snapshot = analyze_update_bundle(&bundle);
+    let transactions = &snapshot.update_chain.transactions;
+    let a = transactions
+        .iter()
+        .find(|tx| tx.evidence.iter().any(|e| e.evidence_id == "a-timed-scan"))
+        .expect("transaction A retains its dated scan");
+    assert!(!a.readings_are_placed);
+    assert!(a
+        .evidence
+        .iter()
+        .any(|e| e.evidence_id == "a-unplaced-scan"));
+    let b = transactions
+        .iter()
+        .find(|tx| tx.evidence.iter().any(|e| e.evidence_id == "b-install"))
+        .expect("transaction B retains its install");
+    assert_eq!(b.state, UpdateTransactionState::Installed);
+    assert!(b
+        .evidence
+        .iter()
+        .any(|e| e.evidence_id == "b-resolved-scan"));
+
+    let finding_id = format!("{UPDATE_FINDING_PREFIX}/scan-failed");
+    let finding = snapshot
+        .findings
+        .iter()
+        .find(|f| f.finding_id == finding_id)
+        .expect("the dated failure still supports a scan-failed finding");
+    assert_eq!(cited_evidence(&snapshot, &finding_id), ["a-timed-scan"]);
+    assert_ne!(finding.confidence, IntuneFindingConfidence::High);
+}
+
+#[test]
+fn a_resolved_unkeyed_scan_is_not_cited_for_a_keyed_scan_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    let mut bundle = failed_and_empty_scans();
+    bundle.events[0].named_data.clear();
+    bundle.events[1].named_data = vec![IntuneNamedValue {
+        name: "updateCount".into(),
+        value: "1".into(),
+    }];
+    let mut keyed_failure = bundle.events[0].clone();
+    keyed_failure.named_data.push(IntuneNamedValue {
+        name: NAMED_UPDATE_GUID.into(),
+        value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+    });
+    bundle.events.push(keyed_failure);
+
+    let timeline = [
+        ("resolved-unkeyed-failure", "2026-07-31T01:00:00Z"),
+        ("clean-unkeyed-detection", "2026-07-31T02:00:00Z"),
+        ("keyed-scan-failure", "2026-07-31T03:00:00Z"),
+    ];
+    for (event, (id, at)) in bundle.events.iter_mut().zip(timeline) {
+        event.message = None;
+        event.context.evidence_ref.evidence_id = id.into();
+        let time = event.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = at.into();
+        time.normalized_utc = Some(at.into());
+    }
+
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_eq!(snapshot.update_chain.state, UpdateChainState::ScanFailed);
+    assert_eq!(
+        cited_evidence(&snapshot, &format!("{UPDATE_FINDING_PREFIX}/scan-failed")),
+        ["keyed-scan-failure"]
+    );
+}
+
+#[test]
+fn a_keyed_scan_failure_cites_only_the_active_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    let mut bundle = failed_and_empty_scans();
+    let mut scan = bundle.events.remove(0);
+    scan.named_data = vec![IntuneNamedValue {
+        name: NAMED_UPDATE_GUID.into(),
+        value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+    }];
+    let mut install = single_install_event().events.into_iter().next().unwrap();
+    install.named_data.clone_from(&scan.named_data);
+    bundle.events = vec![scan.clone(), install, scan];
+
+    let timeline = [
+        ("resolved-scan-failure", "2026-07-31T01:00:00Z"),
+        ("successful-install", "2026-07-31T02:00:00Z"),
+        ("active-scan-failure", "2026-07-31T03:00:00Z"),
+    ];
+    for (event, (id, at)) in bundle.events.iter_mut().zip(timeline) {
+        event.message = None;
+        event.context.evidence_ref.evidence_id = id.into();
+        let time = event.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = at.into();
+        time.normalized_utc = Some(at.into());
+    }
+
+    let snapshot = analyze_update_bundle(&bundle);
+    let [transaction] = snapshot.update_chain.transactions.as_slice() else {
+        panic!("the readings must resolve to one keyed transaction");
+    };
+    assert_eq!(transaction.state, UpdateTransactionState::ScanFailed);
+    assert_eq!(
+        cited_evidence(&snapshot, &format!("{UPDATE_FINDING_PREFIX}/scan-failed")),
+        ["active-scan-failure"]
+    );
+}
+
+#[test]
+fn a_later_zero_count_detection_clears_a_failed_scan() {
+    let mut bundle = failed_and_empty_scans();
+    let time = bundle.events[1].context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    bundle.events.reverse();
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_eq!(
+        snapshot.update_chain.state,
+        UpdateChainState::NoApplicableUpdate
+    );
+    assert_eq!(
+        cited_evidence(
+            &snapshot,
+            &format!("{UPDATE_FINDING_PREFIX}/no-applicable-update")
+        ),
+        ["wu-26"]
+    );
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/scan-failed")));
+}
+
+#[test]
+fn simultaneous_failed_and_successful_detections_cannot_be_ordered_by_evidence_id() {
+    for count in ["1", "0"] {
+        for id in ["a-success", "z-success"] {
+            let mut bundle = failed_and_empty_scans();
+            let success = &mut bundle.events[1];
+            success.context.evidence_ref.evidence_id = id.into();
+            success
+                .named_data
+                .iter_mut()
+                .find(|v| v.name == "updateCount")
+                .unwrap()
+                .value = count.into();
+            for _ in 0..2 {
+                let snapshot = analyze_update_bundle(&bundle);
+                assert_eq!(snapshot.update_chain.unkeyed_observations.len(), 2);
+                assert_eq!(
+                    snapshot.update_chain.state,
+                    UpdateChainState::InsufficientEvidence,
+                    "count={count}, id={id}"
+                );
+                assert!(!snapshot
+                    .findings
+                    .iter()
+                    .any(|f| f.finding_id.ends_with("/scan-failed")
+                        || f.finding_id.ends_with("/no-applicable-update")));
+                bundle.events.reverse();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_later_install_service_does_not_replace_the_explicit_detection_service() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let mut bundle = build_bundle(
+        scenario,
+        &load_json(&scenario_root(scenario).join("manifest.json")),
+    );
+    let install = bundle
+        .events
+        .iter_mut()
+        .find(|event| event.event_id == 19)
+        .unwrap();
+    install
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == "serviceGuid")
+        .unwrap()
+        .value = "3da21691-e39d-4da6-8a4b-b43877bcb1b7".into();
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_eq!(snapshot.update_chain.state, UpdateChainState::Installed);
+    let source = &snapshot.policy_chain.effective_source;
+    assert_eq!(source.scanned, Some(UpdateSource::WindowsUpdate));
+    assert_eq!(source.matches_expectation, Some(true));
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+}
 /// The scan phase reports the same verdict as the applicability phase.
 ///
 /// An adapter can say `cmtraceUpdatePhase=scan` with
@@ -1195,6 +3662,188 @@ fn a_scan_based_no_applicable_update_is_reported() {
         ids.iter().any(|id| id.ends_with("/no-applicable-update")),
         "the state is reported, so a finding must explain it: {ids:?}"
     );
+}
+
+#[test]
+fn keyed_no_applicable_update_cites_only_causal_applicability() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    let mut bundle = failed_and_empty_scans();
+    let update = IntuneNamedValue {
+        name: NAMED_UPDATE_GUID.into(),
+        value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+    };
+    let mut applicability = bundle.events.pop().unwrap();
+    applicability.message = None;
+    applicability.named_data = vec![
+        update.clone(),
+        IntuneNamedValue {
+            name: "updateCount".into(),
+            value: "0".into(),
+        },
+    ];
+    let mut scan = applicability.clone();
+    scan.event_id = 9999;
+    scan.event_version = None;
+    scan.named_data = vec![
+        update,
+        IntuneNamedValue {
+            name: "cmtraceUpdatePhase".into(),
+            value: "scan".into(),
+        },
+        IntuneNamedValue {
+            name: "cmtraceUpdateOutcome".into(),
+            value: "notApplicable".into(),
+        },
+    ];
+    bundle.events = vec![applicability, scan];
+    let timeline = [
+        ("causal-applicability", "2026-07-31T01:00:00Z"),
+        ("later-adapter-scan", "2026-07-31T02:00:00Z"),
+    ];
+    for (event, (id, at)) in bundle.events.iter_mut().zip(timeline) {
+        event.context.evidence_ref.evidence_id = id.into();
+        let time = event.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = at.into();
+        time.normalized_utc = Some(at.into());
+    }
+
+    let snapshot = analyze_update_bundle(&bundle);
+    let [transaction] = snapshot.update_chain.transactions.as_slice() else {
+        panic!("both readings must resolve to one keyed transaction");
+    };
+    assert_eq!(
+        transaction.state,
+        UpdateTransactionState::NoApplicableUpdate
+    );
+    let [first, last] = transaction.phases.as_slice() else {
+        panic!("both placed readings must be retained");
+    };
+    assert_eq!(first.phase, UpdatePhase::Applicability);
+    assert_eq!(last.phase, UpdatePhase::Scan);
+    assert!(first.is_placed && last.is_placed);
+    assert_eq!(
+        cited_evidence(
+            &snapshot,
+            &format!("{UPDATE_FINDING_PREFIX}/no-applicable-update")
+        ),
+        ["causal-applicability"]
+    );
+}
+
+fn privacy_setting_reports() -> UpdateEvidenceBundle {
+    let scenario = "conflicting-policy-sources";
+    build_bundle(
+        scenario,
+        &load_json(&scenario_root(scenario).join("manifest.json")),
+    )
+}
+
+#[test]
+fn policy_export_protects_setting_id_beside_a_valid_uri() {
+    let mut bundle = privacy_setting_reports();
+    let upn = "fixture.owner@example.invalid";
+    bundle.setting_reports[0].setting_id = Some(upn.into());
+    let snapshot = analyze_update_bundle(&bundle);
+    assert!(snapshot
+        .policy_chain
+        .observations
+        .iter()
+        .any(|o| o.setting_id.as_deref() == Some(upn)));
+    let exported = redacted_export_projection(&snapshot).unwrap();
+    assert_eq!(
+        exported.policy_chain.conflicts[0].node,
+        snapshot.policy_chain.conflicts[0].node
+    );
+    assert_eq!(
+        exported.policy_chain.observations[0].setting_uri,
+        bundle.setting_reports[0].setting_uri
+    );
+    assert!(!serde_json::to_string(&exported)
+        .unwrap()
+        .contains("fixture.owner"));
+}
+
+#[test]
+fn policy_export_protects_a_private_uri_in_the_conflict_and_finding_id() {
+    for (node, private) in [
+        (
+            "./Device/Vendor/MSFT/Policy/Config/Update/DeferQualityUpdatesPeriodInDays/fixture.owner@example.invalid",
+            "fixture.owner",
+        ),
+        (
+            "./Device/Vendor/MSFT/Policy/Config/Update/PRIVATE-SRV01",
+            "PRIVATE-SRV01",
+        ),
+    ] {
+        let mut bundle = privacy_setting_reports();
+        for report in &mut bundle.setting_reports {
+            report.setting_uri = Some(node.into());
+        }
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.policy_chain.conflicts[0].node, node);
+        assert!(snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with(node)));
+        let exported = redacted_export_projection(&snapshot).unwrap();
+        assert_eq!(exported.policy_chain.state, PolicyChainState::Conflicted);
+        let conflict = &exported.policy_chain.conflicts[0];
+        assert_eq!(conflict.evidence.len(), 2);
+        let id = format!("{POLICY_FINDING_PREFIX}/conflict/{}", conflict.node);
+        assert!(exported
+            .findings
+            .iter()
+            .any(|f| f.finding_id == id && f.evidence == conflict.evidence));
+        assert!(!serde_json::to_string(&exported)
+            .unwrap()
+            .contains(private));
+    }
+}
+
+#[test]
+fn policy_export_rejects_a_path_as_hex_even_when_raw_matches() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+    let mut bundle = privacy_setting_reports();
+    bundle.setting_reports.truncate(1);
+    let report = &mut bundle.setting_reports[0];
+    report.outcome = NormalizedSettingOutcome::Failed;
+    let path = r"C:\Users\fixture.owner\Diagnostics\failure.txt";
+    report.error = Some(IntuneErrorCode {
+        raw: path.into(),
+        decimal: Some(5),
+        hex: Some(path.into()),
+    });
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_eq!(
+        snapshot.policy_chain.observations[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .hex
+            .as_deref(),
+        Some(path)
+    );
+    let exported = redacted_export_projection(&snapshot).unwrap();
+    assert_eq!(
+        exported.policy_chain.state,
+        PolicyChainState::DeliveryFailed
+    );
+    assert_eq!(
+        exported.policy_chain.observations[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .decimal,
+        Some(5)
+    );
+    assert!(exported
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/delivery-failed") && !f.evidence.is_empty()));
+    assert!(!serde_json::to_string(&exported)
+        .unwrap()
+        .contains("fixture.owner"));
 }
 
 /// Identity planted in the fields the export keeps for diagnosis is scrubbed
@@ -1257,8 +3906,10 @@ fn identity_in_caller_supplied_text_does_not_survive_the_export() {
         "the planted identity has to be present before the export can be judged"
     );
 
-    let exported =
-        serde_json::to_string(&redacted_export_projection(&snapshot)).expect("export serializes");
+    let exported = serde_json::to_string(
+        &redacted_export_projection(&snapshot).expect("traceable fixture references"),
+    )
+    .expect("export serializes");
     assert!(!exported.contains(upn), "a UPN survived the export");
     assert!(
         !exported.contains("adam.admin"),
@@ -1438,4 +4089,113 @@ fn the_mismatch_finding_does_not_echo_an_unrecognized_expected_source() {
         !prose.contains(planted),
         "a summary echoed an unrecognized vocabulary value: {prose}"
     );
+}
+
+#[test]
+fn malformed_update_guid_braces_cannot_establish_installation() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    let mut bundle = single_install_event();
+    bundle.events[0].message = None;
+    for malformed in [
+        "{aaaaaaaa-0000-0000-0000-000000000001",
+        "aaaaaaaa-0000-0000-0000-000000000001}",
+        "{{aaaaaaaa-0000-0000-0000-000000000001}",
+        "{aaaaaaaa-0000-0000-0000-000000000001}}",
+        "{{aaaaaaaa-0000-0000-0000-000000000001}}",
+    ] {
+        bundle.events[0].named_data = vec![IntuneNamedValue {
+            name: NAMED_UPDATE_GUID.into(),
+            value: malformed.into(),
+        }];
+        let chain = analyze_update_bundle(&bundle).update_chain;
+        assert!(chain.transactions.is_empty(), "{malformed}");
+        assert_eq!(chain.unkeyed_observations.len(), 1, "{malformed}");
+        assert_ne!(chain.state, UpdateChainState::Installed, "{malformed}");
+    }
+}
+
+#[test]
+fn a_message_kb_cannot_override_the_named_update_title() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_TITLE;
+
+    let mut bundle = single_install_event();
+    bundle.events[0].named_data = vec![IntuneNamedValue {
+        name: NAMED_UPDATE_TITLE.into(),
+        value: "KB5000001".into(),
+    }];
+    bundle.events[0].message = Some("KB5000003".into());
+    let chain = analyze_update_bundle(&bundle).update_chain;
+    assert!(!chain.transactions.iter().any(|tx| {
+        tx.state == UpdateTransactionState::Installed
+            && tx.key.kb_article.as_deref() == Some("KB5000003")
+    }));
+}
+
+#[test]
+fn a_capped_mdm_record_cannot_establish_applied_policy() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 814);
+    assert_eq!(bundle.events.len(), 1);
+    bundle.setting_reports.clear();
+    bundle.registry_facts.clear();
+    assert_eq!(
+        analyze_update_bundle(&bundle).policy_chain.state,
+        PolicyChainState::Applied
+    );
+
+    bundle.events[0].context.access_state = IntuneAccessState::Capped;
+    let snapshot = analyze_update_bundle(&bundle);
+    assert_eq!(snapshot.policy_chain.state, PolicyChainState::NotObserved);
+    assert_eq!(snapshot.input_coverage.unusable_records, 1);
+}
+
+#[test]
+fn reversing_capped_client_records_preserves_the_serialized_snapshot() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    for event in &mut bundle.events {
+        event.context.access_state = IntuneAccessState::Capped;
+    }
+    let forward = analyze_update_bundle(&bundle);
+    assert_eq!(forward.input_coverage.unusable_evidence.len(), 2);
+    bundle.events.reverse();
+    let reversed = analyze_update_bundle(&bundle);
+    assert_eq!(
+        serde_json::to_string(&forward).unwrap(),
+        serde_json::to_string(&reversed).unwrap()
+    );
+}
+
+#[test]
+fn unkeyed_activity_id_does_not_publish_an_email() {
+    let mut bundle = single_install_event();
+    let event = &mut bundle.events[0];
+    let email = "fixture.owner@example.invalid";
+    event.named_data.clear();
+    event.message = None;
+    event.activity_id = Some(email.into());
+    let snapshot = analyze_update_bundle(&bundle);
+    let reading = &snapshot.update_chain.unkeyed_observations[0];
+    assert_eq!(reading.activity_id.as_deref(), Some(email));
+    let exported = redacted_export_projection(&snapshot).unwrap();
+    assert!(!serde_json::to_string(&exported).unwrap().contains(email));
+}
+
+#[test]
+fn windows_build_export_preserves_the_fixture_build_and_protects_a_serial() {
+    let (mut snapshot, _, _) = analyze("co-management-workload-not-owned-by-intune");
+    let control = redacted_export_projection(&snapshot).unwrap();
+    assert_eq!(control.device.windows_build.as_deref(), Some("26100.1742"));
+
+    let serial = "SERIAL0123456789";
+    snapshot.device.windows_build = Some(serial.into());
+    let exported = redacted_export_projection(&snapshot).unwrap();
+    assert!(!serde_json::to_string(&exported).unwrap().contains(serial));
 }

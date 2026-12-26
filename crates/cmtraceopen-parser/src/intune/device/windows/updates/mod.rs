@@ -101,6 +101,8 @@ pub enum UpdateBundleError {
         "evidence bundle declares schema version {found}, but this build understands {supported}"
     )]
     UnsupportedSchema { found: u32, supported: u32 },
+    #[error("update evidence references cannot be safely exported")]
+    UnsafeExportReference,
 }
 
 /// Parse a serialized evidence bundle.

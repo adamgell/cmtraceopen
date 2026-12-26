@@ -11,10 +11,9 @@
 //! bundle.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use chrono::{DateTime, Utc};
-
+use crate::intune::common::RecordedInstant;
 use crate::intune::evidence::{
     IntuneAccessState, IntuneArtifactCoverage, IntuneArtifactStatus, IntuneEvidenceRef,
     IntuneFindingConfidence, IntuneObservationContext, IntuneParseState, IntuneTimestampKind,
@@ -24,7 +23,8 @@ use super::models::*;
 use super::rules::derive_findings;
 use super::sources::{
     classify_event, classify_registry_fact, classify_setting_report, read_supplemental,
-    workload_owner_from, EventClassification, USE_WU_SERVER_VALUE, WSUS_SERVER_VALUE,
+    workload_owner_from, EventClassification, UPDATE_SERVICE_URL_VALUE, USE_WU_SERVER_VALUE,
+    WINDOWS_UPDATE_CLIENT_PROVIDER, WSUS_SERVER_VALUE,
 };
 
 /// Reduce one evidence bundle into a snapshot, findings included.
@@ -32,18 +32,46 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     let mut input_coverage = UpdateInputCoverage::default();
     let mut policy_observations = Vec::new();
     let mut update_observations = Vec::new();
+    let mut conflicting_client_sources = Vec::new();
     let mut unknown_providers = BTreeSet::new();
     let mut unmapped_ids = BTreeSet::new();
+    let mut client_record_gap = false;
+    let mut excluded_install_failures = Vec::new();
 
     for event in &bundle.events {
+        let is_client = event
+            .provider
+            .eq_ignore_ascii_case(WINDOWS_UPDATE_CLIENT_PROVIDER);
         if !record_can_be_read(&event.context) {
+            client_record_gap |= is_client;
+            // A recognized install failure can block success without becoming
+            // a reading. Event 20 uses the client template, never adapter hints.
+            if is_client && event.event_id == 20 {
+                if let Some(failure) = super::sources::classify_update_client_event(event) {
+                    excluded_install_failures.push((
+                        failure.key,
+                        InstallFailure {
+                            at: context_instant(&event.context),
+                            activity_id: failure.activity_id,
+                        },
+                    ));
+                }
+            }
             exclude_unreadable(&mut input_coverage, &event.context);
             continue;
         }
         match classify_event(event) {
             EventClassification::Policy(observation) => policy_observations.push(*observation),
-            EventClassification::Update(observation) => update_observations.push(*observation),
+            EventClassification::Update(observation) => {
+                if observation.source.is_none()
+                    && super::sources::client_service_source(event).is_err()
+                {
+                    conflicting_client_sources.push((observation.phase, &event.context));
+                }
+                update_observations.push(*observation);
+            }
             EventClassification::UnmappedEventId(event_id) => {
+                client_record_gap |= is_client;
                 input_coverage.unmapped_event_ids += 1;
                 unmapped_ids.insert(event_id);
                 input_coverage
@@ -80,7 +108,14 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         }
     }
     for log in &bundle.supplemental_logs {
-        if !record_can_be_read(&log.context) {
+        // The log context describes the file. Complete lines in a capped file
+        // can still corroborate a client observation.
+        if log.context.parse_state != IntuneParseState::Parsed
+            || !matches!(
+                log.context.access_state,
+                IntuneAccessState::Available | IntuneAccessState::Capped
+            )
+        {
             exclude_unreadable(&mut input_coverage, &log.context);
             continue;
         }
@@ -90,8 +125,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     }
 
     for report in &bundle.service_reports {
-        // Read by `build_transaction`, which skips these; counting them here is
-        // what keeps the exclusion visible in the snapshot.
+        // The update chain skips unreadable reports. Count their exclusion here.
         if !record_can_be_read(&report.context) {
             exclude_unreadable(&mut input_coverage, &report.context);
         }
@@ -116,6 +150,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         .as_deref()
         .is_some_and(|profile| !profile.eq_ignore_ascii_case(UPDATES_EXTRACTION_PROFILE));
     sort_evidence(&mut input_coverage.evidence);
+    sort_evidence(&mut input_coverage.unusable_evidence);
 
     // Both chains read their readings in canonical order, never in the order
     // the caller happened to list the artifacts in.
@@ -132,8 +167,20 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         .cloned()
         .collect();
 
-    let policy_chain = build_policy_chain(&device, &policy_observations, &client_observations);
-    let update_chain = build_update_chain(bundle, update_observations);
+    let policy_chain = build_policy_chain(
+        &device,
+        &policy_observations,
+        &client_observations,
+        &conflicting_client_sources,
+    );
+    let update_chain = build_update_chain(
+        bundle,
+        update_observations,
+        excluded_install_failures,
+        input_coverage.extraction_profile.is_none()
+            || input_coverage.extraction_profile_unsupported
+            || client_record_gap,
+    );
     let linkage = link_chains(&policy_chain);
 
     let mut snapshot = UpdateSnapshot {
@@ -164,15 +211,11 @@ fn sorted_coverage(coverage: &[IntuneArtifactCoverage]) -> Vec<IntuneArtifactCov
 /// access-denied install establish an `Installed` transaction at High confidence
 /// in an earlier revision of this leaf.
 ///
-/// `Capped` stays readable: the records a truncated capture did contain are real
-/// readings, and the truncation is on the artifact's own coverage entry where a
-/// conclusion that depends on completeness can see it.
+/// A cap on an individual record leaves only coverage evidence. A complete
+/// record from a capped artifact remains usable.
 fn record_can_be_read(context: &IntuneObservationContext) -> bool {
     context.parse_state == IntuneParseState::Parsed
-        && matches!(
-            context.access_state,
-            IntuneAccessState::Available | IntuneAccessState::Capped
-        )
+        && context.access_state == IntuneAccessState::Available
 }
 
 /// Count an excluded record and keep its reference, so the exclusion shows up
@@ -210,11 +253,7 @@ fn sort_readings(readings: &mut [UpdateObservation]) {
     });
 }
 
-/// Canonical order for policy readings; see [`sort_readings`].
-///
-/// The source assessment reads the last `UseWUServer` statement and the first
-/// policy that names a source, so an unsorted vector let the caller's listing
-/// order decide which source the device is assessed as being configured for.
+/// Canonical order lets each source selector resolve its latest instant independently.
 fn sort_policy_readings(readings: &mut [PolicyObservation]) {
     readings.sort_by(|left, right| {
         compare_contexts(&left.context, &right.context)
@@ -251,18 +290,16 @@ fn compare_contexts(left: &IntuneObservationContext, right: &IntuneObservationCo
 /// The instant a reading places itself at, or `None` when it cannot be placed.
 ///
 /// A timestamp the adapter marked invalid counts as unplaceable, which is the
-/// same reading `has_order_contradiction` takes of it.
+/// same reading `phase_order` takes of it.
 ///
 /// `pub(super)` so the findings pass can ask the same question about a reading
 /// rather than inventing a second answer to it.
-pub(super) fn context_instant(context: &IntuneObservationContext) -> Option<DateTime<Utc>> {
+pub(super) fn context_instant(context: &IntuneObservationContext) -> Option<RecordedInstant> {
     let timestamp = context.source_timestamp.as_ref()?;
     if timestamp.kind == IntuneTimestampKind::Invalid {
         return None;
     }
-    DateTime::parse_from_rfc3339(timestamp.normalized_utc.as_deref()?)
-        .ok()
-        .map(|parsed| parsed.with_timezone(&Utc))
+    RecordedInstant::parse_normalized_utc(timestamp.normalized_utc.as_deref()?)
 }
 
 // ── Policy chain ────────────────────────────────────────────────────────────
@@ -271,6 +308,7 @@ fn build_policy_chain(
     device: &UpdateDeviceFacts,
     observations: &[PolicyObservation],
     client_observations: &[UpdateObservation],
+    conflicting_client_sources: &[(UpdatePhase, &IntuneObservationContext)],
 ) -> PolicyChain {
     let workload_owner = device
         .update_workload_owner
@@ -279,7 +317,12 @@ fn build_policy_chain(
         .unwrap_or_default();
 
     let conflicts = collect_conflicts(observations);
-    let effective_source = assess_effective_source(device, observations, client_observations);
+    let effective_source = assess_effective_source(
+        device,
+        observations,
+        client_observations,
+        conflicting_client_sources,
+    );
 
     let mut evidence: Vec<IntuneEvidenceRef> = observations
         .iter()
@@ -408,6 +451,41 @@ fn collect_conflicts(observations: &[PolicyObservation]) -> Vec<PolicyConflict> 
     conflicts
 }
 
+/// Observations arrive in canonical order, with undated readings grouped first.
+#[derive(Default)]
+struct LatestSource {
+    seen: bool,
+    instant: Option<RecordedInstant>,
+    source: Option<UpdateSource>,
+}
+
+impl LatestSource {
+    fn observe(&mut self, context: &IntuneObservationContext, source: &UpdateSource) {
+        let instant = context_instant(context);
+        if !self.seen || instant != self.instant {
+            self.seen = true;
+            self.instant = instant;
+            self.source = Some(source.clone());
+        } else if self
+            .source
+            .as_ref()
+            .is_some_and(|prior| !sources_agree(prior, source))
+        {
+            self.source = None;
+        }
+    }
+
+    // Conflicts are folded in after observations with a usable source.
+    fn observe_conflict(&mut self, context: &IntuneObservationContext) {
+        let instant = context_instant(context);
+        if !self.seen || instant >= self.instant {
+            self.seen = true;
+            self.instant = instant;
+            self.source = None;
+        }
+    }
+}
+
 /// Decide what source the device is *configured* for, and what it actually
 /// scanned.
 ///
@@ -420,69 +498,111 @@ fn assess_effective_source(
     device: &UpdateDeviceFacts,
     policy_observations: &[PolicyObservation],
     update_observations: &[UpdateObservation],
+    conflicting_client_sources: &[(UpdatePhase, &IntuneObservationContext)],
 ) -> EffectiveSourceAssessment {
     let mut configured_evidence = Vec::new();
-    let mut use_wu_server: Option<bool> = None;
-    let mut wsus_server_configured = false;
-    let mut policy_driven: Option<UpdateSource> = None;
+    let mut use_wu_server = LatestSource::default();
+    let mut policy_driven = BTreeMap::<String, LatestSource>::new();
+    let mut service_urls = Vec::new();
 
     for observation in policy_observations {
+        if !matches!(
+            observation.signal,
+            PolicySignal::Applied | PolicySignal::EffectiveSource
+        ) {
+            continue;
+        }
         let Some(source) = &observation.source else {
             continue;
         };
-        let setting = observation.setting_id.clone().unwrap_or_default();
+        let setting = observation.setting_id.as_deref().unwrap_or_default();
+        if setting.eq_ignore_ascii_case(UPDATE_SERVICE_URL_VALUE) {
+            service_urls.push(observation.context.evidence_ref.clone());
+            continue;
+        }
         if setting.eq_ignore_ascii_case(USE_WU_SERVER_VALUE) {
-            use_wu_server = Some(source == &UpdateSource::Wsus);
-        } else if setting.eq_ignore_ascii_case(WSUS_SERVER_VALUE) {
-            wsus_server_configured = true;
-        } else if policy_driven.is_none() {
-            policy_driven = Some(source.clone());
+            use_wu_server.observe(&observation.context, source);
+        } else if !setting.eq_ignore_ascii_case(WSUS_SERVER_VALUE) {
+            let node = observation.setting_uri.as_deref().unwrap_or(setting);
+            policy_driven
+                .entry(node.to_ascii_lowercase())
+                .or_default()
+                .observe(&observation.context, source);
         }
         configured_evidence.push(observation.context.evidence_ref.clone());
     }
+    let configured = match use_wu_server.source {
+        None if use_wu_server.seen => None,
+        Some(UpdateSource::Wsus) => Some(UpdateSource::Wsus),
+        fallback if policy_driven.is_empty() => fallback,
+        _ => {
+            // A newer reading of one policy says nothing about a different policy.
+            let mut selectors = policy_driven.into_values();
+            let first = selectors.next().and_then(|selector| selector.source);
+            let agreed = first.filter(|source| {
+                selectors.all(|selector| {
+                    selector
+                        .source
+                        .as_ref()
+                        .is_some_and(|other| sources_agree(source, other))
+                })
+            });
+            match agreed {
+                Some(UpdateSource::Wsus) if service_urls.is_empty() => None,
+                Some(UpdateSource::Wsus) => {
+                    configured_evidence.extend(service_urls);
+                    Some(UpdateSource::Wsus)
+                }
+                other => other,
+            }
+        }
+    };
     sort_evidence(&mut configured_evidence);
 
-    let configured = match (use_wu_server, wsus_server_configured) {
-        (Some(true), true) => Some(UpdateSource::Wsus),
-        (Some(true), false) => Some(UpdateSource::Wsus),
-        (Some(false), _) => Some(
-            policy_driven
-                .clone()
-                .unwrap_or(UpdateSource::WindowsUpdateForBusiness),
-        ),
-        (None, true) => Some(UpdateSource::Wsus),
-        (None, false) => policy_driven.clone(),
-    };
-
     let mut scanned_evidence = Vec::new();
-    let mut scanned: Option<UpdateSource> = None;
+    let mut scans = LatestSource::default();
+    let detection = |phase| matches!(phase, UpdatePhase::Scan | UpdatePhase::Applicability);
+    let has_detection_source = update_observations
+        .iter()
+        .any(|reading| detection(reading.phase) && reading.source.is_some())
+        || conflicting_client_sources
+            .iter()
+            .any(|(phase, _)| detection(*phase));
+    let counts_for_scan =
+        |phase| detection(phase) || (!has_detection_source && phase == UpdatePhase::Install);
     for observation in update_observations {
-        let Some(source) = &observation.source else {
+        if !counts_for_scan(observation.phase) {
             continue;
-        };
-        // Readings arrive in canonical order with unplaceable ones first, so the
-        // last assignment is the latest *placed* reading. Taking the first made
-        // an untimestamped reading win every time, and made an older source win
-        // when all of them were placed -- a device that moved from WSUS to WUfB
-        // stayed assessed as WSUS, which drives `matches_expectation`, the linked
-        // chains and the effective-source-mismatch finding.
-        scanned = Some(source.clone());
-        scanned_evidence.push(observation.context.evidence_ref.clone());
+        }
+        if let Some(source) = &observation.source {
+            scans.observe(&observation.context, source);
+            scanned_evidence.push(observation.context.evidence_ref.clone());
+        }
     }
+    for &(phase, context) in conflicting_client_sources {
+        if counts_for_scan(phase) {
+            scans.observe_conflict(context);
+            scanned_evidence.push(context.evidence_ref.clone());
+        }
+    }
+    let scanned = scans.source;
     sort_evidence(&mut scanned_evidence);
 
     let expected = device.expected_update_source.clone();
-    // The scanned source is what the device really used, so it wins over the
-    // configured one when the two are both known and disagree.
-    let effective = scanned.clone().or_else(|| configured.clone());
-    let matches_expectation = match (&expected, &effective) {
-        (Some(expected), Some(effective)) => Some(sources_agree(expected, effective)),
-        _ => None,
+    let effective = if scanned_evidence.is_empty() {
+        configured.as_ref()
+    } else {
+        scanned.as_ref()
     };
+    let matches_expectation = expected
+        .as_ref()
+        .zip(effective)
+        .map(|(expected, effective)| sources_agree(expected, effective));
 
     EffectiveSourceAssessment {
         expected,
         configured,
+        scanned_is_placed: scanned.is_some() && scans.instant.is_some(),
         scanned,
         matches_expectation,
         configured_evidence,
@@ -491,9 +611,17 @@ fn assess_effective_source(
 }
 
 /// Windows Update and Windows Update for Business scan the same service, so an
-/// expectation of one is satisfied by the other. Every other pair must match
-/// exactly.
+/// expectation of one is satisfied by the other. Unrecognized service GUIDs
+/// compare without braces or case differences. Other pairs must match exactly.
 fn sources_agree(expected: &UpdateSource, effective: &UpdateSource) -> bool {
+    if let (UpdateSource::Unknown(a), UpdateSource::Unknown(b)) = (expected, effective) {
+        if let (Some(a), Some(b)) = (
+            super::sources::nonzero_guid_body(a),
+            super::sources::nonzero_guid_body(b),
+        ) {
+            return a.eq_ignore_ascii_case(b);
+        }
+    }
     let public_wu = |source: &UpdateSource| {
         matches!(
             source,
@@ -505,44 +633,174 @@ fn sources_agree(expected: &UpdateSource, effective: &UpdateSource) -> bool {
 
 // ── Update chain ────────────────────────────────────────────────────────────
 
+/// Complete a key only when all explicit matches agree. A missing field is
+/// not permission to pick the first of several GUIDs, KBs or revisions.
+fn agreed_key<'a>(
+    key: &UpdateKey,
+    candidates: impl Iterator<Item = &'a UpdateKey>,
+) -> Option<UpdateKey> {
+    if key.update_id.is_some() && key.kb_article.is_some() && key.revision.is_some() {
+        return Some(key.clone());
+    }
+    let mut agreed = key.clone();
+    for other in candidates.filter(|other| key.joins(other)) {
+        if !agreed.joins(other) {
+            return None;
+        }
+        agreed.absorb(other);
+    }
+    Some(agreed)
+}
+
+fn client_identities(observations: &[UpdateObservation]) -> BTreeMap<UpdateKey, UpdateKey> {
+    let keys: BTreeSet<_> = observations
+        .iter()
+        .filter(|reading| reading.is_update_client_evidence() && reading.key.is_identified())
+        .map(|reading| reading.key.clone())
+        .collect();
+    let paired = |key: &UpdateKey| key.update_id.is_some() && key.kb_article.is_some();
+    // A revision on a partial reading cannot be given to both GUIDs sharing a KB.
+    let donors: Vec<_> = keys
+        .iter()
+        .filter(|key| key.revision.is_some() && agreed_key(key, keys.iter()).is_some())
+        .collect();
+    let mut resolved = BTreeMap::new();
+    for key in &keys {
+        let identity = if paired(key) && key.revision.is_none() {
+            agreed_key(key, donors.iter().copied()).unwrap_or_else(|| key.clone())
+        } else {
+            key.clone()
+        };
+        resolved.insert(key.clone(), identity);
+    }
+    let candidates: BTreeSet<_> = resolved.values().cloned().collect();
+    for (key, identity) in &mut resolved {
+        if paired(key) {
+            continue;
+        }
+        let Some(agreed) = agreed_key(key, candidates.iter()) else {
+            continue;
+        };
+        // A pair still lacking a revision cannot bridge readings from two
+        // different revisions. Keep their explicit identities intact.
+        if paired(&agreed) && agreed.revision.is_some() && !candidates.contains(&agreed) {
+            continue;
+        }
+        *identity = agreed;
+    }
+    resolved
+}
+
 fn build_update_chain(
     bundle: &UpdateEvidenceBundle,
     observations: Vec<UpdateObservation>,
+    excluded_install_failures: Vec<(UpdateKey, InstallFailure)>,
+    client_input_incomplete: bool,
 ) -> UpdateChain {
-    let mut buckets: Vec<(UpdateKey, Vec<UpdateObservation>)> = Vec::new();
-    let mut unkeyed = Vec::new();
+    let identities = client_identities(&observations);
+    let clients: BTreeSet<_> = identities.values().cloned().collect();
+    // An unresolved client still competes for a KB-only report. Count all
+    // matches before checking whether the sole candidate is itself ambiguous.
+    let mut targets = BTreeMap::new();
+    let mut target = |key: &UpdateKey| {
+        targets
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let mut matches = clients.iter().filter(|client| client.joins(key));
+                let first = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                agreed_key(first, clients.iter())?;
+                Some(first.clone())
+            })
+            .clone()
+    };
+    // Resolve against readable clients only. An excluded record cannot donate
+    // an identity, join by a message KB alone, or choose between revisions.
+    let mut blockers: BTreeMap<UpdateKey, Vec<_>> = BTreeMap::new();
+    for (failure, blocker) in excluded_install_failures {
+        if failure.update_id.is_none() {
+            continue;
+        }
+        // A revisionless reading cannot obscure an explicit revision match.
+        let exact = failure.revision.as_ref().and_then(|revision| {
+            if let Some(full) = clients.get(&failure).filter(|key| key.kb_article.is_some()) {
+                // The only other compatible key at this revision lacks a KB.
+                let mut partial = full.clone();
+                partial.kb_article = None;
+                return (!clients.contains(&partial)).then(|| full.clone());
+            }
+            let mut candidates = clients.iter().filter(|key| {
+                key.update_id.is_some()
+                    && key.revision.as_ref() == Some(revision)
+                    && key.joins(&failure)
+            });
+            let first = candidates.next()?;
+            candidates.next().is_none().then(|| first.clone())
+        });
+        if let Some(key) = exact.or_else(|| target(&failure).filter(|key| key.update_id.is_some()))
+        {
+            blockers.entry(key).or_default().push(blocker);
+        }
+    }
+    let mut reports: BTreeMap<UpdateKey, Vec<&UpdateServiceReport>> = BTreeMap::new();
+    let mut unmatched_reports = Vec::new();
+    for report in &bundle.service_reports {
+        if record_can_be_read(&report.context) {
+            if let Some(key) = target(&report.key) {
+                reports.entry(key).or_default().push(report);
+            } else {
+                unmatched_reports.push(report.context.evidence_ref.clone());
+            }
+        }
+    }
 
+    let mut buckets: BTreeMap<UpdateKey, Vec<UpdateObservation>> = BTreeMap::new();
+    let mut unkeyed = Vec::new();
+    // Iterate the already sorted readings, not the keys, to retain chronology.
     for observation in observations {
         if !observation.key.is_identified() {
             unkeyed.push(observation);
             continue;
         }
-        match buckets
-            .iter_mut()
-            .find(|(key, _)| key.joins(&observation.key))
-        {
-            Some((key, group)) => {
-                key.absorb(&observation.key);
-                group.push(observation);
-            }
-            None => buckets.push((observation.key.clone(), vec![observation])),
-        }
+        let key = if observation.is_update_client_evidence() {
+            identities[&observation.key].clone()
+        } else if let Some(key) = target(&observation.key) {
+            key
+        } else if clients.contains(&observation.key) {
+            unkeyed.push(observation);
+            continue;
+        } else {
+            observation.key.clone()
+        };
+        buckets.entry(key).or_default().push(observation);
     }
 
     let mut transactions: Vec<UpdateTransaction> = buckets
         .into_iter()
-        .map(|(key, group)| build_transaction(key, &group, &bundle.service_reports))
+        .map(|(key, group)| {
+            let matched = reports.get(&key).map(Vec::as_slice).unwrap_or_default();
+            let failures = blockers.get(&key).map(Vec::as_slice).unwrap_or_default();
+            build_transaction(key, &group, matched, failures)
+        })
         .collect();
     transactions.sort_by_key(|transaction| transaction.key.label());
 
     let device_signals = device_level_signals(&unkeyed);
     let state = chain_state(&transactions, &device_signals);
 
-    let reboot_pending = reboot_pending_flag(&transactions, &device_signals, &bundle.coverage);
+    let reboot_pending = reboot_pending_flag(
+        &transactions,
+        &device_signals,
+        &bundle.coverage,
+        client_input_incomplete,
+    );
 
     let mut evidence: Vec<IntuneEvidenceRef> = transactions
         .iter()
         .flat_map(|transaction| transaction.evidence.iter().cloned())
+        .chain(unmatched_reports)
         .chain(
             unkeyed
                 .iter()
@@ -566,50 +824,58 @@ fn build_update_chain(
 /// about a particular update, so it legitimately has no key. Attaching it to
 /// whichever update happened to be in flight would be the time-only correlation
 /// the issue forbids.
-struct DeviceSignals {
-    scan_failed: Option<IntuneEvidenceRef>,
-    no_applicable_update: Option<IntuneEvidenceRef>,
+pub(super) struct DeviceSignals {
+    pub(super) scan_failed: Option<IntuneEvidenceRef>,
+    pub(super) no_applicable_update: Option<IntuneEvidenceRef>,
     reboot_pending: Option<IntuneEvidenceRef>,
     client_evidence_present: bool,
 }
 
-fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
+pub(super) fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
     let mut signals = DeviceSignals {
         scan_failed: None,
         no_applicable_update: None,
         reboot_pending: None,
         client_evidence_present: false,
     };
+    let mut scan_time = None;
+    let mut scan_outcome = None;
     for observation in unkeyed {
         if !observation.is_update_client_evidence() {
             continue;
         }
         signals.client_evidence_present = true;
-        let reference = observation.context.evidence_ref.clone();
+        let reference = &observation.context.evidence_ref;
         match (observation.phase, observation.outcome) {
-            // Last rather than worst, the rule the transaction design already
-            // uses: event 25 is unkeyed and often transient, and a later
-            // successful scan is the device's scan health, so it clears an
-            // earlier failure instead of leaving the chain at `ScanFailed`
-            // beside a finding that cites a successful install.
-            (UpdatePhase::Scan, UpdateOutcome::Failed) => {
-                signals.scan_failed = Some(reference);
-            }
-            (UpdatePhase::Scan, UpdateOutcome::Succeeded) => {
-                signals.scan_failed = None;
-                // A scan that found updates answers the earlier one, the rule the
-                // failure above already states: an event 26 reporting
-                // `updateCount=0` followed by one that found updates left the
-                // device reading as `NoApplicableUpdate`, beside a finding that
-                // cited the earlier scan.
-                signals.no_applicable_update = None;
-            }
-            (UpdatePhase::Applicability, UpdateOutcome::NotApplicable)
-            | (UpdatePhase::Scan, UpdateOutcome::NotApplicable) => {
-                signals.no_applicable_update.get_or_insert(reference);
+            (
+                UpdatePhase::Scan,
+                UpdateOutcome::Failed | UpdateOutcome::Succeeded | UpdateOutcome::NotApplicable,
+            )
+            | (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
+                // Event 26 with zero updates is also a successful detection.
+                // Only a later instant can resolve contradictory outcomes.
+                let Some(instant) = context_instant(&observation.context) else {
+                    continue;
+                };
+                if scan_time == Some(instant) {
+                    if scan_outcome != Some(observation.outcome) {
+                        signals.scan_failed = None;
+                        signals.no_applicable_update = None;
+                    }
+                    continue;
+                }
+                scan_time = Some(instant);
+                scan_outcome = Some(observation.outcome);
+                signals.scan_failed =
+                    (observation.outcome == UpdateOutcome::Failed).then(|| reference.clone());
+                signals.no_applicable_update = (observation.outcome
+                    == UpdateOutcome::NotApplicable)
+                    .then(|| reference.clone());
             }
             (UpdatePhase::Reboot, UpdateOutcome::Pending) => {
-                signals.reboot_pending.get_or_insert(reference);
+                signals
+                    .reboot_pending
+                    .get_or_insert_with(|| reference.clone());
             }
             _ => {}
         }
@@ -617,10 +883,70 @@ fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
     signals
 }
 
+struct InstallFailure {
+    at: Option<RecordedInstant>,
+    activity_id: Option<String>,
+}
+
+fn install_failures_cleared(
+    observations: &[UpdateObservation],
+    excluded_failures: &[InstallFailure],
+) -> bool {
+    let excluded = excluded_failures
+        .iter()
+        .map(|failure| (failure.at, failure.activity_id.as_deref()));
+    let readable = observations
+        .iter()
+        .filter(|reading| reading.is_update_client_evidence() && reading.event_id == Some(20))
+        .map(|reading| {
+            (
+                context_instant(&reading.context),
+                reading.activity_id.as_deref(),
+            )
+        });
+
+    // A success after the latest failure in an activity clears all earlier failures there.
+    let mut pending = BTreeMap::<String, RecordedInstant>::new();
+    for (at, activity) in excluded.chain(readable) {
+        let (Some(at), Some(id)) = (at, activity.and_then(super::sources::nonzero_guid_body))
+        else {
+            return false;
+        };
+        pending
+            .entry(id.to_ascii_lowercase())
+            .and_modify(|latest| *latest = (*latest).max(at))
+            .or_insert(at);
+    }
+
+    for reading in observations {
+        if pending.is_empty() {
+            return true;
+        }
+        if !reading.is_update_client_evidence() || reading.event_id != Some(19) {
+            continue;
+        }
+        let (Some(at), Some(id)) = (
+            context_instant(&reading.context),
+            reading
+                .activity_id
+                .as_deref()
+                .and_then(super::sources::nonzero_guid_body),
+        ) else {
+            continue;
+        };
+        let key = id.to_ascii_lowercase();
+        if pending.get(&key).is_some_and(|latest| at > *latest) {
+            pending.remove(&key);
+        }
+    }
+    pending.is_empty()
+}
+
 fn build_transaction(
     key: UpdateKey,
     observations: &[UpdateObservation],
-    service_reports: &[UpdateServiceReport],
+    service_reports: &[&UpdateServiceReport],
+    excluded_failures: &[InstallFailure],
 ) -> UpdateTransaction {
     let phases: Vec<UpdatePhaseRecord> = observations
         .iter()
@@ -628,6 +954,7 @@ fn build_transaction(
             phase: observation.phase,
             outcome: observation.outcome,
             evidence: observation.context.evidence_ref.clone(),
+            is_placed: context_instant(&observation.context).is_some(),
             supplemental: observation.supplemental.clone(),
         })
         .collect();
@@ -644,33 +971,44 @@ fn build_transaction(
     sort_evidence(&mut evidence);
     sort_evidence(&mut corroborating);
 
-    let state = transaction_state(observations);
+    let mut state = transaction_state(observations);
+    let unresolved = match state {
+        UpdateTransactionState::Installed => {
+            !install_failures_cleared(observations, excluded_failures)
+        }
+        UpdateTransactionState::InstallFailed => observations.iter().any(|reading| {
+            reading.is_update_client_evidence()
+                && reading.event_id == Some(19)
+                && context_instant(&reading.context).is_none()
+        }),
+        _ => false,
+    };
+    if unresolved {
+        state = UpdateTransactionState::InsufficientEvidence;
+    }
     let error = terminal_error(observations, state);
-    let readings_are_placed = observations
+    let readings_are_placed = phases
         .iter()
-        .filter(|observation| observation.is_update_client_evidence())
-        .all(|observation| context_instant(&observation.context).is_some());
+        .filter(|phase| phase.supplemental.is_none())
+        .all(|phase| phase.is_placed);
     let title = observations
         .iter()
         .find_map(|observation| observation.title.clone());
-    let order_contradiction = has_order_contradiction(observations);
+    let order = phase_order(observations);
 
     let mut service_state = None;
     let mut service_evidence = Vec::new();
     for report in service_reports {
-        if !record_can_be_read(&report.context) {
-            continue;
+        if service_evidence.is_empty() {
+            service_state = Some(report.state.clone());
+        } else if service_state.as_ref() != Some(&report.state) {
+            service_state = None;
         }
-        if key.joins(&report.key) {
-            if service_state.is_none() {
-                service_state = Some(report.state.clone());
-            }
-            service_evidence.push(report.context.evidence_ref.clone());
-        }
+        service_evidence.push(report.context.evidence_ref.clone());
     }
     sort_evidence(&mut service_evidence);
 
-    let confidence = if order_contradiction
+    let confidence = if order != PhaseOrder::Consistent
         || evidence.is_empty()
         || state == UpdateTransactionState::InsufficientEvidence
     {
@@ -684,6 +1022,7 @@ fn build_transaction(
     UpdateTransaction {
         key,
         state,
+        restart_outcome: latest_restart_outcome(observations),
         phases,
         error,
         title,
@@ -693,7 +1032,7 @@ fn build_transaction(
         service_state,
         service_evidence,
         confidence,
-        order_contradiction,
+        order_contradiction: order == PhaseOrder::Contradictory,
     }
 }
 
@@ -708,18 +1047,20 @@ fn build_transaction(
 /// hidden requirements.
 fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionState {
     let mut state = UpdateTransactionState::InsufficientEvidence;
-    for observation in observations {
+    let mut latest = None;
+    let mut reboot_completed = false;
+    for observation in observations.iter().rev() {
         if !observation.is_update_client_evidence() {
             continue;
         }
-        // A pending restart is also a direct safety signal. It still merits
-        // the existing lower-confidence finding if the read has no usable time.
-        let restart_pending = (observation.phase, observation.outcome)
-            == (UpdatePhase::Reboot, UpdateOutcome::Pending);
-        if !restart_pending && context_instant(&observation.context).is_none() {
+        let instant = context_instant(&observation.context);
+        if latest.is_some() && instant != latest {
+            break;
+        }
+        if instant.is_none() {
             continue;
         }
-        state = match (observation.phase, observation.outcome) {
+        let next = match (observation.phase, observation.outcome) {
             (_, UpdateOutcome::Deferred) => UpdateTransactionState::Deferred,
             (UpdatePhase::Scan, UpdateOutcome::Failed) => UpdateTransactionState::ScanFailed,
             (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
@@ -731,14 +1072,72 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
             (UpdatePhase::Install, UpdateOutcome::Failed) => UpdateTransactionState::InstallFailed,
             (UpdatePhase::Install, UpdateOutcome::Succeeded) => UpdateTransactionState::Installed,
             (UpdatePhase::Reboot, UpdateOutcome::Pending) => UpdateTransactionState::RebootPending,
-            (UpdatePhase::Reboot, UpdateOutcome::Succeeded) => UpdateTransactionState::Installed,
+            (UpdatePhase::Reboot, UpdateOutcome::Succeeded) => {
+                reboot_completed = true;
+                UpdateTransactionState::Installed
+            }
             (UpdatePhase::Download, UpdateOutcome::Succeeded)
             | (_, UpdateOutcome::Started)
             | (_, UpdateOutcome::Pending) => UpdateTransactionState::InProgress,
-            _ => state,
+            _ => continue,
         };
+        // Evidence pointers give tied records a stable display order only.
+        if latest.is_some() && state != next {
+            use UpdateTransactionState::{Installed, RebootPending};
+
+            // A successful install can still require a restart. A completed
+            // restart and a pending one at the same instant disagree.
+            if !reboot_completed
+                && matches!(
+                    (state, next),
+                    (Installed, RebootPending) | (RebootPending, Installed)
+                )
+            {
+                state = RebootPending;
+                continue;
+            }
+            return UpdateTransactionState::InsufficientEvidence;
+        }
+        latest = instant;
+        state = next;
+    }
+    // A later install does not establish that a pending restart completed.
+    if latest.is_none()
+        || matches!(
+            state,
+            UpdateTransactionState::Installed | UpdateTransactionState::RebootPending
+        )
+    {
+        match latest_restart_outcome(observations) {
+            Some(UpdateOutcome::Unknown) => return UpdateTransactionState::InsufficientEvidence,
+            Some(UpdateOutcome::Pending) => return UpdateTransactionState::RebootPending,
+            _ => {}
+        }
     }
     state
+}
+
+/// Resolve client restart readings while their timestamps are still available.
+fn latest_restart_outcome(observations: &[UpdateObservation]) -> Option<UpdateOutcome> {
+    let mut restarts = observations.iter().rev().filter(|observation| {
+        observation.is_update_client_evidence()
+            && observation.phase == UpdatePhase::Reboot
+            && matches!(
+                observation.outcome,
+                UpdateOutcome::Pending | UpdateOutcome::Succeeded
+            )
+    });
+    let last = restarts.next()?;
+    let at = context_instant(&last.context);
+    // An undated opponent may follow any dated reading. Only a strictly
+    // earlier, placed opponent is superseded by the latest reading.
+    if restarts.any(|restart| {
+        let other = context_instant(&restart.context);
+        restart.outcome != last.outcome && (other.is_none() || other == at)
+    }) {
+        return Some(UpdateOutcome::Unknown);
+    }
+    Some(last.outcome)
 }
 
 /// The error belonging to the terminal state, not merely the last error seen.
@@ -752,15 +1151,27 @@ fn terminal_error(
         UpdateTransactionState::InstallFailed => UpdatePhase::Install,
         _ => return None,
     };
-    observations
-        .iter()
-        .rfind(|observation| {
-            observation.is_update_client_evidence()
-                && context_instant(&observation.context).is_some()
-                && observation.phase == wanted_phase
-                && observation.outcome == UpdateOutcome::Failed
-        })
-        .and_then(|observation| observation.error.clone())
+    let mut failures = observations.iter().rev().filter_map(|observation| {
+        if !observation.is_update_client_evidence()
+            || observation.phase != wanted_phase
+            || observation.outcome != UpdateOutcome::Failed
+        {
+            return None;
+        }
+        let instant = context_instant(&observation.context)?;
+        Some((instant, observation.error.as_ref()))
+    });
+    let (latest, error) = failures.next()?;
+    let error = error?;
+    for (instant, other) in failures {
+        if instant != latest {
+            break;
+        }
+        if other != Some(error) {
+            return None;
+        }
+    }
+    Some(error.clone())
 }
 
 /// Phase ordering used only to detect impossible sequences.
@@ -775,52 +1186,59 @@ fn phase_rank(phase: UpdatePhase) -> u8 {
     }
 }
 
-/// True when the timestamps cannot describe a real sequence.
-///
-/// Two shapes count: a timestamp the adapter could not normalize at all
-/// (`IntuneTimestampKind::Invalid`), and a later phase stamped earlier than an
-/// earlier phase of the same update. Both mean the ordering evidence is unusable,
-/// which caps the transaction's confidence rather than being silently ignored.
-///
-/// The pair check is symmetric by construction: every ordered pair is compared,
-/// so the answer cannot depend on which of the two records the caller listed
-/// first. Comparing only *later* vector positions was the bug -- it detected
-/// `install@01:00` after `download@02:00` but not the same two records in the
-/// other order, so a bundle's ordering evidence was decided by its listing.
-fn has_order_contradiction(observations: &[UpdateObservation]) -> bool {
-    let mut stamped: Vec<(u8, DateTime<Utc>)> = Vec::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhaseOrder {
+    Consistent,
+    Uncertain,
+    Contradictory,
+}
 
+/// An inversion across distinct recorded activities may span separate attempts.
+/// It lowers confidence, but only a comparable inversion or invalid timestamp
+/// establishes a contradiction.
+fn phase_order(observations: &[UpdateObservation]) -> PhaseOrder {
+    let mut stamped: Vec<(u8, RecordedInstant, Option<&str>)> = Vec::new();
     for observation in observations {
-        // A supplemental format corroborates the client's reading; it never
-        // establishes a state of its own, so its timestamps cannot contradict the
-        // client's ordering and drop a client-backed verdict to low confidence.
-        // `build_transaction` draws the same line between `evidence` and
-        // `corroborating`.
+        // Supplemental evidence does not establish a transaction phase.
         if observation.supplemental.is_some() {
             continue;
         }
+        // Missing or unplaced timestamps cannot establish an inversion.
         let Some(timestamp) = &observation.context.source_timestamp else {
             continue;
         };
         if timestamp.kind == IntuneTimestampKind::Invalid {
-            return true;
+            return PhaseOrder::Contradictory;
         }
         let Some(normalized) = timestamp.normalized_utc.as_deref() else {
             continue;
         };
-        let Ok(parsed) = DateTime::parse_from_rfc3339(normalized) else {
-            // A `normalized_utc` that is not RFC 3339 is itself contradictory:
-            // the adapter claimed a normalization it did not perform.
-            return true;
+        let Some(parsed) = RecordedInstant::parse_normalized_utc(normalized) else {
+            return PhaseOrder::Contradictory;
         };
-        stamped.push((phase_rank(observation.phase), parsed.with_timezone(&Utc)));
+        let activity = observation
+            .activity_id
+            .as_deref()
+            .and_then(super::sources::nonzero_guid_body);
+        stamped.push((phase_rank(observation.phase), parsed, activity));
     }
 
-    stamped.iter().any(|(rank, at)| {
-        stamped
-            .iter()
-            .any(|(other_rank, other_at)| other_rank > rank && other_at < at)
-    })
+    let mut order = PhaseOrder::Consistent;
+    for (rank, at, activity) in &stamped {
+        for (other_rank, other_at, other_activity) in &stamped {
+            if other_rank <= rank || other_at >= at {
+                continue;
+            }
+            if matches!((activity, other_activity), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+            {
+                // A different pair may still establish a contradiction.
+                order = PhaseOrder::Uncertain;
+                continue;
+            }
+            return PhaseOrder::Contradictory;
+        }
+    }
+    order
 }
 
 /// Aggregate the per-update states plus the device-level signals.
@@ -917,18 +1335,27 @@ fn reboot_pending_flag(
     transactions: &[UpdateTransaction],
     signals: &DeviceSignals,
     coverage: &[IntuneArtifactCoverage],
+    client_input_incomplete: bool,
 ) -> Option<bool> {
     if signals.reboot_pending.is_some()
         || transactions
             .iter()
-            .any(|transaction| transaction.state == UpdateTransactionState::RebootPending)
+            .any(|transaction| transaction.restart_outcome == Some(UpdateOutcome::Pending))
     {
         return Some(true);
     }
     if transactions.is_empty() && !signals.client_evidence_present {
         return None;
     }
-    if client_capture_is_incomplete(coverage) {
+    // A missing or unsupported profile or an excluded client record can hide a restart.
+    if client_input_incomplete
+        || client_capture_is_incomplete(coverage)
+        || transactions.iter().any(|transaction| {
+            !transaction.evidence.is_empty()
+                && (transaction.state == UpdateTransactionState::InsufficientEvidence
+                    || transaction.restart_outcome == Some(UpdateOutcome::Unknown))
+        })
+    {
         return None;
     }
     Some(false)
@@ -1019,14 +1446,14 @@ mod tests {
         let mut download = reading_at("download", "started", "wu-1", "2026-01-01T02:00:00Z");
 
         assert!(
-            has_order_contradiction(&[download.clone(), install.clone()]),
+            phase_order(&[download.clone(), install.clone()]) == PhaseOrder::Contradictory,
             "the client's own records contradict each other here"
         );
 
         download.supplemental = Some(SupplementalLogKind::Cbs);
 
         assert!(
-            !has_order_contradiction(&[download, install]),
+            phase_order(&[download, install]) == PhaseOrder::Consistent,
             "a supplemental line is not a contradiction with the client's ordering"
         );
     }
@@ -1071,7 +1498,7 @@ mod tests {
         // Readings reach this function in canonical order, which is the contract
         // its own comment states.
         let assessment =
-            assess_effective_source(&UpdateDeviceFacts::default(), &[], &[older, newer]);
+            assess_effective_source(&UpdateDeviceFacts::default(), &[], &[older, newer], &[]);
 
         assert_eq!(
             assessment.scanned,
@@ -1155,7 +1582,7 @@ mod tests {
     fn a_later_successful_scan_clears_an_earlier_failure() {
         let signals = device_level_signals(&[
             reading("scan", "failed", "wu-25"),
-            reading("scan", "succeeded", "wu-26"),
+            reading_at("scan", "succeeded", "wu-26", "2026-01-01T02:00:00Z"),
         ]);
 
         assert_eq!(
@@ -1169,7 +1596,7 @@ mod tests {
     fn a_failure_after_a_success_is_still_a_failure() {
         let signals = device_level_signals(&[
             reading("scan", "succeeded", "wu-26"),
-            reading("scan", "failed", "wu-25"),
+            reading_at("scan", "failed", "wu-25", "2026-01-01T02:00:00Z"),
         ]);
 
         assert!(

@@ -425,18 +425,17 @@ pub struct EffectiveSourceAssessment {
     /// What the update client actually scanned, from its own `serviceGuid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned: Option<UpdateSource>,
+    /// Whether the reading that established `scanned` has a usable timestamp.
+    pub scanned_is_placed: bool,
     /// Whether the effective source satisfies `expected`.
     ///
-    /// The effective source is `scanned` when present, else `configured`
-    /// (scanned is what the device really used, so it wins on disagreement).
-    /// `Some(true)`/`Some(false)` is emitted whenever both `expected` and an
-    /// effective source are known — `configured` may be absent and a verdict is
-    /// still produced from `scanned` alone. `None` only when `expected` is
-    /// unknown or no source was observed at all. A `windowsUpdate` scan and a
-    /// `windowsUpdateForBusiness` expectation (or vice versa) count as agreeing
-    /// because both scan the same backend service; the exact `expected`/
-    /// `scanned` values are preserved on this struct so the distinction stays
-    /// visible in the export.
+    /// Prefer the service named by detection. When detection names none, use
+    /// the install service, then configuration if neither names a service.
+    /// Disagreement at the latest instant within the selected evidence leaves
+    /// `scanned` and `matches_expectation` unknown. `scanned_evidence` retains
+    /// the readings used for this assessment.
+    /// Undated scans form one group before any placed readings. Windows Update
+    /// and Windows Update for Business count as the same backend service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matches_expectation: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -609,6 +608,8 @@ pub struct UpdatePhaseRecord {
     pub phase: UpdatePhase,
     pub outcome: UpdateOutcome,
     pub evidence: IntuneEvidenceRef,
+    /// Whether this reading has a usable timestamp.
+    pub is_placed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supplemental: Option<SupplementalLogKind>,
 }
@@ -619,6 +620,10 @@ pub struct UpdatePhaseRecord {
 pub struct UpdateTransaction {
     pub key: UpdateKey,
     pub state: UpdateTransactionState,
+    /// Latest client restart reading, independent of the installation outcome.
+    /// None means no reading. Unknown means the latest readings disagree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_outcome: Option<UpdateOutcome>,
     pub phases: Vec<UpdatePhaseRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<IntuneErrorCode>,
@@ -747,9 +752,9 @@ impl Default for ChainLinkage {
 pub struct UpdateInputCoverage {
     /// Events from a provider this leaf does not model.
     pub unknown_provider_events: u32,
-    /// Events from a modeled provider whose event id this build does not map.
+    /// Events from a modeled provider with an unmapped id or template version.
     pub unmapped_event_ids: u32,
-    /// Sorted, deduplicated list of the unmapped ids, so a reader can act.
+    /// Sorted, deduplicated ids of the affected records.
     pub unmapped_event_id_list: Vec<u32>,
     /// Sorted, deduplicated list of unmodeled providers seen.
     pub unknown_providers: Vec<String>,
