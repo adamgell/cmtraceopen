@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useMemo, useRef, useCallback } from "react";
+import { useCallback, useId, useMemo, useRef } from "react";
 import { tokens } from "@fluentui/react-components";
 import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useDsregcmdStore } from "./dsregcmd-store";
@@ -53,6 +53,8 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
   const setFilterSeverity = useDsregcmdStore((s) => s.setEventLogFilterSeverity);
   const selectEntry = useDsregcmdStore((s) => s.selectEventLogEntry);
 
+  const channelFilterId = useId();
+  const severityFilterId = useId();
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const filteredEntries = useMemo(() => {
@@ -123,8 +125,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
           flexShrink: 0,
         }}
       >
-        <label style={{ fontSize: 12, color: tokens.colorNeutralForeground3 }}>Channel:</label>
+        <label htmlFor={channelFilterId} style={{ fontSize: 12, color: tokens.colorNeutralForeground3 }}>Channel:</label>
         <select
+          id={channelFilterId}
           value={typeof filterChannel === "string" ? filterChannel : channelKey(filterChannel)}
           onChange={(e) => {
             const val = e.target.value;
@@ -144,8 +147,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
           ))}
         </select>
 
-        <label style={{ fontSize: 12, color: tokens.colorNeutralForeground3, marginLeft: 8 }}>Severity:</label>
+        <label htmlFor={severityFilterId} style={{ fontSize: 12, color: tokens.colorNeutralForeground3, marginLeft: 8 }}>Severity:</label>
         <select
+          id={severityFilterId}
           value={filterSeverity}
           onChange={(e) =>
             setFilterSeverity(e.target.value as EventLogSeverity | "All")
@@ -232,6 +236,8 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
         }}
       >
         <div
+          role="list"
+          aria-label="Event log entries"
           style={{
             height: virtualizer.getTotalSize(),
             width: "100%",
@@ -246,6 +252,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
             return (
               <div
                 key={entry.id}
+                role="listitem"
+                aria-posinset={virtualItem.index + 1}
+                aria-setsize={filteredEntries.length}
                 data-index={virtualItem.index}
                 ref={virtualizer.measureElement}
                 style={{
@@ -281,17 +290,27 @@ function EventLogRow({ entry, isExpanded, onClick }: EventLogRowProps) {
 
   return (
     <div
-      onClick={() => onClick(entry.id)}
       style={{
         borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
-        cursor: "pointer",
         background: isExpanded ? tokens.colorNeutralBackground2 : "transparent",
       }}
     >
-      {/* Collapsed row */}
-      <div
+      {/* Event summary */}
+      <button
+        type="button"
+        aria-expanded={isExpanded}
+        onClick={() => onClick(entry.id)}
         style={{
           display: "flex",
+          width: "100%",
+          border: 0,
+          background: "transparent",
+          color: "inherit",
+          fontFamily: "inherit",
+          lineHeight: "inherit",
+          textAlign: "start",
+          cursor: "pointer",
+          outlineOffset: -2,
           alignItems: "center",
           gap: 8,
           padding: "4px 12px",
@@ -336,7 +355,7 @@ function EventLogRow({ entry, isExpanded, onClick }: EventLogRowProps) {
         >
           {entry.message}
         </span>
-      </div>
+      </button>
 
       {/* Expanded details */}
       {isExpanded && (

@@ -6,7 +6,7 @@
  * mixed chain the engine cannot yet produce.
  */
 import { requireFixture } from "../../test-utils/require-fixture";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tokens } from "@fluentui/react-components";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
@@ -492,6 +492,69 @@ describe("keyboard", () => {
   it("reports a displayed marker missing from keyboard order", () => {
     const plot = exactPlot();
     expect(() => draw({ ...plot, members: plot.members.slice(1) })).toThrow(/marker.*keyboard order/i);
+  });
+
+  it.each(["remaining", "empty", "outside"] as const)("preserves reader focus when a marker disappears (%s)", (mode) => {
+    const onActivate = vi.fn();
+    render(<button type="button">Outside the plot</button>);
+    const outside = screen.getByRole("button", { name: "Outside the plot" });
+    const onEscape = vi.fn(() => outside.focus());
+    const view = (plot: ChainPlot) => (
+      <EvtxCorrelationLanes plot={plot} timeZoneMode="utc" sizes={SIZES} label="Lane plot for test chain"
+        markerName={markerName} onActivate={onActivate} onEscape={onEscape} />
+    );
+    const { rerender } = render(view(three()));
+    const first = requireFixture(buttons()[0]);
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "End" });
+    const removed = requireFixture(buttons()[2]);
+    expect(removed).toHaveFocus();
+    if (mode === "outside") outside.focus();
+    rerender(view(mode === "empty"
+      ? buildChainPlot({ chain: chainOf(fixtureEdges("exactPair"), []), itemsById: new Map(), ...VIEW })
+      : exactPlot()));
+    expect(removed).not.toBeInTheDocument();
+    expect(onActivate).not.toHaveBeenCalled();
+    expect(onEscape).toHaveBeenCalledTimes(mode === "empty" ? 1 : 0);
+    if (mode !== "remaining") expect(outside).toHaveFocus();
+    else {
+      const stops = buttons().filter((button) => button.tabIndex === 0);
+      expect(stops).toHaveLength(1);
+      expect(stops[0]).toHaveFocus();
+    }
+  });
+
+  it.each([true, false])("restores a removed nearby marker only in the active document (active=%s)", (active) => {
+    const onEscape = vi.fn();
+    const onActivate = vi.fn();
+    const view = (plot: ChainPlot) => (
+      <EvtxCorrelationLanes plot={plot} timeZoneMode="utc" sizes={SIZES} label="Lane plot for test chain"
+        markerName={markerName} onActivate={onActivate} onEscape={onEscape} />
+    );
+    const { rerender } = render(view(exactPlot({ nearby: [eventItem(9, T0 + 3_000)] })));
+    const nearby = requireFixture(document.querySelector<HTMLButtonElement>('[data-role="nearby"][data-marker]'));
+    act(() => nearby.focus());
+    expect(nearby).toHaveFocus();
+    const focus = vi.spyOn(requireFixture(buttons()[0]), "focus");
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(active);
+    try {
+      rerender(view(exactPlot()));
+      expect(nearby).not.toBeInTheDocument();
+      expect(onEscape).not.toHaveBeenCalled();
+      expect(onActivate).not.toHaveBeenCalled();
+      const stops = buttons().filter((button) => button.tabIndex === 0);
+      expect(stops).toHaveLength(1);
+      if (active) {
+        expect(stops[0]).toHaveFocus();
+        expect(focus).toHaveBeenCalledExactlyOnceWith();
+      } else {
+        expect(document.activeElement).toBe(document.body);
+        expect(focus).not.toHaveBeenCalled();
+      }
+    } finally {
+      focus.mockRestore();
+      hasFocus.mockRestore();
+    }
   });
 
   it("is one tab stop: the first marker, then whichever has focus", () => {

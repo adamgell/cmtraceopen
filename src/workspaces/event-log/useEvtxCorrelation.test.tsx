@@ -1191,6 +1191,45 @@ describe("a session that changes", () => {
     expect(result.current.edges.totalEdges).toBe(2);
   });
 
+  it("does not relabel stale unplaced origins when a replacement interrupts an origin retry", async () => {
+    const one = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1, unplacedCount: 1 });
+    const two = new FakeSession({ itemCount: 2_500, pairs: [[7, 1_300]], revision: 2, unplacedCount: 1 });
+    one.failOriginReplies.remaining = 3;
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: one.props({ needItems: true }),
+    });
+    await waitFor(() => expect(result.current.scan.state).toBe("incomplete"));
+    expect(result.current.unplaced.unplacedIds).toEqual(new Set(["item-10000"]));
+    const attempts = one.originCalls.length;
+    const late = gate();
+    one.originGate = late;
+    act(() => result.current.retry());
+    await waitFor(() => expect(one.originCalls).toHaveLength(attempts + 1));
+
+    const freshOrigin = itemAt(20_000).origin;
+    const replacement = two.props({
+      needItems: true,
+      initialPage: {
+        ...two.page(),
+        unplacedPreview: [{ origin: freshOrigin, reason: "missingTimestamp" }],
+      },
+    });
+    rerender({ ...replacement, initialPage: one.page() });
+    await act(async () => { late.open(); await late.promise; });
+    expect(result.current.builtFor).not.toBe(`${two.id}:2`);
+    expect(two.originCalls).toHaveLength(0);
+
+    rerender(replacement);
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.builtFor).toBe(`${two.id}:2`);
+    expect(result.current.itemsById.has("item-1300")).toBe(true);
+    expect(result.current.itemsById.has("item-1200")).toBe(false);
+    expect(result.current.unplaced.unplacedIds).toEqual(new Set(["item-20000"]));
+    const origins = requireFixture(result.current.origins);
+    expect(origins.get("item-20000")).toEqual(freshOrigin);
+    expect(origins.has("item-10000")).toBe(false);
+  });
+
   it("starts a new scan for a new revision of the same session", async () => {
     const one = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1 });
     const two = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 2 });

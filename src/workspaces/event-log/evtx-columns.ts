@@ -414,7 +414,10 @@ function fixedColumnValue(
     case "eventId":
       return record.originKind === "log" || record.eventIdMissing ? "" : String(record.eventId);
     case "recordId":
-      return record.eventRecordIdText ?? (record.eventRecordId == null ? "" : String(record.eventRecordId));
+      return record.eventRecordIdText ??
+        (record.eventRecordId == null || (record.originKind !== "log" && record.eventRecordId === 0)
+          ? ""
+          : String(record.eventRecordId));
     case "channel":
       return record.channel;
     case "provider":

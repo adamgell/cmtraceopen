@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "dc55c3ce545ffe05b604b981307d3c7ff0be22c4",
+    "engineCommit": "769c6d480cb5993ab63357c80fb50c4397cf50be",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "93f66bea5b38cf5331b2be39f7f515b2242e25fc48e1daca2aaf6c9eb580a88d",
-    "engineSourceSha256": "7fea4e92ebb5cf79156d8915fcdeffe54a13d325c7e3b288908a66af0cd04a39"
+    "engineSourceSha256": "b688cb6b7f72a390833c5460f2e897f5265753ec26d8954af728057aeaaf38e9"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -3469,7 +3469,8 @@
               "recordIdText": "89641",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-              "activityId": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
+              "activityId": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}",
+              "inputRecordIndex": 26
             }
           }
         ],
@@ -3497,7 +3498,8 @@
               "recordId": 90259,
               "recordIdText": "90259",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 37
             }
           }
         ],
@@ -3525,7 +3527,8 @@
               "recordId": 90766,
               "recordIdText": "90766",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 55
             }
           }
         ],
@@ -3553,7 +3556,8 @@
               "recordId": 91273,
               "recordIdText": "91273",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 74
             }
           }
         ],
@@ -3581,7 +3585,8 @@
               "recordId": 91468,
               "recordIdText": "91468",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 82
             }
           }
         ],
@@ -3609,7 +3614,8 @@
               "recordId": 91642,
               "recordIdText": "91642",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 97
             }
           }
         ],
@@ -3637,7 +3643,8 @@
               "recordId": 91774,
               "recordIdText": "91774",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 107
             }
           }
         ],
@@ -3666,7 +3673,8 @@
               "recordIdText": "91915",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}"
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "inputRecordIndex": 125
             }
           }
         ],
@@ -3695,7 +3703,8 @@
               "recordIdText": "91924",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}"
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}",
+              "inputRecordIndex": 127
             }
           }
         ],
@@ -3724,7 +3733,8 @@
               "recordIdText": "91948",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}"
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}",
+              "inputRecordIndex": 128
             }
           }
         ],
@@ -3752,7 +3762,8 @@
               "recordId": 92011,
               "recordIdText": "92011",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 135
             }
           }
         ],
@@ -3800,7 +3811,8 @@
           "recordIdText": "89641",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-          "activityId": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
+          "activityId": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}",
+          "inputRecordIndex": 26
         }
       },
       {
@@ -3812,7 +3824,8 @@
           "recordId": 90259,
           "recordIdText": "90259",
           "machine": "[host:610d3f569955ca35]",
-          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "inputRecordIndex": 37
         }
       },
       {
@@ -3824,7 +3837,8 @@
           "recordId": 90766,
           "recordIdText": "90766",
           "machine": "[host:610d3f569955ca35]",
-          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "inputRecordIndex": 55
         }
       },
       {
@@ -3836,7 +3850,8 @@
           "recordId": 91273,
           "recordIdText": "91273",
           "machine": "[host:610d3f569955ca35]",
-          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "inputRecordIndex": 74
         }
       },
       {
@@ -3848,7 +3863,8 @@
           "recordId": 91468,
           "recordIdText": "91468",
           "machine": "[host:610d3f569955ca35]",
-          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "inputRecordIndex": 82
         }
       },
       {
@@ -3860,7 +3876,8 @@
           "recordId": 91642,
           "recordIdText": "91642",
           "machine": "[host:610d3f569955ca35]",
-          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "inputRecordIndex": 97
         }
       },
       {
@@ -3872,7 +3889,8 @@
           "recordId": 91774,
           "recordIdText": "91774",
           "machine": "[host:610d3f569955ca35]",
-          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "inputRecordIndex": 107
         }
       },
       {
@@ -3885,7 +3903,8 @@
           "recordIdText": "91915",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-          "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}"
+          "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+          "inputRecordIndex": 125
         }
       },
       {
@@ -3898,7 +3917,8 @@
           "recordIdText": "91924",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-          "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}"
+          "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}",
+          "inputRecordIndex": 127
         }
       },
       {
@@ -3911,7 +3931,8 @@
           "recordIdText": "91948",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-          "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}"
+          "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}",
+          "inputRecordIndex": 128
         }
       },
       {
@@ -3923,7 +3944,8 @@
           "recordId": 92011,
           "recordIdText": "92011",
           "machine": "[host:610d3f569955ca35]",
-          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "inputRecordIndex": 135
         }
       }
     ],
@@ -3953,7 +3975,8 @@
               "recordIdText": "89641",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-              "activityId": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
+              "activityId": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}",
+              "inputRecordIndex": 26
             }
           }
         ],
@@ -3977,7 +4000,8 @@
                   "recordIdText": "89641",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-                  "activityId": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}"
+                  "activityId": "{5ee0a1d2-a20b-4c2d-8e2f-c0de0a0b0c01}",
+                  "inputRecordIndex": 26
                 }
               }
             ],
@@ -4002,7 +4026,8 @@
               "recordId": 90259,
               "recordIdText": "90259",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 37
             }
           }
         ],
@@ -4025,7 +4050,8 @@
                   "recordId": 90259,
                   "recordIdText": "90259",
                   "machine": "[host:610d3f569955ca35]",
-                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "inputRecordIndex": 37
                 }
               }
             ],
@@ -4050,7 +4076,8 @@
               "recordId": 90766,
               "recordIdText": "90766",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 55
             }
           }
         ],
@@ -4073,7 +4100,8 @@
                   "recordId": 90766,
                   "recordIdText": "90766",
                   "machine": "[host:610d3f569955ca35]",
-                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "inputRecordIndex": 55
                 }
               }
             ],
@@ -4098,7 +4126,8 @@
               "recordId": 91273,
               "recordIdText": "91273",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 74
             }
           }
         ],
@@ -4121,7 +4150,8 @@
                   "recordId": 91273,
                   "recordIdText": "91273",
                   "machine": "[host:610d3f569955ca35]",
-                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "inputRecordIndex": 74
                 }
               }
             ],
@@ -4146,7 +4176,8 @@
               "recordId": 91468,
               "recordIdText": "91468",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 82
             }
           }
         ],
@@ -4169,7 +4200,8 @@
                   "recordId": 91468,
                   "recordIdText": "91468",
                   "machine": "[host:610d3f569955ca35]",
-                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "inputRecordIndex": 82
                 }
               }
             ],
@@ -4194,7 +4226,8 @@
               "recordId": 91642,
               "recordIdText": "91642",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 97
             }
           }
         ],
@@ -4217,7 +4250,8 @@
                   "recordId": 91642,
                   "recordIdText": "91642",
                   "machine": "[host:610d3f569955ca35]",
-                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "inputRecordIndex": 97
                 }
               }
             ],
@@ -4242,7 +4276,8 @@
               "recordId": 91774,
               "recordIdText": "91774",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 107
             }
           }
         ],
@@ -4265,7 +4300,8 @@
                   "recordId": 91774,
                   "recordIdText": "91774",
                   "machine": "[host:610d3f569955ca35]",
-                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "inputRecordIndex": 107
                 }
               }
             ],
@@ -4291,7 +4327,8 @@
               "recordIdText": "91915",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}"
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+              "inputRecordIndex": 125
             }
           }
         ],
@@ -4315,7 +4352,8 @@
                   "recordIdText": "91915",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-                  "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}"
+                  "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c01}",
+                  "inputRecordIndex": 125
                 }
               }
             ],
@@ -4341,7 +4379,8 @@
               "recordIdText": "91924",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}"
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}",
+              "inputRecordIndex": 127
             }
           }
         ],
@@ -4365,7 +4404,8 @@
                   "recordIdText": "91924",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-                  "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}"
+                  "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c02}",
+                  "inputRecordIndex": 127
                 }
               }
             ],
@@ -4391,7 +4431,8 @@
               "recordIdText": "91948",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}"
+              "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}",
+              "inputRecordIndex": 128
             }
           }
         ],
@@ -4415,7 +4456,8 @@
                   "recordIdText": "91948",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
-                  "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}"
+                  "activityId": "{5ee0a1d1-a10b-4c1d-8e1f-c0de0a0b0c03}",
+                  "inputRecordIndex": 128
                 }
               }
             ],
@@ -4440,7 +4482,8 @@
               "recordId": 92011,
               "recordIdText": "92011",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 135
             }
           }
         ],
@@ -4463,7 +4506,8 @@
                   "recordId": 92011,
                   "recordIdText": "92011",
                   "machine": "[host:610d3f569955ca35]",
-                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "inputRecordIndex": 135
                 }
               }
             ],

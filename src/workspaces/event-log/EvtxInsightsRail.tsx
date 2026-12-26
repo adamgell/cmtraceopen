@@ -20,7 +20,7 @@ import {
 import { Tab, TabList, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
-import { EventDiagnosisPanel, actionableFindings, sortFindings } from "./EventDiagnosisPanel";
+import { EventDiagnosisPanel, displayedFindings } from "./EventDiagnosisPanel";
 import { parseEventIdSelectors, type EvtxQuickFilter } from "./evtx-filter";
 import type { FindingScope } from "./evtx-insights-data";
 import { EvtxDetailPane } from "./EvtxDetailPane";
@@ -177,6 +177,7 @@ export function EvtxInsightsRail({
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
+  const updating = pending || isLoading || (shown !== null && shown.records !== records);
 
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
@@ -190,17 +191,16 @@ export function EvtxInsightsRail({
   // callout waits for the new build.
   const findings = useMemo(
     () =>
-      shownSummary && !pending
-        ? sortFindings(actionableFindings(shownSummary.findings))
+      shownSummary && !updating
+        ? displayedFindings(shownSummary).items
         : NO_FINDINGS,
-    [shownSummary, pending],
+    [shownSummary, updating],
   );
 
   // "Filter to {n} events": the scope is the loaded events the finding names, its title is kept as
   // written (a rebuilt diagnosis may drop the finding), and Table is shown only if it was applied.
   //
-  // Both handlers read the stores when called, so they close over nothing and are made once: a new
-  // function on every render would defeat the panel's `memo` and rebuild its evidence index each time.
+  // Both handlers read the stores when called so the panel can keep stable callbacks.
   const filterToFinding = useCallback((finding: DiagnosisFinding, scope: FindingScope) => {
     const applied = useEvtxStore.getState().setRecordScope({
       kind: "finding",
@@ -228,8 +228,19 @@ export function EvtxInsightsRail({
     if (insightsActive && element) element.scrollTop = savedScrollRef.current;
   }, [insightsActive]);
 
+  // A rule can emit several cards with the same finding ID in one response.
+  const focusRequest = useRef<{ findings: readonly DiagnosisFinding[]; index: number } | null>(null);
+  useLayoutEffect(() => {
+    const request = focusRequest.current;
+    focusRequest.current = null;
+    if (!insightsActive || !request || request.findings !== findings) return;
+    const card = insightsScrollRef.current?.querySelectorAll<HTMLElement>("article[data-finding-id]")[request.index];
+    card?.scrollIntoView?.({ block: "nearest" });
+    card?.focus();
+  }, [insightsActive, findings]);
+
   // No count while a rebuild is pending: the old count would read as the new build's.
-  const actionableCount = pending ? null : (shownSummary?.overview.actionableFindingCount ?? null);
+  const actionableCount = updating ? null : (shownSummary?.overview.actionableFindingCount ?? null);
   const labels: Record<EvtxRailTabId, ReactNode> = {
     insights: (
       <>
@@ -295,8 +306,9 @@ export function EvtxInsightsRail({
       >
         <EventDiagnosisPanel
           summary={shownSummary}
-          records={cardRecords.length > 0 ? cardRecords : undefined}
-          updating={pending}
+          records={insightsActive ? shown?.records : undefined}
+          chartRecords={cardRecords}
+          updating={updating}
           error={error}
           scopeCount={shown?.scope?.visibleCount ?? null}
           scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
@@ -321,6 +333,10 @@ export function EvtxInsightsRail({
             visibleRecords={debouncedRecords}
             navigationRecords={navigationRecords}
             findings={findings}
+            onRequestFindingFocus={(finding) => {
+              focusRequest.current = { findings, index: findings.indexOf(finding) };
+            }}
+            submittedRecords={updating ? NO_RECORDS : shown?.records}
           />
         </div>
       )}

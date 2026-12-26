@@ -1665,6 +1665,8 @@ describe("event-log manifest commands", () => {
     ["absent", {}],
     ["null", { eventRecordIdText: null }],
     ["string", { eventRecordIdText: "42" }],
+    ["independent file header", { eventRecordIdText: "42", fileHeaderRecordIdText: "18446744073709551615" }],
+    ["missing XML ID", { eventRecordId: 0, fileHeaderRecordIdText: "7" }],
   ] as const)(
     "accepts %s eventRecordIdText values",
     async (_label, identity) => {
@@ -1689,6 +1691,10 @@ describe("event-log manifest commands", () => {
     ["unsafe record ID without exact text", { eventRecordId: Number.MAX_SAFE_INTEGER + 1 }],
     ["noncanonical record ID text", { eventRecordIdText: "0042" }],
     ["mismatched record ID text", { eventRecordIdText: "43" }],
+    ["header substituted for missing XML ID", { fileHeaderRecordIdText: "42" }],
+    ["numeric file header", { eventRecordIdText: "42", fileHeaderRecordIdText: 7 }],
+    ["noncanonical file header", { eventRecordIdText: "42", fileHeaderRecordIdText: "007" }],
+    ["file header above u64", { eventRecordIdText: "42", fileHeaderRecordIdText: "18446744073709551616" }],
     ["record ID above u64", {
       eventRecordId: Number("18446744073709551616"),
       eventRecordIdText: "18446744073709551616",
@@ -2322,6 +2328,38 @@ describe("event-log analysis diagnosis IPC boundary", () => {
       });
     },
   );
+  it.each([null, 0, 101, 0xffff_ffff])("accepts a native diagnosis position of %s", async (inputRecordIndex) => {
+    const value = { source: "Application.evtx", provider: "Provider", eventId: 75, recordId: 42, inputRecordIndex };
+    const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+    vi.mocked(invoke).mockResolvedValueOnce(summary);
+    await expect(diagnoseEventLogAnalysisSession("analysis-session")).resolves.toBe(summary);
+  });
+
+  it.each([undefined, -1, 0.5, "0", 0x1_0000_0000, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects missing or malformed native diagnosis position %s",
+    async (inputRecordIndex) => {
+      const value = {
+        source: "Application.evtx", provider: "Provider", eventId: 75, recordId: 42,
+        ...(inputRecordIndex === undefined ? {} : { inputRecordIndex }),
+      };
+      const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+      vi.mocked(invoke).mockResolvedValueOnce(summary);
+      await expect(diagnoseEventLogAnalysisSession("analysis-session")).rejects.toThrow(
+        "Command 'evtx_diagnose_analysis_session' returned an invalid response.",
+      );
+    },
+  );
+
+  it.each([
+    { recordId: 42, fallbackIdentity: "abcdef0123456789".repeat(4) },
+    { recordId: 0, fallbackIdentity: "[host:7294d77db181ded2]" + "abcdef0123456789".repeat(3) },
+  ])("retains display evidence when a fallback cannot support navigation %j", async (identity) => {
+    const value = { source: "Application.evtx", provider: "Provider", eventId: 75, inputRecordIndex: 0, ...identity };
+    const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+    vi.mocked(invoke).mockResolvedValueOnce(summary);
+    await expect(diagnoseEventLogAnalysisSession("analysis-session")).resolves.toBe(summary);
+  });
+
   it("rejects unsafe numeric event identity that conflicts with recordIdText", async () => {
     const summary = makeValidDiagnosisSummary();
     summary.evidence = [
@@ -2332,6 +2370,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "0",
           fallbackIdentity: "fallback",
@@ -2357,6 +2396,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "42",
           fallbackIdentity: "fallback",
@@ -2383,6 +2423,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "9007199254740993",
           fallbackIdentity: null,
@@ -2406,6 +2447,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740994"),
           recordIdText: "9007199254740993",
           fallbackIdentity: null,
@@ -2502,6 +2544,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
                 source: "Application.evtx",
                 provider: "Provider",
                 eventId: 75,
+                inputRecordIndex: 0,
               },
             },
           ],
@@ -3067,6 +3110,40 @@ describe("event-log analysis window and edge IPC boundary", () => {
     await expect(
       queryEventLogAnalysisTimelineWindow("analysis-session", 100, 300, 500),
     ).rejects.toThrow("serializedBytes");
+  });
+
+  it("accepts an empty edge page clamped to the end", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...edgeReply,
+      offset: 6,
+      nextOffset: null,
+      edges: [],
+    });
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 9, 2),
+    ).resolves.toMatchObject({ offset: 6, totalEdges: 6, nextOffset: null, edges: [] });
+  });
+
+  it("rejects an edge page that starts before the requested offset", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(edgeReply);
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 4, 2),
+    ).rejects.toThrow("Invalid event-log analysis response: edgePage.offset");
+  });
+
+  it("rejects a terminal edge page that skips the requested offset", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...edgeReply,
+      offset: 4,
+      nextOffset: null,
+      edges: [edge("edge-4"), edge("edge-5")],
+    });
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 2, 2),
+    ).rejects.toThrow("Invalid event-log analysis response: edgePage.offset");
   });
 
   it("invokes the edge command and accepts an exact next offset", async () => {

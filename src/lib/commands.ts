@@ -40,6 +40,7 @@ import type {
 } from "../workspaces/event-log/types";
 import {
   assertParseResultShape,
+  isCanonicalRecordId,
   isNativeCoverageGap,
   parseU64Text,
 } from "../workspaces/event-log/evtx-coverage";
@@ -453,9 +454,7 @@ function isEvtxFieldResponse(value: unknown): boolean {
 function isEventRecordIdResponse(value: unknown, text: unknown): boolean {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return false;
   if (text == null) return Number.isSafeInteger(value);
-  if (typeof text !== "string" || text.length > 20) return false;
-  const exactId = parseU64Text(text);
-  return exactId !== null && exactId.toString() === text && Number(exactId) === value;
+  return isCanonicalRecordId(text, value);
 }
 
 function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
@@ -463,6 +462,9 @@ function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
     !isCommandRecord(value) ||
     !isNonNegativeCommandCount(value.id) ||
     !isEventRecordIdResponse(value.eventRecordId, value.eventRecordIdText) ||
+    (value.fileHeaderRecordIdText !== undefined &&
+      (!isCanonicalRecordId(value.fileHeaderRecordIdText) ||
+        (value.eventRecordIdText == null && value.eventRecordId !== 0))) ||
     typeof value.timestamp !== "string" ||
     !(value.timestampEpoch === null || isFiniteCommandNumber(value.timestampEpoch)) ||
     typeof value.provider !== "string" ||
@@ -1831,6 +1833,8 @@ function isDiagnosisEvidence(value: unknown): value is DiagnosisEvidence {
         !isDiagnosisIdentityString(evidence.source) ||
         !isDiagnosisIdentityString(evidence.provider) ||
         !isDiagnosisInteger(evidence.eventId) ||
+        (evidence.inputRecordIndex !== null &&
+          (!isDiagnosisInteger(evidence.inputRecordIndex) || evidence.inputRecordIndex > 0xffff_ffff)) ||
         !isDiagnosisU64Number(evidence.recordId)
       ) {
         return false;
@@ -2715,11 +2719,15 @@ export async function queryEventLogAnalysisEdges(
   offset: number,
   limit: number,
 ): Promise<EventLogAnalysisEdgePage> {
-  return invokeCommand("evtx_query_analysis_edges", {
+  const page = await invokeCommand("evtx_query_analysis_edges", {
     sessionId,
     offset,
     limit,
   });
+  if (page.offset !== Math.min(offset, page.totalEdges)) {
+    throw new Error("Invalid event-log analysis response: edgePage.offset");
+  }
+  return page;
 }
 
 export { EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT };

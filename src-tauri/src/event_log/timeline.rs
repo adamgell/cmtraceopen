@@ -380,6 +380,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         mapped: _,
         event_record_id: _,
         event_record_id_text: _,
+        file_header_record_id_text: _,
         timestamp,
         timestamp_epoch,
         provider,
@@ -1048,8 +1049,10 @@ impl TimelineBuilder {
         self.push_analysis_record(record, false);
     }
 
-    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
-        let mut origin = origin_of(record, self.input_record_count);
+    /// Returns the zero-based position in the submitted records, before timeline sorting.
+    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) -> usize {
+        let input_record_index = self.input_record_count;
+        let mut origin = origin_of(record, input_record_index);
         self.input_record_count += 1;
         if projected && !is_transport_projected(&origin) {
             if let TimelineOrigin::Event {
@@ -1093,6 +1096,7 @@ impl TimelineBuilder {
             sort_severity,
             item,
         });
+        input_record_index
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
@@ -1355,6 +1359,7 @@ mod tests {
             // Distinct from event_id below, so a test cannot pass while reading the wrong one.
             event_record_id: 1234,
             event_record_id_text: None,
+            file_header_record_id_text: None,
             timestamp: String::new(),
             timestamp_epoch: timestamp_epoch.into(),
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"
