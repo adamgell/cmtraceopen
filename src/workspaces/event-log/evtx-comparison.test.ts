@@ -2540,6 +2540,30 @@ describe("a live comparison", () => {
     }
   });
 
+  it.each(["multipleStrings", "allStrings"] as const)(
+    "keeps a separator-only %s hide filter on count-only evidence despite a provider gap",
+    (mode) => {
+      const criteria = visibility({
+        quickFilter: {
+          ...DEFAULT_QUICK_FILTER,
+          mode,
+          action: "hide",
+          scope: "allColumns",
+          query: ",,,; ;",
+        },
+      });
+      const session = begin({ channels: ["System"], visibility: criteria });
+      batch(session, "System", 0, systemEvents(1));
+      terminal(session, "System", 1, 1);
+      session.replied("System", reply(1, {
+        coverageGaps: [gap({ kind: "provider", reason: "message text unavailable", source: "System" })],
+      }));
+
+      expect(settled()).toMatchObject({ status: "complete", result: { counts: { total: 1 } } });
+      expect(messageTextCriterionActive(criteria)).toBe(false);
+    }
+  );
+
   it("counts a provider-description gap as a gap while a search reads the message text", () => {
     const providerGap = gap({
       kind: "provider",

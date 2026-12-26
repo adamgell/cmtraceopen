@@ -257,6 +257,14 @@ function queryParts(query: string, separator: RegExp, caseSensitive: boolean): s
     .filter(Boolean);
 }
 
+export function quickFilterHasTextTerms(quick: EvtxQuickFilter): boolean {
+  if (quick.mode === "eventIds") return false;
+  if (quick.mode === "multipleStrings" || quick.mode === "allStrings") {
+    return queryParts(quick.query, EVTX_STRING_QUERY_SEPARATOR, quick.caseSensitive).length > 0;
+  }
+  return quick.query.trim() !== "";
+}
+
 function searchableValues(
   record: EvtxFilterRecord,
   scope: EvtxQuickFilterScope,

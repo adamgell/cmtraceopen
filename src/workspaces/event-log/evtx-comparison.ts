@@ -25,7 +25,7 @@ import {
   type EvtxFixedColumnId,
 } from "./evtx-columns";
 import { assertParseResultShape, formatCoverageGap, mergeCoverageGaps, unmatchedReadErrors } from "./evtx-coverage";
-import { isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
+import { isEventRecord, quickFilterHasTextTerms, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
 import {
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
@@ -684,14 +684,7 @@ export function channelStartGap(
  * includes the message column. Then an event can drop out of the view on text it never had.
  */
 export function messageTextCriterionActive(visibility: ComparisonVisibility): boolean {
-  if (visibility.filterSearch.trim() !== "") return true;
-  const quick = visibility.quickFilter;
-  if (!quick || quick.query.trim() === "" || quick.mode === "eventIds") return false;
-  return (
-    quick.scope === "allColumns" ||
-    visibility.visibleColumns === undefined ||
-    visibility.visibleColumns.includes("message")
-  );
+  return comparisonProjection(visibility).fields.includes("message");
 }
 
 type ComparisonField = Exclude<EvtxFixedColumnId, "provider" | "channel" | "eventId" | "level">;
@@ -707,8 +700,7 @@ export interface ComparisonProjection {
 /** Count fields always travel. Add only the values the active search can inspect. */
 export function comparisonProjection(visibility: ComparisonVisibility): ComparisonProjection {
   const quick = visibility.quickFilter;
-  const textQuick =
-    quick && quick.query.trim() !== "" && quick.mode !== "eventIds" ? quick : undefined;
+  const textQuick = quick && quickFilterHasTextTerms(quick) ? quick : undefined;
   const allMapped =
     textQuick !== undefined &&
     (textQuick.scope === "allColumns" || visibility.visibleColumns === undefined);
@@ -720,7 +712,7 @@ export function comparisonProjection(visibility: ComparisonVisibility): Comparis
   const fields = new Set<ComparisonField>();
   const mappedProperties = new Set<string>();
   const insertionPositions = new Set<number>();
-  if (messageTextCriterionActive(visibility)) fields.add("message");
+  if (visibility.filterSearch.trim() !== "") fields.add("message");
   for (const column of columns) {
     if (column === "provider" || column === "channel" || column === "eventId" || column === "level") {
       continue;
