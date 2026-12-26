@@ -429,10 +429,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const listRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const retryRef = useRef<HTMLButtonElement>(null);
-  const emptyResultRef = useRef<HTMLDivElement>(null);
+  const emptyResultNode = useRef<HTMLDivElement>(null);
   const detachedTarget = useRef<HTMLElement | null>(null);
   // React clears each ref before the focused element leaves the document.
-  const { bindList, bindRetry, bindEmpty } = useMemo(() => {
+  const { bindList, bindRetry, emptyResultRef } = useMemo(() => {
     const bind = <T extends HTMLElement,>(ref: { current: T | null }) => (node: T | null) => {
       const previous = ref.current;
       if (!node && previous && previous.ownerDocument.activeElement === previous && previous.ownerDocument.hasFocus()) {
@@ -440,7 +440,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       }
       ref.current = node;
     };
-    return { bindList: bind(listRef), bindRetry: bind(retryRef), bindEmpty: bind(emptyResultRef) };
+    return { bindList: bind(listRef), bindRetry: bind(retryRef), emptyResultRef: bind(emptyResultNode) };
   }, []);
   const initialRetryOwner = useRef<typeof data | null>(null);
   const palette = useMemo<Palette>(
@@ -473,7 +473,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         return;
       }
     }
-    const target = model === null ? retryRef.current : listRef.current ?? emptyResultRef.current;
+    const target = model === null ? retryRef.current : listRef.current ?? emptyResultNode.current;
     if (target) {
       initialRetryOwner.current = null;
       target.focus();
@@ -599,7 +599,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     if (!previous || previous.isConnected) return;
     const doc = previous.ownerDocument;
     if (doc.activeElement !== null && doc.activeElement !== doc.body) return;
-    (listRef.current ?? emptyResultRef.current ?? viewRef.current)?.focus();
+    (listRef.current ?? emptyResultNode.current ?? viewRef.current)?.focus();
   }, [plot]);
   const sequence = useMemo(
     () => (chain !== null && hasItems ? chainSequence(chain, itemsById) : null),
@@ -1016,7 +1016,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           {chainLabel} · strongest first{groupLabels && `. ${groupLabels}`}
         </div>
         {model.chains.length === 0 ? (
-          <div ref={bindEmpty} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
+          <div ref={emptyResultRef} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
             {model.edgeInputComplete && gapNotice === null
               ? "No correlation chains were found in this session."
               : "No chains were found among the edges that were loaded."}
