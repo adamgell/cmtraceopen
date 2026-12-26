@@ -24,7 +24,13 @@ import {
   type EvtxFixedColumnId,
 } from "./evtx-columns";
 import { assertParseResultShape, formatCoverageGap, mergeCoverageGaps, unmatchedReadErrors } from "./evtx-coverage";
-import { compileFieldQuery, isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
+import {
+  compileFieldQuery,
+  isEventRecord,
+  quickFilterHasTextTerms,
+  selectVisibleRecords,
+  type VisibleRecordsInput,
+} from "./evtx-filter";
 import {
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
@@ -870,7 +876,7 @@ export function comparisonProjection(visibility: ComparisonVisibility): Comparis
   };
   if (collectFields(visibility.filterSearch, false)) fields.add("message");
   const quick = visibility.quickFilter;
-  const textQuick = quick && quick.query.trim() && quick.mode !== "eventIds" &&
+  const textQuick = quick && quickFilterHasTextTerms(quick) &&
     (quick.mode !== "fieldQuery" || collectFields(quick.query, quick.caseSensitive))
     ? quick : undefined;
   const allMapped =

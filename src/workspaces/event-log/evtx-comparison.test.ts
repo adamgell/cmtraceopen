@@ -178,6 +178,40 @@ describe("computePriorWindow", () => {
 });
 
 describe("createAggregator", () => {
+  it.each([
+    ["visibleColumns", "show"], ["visibleColumns", "hide"],
+    ["allColumns", "show"], ["allColumns", "hide"],
+  ] as const)("keeps mapped comparison counts identical for %s / %s", (scope, action) => {
+    const all = scope === "allColumns";
+    for (const complete of [true, false]) {
+      const first = { property: "RemoteHost", text: "selected value", complete };
+      const other = { property: "remotehost", text: "different column", complete: true };
+      const duplicate = { ...first, text: "lab target", complete: true };
+      const full = record({ mapped: [first, other, duplicate] });
+      const { timestampEpoch, provider, channel, eventId, level } = full;
+      const mapped = [...(complete ? [first] : []), ...(all ? [other] : [])];
+      const projected = {
+        timestampEpoch, provider, channel, eventId, level,
+        ...(mapped.length ? { mapped } : {}),
+      };
+      for (const [query, matches] of [
+        [first.text, complete], [other.text, all], [duplicate.text, false],
+      ] as const) {
+        const criteria = visibility({
+          visibleColumns: ["mapped:RemoteHost"],
+          quickFilter: { ...DEFAULT_QUICK_FILTER, query, scope, action },
+        });
+        const expected = Number(action === "show" ? matches : !matches);
+        const totals = [full, projected].map((row) => {
+          const aggregator = createAggregator(priorFor(), criteria);
+          aggregator.add([row]);
+          return aggregator.finish().counts.total;
+        });
+        expect(totals, `${query}, complete=${complete}`).toEqual([expected, expected]);
+      }
+    }
+  });
+
   it("counts levels, channels and the distinct (provider, event id) set across batches", () => {
     const prior = priorFor();
     const aggregator = createAggregator(prior, visibility());
@@ -694,6 +728,28 @@ describe("channelStartGap", () => {
     });
   });
 });
+
+it.each(["multipleStrings", "allStrings"] as const)(
+  "retains structured search fields beside a separator-only %s quick filter",
+  async (mode) => {
+    const { comparisonProjection } = await import("./evtx-comparison");
+    const query = "computer:HOST data.TargetUserName:alice";
+    const expected = {
+      fields: ["computer"],
+      mappedProperties: [],
+      allMapped: false,
+      eventData: false,
+      eventDataNames: ["targetusername"],
+    };
+    expect(comparisonProjection(visibility({
+      quickFilter: { ...DEFAULT_QUICK_FILTER, mode: "fieldQuery", query },
+    }))).toEqual(expected);
+    expect(comparisonProjection(visibility({
+      filterSearch: query,
+      quickFilter: { ...DEFAULT_QUICK_FILTER, mode, action: "hide", query: ",,,; ;" },
+    }))).toEqual(expected);
+  }
+);
 
 describe("messageTextCriterionActive", () => {
   const quick = (overrides: Partial<typeof DEFAULT_QUICK_FILTER>) => ({
@@ -2837,6 +2893,30 @@ describe("a live comparison", () => {
       expect(outcome.detail).toBe("System: Access is denied. Application: Access is denied.");
     }
   });
+
+  it.each(["multipleStrings", "allStrings"] as const)(
+    "keeps a separator-only %s hide filter on count-only evidence despite a provider gap",
+    (mode) => {
+      const criteria = visibility({
+        quickFilter: {
+          ...DEFAULT_QUICK_FILTER,
+          mode,
+          action: "hide",
+          scope: "allColumns",
+          query: ",,,; ;",
+        },
+      });
+      const session = begin({ channels: ["System"], visibility: criteria });
+      batch(session, "System", 0, systemEvents(1));
+      terminal(session, "System", 1, 1);
+      session.replied("System", reply(1, {
+        coverageGaps: [gap({ kind: "provider", reason: "message text unavailable", source: "System" })],
+      }));
+
+      expect(settled()).toMatchObject({ status: "complete", result: { counts: { total: 1 } } });
+      expect(messageTextCriterionActive(criteria)).toBe(false);
+    }
+  );
 
   it("counts a provider-description gap as a gap while a search reads the message text", () => {
     const providerGap = gap({
