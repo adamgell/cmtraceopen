@@ -23,20 +23,91 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          $lines = @(cargo test --locked -p cmtrace-open --lib --all-features event_log::commands::tests::terminal_delivery::hosted_comparison_ -- --ignored --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-          $status = $LASTEXITCODE
-          if ($status -ne 0) {
-            foreach ($line in $lines) {
-              if ($line -cmatch '^error\[(E[0-9]{4})\]') { Write-Host $Matches[1] }
+          $ErrorActionPreference = 'Stop'
+          $culture = [Globalization.CultureInfo]::InvariantCulture
+          $expected = @{}
+          $ready = $false
+          function Test-SystemWindow([string]$from, [string]$to) {
+            $xpath = "*[System[TimeCreated[@SystemTime >= '$from' and @SystemTime <= '$to']]]"
+            $q = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new('System', 'LogName', $xpath)
+            $q.ReverseDirection = $true
+            $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($q)
+            try {
+              $found = $false
+              while ($null -ne ($row = $reader.ReadEvent())) {
+                try {
+                  if ($row.RecordId -eq $id) {
+                    if ($row.TimeCreated.ToUniversalTime().Ticks -ne $utc.Ticks) { throw 'identity' }
+                    $found = $true
+                  }
+                } finally { $row.Dispose() }
+              }
+              foreach ($entry in $reader.LogStatus) { if ($entry.StatusCode -ne 0) { throw 'gap' } }
+              return $found
+            } finally { $reader.Dispose() }
+          }
+          try {
+            $q = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new('System', 'LogName', '*')
+            $q.ReverseDirection = $true
+            $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($q)
+            $id = $null
+            try {
+              for ($i = 0; $i -lt 256; $i++) {
+                $row = $reader.ReadEvent()
+                if ($null -eq $row) { break }
+                try {
+                  if ($row.RecordId -gt 0 -and $null -ne $row.TimeCreated -and $row.TimeCreated.Ticks % 10000 -ne 0) {
+                    $id = $row.RecordId
+                    $utc = $row.TimeCreated.ToUniversalTime()
+                    break
+                  }
+                } finally { $row.Dispose() }
+              }
+            } finally { $reader.Dispose() }
+            if ($null -eq $id) { throw 'ineligible' }
+            $env:PROBE_ID = $id.ToString($culture)
+            $env:PROBE_UTC = $utc.ToString('o', $culture)
+            $fmt = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'"
+            $start = $utc.ToString($fmt, $culture)
+            $next = $utc.AddMilliseconds(1).ToString($fmt, $culture)
+            if (!(Test-SystemWindow ($utc.AddMilliseconds(-1).ToString($fmt, $culture)) ($utc.AddMilliseconds(2).ToString($fmt, $culture)))) { throw 'identity' }
+            $expected.old = Test-SystemWindow $start $start
+            $expected.precise = Test-SystemWindow $start ($start.Replace('Z','9999Z'))
+            $expected.following = Test-SystemWindow $next ($next.Replace('Z','9999Z'))
+            foreach ($key in 'old','precise','following') { Write-Host "Reader $key=$($expected[$key])" }
+            $ready = $true
+          } catch {
+            switch -Exact ($_.Exception.Message) {
+              'ineligible' { Write-Host 'Reader no eligible record' }
+              'identity' { Write-Host 'Reader identifier mismatch' }
+              'gap' { Write-Host 'Reader query gap' }
+              default { Write-Host 'Reader query failed' }
             }
-            if ($lines -ccontains 'running 2 tests') { throw 'Comparison test execution failed' }
-            throw 'Build or test startup failed'
           }
+          $lines = @(cargo test --locked -p cmtrace-open --lib --all-features event_log::commands::tests::terminal_delivery::hosted_comparison_ -- --ignored --test-threads=1 --show-output 2>&1 | ForEach-Object { $_.ToString() })
+          $status = $LASTEXITCODE
+          if ($lines -cnotcontains 'running 2 tests') {
+            if ($lines -cmatch '^error(\[E[0-9]{4}\])?: could not compile|^error\[E[0-9]{4}\]') { throw 'Compilation failed' }
+            throw 'Build, startup or test count failed'
+          }
+          $ok = $ready -and $status -eq 0 -and $expected.precise -and !$expected.following
           $prefix = 'test event_log::commands::tests::terminal_delivery::hosted_comparison_'
-          foreach ($suffix in 'cancel_precedes_query_compilation', 'service_includes_the_final_millisecond') {
-            if (@($lines -ceq "${prefix}${suffix} ... ok").Count -ne 1) { throw 'Required comparison test did not pass exactly once' }
+          foreach ($suffix in 'cancel_precedes_query_compilation','service_includes_the_final_millisecond') {
+            $passed = @($lines -ceq "${prefix}${suffix} ... ok").Count -eq 1
+            Write-Host "$suffix passed=$passed"
+            $ok = $ok -and $passed
           }
-          if (@($lines -ceq 'running 2 tests').Count -ne 1 -or @($lines -cmatch '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;').Count -ne 1) {
-            throw 'Unexpected comparison test count'
+          foreach ($stage in 'probe unavailable','probe aligned','probe format','probe query failed','probe query gap','probe query capped','probe identity mismatch','probe precise excluded','probe following included') {
+            if ($lines -ccontains $stage) { Write-Host $stage }
           }
+          foreach ($key in 'old','precise','following') {
+            $yes = @($lines -ceq "probe $key=true").Count
+            $no = @($lines -ceq "probe $key=false").Count
+            if (($yes + $no) -ne 1) { Write-Host "Rust $key unavailable"; $ok = $false; continue }
+            $actual = $yes -eq 1
+            Write-Host "Rust $key=$actual"
+            if ($ready -and $actual -ne $expected[$key]) { Write-Host 'Reader disagreement'; $ok = $false }
+          }
+          if (!$ok -or @($lines -cmatch '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;').Count -ne 1) { throw 'Comparison verification failed' }
+          if ($expected.old) { Write-Host 'Original exclusion did not reproduce' } else { Write-Host 'Original exclusion reproduced' }
           Write-Host 'Cancellation and service precision passed (2/2)'

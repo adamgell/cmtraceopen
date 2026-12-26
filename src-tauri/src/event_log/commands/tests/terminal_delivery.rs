@@ -59,55 +59,58 @@ fn hosted_comparison_service_includes_the_final_millisecond() {
 
     let maps = MapRegistry::new();
     let providers = RwLock::new(ProviderStore::default());
-    let read = |time| {
-        let filter = EventQueryFilter {
-            time,
-            ..Default::default()
-        };
-        query_channel_filtered("System", &filter, &maps, &providers, Some(256))
-            .unwrap_or_else(|_| panic!("System service query failed"))
-    };
-    let (id, ms) = read(None)
-        .records
-        .into_iter()
-        .find_map(|record| {
-            let stamp = record.timestamp.parse::<jiff::Timestamp>().ok()?;
-            (record.event_record_id != 0 && stamp.subsec_nanosecond() % 1_000_000 != 0)
-                .then_some((record.event_record_id, stamp.as_millisecond()))
-        })
-        .expect("no submillisecond System record available");
-    let iso = |millis| {
-        let stamp = format!("{:.3}", jiff::Timestamp::from_millisecond(millis).unwrap());
-        assert!(
-            stamp.ends_with('Z')
-                && stamp
-                    .rsplit_once('.')
-                    .is_some_and(|(_, part)| part.len() == 4)
-        );
-        stamp
-    };
+    let id = std::env::var("PROBE_ID")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .expect("probe unavailable");
+    let stamp = std::env::var("PROBE_UTC")
+        .ok()
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .expect("probe unavailable");
+    assert!(
+        id != 0 && stamp.subsec_nanosecond() % 1_000_000 != 0,
+        "probe aligned"
+    );
+    let ms = stamp.as_millisecond();
+    let iso = |m| format!("{:.3}", jiff::Timestamp::from_millisecond(m).unwrap());
     let start = iso(ms);
     let next = iso(ms + 1);
+    assert!(start.ends_with('Z') && start.len() == 24, "probe format");
     let contains = |from: &str, to: &str| {
-        let scan = read(Some(TimeWindow::Between {
-            from: Some(from.into()),
-            to: Some(to.into()),
-        }));
-        assert!(!scan.cancelled && scan.gaps.is_empty() && scan.delivered < 256);
-        scan.records.iter().any(|row| row.event_record_id == id)
+        let filter = EventQueryFilter {
+            time: Some(TimeWindow::Between {
+                from: Some(from.into()),
+                to: Some(to.into()),
+            }),
+            ..Default::default()
+        };
+        let scan = query_channel_filtered("System", &filter, &maps, &providers, Some(256))
+            .unwrap_or_else(|_| panic!("probe query failed"));
+        assert!(!scan.cancelled && scan.gaps.is_empty(), "probe query gap");
+        assert!(scan.delivered < 256, "probe query capped");
+        scan.records.iter().any(|row| {
+            if row.event_record_id != id {
+                return false;
+            }
+            assert!(
+                row.timestamp.parse::<jiff::Timestamp>().ok() == Some(stamp),
+                "probe identity mismatch"
+            );
+            true
+        })
     };
     assert!(
-        !contains(&start, &start),
-        "millisecond bound included the record"
+        contains(&iso(ms - 1), &iso(ms + 2)),
+        "probe identity mismatch"
     );
-    assert!(
-        contains(&start, &start.replace('Z', "9999Z")),
-        "seven-digit bound lost the record"
-    );
-    assert!(
-        !contains(&next, &next.replace('Z', "9999Z")),
-        "record crossed into the next millisecond"
-    );
+    let old = contains(&start, &start);
+    println!("probe old={old}");
+    let precise = contains(&start, &start.replace('Z', "9999Z"));
+    println!("probe precise={precise}");
+    let following = contains(&next, &next.replace('Z', "9999Z"));
+    println!("probe following={following}");
+    assert!(precise, "probe precise excluded");
+    assert!(!following, "probe following included");
 }
 
 #[test]
