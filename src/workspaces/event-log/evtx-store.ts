@@ -542,12 +542,13 @@ function inferTailHoles(
 }
 
 function repairTailReceipt(
-  coverage: readonly EvtxCoverageGap[],
+  coverage: EvtxCoverageGap[],
   batchCoverage: readonly EvtxCoverageGap[],
   owner: TailCoverageOwner,
   previousNextSequence: number,
   sequence: number,
 ): EvtxCoverageGap[] {
+  if (previousNextSequence === sequence && batchCoverage.length === 0) return coverage;
   const reported = reportedTailRanges(batchCoverage, owner);
   if (reported.length === 0 && previousNextSequence === sequence) {
     return mergeTailCoverageDelivery(coverage, batchCoverage);
@@ -1439,7 +1440,16 @@ function pruneRecordScope(
     ...scope,
     records: new Set(kept),
     references,
-    counts: countScopeReferences(references, scope.counts.noUsableIdentity, scope.counts.bounded),
+    counts: {
+      ...scope.counts,
+      ...countScopeReferences(
+        references,
+        scope.counts.noUsableIdentity,
+        scope.counts.bounded,
+        scope.counts.unresolved,
+        scope.conflictingOrigins,
+      ),
+    },
   };
 }
 

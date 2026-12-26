@@ -527,6 +527,10 @@ pub fn run() {
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_query_analysis_timeline_window,
             #[cfg(feature = "event-log")]
+            event_log::analysis_session::evtx_query_analysis_timeline_origins,
+            #[cfg(feature = "event-log")]
+            event_log::analysis_session::evtx_query_analysis_gap_sources,
+            #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_query_analysis_edges,
             #[cfg(feature = "event-log")]
             event_log::analysis_session::evtx_diagnose_analysis_session,

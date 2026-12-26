@@ -245,29 +245,47 @@ export interface EvtxRecordScopeCounts {
   notLoaded: number;
   /** References with no usable identity (a fallback hash, or none), which can never match. */
   noUsableIdentity: number;
-  /** References that name more than one loaded record. Every candidate is in the scope. */
+  /** References with loaded matches and either conflicting origins or multiple candidates. */
   ambiguous: number;
+  /** Compacted citations withheld because the diagnosis does not establish a unique match. */
+  unattributed?: number;
   /** The source may have cited more events than it sent (the engine bounds a finding's evidence). */
   bounded: boolean;
+  /**
+   * References whose record cannot be looked for at all, because the timeline item that would say
+   * which record they name was not read (a chain member whose item was never loaded). Nothing is
+   * known about them: this is NOT "not loaded", which is an absence found by looking. Absent means
+   * none, which is what a finding's evidence always has.
+   */
+  unresolved?: number;
 }
 
 /**
- * The counts a scope's references give: a reference with no candidate left is not loaded, and one
- * with more than one is ambiguous. Used where a scope is built and where it is pruned, so the two
- * cannot count differently.
+ * An empty reference is not loaded. A conflict between origins remains ambiguous even when
+ * pruning leaves only one loaded candidate. Count each reference once at both stages.
  */
 export function countScopeReferences(
   references: readonly (readonly EvtxRecord[])[],
   noUsableIdentity: number,
   bounded: boolean,
+  unresolved = 0,
+  conflictingOrigins?: ReadonlySet<number>,
 ): EvtxRecordScopeCounts {
   let notLoaded = 0;
   let ambiguous = 0;
-  for (const candidates of references) {
+  for (const [index, candidates] of references.entries()) {
     if (candidates.length === 0) notLoaded += 1;
-    else if (candidates.length > 1) ambiguous += 1;
+    else if (candidates.length > 1 || conflictingOrigins?.has(index)) ambiguous += 1;
   }
-  return { notLoaded, noUsableIdentity, ambiguous, bounded };
+  // Unresolved references are not in `references` (they have no records to prune), so the count is
+  // carried, and it is only present when there is one.
+  return {
+    notLoaded,
+    noUsableIdentity,
+    ambiguous,
+    bounded,
+    ...(unresolved > 0 ? { unresolved } : {}),
+  };
 }
 
 /**
@@ -289,6 +307,8 @@ export interface EvtxRecordScope {
    * record is a reference of its own and a record that leaves is counted as not loaded.
    */
   references?: readonly (readonly EvtxRecord[])[];
+  /** Indexes in references with conflicting origins. Pruning keeps the same indexes. */
+  conflictingOrigins?: ReadonlySet<number>;
   counts: EvtxRecordScopeCounts;
 }
 

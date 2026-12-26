@@ -5,9 +5,13 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { EVENT_LOG_ANALYSIS_PAGE_SIZE } from "./event-analysis-session";
+import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
+import { CORRELATION_EDGE_PAGE_SIZE } from "./evtx-correlation-load";
+import { EVENT_LOG_TIMELINE_PAGE_SIZE } from "./evtx-timeline-paging";
 import { linkedTimelinePairs, timelineLinkObservation } from "./evtx-correlation-chains";
+import { normalizedProvenance } from "./evtx-correlation-origin-index";
 import { parseU64Text } from "./evtx-coverage";
+import { ENGINE_TIMELINE_IDENTITY_TEXT_BYTES, timelineTextMatches } from "./evtx-insights-data";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId } from "./unified-timeline";
 
@@ -15,8 +19,8 @@ function eventKey(
   ambiguous: Set<string>, source: string, machine: string | null, channel: string,
   id: number, text?: string | null,
 ): string | null {
-  if (!source || !machine?.trim() || !channel) return null;
-  const key = (number: bigint) => JSON.stringify([source, machine.trim(), channel, number.toString()]);
+  if (!source || !machine || !channel) return null;
+  const key = (number: bigint) => JSON.stringify([source, machine, channel, number.toString()]);
   const numeric = Number.isSafeInteger(id) ? BigInt(id) : null;
   const exact = text == null ? numeric : parseU64Text(text.trim());
   if (!exact || exact < 0n || (numeric !== null && numeric !== exact)) {
@@ -26,6 +30,29 @@ function eventKey(
     return null;
   }
   return key(exact);
+}
+
+function indexRecord(record: EvtxRecord, byKey: Map<string, EvtxRecord>, ambiguous: Set<string>) {
+  const limit = ENGINE_TIMELINE_IDENTITY_TEXT_BYTES;
+  const channel = boundUtf8WithDigest(record.channel, limit, true);
+  const add = (source: string, machine: string | null) => {
+    const key = eventKey(ambiguous, source, machine, channel, record.eventRecordId, record.eventRecordIdText);
+    if (!key) return;
+    if (byKey.has(key)) ambiguous.add(key);
+    byKey.set(key, record);
+  };
+  // Oversized inputs arrive bounded before the engine normalizes machine provenance.
+  const source = boundUtf8WithDigest(record.sourceLabel, limit);
+  const machine = normalizedProvenance(boundUtf8WithDigest(record.computer, limit, true));
+  add(source, machine);
+  if (source === record.sourceLabel && machine === record.computer) return;
+
+  // Whole inputs use the Windows source digest where applicable and normalize the machine first.
+  const folded = boundUtf8WithDigest(record.sourceLabel, limit, true);
+  const nativeSource = timelineTextMatches(folded, record.sourceLabel) ? folded : source;
+  const normalized = normalizedProvenance(record.computer);
+  const nativeMachine = normalized === null ? null : boundUtf8WithDigest(normalized, limit, true);
+  if (nativeSource !== source || nativeMachine !== machine) add(nativeSource, nativeMachine);
 }
 
 function validPage(
@@ -53,7 +80,7 @@ async function loadPairs(
   const observations = first.edgesPreview.map(timelineLinkObservation);
   if (observations.length > status.totalEdges) return undefined;
   while (observations.length < status.totalEdges) {
-    const next = await queryEventLogAnalysisEdges(status.sessionId, observations.length, EVENT_LOG_ANALYSIS_PAGE_SIZE);
+    const next = await queryEventLogAnalysisEdges(status.sessionId, observations.length, CORRELATION_EDGE_PAGE_SIZE);
     if (cancelled() || !validPage(next, status, observations.length)) return undefined;
     observations.push(...next.edges.map(timelineLinkObservation));
   }
@@ -78,17 +105,11 @@ export async function groupedLinkedRecordIds(
 
   const ambiguous = new Set<string>();
   const byKey = new Map<string, EvtxRecord>();
-  const gridCounts = new Map<number, number>();
   let eventCount = 0;
   for (const record of records) {
     if (record.originKind === "log") continue;
     eventCount++;
-    gridCounts.set(record.id, (gridCounts.get(record.id) ?? 0) + 1);
-    const key = eventKey(ambiguous, record.sourceLabel, record.computer, record.channel,
-      record.eventRecordId, record.eventRecordIdText);
-    if (!key) continue;
-    if (byKey.has(key)) ambiguous.add(key);
-    byKey.set(key, record);
+    indexRecord(record, byKey, ambiguous);
   }
   const unplacedEvents = first.unplacedPreview.filter(item => item.origin.kind === "event").length;
   const unseenEvents = eventCount - status.eventItems - unplacedEvents;
@@ -97,7 +118,8 @@ export async function groupedLinkedRecordIds(
 
   // A resolved log is a valid peer (null). An absent or conflicting endpoint is undefined.
   const origins = new Map<string, string | null | undefined>();
-  const seenKeys = new Set<string>();
+  const seenKeys = new Map<EvtxRecord, string>();
+  const mismatchedKeys = new Set<string>();
   function observe(origin: EventLogAnalysisTimelinePage["items"][number]["origin"], at: number | null) {
     const id = timelineOriginId(origin);
     const unique = Boolean(id) && !origins.has(id);
@@ -105,13 +127,21 @@ export async function groupedLinkedRecordIds(
       origins.set(id, unique ? null : undefined);
       return;
     }
-    const key = eventKey(ambiguous, origin.source, origin.machine, origin.channel,
+    const key = eventKey(mismatchedKeys, origin.source, origin.machine, origin.channel,
       origin.recordId, origin.recordIdText);
-    if (key && seenKeys.has(key)) ambiguous.add(key);
-    if (key) seenKeys.add(key);
-    const record = key ? byKey.get(key) : undefined;
+    const record = key && !ambiguous.has(key) ? byKey.get(key) : undefined;
+    if (key && record) {
+      const previous = seenKeys.get(record);
+      if (previous) {
+        ambiguous.add(previous);
+        ambiguous.add(key);
+      }
+      seenKeys.set(record, key);
+    }
     const resolved = unique && !origin.identityConflicts?.length && record &&
-      gridCounts.get(record.id) === 1 && record.provider === origin.provider &&
+      timelineTextMatches(origin.provider, record.provider, "provider") &&
+      Boolean(record.providerMissing) === Boolean(origin.providerMissing) &&
+      Boolean(record.eventIdMissing) === Boolean(origin.eventIdMissing) &&
       record.eventId === origin.eventId && record.timestampEpoch === at;
     origins.set(id, resolved ? key : undefined);
   }
@@ -125,14 +155,32 @@ export async function groupedLinkedRecordIds(
     }
     const offset = page.nextOffset;
     if (offset === null) break;
-    page = await queryEventLogAnalysisTimeline(status.sessionId, offset, EVENT_LOG_ANALYSIS_PAGE_SIZE);
+    page = await queryEventLogAnalysisTimeline(status.sessionId, offset, EVENT_LOG_TIMELINE_PAGE_SIZE);
     if (cancelled() || !validPage(page, status, offset)) return undefined;
   }
   if (placedEvents !== status.eventItems) return undefined;
+
+  // Wait for all pages so a mismatch can invalidate an alias observed in either order.
+  // A shared key cannot identify which record's alias to invalidate.
+  for (const key of mismatchedKeys) {
+    if (ambiguous.has(key)) continue;
+    const record = byKey.get(key);
+    if (!record) continue;
+    const observedKey = seenKeys.get(record);
+    if (observedKey !== undefined) ambiguous.add(observedKey);
+    ambiguous.add(key);
+  }
+  // A live prepend can renumber records during a page read. Check uniqueness
+  // against the same IDs we return, after the final await.
+  const gridCounts = new Map<number, number>();
+  for (const record of records) {
+    if (record.originKind !== "log") gridCounts.set(record.id, (gridCounts.get(record.id) ?? 0) + 1);
+  }
   function resolve(id: string): number | null | undefined {
     const key = origins.get(id);
     if (key == null) return key;
-    return ambiguous.has(key) ? undefined : byKey.get(key)?.id;
+    const row = byKey.get(key);
+    return row && !ambiguous.has(key) && gridCounts.get(row.id) === 1 ? row.id : undefined;
   }
   for (const [left, right] of pairs) {
     const a = resolve(left);

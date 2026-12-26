@@ -40,6 +40,7 @@ import type {
 } from "../workspaces/event-log/types";
 import {
   assertParseResultShape,
+  isCanonicalRecordId,
   isNativeCoverageGap,
   parseU64Text,
 } from "../workspaces/event-log/evtx-coverage";
@@ -450,20 +451,26 @@ function isEvtxFieldResponse(value: unknown): boolean {
   );
 }
 
+function isEventRecordIdResponse(value: unknown, text: unknown): boolean {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return false;
+  if (text == null) return Number.isSafeInteger(value);
+  return isCanonicalRecordId(text, value);
+}
+
 function isEvtxRecordResponse(value: unknown): value is EvtxRecord {
   if (
     !isCommandRecord(value) ||
-    !isFiniteCommandNumber(value.id) ||
-    !isFiniteCommandNumber(value.eventRecordId) ||
-    !(
-      value.eventRecordIdText === undefined ||
-      isNullableCommandString(value.eventRecordIdText)
-    ) ||
+    !isNonNegativeCommandCount(value.id) ||
+    !isEventRecordIdResponse(value.eventRecordId, value.eventRecordIdText) ||
+    (value.fileHeaderRecordIdText !== undefined &&
+      (!isCanonicalRecordId(value.fileHeaderRecordIdText) ||
+        (value.eventRecordIdText == null && value.eventRecordId !== 0))) ||
     typeof value.timestamp !== "string" ||
     !(value.timestampEpoch === null || isFiniteCommandNumber(value.timestampEpoch)) ||
     typeof value.provider !== "string" ||
     typeof value.channel !== "string" ||
-    !isFiniteCommandNumber(value.eventId) ||
+    !isNonNegativeCommandCount(value.eventId) ||
+    value.eventId > 0xffff_ffff ||
     !(
       value.level === "Critical" ||
       value.level === "Error" ||
@@ -925,8 +932,10 @@ function decodeTimelineBundle(
 /** The native export refused the request before any file could be written. */
 export class EvtxSubsetRefusedError extends Error {}
 
+export class InvalidCommandResponseError extends Error {}
+
 function invalidCommandResponse(commandName: string): never {
-  throw new Error(`Command '${commandName}' returned an invalid response.`);
+  throw new InvalidCommandResponseError(`Command '${commandName}' returned an invalid response.`);
 }
 
 type CommandFieldValidator = (value: unknown) => boolean;
@@ -1491,19 +1500,10 @@ function isTailCoverage(value: unknown): value is EvtxCoverageGap[] {
 }
 
 function isEventLogTailRecord(value: unknown): value is EvtxRecord {
-  if (
-    !isEvtxRecordResponse(value) || !isNonNegativeCommandCount(value.id) ||
-    !isNonNegativeCommandCount(value.eventId) || value.eventId > 0xffff_ffff ||
-    (value.timestampEpoch !== null && !Number.isSafeInteger(value.timestampEpoch)) ||
-    !Number.isInteger(value.eventRecordId) || value.eventRecordId < 0
-  ) {
-    return false;
-  }
-  if (value.eventRecordIdText == null) return Number.isSafeInteger(value.eventRecordId);
-  if (value.eventRecordIdText.length > 20) return false;
-  const exactId = parseU64Text(value.eventRecordIdText);
-  return exactId !== null && exactId.toString() === value.eventRecordIdText &&
-    Number(exactId) === value.eventRecordId;
+  return (
+    isEvtxRecordResponse(value) &&
+    (value.timestampEpoch === null || Number.isSafeInteger(value.timestampEpoch))
+  );
 }
 
 // The sender can only replay a loss after that send failed. Sibling diagnostics
@@ -2260,6 +2260,13 @@ export interface EventLogAnalysisTimelinePage extends Omit<
   unplacedPreview: UnplacedItem[];
   edgesPreview: TimelineCorrelationEdge[];
   coverageGapsPreview: TimelineCoverageGap[];
+  /** Source-only evidence on the first page. Null means coverage is unknown. */
+  coverageGapSources: EventLogAnalysisCoverageGapSources | null;
+}
+
+export interface EventLogAnalysisCoverageGapSources {
+  sources: Pick<TimelineCoverageGap, "source">[];
+  totalSources: number;
 }
 
 export interface EventLogAnalysisTimelineWindow {
@@ -2279,6 +2286,23 @@ export interface EventLogAnalysisTimelineWindow {
   serializedBytes: number;
 }
 
+export const EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE = 1_000;
+
+export interface EventLogAnalysisTimelineOrigins {
+  sessionId: string;
+  revision: number;
+  offset: number;
+  occurrenceOffset: number;
+  /** Position in this same request's originIds, or null when exhausted. */
+  nextOffset: number | null;
+  /** Timeline occurrences already returned for the origin at nextOffset. */
+  nextOccurrenceOffset: number;
+  items: TimelineItem[];
+  notFoundIds: string[];
+  omittedBy: "rows" | "bytes" | null;
+  serializedBytes: number;
+}
+
 export interface EventLogAnalysisEdgePage {
   sessionId: string;
   revision: number;
@@ -2290,10 +2314,11 @@ export interface EventLogAnalysisEdgePage {
 }
 
 const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
+const EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT = 5_000;
 
 function analysisCount(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2301,7 +2326,7 @@ function analysisCount(value: unknown, path: string): number {
 function analysisPageSerializedBytes(value: unknown): number {
   const count = analysisCount(value, "page.serializedBytes");
   if (count === 0 || count > EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
-    throw new Error(
+    throw new InvalidCommandResponseError(
       "Invalid event-log analysis response: page.serializedBytes",
     );
   }
@@ -2310,7 +2335,7 @@ function analysisPageSerializedBytes(value: unknown): number {
 
 function analysisRecord(value: unknown, path: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value as Record<string, unknown>;
 }
@@ -2336,6 +2361,51 @@ function decodeEventLogAnalysisSessionStatus(
       "status.totalCoverageGaps",
     ),
     finalized: status.finalized,
+  };
+}
+
+function decodeEventLogAnalysisCoverageGapSources(
+  value: unknown,
+): EventLogAnalysisCoverageGapSources | null {
+  if (value === null || typeof value !== "object") return null;
+  const { sources, totalSources } = value as { sources?: unknown; totalSources?: unknown };
+  if (
+    !Array.isArray(sources) ||
+    sources.length > EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT ||
+    typeof totalSources !== "number" ||
+    !Number.isSafeInteger(totalSources) ||
+    totalSources < sources.length
+  ) {
+    return null;
+  }
+  const names = new Set<string>();
+  for (const row of sources as unknown[]) {
+    if (row === null || typeof row !== "object" || !("source" in row)) return null;
+    const { source } = row;
+    if (typeof source !== "string" || source.length === 0 || names.has(source)) return null;
+    names.add(source);
+  }
+  return { sources: Array.from(names, (source) => ({ source })), totalSources };
+}
+
+export interface EventLogAnalysisGapSourcePage extends EventLogAnalysisCoverageGapSources {
+  sessionId: string;
+  revision: number;
+  offset: number;
+}
+
+function decodeEventLogAnalysisGapSourcePage(value: unknown): EventLogAnalysisGapSourcePage {
+  const page = analysisRecord(value, "gapSourcePage");
+  const offset = analysisCount(page.offset, "gapSourcePage.offset");
+  const evidence = decodeEventLogAnalysisCoverageGapSources(page);
+  if (!evidence || evidence.sources.length === 0 || offset > evidence.totalSources - evidence.sources.length) {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: gapSourcePage.sources");
+  }
+  return {
+    sessionId: analysisSessionId(page.sessionId, "gapSourcePage.sessionId"),
+    revision: analysisCount(page.revision, "gapSourcePage.revision"),
+    offset,
+    ...evidence,
   };
 }
 
@@ -2392,6 +2462,9 @@ function decodeEventLogAnalysisTimelinePage(
     unplacedPreview: timeline.unplaced,
     edgesPreview: timeline.edges,
     coverageGapsPreview: timeline.coverageGaps,
+    coverageGapSources: offset === 0
+      ? decodeEventLogAnalysisCoverageGapSources(page.coverageGapSources)
+      : null,
   };
 }
 
@@ -2404,7 +2477,7 @@ function analysisInteger(value: unknown, path: string): number {
 
 function analysisSessionId(value: unknown, path: string): string {
   if (!isEventLogSessionId(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2462,6 +2535,54 @@ function decodeEventLogAnalysisTimelineWindow(
     omittedItems,
     items,
     serializedBytes: analysisPageSerializedBytes(window.serializedBytes),
+  };
+}
+
+function decodeEventLogAnalysisTimelineOrigins(
+  value: unknown,
+): EventLogAnalysisTimelineOrigins {
+  const page = analysisRecord(value, "originPage");
+  const { notFoundIds, omittedBy } = page;
+  if (
+    !Array.isArray(page.items) ||
+    !Array.isArray(notFoundIds) ||
+    notFoundIds.some((id) => typeof id !== "string" || id.length === 0) ||
+    page.items.length + notFoundIds.length > EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE
+  ) {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage results");
+  }
+  let items: EventLogAnalysisTimelineOrigins["items"];
+  try {
+    items = assertUnifiedTimelineShape({
+      items: page.items, unplaced: [], edges: [], coverageGaps: [],
+    }).items;
+  } catch {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage.items");
+  }
+  const nextOffset = page.nextOffset === null
+    ? null
+    : analysisCount(page.nextOffset, "originPage.nextOffset");
+  const nextOccurrenceOffset = analysisCount(
+    page.nextOccurrenceOffset, "originPage.nextOccurrenceOffset",
+  );
+  if (
+    (omittedBy !== null && omittedBy !== "rows" && omittedBy !== "bytes") ||
+    (nextOffset === null) !== (omittedBy === null) ||
+    (nextOffset === null && nextOccurrenceOffset !== 0)
+  ) {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage continuation");
+  }
+  return {
+    sessionId: analysisSessionId(page.sessionId, "originPage.sessionId"),
+    revision: analysisCount(page.revision, "originPage.revision"),
+    offset: analysisCount(page.offset, "originPage.offset"),
+    occurrenceOffset: analysisCount(page.occurrenceOffset, "originPage.occurrenceOffset"),
+    nextOffset,
+    nextOccurrenceOffset,
+    items,
+    notFoundIds,
+    omittedBy,
+    serializedBytes: analysisPageSerializedBytes(page.serializedBytes),
   };
 }
 
@@ -2563,6 +2684,31 @@ export async function queryEventLogAnalysisTimelineWindow(
     endMs,
     limit,
   });
+}
+
+/** Placed origin matches and explicit misses, bounded to the supplied analysis revision. */
+export async function queryEventLogAnalysisTimelineOrigins(
+  sessionId: string,
+  revision: number,
+  originIds: readonly string[],
+  offset: number,
+  occurrenceOffset: number,
+): Promise<EventLogAnalysisTimelineOrigins> {
+  return invokeCommand("evtx_query_analysis_timeline_origins", {
+    sessionId,
+    revision,
+    originIds,
+    offset,
+    occurrenceOffset,
+  });
+}
+
+export async function queryEventLogAnalysisGapSources(
+  sessionId: string,
+  revision: number,
+  offset: number,
+): Promise<EventLogAnalysisGapSourcePage> {
+  return invokeCommand("evtx_query_analysis_gap_sources", { sessionId, revision, offset });
 }
 
 /** Every correlation edge of a finalized session, `limit` edges at a time. */
@@ -3515,6 +3661,8 @@ const COMMAND_DECODERS = {
   evtx_finalize_analysis_session: decodeEventLogAnalysisSessionStatus,
   evtx_query_analysis_timeline: decodeEventLogAnalysisTimelinePage,
   evtx_query_analysis_timeline_window: decodeEventLogAnalysisTimelineWindow,
+  evtx_query_analysis_timeline_origins: decodeEventLogAnalysisTimelineOrigins,
+  evtx_query_analysis_gap_sources: decodeEventLogAnalysisGapSourcePage,
   evtx_query_analysis_edges: decodeEventLogAnalysisEdgePage,
   evtx_diagnose_analysis_session: decodeDiagnosisSummary,
   evtx_close_analysis_session: decodeUnitResponse,

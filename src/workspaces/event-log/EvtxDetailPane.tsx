@@ -42,10 +42,11 @@ import {
   neighborRecordId,
   recordDetailsLabel,
 } from "./evtx-insights-data";
+import { columnValue } from "./evtx-columns";
 import { hasUsableTimestamp } from "./evtx-filter";
 import { formatEventTime } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
-import { EVTX_TIME_WINDOW_LABELS, type DiagnosisFinding, type EvtxRecord } from "./types";
+import { EVTX_TIME_WINDOW_LABELS, type DiagnosisFinding, type DiagnosisSummary, type EvtxRecord } from "./types";
 
 /** How many EventData fields the Details tab shows before "Show all". */
 const EVENT_DATA_PREVIEW_COUNT = 6;
@@ -88,6 +89,7 @@ interface EvtxDetailPaneProps {
   navigationRecords?: readonly EvtxRecord[];
   /** Actionable findings in display order, for the finding callout. */
   findings?: readonly DiagnosisFinding[];
+  diagnosisEvents?: DiagnosisSummary["events"];
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
@@ -111,6 +113,7 @@ export function EvtxDetailPane({
   visibleRecords = NO_RECORDS,
   navigationRecords = visibleRecords,
   findings = NO_FINDINGS,
+  diagnosisEvents,
 }: EvtxDetailPaneProps) {
   const markersByFile = useMarkerStore((s) => s.markersByFile);
   const records = useEvtxStore((s) => s.records);
@@ -174,8 +177,8 @@ export function EvtxDetailPane({
     [record, visibleRecords],
   );
   const finding = useMemo(
-    () => (record ? findingForRecord(findings, record, records) : null),
-    [record, findings, records],
+    () => (record ? findingForRecord(findings, record, records, diagnosisEvents) : null),
+    [record, findings, records, diagnosisEvents],
   );
   /**
    * The text an operator is reading here: the message and the event data, which
@@ -279,7 +282,7 @@ export function EvtxDetailPane({
     { term: "Provider", value: record.provider },
     {
       term: "Record ID",
-      value: String(record.eventRecordIdText ?? record.eventRecordId),
+      value: columnValue(record, "recordId") || "Unavailable",
       numeric: true,
     },
     ...(processText ? [{ term: "Process", value: processText, numeric: true }] : []),

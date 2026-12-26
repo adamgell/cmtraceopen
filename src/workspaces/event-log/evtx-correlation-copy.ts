@@ -1,0 +1,357 @@
+/**
+ * The words the Correlation view says about what it can and cannot show, and the "Copy as text"
+ * block (spec 8.11). Pure: strings from the chain model and its view model, nothing else.
+ *
+ * Evidence first (soul.md): every sentence here is either a count the model holds or a statement
+ * of what was NOT loaded, scoped or read. None says one entry caused, followed or explains another:
+ * a sequence is ordered by recorded time and says so.
+ *
+ * No string says an entry is "not placed", "without a timeline position" or carries no timestamp
+ * unless `isProvenUnplaced` proves it (the scan finished and the id is on a complete unplaced
+ * list). Anything else says "no loaded position", which is true whatever the reason.
+ */
+import type {
+  CorrelationChain,
+  CorrelationChainStrength,
+} from "./evtx-correlation-chains";
+import { gapsClearCompleteness, type CorrelationGaps } from "./evtx-correlation-gaps";
+import {
+  chainSequence,
+  chainTitle,
+  entriesText,
+  formatDelta,
+  isProvenUnplaced,
+  partitionUnplaced,
+  whyRows,
+  type UnplacedEvidence,
+} from "./evtx-correlation-view-model";
+import { formatEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
+import type { TimelineItem } from "./unified-timeline";
+
+export type { UnplacedEvidence };
+
+/** The strength words. They equal `strengths.<s>.label` in evtx-visual-tokens.ts; a test pins that. */
+export const STRENGTH_LABELS: Record<CorrelationChainStrength, string> = {
+  exact: "Exact",
+  candidate: "Candidate",
+  ambiguous: "Ambiguous",
+  coverageBlocked: "Coverage blocked",
+};
+
+const KEY_KIND_LABELS: Record<string, string> = {
+  activityId: "ActivityId",
+  relatedActivityId: "RelatedActivityId",
+  providerChannelEventRecord: "provider, channel and record",
+  processStart: "process start",
+  sessionId: "SessionId",
+  deviceId: "DeviceId",
+  userId: "UserId",
+  secondary: "secondary identifier",
+};
+
+export function keyKindLabel(kind: string): string {
+  return KEY_KIND_LABELS[kind] ?? kind;
+}
+
+function count(value: number): string {
+  return value.toLocaleString();
+}
+
+function events(value: number): string {
+  return `${count(value)} ${value === 1 ? "event" : "events"}`;
+}
+
+// ---- scope and completeness ---------------------------------------------------------------------
+
+export interface ScopeDisclosureInput {
+  /** Visible Windows events, or null when no event count is available. */
+  visibleCount: number | null;
+  /** Archived text rows in the record grid, separate from open log entries. */
+  visibleTextCount?: number;
+  /** Events loaded. */
+  loadedCount: number;
+  /** Text-log entries in the session. */
+  textLogCount: number;
+  /** Present when a source query or time range scoped the session's open log entries. */
+  textLogsScoped?: true;
+  /** The active time range excluded at least one otherwise eligible log entry. */
+  textLogsTimeClipped?: true;
+}
+
+export interface ScopeDisclosure {
+  /** Always present when the view is narrowed. */
+  strengthNote: string;
+  /** Additional text-log scope information when the main note is about Windows events. */
+  textLogNote: string | null;
+}
+
+/**
+ * Said when the scope the model was built from is not known. Not knowing it is not the same as
+ * nothing being narrowed, so the disclosure is shown, not left out.
+ */
+export const SCOPE_NOT_KNOWN_NOTICE =
+  "The events this model was built from are not known here, so events outside them may make an Exact link ambiguous.";
+
+/**
+ * Report the scope of the snapshot that supplied the links. A time range can exclude
+ * every text line while leaving all Windows events visible.
+ */
+export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclosure | null {
+  const clipped = input?.textLogsTimeClipped ? "Text log entries were limited to the active time range." : null;
+  if (input === null || input.visibleCount === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: clipped };
+  if (input.visibleCount >= input.loadedCount) {
+    return clipped === null ? null : { strengthNote: clipped, textLogNote: null };
+  }
+  return {
+    strengthNote: `Links and strengths are computed over the ${events(input.visibleCount)} visible. Events outside the view can make an Exact link ambiguous.`,
+    textLogNote: clipped ?? (input.textLogCount > 0 && !input.textLogsScoped ? "Text logs are not scoped." : null),
+  };
+}
+
+export interface EdgeInputState {
+  edgeInputComplete: boolean;
+  unloadedEdgeCount: number;
+}
+
+/**
+ * The paged-and-bounded notice (spec 8.11). Null only when every edge is loaded. With a known
+ * shortfall it says how many edges were left out; with an unknown total it says the total is not
+ * known, and never "0 omitted".
+ */
+export function edgeInputNotice(state: EdgeInputState): string | null {
+  if (state.edgeInputComplete) return null;
+  return state.unloadedEdgeCount > 0
+    ? `Correlation details are paged and bounded: ${count(state.unloadedEdgeCount)} correlation ${state.unloadedEdgeCount === 1 ? "edge was" : "edges were"} not loaded, so chains may be incomplete.`
+    : "Correlation details are paged and bounded: the number of correlation edges in this session is not known, so chains may be incomplete.";
+}
+
+/**
+ * The notice for the engine's correlation coverage gaps (`gapsClearCompleteness`), or null when
+ * nothing about them stops the view from being whole. A missing link is a coverage state, not
+ * proof of no link, so the notice says only that some entries may not have been correlated.
+ */
+export function coverageGapNotice(gaps: CorrelationGaps): string | null {
+  if (!gapsClearCompleteness(gaps)) return null;
+  const tail = "so some entries may not have been correlated and chains may be incomplete.";
+  if (gaps.global && gaps.previewCut) {
+    return `The engine limited correlation and may report more coverage gaps than are listed, ${tail}`;
+  }
+  if (gaps.global) return `The engine limited correlation, ${tail}`;
+  if (gaps.sourceLoadFailed) return `Could not load all coverage gap sources after repeated attempts, ${tail}`;
+  return `More coverage gaps may exist than are listed, ${tail}`;
+}
+
+export interface ScanNoticeInput {
+  state: "idle" | "running" | "complete" | "incomplete";
+  stoppedBy: "budget" | "error" | null;
+  error: string | null;
+}
+
+/**
+ * Why some entries have no loaded position when reading the timeline stopped early, or null when it
+ * did not. It says what stopped the read and never claims the entries have no timestamp.
+ */
+export function scanNotice(scan: ScanNoticeInput): string | null {
+  if (scan.state !== "incomplete") return null;
+  const tail = "so some entries have no loaded timeline position.";
+  if (scan.stoppedBy === "budget") return `Reading the timeline stopped at its memory limit, ${tail}`;
+  if (scan.stoppedBy === "error") {
+    return `Reading the timeline stopped on an error${scan.error === null ? "" : ` (${scan.error})`}, ${tail}`;
+  }
+  return `Reading the timeline did not finish, ${tail}`;
+}
+
+/** The failure of an edge page, or null. Its consequence (fewer edges) is `edgeInputNotice`'s. */
+export function edgeErrorNotice(error: string | null): string | null {
+  return error === null ? null : `Loading correlation edges stopped on an error (${error}).`;
+}
+
+/** The 100-row cap line (spec 8.11), or null when no row was dropped by the cap. */
+export function renderCapNotice(input: {
+  shown: number;
+  totalCount: number;
+  omittedCount: number;
+}): string | null {
+  return input.omittedCount > 0
+    ? `Showing the first ${count(input.shown)} of ${count(input.totalCount)}; ${count(input.omittedCount)} omitted.`
+    : null;
+}
+
+/**
+ * Why a chain has members that are not on the plot, or null when all are. "No timestamp" is said
+ * only when it is PROVEN for every one of them (`isProvenUnplaced`). Otherwise the sentence says
+ * only that no position was loaded, and that they are not drawn.
+ */
+export function unresolvedNotice(
+  chain: Pick<CorrelationChain, "unresolvedMemberIds" | "memberCount">,
+  evidence: UnplacedEvidence,
+): string | null {
+  const missing = chain.unresolvedMemberIds.length;
+  if (missing === 0) return null;
+  const proven = chain.unresolvedMemberIds.every((id) => isProvenUnplaced(id, evidence));
+  const subject = `${count(missing)} of ${count(chain.memberCount)} entries`;
+  if (missing === 1) {
+    return proven
+      ? `${subject} carries no timestamp, so it is not placed on the plot.`
+      : `${subject} has no loaded timeline position, so it is not drawn on the plot.`;
+  }
+  return proven
+    ? `${subject} carry no timestamp, so they are not placed on the plot.`
+    : `${subject} have no loaded timeline position, so they are not drawn on the plot.`;
+}
+
+/** The line after the plot when a cap left entries or connectors undrawn. Null when none was. */
+export function plotOmissionNotice(input: {
+  omittedMarkers: number;
+  omittedConnectors: number;
+}): string | null {
+  const parts: string[] = [];
+  if (input.omittedMarkers > 0) {
+    parts.push(
+      `${count(input.omittedMarkers)} ${input.omittedMarkers === 1 ? "entry is" : "entries are"} listed in Sequence but not drawn`,
+    );
+  }
+  if (input.omittedConnectors > 0) {
+    parts.push(
+      `${count(input.omittedConnectors)} ${input.omittedConnectors === 1 ? "connector is" : "connectors are"} not drawn`,
+    );
+  }
+  return parts.length === 0 ? null : `${parts.join("; ")}.`;
+}
+
+// ---- why ----------------------------------------------------------------------------------------
+
+/** An ambiguous or coverage blocked row is not a link, so it is never headed as one. */
+export function whyHeading(strength: CorrelationChainStrength): string {
+  return strength === "exact" || strength === "candidate"
+    ? "Why these are linked"
+    : "Why this is not a link";
+}
+
+const GAP_REASONS_SHOWN = 3;
+
+/** One plain sentence generated from the row's keys, strength and gaps. */
+export function whyStatement(
+  chain: Pick<CorrelationChain, "strength" | "keys" | "memberCount" | "coverageGaps">,
+): string {
+  const entries = entriesText(chain.memberCount);
+  const only = chain.keys.length === 1 ? chain.keys[0] : undefined;
+  switch (chain.strength) {
+    case "exact":
+      return only !== undefined
+        ? `One ${keyKindLabel(only.kind)} value matches across ${entries} on one machine.`
+        : `${count(chain.keys.length)} identifier values link these ${entries}; each connector is backed by the rows below.`;
+    case "candidate":
+      return chain.memberCount === 2
+        ? "A secondary identifier matches across 2 entries. This is a candidate link, not a confirmed one."
+        : `At least one pair in this chain of ${entries} has a candidate link. The chain remains unconfirmed.`;
+    case "ambiguous":
+      return only !== undefined
+        ? `The ambiguous group of ${entries} includes ${keyKindLabel(only.kind)} ${only.value}. No single link between two of them is established.`
+        : `Different identifiers group these ${entries}. No single link between two of them is established.`;
+    case "coverageBlocked": {
+      const reasons = chain.coverageGaps.map((gap) => gap.reason);
+      const shown = reasons.slice(0, GAP_REASONS_SHOWN).join("; ");
+      const rest = reasons.length - GAP_REASONS_SHOWN;
+      return `A coverage gap stops a link between these ${entries}${shown === "" ? "." : `: ${shown}${rest > 0 ? `; and ${count(rest)} more` : ""}.`}`;
+    }
+  }
+}
+
+// ---- copy as text -------------------------------------------------------------------------------
+
+export interface ChainCopyInput {
+  chain: CorrelationChain;
+  itemsById: ReadonlyMap<string, TimelineItem>;
+  timeZoneMode: EvtxTimeZoneMode;
+  scope: ScopeDisclosure | null;
+  edgeInput: EdgeInputState;
+  gaps: CorrelationGaps;
+  scan: ScanNoticeInput;
+  unplaced: UnplacedEvidence;
+}
+
+const UNPLACED_IDS_LISTED = 20;
+
+function indented(message: string): string {
+  return message.replace(/\r?\n/g, "\n      ");
+}
+
+/**
+ * The selected row as plain text: its title and strength, keys, span, what was left out, the
+ * sequence with offsets from the first entry, and the evidence rows. The same data and the same
+ * notices as the screen, so a pasted copy cannot read as more certain than the view.
+ */
+export function chainCopyText(input: ChainCopyInput): string {
+  const { chain, itemsById, timeZoneMode } = input;
+  const lines: string[] = [];
+  lines.push(`${STRENGTH_LABELS[chain.strength]}: ${chainTitle(chain)}`);
+  if (chain.keys.length > 0) {
+    lines.push(`Key: ${chain.keys.map((key) => `${key.kind} ${key.value}`).join("; ")}`);
+  }
+  const startZone = timeZoneLabel(timeZoneMode, chain.startMs ?? Date.now());
+  const endZone = timeZoneLabel(timeZoneMode, chain.endMs ?? chain.startMs ?? Date.now());
+  const changesZone = startZone !== endZone;
+  const instant = (ms: number) => formatEventTime(ms, timeZoneMode) +
+    (changesZone ? ` (${timeZoneLabel(timeZoneMode, ms)})` : "");
+  lines.push(`Time zone: ${changesZone ? `${startZone} to ${endZone}` : startZone}`);
+  lines.push(
+    chain.startMs === null || chain.endMs === null
+      ? "Span: not known, no entry of this chain has a loaded timeline position"
+      : `Span: ${instant(chain.startMs)} to ${instant(chain.endMs)}`,
+  );
+  const sequence = chainSequence(chain, itemsById);
+  const parts = partitionUnplaced(sequence.itemlessIds, input.unplaced);
+  lines.push(
+    `Entries: ${count(chain.memberCount)} (${[
+      `${count(sequence.entries.length)} placed`,
+      ...(parts.proven.length > 0 ? [`${count(parts.proven.length)} not placed`] : []),
+      ...(parts.unknown.length > 0
+        ? [`${count(parts.unknown.length)} with no loaded position`]
+        : []),
+    ].join(", ")})`,
+  );
+  for (const note of [
+    input.scope?.strengthNote ?? null,
+    input.scope?.textLogNote ?? null,
+    edgeInputNotice(input.edgeInput),
+    coverageGapNotice(input.gaps),
+    // The warning belongs in the copy. Native error details can include local paths.
+    scanNotice({ ...input.scan, error: null }),
+    unresolvedNotice(chain, input.unplaced),
+  ]) {
+    if (note !== null) lines.push(note);
+  }
+
+  lines.push("", "Sequence (ordered by recorded time; order is not evidence of cause)");
+  if (sequence.entries.length === 0) lines.push("  No entry has a loaded timeline position.");
+  for (const entry of sequence.entries) {
+    const when =
+      entry.index === 0
+        ? instant(entry.timestampMs)
+        : `+${formatDelta(entry.offsetMs)}`;
+    lines.push(
+      `  ${entry.index + 1}. ${when}  ${entry.level}  ${entry.entry}  [${entry.laneLabel}]  ${indented(entry.message)}`,
+    );
+    if (entry.sameTimeAsPrevious) {
+      lines.push("      same timestamp as the entry above; their order is not established");
+    }
+  }
+  for (const [heading, ids] of [
+    ["Entries without a timeline position:", parts.proven],
+    ["Entries with no loaded timeline position:", parts.unknown],
+  ] as const) {
+    if (ids.length === 0) continue;
+    lines.push(`  ${heading}`);
+    for (const id of ids.slice(0, UNPLACED_IDS_LISTED)) lines.push(`    ${id}`);
+    if (ids.length > UNPLACED_IDS_LISTED) {
+      lines.push(`    and ${count(ids.length - UNPLACED_IDS_LISTED)} more`);
+    }
+  }
+
+  lines.push("", whyHeading(chain.strength), whyStatement(chain));
+  const rows = whyRows(chain, itemsById, input.unplaced);
+  if (rows.length === 0) lines.push("  No evidence row was loaded for this row.");
+  for (const row of rows) lines.push(`  ${row.entry}: ${row.field} = ${row.value}`);
+  return lines.join("\n");
+}

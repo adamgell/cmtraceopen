@@ -8,6 +8,7 @@
 
 import type { LogEntry, LogSource, PlatformKind } from "../../types/log";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
+import type { EvtxTimeRange } from "./evtx-filter";
 
 /**
  * A path as the platform compares it: Windows takes either separator and ignores case, every other
@@ -53,6 +54,22 @@ export function scopeLogEntries(
       );
 }
 
+export function clipLogEntriesToTimeRange(entries: LogEntry[], range: EvtxTimeRange | null): {
+  entries: LogEntry[];
+  untimedCount: number;
+} {
+  if (range === null) return { entries, untimedCount: 0 };
+  let untimedCount = 0;
+  const inRange = entries.filter(({ timestamp }) => {
+    if (timestamp === null || !Number.isFinite(timestamp)) {
+      untimedCount += 1;
+      return false;
+    }
+    return timestamp >= range.startMs && timestamp < range.endMs;
+  });
+  return { entries: inRange.length === entries.length ? entries : inRange, untimedCount };
+}
+
 export type TimelineSeverity =
   "verbose" | "info" | "warning" | "error" | "critical";
 
@@ -76,6 +93,7 @@ export type TimelineOrigin =
       bundle: string | null;
       channel: string;
       provider: string;
+      providerMissing?: boolean;
       processId: number | null;
       activityId?: string | null;
       relatedActivityId?: string | null;
@@ -271,6 +289,10 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
   if (kind !== "event")
     throw new Error(`Invalid unified timeline: ${path}.kind`);
 
+  const providerMissing = origin.providerMissing;
+  if (providerMissing !== undefined && typeof providerMissing !== "boolean") {
+    throw new Error(`Invalid unified timeline: ${path}.providerMissing`);
+  }
   const eventIdMissing = origin.eventIdMissing;
   if (eventIdMissing !== undefined && typeof eventIdMissing !== "boolean") {
     throw new Error(`Invalid unified timeline: ${path}.eventIdMissing`);
@@ -310,6 +332,7 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
     bundle: timelineNullableString(origin.bundle, `${path}.bundle`),
     channel: timelineString(origin.channel, `${path}.channel`),
     provider: timelineString(origin.provider, `${path}.provider`),
+    ...(providerMissing ? { providerMissing } : {}),
     processId:
       origin.processId == null
         ? null
