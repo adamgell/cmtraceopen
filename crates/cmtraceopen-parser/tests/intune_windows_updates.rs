@@ -3073,6 +3073,58 @@ fn a_later_capped_install_failure_blocks_only_the_matching_success() {
 }
 
 #[test]
+fn an_articleless_start_cannot_hide_a_capped_failure_for_an_explicit_article() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+    use UpdateTransactionState::{InProgress, InsufficientEvidence};
+
+    let mut bundle = install_with_later_capped_failure();
+    let install_id = bundle.events[0].context.evidence_ref.evidence_id.clone();
+    let mut partial = bundle.events[0].clone();
+    partial.event_id = 43;
+    partial.context.evidence_ref.evidence_id = "wu-43-no-kb".into();
+    let time = partial.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T01:14:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    partial.message = None;
+    partial
+        .named_data
+        .retain(|v| v.name == NAMED_UPDATE_GUID || v.name == NAMED_UPDATE_REVISION);
+    let mut other = partial.clone();
+    other.context.evidence_ref.evidence_id = "wu-43-other".into();
+    other.named_data.push(IntuneNamedValue {
+        name: NAMED_KB_ARTICLE_IDS.into(),
+        value: "KB5000002".into(),
+    });
+    bundle.events.extend([other, partial]);
+
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        let transactions = &snapshot.update_chain.transactions;
+        assert_eq!(transactions.len(), 3);
+        for (article, expected, id) in [
+            (Some("KB5000001"), InsufficientEvidence, install_id.as_str()),
+            (Some("KB5000002"), InProgress, "wu-43-other"),
+            (None, InProgress, "wu-43-no-kb"),
+        ] {
+            let tx = transactions
+                .iter()
+                .find(|tx| tx.key.kb_article.as_deref() == article)
+                .expect("each article and the partial reading stay distinct");
+            assert_eq!(tx.state, expected, "article {article:?}");
+            assert_eq!(tx.evidence.len(), 1);
+            assert_eq!(tx.evidence[0].evidence_id, id);
+        }
+        assert!(!snapshot.findings.iter().any(|finding| {
+            finding.finding_id.contains("/installed/")
+                || finding.finding_id.contains("/install-failed/")
+        }));
+        bundle.events.reverse();
+    }
+}
+
+#[test]
 fn a_revisionless_install_cannot_hide_a_capped_failure_for_an_explicit_revision() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,

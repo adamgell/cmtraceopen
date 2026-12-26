@@ -759,10 +759,7 @@ fn build_update_chain(
         // A revisionless reading cannot obscure an explicit revision match.
         let exact = failure.revision.as_ref().and_then(|revision| {
             if let Some(full) = clients.get(&failure).filter(|key| key.kb_article.is_some()) {
-                // The only other compatible key at this revision lacks a KB.
-                let mut partial = full.clone();
-                partial.kb_article = None;
-                return (!clients.contains(&partial)).then(|| full.clone());
+                return Some(full.clone());
             }
             let mut candidates = clients.iter().filter(|key| {
                 key.update_id.is_some()
