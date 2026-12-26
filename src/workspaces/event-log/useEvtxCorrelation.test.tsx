@@ -1297,6 +1297,45 @@ describe("a session that changes", () => {
     expect(result.current.edges.totalEdges).toBe(2);
   });
 
+  it("does not relabel stale unplaced origins when a replacement interrupts an origin retry", async () => {
+    const one = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1, unplacedCount: 1 });
+    const two = new FakeSession({ itemCount: 2_500, pairs: [[7, 1_300]], revision: 2, unplacedCount: 1 });
+    one.failOriginReplies.remaining = 3;
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: one.props({ needItems: true }),
+    });
+    await waitFor(() => expect(result.current.scan.state).toBe("incomplete"));
+    expect(result.current.unplaced.unplacedIds).toEqual(new Set(["item-10000"]));
+    const attempts = one.originCalls.length;
+    const late = gate();
+    one.originGate = late;
+    act(() => result.current.retry());
+    await waitFor(() => expect(one.originCalls).toHaveLength(attempts + 1));
+
+    const freshOrigin = itemAt(20_000).origin;
+    const replacement = two.props({
+      needItems: true,
+      initialPage: {
+        ...two.page(),
+        unplacedPreview: [{ origin: freshOrigin, reason: "missingTimestamp", message: itemAt(20_000).message }],
+      },
+    });
+    rerender({ ...replacement, initialPage: one.page() });
+    await act(async () => { late.open(); await late.promise; });
+    expect(result.current.builtFor).not.toBe(`${two.id}:2`);
+    expect(two.originCalls).toHaveLength(0);
+
+    rerender(replacement);
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.builtFor).toBe(`${two.id}:2`);
+    expect(result.current.itemsById.has("item-1300")).toBe(true);
+    expect(result.current.itemsById.has("item-1200")).toBe(false);
+    expect(result.current.unplaced.unplacedIds).toEqual(new Set(["item-20000"]));
+    const origins = requireFixture(result.current.origins);
+    expect(origins.get("item-20000")).toEqual(freshOrigin);
+    expect(origins.has("item-10000")).toBe(false);
+  });
+
   it("starts a new scan for a new revision of the same session", async () => {
     const one = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1 });
     const two = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 2 });
@@ -1504,14 +1543,35 @@ describe("the unplaced list (Phase 10b)", () => {
     const initialPage = session.page();
     if (mismatch === "session") initialPage.sessionId = "00000000-0000-4000-8000-0000000008a2";
     else initialPage.revision = 1;
-    const props = session.props({ initialPage, needItems: true });
-    const { result } = renderHook(() => useEvtxCorrelation(props));
+    initialPage.unplacedPreview = initialPage.unplacedPreview.map((entry, index) => ({
+      ...entry,
+      origin: itemAt(20_000 + index).origin,
+    }));
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: session.props({ initialPage, needItems: true }),
+    });
+    expect(result.current).toEqual({ ...UNAVAILABLE_CORRELATION, retry: expect.any(Function) });
+    expect(session.edgeCalls).toHaveLength(0);
+    expect(session.originCalls).toHaveLength(0);
+
+    const valid = session.page();
+    rerender(session.props({ initialPage: valid, needItems: true }));
     await waitFor(() => expect(result.current.stage).toBe("ready"));
-    expect(result.current.unplacedList).toEqual({ items: [], total: null });
-    expect(result.current.counts?.unplacedList).toEqual({ items: [], total: null });
-    expect(result.current.unplaced.unplacedIds.size).toBe(0);
-    expect(result.current.unplaced.unplacedListComplete).toBe(false);
-    expect(result.current.origins).toBeNull();
+    const key = `${session.id}:${session.revision}`;
+    const list = { items: valid.unplacedPreview, total: 2 };
+    expect(result.current.builtFor).toBe(key);
+    expect(result.current.counts?.builtFor).toBe(key);
+    expect(result.current.unplacedList).toEqual(list);
+    expect(result.current.counts?.unplacedList).toEqual(list);
+    expect(result.current.unplaced.unplacedListComplete).toBe(true);
+    expect(result.current.unplaced.unplacedIds).toEqual(new Set(["item-10000", "item-10001"]));
+    const origins = requireFixture(result.current.origins);
+    for (const { origin } of valid.unplacedPreview) {
+      expect(origins.get(timelineOriginId(origin))).toEqual(origin);
+    }
+    for (const { origin } of initialPage.unplacedPreview) {
+      expect(origins.has(timelineOriginId(origin))).toBe(false);
+    }
   });
 
   it("carries the first reply's preview and its own count, on the model and on the counts", async () => {

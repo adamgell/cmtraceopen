@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { tokens, useMergedRefs } from "@fluentui/react-components";
 import {
@@ -23,7 +23,7 @@ import {
   type EvtxRow,
 } from "./evtx-filter";
 import type { EvtxRecord } from "./types";
-import { visibleColumns } from "./evtx-columns";
+import { EVTX_COLUMNS, visibleColumns } from "./evtx-columns";
 import { channelColorIndices, textLogChannelNames } from "./evtx-channel-order";
 import { evtxRowMinWidth, EvtxTimelineHeader, EvtxTimelineRow } from "./EvtxTimelineRow";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
@@ -143,6 +143,11 @@ export function EvtxTimeline({
   // renderer was rebuilding the spec array and re-synthesizing every map column spec for each of
   // potentially a hundred thousand rows.
   const columns = useMemo(() => visibleColumns(columnConfig), [columnConfig]);
+  const sortDescriptionId = useId();
+  const sortColumn = sortField === "time" ? "timestamp" : sortField;
+  const hiddenSort = columns.some((column) => column.id === sortColumn)
+    ? undefined
+    : EVTX_COLUMNS.find((column) => column.id === sortColumn);
 
   const rows: EvtxRow[] = useMemo(
     () => buildGroupedRows(sortedRecords, groupBy, collapsedGroups, timeZoneMode),
@@ -547,6 +552,7 @@ export function EvtxTimeline({
         tabIndex={-1}
         onKeyDown={handleKeyDown}
         aria-label={`Event log timeline - ${sortedRecords.length} records`}
+        aria-describedby={hiddenSort ? sortDescriptionId : undefined}
         aria-rowcount={rows.length + 1}
         aria-colcount={columns.length}
         style={{
@@ -567,6 +573,11 @@ export function EvtxTimeline({
         />
         {scroller}
       </div>
+      {hiddenSort && (
+        <span id={sortDescriptionId} hidden>
+          {`Sorted by ${hiddenSort.label}, ${sortDirection === "asc" ? "ascending" : "descending"}.`}
+        </span>
+      )}
       {!hasMatches && (
         <div
           style={{

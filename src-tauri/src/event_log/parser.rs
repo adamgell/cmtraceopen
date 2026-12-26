@@ -1412,28 +1412,24 @@ fn coverage_gap_from_evtx_error(source: &str, error: &evtx::err::EvtxError) -> E
             gap.chunk_id = Some(*chunk_id);
             gap
         }
-        evtx::err::EvtxError::FailedToParseRecord { record_id, .. } => {
-            let mut gap =
-                EvtxCoverageGap::new(source, EvtxCoverageGapKind::Record, error.to_string());
-            gap.set_event_record_id(*record_id);
-            gap
-        }
+        evtx::err::EvtxError::FailedToParseRecord {
+            record_id,
+            source: cause,
+        } => EvtxCoverageGap::new(
+            source,
+            EvtxCoverageGapKind::Record,
+            format!("file header {record_id}: record could not be parsed: {cause}"),
+        ),
         _ => EvtxCoverageGap::new(source, EvtxCoverageGapKind::File, error.to_string()),
     }
 }
 
-fn coverage_gap_for_record_xml(
-    source: &str,
-    event_record_id: u64,
-    reason: &str,
-) -> EvtxCoverageGap {
-    let mut gap = EvtxCoverageGap::new(
+fn coverage_gap_for_record_xml(source: &str, header_id: u64, reason: &str) -> EvtxCoverageGap {
+    EvtxCoverageGap::new(
         source,
         EvtxCoverageGapKind::Xml,
-        format!("event XML could not be parsed: {reason}"),
-    );
-    gap.set_event_record_id(event_record_id);
-    gap
+        format!("file header {header_id}: event XML could not be parsed: {reason}"),
+    )
 }
 
 fn empty_coverage_gap(source: &str) -> EvtxCoverageGap {
@@ -3228,13 +3224,30 @@ pub(super) mod tests {
         assert_eq!(record_gap.kind, EvtxCoverageGapKind::Record);
 
         assert_eq!(record_gap.chunk_id, None);
-        assert_eq!(record_gap.event_record_id, Some(42));
-        assert_eq!(record_gap.event_record_id_text.as_deref(), Some("42"));
+        assert_eq!(record_gap.event_record_id, None);
+        assert_eq!(record_gap.event_record_id_text, None);
+        let evtx::err::EvtxError::FailedToParseRecord { source: cause, .. } = &record else {
+            unreachable!()
+        };
+        assert_eq!(
+            record_gap.reason,
+            format!("file header 42: record could not be parsed: {cause}")
+        );
     }
 
     #[test]
     fn coverage_gap_serialization_preserves_the_exact_u64_record_id() {
-        let gap = coverage_gap_for_record_xml("dirty.evtx", u64::MAX, "damaged XML");
+        let xml = coverage_gap_for_record_xml("dirty.evtx", u64::MAX, "damaged XML");
+        let wire = serde_json::to_value(xml).unwrap();
+        assert!(wire["eventRecordId"].is_null());
+        assert!(wire["eventRecordIdText"].is_null());
+        assert_eq!(
+            wire["reason"],
+            "file header 18446744073709551615: event XML could not be parsed: damaged XML"
+        );
+
+        let mut gap = EvtxCoverageGap::new("dirty.evtx", EvtxCoverageGapKind::Provider, "missing");
+        gap.set_event_record_id(u64::MAX);
         let serialized = serde_json::to_value(gap).expect("coverage gap serializes");
 
         assert_eq!(
@@ -3689,8 +3702,12 @@ pub(super) mod tests {
 
         assert_eq!(gap.kind, EvtxCoverageGapKind::Xml);
         assert_eq!(gap.source, "dirty.evtx");
-        assert_eq!(gap.event_record_id, Some(17));
-        assert!(gap.reason.contains("XML"));
+        assert_eq!(gap.event_record_id, None);
+        assert_eq!(gap.event_record_id_text, None);
+        assert_eq!(
+            gap.reason,
+            format!("file header 17: event XML could not be parsed: {error}")
+        );
     }
 
     #[test]

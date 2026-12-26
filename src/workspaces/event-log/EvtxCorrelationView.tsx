@@ -469,8 +469,20 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const openedCount = useEvtxCorrelationStore((s) => s.openedCount);
   const listRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
-  const initialRetryRef = useRef<HTMLButtonElement>(null);
+  const retryRef = useRef<HTMLButtonElement>(null);
   const emptyResultRef = useRef<HTMLDivElement>(null);
+  const detachedTarget = useRef<HTMLElement | null>(null);
+  // React clears each ref before the focused element leaves the document.
+  const { bindList, bindRetry, bindEmpty } = useMemo(() => {
+    const bind = <T extends HTMLElement,>(ref: { current: T | null }) => (node: T | null) => {
+      const previous = ref.current;
+      if (!node && previous && previous.ownerDocument.activeElement === previous && previous.ownerDocument.hasFocus()) {
+        detachedTarget.current = previous;
+      }
+      ref.current = node;
+    };
+    return { bindList: bind(listRef), bindRetry: bind(retryRef), bindEmpty: bind(emptyResultRef) };
+  }, []);
   const retryOwner = useRef<typeof data | null>(null);
   const palette = useMemo<Palette>(
     () => ({
@@ -486,16 +498,30 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // One snapshot: all of these were stored together with the model.
   const { model, itemsById, origins, gaps, scan, unplaced, edges, hasItems } = data;
   useLayoutEffect(() => {
-    if (retryOwner.current === null || retryOwner.current === data) return;
-    if (document.activeElement !== viewRef.current || data.stage === "unavailable") {
+    const previous = detachedTarget.current;
+    detachedTarget.current = null;
+    const view = viewRef.current;
+    if (!view || data.stage === "unavailable") {
       retryOwner.current = null;
       return;
     }
-    if (model === null && data.error === null) return;
-
-    retryOwner.current = null;
-    const target = model === null ? initialRetryRef.current : listRef.current ?? emptyResultRef.current;
-    target?.focus({ preventScroll: true });
+    const doc = view.ownerDocument;
+    const detached = previous && !previous.isConnected && doc.activeElement === doc.body;
+    if (!detached) {
+      if (retryOwner.current === null || retryOwner.current === data) return;
+      if (doc.activeElement !== view || !doc.hasFocus()) {
+        retryOwner.current = null;
+        return;
+      }
+    }
+    const target = model === null ? retryRef.current : listRef.current ?? emptyResultRef.current;
+    if (target) {
+      retryOwner.current = null;
+      target.focus({ preventScroll: true });
+    } else if (detached && data.stage === "pending") {
+      view.focus({ preventScroll: true });
+      retryOwner.current = doc.activeElement === view ? data : null;
+    }
   }, [data, model]);
   // The rows the list shows: the model's capped rows, and the selected row after them when the cap
   // dropped it (the dock and the rail open a row by id, and it can be one of thousands).
@@ -962,7 +988,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           >
             <div id={initialStatusId} style={{ marginBottom: "8px" }}>{correlationFailureText(data.error, "built")}</div>
             <Button
-              ref={initialRetryRef}
+              ref={bindRetry}
               size="small"
               appearance="secondary"
               onClick={(event) => retryFrom(event.currentTarget)}
@@ -1043,14 +1069,14 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         >
           {chainLabel} · strongest first{groupLabels && `. ${groupLabels}`}
         </div>
-        {model.chains.length === 0 && (
-          <div ref={emptyResultRef} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
+        {model.chains.length === 0 ? (
+          <div ref={bindEmpty} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
             {noChainsFoundText(speaksForAbsence)}
           </div>
-        )}
+        ) : null}
         {(model.chains.length > 0 || unplacedPresent) && (
           <div
-            ref={listRef}
+            ref={bindList}
             role="listbox"
             aria-busy={data.updating || reading || undefined}
             tabIndex={0}
@@ -1116,7 +1142,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           ))
         ) && (
           <div>
-            <Button size="small" appearance="secondary" onClick={(event) => retryFrom(event.currentTarget)}>
+            <Button ref={bindRetry} size="small" appearance="secondary" onClick={(event) => retryFrom(event.currentTarget)}>
               Retry
             </Button>
           </div>
