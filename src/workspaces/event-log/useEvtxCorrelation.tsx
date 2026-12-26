@@ -391,7 +391,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       generationRef.current += 1;
     };
 
-    if (status === null || initialPage === null) {
+    if (
+      status === null ||
+      initialPage === null ||
+      initialPage.offset !== 0 ||
+      initialPage.sessionId !== status.sessionId ||
+      initialPage.revision !== status.revision
+    ) {
       // A gap while the session is rebuilt keeps the last models; the end of data clears them.
       cacheRef.current = null;
       setRun((previous) =>
