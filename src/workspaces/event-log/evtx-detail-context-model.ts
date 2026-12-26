@@ -461,6 +461,8 @@ export function buildDetailContext(input: DetailContextInput): DetailContextMode
     input.session !== "none" &&
     candidate !== null &&
     (candidate.halfWidthMs === DETAIL_CONTEXT_HALF_WIDTH_MS ||
+      (Number.isSafeInteger(candidate.halfWidthMs) && candidate.halfWidthMs >= 0 &&
+        candidate.halfWidthMs < DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS[0]) ||
       DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS.some((width) => width === candidate.halfWidthMs))
       ? candidate
       : null;

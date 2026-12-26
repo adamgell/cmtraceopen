@@ -300,6 +300,21 @@ async function readCorrelationWindow(
       return result("budget", null);
     }
     if (calls >= maxCalls) return result("callLimit", null);
+    // A dense early prefix can consume every remaining call before reaching the selection.
+    // Start a separate centered read, excluding the entire boundary tie, without merging prefixes.
+    const last = items[items.length - 1];
+    if (
+      input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0] &&
+      last && last.timestampMs < centerMs && remaining > (maxCalls - calls) * limit
+    ) {
+      const narrower = await readCorrelationWindow({
+        ...input,
+        halfWidthMs: centerMs - last.timestampMs - 1,
+        maxCalls: maxCalls - calls,
+        byteBudget: byteBudget - retainedBytes,
+      }, probes);
+      return { ...narrower, calls: calls + narrower.calls, retainedBytes: retainedBytes + narrower.retainedBytes };
+    }
     const at = offset;
     const clip = Math.min(limit, remaining);
     calls += 1;
