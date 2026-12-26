@@ -3926,6 +3926,9 @@ mod windows_lab_tests {
     use super::windows_backend::WindowsBackend;
     use super::*;
 
+    #[path = "tests/viewer.rs"]
+    mod viewer;
+
     /// Long enough that any machine in use has well over 60 System events inside it.
     const PROBE_QUERY: &str = "*[System[TimeCreated[timediff(@SystemTime) <= 604800000]]]";
     const NEEDED_EVENTS: usize = 60;

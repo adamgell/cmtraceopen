@@ -1,0 +1,108 @@
+name: Verify EVTX subsets in Event Viewer
+on:
+  push:
+    branches: [codex/852-viewer-ea0fa42e]
+permissions:
+  contents: read
+jobs:
+  viewer:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+      - name: Export and verify both subsets
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable hosted runner' }
+          $report = [ordered]@{ testRan=$false; exportPassed=$false; interactive=$false; automation=$false }
+          function Test-SavedLog([string]$name, [int]$expected, [string]$tag) {
+            $s = [ordered]@{ exists=$false; readerCount=$false; launched=$false; visible=$false; selected=$false; countVisible=$false; countMatches=$false; stable=$false; closed=$false }
+            $report[$tag] = $s
+            $path = Join-Path $env:CMTRACE_EVTX_VIEWER_DIR $name
+            $s.exists = [IO.File]::Exists($path)
+            if (!$s.exists) { return }
+            $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($path,[System.Diagnostics.Eventing.Reader.PathType]::FilePath)
+            try {
+              $n = 0
+              while ($null -ne ($record = $reader.ReadEvent())) { $record.Dispose(); $n++ }
+              $s.readerCount = $n -eq $expected
+              foreach ($status in $reader.LogStatus) { if ($status.StatusCode -ne 0) { $s.readerCount = $false } }
+            } finally { $reader.Dispose() }
+            if (!$report.interactive -or !$report.automation) { return }
+            # Require the selected saved log and the English event count in the same window.
+            $start = [Diagnostics.ProcessStartInfo]::new("$env:SystemRoot\System32\mmc.exe", ('eventvwr.msc /l:"{0}"' -f $path))
+            $start.UseShellExecute = $false
+            $p = [Diagnostics.Process]::Start($start)
+            try {
+              $s.launched = $true
+              $ae = [Windows.Automation.AutomationElement]
+              $ct = [Windows.Automation.ControlType]
+              $scope = [Windows.Automation.TreeScope]
+              $owner = [Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty,$p.Id)
+              $names = @($path,$name,[IO.Path]::GetFileNameWithoutExtension($name))
+              $timer = [Diagnostics.Stopwatch]::StartNew()
+              $stable = 0
+              while ($timer.Elapsed.TotalSeconds -lt 45) {
+                Start-Sleep -Milliseconds 500
+                if ($p.HasExited) { return }
+                $windows = @($ae::RootElement.FindAll($scope::Children,$owner) | Where-Object { !$_.Current.IsOffscreen })
+                if ($windows.Count -gt 1) { $stable = 0; continue }
+                if (!$windows.Count) { $stable = 0; continue }
+                $w = $windows[0]
+                if ($w.Current.Name -notmatch '^Event Viewer\b' -or !$w.Current.IsEnabled) { $stable = 0; continue }
+                $s.visible = $true
+                $selected = @()
+                $counts = @()
+                foreach ($e in $w.FindAll($scope::Descendants,$owner)) {
+                  $c = $e.Current
+                  if ($c.IsOffscreen) { continue }
+                  if ($c.ControlType -eq $ct::Window) { return }
+                  if ($c.ControlType -eq $ct::TreeItem -and $e.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) { $selected += $c.Name }
+                  if ($c.ControlType -in @($ct::Text, $ct::Pane, $ct::Custom) -and $c.Name -match '(?:^|\s)Number of events:\s*(\d+)\s*$') { $counts += $Matches[1] }
+                }
+                if ($selected.Count -gt 1 -or $counts.Count -gt 1) { return }
+                $s.selected = $selected.Count -eq 1 -and $selected[0] -in $names
+                $s.countVisible = $counts.Count -eq 1
+                $s.countMatches = $s.countVisible -and $counts[0] -eq "$expected"
+                if ($s.selected -and $s.countMatches) { $stable++ } else { $stable = 0 }
+                if ($stable -ge 3 -and !$p.HasExited -and $timer.Elapsed.TotalSeconds -lt 45) { $s.stable = $true; return }
+              }
+            } finally {
+              if (!$p.HasExited) { $p.Kill() }
+              $s.closed = $p.WaitForExit(5000)
+              $p.Dispose()
+            }
+          }
+          $ok = $false
+          try {
+            $env:CMTRACE_EVTX_VIEWER_DIR = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $env:CMTRACE_EVTX_VIEWER_DIR
+            $info = [Diagnostics.ProcessStartInfo]::new('cargo.exe','test --locked -p cmtrace-open --lib --all-features exports_subsets_for_event_viewer -- --ignored')
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            $cargo = [Diagnostics.Process]::Start($info)
+            try {
+              $cargo.BeginErrorReadLine()
+              $out = $cargo.StandardOutput.ReadToEnd()
+              $cargo.WaitForExit()
+              $report.testRan = $out -match '(?m)^running 1 test\r?$'
+              $report.exportPassed = $report.testRan -and $cargo.ExitCode -eq 0 -and $out -match '(?m)^test .*::exports_subsets_for_event_viewer \.\.\. ok\r?$' -and $out -match '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+            } finally { $cargo.Dispose() }
+            if (!$report.exportPassed) { throw 'Export failed' }
+            $report.interactive = [Environment]::UserInteractive
+            Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+            $report.automation = $true
+            Test-SavedLog 'System-subset.evtx' 3 'live'
+            Test-SavedLog 'probe-subset.evtx' 5 'file'
+            $ok = $report.live.stable -and $report.file.stable -and ($report.live.Values -notcontains $false) -and ($report.file.Values -notcontains $false)
+          } catch { $ok = $false }
+          $report | ConvertTo-Json -Compress -Depth 3
+          if (!$ok) { exit 1 }
