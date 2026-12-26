@@ -2586,6 +2586,24 @@ describe("a lost selection is an event, said once and by what exists (the sticky
     const notice = () => screen.queryByTestId("correlation-notices")?.textContent ?? "";
     const GONE_VISIBLE = "The chain that was selected is no longer present.";
 
+    it("leaves focus on the body after a deliberately blurred chain action is removed", () => {
+      const initial = mixedData();
+      const opened = requireFixture(initial.model?.chains.find((chain) => chain.strength === "candidate"));
+      useEvtxCorrelationStore.getState().openChain(opened.id);
+      const view = show(initial);
+      const copy = screen.getByRole("button", { name: "Copy as text" });
+      copy.focus();
+      expect(copy).toHaveFocus();
+      copy.blur();
+      expect(document.body).toHaveFocus();
+
+      view.update(pairData({ builtFor: "session:2", totalEdges: 2 }));
+
+      expect(copy).not.toBeInTheDocument();
+      expect(screen.getByRole("listbox")).toBeInTheDocument();
+      expect(document.body).toHaveFocus();
+    });
+
     it("keeps an opened chain through incomplete replacement edges", () => {
       vi.useFakeTimers();
       const edges = [synthetic("first", rid(1), rid(2)), synthetic("second", rid(3), rid(4))];

@@ -12,7 +12,21 @@
  * never 0; a chain built from fewer events than were loaded says so; an entry with no loaded
  * position is called "not placed" only when the session proves it.
  */
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  Component,
+  createRef,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { Button, makeStyles, tokens } from "@fluentui/react-components";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Copy16Regular, Filter16Regular } from "@fluentui/react-icons";
@@ -373,6 +387,50 @@ function linkPhrase(chain: CorrelationChain, id: string, summary: ReturnType<typ
       : "no connector drawn";
 }
 
+interface CorrelationRegionProps {
+  children: ReactNode;
+  style: CSSProperties;
+  listRef: RefObject<HTMLDivElement | null>;
+}
+
+class CorrelationRegion extends Component<CorrelationRegionProps, object, Element | null> {
+  private readonly regionRef = createRef<HTMLDivElement>();
+
+  getSnapshotBeforeUpdate(): Element | null {
+    // A focusout during removal can look like an intentional blur. Read focus before either DOM mutation.
+    const region = this.regionRef.current;
+    if (region === null) return null;
+    const active = region.ownerDocument.activeElement;
+    return region.contains(active) ? active : null;
+  }
+
+  componentDidUpdate(
+    _previousProps: CorrelationRegionProps,
+    _previousState: object,
+    previousFocus: Element | null = null,
+  ): void {
+    if (previousFocus === null || previousFocus.isConnected) return;
+    const { activeElement, body } = previousFocus.ownerDocument;
+    if (activeElement !== null && activeElement !== body) return;
+    (this.props.listRef.current ?? this.regionRef.current)?.focus({ preventScroll: true });
+  }
+
+  render() {
+    return (
+      <div
+        ref={this.regionRef}
+        role="region"
+        aria-label="Correlation"
+        tabIndex={-1}
+        data-testid="correlation-view"
+        style={this.props.style}
+      >
+        {this.props.children}
+      </div>
+    );
+  }
+}
+
 export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelationViewProps = {}) {
   const styles = useStyles();
   const data = useEvtxCorrelationData();
@@ -388,16 +446,6 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const showUnplaced = useEvtxCorrelationStore((s) => s.showUnplaced);
   const openedCount = useEvtxCorrelationStore((s) => s.openedCount);
   const listRef = useRef<HTMLDivElement>(null);
-  const viewRef = useRef<HTMLDivElement>(null);
-  const lastFocused = useRef<Element | null>(null);
-  useLayoutEffect(() => {
-    const removed = lastFocused.current;
-    if (removed === null || removed.isConnected) return;
-    lastFocused.current = null;
-    const { activeElement, body } = removed.ownerDocument;
-    if (activeElement !== null && activeElement !== body) return;
-    (listRef.current ?? viewRef.current)?.focus({ preventScroll: true });
-  });
   const palette = useMemo<Palette>(
     () => ({
       sizes,
@@ -807,7 +855,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   if (model === null) {
     return (
-      <div ref={viewRef} role="region" aria-label="Correlation" tabIndex={-1} data-testid="correlation-view" style={rootStyle}>
+      <CorrelationRegion listRef={listRef} style={rootStyle}>
         {announcer}
         {data.error !== null ? (
           <div
@@ -820,7 +868,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           plain(data.stage === "unavailable" ? NO_ANALYSIS_TEXT : READING_EDGES_TEXT)
         )}
         {feedback}
-      </div>
+      </CorrelationRegion>
     );
   }
 
@@ -857,18 +905,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   });
 
   return (
-    <div
-      ref={viewRef}
-      role="region"
-      aria-label="Correlation"
-      tabIndex={-1}
-      data-testid="correlation-view"
-      style={rootStyle}
-      onFocusCapture={(event) => { lastFocused.current = event.target; }}
-      onBlurCapture={(event) => {
-        if (event.relatedTarget !== null) lastFocused.current = null;
-      }}
-    >
+    <CorrelationRegion listRef={listRef} style={rootStyle}>
       {announcer}
       <div
         style={{
@@ -1192,6 +1229,6 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         )}
         {!showPane && chain === null && feedback}
       </div>
-    </div>
+    </CorrelationRegion>
   );
 }
