@@ -1,5 +1,6 @@
 import {
   lazy,
+  startTransition,
   useCallback,
   useMemo,
   useReducer,
@@ -816,6 +817,13 @@ export function EventLogWorkspace() {
   }, [activeView, channels, records, archiveMembers]);
   const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
   const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
+  const [showCharts, setShowCharts] = useState(false);
+  useEffect(() => {
+    // Commit the status before the cold import can suspend. Later visits can render immediately.
+    if (activeView === "charts" && readState === "events" && !showCharts) {
+      startTransition(() => setShowCharts(true));
+    }
+  }, [activeView, readState, showCharts]);
   const chartsViewChains = useMemo(() => {
     if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
         analysisStatus === null || initialTimelinePage === null ||
@@ -841,6 +849,8 @@ export function EventLogWorkspace() {
             ? "Event counts are unknown. The read was incomplete. View partial results in Table."
             : "Event counts are unknown. No Windows event data is available."}
     </div>
+  ) : !showCharts ? (
+    <RegionPlaceholder title="Loading view" loading />
   ) : (
     <EvtxChartsView
       key={loadGeneration}

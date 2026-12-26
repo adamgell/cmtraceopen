@@ -48,6 +48,7 @@ const RECORD: EvtxRecord = {
 /** Store gaps in the backend's shapes (absorb_scan for live channels; see the banner tests). */
 const SECURITY_DENIED: EvtxCoverageGap = {
   source: "Security",
+  unreadChannel: "Security",
   kind: "accessDenied",
   reason: "the Event Log service refused the channel query (Windows error 5: Access is denied)",
 };
@@ -266,7 +267,7 @@ const redactProfile = (text: string) => text.replace("\\Users\\alice\\", "\\User
 
 /** Five local channels refused: the note draws three and counts the other two. */
 const MANY_DENIED = ["Security", "Setup", "Sysmon", "LAPS", "AppLocker"].map(
-  (source): EvtxCoverageGap => ({ ...SECURITY_DENIED, source }),
+  (source): EvtxCoverageGap => ({ ...SECURITY_DENIED, source, unreadChannel: source }),
 );
 /** More gaps than the disclosure lists (DETAIL_RENDER_CAP is 100): it counts the last five. */
 const MANY_RECORDS = Array.from(

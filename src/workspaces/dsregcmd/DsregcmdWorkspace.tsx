@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -50,6 +49,7 @@ import {
 
 export function DsregcmdWorkspace() {
   const result = useDsregcmdStore((s) => s.result);
+  const resultRevision = useDsregcmdStore((s) => s.resultRevision);
   const rawInput = useDsregcmdStore((s) => s.rawInput);
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
   const analysisState = useDsregcmdStore((s) => s.analysisState);
@@ -70,6 +70,7 @@ export function DsregcmdWorkspace() {
   // Where the analysis view was scrolled, kept across the unmount that happens
   // while the event-log view shows so "Back to analysis" can return there.
   const analysisScrollTopRef = useRef(0);
+  const restoreFocusOnBackRef = useRef(false);
 
   const diagnostics = result?.diagnostics ?? [];
   const {
@@ -83,12 +84,12 @@ export function DsregcmdWorkspace() {
       result && displayPhase && displayConfidence
         ? getSummaryText(
             result,
-            sourceContext.displayLabel,
+            sourceContext.source?.kind ?? "Unknown",
             displayPhase,
             displayConfidence,
           )
         : "",
-    [displayConfidence, displayPhase, result, sourceContext.displayLabel],
+    [displayConfidence, displayPhase, result, sourceContext.source?.kind],
   );
   const timelineItems = useMemo(
     () => (result ? buildTimelineItems(result.facts, result) : []),
@@ -194,6 +195,17 @@ export function DsregcmdWorkspace() {
     if (container && analysisScrollTopRef.current > 0) {
       container.scrollTop = analysisScrollTopRef.current;
     }
+    if (restoreFocusOnBackRef.current) {
+      restoreFocusOnBackRef.current = false;
+      const eventLogsLink = document.querySelector<HTMLAnchorElement>(
+        `a[href="#${dsregcmdSectionDomId("event-logs")}"]`,
+      );
+      if (eventLogsLink) {
+        eventLogsLink.focus();
+      } else {
+        container?.focus({ preventScroll: true });
+      }
+    }
   }, [hasResult, showEventLogs]);
 
   // A nav click may arrive while the event-log view is showing, when the target
@@ -208,13 +220,22 @@ export function DsregcmdWorkspace() {
     clearPendingScroll();
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
-  const setExportSuccess = useCallback((message: string) => {
-    setExportStatus({ tone: "success", message });
-  }, []);
+  useLayoutEffect(() => {
+    setExportStatus(null);
+  }, [result, resultRevision]);
 
-  const setExportError = useCallback((message: string) => {
-    setExportStatus({ tone: "error", message });
-  }, []);
+  const isCurrentAnalysis = () => {
+    const current = useDsregcmdStore.getState();
+    return current.result === result && current.resultRevision === resultRevision;
+  };
+
+  const setExportSuccess = (message: string) => {
+    if (isCurrentAnalysis()) setExportStatus({ tone: "success", message });
+  };
+
+  const setExportError = (message: string) => {
+    if (isCurrentAnalysis()) setExportStatus({ tone: "error", message });
+  };
 
   const handleCopyJson = async () => {
     if (!result) {
@@ -263,7 +284,9 @@ export function DsregcmdWorkspace() {
       // workspace holds unprojected. The projection is asked for rather than
       // applied here: masking at this call site is the per-lane hygiene rule
       // issue #556 rejects.
-      await writeText(await redactDsregcmdStatusText(rawInput));
+      const redacted = await redactDsregcmdStatusText(rawInput);
+      if (!isCurrentAnalysis()) return;
+      await writeText(redacted);
       setExportSuccess("Copied dsregcmd status text to the clipboard.");
     } catch (error) {
       console.error("[dsregcmd] failed to copy raw status", { error });
@@ -292,12 +315,11 @@ export function DsregcmdWorkspace() {
             : [{ name: "Text", extensions: ["txt"] }],
       });
 
-      if (!destination) {
+      if (!destination || !isCurrentAnalysis()) {
         return;
       }
 
-      const contents =
-        kind === "json" ? JSON.stringify(result, null, 2) : summaryText;
+      const contents = kind === "json" ? JSON.stringify(result, null, 2) : summaryText;
       await writeTextOutputFile(destination, contents);
       setExportSuccess(
         `Saved ${kind === "json" ? "JSON export" : "summary export"} to ${destination}.`,
@@ -385,7 +407,10 @@ export function DsregcmdWorkspace() {
               appearance="subtle"
               size="small"
               icon={<ArrowLeft16Regular />}
-              onClick={() => setActiveTab("analysis")}
+              onClick={() => {
+                restoreFocusOnBackRef.current = true;
+                setActiveTab("analysis");
+              }}
             >
               Back to analysis
             </Button>
@@ -396,6 +421,9 @@ export function DsregcmdWorkspace() {
       <div
         key="analysis"
         ref={scrollContainerRef}
+        role="region"
+        aria-label="DSRegCmd analysis"
+        tabIndex={-1}
         style={{
           flex: 1,
           overflow: "auto",

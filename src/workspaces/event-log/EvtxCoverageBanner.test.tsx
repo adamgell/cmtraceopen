@@ -42,8 +42,14 @@ const LIVE_REFUSAL_1314 =
   "the Event Log service refused the channel query (Windows error 1314: A required privilege is not held by the client)";
 const REMOTE_MACHINE = "CONTOSO-PC01";
 
-function liveDenied(source: string, reason = LIVE_REFUSAL_5): EvtxCoverageGap {
-  return { source, kind: "accessDenied", reason };
+function liveDenied(source: string, reason = LIVE_REFUSAL_5, remoteMachine?: string): EvtxCoverageGap {
+  return {
+    source, kind: "accessDenied", reason,
+    ...(remoteMachine ? { remoteMachine } : {}),
+    ...(source === remoteMachine ? {} : {
+      unreadChannel: remoteMachine ? source.slice(remoteMachine.length + 1) : source,
+    }),
+  };
 }
 
 /** Files mode: `SourceCoverage::AccessDenied` from manifest expansion (parser.rs), mirrored twice. */
@@ -121,6 +127,10 @@ beforeEach(() => {
   invoke.mockReset();
   resetElevationCoordinatorForTests();
   useEvtxStore.setState({
+    records: [],
+    channels: [],
+    loadedChannels: new Set<string>(),
+    channelReadThrough: new Map(),
     coverageGaps: [],
     coverageDetails: [],
     tailCoverageGaps: [],
@@ -355,6 +365,67 @@ describe("a gap and the archive provenance appear in exactly one place", () => {
     });
   });
 
+  it.each([
+    [null, "Access is denied.", false],
+    [REMOTE_MACHINE, "access denied (A required privilege is not held by the client., error 1314)", false],
+    [null, "Access is denied.", true],
+    [REMOTE_MACHINE, "access denied (A required privilege is not held by the client., error 1314)", true],
+  ] as const)("keeps a partial EvtNext refusal distinct from an unread channel on %s (%s, shortfall=%s)", async (machine, detail, shortfall) => {
+    const channel = "Security";
+    const source = machine ? `${machine}/${channel}` : channel;
+    const gap: EvtxCoverageGap = {
+      source, kind: "accessDenied",
+      reason: `stopped after ${shortfall ? 2 : 1} events, the channel could not be read further (EvtNext: ${detail})`,
+      ...(machine ? { remoteMachine: machine } : {}),
+    };
+    const limits: EvtxCoverageGap[] = shortfall ? [{
+      source, kind: "limitReached", reason: "1 of 2 events did not reach the view",
+      ...(machine ? { remoteMachine: machine } : {}),
+    }] : [];
+    const unread = { ...liveDenied("System"), unreadChannel: "System" };
+    const coverageDetails = [gap, ...limits, ...(machine ? [] : [unread])];
+    useEvtxStore.setState({
+      archiveMembers: [],
+      remoteMachine: machine,
+      sourceMode: machine && shortfall ? null : "live",
+      channels: [{ name: channel, eventCount: shortfall ? 2 : 1, sourceType: machine ? { remote: { machine } } : "live" }],
+      loadedChannels: new Set(shortfall ? [] : [channel]),
+      channelReadThrough: shortfall ? new Map() : new Map([[channel, {
+        readThrough: 1, oldestPlacedMs: null, returnedCount: 1, serverFiltered: false,
+      }]]),
+      records: [{
+        id: 0, eventRecordId: 7, eventRecordIdText: "7", timestamp: "", timestampEpoch: null,
+        provider: "Example.Provider", channel, eventId: 7, level: "Information", computer: "HOST",
+        message: "event", eventData: [], rawXml: "<Event/>", sourceLabel: machine ? `Remote: ${machine}` : "Live",
+      }],
+      coverageDetails,
+      coverageGaps: coverageDetails.map(formatCoverageGap),
+    });
+    renderBoth(true);
+    await settle();
+    expect.soft(screen.queryByText(/Security channel.*not read/)).toBeNull();
+    expect.soft(screen.queryByRole("button", { name: "Elevate to read Security" })).toBeNull();
+    expect.soft(bannerLines()).toEqual([gap, ...limits].map(formatCoverageGap));
+    if (!machine) {
+      expect(screen.getByRole("button", { name: "Elevate to read System" })).toBeVisible();
+    }
+  });
+
+  it("does not elevate for a retained denial after a retry loses unread status", async () => {
+    const prior: EvtxCoverageGap = { source: "Security", kind: "accessDenied", reason: LIVE_REFUSAL_5 };
+    const latest: EvtxCoverageGap = { source: "Security", kind: "record", reason: "query failed (bridge disconnected)" };
+    useEvtxStore.setState({
+      archiveMembers: [],
+      coverageDetails: [latest, prior],
+      coverageGaps: [latest, prior].map(formatCoverageGap),
+    });
+    renderBoth(true);
+    await settle();
+    expect.soft(screen.queryByText(/Security channel not read/)).toBeNull();
+    expect.soft(screen.queryByRole("button", { name: "Elevate to read Security" })).toBeNull();
+    expect(bannerLines()).toEqual([prior, latest].map(formatCoverageGap));
+  });
+
   it("keeps a new local denial in the grid until a fresh elevation probe answers", async () => {
     useEvtxStore.setState({ coverageDetails: [liveDenied("Security")], archiveMembers: [] });
     renderBoth(true);
@@ -378,7 +449,7 @@ describe("a gap and the archive provenance appear in exactly one place", () => {
   });
 
   it("discloses a remote denial ending in CRLF only once", async () => {
-    const gap = { ...liveDenied(REMOTE_MACHINE, "Denied\r\n"), remoteMachine: REMOTE_MACHINE };
+    const gap = liveDenied(REMOTE_MACHINE, "Denied\r\n", REMOTE_MACHINE);
     useEvtxStore.setState({
       sourceMode: null,
       remoteMachine: REMOTE_MACHINE,
@@ -805,7 +876,7 @@ describe("EvtxCoverageBanner rail variant (coverage note)", () => {
     [`${REMOTE_MACHINE}/Security`, `Security channel on ${REMOTE_MACHINE} not read. Findings may be incomplete.`],
   ])("does not offer local elevation after a failed remote read clears the mode for %s", async (source, message) => {
     answerElevation(OFFERABLE);
-    const gap = { ...liveDenied(source, "Zugriff verweigert (1314)"), remoteMachine: REMOTE_MACHINE };
+    const gap = liveDenied(source, "Zugriff verweigert (1314)", REMOTE_MACHINE);
     useEvtxStore.setState({
       sourceMode: null,
       remoteMachine: REMOTE_MACHINE,
@@ -823,7 +894,7 @@ describe("EvtxCoverageBanner rail variant (coverage note)", () => {
     useEvtxStore.setState({
       sourceMode: "live",
       remoteMachine,
-      coverageDetails: [{ ...liveDenied("LAB-A/Security"), remoteMachine: "LAB-A" }],
+      coverageDetails: [liveDenied("LAB-A/Security", LIVE_REFUSAL_5, "LAB-A")],
     });
     await renderRail();
     expect(screen.getByText("Security channel on LAB-A not read. Findings may be incomplete.")).toBeVisible();
@@ -835,7 +906,7 @@ describe("EvtxCoverageBanner rail variant (coverage note)", () => {
     answerElevation(ELEVATED);
     useEvtxStore.setState({
       remoteMachine: REMOTE_MACHINE,
-      coverageDetails: [liveDenied(`${REMOTE_MACHINE}/Security`)],
+      coverageDetails: [liveDenied(`${REMOTE_MACHINE}/Security`, LIVE_REFUSAL_5, REMOTE_MACHINE)],
     });
 
     await renderRail();
@@ -857,7 +928,7 @@ describe("EvtxCoverageBanner rail variant (coverage note)", () => {
 
     useEvtxStore.setState({
       remoteMachine: REMOTE_MACHINE,
-      coverageDetails: [liveDenied(`${REMOTE_MACHINE}/Security`)],
+      coverageDetails: [liveDenied(`${REMOTE_MACHINE}/Security`, LIVE_REFUSAL_5, REMOTE_MACHINE)],
     });
     await renderRail();
     expect(notes()).toHaveLength(1);
