@@ -510,7 +510,7 @@ fn optional(value: Option<impl ToString>) -> String {
 pub(crate) fn row_of(record: &EvtxRecord, mapped: &[String]) -> Vec<String> {
     let mut row: Vec<String> = vec![
         record.timestamp.clone(),
-        canonical_event_record_id_text(record),
+        canonical_event_record_id_text(record).unwrap_or_default(),
         optional((!record.event_id_missing).then_some(record.event_id)),
         format!("{:?}", record.level),
         record.provider.clone(),
@@ -600,7 +600,8 @@ pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
     EvtxRecord {
         id: record.id,
         event_record_id: record.event_record_id,
-        event_record_id_text: Some(canonical_event_record_id_text(record)),
+        event_record_id_text: canonical_event_record_id_text(record),
+        file_header_record_id_text: None,
         timestamp: redact_export_text(&record.timestamp),
         timestamp_epoch: record.timestamp_epoch,
         provider: redact_export_text(&record.provider),
@@ -1315,6 +1316,7 @@ mod tests {
             id: 0,
             event_record_id: 42,
             event_record_id_text: None,
+            file_header_record_id_text: None,
             timestamp: "2026-08-09 12:00:00".into(),
             timestamp_epoch: Some(1_786_276_800_000),
             provider: "ESENT".into(),
