@@ -2899,6 +2899,40 @@ describe("event-log analysis window and edge IPC boundary", () => {
     ).rejects.toThrow("serializedBytes");
   });
 
+  it("accepts an empty edge page clamped to the end", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...edgeReply,
+      offset: 6,
+      nextOffset: null,
+      edges: [],
+    });
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 9, 2),
+    ).resolves.toMatchObject({ offset: 6, totalEdges: 6, nextOffset: null, edges: [] });
+  });
+
+  it("rejects an edge page that starts before the requested offset", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(edgeReply);
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 4, 2),
+    ).rejects.toThrow("Invalid event-log analysis response: edgePage.offset");
+  });
+
+  it("rejects a terminal edge page that skips the requested offset", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...edgeReply,
+      offset: 4,
+      nextOffset: null,
+      edges: [edge("edge-4"), edge("edge-5")],
+    });
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 2, 2),
+    ).rejects.toThrow("Invalid event-log analysis response: edgePage.offset");
+  });
+
   it("invokes the edge command and accepts an exact next offset", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(edgeReply);
 
