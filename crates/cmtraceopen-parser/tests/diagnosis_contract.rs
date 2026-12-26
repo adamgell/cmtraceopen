@@ -160,6 +160,7 @@ fn event_identity_uses_channel_and_lossless_record_text() {
         machine: Some("WIN-TEST".into()),
         channel: Some("Application".into()),
         activity_id: None,
+        input_record_index: None,
     });
     let stable_id = reference.stable_id();
     assert!(stable_id.contains("Application"));
@@ -183,6 +184,7 @@ fn event_identity_is_unambiguous_when_fields_contain_delimiters() {
         machine: Some("gamma".into()),
         channel: Some("Application".into()),
         activity_id: None,
+        input_record_index: None,
     };
     let with_delimiter_in_machine = EventEvidenceRef {
         source: "alpha".into(),

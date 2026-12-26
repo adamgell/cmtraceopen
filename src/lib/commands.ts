@@ -1833,6 +1833,8 @@ function isDiagnosisEvidence(value: unknown): value is DiagnosisEvidence {
         !isDiagnosisIdentityString(evidence.source) ||
         !isDiagnosisIdentityString(evidence.provider) ||
         !isDiagnosisInteger(evidence.eventId) ||
+        (evidence.inputRecordIndex !== null &&
+          (!isDiagnosisInteger(evidence.inputRecordIndex) || evidence.inputRecordIndex > 0xffff_ffff)) ||
         !isDiagnosisU64Number(evidence.recordId)
       ) {
         return false;

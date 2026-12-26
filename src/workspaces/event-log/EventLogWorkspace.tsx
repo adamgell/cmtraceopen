@@ -215,6 +215,13 @@ interface EventLogAnalysisPump {
   publishedSessionId: string | null;
 }
 
+function closePublishedSession(pump: EventLogAnalysisPump): void {
+  const sessionId = pump.publishedSessionId;
+  if (sessionId === null) return;
+  pump.publishedSessionId = null;
+  void closeEventLogAnalysisSession(sessionId).catch(() => undefined);
+}
+
 /** A control the operator types into or picks from: Escape there belongs to the control. */
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -451,18 +458,14 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
-  // The shared keys of the gaps `diagnosis` was built from (its snapshot's input), by the ordinal
-  // the engine echoes on each row, set and cleared with it, so the rail claims only gaps of that
-  // summary whose rows it lists, never a gap that arrived since.
-  const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
-    useState<readonly string[] | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [analysisAttempt, retryAnalysis] = useReducer((attempt: number) => attempt + 1, 0);
   const diagnosisError = analysisError === null ? null : `Operational diagnosis could not be built: ${analysisError}`;
   const timelineError = analysisError === null ? null : `Unified timeline could not be built: ${analysisError}`;
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
+    diagnosis: DiagnosisSummary;
+    coverageInput: readonly string[];
     status: EventLogAnalysisSessionStatus;
     page: EventLogAnalysisTimelinePage;
     scope: ScopeDisclosureInput;
@@ -491,10 +494,13 @@ export function EventLogWorkspace() {
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
   const [groupedRecords, setGroupedRecords] = useState<readonly EvtxRecord[]>([]);
-  const groupedAnalysis = activeView === "grouped" && !isLoading && !logStoreLoading && analysis &&
-    analysis.snapshot.records === analysisRecords &&
-    analysis.snapshot.entries === analysisEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
-    ? analysis : null;
+  const sameInputs = analysis !== null && !isLoading && !logStoreLoading &&
+    analysis.snapshot.records === analysisRecords && analysis.snapshot.entries === analysisEntries &&
+    analysis.snapshot.coverageGaps === diagnosisCoverageGaps &&
+    analysis.snapshot.textLogsScoped === textLogsScoped &&
+    analysis.snapshot.textLogsTimeClipped === textLogsTimeClipped;
+  const groupedAnalysis = activeView === "grouped" && sameInputs ? analysis : null;
+  const currentAnalysis = sameInputs && !timelinePending ? analysis : null;
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
     rows: readonly EvtxRecord[];
@@ -551,12 +557,7 @@ export function EventLogWorkspace() {
       pump.pending = null;
       if (pump.timer !== null) window.clearTimeout(pump.timer);
       pump.timer = null;
-      if (pump.publishedSessionId !== null) {
-        void closeEventLogAnalysisSession(pump.publishedSessionId).catch(
-          () => undefined,
-        );
-        pump.publishedSessionId = null;
-      }
+      closePublishedSession(pump);
     };
   }, []);
 
@@ -567,22 +568,11 @@ export function EventLogWorkspace() {
     pump.pending = null;
     if (pump.timer !== null) window.clearTimeout(pump.timer);
     pump.timer = null;
-    if (pump.publishedSessionId !== null) {
-      void closeEventLogAnalysisSession(pump.publishedSessionId).catch(
-        () => undefined,
-      );
-      pump.publishedSessionId = null;
-    }
-
-    setDiagnosis(null);
-    setDiagnosisCoverageInput(null);
-    setAnalysisError(null);
+    closePublishedSession(pump);
     setAnalysis(null);
     setLinks(undefined);
-    // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
-    // ones through evtx-status-summary once it has built the chain model; until the new session
-    // is named below, the store holds none.
     useEvtxCorrelationStatusStore.getState().setAnalysis(null);
+    setAnalysisError(null);
 
     if (isLoading || logStoreLoading) {
       setTimelinePending(true);
@@ -669,6 +659,8 @@ export function EventLogWorkspace() {
           }) === "events";
           setAnalysis({
             snapshot,
+            diagnosis: result.diagnosis,
+            coverageInput: coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
             status: result.status,
             page: result.initialPage,
             scope: {
@@ -680,10 +672,6 @@ export function EventLogWorkspace() {
               ...(snapshot.textLogsTimeClipped ? { textLogsTimeClipped: true } : {}),
             },
           });
-          setDiagnosis(result.diagnosis);
-          setDiagnosisCoverageInput(
-            coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
-          );
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -697,8 +685,6 @@ export function EventLogWorkspace() {
           const message =
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
-          setDiagnosis(null);
-          setDiagnosisCoverageInput(null);
           setAnalysisError(message);
         })
         .finally(() => {
@@ -1117,13 +1103,13 @@ export function EventLogWorkspace() {
             {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
             <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
               <EvtxInsightsRail
-                summary={diagnosis}
-                records={analysisRecords}
+                summary={currentAnalysis?.diagnosis ?? null}
+                records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
                 navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
-                pending={timelinePending}
+                pending={timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis)}
                 error={diagnosisError}
-                scope={analysisScope}
-                summaryCoverageInput={diagnosisCoverageInput}
+                scope={currentAnalysis?.scope ?? null}
+                summaryCoverageInput={currentAnalysis?.coverageInput ?? null}
               />
             </div>
           </aside>

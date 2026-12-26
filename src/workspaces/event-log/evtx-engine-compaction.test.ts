@@ -17,6 +17,7 @@ import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import vectorDocument from "./__fixtures__/engine-compaction-vectors.json";
 import { provenanceAgrees, normalizedProvenance } from "./evtx-correlation-origin-index";
 import {
+  DISPLAY_LIMIT,
   TIMELINE_LIMIT,
   displayReference,
   referenceDigest,
@@ -26,7 +27,6 @@ import {
 import {
   engineRecordIdentity,
   engineTimelineRecordIdentity,
-  evidenceTextMatches,
   timelineTextMatches,
 } from "./evtx-insights-data";
 import type { EvtxRecord } from "./types";
@@ -244,7 +244,7 @@ describe("timelineTextMatches: an origin text the engine compacted", () => {
   });
 });
 
-describe("timelineTextMatches reads no redaction token as a wildcard, evidenceTextMatches does", () => {
+describe("timelineTextMatches reads no redaction token as a wildcard", () => {
   const A = "D:\\Cases\\[case:0f1e2d3c4b5a6978]\\Security.evtx";
   const B = "D:\\Cases\\[case:8a7b6c5d4e3f2a1b]\\Security.evtx";
 
@@ -275,14 +275,6 @@ describe("timelineTextMatches reads no redaction token as a wildcard, evidenceTe
     expect(provenanceAgrees("HOST-[host:0123456789abcdef]", "  HOST-[host:0123456789abcdef]  ")).toBe(true);
     expect(provenanceAgrees("HOST-[host:0123456789abcdef]", "HOST-[host:fedcba9876543210]")).toBe(false);
     expect(provenanceAgrees("HOST-[host:0123456789abcdef]", "HOST-LAB-PC-07")).toBe(false);
-  });
-
-  it("leaves diagnosis evidence its wildcards, because that is where the engine really redacts", () => {
-    expect(evidenceTextMatches(A, A)).toBe(true);
-    expect(evidenceTextMatches(A, B)).toBe(true);
-    expect(evidenceTextMatches(A, "D:\\Cases\\anything\\Security.evtx")).toBe(true);
-    expect(evidenceTextMatches(A, "D:\\Other\\anything\\Security.evtx")).toBe(false);
-    expect(evidenceTextMatches("Remote: [host:0123456789abcdef]", "Remote: LAB-PC-07")).toBe(true);
   });
 });
 
@@ -347,64 +339,26 @@ describe("provenanceAgrees: machine and component are normalized, then compared"
   });
 });
 
-describe("evidenceTextMatches: the diagnosis display compaction", () => {
-  const ascii5000 = vectors.displayText.find((c) => c.name === "ascii-5000") as TextCase;
-  const cjk = vectors.displayText.find((c) => c.name === "cjk-4101") as TextCase;
-  const emoji = vectors.displayText.find((c) => c.name === "emoji-4200") as TextCase;
-
-  it.each([
-    ["ASCII", ascii5000],
-    ["3-byte characters cut back to a boundary", cjk],
-    ["4-byte characters cut back to a boundary", emoji],
-  ])("names the record value of %s", (_name, c) => {
-    expect(c.changed).toBe(true);
-    expect(evidenceTextMatches(c.compacted, c.input)).toBe(true);
+describe("native diagnosis display vectors", () => {
+  it("covers unchanged, oversized and multibyte values", () => {
+    expect(vectors.displayText.map((c) => c.name)).toEqual(expect.arrayContaining([
+      "ascii-300-unchanged", "ascii-4096-unchanged", "ascii-5000", "cjk-4101", "emoji-4200",
+    ]));
   });
 
-  it("keeps text under the limit exact", () => {
-    const short = vectors.displayText.find((c) => c.name === "ascii-300-unchanged") as TextCase;
-    expect(evidenceTextMatches(short.compacted, short.input)).toBe(true);
-    expect(evidenceTextMatches(short.compacted, `${short.input}z`)).toBe(false);
-  });
-
-  it("accepts a literal display suffix only within the UTF-8 display limit", () => {
-    const suffix = "...[5000 bytes; digest=deadbeef]";
-    const atLimit = "\u00e9".repeat((4096 - suffix.length) / 2) + suffix;
-    expect(evidenceTextMatches(atLimit, atLimit)).toBe(true);
-    expect(evidenceTextMatches("x" + atLimit, "x" + atLimit)).toBe(false);
-    expect(evidenceTextMatches("[user:0123456789abcdef]" + suffix, "someone" + suffix)).toBe(false);
-  });
-
-  it("does not name a record with another length, digest or prefix", () => {
-    expect(evidenceTextMatches(ascii5000.compacted, `${ascii5000.input}x`)).toBe(false);
-    expect(evidenceTextMatches(ascii5000.compacted, `${ascii5000.input.slice(0, -1)}q`)).toBe(false);
-    expect(evidenceTextMatches(`Z${ascii5000.compacted.slice(1)}`, ascii5000.input)).toBe(false);
-  });
-
-  it("matches the native profile token before compaction and rejects other users and reversed projection", () => {
-    const profile = `C:\\Users\\case.user\\Cases\\${"x".repeat(5000)}`;
-    // stable_token("user", "case.user") in the native redactor.
-    const token = "[user:dc8e6a494fa33a1a]";
-    const redacted = displayReference(profile.replace("case.user", token));
-    expect(evidenceTextMatches(redacted, profile)).toBe(true);
-    expect(evidenceTextMatches(redacted, profile.replace("case.user", "someone.el"))).toBe(false);
-    expect(evidenceTextMatches(displayReference(profile).replace("case.user", token), profile)).toBe(false);
-  });
-
-  it("drops a partially cut profile token as diagnosis_display_text_prefix does", () => {
-    const root = "C:\\" + "x".repeat(4033) + "\\Users\\";
-    const tail = "\\" + "y".repeat(200) + ".evtx";
-    const raw = root + "alice" + tail;
-    const compacted = displayReference(root + "[user:508b2abb65a03907]" + tail);
-    const native = root + compacted.slice(compacted.indexOf("...["));
-    expect(evidenceTextMatches(native, raw)).toBe(true);
-    expect(evidenceTextMatches(compacted, raw)).toBe(false);
-    expect(evidenceTextMatches(native, root + "other" + tail)).toBe(false);
-  });
-
-  it("does not take the timeline form, which is another format", () => {
-    const timeline = vectors.timelineText.find((c) => c.name === "ascii-300-backslashes") as TextCase;
-    expect(evidenceTextMatches(timeline.compacted, timeline.input)).toBe(false);
+  it.each(vectors.displayText)("keeps the UTF-8 budget and digest for $name", (c) => {
+    const encoder = new TextEncoder();
+    const original = encoder.encode(c.input);
+    expect(original.byteLength).toBe(c.inputBytes);
+    expect(c.changed).toBe(c.inputBytes > DISPLAY_LIMIT);
+    expect(encoder.encode(c.compacted).byteLength).toBeLessThanOrEqual(DISPLAY_LIMIT);
+    if (!c.changed) {
+      expect(c.compacted).toBe(c.input);
+      return;
+    }
+    const suffix = `...[${c.inputBytes} bytes; digest=${referenceDigest(original, false)}]`;
+    expect(c.compacted.endsWith(suffix)).toBe(true);
+    expect(c.input.startsWith(c.compacted.slice(0, -suffix.length))).toBe(true);
   });
 });
 
