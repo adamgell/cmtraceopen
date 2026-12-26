@@ -161,11 +161,11 @@ interface DockRow {
  * - `unmatchable`: an event record with no usable record identity, which the join can never name.
  *   Decided from the record alone, before any entry is looked at. No entry is drawn as context,
  *   since any of them could be the event itself (an origin input ordinal, #957, is the way out);
- * - `found`: exactly one entry names the record;
+ * - `found`: one origin names the record. A Windows event must be placed at center, with every
+ *   entry at that millisecond read.
  * - `ambiguous`: several do. They are left out of the context and counted;
  * - `notInTimeline`: none does, in a window that was read WHOLE, for a record the join could match;
- * - `notRead`: none does in what was read, and the read stopped early: the event may be in the part
- *   that was not read, so nothing is said about whether it is in the timeline.
+ * - `notRead`: a partial read could not establish the selected entry or finish its timestamp tie.
  */
 type DockSelected =
   | { status: "found"; originId: string }
@@ -357,11 +357,22 @@ export function buildDockModel(input: DockModelInput): DockModel {
     if (naming.size === 1 && naming.has(id)) candidates = origins.length;
   }
   const byId = itemsByOriginId(window.items);
+  let candidateId = candidates === 1 ? [...naming][0] : undefined;
+  if (candidateId !== undefined && record.originKind !== "log") {
+    // The loader returns a time-ordered prefix. Ending at center can leave tied entries unread.
+    const last = window.items[window.items.length - 1];
+    const centerRead = window.complete || (last !== undefined && last.timestampMs > centerMs);
+    const placed = window.items.find(({ timestampMs, origin }) =>
+      timestampMs === centerMs && origin.kind === "event" && timelineOriginId(origin) === candidateId,
+    );
+    if (!centerRead || placed === undefined) candidateId = undefined;
+    else if (byId.get(candidateId)?.timestampMs !== centerMs) byId.set(candidateId, placed);
+  }
   const items = [...byId.values()];
   const selected: DockSelected = unmatchable
     ? { status: "unmatchable" }
-    : candidates === 1
-      ? { status: "found", originId: [...naming][0] as string }
+    : candidateId !== undefined
+      ? { status: "found", originId: candidateId }
       : candidates > 1
         ? { status: "ambiguous", candidates }
         : window.complete
