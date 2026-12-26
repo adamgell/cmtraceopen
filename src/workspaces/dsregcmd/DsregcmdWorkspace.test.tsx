@@ -178,7 +178,7 @@ describe("DsregcmdWorkspace fixtures", () => {
 
     fireEvent.click(screen.getByRole("link", { name: /Event logs/ }));
 
-    expect(screen.getByText("Channel:")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("All");
     expect(screen.getByText("Severity:")).toBeInTheDocument();
     expect(screen.getByText("1 of 1 entries")).toBeInTheDocument();
     expect(screen.getAllByText("AAD Operational").length).toBeGreaterThan(0);
@@ -208,7 +208,7 @@ describe("DsregcmdWorkspace fixtures", () => {
       expect(within(row).getByRole("button", { name: /AAD Operational.*1098.*PRT refresh/i })).toBeVisible();
     });
 
-    const severity = screen.getByRole("option", { name: "Warning" }).closest("select")!;
+    const severity = screen.getByRole("combobox", { name: "Severity:" });
     fireEvent.change(severity, { target: { value: "Warning" } });
     const remaining = within(list).getByRole("listitem");
     expect(remaining).toHaveTextContent("PRT refresh delayed");

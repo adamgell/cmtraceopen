@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useMemo, useRef, useCallback } from "react";
+import { useCallback, useId, useMemo, useRef } from "react";
 import { tokens } from "@fluentui/react-components";
 import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
 import { useDsregcmdStore } from "./dsregcmd-store";
@@ -53,6 +53,8 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
   const setFilterSeverity = useDsregcmdStore((s) => s.setEventLogFilterSeverity);
   const selectEntry = useDsregcmdStore((s) => s.selectEventLogEntry);
 
+  const channelFilterId = useId();
+  const severityFilterId = useId();
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const filteredEntries = useMemo(() => {
@@ -123,8 +125,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
           flexShrink: 0,
         }}
       >
-        <label style={{ fontSize: 12, color: tokens.colorNeutralForeground3 }}>Channel:</label>
+        <label htmlFor={channelFilterId} style={{ fontSize: 12, color: tokens.colorNeutralForeground3 }}>Channel:</label>
         <select
+          id={channelFilterId}
           value={typeof filterChannel === "string" ? filterChannel : channelKey(filterChannel)}
           onChange={(e) => {
             const val = e.target.value;
@@ -144,8 +147,9 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
           ))}
         </select>
 
-        <label style={{ fontSize: 12, color: tokens.colorNeutralForeground3, marginLeft: 8 }}>Severity:</label>
+        <label htmlFor={severityFilterId} style={{ fontSize: 12, color: tokens.colorNeutralForeground3, marginLeft: 8 }}>Severity:</label>
         <select
+          id={severityFilterId}
           value={filterSeverity}
           onChange={(e) =>
             setFilterSeverity(e.target.value as EventLogSeverity | "All")
