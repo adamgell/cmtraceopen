@@ -4,6 +4,112 @@ use super::super::{
 use super::scan_with;
 use crate::event_log::live::{append_query_status_gaps, QueryPathStatus, QueryStatusInspection};
 
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "disposable hosted Windows comparison check"]
+fn hosted_comparison_cancel_precedes_query_compilation() {
+    use super::super::{
+        acquire_query_worker, cancel_registered_query, query_source_channel, register_owned_query,
+        release_query_cancel, release_query_registration, ComparisonProjection,
+    };
+    use crate::event_log::provider_db::ProviderStore;
+    use cmtraceopen_parser::{event_query::EventQueryFilter, eventmap::MapRegistry};
+    use std::sync::RwLock;
+
+    let mut registry = std::collections::HashMap::new();
+    register_owned_query(&mut registry, "req", "main", "events");
+    cancel_registered_query(&registry, "req", "main", "events").unwrap();
+    let worker = acquire_query_worker(&mut registry, "req", Some(("main", "events"))).unwrap();
+    let filter = EventQueryFilter {
+        providers: vec!["'\"".into()],
+        ..Default::default()
+    };
+    assert!(cmtraceopen_parser::event_query::build_query(&filter).is_err());
+    let (scan, state) = query_source_channel(
+        None,
+        "System",
+        &filter,
+        &MapRegistry::new(),
+        &RwLock::new(ProviderStore::default()),
+        Some(1),
+        &worker.flag,
+        Some(&ComparisonProjection::default()),
+        |_, _| panic!("cancelled worker reported progress"),
+        |_| panic!("cancelled worker emitted a batch"),
+    )
+    .unwrap_or_else(|_| panic!("cancelled worker reached the query compiler"));
+    assert!(scan.cancelled && scan.delivered == 0 && scan.records.is_empty());
+    assert!(scan.gaps.is_empty() && scan.provider_gaps.is_empty());
+    assert_eq!(state, ChannelEnabledState::Unknown);
+    assert!(!release_query_cancel(&mut registry, "req"));
+    release_query_registration(&mut registry, "req");
+    assert!(registry.is_empty());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires a disposable hosted Windows System channel"]
+fn hosted_comparison_service_includes_the_final_millisecond() {
+    use crate::event_log::{live::query_channel_filtered, provider_db::ProviderStore};
+    use cmtraceopen_parser::{
+        event_query::{EventQueryFilter, TimeWindow},
+        eventmap::MapRegistry,
+    };
+    use std::sync::RwLock;
+
+    let maps = MapRegistry::new();
+    let providers = RwLock::new(ProviderStore::default());
+    let read = |time| {
+        let filter = EventQueryFilter {
+            time,
+            ..Default::default()
+        };
+        query_channel_filtered("System", &filter, &maps, &providers, Some(256))
+            .unwrap_or_else(|_| panic!("System service query failed"))
+    };
+    let (id, ms) = read(None)
+        .records
+        .into_iter()
+        .find_map(|record| {
+            let stamp = record.timestamp.parse::<jiff::Timestamp>().ok()?;
+            (record.event_record_id != 0 && stamp.subsec_nanosecond() % 1_000_000 != 0)
+                .then_some((record.event_record_id, stamp.as_millisecond()))
+        })
+        .expect("no submillisecond System record available");
+    let iso = |millis| {
+        let stamp = format!("{:.3}", jiff::Timestamp::from_millisecond(millis).unwrap());
+        assert!(
+            stamp.ends_with('Z')
+                && stamp
+                    .rsplit_once('.')
+                    .is_some_and(|(_, part)| part.len() == 4)
+        );
+        stamp
+    };
+    let start = iso(ms);
+    let next = iso(ms + 1);
+    let contains = |from: &str, to: &str| {
+        let scan = read(Some(TimeWindow::Between {
+            from: Some(from.into()),
+            to: Some(to.into()),
+        }));
+        assert!(!scan.cancelled && scan.gaps.is_empty() && scan.delivered < 256);
+        scan.records.iter().any(|row| row.event_record_id == id)
+    };
+    assert!(
+        !contains(&start, &start),
+        "millisecond bound included the record"
+    );
+    assert!(
+        contains(&start, &start.replace('Z', "9999Z")),
+        "seven-digit bound lost the record"
+    );
+    assert!(
+        !contains(&next, &next.replace('Z', "9999Z")),
+        "record crossed into the next millisecond"
+    );
+}
+
 #[test]
 fn retiring_a_query_owner_preserves_sibling_registrations_and_drains_workers() {
     use super::super::{

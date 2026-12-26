@@ -1,0 +1,42 @@
+name: Verify Windows comparison service
+
+on:
+  push:
+    branches: [codex/933-service-ea0fa42e]
+
+permissions:
+  contents: read
+
+jobs:
+  comparison:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+      - name: Check cancellation and service precision
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $lines = @(cargo test --locked -p cmtrace-open --lib --all-features event_log::commands::tests::terminal_delivery::hosted_comparison_ -- --ignored --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+          $status = $LASTEXITCODE
+          if ($status -ne 0) {
+            foreach ($line in $lines) {
+              if ($line -cmatch '^error\[(E[0-9]{4})\]') { Write-Host $Matches[1] }
+            }
+            if ($lines -ccontains 'running 2 tests') { throw 'Comparison test execution failed' }
+            throw 'Build or test startup failed'
+          }
+          $prefix = 'test event_log::commands::tests::terminal_delivery::hosted_comparison_'
+          foreach ($suffix in 'cancel_precedes_query_compilation', 'service_includes_the_final_millisecond') {
+            if (@($lines -ceq "${prefix}${suffix} ... ok").Count -ne 1) { throw 'Required comparison test did not pass exactly once' }
+          }
+          if (@($lines -ceq 'running 2 tests').Count -ne 1 -or @($lines -cmatch '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;').Count -ne 1) {
+            throw 'Unexpected comparison test count'
+          }
+          Write-Host 'Cancellation and service precision passed (2/2)'
