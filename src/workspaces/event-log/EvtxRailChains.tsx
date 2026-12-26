@@ -18,7 +18,7 @@
  *   when exactly one entry names the record.
  * - A tab left and come back to starts closed and at the top: nothing here is kept across a switch.
  */
-import { useLayoutEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Link, tokens } from "@fluentui/react-components";
 import { ArrowRight12Regular } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -117,9 +117,27 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
     fontFamily: LOG_UI_FONT_FAMILY,
   } as const;
 
+  const panelRef = useRef<HTMLDivElement>(null);
+  const panelProps = { role: "group", "aria-label": "Chains", tabIndex: -1, style: shell } as const;
+  const retryButton = (
+    <div>
+      <Button
+        size="small"
+        appearance="secondary"
+        onClick={(event) => {
+          const button = event.currentTarget;
+          if (button.ownerDocument.activeElement === button) panelRef.current?.focus({ preventScroll: true });
+          data.retry();
+        }}
+      >
+        Retry
+      </Button>
+    </div>
+  );
+
   if (model.kind !== "ready") {
     return (
-      <div data-testid="rail-chains" style={shell}>
+      <div ref={panelRef} data-testid="rail-chains" {...panelProps}>
         {model.kind === "failed" ? (
           <div role="alert" style={{ ...text, color: railText.primary }}>
             {model.text}
@@ -127,13 +145,14 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
         ) : (
           <div style={{ ...text, color: railText.primary }}>{model.text}</div>
         )}
+        {model.kind === "failed" && retryButton}
       </div>
     );
   }
 
   const reading = model.readingText !== null;
   return (
-    <div data-testid="rail-chains" aria-busy={model.updating || reading || undefined} style={shell}>
+    <div ref={panelRef} data-testid="rail-chains" {...panelProps} aria-busy={model.updating || reading || undefined}>
       <Status model={model} text={text} color={railText.secondary} />
       {model.error !== null && (
         <div role="alert" style={{ ...text, color: railText.primary }}>
@@ -150,13 +169,7 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
           ))}
         </ul>
       )}
-      {model.retry && (
-        <div>
-          <Button size="small" appearance="secondary" onClick={data.retry}>
-            Retry
-          </Button>
-        </div>
-      )}
+      {model.retry && retryButton}
       {model.legend !== null && (
         <div
           role="group"

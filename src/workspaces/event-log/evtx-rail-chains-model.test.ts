@@ -419,6 +419,18 @@ describe("what the model says about what it did not cover", () => {
     expect(ready(pair()).notices).not.toContain(UNREAD_SOURCES_CHAINS_NOTE);
   });
 
+  it("omits retained lookup counts while gap paging precedes the replacement scan", () => {
+    const model = ready(pair({
+      builtFor: "old:1",
+      updating: true,
+      stage: "scanning",
+      scan: { state: "complete", progress: { checkedIds: 8, totalIds: 8, retainedItems: 2 } },
+      nextScan: null,
+    }));
+    expect(model.statusText).toBe(UPDATING_CORRELATION_TEXT);
+    expect(model.readingText).toBe("Looking up timeline origins...");
+  });
+
   it("omits previous lookup counts before the first current reply", () => {
     const model = ready(pair({
       updating: true,
