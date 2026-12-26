@@ -185,20 +185,34 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.getByText("PRT refresh failed")).toBeInTheDocument();
   });
 
-  it("returns focus to analysis when the sidebar is collapsed", () => {
+  it.each([true, false])("restores focus on Back with sidebar visible=%s", (sidebarVisible) => {
     seedReady();
     useDsregcmdStore.getState().setActiveTab("event-logs");
-    render(<DsregcmdWorkspace />);
+    render(
+      <>
+        {sidebarVisible && <DsregcmdSidebar />}
+        <DsregcmdWorkspace />
+      </>,
+    );
 
     const back = screen.getByRole("button", { name: "Back to analysis" });
     back.focus();
     expect(back).toHaveFocus();
-    fireEvent.click(back, { detail: 0 });
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    try {
+      fireEvent.click(back, { detail: 0 });
 
-    const analysis = document.getElementById("dsregcmd-section-overview")?.parentElement;
-    expect(analysis).toHaveFocus();
-    expect(analysis).toBeVisible();
-    expect(analysis).toHaveAccessibleName(/analysis/i);
+      const target = sidebarVisible
+        ? screen.getByRole("link", { name: /Event logs/ })
+        : screen.getByRole("region", { name: /DSRegCmd analysis/i });
+      expect(target).toHaveFocus();
+      expect(target).toBeVisible();
+      const call = focus.mock.contexts.lastIndexOf(target);
+      expect(call).toBeGreaterThanOrEqual(0);
+      expect(focus.mock.calls[call][0]?.preventScroll ?? false).toBe(!sidebarVisible);
+    } finally {
+      focus.mockRestore();
+    }
   });
 
   it("exposes filtered positions and set size on the measured event list items", () => {

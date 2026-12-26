@@ -200,7 +200,11 @@ export function DsregcmdWorkspace() {
       const eventLogsLink = document.querySelector<HTMLAnchorElement>(
         `a[href="#${dsregcmdSectionDomId("event-logs")}"]`,
       );
-      (eventLogsLink ?? container)?.focus({ preventScroll: true });
+      if (eventLogsLink) {
+        eventLogsLink.focus();
+      } else {
+        container?.focus({ preventScroll: true });
+      }
     }
   }, [hasResult, showEventLogs]);
 
