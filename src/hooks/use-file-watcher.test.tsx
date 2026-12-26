@@ -725,7 +725,7 @@ describe("useFileWatcher tail start state", () => {
     expect(ordinaryTailEpoch(path)).toBeGreaterThan(retiredEpoch);
   });
 
-  it("discards an epoch that arrives after its source has been replaced", async () => {
+  it.each(["resolve", "reject"])("ignores a retired epoch request after replacement (%s)", async (settlement) => {
     const entry = multilineEntry();
     const path = entry.filePath;
     const retiredAllocation = deferred<number>();
@@ -749,7 +749,13 @@ describe("useFileWatcher tail start state", () => {
       ordinaryWatchEpoch: currentEpoch, ordinaryTailSeed: "replacement-seed",
     });
 
-    await act(async () => retiredAllocation.resolve(retiredEpoch));
+    const { sourceStatus } = useLogStore.getState();
+    await act(async () => {
+      if (settlement === "resolve") retiredAllocation.resolve(retiredEpoch);
+      else retiredAllocation.reject(new Error("retired allocation"));
+    });
+    expect(useLogStore.getState().sourceStatus).toEqual(sourceStatus);
+    expect(useLogStore.getState().watchStartNotice).toBeNull();
     expect(startTailMock).toHaveBeenCalledOnce();
     expect(stopTailMock).not.toHaveBeenCalled();
     expect(useLogStore.getState().ordinaryWatchEpochs.get(path)).toBe(currentEpoch);
@@ -2127,6 +2133,7 @@ describe("merged tab live tailing", () => {
       const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
         seedMergedTab({ firewallPaths: mode === "firewall snapshot" ? [AGENT] : [] });
+        const { sourceStatus } = useLogStore.getState();
         vi.mocked(allocateTailWatchEpoch).mockRejectedValueOnce(new Error("epoch unavailable"));
         const hook = renderHook(() => useFileWatcher());
         render(<MergeLegendBar />);
@@ -2136,6 +2143,8 @@ describe("merged tab live tailing", () => {
         expect(allocateTailWatchEpoch).toHaveBeenCalledOnce();
         expect(startTailMock).not.toHaveBeenCalled();
         expect(useLogStore.getState().ordinaryWatchEpochs.size).toBe(0);
+        expect(useLogStore.getState().sourceStatus).toEqual(sourceStatus);
+        expect(useLogStore.getState().watchStartNotice).toBeNull();
         const ime = screen.getByRole("button", { name: /IntuneManagementExtension\.log/ });
         const agent = screen.getByRole("button", { name: /AgentExecutor\.log/ });
         if (mode === "unmount") expect(ime).not.toHaveTextContent(/not live/i);

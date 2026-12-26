@@ -197,7 +197,7 @@ describe("adding a text log from the channel pane", () => {
     expect(within(section()).getByText("3 entries")).toBeInTheDocument();
   });
 
-  it.each(["dismiss", "replace"])("announces a late watch rejection until %s", async (action) => {
+  function mockAliasFolder(cbsWatch: { firewallSessionId: string } | { ordinaryTailSeed: string }) {
     const folder = "D:\\bundle";
     const oldPath = CBS.toUpperCase();
     useLogStore.getState().registerFirewallSource({
@@ -205,13 +205,70 @@ describe("adding a text log from the channel pane", () => {
     });
     expect(useLogStore.getState().beginFirewallWatch(oldPath, 1)).toBeDefined();
     commands.overrides.listLogSourceFolder.mockResolvedValueOnce({
-      entries: ["CBS.log", "msi-verbose.log", "Dns.EVTX"].map((name) => ({
+      entries: ["msi-verbose.log", "CBS.log", "Dns.EVTX"].map((name) => ({
         name, path: `${folder}\\${name}`, isDir: false,
       })),
     });
     commands.overrides.parseFilesBatch.mockImplementationOnce(async (paths: string[]) =>
-      paths.map((path) => ({ ...parsed(path, LINES[path] ?? 1), ordinaryTailSeed: path })),
+      paths.map((path) => ({
+        ...parsed(path, LINES[path] ?? 1),
+        ...(path === CBS ? cbsWatch : { ordinaryTailSeed: path }),
+      })),
     );
+    return folder;
+  }
+
+  it.each(["epoch", "listener"])("reports a rejected %s before folder watches start", async (pending) => {
+    const folder = mockAliasFolder({ firewallSessionId: "fresh-firewall" });
+    const ready = deferred<never>();
+    if (pending === "epoch") {
+      commands.overrides.allocateTailWatchEpoch.mockReturnValueOnce(ready.promise);
+    } else {
+      const { listen } = await import("@tauri-apps/api/event");
+      vi.mocked(listen).mockReturnValueOnce(ready.promise);
+    }
+    renderHook(useFileWatcher);
+    render(<ChannelPicker />);
+    await add("Add log folder\u2026", folder);
+    const pane = within(section());
+    const status = pane.getByRole("status");
+    await waitFor(() => expect(status).toHaveTextContent("Not read: Dns.EVTX."));
+    expect(status).not.toHaveTextContent("Live updates");
+    expect(useLogStore.getState().firewallSources[CBS.toUpperCase()]).toMatchObject({ active: false, displaced: true });
+    expect(useLogStore.getState().firewallSources[CBS]).toMatchObject({ active: false, sessionId: "fresh-firewall" });
+    const other = `${folder}\\msi-verbose.log`;
+    if (pending === "listener") {
+      act(() => useLogStore.getState().beginOrdinaryWatches(new Map([[other, 5]])));
+    }
+    const before = useLogStore.getState();
+    expect(before.sourceStatus.kind).toBe("loaded");
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await act(async () => { ready.reject(new Error("private native diagnostic")); });
+    } finally {
+      error.mockRestore();
+    }
+
+    const after = useLogStore.getState();
+    expect(commands.overrides.startTail).not.toHaveBeenCalled();
+    expect(after.entries).toBe(before.entries);
+    expect(after.ordinaryWatchEpochs).toEqual(before.ordinaryWatchEpochs);
+    expect(after.firewallSources).toEqual(before.firewallSources);
+    const notice = pending === "epoch"
+      ? "Live updates did not start for msi-verbose.log, CBS.log. Reopen the affected logs to resume."
+      : "Live updates did not start for CBS.log. Restart CMTrace Open, then reopen the log.";
+    expect.soft(after.sourceStatus).toEqual({
+      ...before.sourceStatus, detail: `${before.sourceStatus.detail} ${notice}`,
+    });
+    expect(status).toHaveTextContent(notice);
+    expect(status).toHaveTextContent("Not read: Dns.EVTX.");
+    expect(status).toHaveTextContent("2 text logs are now correlated.");
+    expect(status).not.toHaveTextContent(/bundle|private native diagnostic|Parsed in/i);
+    expect(pane.getByRole("alert")).toBeEmptyDOMElement();
+  });
+
+  it.each(["dismiss", "replace"])("announces a late watch rejection until %s", async (action) => {
+    const folder = mockAliasFolder({ ordinaryTailSeed: CBS });
     const start = deferred<void>();
     commands.overrides.startTail.mockImplementation((path: string) =>
       path === CBS ? start.promise : Promise.resolve(),
