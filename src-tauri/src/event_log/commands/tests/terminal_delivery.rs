@@ -4,6 +4,151 @@ use super::super::{
 use super::scan_with;
 use crate::event_log::live::{append_query_status_gaps, QueryPathStatus, QueryStatusInspection};
 
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires a disposable hosted Windows System channel"]
+fn hosted_default_projection_measurement() {
+    use super::super::{
+        query_source_channel, ComparisonProjection, EvtxQueryProgress, EvtxRecordBatch,
+    };
+    use crate::event_log::provider_db::ProviderStore;
+    use cmtraceopen_parser::{
+        event_query::{EventQueryFilter, TimeWindow},
+        eventmap::MapRegistry,
+    };
+    use std::sync::{atomic::AtomicBool, RwLock};
+    use std::time::Instant;
+
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        records: Vec<serde_json::Value>,
+    }
+
+    fn encode<T: serde::Serialize>(sequence: usize, records: Vec<T>) -> Vec<u8> {
+        serde_json::to_vec(&EvtxRecordBatch {
+            request_id: "hosted-comparison-probe".into(),
+            channel: "System".into(),
+            sequence,
+            records,
+        })
+        .unwrap_or_else(|_| panic!("batch serialization failed"))
+    }
+
+    let cutoff = std::env::var("PROBE_932_TO").expect("hosted cutoff required");
+    assert!(cutoff
+        .parse::<jiff::Timestamp>()
+        .is_ok_and(|t| t < jiff::Timestamp::now()));
+    let filter = EventQueryFilter {
+        time: Some(TimeWindow::Between {
+            from: None,
+            to: Some(cutoff),
+        }),
+        ..Default::default()
+    };
+    let maps = MapRegistry::new();
+    let providers = RwLock::new(ProviderStore::default());
+    let cancel = AtomicBool::new(false);
+    let projection = ComparisonProjection::default();
+    let progress = |fetched, _| {
+        serde_json::to_vec(&EvtxQueryProgress {
+            request_id: "hosted-comparison-probe".into(),
+            channel: "System".into(),
+            fetched,
+        })
+        .unwrap_or_else(|_| panic!("progress serialization failed"));
+    };
+    let mut payloads = Vec::new();
+    let mut first_us = None;
+    let mut projected_rows = 0usize;
+    let started = Instant::now();
+    let (compact, state) = query_source_channel(
+        None,
+        "System",
+        &filter,
+        &maps,
+        &providers,
+        None,
+        &cancel,
+        Some(&projection),
+        progress,
+        |batch| {
+            assert!(batch.records.is_empty());
+            if !batch.counts.is_empty() {
+                projected_rows += batch.counts.len();
+                let wire = encode(payloads.len(), std::mem::take(&mut batch.counts));
+                first_us.get_or_insert_with(|| started.elapsed().as_micros());
+                payloads.push(wire);
+            }
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|_| panic!("projected query failed"));
+    let complete_us = started.elapsed().as_micros();
+    let first_us = first_us.expect("empty projected stream");
+    assert!(state == ChannelEnabledState::Enabled && !compact.cancelled);
+    assert!(compact.gaps.is_empty() && compact.provider_gaps.is_empty());
+    assert!(compact.records.is_empty() && compact.delivered == projected_rows);
+    let projected_batches = payloads.len();
+    let projected_bytes: usize = payloads.iter().map(Vec::len).sum();
+
+    // Decode and validate outside the timed read. Never print event values on mismatch.
+    let mut rows = payloads.into_iter().flat_map(|wire| {
+        serde_json::from_slice::<Payload>(&wire)
+            .unwrap_or_else(|_| panic!("invalid projected envelope"))
+            .records
+    });
+    let required = ["timestampEpoch", "provider", "channel", "eventId", "level"];
+    let mut full_rows = 0usize;
+    let mut full_batches = 0usize;
+    let mut full_bytes = 0usize;
+    let (full, state) = query_source_channel(
+        None,
+        "System",
+        &filter,
+        &maps,
+        &providers,
+        None,
+        &cancel,
+        None,
+        progress,
+        |batch| {
+            assert!(batch.counts.is_empty());
+            if batch.records.is_empty() {
+                return Ok(());
+            }
+            for record in &batch.records {
+                let row = rows.next().expect("missing projected row");
+                let fields = row.as_object().expect("invalid projected row");
+                assert!(required.iter().all(|key| fields.contains_key(*key)));
+                assert!(fields.iter().all(|(key, value)| {
+                    required.contains(&key.as_str())
+                        || (matches!(key.as_str(), "providerMissing" | "eventIdMissing")
+                            && value.as_bool() == Some(true))
+                }));
+                let expected = serde_json::to_value(projection.record(record))
+                    .unwrap_or_else(|_| panic!("reference projection failed"));
+                assert!(row == expected, "projected population mismatch");
+            }
+            full_rows += batch.records.len();
+            full_bytes += encode(full_batches, std::mem::take(&mut batch.records)).len();
+            full_batches += 1;
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|_| panic!("full query failed"));
+    assert!(state == ChannelEnabledState::Enabled && !full.cancelled);
+    assert!(full.gaps.is_empty() && full.records.is_empty());
+    assert!(full.delivered == full_rows && full_rows == projected_rows && rows.next().is_none());
+    assert!(projected_bytes > 0 && projected_bytes < full_bytes);
+    let full_provider_gaps = full.provider_gaps.len();
+    println!(
+        "projected_rows={projected_rows} projected_batches={projected_batches} \
+         projected_bytes={projected_bytes} first_us={first_us} complete_us={complete_us} \
+         full_rows={full_rows} full_batches={full_batches} full_bytes={full_bytes} \
+         full_provider_gaps={full_provider_gaps}"
+    );
+}
+
 #[test]
 fn retiring_a_query_owner_preserves_sibling_registrations_and_drains_workers() {
     use super::super::{

@@ -1,0 +1,55 @@
+name: Measure Windows comparison projection
+
+on:
+  push:
+    branches: [codex/932-service-49e5b609]
+
+permissions:
+  contents: read
+
+jobs:
+  projection:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+      - name: Measure retained System events and verify service count
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Stop'
+          $culture = [Globalization.CultureInfo]::InvariantCulture
+          $env:PROBE_932_TO = [DateTime]::UtcNow.AddMinutes(-1).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", $culture)
+          $test = 'event_log::commands::tests::terminal_delivery::hosted_default_projection_measurement'
+          $lines = @(cargo test --locked -p cmtrace-open --lib --all-features $test -- --exact --ignored --test-threads=1 --show-output 2>&1 | ForEach-Object { $_.ToString() })
+          $status = $LASTEXITCODE
+          if ($status -ne 0 -or $lines -cnotcontains 'running 1 test' -or @($lines -ceq "test $test ... ok").Count -ne 1 -or @($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;').Count -ne 1) {
+            throw 'Projection build or verification failed'
+          }
+          $pattern = '^projected_rows=([1-9][0-9]*) projected_batches=[1-9][0-9]* projected_bytes=[1-9][0-9]* first_us=[0-9]+ complete_us=[0-9]+ full_rows=[1-9][0-9]* full_batches=[1-9][0-9]* full_bytes=[1-9][0-9]* full_provider_gaps=[0-9]+$'
+          $metrics = @($lines -cmatch $pattern)
+          if ($metrics.Count -ne 1 -or !($metrics[0] -cmatch $pattern)) { throw 'Missing or ambiguous aggregate result' }
+          $projected = [long]$Matches[1]
+          $count = 0L
+          try {
+            $xpath = "*[System[TimeCreated[@SystemTime <= '$env:PROBE_932_TO']]]"
+            $query = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new('System', 'LogName', $xpath)
+            $query.ReverseDirection = $true
+            $reader = [System.Diagnostics.Eventing.Reader.EventLogReader]::new($query)
+            try {
+              while ($null -ne ($row = $reader.ReadEvent())) {
+                try { $count++ } finally { $row.Dispose() }
+              }
+              foreach ($entry in $reader.LogStatus) { if ($entry.StatusCode -ne 0) { throw 'gap' } }
+            } finally { $reader.Dispose() }
+          } catch { throw 'Independent Windows service count failed' }
+          Write-Host "reader_rows=$count"
+          if ($count -le 0 -or $count -ne $projected) { throw 'Service population mismatch' }
+          Write-Host $metrics[0]
