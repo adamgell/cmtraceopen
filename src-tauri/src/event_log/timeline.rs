@@ -485,6 +485,7 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         bundle: bundle_from_source(&record.source_label),
         channel: record.channel.clone(),
         provider: record.provider.clone(),
+        provider_missing: record.provider_missing,
         process_id: record.process_id,
         activity_id: normalized_identity(record.activity_id.as_deref()),
         related_activity_id: normalized_identity(record.related_activity_id.as_deref()),

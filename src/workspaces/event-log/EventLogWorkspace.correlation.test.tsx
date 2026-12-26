@@ -458,7 +458,7 @@ describe("the Correlation view in the workspace", () => {
 
   it("keeps an active time range when Escape is pressed on the overview band, which never writes it", async () => {
     await openView();
-    await screen.findByRole("figure");
+    await within(screen.getByTestId("correlation-view")).findByRole("figure", { name: /^Lane plot for / });
     const range = { startMs: T0, endMs: T0 + 60_000 };
     act(() => useEvtxStore.getState().setTimeRange(range));
     const band = screen.getByRole("slider", { name: "Zoom window of the lane plot" });

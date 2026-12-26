@@ -93,6 +93,7 @@ export type TimelineOrigin =
       bundle: string | null;
       channel: string;
       provider: string;
+      providerMissing?: boolean;
       processId: number | null;
       activityId?: string | null;
       relatedActivityId?: string | null;
@@ -290,6 +291,10 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
   if (kind !== "event")
     throw new Error(`Invalid unified timeline: ${path}.kind`);
 
+  const providerMissing = origin.providerMissing;
+  if (providerMissing !== undefined && typeof providerMissing !== "boolean") {
+    throw new Error(`Invalid unified timeline: ${path}.providerMissing`);
+  }
   const eventIdMissing = origin.eventIdMissing;
   if (eventIdMissing !== undefined && typeof eventIdMissing !== "boolean") {
     throw new Error(`Invalid unified timeline: ${path}.eventIdMissing`);
@@ -329,6 +334,7 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
     bundle: timelineNullableString(origin.bundle, `${path}.bundle`),
     channel: timelineString(origin.channel, `${path}.channel`),
     provider: timelineString(origin.provider, `${path}.provider`),
+    ...(providerMissing ? { providerMissing } : {}),
     processId:
       origin.processId == null
         ? null
