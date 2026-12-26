@@ -439,15 +439,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       return stop;
     }
 
-    const page = initialPage.sessionId === status.sessionId &&
-      initialPage.revision === status.revision && initialPage.offset === 0 ? initialPage : null;
-    if (page === null) {
-      cacheRef.current = null;
-      setRun(EMPTY_RUN);
-    } else if (cacheRef.current?.page !== page) {
+    const page = initialPage;
+    if (cacheRef.current?.page !== page) {
       cacheRef.current = { page };
     }
-    const cache: SessionCache = cacheRef.current ?? { page: initialPage };
+    const cache = cacheRef.current;
     if (retryRef.current) {
       retryRef.current = false;
       if (cache.edges !== undefined && !cache.edges.complete) {
@@ -482,9 +478,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
       });
-    const gaps = page === null ? UNKNOWN_CORRELATION_GAPS : readCorrelationGaps(status, page);
-    const preview = page?.unplacedPreview ?? [];
-    const pageTotal = knownTotal(page?.totalUnplaced);
+    const gaps = readCorrelationGaps(status, page);
+    const preview = page.unplacedPreview;
+    const pageTotal = knownTotal(page.totalUnplaced);
     // A contradictory zero would dismiss the pane and announce that nothing remains.
     const unplacedList: UnplacedListData = {
       items: preview,
@@ -534,8 +530,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         let edges = cache.edges;
         if (edges === undefined) {
           // The first reply's preview is enough when it holds every edge that same reply counts.
-          const total = knownTotal(page?.totalEdges);
-          if (page !== null && (total === null || page.edgesPreview.length < total)) {
+          const total = knownTotal(page.totalEdges);
+          if (total === null || page.edgesPreview.length < total) {
             await deps.sleep(settleMs);
             if (cancelled()) return;
           }
@@ -603,7 +599,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         let linked = previous;
         if (!linked || wantedIds.size > 0) {
           update({ nextScan: { state: "running", progress: null, stoppedBy: null, error: null } });
-          if (page !== null && page.nextOffset !== null && wantedIds.size > 0) {
+          if (page.nextOffset !== null && wantedIds.size > 0) {
             await deps.sleep(settleMs);
             if (cancelled()) return;
           }
