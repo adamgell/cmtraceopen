@@ -86,6 +86,7 @@ const timeline: UnifiedTimeline = {
         recordId: 1234,
       },
       reason: "missingTimestamp",
+      message: "Paged event 0",
     },
   ],
   edges: [],
@@ -244,6 +245,27 @@ describe("UnifiedTimelineView", () => {
     expect(screen.queryByText("0 events")).not.toBeInTheDocument();
   });
 
+  it.each(["unplaced", "mixed", "placed"] as const)("distinguishes an individual placeholder from identical genuine timeline text (%s)", (mode) => {
+    const message = "Message omitted by the preview limit";
+    const flags = [{ messageProjected: false }, { messageProjected: true }, {}];
+    const items = mode === "placed"
+      ? flags.map((flag, i) => ({ ...timeline.items[0], timestampMs: i + 1, message, ...flag }))
+      : mode === "mixed" ? timeline.items : [];
+    const unplaced = mode === "placed" ? [] : flags.map((flag) => ({ ...timeline.unplaced[0], message, ...flag }));
+    render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, items, unplaced })} />);
+    const texts = screen.getAllByText(message);
+    expect(texts).toHaveLength(3);
+    texts.forEach((text, index) => {
+      expect(text.textContent).toBe(message);
+      expect.soft(text.getAttribute("aria-description") ?? "").toMatch(index === 1 ? /placeholder/i : /^$/);
+      expect.soft(/placeholder/i.test(text.title)).toBe(index === 1);
+      expect(text.getAttribute("role")).toBe(index === 1 ? "note" : null);
+      expect(text).not.toHaveAttribute("tabindex");
+      if (mode === "placed") expect(text.title).toContain(message);
+    });
+    if (mode !== "placed") expect(screen.getByText("1 of 3 displayed messages is a placeholder.")).toBeInTheDocument();
+  });
+
   it("reports genuine zero counts for a completed empty timeline", () => {
     render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, items: [], unplaced: [] })} />);
     expect(screen.getByText("0 log lines")).toBeInTheDocument();
@@ -283,6 +305,7 @@ describe("UnifiedTimelineView", () => {
       screen.getByText("1 timeline item could not be placed: no timestamp"),
     ).toBeInTheDocument();
     expect(screen.getByText("Enrollment failed")).toBeInTheDocument();
+    expect(screen.getByText("Paged event 0")).toBeInTheDocument();
   });
   it("renders actionable details when every entry is unplaced", () => {
     render(
@@ -294,6 +317,7 @@ describe("UnifiedTimelineView", () => {
     expect(screen.getByText("Security (4624)")).toBeInTheDocument();
     expect(screen.getByText("machine unknown · capture.evtx")).toBeInTheDocument();
     expect(screen.getByText("No timestamp")).toBeInTheDocument();
+    expect(within(screen.getByRole("listitem")).getByText("Paged event 0")).toBeInTheDocument();
   });
 
   it("shows exact, candidate, ambiguous, and coverage states", () => {
@@ -1000,6 +1024,17 @@ describe("the header when a count is not known", () => {
   });
 
   describe("unplaced entries", () => {
+    it.each([true, false])("counts placeholder messages when placed items exist = %s", (placed) => {
+      const unplaced = [
+        { ...timeline.unplaced[0], message: "Message omitted", messageProjected: true },
+        { ...timeline.unplaced[0], message: "Plain text" },
+      ];
+      render(<UnifiedTimelineView {...timelineSessionProps({
+        ...timeline, items: placed ? timeline.items : [], unplaced,
+      })} />);
+      expect(screen.getByText("1 of 2 displayed messages is a placeholder.")).toBeInTheDocument();
+    });
+
     it("says the number is unknown in the header and under the list when the page's total is not a count", () => {
       render(<UnifiedTimelineView {...sessionWith({ totalUnplaced: Number.NaN }, { totalUnplaced: 1 })} />);
       expect(screen.getByText("The number of timeline items that could not be placed is not known")).toBeInTheDocument();

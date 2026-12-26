@@ -347,6 +347,16 @@ function projectEntryForAnalysis(entry: LogEntry): LogEntry {
   };
 }
 
+function omitClippedMessage(original: string, projected: { message: string }): boolean {
+  if (projected.message === original) return false;
+  // A clipped account can lose its domain before native redaction sees it.
+  const start = projected.message.lastIndexOf("…[truncated:");
+  if (start === -1) throw new Error("Missing analysis message digest.");
+  const marker = projected.message.slice(start);
+  projected.message = `Message omitted by the analysis transport limit ${marker}`;
+  return true;
+}
+
 function analysisRecordInput(record: EvtxRecord): {
   input: EventLogAnalysisRecordInput;
   serializedBytes: number;
@@ -368,11 +378,12 @@ function analysisRecordInput(record: EvtxRecord): {
     return { input, serializedBytes: inputBytes };
   }
 
+  const projected = projectRecordForAnalysis(record);
+  const messageOmitted = omitClippedMessage(record.message, projected);
   input = {
-    record: eventLogAnalysisRecordForTransport(
-      projectRecordForAnalysis(record),
-    ),
+    record: eventLogAnalysisRecordForTransport(projected),
     originalSerializedBytes,
+    ...(messageOmitted ? { messageOmitted: true } : {}),
   };
   inputBytes = serializedBytes(input);
   if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
@@ -407,9 +418,12 @@ function analysisEntryInput(displayEntry: LogEntry): {
     return { input, serializedBytes: inputBytes };
   }
 
+  const projected = projectEntryForAnalysis(entry);
+  const messageOmitted = omitClippedMessage(entry.message, projected);
   input = {
-    entry: projectEntryForAnalysis(entry),
+    entry: projected,
     originalSerializedBytes,
+    ...(messageOmitted ? { messageOmitted: true } : {}),
   };
   inputBytes = serializedBytes(input);
   if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
