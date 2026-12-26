@@ -47,31 +47,91 @@ jobs:
               $scope = [Windows.Automation.TreeScope]
               $owner = [Windows.Automation.PropertyCondition]::new($ae::ProcessIdProperty,$p.Id)
               $names = @($path,$name,[IO.Path]::GetFileNameWithoutExtension($name))
+              $s.Remove('selected')
+              $s['identity'] = $false
+              $d = [ordered]@{ tree=$false; selectedNode=$false; label=$false; nativeList=$false; eventColumns=$false; ambiguous=$false; scalarRead=$false; modal=$false; splitLabel=$false; expired=$false }
+              $report[$tag + 'Probe'] = $d
+              if (!('ViewerList' -as [type])) {
+                Add-Type -TypeDefinition @'
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public static class ViewerList {
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int size);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+            public static long Count(IntPtr root, IntPtr list, uint owner) {
+              uint pid;
+              if (!IsChild(root,list) || !IsWindowVisible(list) || GetWindowThreadProcessId(list,out pid)==0 || pid!=owner) return -1;
+              var cls = new StringBuilder(256);
+              if (GetClassName(list,cls,256)==0) return -1;
+              var name = cls.ToString();
+              if (name!="SysListView32" && !name.StartsWith("WindowsForms10.SysListView32.",StringComparison.OrdinalIgnoreCase)) return -1;
+              // LVM_GETITEMCOUNT returns only the number of items in this visible child list.
+              IntPtr result;
+              return SendMessageTimeout(list,0x1004,IntPtr.Zero,IntPtr.Zero,3,500,out result)==IntPtr.Zero ? -1 : result.ToInt64();
+            }
+          }
+          '@
+              }
               $timer = [Diagnostics.Stopwatch]::StartNew()
               $stable = 0
+              $lastHandle = 0
               while ($timer.Elapsed.TotalSeconds -lt 45) {
                 Start-Sleep -Milliseconds 500
                 if ($p.HasExited) { return }
                 $windows = @($ae::RootElement.FindAll($scope::Children,$owner) | Where-Object { !$_.Current.IsOffscreen })
-                if ($windows.Count -gt 1) { $stable = 0; continue }
-                if (!$windows.Count) { $stable = 0; continue }
+                if ($windows.Count -ne 1) { $stable = 0; continue }
                 $w = $windows[0]
                 if ($w.Current.Name -notmatch '^Event Viewer\b' -or !$w.Current.IsEnabled) { $stable = 0; continue }
                 $s.visible = $true
+                $labels = 0
                 $selected = @()
-                $counts = @()
-                foreach ($e in $w.FindAll($scope::Descendants,$owner)) {
+                $lists = @()
+                try {
+                foreach ($e in $w.FindAll($scope::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
                   $c = $e.Current
                   if ($c.IsOffscreen) { continue }
-                  if ($c.ControlType -eq $ct::Window) { return }
-                  if ($c.ControlType -eq $ct::TreeItem -and $e.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) { $selected += $c.Name }
-                  if ($c.ControlType -in @($ct::Text, $ct::Pane, $ct::Custom) -and $c.Name -match '(?:^|\s)Number of events:\s*(\d+)\s*$') { $counts += $Matches[1] }
+                  if ($c.ControlType -eq $ct::Window) {
+                    $modal = $null
+                    if ($e.TryGetCurrentPattern([Windows.Automation.WindowPattern]::Pattern,[ref]$modal) -and $modal.Current.IsModal) { $d.modal = $true; return }
+                  }
+                  if ($c.ControlType -eq $ct::TreeItem) {
+                    $d.tree = $true
+                    $pattern = $null
+                    if ($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern) -and $pattern.Current.IsSelected) {
+                      $d.selectedNode = $true
+                      $selected += $c.Name.Trim()
+                    }
+                  }
+                  if ($c.ControlType -in @($ct::Text,$ct::Header,$ct::Pane,$ct::Custom)) {
+                    if ($c.Name -match 'Number of events:') { $d.splitLabel = $true }
+                    $label = ($c.Name -replace '\s+Number of events:\s*\d+\s*$','').Trim()
+                    if ($label -in $names) { $labels++; $d.label = $true }
+                  }
+                  # Identify the event list by its native class and its English columns.
+                  if (!$c.NativeWindowHandle -or $c.ClassName -notmatch '^(?:SysListView32$|WindowsForms10\.SysListView32\.)') { continue }
+                  $d.nativeList = $true
+                  $headers = @($e.FindAll($scope::Descendants,$owner) | Where-Object { $_.Current.ControlType -eq $ct::HeaderItem } | ForEach-Object { $_.Current.Name.Trim() })
+                  if ('Event ID' -in $headers -and 'Level' -in $headers -and 'Source' -in $headers) {
+                    $d.eventColumns = $true
+                    $lists += $c.NativeWindowHandle
+                  }
                 }
-                if ($selected.Count -gt 1 -or $counts.Count -gt 1) { return }
-                $s.selected = $selected.Count -eq 1 -and $selected[0] -in $names
-                $s.countVisible = $counts.Count -eq 1
-                $s.countMatches = $s.countVisible -and $counts[0] -eq "$expected"
-                if ($s.selected -and $s.countMatches) { $stable++ } else { $stable = 0 }
+                } catch [Windows.Automation.ElementNotAvailableException] { $d.expired = $true; $stable = 0; continue }
+                if ($selected.Count -gt 1 -or $lists.Count -gt 1) { $d.ambiguous = $true; $stable = 0; continue }
+                $s.identity = if ($selected.Count) { $selected[0] -in $names } else { $labels -ge 1 }
+                $s.countVisible = $lists.Count -eq 1
+                $s.countMatches = $false
+                if (!$s.identity -or !$s.countVisible) { $stable = 0; continue }
+                $h = $lists[0]
+                $count = [ViewerList]::Count([IntPtr]$w.Current.NativeWindowHandle,[IntPtr]$h,$p.Id)
+                if ($count -ge 0) { $d.scalarRead = $true }
+                $s.countMatches = $count -eq $expected
+                if ($h -ne $lastHandle) { $stable = 0; $lastHandle = $h }
+                if ($s.countMatches) { $stable++ } else { $stable = 0 }
                 if ($stable -ge 3 -and !$p.HasExited -and $timer.Elapsed.TotalSeconds -lt 45) { $s.stable = $true; return }
               }
             } finally {
