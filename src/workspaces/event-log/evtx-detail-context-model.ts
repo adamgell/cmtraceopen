@@ -81,7 +81,7 @@ import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 export const DETAIL_CONTEXT_HALF_WIDTH_MS = 300_000;
 export const DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS = [5_000, 30_000, 120_000] as const;
 /** Spec 8.13 item 7: the 12 nearest items. */
-const DETAIL_CONTEXT_ROW_CAP = 12;
+export const DETAIL_CONTEXT_ROW_CAP = 12;
 /** The eyebrow: "Context ±5 min". */
 export const DETAIL_CONTEXT_TITLE = `Context ${windowWidthLabel(DETAIL_CONTEXT_HALF_WIDTH_MS)}`;
 /** The eyebrow's right side. */

@@ -138,11 +138,8 @@ describe("when the section reads its window", () => {
       : "12 nearest of the 36 entries read");
   });
 
-  it("finds the nearest 12 when an earlier burst exhausts the first five-second probe", async () => {
+  function makeBurstDeps(items: ReturnType<typeof eventItem>[]) {
     const { deps, queryWindow, queryTimelinePage } = makeDeps();
-    const burst = Array.from({ length: 6_000 }, (_, i) => eventItem(100 + i, t - 4_000));
-    const nearest = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + i));
-    const items = [...burst, ...nearest];
     const totalItems = items.length;
     queryWindow.mockImplementation(async (sessionId, startMs, endMs, limit) => {
       const matching = items.filter((item) => item.timestampMs >= startMs && item.timestampMs <= endMs);
@@ -167,6 +164,13 @@ describe("when the section reads its window", () => {
       };
     });
 
+    return { deps, queryWindow, queryTimelinePage };
+  }
+
+  it("finds the nearest 12 when an earlier burst exhausts the first five-second probe", async () => {
+    const burst = Array.from({ length: 6_000 }, (_, i) => eventItem(100 + i, t - 4_000));
+    const nearest = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + i));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...burst, ...nearest]);
     render(tree({ deps }));
     await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
     const rows = within(section()).getAllByRole("listitem");
@@ -178,35 +182,16 @@ describe("when the section reads its window", () => {
     expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBeLessThanOrEqual(6);
   });
 
-  it("proves the nearest 12 when the sixth page passes a dense tie just before the selection", async () => {
-    const { deps, queryWindow, queryTimelinePage } = makeDeps();
-    const earlier = Array.from({ length: 4_999 }, (_, i) => eventItem(14_998 - i, t - 1));
+  it.each([
+    [4_999, 1],
+    [5_000, 1],
+    [5_000, 2],
+    [5_001, 2],
+  ])("proves the nearest 12 when the sixth page passes %i tied entries %i ms before the selection", async (count, distance) => {
+    const earlier = Array.from({ length: count }, (_, i) => eventItem(10_000 + count - 1 - i, t - distance));
     const selected = eventItem(20, t);
-    const later = Array.from({ length: 1_001 }, (_, i) => eventItem(20_000 + i, t + 2));
-    const items = [...earlier, selected, ...later];
-    const totalItems = items.length;
-    queryWindow.mockImplementation(async (sessionId, startMs, endMs, limit) => {
-      const matching = items.filter((item) => item.timestampMs >= startMs && item.timestampMs <= endMs);
-      const offset = items.filter((item) => item.timestampMs < startMs).length;
-      const page = matching.slice(0, limit);
-      const omittedItems = matching.length - page.length;
-      return {
-        ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, page),
-        offset, totalItems, windowItems: matching.length, omittedItems,
-        nextOffset: omittedItems > 0 ? offset + page.length : null,
-        serializedBytes: 1_000_000,
-      };
-    });
-    queryTimelinePage.mockImplementation(async (sessionId, offset, limit) => {
-      const page = items.slice(offset, offset + limit);
-      const next = offset + page.length;
-      return {
-        sessionId, revision: STATUS.revision, offset, nextOffset: next < totalItems ? next : null,
-        totalItems, eventItems: totalItems, logItems: 0, totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 0,
-        items: page, serializedBytes: 1_000_000, coverageGapSources: null,
-        unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [],
-      };
-    });
+    const later = Array.from({ length: 1_001 }, (_, i) => eventItem(20_000 + i, t + distance + 1));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, selected, ...later]);
 
     render(tree({ deps }));
     await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));

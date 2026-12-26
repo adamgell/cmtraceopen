@@ -121,6 +121,8 @@ export function visibleCorrelationWindow(
 
 export interface CorrelationWindowWidening {
   narrowHalfWidthsMs: readonly number[];
+  /** A full display of rows worth seeking beyond the last continuation. */
+  targetRows?: number;
   hasEnough: (window: LoadedCorrelationWindow) => boolean;
 }
 
@@ -300,13 +302,14 @@ async function readCorrelationWindow(
       return result("budget", null);
     }
     if (calls >= maxCalls) return result("callLimit", null);
-    // Continue until the last guaranteed reply: a prefix can prove the nearest rows without
-    // finishing the window. Narrow only if still before the center and one page cannot finish.
+    // Prefer a contiguous final page when its full requested size would leave less than a
+    // display unread. It can finish a boundary tie and prove proximity without finishing the window.
     const last = items[items.length - 1];
     const lastReply = calls + 1 === maxCalls || byteBudget - retainedBytes < 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
     if (
       input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0] &&
-      lastReply && last && last.timestampMs < centerMs && remaining > limit
+      lastReply && last && last.timestampMs < centerMs &&
+      input.widening.targetRows !== undefined && remaining - limit >= input.widening.targetRows
     ) {
       const narrower = await readCorrelationWindow({
         ...input,
