@@ -1588,6 +1588,24 @@ describe("what the model and the loader may import", () => {
 describe("what a click on a marker does (#842, A1 ruling 6)", () => {
   const origin = (n: number) => eventItem(n, T0).origin;
 
+  it("selects the addressed duplicate after reordering and refuses its remaining twin", () => {
+    const item = eventItem(1, T0);
+    if (item.origin.kind !== "event") throw new Error("an event origin");
+    const first = recordFor(1);
+    const twin: EvtxRecord = { ...first, id: first.id + 1000 };
+    const addressed = { ...item.origin, inputOrdinal: 1 };
+    const inputRecords = [first, twin];
+
+    expect(resolveMarkerClick(addressed, [twin, first], undefined, false, inputRecords)).toEqual({
+      kind: "select",
+      recordId: twin.id,
+    });
+    expect(resolveMarkerClick(addressed, [first], undefined, false, inputRecords)).toEqual({
+      kind: "nothing",
+      selectability: "notLoaded",
+    });
+  });
+
   it("selects the record when exactly one loaded record matches the entry", () => {
     const click = resolveMarkerClick(origin(1), [recordFor(1), recordFor(2)]);
     expect(click).toEqual({ kind: "select", recordId: recordFor(1).id });

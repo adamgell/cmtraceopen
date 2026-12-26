@@ -119,7 +119,8 @@ describe("filterTableToChain", () => {
     const { chain, origins } = pair({ items: [] });
     const result = filterTableToChain({ chain, origins, edgeInputComplete: true });
     const text = result.applied === false ? result.text : "";
-    expect(text).toContain("2 entries of this chain could not be matched to a record because their timeline items were not read.");
+    expect(text).toContain("2 entries of this chain could not be matched to a record.");
+    expect(text).not.toContain("were not read");
     expect(text).not.toMatch(/no loaded events?|not loaded/i);
   });
 

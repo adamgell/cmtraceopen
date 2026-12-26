@@ -2181,16 +2181,13 @@ export async function closeEventLogExportSession(
 export interface EventLogAnalysisRecordInput {
   record: EvtxRecord;
   originalSerializedBytes: number | null;
+  messageOmitted?: true;
 }
 
 export interface EventLogAnalysisLogEntryInput {
   entry: LogEntry;
   originalSerializedBytes: number | null;
-}
-
-interface EventLogAnalysisTransportRecord {
-  record: EvtxRecord;
-  originalSerializedBytes: number | null;
+  messageOmitted?: true;
 }
 
 // Keep an unsafe numeric ID in the u64 transport range while the optional text field carries its
@@ -2229,10 +2226,10 @@ export function eventLogAnalysisRecordForTransport(
 
 function transportDiagnosisRecords(
   records: EventLogAnalysisRecordInput[],
-): EventLogAnalysisTransportRecord[] {
-  return records.map(({ record, originalSerializedBytes }) => ({
+): EventLogAnalysisRecordInput[] {
+  return records.map(({ record, ...input }) => ({
     record: eventLogAnalysisRecordForTransport(record),
-    originalSerializedBytes,
+    ...input,
   }));
 }
 

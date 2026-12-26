@@ -5,15 +5,18 @@
  * the same way: the correlation dock now, the Details pane in the rail for the context list (#843).
  * Outside a provider it reads as no session.
  *
- * Only the identity is provided. A consumer that pairs what it read with another reader's data (the
+ * The session provides its identity and original input slots. A consumer pairing two readers’ data (the
  * dock pairs a window with the counts-only chain model) compares session keys (`sessionKeyOf`), never
  * ids alone: the revision moves with every append.
  */
 import { createContext, useContext, type ReactNode } from "react";
 import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
+import type { EvtxRecord } from "./types";
 import type { CorrelationStage } from "./useEvtxCorrelation";
 
-export type EvtxAnalysisSession = Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision">;
+export type EvtxAnalysisSession = Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision"> & {
+  inputRecords?: readonly EvtxRecord[];
+};
 
 const EvtxAnalysisSessionContext = createContext<EvtxAnalysisSession | null>(null);
 

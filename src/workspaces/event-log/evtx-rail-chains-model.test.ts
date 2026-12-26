@@ -324,8 +324,12 @@ describe("selectedRecordRowId", () => {
   };
 
   it("is the row of the one entry that names the record", () => {
-    expect(selectedRecordRowId(only(1), data)).toBe(data.model!.chains[0]!.id);
-    expect(selectedRecordRowId(only(2), data)).toBe(data.model!.chains[0]!.id);
+    const first = only(1);
+    const second = only(2);
+    const snapshot = { ...data, inputRecords: [first, second] };
+    expect(selectedRecordRowId(first, snapshot)).toBe(data.model!.chains[0]!.id);
+    expect(selectedRecordRowId(second, snapshot)).toBe(data.model!.chains[0]!.id);
+    expect(selectedRecordRowId({ ...first }, snapshot)).toBeNull();
   });
 
   it("selects no row when the unplaced preview leaves the origin lookup incomplete", () => {
@@ -335,10 +339,15 @@ describe("selectedRecordRowId", () => {
   it("is the STRONGEST row the entry is in", () => {
     // Entry 2 is in an exact pair (1, 2) and in an ambiguous group (2, 3, 4).
     const edges = [synthetic("e1", rid(1), rid(2)), ...fixtureEdges("group3", 1)];
-    const both = makeData({ items: itemsFor(edges), edges });
+    const second = recordFor(2);
+    const third = recordFor(3);
+    const both = {
+      ...makeData({ items: itemsFor(edges), edges }),
+      inputRecords: [recordFor(1), second, third, recordFor(4)],
+    };
     expect(both.model!.rowsByMember.get(rid(2))!.map((row) => row.strength)).toEqual(["exact", "ambiguous"]);
-    expect(selectedRecordRowId(recordFor(2), both)).toBe(both.model!.rowsByMember.get(rid(2))![0]!.id);
-    expect(selectedRecordRowId(recordFor(3), both)).toBe(both.model!.rowsByMember.get(rid(3))![0]!.id);
+    expect(selectedRecordRowId(second, both)).toBe(both.model!.rowsByMember.get(rid(2))![0]!.id);
+    expect(selectedRecordRowId(third, both)).toBe(both.model!.rowsByMember.get(rid(3))![0]!.id);
     expect(both.model!.rowsByMember.get(rid(3))![0]!.strength).toBe("ambiguous");
   });
 
@@ -397,9 +406,12 @@ describe("selectedRecordRowId", () => {
     });
     const origins = new Map(snapshot.origins);
     origins.set(timelineOriginId(origin), origin);
-    const loaded = { ...snapshot, origins };
-    expect(selectedRecordRowId({ ...only(1), timestampEpoch: null }, loaded)).toBe(loaded.model!.chains[0]!.id);
-    expect(selectedRecordRowId(only(1), loaded)).toBeNull();
+    const record = { ...only(1), timestampEpoch: null };
+    const timed = only(1);
+    const loaded = { ...snapshot, origins, inputRecords: [record] };
+    expect(selectedRecordRowId(record, loaded)).toBe(loaded.model!.chains[0]!.id);
+    expect(selectedRecordRowId(timed, loaded)).toBeNull();
+    expect(selectedRecordRowId(timed, { ...loaded, inputRecords: [timed] })).toBeNull();
   });
   it("is null before the entries are read, even if some entries are at hand, and with no model", () => {
     expect(selectedRecordRowId(only(1), pair({ hasItems: false, stage: "edgesOnly" }))).toBeNull();

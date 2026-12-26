@@ -10,8 +10,6 @@ import type { LogEntry, LogSource, PlatformKind } from "../../types/log";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
 import type { EvtxTimeRange } from "./evtx-filter";
 
-const MAX_TIMELINE_MESSAGE_BYTES = 8 * 1024;
-
 /**
  * A path as the platform compares it: Windows takes either separator and ignores case, every other
  * platform takes `/` only and keeps case. This is the one normalisation for deciding whether two
@@ -90,6 +88,8 @@ export type TimelineOrigin =
       kind: "event";
       /** Stable source/channel identity plus EventRecordID; unaffected by live UI reindexing. */
       stableId: string;
+      /** Position in this session's appended record array, before timeline sorting. */
+      inputOrdinal?: number;
       source: string;
       machine: string | null;
       bundle: string | null;
@@ -133,10 +133,10 @@ export interface TimelineItem {
 }
 
 export interface UnplacedItem {
+  message: string;
+  messageProjected?: boolean;
   origin: TimelineOrigin;
   reason: "missingTimestamp";
-  /** A bounded message preview, or null when the preview budget omitted it. */
-  message: string | null;
 }
 
 export type TimelineCorrelationKeyKind =
@@ -323,8 +323,16 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
     "recordIdText",
     path,
   );
+  const inputOrdinal = origin.inputOrdinal;
+  if (
+    inputOrdinal !== undefined &&
+    (typeof inputOrdinal !== "number" || !Number.isSafeInteger(inputOrdinal) || inputOrdinal < 0)
+  ) {
+    throw new Error(`Invalid unified timeline: ${path}.inputOrdinal`);
+  }
   return {
     kind,
+    ...(inputOrdinal === undefined ? {} : { inputOrdinal }),
     stableId: timelineString(origin.stableId, `${path}.stableId`),
     source: timelineString(origin.source, `${path}.source`),
     machine: timelineNullableString(origin.machine, `${path}.machine`),
@@ -444,12 +452,17 @@ function decodeTimelineEdge(
   };
 }
 
-function decodeTimelineItem(value: unknown, path: string): TimelineItem {
-  const item = timelineRecord(value, path);
-  const messageProjected = item.messageProjected;
-  if (messageProjected !== undefined && typeof messageProjected !== "boolean") {
+function decodeMessageProjection(item: TimelineRecord, path: string): { messageProjected?: boolean } {
+  const { messageProjected } = item;
+  if (messageProjected === undefined) return {};
+  if (typeof messageProjected !== "boolean") {
     throw new Error(`Invalid unified timeline: ${path}.messageProjected`);
   }
+  return { messageProjected };
+}
+
+function decodeTimelineItem(value: unknown, path: string): TimelineItem {
+  const item = timelineRecord(value, path);
   return {
     timestampMs: timelineNumber(item.timestampMs, `${path}.timestampMs`),
     severity: timelineEnum(
@@ -458,26 +471,24 @@ function decodeTimelineItem(value: unknown, path: string): TimelineItem {
       TIMELINE_SEVERITIES,
     ),
     message: timelineString(item.message, `${path}.message`),
-    ...(messageProjected === undefined ? {} : { messageProjected }),
+    ...decodeMessageProjection(item, path),
     origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
   };
 }
 
 function decodeUnplacedItem(value: unknown, path: string): UnplacedItem {
   const item = timelineRecord(value, path);
-  const message = item.message === null ? null : timelineString(item.message, `${path}.message`);
-  if (
-    message !== null &&
-    (message.length > MAX_TIMELINE_MESSAGE_BYTES || new TextEncoder().encode(message).length > MAX_TIMELINE_MESSAGE_BYTES)
-  ) {
-    throw new Error(`Invalid timeline: ${path}.message exceeds the 8 KiB preview limit.`);
+  const message = timelineString(item.message, `${path}.message`);
+  if (message.length > 8192 || utf8Encoder.encode(message).byteLength > 8192) {
+    throw new Error(`Invalid unified timeline: ${path}.message`);
   }
   return {
+    message,
+    ...decodeMessageProjection(item, path),
     origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
     reason: timelineEnum(item.reason, `${path}.reason`, [
       "missingTimestamp",
     ] as const),
-    message,
   };
 }
 

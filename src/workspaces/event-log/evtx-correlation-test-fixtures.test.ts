@@ -55,7 +55,8 @@ describe("makeData and the states of the unplaced list", () => {
 
 describe("makeData derives the unplaced evidence from the list, as the hook does", () => {
   const item = (n: number) => ({
-    message: "", reason: "missingTimestamp" as const,
+    reason: "missingTimestamp" as const,
+    message: `message ${n}`,
     origin: {
       kind: "log" as const,
       file: `C:\\Logs\\a${n}.log`,

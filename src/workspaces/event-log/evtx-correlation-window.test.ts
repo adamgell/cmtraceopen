@@ -174,6 +174,13 @@ function everySecond(count: number, before = 0): number[] {
 }
 
 describe("what it asks for", () => {
+  it("retains the original input records by reference", async () => {
+    const inputRecords: never[] = [];
+    const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 1_000], replyCap: 1 });
+    const window = await engine.load({ status: { ...STATUS, inputRecords } });
+    expect(window.inputRecords).toBe(inputRecords);
+  });
+
   it("keeps a complete centered probe when a wider prefix stops short of the center with fewer rows", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 1_000], replyCap: 1 });
     const window = await engine.load({

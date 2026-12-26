@@ -16,8 +16,7 @@
  *   preview's length.
  * - The spec's row caption names text-log lines. Events with no parseable timestamp are on the same
  *   list, so that sentence is used only when the list is complete and every item is a log line.
- * - The engine sends bounded message previews. The display counts the previews omitted by the
- *   memory or response budget separately from omitted entries.
+ * - The pane displays the engine's bounded message. Clipboard rows contain origin metadata only.
  */
 import { getBaseName } from "../../lib/file-paths";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
@@ -55,11 +54,13 @@ export interface UnplacedRow {
   label: string;
   /** `originContext`: machine and source. */
   context: string;
+  /** The engine's bounded preview, shown only in the pane. */
+  message: string;
+  messageProjected: boolean;
   /** `originDetail`, for a tooltip. */
   detail: string;
   /** `line 7` for a log line, `record 88456` (or `no record ID`) for an event. Never a time. */
   position: string;
-  message: string | null;
   /** The log file, for a log line; null for an event. */
   file: string | null;
   /** The 1-based line, for a log line; null for an event. */
@@ -88,8 +89,9 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
     originId,
     label: originLabel(origin),
     context: originContext(origin),
-    detail: originDetail(origin),
     message: item.message,
+    messageProjected: item.messageProjected === true,
+    detail: originDetail(origin),
   };
   if (isEventOrigin(origin)) {
     const record = engineRecordIdentity(origin.recordIdText, origin.recordId);
@@ -177,6 +179,18 @@ export function unplacedHeader(view: UnplacedView): string {
     : `${count(view.total)} items carry no timestamp. ${NO_ORDER}`;
 }
 
+/** Count visible messages only. Unlisted rows have their own omission notice. */
+export function unplacedMessageNotice(
+  rows: readonly Pick<UnplacedItem, "message" | "messageProjected">[],
+): string | null {
+  const shown = rows.filter((row) => row.message.length > 0);
+  const projected = shown.filter((row) => row.messageProjected).length;
+  if (projected === 0) return null;
+  if (shown.length === 1) return "The displayed message is a placeholder.";
+  const noun = projected === 1 ? "is a placeholder" : "are placeholders";
+  return `${count(projected)} of ${count(shown.length)} displayed messages ${noun}.`;
+}
+
 /** The line after the rows when the cap or the engine's preview left some out, or null when none. */
 export function unplacedOmittedNotice(view: UnplacedView): string | null {
   const shown = view.rows.length;
@@ -189,21 +203,13 @@ export function unplacedOmittedNotice(view: UnplacedView): string | null {
   return `Showing the first ${count(shown)} of ${count(view.total)}; ${count(view.omitted)} omitted. The engine returns a bounded preview, so the others cannot be listed here.`;
 }
 
-export function unplacedMessageNotice(view: UnplacedView): string | null {
-  const omitted = view.rows.filter((row) => row.message === null).length;
-  if (omitted === 0) return null;
-  return omitted === 1
-    ? "1 shown entry has a message preview omitted by the limit."
-    : `${count(omitted)} shown entries have message previews omitted by the limit.`;
-}
-
 /** One row as a line of text: kind, label, context, and where it is. No time. */
 function unplacedRowText(row: UnplacedRow): string {
   return `${row.chip}  ${row.label}  ${row.context}  (${row.position})`;
 }
 
 /**
- * "Copy as text" copies the entry labels and coverage counts. Message previews stay in the pane.
+ * Copy the header, caption, source metadata and omission count. Leave message previews in the pane.
  */
 export function unplacedCopyText(view: UnplacedView): string {
   const lines = [unplacedHeader(view), notPlacedCaption(view), ""];

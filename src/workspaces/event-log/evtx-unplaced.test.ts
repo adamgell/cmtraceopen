@@ -1,6 +1,6 @@
 /**
  * The pure words and rules of the "Not placed" pane (spec 8.11a), over `UnplacedItem` objects shaped
- * exactly as the engine serializes them (origin and reason, nothing else).
+ * exactly as the engine serializes them, including the bounded message.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -14,6 +14,7 @@ import {
   unplacedCopyText,
   unplacedHeader,
   unplacedOmittedNotice,
+  unplacedMessageNotice,
   type UnplacedListInput,
 } from "./evtx-unplaced";
 import { EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT } from "./evtx-timeline-paging";
@@ -23,7 +24,8 @@ import type { UnplacedItem } from "./unified-timeline";
 
 function logItem(n: number, file = `C:\\Logs\\ccm${n % 3}.log`): UnplacedItem {
   return {
-    message: "", reason: "missingTimestamp",
+    reason: "missingTimestamp",
+    message: `message ${n}`,
     origin: {
       kind: "log",
       file,
@@ -39,7 +41,8 @@ function logItem(n: number, file = `C:\\Logs\\ccm${n % 3}.log`): UnplacedItem {
 
 function eventItem(n: number, recordIdText: string | null = String(88_000 + n)): UnplacedItem {
   return {
-    message: "", reason: "missingTimestamp",
+    reason: "missingTimestamp",
+    message: `message ${n}`,
     origin: {
       kind: "event",
       stableId: `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`,
@@ -63,6 +66,14 @@ const list = (items: UnplacedItem[], total: number | null = items.length): Unpla
 });
 
 describe("the cap and what it left out", () => {
+  it("counts only flagged messages in the displayed rows, even with an unknown total", () => {
+    const projected = { ...logItem(1), messageProjected: true };
+    const view = describeUnplaced(list([projected, logItem(1), projected], null), 2);
+    expect(unplacedMessageNotice(view.rows)).toBe("1 of 2 displayed messages is a placeholder.");
+    expect(unplacedMessageNotice([logItem(1)])).toBeNull();
+    expect(unplacedMessageNotice([])).toBeNull();
+  });
+
   it("lists at most 100 rows and counts the rest from the engine's count, not the preview's length", () => {
     const view = describeUnplaced(list(many(100), 5_000));
     expect(view.rows).toHaveLength(100);

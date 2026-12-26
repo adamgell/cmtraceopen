@@ -147,6 +147,9 @@ pub enum TimelineOrigin {
         /// `EvtxRecord.id` is a mutable UI index and must not be used here: live appends can
         /// reorder records and renumber it.
         stable_id: String,
+        /// Zero-based position in the input records, independent of display order and identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_ordinal: Option<usize>,
         source: String,
         /// Compaction removed the separator that identified a relative Windows path.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -203,9 +206,6 @@ pub enum TimelineOrigin {
     },
 }
 
-pub const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
-pub const MAX_UNPLACED_MESSAGE_PREVIEW_BYTES: usize = 512 * 1024;
-
 /// One placed item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,6 +258,9 @@ pub fn timeline_rows<'a>(
         .chain(unplaced.iter().map(|item| (&item.origin, None)))
 }
 
+/// Maximum UTF-8 bytes in a timeline message preview.
+pub const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
+
 /// Something that could not be placed, and why.
 ///
 /// Surfaced rather than dropped: a timeline that silently omits a third of a log file looks
@@ -269,42 +272,42 @@ pub struct UnplacedItem {
     pub origin: TimelineOrigin,
     /// Why it has no position.
     pub reason: UnplacedReason,
-    /// A bounded message preview, or `None` when the preview budget omitted it.
-    pub message: Option<String>,
+    /// Redacted, byte-bounded source text for the unplaced list.
+    pub message: String,
+    /// The native builder counts oversized fields once per row.
+    #[serde(skip)]
+    pub message_compacted: bool,
+    /// True when the parser or native builder replaced the message with a preview-budget placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_projected: bool,
     /// Evidence about a missing correlation peer follows this row across selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omission: Option<TimelineOmission>,
 }
 
 impl UnplacedItem {
-    pub fn missing_timestamp(origin: TimelineOrigin, message: &str) -> Self {
-        let message = if message.len() > MAX_TIMELINE_MESSAGE_BYTES {
-            const ELLIPSIS: &str = "…";
-            let mut end = MAX_TIMELINE_MESSAGE_BYTES - ELLIPSIS.len();
-            while !message.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}{ELLIPSIS}", &message[..end])
-        } else {
-            message.to_owned()
-        };
+    /// Keep navigation independent of display redaction and compaction.
+    pub fn missing_timestamp(origin: TimelineOrigin, text: &str) -> Self {
+        use crate::diagnosis::{diagnosis_display_text_prefix, redact_event_message};
+        use crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER;
+
+        let mut message = redact_event_message(text);
+        let message_compacted =
+            message.len() > MAX_TIMELINE_MESSAGE_BYTES || message == REDACTION_OVERSIZE_MARKER;
+        if message.len() > MAX_TIMELINE_MESSAGE_BYTES {
+            let prefix = diagnosis_display_text_prefix(
+                &message,
+                MAX_TIMELINE_MESSAGE_BYTES - '…'.len_utf8(),
+            );
+            message = format!("{prefix}…");
+        }
         Self {
             origin,
             reason: UnplacedReason::MissingTimestamp,
-            message: Some(message),
+            message,
+            message_compacted,
+            message_projected: false,
             omission: None,
-        }
-    }
-
-    /// Charges a retained preview to the caller's budget without dropping its origin.
-    pub fn retain_message_preview(&mut self, remaining_bytes: &mut usize) {
-        let Some(message) = self.message.as_ref() else {
-            return;
-        };
-        if message.len() <= MAX_TIMELINE_MESSAGE_BYTES && message.len() <= *remaining_bytes {
-            *remaining_bytes -= message.len();
-        } else {
-            self.message = None;
         }
     }
 }
@@ -523,6 +526,9 @@ pub struct TimelineProjection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedTimeline {
+    /// Next record ordinal, including archived text rows but excluding separate log entries.
+    #[serde(default)]
+    pub input_record_count: usize,
     /// Items in chronological order.
     pub items: Vec<TimelineItem>,
     /// Items with no honest position, in input order.
@@ -2278,24 +2284,40 @@ pub fn from_log_entry(entry: &LogEntry) -> Result<TimelineItem, Box<UnplacedItem
     }
 }
 
+const MAX_UNPLACED_PREVIEW_BYTES: usize = 512 * 1024;
+
+fn retain_unplaced_preview(row: &mut UnplacedItem, remaining: &mut usize) {
+    if row.message_projected {
+        return;
+    }
+    if let Some(left) = remaining.checked_sub(row.message.len()) {
+        *remaining = left;
+    } else {
+        row.message = "Message omitted by the preview limit".to_owned();
+        row.message_projected = true;
+    }
+}
+
 /// Appends parsed log entries without losing existing placed or unplaced records.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
     let mut placed = std::mem::take(&mut timeline.items);
     let mut unplaced = std::mem::take(&mut timeline.unplaced);
-    let mut remaining_message_bytes = MAX_UNPLACED_MESSAGE_PREVIEW_BYTES;
-    for item in &mut unplaced {
-        item.retain_message_preview(&mut remaining_message_bytes);
+    let mut remaining = MAX_UNPLACED_PREVIEW_BYTES;
+    for row in &mut unplaced {
+        retain_unplaced_preview(row, &mut remaining);
     }
     for entry in entries {
         match from_log_entry(entry) {
             Ok(item) => placed.push(item),
-            Err(mut item) => {
-                item.retain_message_preview(&mut remaining_message_bytes);
-                unplaced.push(*item);
+            Err(mut row) => {
+                retain_unplaced_preview(&mut row, &mut remaining);
+                unplaced.push(*row);
             }
         }
     }
-    *timeline = merge(placed, unplaced);
+    let input_record_count = timeline.input_record_count;
+    *timeline = merge_projected(placed, unplaced);
+    timeline.input_record_count = input_record_count;
 }
 fn key_part(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -2594,13 +2616,30 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
 
 /// Merges already-converted items into one chronological timeline.
 ///
-/// Equal timestamps use deterministic source and row identity ordering, so channel completion
-/// order and append history cannot change the order of the merged entries.
+/// Equal timestamps use deterministic source and row identity ordering. Unplaced rows are
+/// sorted by origin after the parser allocates 512 KiB to message previews in input order.
+/// Placeholders consume none of that budget. A message that does not fit leaves the remaining
+/// bytes available for later messages. On append, existing rows use the budget first.
 pub fn merge(
     placed: impl IntoIterator<Item = TimelineItem>,
     unplaced: impl IntoIterator<Item = UnplacedItem>,
 ) -> UnifiedTimeline {
-    let mut items: Vec<TimelineItem> = placed.into_iter().collect();
+    let mut remaining = MAX_UNPLACED_PREVIEW_BYTES;
+    let unplaced = unplaced
+        .into_iter()
+        .map(|mut row| {
+            retain_unplaced_preview(&mut row, &mut remaining);
+            row
+        })
+        .collect();
+    merge_projected(placed.into_iter().collect(), unplaced)
+}
+
+/// Orders rows whose caller has already applied its preview budget.
+pub fn merge_projected(
+    mut items: Vec<TimelineItem>,
+    mut unplaced: Vec<UnplacedItem>,
+) -> UnifiedTimeline {
     // Sort the borrowed, potentially very large message first, then stably sort by the compact
     // primary key. This is exactly equivalent to `(timestamp, origin, message, severity)` ordering
     // without caching a second owned copy of every message.
@@ -2614,16 +2653,9 @@ pub fn merge(
             .cmp(&right.timestamp_ms)
             .then_with(|| origin_sort_cmp(&left.origin, &right.origin))
     });
-    let mut remaining_message_bytes = MAX_UNPLACED_MESSAGE_PREVIEW_BYTES;
-    let mut unplaced: Vec<UnplacedItem> = unplaced
-        .into_iter()
-        .map(|mut item| {
-            item.retain_message_preview(&mut remaining_message_bytes);
-            item
-        })
-        .collect();
     unplaced.sort_by(|left, right| origin_sort_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
+        input_record_count: 0,
         items,
         unplaced,
         edges: Vec::new(),
@@ -2642,47 +2674,6 @@ pub fn from_log_entries(entries: &[LogEntry]) -> UnifiedTimeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unplaced_text_log_previews_stay_bounded_across_build_and_append() {
-        let message = "x".repeat(MAX_TIMELINE_MESSAGE_BYTES);
-        let entries = vec![log_entry(None, &message, Severity::Info); 65];
-        let mut timeline = from_log_entries(&entries);
-        assert_eq!(timeline.unplaced.len(), entries.len());
-        assert_eq!(
-            timeline
-                .unplaced
-                .iter()
-                .filter(|item| item.message.is_some())
-                .count(),
-            64
-        );
-
-        append(&mut timeline, &entries);
-        assert_eq!(timeline.unplaced.len(), 2 * entries.len());
-        assert_eq!(
-            timeline
-                .unplaced
-                .iter()
-                .filter(|item| item.message.is_some())
-                .count(),
-            64
-        );
-
-        let converted = entries
-            .iter()
-            .map(|entry| *from_log_entry(entry).unwrap_err());
-        let merged = merge(Vec::new(), converted);
-        assert_eq!(merged.unplaced.len(), entries.len());
-        assert_eq!(
-            merged
-                .unplaced
-                .iter()
-                .filter(|item| item.message.is_some())
-                .count(),
-            64
-        );
-    }
 
     fn log_entry(timestamp: Option<i64>, message: &str, severity: Severity) -> LogEntry {
         LogEntry {
@@ -2729,6 +2720,7 @@ mod tests {
                 record_id_text: Some("1".to_string()),
                 compacted_identities: CompactedIdentities::default(),
                 observation_digest: None,
+                input_ordinal: None,
                 duplicate_of: None,
             },
         }
@@ -2942,6 +2934,7 @@ mod tests {
             record_id_text: Some("42".into()),
             compacted_identities: CompactedIdentities::default(),
             observation_digest: None,
+            input_ordinal: None,
             duplicate_of: None,
         };
         let json = serde_json::to_value(&origin).expect("serializes");

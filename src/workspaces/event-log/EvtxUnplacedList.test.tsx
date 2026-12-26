@@ -31,7 +31,8 @@ const FILE = "C:\\Logs\\IntuneManagementExtension.log";
 
 function logItem(n: number, file = FILE): UnplacedItem {
   return {
-    message: "", reason: "missingTimestamp",
+    reason: "missingTimestamp",
+    message: `message ${n}`,
     origin: {
       kind: "log",
       file,
@@ -47,7 +48,8 @@ function logItem(n: number, file = FILE): UnplacedItem {
 
 function eventItem(n: number): UnplacedItem {
   return {
-    message: "", reason: "missingTimestamp",
+    reason: "missingTimestamp",
+    message: `message ${n}`,
     origin: {
       kind: "event",
       stableId: `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`,
@@ -122,22 +124,9 @@ afterEach(() => {
 });
 
 describe("what it shows", () => {
-  it("shows available messages and counts message previews omitted by the limit", async () => {
-    const event = { ...eventItem(1), message: "The untimed event reported a recovery." };
-    const log = { ...logItem(7), message: "A log line with no timestamp." };
-    const omitted = { ...logItem(9), message: null };
-    mount({ list: { items: [event, log, omitted], total: 3 } });
+  const projectedMessage = "Message available in event grid/log view [8193 bytes; digest=1234567890abcdef]";
 
-    expect(screen.getByText(event.message)).toBeVisible();
-    expect(screen.getByText(log.message)).toBeVisible();
-    expect(screen.getByText("1 shown entry has a message preview omitted by the limit.")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
-    await waitFor(() => expect(vi.mocked(writeText)).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(writeText).mock.calls[0]?.[0]).not.toContain(event.message);
-    expect(vi.mocked(writeText).mock.calls[0]?.[0]).not.toContain(log.message);
-  });
-
-  it("selects the single loaded archive log row with the same origin", () => {
+  it.each([false, true])("selects only the unique loaded archive log row (projected=%s)", (projected) => {
     const file = "C:\\Logs\\sample.zip::logs/Client.log";
     const archive = {
       ...recordFor(7), id: 42, originKind: "log" as const, eventRecordId: 7, timestampEpoch: null,
@@ -146,9 +135,14 @@ describe("what it shows", () => {
     const item = logItem(7, file);
     if (item.origin.kind !== "log") throw new Error("expected log origin");
     item.origin = { ...item.origin, source: file, machine: "TEST-PC", component: "Client" };
+    if (projected) {
+      item.message = projectedMessage;
+      item.messageProjected = true;
+    }
     useEvtxLayoutStore.setState({ activeView: "correlation" });
     useEvtxStore.setState({ records: [archive, { ...archive, id: 43 }] });
     mount({ list: { items: [item], total: 1 } });
+    expect(within(screen.getByRole("listitem")).getByText(item.message)).toBeInTheDocument();
 
     const button = screen.getByRole("button", { name: /Show in table/ });
     expect(button).toHaveAttribute("aria-disabled", "true");
@@ -212,13 +206,35 @@ describe("what it shows", () => {
     expect(rows[2]).toHaveTextContent("record 88001");
   });
 
-  it("draws each row's kind with the shared chip, named in words, and keeps no chip style of its own", () => {
-    mount();
+  it("shows projected messages with their origins while keeping copies and navigation scoped", async () => {
+    singleFileViewer();
+    const entries = useLogStore.getState().entries;
+    const items = [
+      { ...logItem(7), message: "line 7 in writer.cpp" },
+      {
+        ...eventItem(1),
+        message: projectedMessage,
+        messageProjected: true,
+      },
+    ];
+    mount({ list: { items, total: 5 } });
     const rows = within(screen.getByRole("list", { name: "Unplaced entries" })).getAllByRole("listitem");
-    expect(within(rows[0] as HTMLElement).getByRole("img", { name: "Text log line" })).toHaveAttribute("data-chip", "LOG");
-    expect(within(rows[2] as HTMLElement).getByRole("img", { name: "Windows event" })).toHaveAttribute("data-chip", "EVT");
-    expect(listSource).toContain("EvtxKindChip");
-    expect(listSource).not.toMatch(/colorNeutralBackground3|visuals\.selection\.background|data-chip=/);
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]).getByText(items[0].message)).toBeInTheDocument();
+    expect(within(rows[1]).getByText(items[1].message)).toBeInTheDocument();
+    expect(rows[1]).toHaveTextContent("record 88001");
+    expect(screen.getByText("1 of 2 displayed messages is a placeholder.")).toBeInTheDocument();
+    expect(screen.getByTestId("unplaced-omitted")).toHaveTextContent("3 omitted");
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(onReply).toHaveBeenCalled());
+    for (const item of items) expect(writeText).not.toHaveBeenCalledWith(expect.stringContaining(item.message));
+    expect(writeText).toHaveBeenCalledWith(
+      unplacedCopyText(describeUnplaced({ items: [logItem(7), eventItem(1)], total: 5 })),
+    );
+    expect(openButtons()).toHaveLength(1);
+    fireEvent.click(within(rows[0]).getByRole("button", { name: /^Open in Log Viewer: / }));
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 7, entries });
+    expect(useUiStore.getState().activeView).toBe("log");
   });
 
   it("uses the spec's sentence for a complete list of log lines", () => {

@@ -189,7 +189,7 @@ export default function EvtxCorrelationDock({
       const item = windowItems.get(marker.id);
       if (item === undefined || ready === null) return;
       if (ready.facts.get(marker.id)?.selectability === "selected") return;
-      const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
+      const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records, undefined, false, window?.inputRecords);
       if (click.kind === "select") {
         selectRecordAndShowDetails(click.recordId);
         return;

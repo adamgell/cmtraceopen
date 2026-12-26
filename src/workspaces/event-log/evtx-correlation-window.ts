@@ -36,7 +36,6 @@ import {
   EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
-  type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
   type EventLogAnalysisTimelineWindow,
 } from "../../lib/commands";
@@ -52,6 +51,7 @@ import {
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
   EVENT_LOG_TIMELINE_PAGE_SIZE,
 } from "./evtx-timeline-paging";
+import type { EvtxAnalysisSession } from "./evtx-analysis-session";
 import type { TimelineItem } from "./unified-timeline";
 
 /** Rows asked for per call: the most one call can return (`MAX_ANALYSIS_TIMELINE_PAGE_ITEMS`). */
@@ -87,6 +87,7 @@ type WindowStopReason = "callLimit" | "budget" | "error";
 export interface LoadedCorrelationWindow {
   /** The session and revision the items were read from (`sessionKeyOf`). */
   sessionKey: string;
+  inputRecords?: EvtxAnalysisSession["inputRecords"];
   centerMs: number;
   halfWidthMs: number;
   startMs: number;
@@ -125,7 +126,7 @@ export interface CorrelationWindowWidening {
 }
 
 interface LoadCorrelationWindowInput {
-  status: Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision">;
+  status: EvtxAnalysisSession;
   centerMs: number;
   halfWidthMs: number;
   isCancelled: () => boolean;
@@ -195,7 +196,7 @@ async function readCorrelationWindow(
   const sessionKey = sessionKeyOf(status) as string;
   if (isCancelled()) throw new CorrelationLoadCancelled();
 
-  const base = { sessionKey, centerMs, halfWidthMs, startMs, endMs };
+  const base = { sessionKey, inputRecords: status.inputRecords, centerMs, halfWidthMs, startMs, endMs };
   // What a read that has no usable items says. The count is unknown, never 0.
   const dropped = (error: string, calls: number): LoadedCorrelationWindow => ({
     ...base,

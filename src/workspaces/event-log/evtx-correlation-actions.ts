@@ -8,10 +8,11 @@
  */
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
-import { scopeForChain, type OriginLookup } from "./evtx-correlation-origin-index";
+import { buildOriginIndex, scopeForChain, type OriginLookup } from "./evtx-correlation-origin-index";
 import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { chainTitle } from "./evtx-correlation-view-model";
-import { buildEvidenceIndex, describeScopeCounts, type EvidenceIndex } from "./evtx-insights-data";
+import { describeScopeCounts } from "./evtx-insights-data";
+import type { EvtxRecord } from "./types";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
 
@@ -21,8 +22,8 @@ import { useEvtxStore } from "./evtx-store";
  * marker is clicked or the table is filtered, so a memo over the records would rebuild it (tens of
  * milliseconds at 100,000 events) for nothing, on every batch.
  */
-export function loadedEvidenceIndex(): EvidenceIndex {
-  return buildEvidenceIndex(useEvtxStore.getState().records);
+export function loadedEvidenceIndex(inputRecords?: readonly EvtxRecord[]) {
+  return buildOriginIndex(useEvtxStore.getState().records, inputRecords);
 }
 
 /**
@@ -54,10 +55,11 @@ export function focusTableViewTab(): void {
 export function filterTableToChain(input: {
   chain: CorrelationChain;
   origins: OriginLookup;
+  inputRecords?: readonly EvtxRecord[];
   /** `CorrelationChainModel.edgeInputComplete`: when false the scope is marked bounded. */
   edgeInputComplete: boolean;
 }): FilterTableToChainResult {
-  const chainScope = scopeForChain(input.chain, input.origins, loadedEvidenceIndex(), {
+  const chainScope = scopeForChain(input.chain, input.origins, loadedEvidenceIndex(input.inputRecords), {
     edgeInputComplete: input.edgeInputComplete,
   });
   const store = useEvtxStore.getState();

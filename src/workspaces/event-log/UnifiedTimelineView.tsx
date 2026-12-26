@@ -22,6 +22,7 @@ import {
   type UnifiedTimeline,
 } from "./unified-timeline";
 import { timelineStripLayout } from "./evtx-timeline-strip";
+import { unplacedMessageNotice } from "./evtx-unplaced";
 
 /**
  * Evidence rows listed under one correlation edge. A display cap of this view: an edge's evidence is
@@ -29,6 +30,13 @@ import { timelineStripLayout } from "./evtx-timeline-strip";
  * are equal today.
  */
 const EDGE_EVIDENCE_ROWS_SHOWN = 100;
+const unplacedMessageStyle = {
+  width: "100%",
+  minWidth: 0,
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+  color: tokens.colorNeutralForeground1,
+} as const;
 
 /**
  * The total a page reports for a preview IT carries, or null when it cannot be trusted: missing,
@@ -141,6 +149,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
     0,
     EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,
   );
+  const messageNotice = unplacedMessageNotice(unplacedPreview);
   const unplacedOmittedCount =
     unplacedCount === null ? 0 : unplacedCount - unplacedPreview.length;
   const correlationPreview = correlationEdges.slice(0, EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT);
@@ -413,6 +422,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                     title={originDetail(entry.origin)}
                     style={{
                       display: "flex",
+                      flexWrap: "wrap",
                       alignItems: "center",
                       gap: "10px",
                       padding: "6px 8px",
@@ -456,9 +466,11 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                       {originContext(entry.origin)}
                     </span>
                     <span style={{ color: tokens.colorNeutralForeground3 }}>No timestamp</span>
+                    {entry.message && <div style={unplacedMessageStyle}>{entry.message}</div>}
                   </div>
                 ))}
               </div>
+              {messageNotice && <div style={{ fontSize: `${smallFontSize}px` }}>{messageNotice}</div>}
               {unplacedCount === null && unplacedPreview.length > 0 && (
                 <div style={{ marginTop: "12px", fontSize: `${smallFontSize}px` }}>
                   Showing the first {unplacedPreview.length.toLocaleString()} unplaced entries; the number
@@ -620,8 +632,10 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                 >
                   {isEventOrigin(unplaced.origin) ? "Unplaced event" : "Unplaced log"}: no timestamp ·{" "}
                   {originContext(unplaced.origin)}
+                  {unplaced.message && <div style={unplacedMessageStyle}>{unplaced.message}</div>}
                 </div>
               ))}
+              {messageNotice && <div style={{ fontSize: `${smallFontSize}px` }}>{messageNotice}</div>}
               {unplacedCount === null && (
                 <div style={{ padding: "4px 0" }}>
                   Showing the first {unplacedPreview.length.toLocaleString()} unplaced entries; the

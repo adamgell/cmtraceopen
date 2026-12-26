@@ -1,5 +1,176 @@
 use super::*;
-use cmtraceopen_parser::unified_timeline::{origin_id, UnplacedReason};
+use cmtraceopen_parser::unified_timeline::origin_id;
+
+fn assert_unplaced_conflicts(count: usize, compacted: usize) {
+    use super::super::super::models::EvtxField;
+
+    let mut projected = record(None, "undated", EvtxLevel::Information);
+    let fields = [
+        "activityId",
+        "relatedActivityId",
+        "sessionId",
+        "deviceId",
+        "userId",
+    ];
+    for &name in &fields[..count] {
+        for value in ["{system}", "{payload}"] {
+            projected.event_data.push(EvtxField {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+    }
+    let mut builder = TimelineBuilder::default();
+    builder.push_analysis_record(&projected, true, false);
+    builder.push_event_record(&record(1_000, "Z", EvtxLevel::Information));
+    builder.push_event_record(&record(1_000, "zz", EvtxLevel::Error));
+    let timeline = builder.finish();
+    assert_eq!(timeline.unplaced.len(), 1);
+    let TimelineOrigin::Event {
+        identity_conflicts, ..
+    } = &timeline.unplaced[0].origin
+    else {
+        panic!("expected an event");
+    };
+    let mut expected = fields[..4].to_vec();
+    expected.extend([TRANSPORT_PROJECTED_EVENT, REUSED_EVENT_RECORD_ID]);
+    let mut actual: Vec<_> = identity_conflicts.iter().map(String::as_str).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    assert_eq!(timeline.projection.compacted_items, compacted);
+}
+
+#[test]
+fn unplaced_conflicts_keep_four_source_fields_and_both_markers() {
+    assert_unplaced_conflicts(4, 0);
+}
+
+#[test]
+fn unplaced_conflicts_count_a_fifth_source_field_once() {
+    assert_unplaced_conflicts(5, 1);
+}
+
+#[test]
+fn unplaced_projection_survives_restore_and_append() {
+    let mut builder = TimelineBuilder {
+        message_preview_byte_limit: 1,
+        ..TimelineBuilder::default()
+    };
+    builder.push_event_record(&record(None, "undated", EvtxLevel::Information));
+    let timeline = builder.finish();
+    assert!(timeline.unplaced[0].message_projected);
+
+    let wire = serde_json::to_value(&timeline).unwrap();
+    let mut restored: UnifiedTimeline = serde_json::from_value(wire).unwrap();
+    assert!(restored.unplaced[0].message_projected);
+    append(&mut restored, &[entry(Some(1_000), "Z")], &[]);
+    assert!(restored.unplaced[0].message_projected);
+    assert_eq!(restored.unplaced[0].message, timeline.unplaced[0].message);
+    assert!(!restored.items[0].message_projected);
+}
+
+#[test]
+fn unplaced_projection_keeps_numbered_ids_when_only_the_error_is_projected() {
+    let info = record(None, "Z", EvtxLevel::Information);
+    let error = record(None, "zz", EvtxLevel::Error);
+    let ids = |project_error: bool| {
+        let mut builder = TimelineBuilder::default();
+        builder.push_analysis_record(&info, false, false);
+        builder.push_analysis_record(&error, project_error, false);
+        let mut ids = std::collections::BTreeMap::new();
+        for row in builder.finish().unplaced {
+            assert_eq!(
+                is_transport_projected(&row.origin),
+                project_error && row.message == "zz"
+            );
+            ids.insert(row.message, origin_id(&row.origin));
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids["Z"], ids["zz"]);
+        ids
+    };
+    assert_eq!(ids(false), ids(true));
+}
+
+#[test]
+fn unplaced_preview_pressure_cannot_swap_numbered_observation_ids() {
+    let first = record(1_000, "Z", EvtxLevel::Information);
+    let second = record(1_000, "zz", EvtxLevel::Information);
+    let mut unrelated = record(None, "abc", EvtxLevel::Information);
+    unrelated.event_record_id += 1;
+    for projected in [true, false] {
+        let ids = |rows: [&EvtxRecord; 3]| {
+            let mut builder = TimelineBuilder {
+                message_preview_byte_limit: 4,
+                ..TimelineBuilder::default()
+            };
+            for row in rows {
+                builder.push_analysis_record(row, projected, false);
+            }
+            let timeline = builder.finish();
+            assert_eq!(timeline.unplaced.len(), 1);
+            let mut ids = std::collections::BTreeMap::new();
+            for row in &timeline.items {
+                let TimelineOrigin::Event {
+                    observation_digest, ..
+                } = &row.origin
+                else {
+                    panic!("expected an event");
+                };
+                assert_eq!(is_transport_projected(&row.origin), projected);
+                assert_eq!(observation_digest.is_none(), projected);
+                // Only Z fits in both orders. A transport projection has no native digest.
+                ids.insert(
+                    row.message == "Z",
+                    (*observation_digest, origin_id(&row.origin)),
+                );
+            }
+            assert_eq!(ids.len(), 2);
+            assert_ne!(ids[&true].1, ids[&false].1);
+            ids
+        };
+        assert_eq!(
+            ids([&unrelated, &first, &second]),
+            ids([&first, &second, &unrelated]),
+        );
+    }
+}
+
+#[test]
+fn identical_native_copies_keep_the_visible_message_as_original() {
+    let event = record(1_000, "Z", EvtxLevel::Information);
+    let mut builder = TimelineBuilder {
+        message_preview_byte_limit: 1,
+        ..TimelineBuilder::default()
+    };
+    builder.push_event_record(&event);
+    builder.push_event_record(&event);
+    let timeline = builder.finish();
+    assert_eq!(timeline.items.len(), 2);
+    let visible = timeline
+        .items
+        .iter()
+        .find(|row| !row.message_projected)
+        .unwrap();
+    let placeholder = timeline
+        .items
+        .iter()
+        .find(|row| row.message_projected)
+        .unwrap();
+    assert_eq!(visible.message, "Z");
+    let TimelineOrigin::Event {
+        stable_id,
+        duplicate_of: None,
+        ..
+    } = &visible.origin
+    else {
+        panic!("expected the visible native row to own the observation");
+    };
+    assert!(
+        matches!(&placeholder.origin, TimelineOrigin::Event { duplicate_of: Some(id), .. } if id == stable_id)
+    );
+}
 
 #[test]
 fn provider_missing_survives_an_absent_event_id() {
@@ -108,7 +279,7 @@ fn projected_missing_event_id_stays_distinct_from_zero() {
     missing.event_id_missing = true;
     let project = |row: &EvtxRecord| {
         let mut builder = TimelineBuilder::default();
-        builder.push_analysis_record(row, true);
+        builder.push_analysis_record(row, true, false);
         builder.finish().items.remove(0).origin
     };
     let known = project(&zero);
@@ -137,7 +308,7 @@ fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
         let mut builder = TimelineBuilder::default();
         for chunk in rows.chunks(chunk_size) {
             for row in chunk {
-                builder.push_analysis_record(row, true);
+                builder.push_analysis_record(row, true, false);
             }
         }
         let timeline = builder.finish();

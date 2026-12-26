@@ -29,7 +29,6 @@
  *   shown as 0.
  */
 import {
-  buildEvidenceIndex,
   engineTimelineRecordIdentity,
   isWindowsEvent,
   recordDetailsLabel,
@@ -73,6 +72,7 @@ import {
   isUnmatchableEvent,
   itemsByOriginId,
   linkPartnerCounts,
+  buildOriginIndex,
   logOriginNamesRecord,
   originLookup,
   originsNaming,
@@ -385,7 +385,7 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
   const updating = pairedCounts !== null && pairedCounts.updating;
   const byId = itemsByOriginId(window.items);
   const unmatchable = isUnmatchableEvent(record);
-  const naming = unmatchable ? new Set<string>() : originsNaming(record, window.items);
+  const naming = unmatchable ? new Set<string>() : originsNaming(record, window.items, window.inputRecords);
   // Distinct matching origins remain ambiguous even when only one matches the instant.
   if (naming.size === 1) {
     const id = [...naming][0]!;
@@ -393,7 +393,7 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
     if (byId.size < window.items.length) {
       const centered = window.items.filter((item) =>
         item.timestampMs === center && timelineOriginId(item.origin) === id &&
-        originsNaming(record, [item]).has(id),
+        originsNaming(record, [item], window.inputRecords).has(id),
       );
       candidate = itemsByOriginId(centered).get(id);
     }
@@ -794,6 +794,7 @@ export function resolveMarkerClick(
   records: readonly EvtxRecord[],
   citedRecord?: EvtxRecord,
   untimedOnly = false,
+  inputRecords?: readonly EvtxRecord[],
 ): MarkerClick {
   if (origin.kind === "log") {
     const rows = records.filter((record) => record.originKind === "log");
@@ -809,7 +810,7 @@ export function resolveMarkerClick(
       selectability: rows.some((row) => timelineTextMatches(origin.file, row.sourceLabel)) ? "notLoaded" : "log",
     };
   }
-  const resolution = resolveOriginRecords(origin, buildEvidenceIndex(records));
+  const resolution = resolveOriginRecords(origin, buildOriginIndex(records, inputRecords));
   if (resolution.kind === "noUsableIdentity") return { kind: "nothing", selectability: "noIdentity" };
   if (resolution.kind === "matches" && resolution.records.length === 1) {
     return { kind: "select", recordId: (resolution.records[0] as EvtxRecord).id };

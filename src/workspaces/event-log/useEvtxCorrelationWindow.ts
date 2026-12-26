@@ -23,7 +23,7 @@
  * `evtx-throttle.ts` is not used: it is a throttle, not a debounce, and stays as it is.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
+import type { EvtxAnalysisSession } from "./evtx-analysis-session";
 import type { EvtxRecord } from "./types";
 import { CorrelationLoadCancelled, messageOf, sessionKeyOf } from "./evtx-correlation-load";
 import {
@@ -40,7 +40,7 @@ const CORRELATION_SELECTION_SETTLE_MS = 150;
 
 interface UseEvtxCorrelationWindowOptions {
   /** The published session, or null while none is. */
-  status: Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision"> | null;
+  status: EvtxAnalysisSession | null;
   /** The selected event's instant, or null when there is nothing to read around (none, or untimed). */
   centerMs: number | null;
   halfWidthMs: number;

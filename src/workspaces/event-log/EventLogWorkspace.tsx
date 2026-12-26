@@ -520,6 +520,14 @@ export function EventLogWorkspace() {
     scope: ScopeDisclosureInput;
   } | null>(null);
   const analysisStatus = analysis?.status ?? null;
+  const analysisSession = useMemo(
+    () => analysis ? {
+      sessionId: analysis.status.sessionId,
+      revision: analysis.status.revision,
+      inputRecords: analysis.snapshot.records,
+    } : null,
+    [analysis],
+  );
   const initialTimelinePage = analysis?.page ?? null;
   // Keep the latest hidden arrivals in the published scope while a replacement is pending.
   if (
@@ -813,6 +821,7 @@ export function EventLogWorkspace() {
   // restart it every time). Items are scanned only while the Correlation view is the one shown or
   // the Chains tab is the one the visible rail shows; counts-only consumers never cause a scan.
   const correlation = useEvtxCorrelation({
+    inputRecords: analysis?.snapshot.records,
     status: analysisStatus,
     initialPage: initialTimelinePage,
     pending: timelinePending,
@@ -1025,7 +1034,7 @@ export function EventLogWorkspace() {
   }
 
   const workspace = (
-    <EvtxAnalysisSessionProvider value={analysisStatus}>
+    <EvtxAnalysisSessionProvider value={analysisSession}>
       <EvtxCorrelationProvider value={correlation}>
         <div
           style={{

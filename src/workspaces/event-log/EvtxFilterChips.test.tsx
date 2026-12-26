@@ -401,7 +401,7 @@ describe("buildFilterChips, the transient criteria", () => {
     expect(chip.title?.split("\n")).toEqual([
       "Chain: Enrollment 7a",
       "2 events in this scope.",
-      "3 entries of this chain could not be matched to a record because their timeline items were not read.",
+      "3 entries of this chain could not be matched to a record.",
     ]);
     expect(chip.title).not.toMatch(/not loaded/);
   });

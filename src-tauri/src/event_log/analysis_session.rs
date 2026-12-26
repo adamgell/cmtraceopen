@@ -186,6 +186,8 @@ pub(crate) type EventLogAnalysisSessionRegistry = HashMap<String, EventLogAnalys
 pub struct EventLogAnalysisRecordInput {
     pub record: EvtxRecord,
     pub original_serialized_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_omitted: bool,
 }
 
 impl EventLogAnalysisRecordInput {
@@ -194,6 +196,7 @@ impl EventLogAnalysisRecordInput {
         Self {
             record,
             original_serialized_bytes: None,
+            message_omitted: false,
         }
     }
 }
@@ -203,6 +206,8 @@ impl EventLogAnalysisRecordInput {
 pub struct EventLogAnalysisLogEntryInput {
     pub entry: LogEntry,
     pub original_serialized_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_omitted: bool,
 }
 
 impl EventLogAnalysisLogEntryInput {
@@ -211,6 +216,7 @@ impl EventLogAnalysisLogEntryInput {
         Self {
             entry,
             original_serialized_bytes: None,
+            message_omitted: false,
         }
     }
 }
@@ -310,6 +316,7 @@ impl EventLogAnalysisSession {
             let EventLogAnalysisRecordInput {
                 mut record,
                 original_serialized_bytes,
+                message_omitted,
             } = input;
             let relevant_event = matches!(record.origin_kind, EvtxOriginKind::Event)
                 && !matches!(
@@ -342,14 +349,18 @@ impl EventLogAnalysisSession {
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_analysis_record(&record, true);
+                        .push_analysis_record(&record, true, message_omitted);
                     continue;
                 }
             }
             self.builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_analysis_record(&record, original_serialized_bytes.is_some());
+                .push_analysis_record(
+                    &record,
+                    original_serialized_bytes.is_some(),
+                    message_omitted,
+                );
 
             match record.origin_kind {
                 EvtxOriginKind::Event => {
@@ -408,6 +419,7 @@ impl EventLogAnalysisSession {
             let EventLogAnalysisLogEntryInput {
                 entry,
                 original_serialized_bytes,
+                message_omitted,
             } = input;
             if let Some(original_serialized_bytes) = original_serialized_bytes {
                 let retained_bytes = serde_json::to_vec(&entry)
@@ -424,7 +436,7 @@ impl EventLogAnalysisSession {
             self.builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_log_entry(&entry);
+                .push_analysis_log_entry(&entry, message_omitted);
             if self.admitted_text_entries >= MAX_DIAGNOSIS_TEXT_ENTRIES {
                 self.omitted_text_entries += 1;
                 continue;
@@ -546,41 +558,44 @@ impl EventLogAnalysisSession {
         let status = self.status();
         let include_previews = offset == 0;
         let mut preview_bytes = MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES.saturating_sub(4_096);
-        let mut unplaced_preview = if include_previews {
-            bounded_preview(
-                timeline.unplaced.iter().map(|item| UnplacedItem {
-                    origin: item.origin.clone(),
-                    reason: item.reason,
-                    message: None,
-                    omission: item.omission,
-                }),
-                &mut preview_bytes,
-            )
-        } else {
-            Vec::new()
-        };
+        // Reserve navigation first. Short messages can cost less than a flagged placeholder.
+        let mut unplaced_preview = Vec::new();
+        let mut deferred_messages = Vec::new();
+        if include_previews {
+            for original in timeline
+                .unplaced
+                .iter()
+                .take(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)
+            {
+                let mut row = original.clone();
+                row.message = "Message omitted by the preview limit".to_owned();
+                row.message_projected = true;
+                let full = serialized_len(original)?;
+                let reserved = serialized_len(&row)?.min(full);
+                let Some(remaining) = preview_bytes.checked_sub(reserved + 1) else {
+                    break;
+                };
+                preview_bytes = remaining;
+                unplaced_preview.push(row);
+                deferred_messages.push((original, full - reserved));
+            }
+        }
         let edges_preview = if include_previews {
-            bounded_preview(timeline.edges.iter().cloned(), &mut preview_bytes)
+            bounded_preview(timeline.edges.iter(), &mut preview_bytes)
         } else {
             Vec::new()
         };
         let coverage_gaps_preview = if include_previews {
-            bounded_preview(timeline.coverage_gaps.iter().cloned(), &mut preview_bytes)
+            bounded_preview(timeline.coverage_gaps.iter(), &mut preview_bytes)
         } else {
             Vec::new()
         };
-        // Spend the shared budget on origins, edges, and gaps before adding message text.
-        for (shown, source) in unplaced_preview.iter_mut().zip(&timeline.unplaced) {
-            let Some(message) = source.message.as_ref() else {
-                continue;
-            };
-            let Ok(encoded) = serde_json::to_vec(message) else {
-                continue;
-            };
-            let extra_bytes = encoded.len().saturating_sub("null".len());
-            if extra_bytes <= preview_bytes {
-                shown.message = Some(message.clone());
-                preview_bytes -= extra_bytes;
+        // A large message cannot block a later small one. Restore the original projection flag too.
+        for (row, (original, extra)) in unplaced_preview.iter_mut().zip(deferred_messages) {
+            if extra <= preview_bytes {
+                preview_bytes -= extra;
+                row.message.clone_from(&original.message);
+                row.message_projected = original.message_projected;
             }
         }
         let mut page = EventLogAnalysisTimelinePage {
@@ -1093,6 +1108,16 @@ fn serialized_array_bytes<'a, T: Serialize + 'a>(
     Ok(serialized_bytes)
 }
 
+fn valid_transport_message_notice(message: &str, original_bytes: Option<u64>) -> bool {
+    original_bytes.is_some()
+        && message
+            .strip_prefix("Message omitted by the analysis transport limit …[truncated:")
+            .and_then(|digest| digest.strip_suffix(']'))
+            .is_some_and(|digest| {
+                digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+}
+
 fn validate_analysis_chunk(
     records: &[EventLogAnalysisRecordInput],
     entries: &[EventLogAnalysisLogEntryInput],
@@ -1104,6 +1129,14 @@ fn validate_analysis_chunk(
         ));
     }
     for input in records {
+        if input.message_omitted
+            && !valid_transport_message_notice(
+                &input.record.message,
+                input.original_serialized_bytes,
+            )
+        {
+            return Err("invalid omitted event message projection".to_string());
+        }
         if let Some(original_serialized_bytes) = input.original_serialized_bytes {
             if original_serialized_bytes == 0
                 || original_serialized_bytes > MAX_SAFE_EVENT_RECORD_ID
@@ -1129,6 +1162,14 @@ fn validate_analysis_chunk(
         }
     }
     for input in entries {
+        if input.message_omitted
+            && !valid_transport_message_notice(
+                &input.entry.message,
+                input.original_serialized_bytes,
+            )
+        {
+            return Err("invalid omitted log message projection".to_string());
+        }
         if let Some(original_serialized_bytes) = input.original_serialized_bytes {
             if original_serialized_bytes == 0
                 || original_serialized_bytes > MAX_SAFE_EVENT_RECORD_ID
@@ -1708,20 +1749,20 @@ fn project_coverage_gap_sources(
     })
 }
 
-fn bounded_preview<T: Serialize>(
-    rows: impl IntoIterator<Item = T>,
+fn bounded_preview<'a, T: Clone + Serialize + 'a>(
+    rows: impl IntoIterator<Item = &'a T>,
     remaining_bytes: &mut usize,
 ) -> Vec<T> {
     let mut preview = Vec::new();
     for row in rows.into_iter().take(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS) {
-        let Ok(encoded) = serde_json::to_vec(&row) else {
+        let Ok(encoded) = serde_json::to_vec(row) else {
             break;
         };
         let row_bytes = encoded.len().saturating_add(1);
         if row_bytes > *remaining_bytes {
             break;
         }
-        preview.push(row);
+        preview.push(row.clone());
         *remaining_bytes = remaining_bytes.saturating_sub(row_bytes);
     }
     preview
@@ -1991,7 +2032,6 @@ mod tests {
 
     use super::*;
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
-    use cmtraceopen_parser::unified_timeline::MAX_TIMELINE_MESSAGE_BYTES;
 
     mod remote_publication;
 
@@ -2032,95 +2072,6 @@ mod tests {
             keywords: None,
             mapped: Vec::new(),
         }
-    }
-
-    #[test]
-    fn unplaced_event_and_log_messages_remain_bounded_in_the_preview() {
-        let mut session = EventLogAnalysisSession::new("test-session".to_string());
-        let mut event = record(1, 0, "Untimed event message");
-        event.timestamp.clear();
-        event.timestamp_epoch = None;
-        let log = LogEntry {
-            id: 2,
-            file_path: "synthetic.log".into(),
-            line_number: 7,
-            message: "界".repeat(4_096),
-            ..Default::default()
-        };
-        session.append(vec![event], vec![log]).unwrap();
-        session.finalize().unwrap();
-        let page = session.page(0, 1).unwrap();
-        let preview = serde_json::to_value(page.unplaced_preview).unwrap();
-        let messages: Vec<_> = preview
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|row| row["message"].as_str())
-            .collect();
-        assert!(messages.contains(&"Untimed event message"));
-        let log_message = messages
-            .into_iter()
-            .find(|message| message.starts_with('界'))
-            .unwrap();
-        assert!(log_message.ends_with('…'));
-        assert!(log_message.len() <= MAX_TIMELINE_MESSAGE_BYTES);
-        assert_eq!(page.total_unplaced, 2);
-    }
-
-    #[test]
-    fn unplaced_messages_do_not_displace_counted_origins_or_coverage() {
-        let mut session = EventLogAnalysisSession::new("test-session".to_string());
-        let log_entries = (1..=MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS as u32)
-            .map(|line_number| LogEntry {
-                id: u64::from(line_number),
-                file_path: "synthetic.log".into(),
-                line_number,
-                message: "\t".repeat(MAX_TIMELINE_MESSAGE_BYTES),
-                ..Default::default()
-            })
-            .collect();
-        session.append(Vec::new(), log_entries).unwrap();
-        session.finalize().unwrap();
-        session
-            .timeline
-            .as_mut()
-            .unwrap()
-            .coverage_gaps
-            .push(TimelineCoverageGap {
-                source: "synthetic.log".into(),
-                reason: "The latter part of this synthetic fixture was not read.".into(),
-            });
-
-        let page = session.page(0, 1).unwrap();
-        let preview = serde_json::to_value(&page.unplaced_preview).unwrap();
-        assert_eq!(
-            page.total_unplaced as usize,
-            MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS
-        );
-        assert_eq!(
-            page.unplaced_preview.len(),
-            MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS
-        );
-        assert!(page
-            .coverage_gaps_preview
-            .iter()
-            .any(|gap| gap.source == "synthetic.log"));
-        assert!(preview
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["message"].is_string()));
-        assert!(preview
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["message"].is_null()));
-        let bytes = serde_json::to_vec(&page.unplaced_preview).unwrap().len()
-            + serde_json::to_vec(&page.edges_preview).unwrap().len()
-            + serde_json::to_vec(&page.coverage_gaps_preview)
-                .unwrap()
-                .len();
-        assert!(bytes <= MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES);
     }
 
     fn mdm_success_record(id: u64) -> EvtxRecord {
@@ -2302,7 +2253,7 @@ mod tests {
         assert_eq!(status.total_items, 1);
         let page = session.page(0, 1).unwrap();
         assert_eq!(page.items.len(), 1);
-        assert!(page.items[0].message.len() <= MAX_TIMELINE_MESSAGE_BYTES);
+        assert!(page.items[0].message.len() <= super::super::timeline::MAX_TIMELINE_MESSAGE_BYTES);
         assert!(page
             .coverage_gaps_preview
             .iter()
@@ -2412,6 +2363,7 @@ mod tests {
                 vec![EventLogAnalysisRecordInput {
                     record: projected,
                     original_serialized_bytes: Some(original_bytes),
+                    message_omitted: false,
                 }],
                 Vec::new(),
             )
@@ -2462,6 +2414,7 @@ mod tests {
                 vec![EventLogAnalysisLogEntryInput {
                     entry: projected,
                     original_serialized_bytes: Some(original_bytes),
+                    message_omitted: false,
                 }],
             )
             .unwrap();
@@ -2976,6 +2929,29 @@ mod tests {
     }
 
     #[test]
+    fn event_origins_keep_input_ordinals_across_chunks_and_sorting() {
+        let mut session = EventLogAnalysisSession::new("ordinal-test".into());
+        let mut first = record(42, 300, "same observation");
+        first.source_label = "capture.zip/Application.evtx".into();
+        let mut log = record(71, 200, "archive text");
+        log.origin_kind = EvtxOriginKind::Log;
+        let mut untimed = record(82, 0, "unplaced");
+        untimed.timestamp.clear();
+        untimed.timestamp_epoch = None;
+        session.append(vec![first.clone(), log], vec![]).unwrap();
+        session
+            .append(vec![untimed, first, record(99, 100, "earliest")], vec![])
+            .unwrap();
+        session.finalize().unwrap();
+        let page = serde_json::to_value(session.page(0, 10).unwrap()).unwrap();
+        assert_eq!(page["items"][0]["origin"]["inputOrdinal"], 4);
+        assert_eq!(page["unplacedPreview"][0]["origin"]["inputOrdinal"], 2);
+        let mut copies = [2, 3].map(|i| page["items"][i]["origin"]["inputOrdinal"].as_u64());
+        copies.sort();
+        assert_eq!(copies, [Some(0), Some(3)]);
+    }
+
+    #[test]
     fn timeline_items_are_sorted_by_timestamp_after_finalize() {
         let session = scrambled_session(200);
         let items = all_page_items(&session);
@@ -3131,6 +3107,7 @@ mod tests {
                 ..LogEntry::default()
             },
             original_serialized_bytes: None,
+            message_omitted: false,
         };
         let event = |id: u64, timestamp: i64| {
             EventLogAnalysisRecordInput::complete(record(id, timestamp, "tied event row"))

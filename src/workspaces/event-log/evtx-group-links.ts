@@ -141,6 +141,7 @@ export async function groupedLinkedRecordIds(
       seenKeys.set(record, key);
     }
     const resolved = unique && !origin.identityConflicts?.length && record &&
+      (origin.inputOrdinal === undefined || records[origin.inputOrdinal] === record) &&
       gridCounts.get(record.id) === 1 && timelineTextMatches(origin.provider, record.provider, "provider") &&
       Boolean(record.eventIdMissing) === Boolean(origin.eventIdMissing) &&
       record.eventId === origin.eventId && record.timestampEpoch === at;

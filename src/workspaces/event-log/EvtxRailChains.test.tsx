@@ -87,11 +87,12 @@ function mixed(extra: Partial<DataOptions> = {}) {
 }
 
 function pair(extra: Partial<DataOptions> = {}) {
-  return makeData({
+  const data = makeData({
     items: [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")],
     edges: fixtureEdges("exactPair"),
     ...extra,
   });
+  return { ...data, inputRecords: useEvtxStore.getState().records };
 }
 
 function manyPairs(count: number, extra: Partial<DataOptions> = {}) {
@@ -470,7 +471,7 @@ describe("Show in table", () => {
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     const fromView = useEvtxStore.getState().recordScope!;
     view.unmount();
-    seedStore([recordFor(1), recordFor(2)]);
+    seedStore([...data.inputRecords]);
     show(data);
     fireEvent.click(filter());
     const fromRail = useEvtxStore.getState().recordScope!;
@@ -509,7 +510,8 @@ describe("Show in table", () => {
     show(makeData({ items: [], edges: fixtureEdges("exactPair"), hasItems: true }));
     fireEvent.click(filter());
     const text = screen.getByRole("alert").textContent ?? "";
-    expect(text).toContain("could not be matched to a record because their timeline items were not read");
+    expect(text).toContain("2 entries of this chain could not be matched to a record.");
+    expect(text).not.toContain("were not read");
     expect(text).not.toMatch(/no loaded events?|not loaded/i);
   });
 

@@ -212,10 +212,10 @@ interface RailChainsInput {
  */
 export function selectedRecordRowId(
   record: EvtxRecord | null,
-  data: Pick<EvtxCorrelationData, "model" | "hasItems" | "origins" | "itemsById" | "unplaced">,
+  data: Pick<EvtxCorrelationData, "model" | "hasItems" | "origins" | "itemsById" | "unplaced" | "inputRecords">,
 ): string | null {
   if (record === null || data.model === null || !data.hasItems || data.origins === null) return null;
-  const naming = originsNaming(record, data.origins.values());
+  const naming = originsNaming(record, data.origins.values(), data.inputRecords);
   if (naming.size !== 1) return null;
   const [id] = naming;
   if (id === undefined) return null;

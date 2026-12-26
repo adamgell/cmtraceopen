@@ -84,7 +84,7 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
     () => selectedRecordRowId(record, data),
     // The displayed snapshot includes placed and unplaced origins.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [record, data.model, data.hasItems, data.origins, data.itemsById, data.unplaced],
+    [record, data.model, data.hasItems, data.origins, data.itemsById, data.unplaced, data.inputRecords],
   );
   const model = useMemo(
     () => buildRailChains({ data, timeZoneMode, unreadSources, selectedRowId, nearby }),
@@ -101,6 +101,7 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
     const result = filterTableToChain({
       chain: row.chain,
       origins: data.origins,
+      inputRecords: data.inputRecords,
       edgeInputComplete: data.model.edgeInputComplete,
     });
     setFailure(result.applied ? null : { id: row.chain.id, text: result.text });
