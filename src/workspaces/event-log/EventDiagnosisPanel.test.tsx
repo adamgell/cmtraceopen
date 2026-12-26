@@ -529,6 +529,7 @@ describe("EventDiagnosisPanel", () => {
     // The backend's shape for an unelevated live Security read once #931 files it as accessDenied.
     const deniedSecurity = {
       source: "Security",
+      unreadChannel: "Security",
       kind: "accessDenied" as const,
       reason: "the Event Log service refused the channel query (Windows error 5: Access is denied)",
     };
