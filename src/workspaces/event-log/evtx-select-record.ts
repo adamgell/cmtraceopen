@@ -7,8 +7,10 @@
  * user closed; and clicking the row that is already selected changes no id, yet must still bring
  * the Details tab back. Every view calls this from its click and Enter/Space handlers.
  */
+import { focusTableViewTab } from "./evtx-correlation-actions";
 import { resolveMarkerClick } from "./evtx-correlation-dock-model";
-import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
+import { buildGroupedRows } from "./evtx-filter";
+import { useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
 import type { EvtxRecord } from "./types";
 import type { TimelineOrigin } from "./unified-timeline";
@@ -26,10 +28,18 @@ export function selectRecordAndShowDetails(id: number): void {
 }
 
 export function showArchiveRecord(origin: Extract<TimelineOrigin, { kind: "log" }>, citedRecord?: EvtxRecord, untimedOnly = false): void {
-  const { records } = useEvtxStore.getState();
+  const { records, groupBy, collapsedGroups, timeZoneMode, toggleGroup } = useEvtxStore.getState();
   const match = resolveMarkerClick(origin, records, citedRecord, untimedOnly);
   if (match.kind !== "select") return;
+  if (collapsedGroups.size > 0) {
+    const target = citedRecord ?? records.find((record) => record.id === match.recordId);
+    if (!target) return;
+    // Walk the target's full ancestry, including groups hidden under a collapsed parent.
+    for (const row of buildGroupedRows([target], groupBy, new Set(), timeZoneMode)) {
+      if (row.kind === "group" && collapsedGroups.has(row.key)) toggleGroup(row.key);
+    }
+  }
   useEvtxLayoutStore.getState().setActiveView("table");
   selectRecordAndShowDetails(match.recordId);
-  document.getElementById(evtxViewTabId("table"))?.focus();
+  focusTableViewTab();
 }
