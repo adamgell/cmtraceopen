@@ -56,31 +56,6 @@ fn public_analysis_uses_the_supplied_instant_at_existing_freshness_boundaries() 
 }
 
 #[test]
-fn stale_prt_diagnostic_requires_a_reported_present_token() {
-    let old = INTERACTIVE_CAPTURE.replacen("10:30:00.000 UTC", "04:30:00.000 UTC", 1);
-    let observed = ["AzureAdPrt : YES", "AzureAdPrt : NO", ""].map(|line| {
-        let input = old.replace("AzureAdPrt : YES", line);
-        let result = analyze_text(&input, captured_at()).unwrap();
-        assert_eq!(result.derived.prt_age_hours, Some(6.0));
-        let has = |id: &str| result.diagnostics.iter().any(|item| item.id == id);
-        (
-            result.derived.azure_ad_prt_present,
-            result.derived.stale_prt,
-            has("stale-prt"),
-            has("no-azure-prt"),
-        )
-    });
-    assert_eq!(
-        observed,
-        [
-            (Some(true), Some(true), true, false),
-            (Some(false), None, false, true),
-            (None, None, false, false)
-        ]
-    );
-}
-
-#[test]
 fn explicit_time_preserves_parse_errors_at_both_public_entry_points() {
     assert!(analyze_text("", captured_at()).is_err());
     assert!(
@@ -126,5 +101,30 @@ fn evidence_rejects_a_leap_marker_on_the_wrong_utc_second() {
     assert_eq!(
         serde_json::from_str::<EvidenceTimestamp>(&json).unwrap(),
         leap
+    );
+}
+
+#[test]
+fn stale_prt_diagnostic_requires_a_reported_present_token() {
+    let old = INTERACTIVE_CAPTURE.replacen("10:30:00.000 UTC", "04:30:00.000 UTC", 1);
+    let observed = ["AzureAdPrt : YES", "AzureAdPrt : NO", ""].map(|line| {
+        let input = old.replace("AzureAdPrt : YES", line);
+        let result = analyze_text(&input, captured_at()).unwrap();
+        assert_eq!(result.derived.prt_age_hours, Some(6.0));
+        let has = |id: &str| result.diagnostics.iter().any(|item| item.id == id);
+        (
+            result.derived.azure_ad_prt_present,
+            result.derived.stale_prt,
+            has("stale-prt"),
+            has("no-azure-prt"),
+        )
+    });
+    assert_eq!(
+        observed,
+        [
+            (Some(true), Some(true), true, false),
+            (Some(false), None, false, true),
+            (None, None, false, false)
+        ]
     );
 }
