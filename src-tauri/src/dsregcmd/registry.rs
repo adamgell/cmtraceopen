@@ -279,7 +279,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                 // A lost line break can make two key headers look like one path.
                 static JOINED_HEADER: std::sync::LazyLock<regex::Regex> =
                     std::sync::LazyLock::new(|| {
-                        regex::Regex::new(r"(?i)\]\s*(?:\[\s*)?HKEY_")
+                        regex::Regex::new(r"(?i)\]\s*(?:\[\s*)?HKEY_|\[\s*HKEY_LOCAL_MACHINE\\")
                             .expect("valid joined key boundary")
                     });
                 let mut components = path.split('\\');
