@@ -9,22 +9,31 @@
 import type { LogEntry, LogSource, PlatformKind } from "../../types/log";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
 
-function logEntryBelongsToSource(
+/**
+ * A path as the platform compares it: Windows takes either separator and ignores case, every other
+ * platform takes `/` only and keeps case. This is the one normalisation for deciding whether two
+ * log paths are the same file or one is under the other.
+ */
+export function normalizeLogPath(
+  value: string,
+  platform: Exclude<PlatformKind, "all">,
+): string {
+  const normalized = value
+    .replace(platform === "windows" ? /[\\/]+/g : /\/+/g, "/")
+    .replace(/\/+$/, "");
+  return platform === "windows" ? normalized.toLowerCase() : normalized;
+}
+
+export function logEntryBelongsToSource(
   entry: LogEntry,
   source: LogSource | null,
   platform: Exclude<PlatformKind, "all">,
 ): boolean {
   if (source === null) return false;
   const root = source.kind === "known" ? source.defaultPath : source.path;
-  const normalize = (value: string) => {
-    const normalized = value
-      .replace(platform === "windows" ? /[\\/]+/g : /\/+/g, "/")
-      .replace(/\/+$/, "");
-    return platform === "windows" ? normalized.toLowerCase() : normalized;
-  };
-  const normalizedRoot = normalize(root);
+  const normalizedRoot = normalizeLogPath(root, platform);
   if (normalizedRoot === "" || normalizedRoot === "/") return true;
-  const normalizedEntry = normalize(entry.filePath);
+  const normalizedEntry = normalizeLogPath(entry.filePath, platform);
   return (
     normalizedEntry === normalizedRoot ||
     normalizedEntry.startsWith(`${normalizedRoot}/`)
@@ -76,6 +85,7 @@ export type TimelineOrigin =
       processStartTime?: string | null;
       identityConflicts?: string[];
       eventId: number;
+      eventIdMissing?: boolean;
       /** Lossless decimal EventRecordID, when supplied by the backend. */
       recordIdText?: string | null;
       /** EventRecordID, scoped to the event channel. */
@@ -99,6 +109,7 @@ export interface TimelineItem {
   timestampMs: number;
   severity: TimelineSeverity;
   message: string;
+  messageProjected?: boolean;
   origin: TimelineOrigin;
 }
 
@@ -260,6 +271,10 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
   if (kind !== "event")
     throw new Error(`Invalid unified timeline: ${path}.kind`);
 
+  const eventIdMissing = origin.eventIdMissing;
+  if (eventIdMissing !== undefined && typeof eventIdMissing !== "boolean") {
+    throw new Error(`Invalid unified timeline: ${path}.eventIdMissing`);
+  }
   const identityConflicts = origin.identityConflicts;
   const decodedIdentityConflicts =
     identityConflicts === undefined
@@ -309,6 +324,7 @@ function decodeTimelineOrigin(value: unknown, path: string): TimelineOrigin {
       ? {}
       : { identityConflicts: decodedIdentityConflicts }),
     eventId: timelineInteger(origin.eventId, `${path}.eventId`),
+    ...(eventIdMissing ? { eventIdMissing } : {}),
     recordId: timelineInteger(origin.recordId, `${path}.recordId`),
     ...(recordIdText === undefined ? {} : { recordIdText }),
   };
@@ -409,6 +425,10 @@ function decodeTimelineEdge(
 
 function decodeTimelineItem(value: unknown, path: string): TimelineItem {
   const item = timelineRecord(value, path);
+  const messageProjected = item.messageProjected;
+  if (messageProjected !== undefined && typeof messageProjected !== "boolean") {
+    throw new Error(`Invalid unified timeline: ${path}.messageProjected`);
+  }
   return {
     timestampMs: timelineNumber(item.timestampMs, `${path}.timestampMs`),
     severity: timelineEnum(
@@ -417,6 +437,7 @@ function decodeTimelineItem(value: unknown, path: string): TimelineItem {
       TIMELINE_SEVERITIES,
     ),
     message: timelineString(item.message, `${path}.message`),
+    ...(messageProjected === undefined ? {} : { messageProjected }),
     origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
   };
 }
@@ -475,7 +496,7 @@ export function originLabel(origin: TimelineOrigin): string {
   // The leaf of the channel path, since the Microsoft-Windows- prefix is on nearly every channel
   // and carries no distinguishing information in a narrow column.
   const leaf = origin.channel.split("/").pop() || origin.channel;
-  return `${leaf} (${origin.eventId})`;
+  return `${leaf} (${origin.eventIdMissing ? "no event ID" : origin.eventId})`;
 }
 
 /** Compact machine/source context shown beside the stable source label. */
@@ -528,7 +549,8 @@ export function originDetail(origin: TimelineOrigin): string {
       : Number.isSafeInteger(origin.recordId)
         ? String(origin.recordId)
         : "unavailable (see stable identity)");
-  return `${origin.channel} / ${origin.provider} / event ${origin.eventId} / record ${record} / ${provenance}`;
+  const event = origin.eventIdMissing ? "(no event ID)" : `event ${origin.eventId}`;
+  return `${origin.channel} / ${origin.provider} / ${event} / record ${record} / ${provenance}`;
 }
 
 /** Human-readable summary of what could not be placed.

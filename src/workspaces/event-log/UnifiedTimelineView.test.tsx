@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { deferred } from "../../test-utils/deferred";
@@ -14,7 +14,8 @@ import {
   timelineRetentionWindowForRange,
   UnifiedTimelineView,
 } from "./UnifiedTimelineView";
-import type { UnifiedTimeline } from "./unified-timeline";
+import correlationFixtures from "./__fixtures__/correlation-edges.json";
+import { assertUnifiedTimelineShape, type UnifiedTimeline } from "./unified-timeline";
 
 const virtualWindow = vi.hoisted(() => ({ start: 0, size: 20 }));
 const TEST_PAGE_SERIALIZED_BYTES = 64 * 1024;
@@ -143,6 +144,41 @@ describe("UnifiedTimelineView", () => {
     virtualWindow.start = 0;
     virtualWindow.size = 20;
   });
+  it.each([true, false])("withholds timeline counts without a session when pending is %s", (pending) => {
+    render(<UnifiedTimelineView status={null} pending={pending} />);
+    expect(screen.queryByText("0 log lines")).not.toBeInTheDocument();
+    expect(screen.queryByText("0 events")).not.toBeInTheDocument();
+  });
+
+  it("reports genuine zero counts for a completed empty timeline", () => {
+    render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, items: [], unplaced: [] })} />);
+    expect(screen.getByText("0 log lines")).toBeInTheDocument();
+    expect(screen.getByText("0 events")).toBeInTheDocument();
+  });
+
+  it.each([{ sessionId: "other-session" }, { revision: 2 }])(
+    "withholds timeline previews from a different session or revision %j",
+    (change) => {
+      const pair = assertUnifiedTimelineShape({ ...timeline, ...correlationFixtures.scenarios.exactPair });
+      const { status, initialPage } = timelineSessionProps({
+        ...pair,
+        unplaced: timeline.unplaced,
+        coverageGaps: [{ source: "event-record-identity", reason: "duplicate gap" }],
+      });
+      const { rerender } = render(<UnifiedTimelineView status={status} initialPage={initialPage} />);
+      expect(screen.getByText(/^Unplaced event: no timestamp/)).toBeInTheDocument();
+      expect(screen.getByText("exact 1")).toBeInTheDocument();
+      expect(screen.getByTestId("correlation-gap")).toBeInTheDocument();
+
+      rerender(<UnifiedTimelineView status={{ ...status, ...change }} initialPage={initialPage} />);
+      expect(screen.queryByText(/^Unplaced event: no timestamp/)).not.toBeInTheDocument();
+      expect(screen.queryByText("exact 1")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("correlation-edge")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("correlation-gap")).not.toBeInTheDocument();
+      expect(screen.getByText("coverage gaps 1")).toBeInTheDocument();
+    },
+  );
+
   it("renders source and machine provenance while exposing unplaced coverage", () => {
     render(<UnifiedTimelineView {...timelineSessionProps(timeline)} />);
     expect(screen.getByText(/HOST-A · capture\.evtx/)).toBeInTheDocument();
@@ -245,6 +281,90 @@ describe("UnifiedTimelineView", () => {
     expect(
       screen.getByText(/coverage: coverage gap limit reached; 2 additional gaps omitted/),
     ).toBeInTheDocument();
+  });
+
+  it("counts the six pairs in a four-member ActivityId group as one ambiguous row", () => {
+    const correlatedTimeline = assertUnifiedTimelineShape({
+      ...timeline,
+      ...correlationFixtures.scenarios.group4,
+    });
+    expect(correlatedTimeline.edges).toHaveLength(6);
+
+    render(<UnifiedTimelineView {...timelineSessionProps(correlatedTimeline)} />);
+
+    expect(screen.getByText("ambiguous 1")).toBeInTheDocument();
+    expect(screen.queryByText("ambiguous 6")).not.toBeInTheDocument();
+  });
+
+  it("discloses the edge preview limit without presenting the edge total as a correlation count", () => {
+    const group = assertUnifiedTimelineShape({
+      ...timeline,
+      ...correlationFixtures.scenarios.group4,
+    });
+    const { status, initialPage, loadPage } = timelineSessionProps({
+      ...group,
+      edges: group.edges.slice(0, 2),
+    });
+    render(
+      <UnifiedTimelineView
+        status={{ ...status, totalEdges: group.edges.length }}
+        initialPage={{ ...initialPage, totalEdges: group.edges.length }}
+        loadPage={loadPage}
+      />,
+    );
+
+    expect(screen.getByText("Correlation details are paged and bounded")).toBeInTheDocument();
+    expect(screen.queryByText("correlations 6")).not.toBeInTheDocument();
+    expect(screen.queryByText("ambiguous 1")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Show correlation details"));
+    expect(screen.getByText("Showing the first 2 of 6 correlation edges. 4 omitted.")).toBeInTheDocument();
+    expect(
+      screen.getAllByTestId("correlation-edge").map((row) =>
+        within(row).getAllByText(/^(from|candidate IDs): /).map((label) => label.textContent),
+      ),
+    ).toEqual(
+      group.edges.slice(0, 2).map(({ fromId, toId, candidateIds }) => [
+        `from: ${fromId} → ${toId ?? "unresolved"}`,
+        ...(candidateIds.length ? [`candidate IDs: ${candidateIds.join(", ")}`] : []),
+      ]),
+    );
+  });
+
+  it("withholds the chain count when the reported total is smaller than the preview", () => {
+    const group = assertUnifiedTimelineShape({
+      ...timeline,
+      ...correlationFixtures.scenarios.group4,
+    });
+    const { status, initialPage, loadPage } = timelineSessionProps(group);
+    render(
+      <UnifiedTimelineView
+        status={{ ...status, totalEdges: 1 }}
+        initialPage={{ ...initialPage, totalEdges: 1 }}
+        loadPage={loadPage}
+      />,
+    );
+
+    expect(screen.getByText("Correlation counts unknown")).toBeInTheDocument();
+    expect(screen.queryByText("Correlation details are paged and bounded")).not.toBeInTheDocument();
+    expect(screen.queryByText("ambiguous 1")).not.toBeInTheDocument();
+  });
+
+  it.each(["exact", "candidate"] as const)("labels a gapped %s edge as coverage blocked", (strength) => {
+    const pair = assertUnifiedTimelineShape({
+      ...timeline,
+      ...correlationFixtures.scenarios.exactPair,
+    });
+    const edge = {
+      ...pair.edges[0],
+      strength,
+      coverage: { state: "gap" as const, gap: { source: "correlation", reason: "coverage gap" } },
+    };
+    render(<UnifiedTimelineView {...timelineSessionProps({ ...pair, edges: [edge] })} />);
+
+    expect(screen.getByText("coverage blocked 1")).toBeInTheDocument();
+    expect(screen.queryByText(`${strength} 1`)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Show correlation details"));
+    expect(screen.getByText(/^coverage blocked ·/)).toBeInTheDocument();
   });
 
   it("bounds coverage-gap details and gives duplicate gaps collision-free keys", () => {

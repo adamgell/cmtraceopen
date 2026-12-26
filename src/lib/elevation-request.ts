@@ -2,9 +2,9 @@
  * Builds elevation requests from the current application context.
  *
  * Kept pure and separate from the coordinator in `src/lib/elevation.ts` so the
- * menu action, the Access Denied recovery prompt, and the ESP banner all derive
- * a request the same way instead of each reaching into stores and inventing its
- * own shape.
+ * menu action, the Access Denied recovery prompt, the ESP banner, and the Event
+ * Logs coverage note all derive a request the same way instead of each reaching
+ * into stores and inventing its own shape.
  *
  * Two rules drive everything here:
  *
@@ -17,6 +17,7 @@
  */
 
 import type { LogSource, WorkspaceId } from "../types/log";
+import type { WorkspaceDefinition } from "../workspaces/types";
 import type {
   ElevationReason,
   ElevationRequest,
@@ -66,6 +67,34 @@ export function describeRestoreTarget(target: RestoreTarget): string {
     case "knownSource":
       return target.sourceId;
   }
+}
+
+/** A file, or a known source that is one file: what a text-log handler can reopen as a text log. */
+function isTextLogFile(source: LogSource | null): boolean {
+  if (source === null) return false;
+  return source.kind === "file" || (source.kind === "known" && source.pathKind === "file");
+}
+
+/**
+ * The workspace a restore ticket names when a TEXT-LOG load failed Access Denied.
+ *
+ * After the elevated restart the ticket's workspace opens the source through its own
+ * `onOpenSource` (`restoreElevatedSource`), and only the Log workspace, which has none, falls
+ * through to the text-log loader. So the active workspace keeps its own ticket only if it is the Log
+ * workspace, or it says its handler reopens text-log files (the Intune workspaces load a file
+ * through the log store before they analyze it) and this source is a file. Every other workspace,
+ * and an Intune folder, names the Log workspace, whose restore is the text-log load the user asked
+ * for. This includes SCCM, which does not reopen text-log files.
+ */
+export function textLogRestoreWorkspace(
+  active: WorkspaceId,
+  definition: Pick<WorkspaceDefinition, "capabilities">,
+  source: LogSource | null,
+): WorkspaceId {
+  if (active === "log") return "log";
+  return definition.capabilities?.reopensTextLogFiles === true && isTextLogFile(source)
+    ? active
+    : "log";
 }
 
 export interface ElevationRequestContext {

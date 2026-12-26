@@ -209,23 +209,24 @@ function orderEndpoints(
     : { left, right };
 }
 
-function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
-  let strength: CorrelationChainStrength;
+export function timelineEdgeStrength(edge: TimelineCorrelationEdge): CorrelationChainStrength {
   if (edge.strength === "ambiguous") {
     // Ambiguous stays ambiguous even when the edge also carries a coverage gap.
-    strength = "ambiguous";
-  } else if (edge.coverage.state === "gap") {
-    strength = "coverageBlocked";
-  } else if (edge.strength === "exact" && edge.key.kind === "secondary") {
-    // A secondary key is a candidate identifier and can never be stronger than candidate.
-    strength = "candidate";
-  } else {
-    strength = edge.strength;
+    return "ambiguous";
   }
+  if (edge.coverage.state === "gap") return "coverageBlocked";
+  if (edge.strength === "exact" && edge.key.kind === "secondary") {
+    // A secondary key is a candidate identifier and can never be stronger than candidate.
+    return "candidate";
+  }
+  return edge.strength;
+}
+
+function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
   const gap = edge.coverage.gap;
   return {
     ...orderEndpoints(edge.fromId, edge.toId),
-    strength,
+    strength: timelineEdgeStrength(edge),
     candidateIds: [...edge.candidateIds],
     keys: [{ kind: edge.key.kind, value: edge.key.value }],
     evidence: edge.evidence.map(({ originId, field, value }) => ({
@@ -353,7 +354,7 @@ function messageHead(message: string): string {
 
 function itemLabel(item: TimelineItem): string {
   return item.origin.kind === "event"
-    ? String(item.origin.eventId)
+    ? item.origin.eventIdMissing ? "(no event ID)" : String(item.origin.eventId)
     : `${item.origin.source} · line ${item.origin.line}`;
 }
 
@@ -535,6 +536,23 @@ function toRow(
         : (isLinking(strength) ? coveringFindingTitle(all, findings) : null) ??
           derivedTitle(resolved, itemsById),
   };
+}
+
+/** The grouped view needs only endpoints and strength while paging the edge set. */
+export function timelineLinkObservation(edge: TimelineCorrelationEdge): Relation {
+  return {
+    ...orderEndpoints(edge.fromId, edge.toId), strength: timelineEdgeStrength(edge),
+    candidateIds: [], keys: [], evidence: [], gaps: [],
+  };
+}
+
+/** Keep endpoints paired so an ambiguous join vetoes only links touching that origin. */
+export function linkedTimelinePairs(observations: readonly Relation[]): [string, string][] {
+  const pairs: [string, string][] = [];
+  for (const { left, right, strength } of reduceByPair(observations)) {
+    if (isLinking(strength) && left && right && left !== right) pairs.push([left, right]);
+  }
+  return pairs;
 }
 
 export function buildCorrelationChains(

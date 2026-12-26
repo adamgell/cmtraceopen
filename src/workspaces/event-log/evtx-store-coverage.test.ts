@@ -8,6 +8,7 @@
  * The Tauri bridge is mocked because the store imports it at module scope.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../../test-utils/deferred";
 import type { EventLogSourceManifest } from "./types";
 import type { EvtxChannelInfo, EvtxChannelEnabledState, EvtxRecord } from "./types";
 
@@ -24,6 +25,7 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
+import { mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 const { useEvtxStore, drainStreamedRecords, resetStreamedRecords } = await import("./evtx-store");
 
 /** Delivers a batch the way the backend emits one. */
@@ -72,7 +74,7 @@ function streamedRecord(channel: string, id = 0): EvtxRecord {
 
 function result(channel: string, gaps: string[], eventCount = 0) {
   const response = {
-    records: [],
+    records: [] as EvtxRecord[],
     channels: [{ name: channel, eventCount, sourceType: "live" as const }],
     totalRecords: 0,
     parseErrors: gaps.length,
@@ -106,6 +108,7 @@ describe("coverage gaps through the store", () => {
   beforeEach(() => {
     invoke.mockReset();
     useEvtxStore.setState({
+      remoteMachine: null,
       records: [],
       channels: [],
       coverageGaps: [],
@@ -204,6 +207,42 @@ describe("coverage gaps through the store", () => {
     expect(state.coverageDetails).toEqual([]);
   });
 
+  it.each([
+    { machine: null, reopened: null, enumeration: "evtx_enumerate_channels", query: "evtx_query_channels" },
+    { machine: "server01", reopened: "SERVER01", enumeration: "evtx_enumerate_remote_channels", query: "evtx_query_remote_channels" },
+  ])("waits for a pending clear before automatically reopening $reopened", async ({ machine, reopened, enumeration, query }) => {
+    const held = deferred<{ channel: string; result: { status: "cleared" } }>();
+    const channel = { name: "Application", eventCount: 1, sourceType: "live" as const };
+    let cleared = false;
+    useEvtxStore.setState({ sourceMode: "live", remoteMachine: machine, isLoading: false });
+    invoke.mockImplementation((name: string) => {
+      if (name === "evtx_clear_channel") return held.promise;
+      if (name === enumeration) {
+        return Promise.resolve([{ ...channel, eventCount: cleared ? 0 : 1 }]);
+      }
+      if (name === query) {
+        const reply = result(channel.name, [], cleared ? 0 : 1);
+        if (!cleared) reply.records.push(streamedRecord(channel.name, 42));
+        return reply;
+      }
+      return undefined;
+    });
+
+    const clearing = useEvtxStore.getState().clearChannel(channel.name, true);
+    const reopening = reopened
+      ? useEvtxStore.getState().enumerateRemoteChannels(reopened)
+      : useEvtxStore.getState().enumerateChannels();
+    const enumeratedBeforeClear = invoke.mock.calls.some(([name]) => name === enumeration);
+    cleared = true;
+    held.resolve({ channel: channel.name, result: { status: "cleared" } });
+    await Promise.all([clearing, reopening]);
+
+    expect(enumeratedBeforeClear).toBe(false);
+    expect(invoke.mock.calls.some(([name]) => name === enumeration)).toBe(true);
+    expect(useEvtxStore.getState().records).toEqual([]);
+    expect(useEvtxStore.getState().channels[0]?.eventCount).toBe(0);
+  });
+
   it("accumulates gaps as channels load one at a time", async () => {
     invoke
       .mockResolvedValueOnce(result("Application", ["Application: 3 records unreadable"]))
@@ -234,17 +273,166 @@ describe("coverage gaps through the store", () => {
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
   });
 
+  it.each(["accessDenied", "file"] as const)(
+    "identifies an unread channel only from its own zero-record %s gap",
+    async (kind) => {
+      const refusal = { source: "lab-host/Security", kind, reason: "Access is denied." };
+      const unrelated = { ...refusal, source: "another-host/Security" };
+      const deliveryError = { ...refusal, kind: "file", reason: "Batch delivery failed." };
+      useEvtxStore.setState({ remoteMachine: "lab-host" });
+      invoke.mockResolvedValueOnce({
+        ...result("Security", []),
+        coverageGaps: [
+          { ...refusal, unreadChannel: "Security" },
+          { ...unrelated, unreadChannel: "Security" },
+          deliveryError,
+        ],
+      });
+
+      await useEvtxStore.getState().queryChannels(["Security"]);
+
+      expect(useEvtxStore.getState().coverageDetails).toEqual([
+        { ...refusal, remoteMachine: "lab-host", unreadChannel: "Security" },
+        unrelated,
+        { ...deliveryError, remoteMachine: "lab-host" },
+      ]);
+
+      invoke.mockRejectedValueOnce(new Error("bridge disconnected"));
+      await useEvtxStore.getState().queryChannels(["Security"]);
+      expect(useEvtxStore.getState().coverageDetails).toContainEqual({ ...refusal, remoteMachine: "lab-host" });
+      expect(useEvtxStore.getState().coverageDetails.every((gap) => !gap.unreadChannel)).toBe(true);
+
+      invoke.mockImplementationOnce(async () => {
+        emitBatch("Security", 0, [streamedRecord("Security")]);
+        emitTerminal("Security", 1, 1);
+        return {
+          records: [],
+          channels: [{ name: "Security", eventCount: 1, sourceType: "remote" }],
+          totalRecords: 1,
+          parseErrors: 1,
+          errorMessages: [],
+          coverageGaps: [{ ...refusal, unreadChannel: "Security" }],
+        };
+      });
+
+      await useEvtxStore.getState().queryChannels(["Security"]);
+
+      expect(useEvtxStore.getState().records).toHaveLength(1);
+      expect(useEvtxStore.getState().coverageDetails).toContainEqual({ ...refusal, remoteMachine: "lab-host" });
+      expect(useEvtxStore.getState().coverageDetails.every((gap) => !gap.unreadChannel)).toBe(true);
+    },
+  );
+
+  it.each([
+    ["resolved", false], ["resolved", true],
+    ["rejected", false], ["rejected", true],
+  ] as const)(
+    "shows the latest %s failure once after repeated denials with retained rows (repeated reason: %s)",
+    async (outcome, repeated) => {
+      const { buildChannelPaneModel } = await import("./evtx-channel-stats");
+      const channel = "Security";
+      useEvtxStore.setState({
+        sourceMode: "live",
+        selectedChannels: new Set([channel]),
+        channels: [{ name: channel, eventCount: 1, sourceType: "live" }],
+        records: [streamedRecord(channel, 1)],
+      });
+      const deny = (reason: string) => invoke.mockResolvedValueOnce({
+        ...result(channel, []),
+        parseErrors: 1,
+        coverageGaps: [{ source: channel, kind: "accessDenied", reason, unreadChannel: channel }],
+      });
+      const latest = outcome === "resolved" ? "Current denial" : "query failed (bridge disconnected)";
+      for (const reason of ["Earlier denial A", "Earlier denial B", "Earlier denial C"]) {
+        deny(reason);
+        await useEvtxStore.getState().queryChannels([channel]);
+      }
+      if (repeated) {
+        if (outcome === "resolved") deny(latest);
+        else invoke.mockRejectedValueOnce(new Error("bridge disconnected"));
+        await useEvtxStore.getState().queryChannels([channel]);
+        deny("Intervening reason");
+        await useEvtxStore.getState().queryChannels([channel]);
+      }
+      if (outcome === "resolved") deny(latest);
+      else invoke.mockRejectedValueOnce(new Error("bridge disconnected"));
+      await useEvtxStore.getState().queryChannels([channel]);
+
+      const state = useEvtxStore.getState();
+      expect(state.coverageDetails.map((gap) => gap.reason)).toEqual(
+        expect.arrayContaining(["Earlier denial A", "Earlier denial B", "Earlier denial C"]),
+      );
+      expect(state.coverageDetails.filter((gap) => gap.unreadChannel === channel).map((gap) => gap.reason))
+        .toEqual(outcome === "resolved" ? [latest] : []);
+      const row = buildChannelPaneModel({
+        ...state, nowMs: 2_000, timeWindow: "all", manifestCoverage: [],
+        legacyCoverage: state.coverageGaps, tailCoverage: [], isSwitchedOff: () => false,
+      }).rows.get(channel);
+      expect(row).toMatchObject({ state: "partial", stats: { total: 1 } });
+      expect(row?.reasons.filter((reason) => reason === latest)).toEqual([latest]);
+    },
+  );
+
+  it.each([null, "lab-host"])(
+    "shows the current string-only failure for the exact retained channel on %s",
+    async (remoteMachine) => {
+      const { buildChannelPaneModel } = await import("./evtx-channel-stats");
+      const channel = "Security";
+      const sibling = "SecurityExtended";
+      const source = remoteMachine ? `${remoteMachine}/${channel}` : channel;
+      const other = remoteMachine ? `${remoteMachine}/${sibling}` : sibling;
+      const earlier = ["Earlier denial A", "Earlier denial B", "Earlier denial C"];
+      useEvtxStore.setState({
+        sourceMode: "live", remoteMachine, selectedChannels: new Set([channel, sibling]),
+        channels: [channel, sibling].map((name) => ({ name, eventCount: 1, sourceType: "live" as const })),
+        records: [streamedRecord(channel, 1)],
+        coverageDetails: earlier.map((reason) => ({
+          source, kind: "accessDenied" as const, reason,
+          ...(remoteMachine ? { remoteMachine } : {}),
+        })),
+        coverageGaps: earlier.map((reason) => `${source}: ${reason}`),
+      });
+      const elsewhere = "another-host/Security: Different host";
+      invoke.mockResolvedValueOnce(result(channel, [
+        `${other}: Sibling failure`, elsewhere, `${source}: Current failure`,
+      ]));
+      await useEvtxStore.getState().queryChannels([channel]);
+
+      const state = useEvtxStore.getState();
+      expect(state.coverageDetails.filter((gap) => gap.kind === "accessDenied").map((gap) => gap.reason))
+        .toEqual(earlier);
+      expect(state.coverageDetails.some((gap) => gap.unreadChannel !== undefined)).toBe(false);
+      expect(state.coverageDetails.filter((gap) => gap.kind === "record")).toEqual([
+        { source, kind: "record", reason: "Current failure", ...(remoteMachine ? { remoteMachine } : {}) },
+      ]);
+      const pane = buildChannelPaneModel({
+        ...state, nowMs: 2_000, timeWindow: "all", manifestCoverage: [],
+        legacyCoverage: state.coverageGaps, tailCoverage: [], isSwitchedOff: () => false,
+      });
+      expect(pane.unattributed.reasons).toContain(elsewhere);
+      expect(pane.rows.get(sibling)).toMatchObject({ state: "notRead", reasons: ["Sibling failure"] });
+      const row = pane.rows.get(channel);
+      expect(row).toMatchObject({ state: "partial", stats: { total: 1 } });
+      expect(row?.reasons).not.toContain("Sibling failure");
+      expect(row?.reasons).not.toContain("Different host");
+      expect(row?.reasons.filter((reason) => reason === "Current failure")).toEqual(["Current failure"]);
+    },
+  );
   it("clears a failed channel gap after a clean retry", async () => {
     invoke.mockRejectedValueOnce(new Error("access denied"));
     await useEvtxStore.getState().queryChannels(["Application"]);
     expect(useEvtxStore.getState().coverageGaps).toContain(
-      "Application: not read (access denied)"
+      "Application: query failed (access denied)"
     );
+    expect(useEvtxStore.getState().coverageDetails).toEqual([
+      { source: "Application", kind: "record", reason: "query failed (access denied)" },
+    ]);
 
     invoke.mockResolvedValueOnce(result("Application", []));
     await useEvtxStore.getState().queryChannels(["Application"]);
 
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
   });
 
   it("matches structured coverage by exact case-insensitive basename boundaries", async () => {
@@ -289,10 +477,154 @@ describe("coverage gaps through the store", () => {
     await useEvtxStore.getState().queryChannels(["Application"]);
     expect(useEvtxStore.getState().coverageGaps).toHaveLength(1);
 
+    useEvtxStore.setState({ tailCoverageGaps: [{
+      source: "Application", kind: "tailDiagnosticsCoalesced", coalescedCount: "9",
+      reason: "9 additional live tail diagnostics were coalesced",
+    }] });
     invoke.mockResolvedValueOnce(result("Application", ["Application: fresh gap"], 1));
     await useEvtxStore.getState().refreshLoadedChannels();
 
     expect(useEvtxStore.getState().coverageGaps).toEqual(["Application: fresh gap"]);
+    const { tailCoverageGaps, coverageDetails } = useEvtxStore.getState();
+    expect(tailCoverageGaps).toEqual([]);
+    expect(coverageDetails.filter((gap) => gap.kind === "tailDiagnosticsCoalesced")).toEqual([]);
+  });
+
+  it.each(["denied", "rejected", "cancelled"])("retains a %s channel across a settled filter refresh until a clean retry", async (kind) => {
+    const gap = kind === "cancelled"
+      ? { source: "Security", kind: "cancelled", reason: "operator stopped the load before this channel was read" }
+      : { source: "Security", kind: "accessDenied", reason: "Access is denied (5)" };
+    useEvtxStore.setState({
+      sourceMode: "live",
+      selectedChannels: new Set(["System", "Security"]),
+      filterEventIds: "",
+    });
+    invoke.mockResolvedValueOnce(result("System", []));
+    if (kind !== "rejected") {
+      invoke.mockResolvedValueOnce({ ...result("Security", []), coverageGaps: [gap] });
+    } else {
+      invoke.mockRejectedValueOnce(new Error("access denied"));
+    }
+    await useEvtxStore.getState().queryChannels(["System", "Security"]);
+    const initial = useEvtxStore.getState();
+    expect([...initial.loadedChannels]).toEqual(["System"]);
+    expect(initial.coverageDetails).toContainEqual(expect.objectContaining(
+      kind === "rejected" ? { source: "Security", kind: "record", reason: "query failed (access denied)" } : gap
+    ));
+    expect(initial.coverageGaps).toHaveLength(1);
+
+    invoke.mockClear();
+    invoke.mockResolvedValueOnce(result("System", []));
+    useEvtxStore.getState().setFilterEventIds("4624");
+    await vi.waitFor(() => {
+      expect(invoke).toHaveBeenCalled();
+      expect(useEvtxStore.getState().isLoading).toBe(false);
+    });
+    const queriedChannels = () => invoke.mock.calls
+      .filter(([name]) => name === "evtx_query_channels")
+      .flatMap(([, args]) => args.channels);
+    expect(queriedChannels()).toEqual(["System"]);
+    const refreshed = useEvtxStore.getState();
+    expect(refreshed.coverageDetails).toEqual(initial.coverageDetails);
+    expect(refreshed.coverageGaps).toEqual(initial.coverageGaps);
+    expect([...refreshed.loadedChannels]).toEqual(["System"]);
+
+    invoke.mockResolvedValueOnce(result("Security", []));
+    await useEvtxStore.getState().loadSelectedChannels();
+    expect(queriedChannels()).toEqual(["System", "Security"]);
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
+    expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+    useEvtxStore.setState({ filterEventIds: "" });
+  });
+
+  it.each([
+    { kind: "accessDenied", reason: "Polling read was refused" },
+    { kind: "record", reason: "the Event Log service reported a channel query failure (Windows error 15007)" },
+  ] as const)("keeps a selected sibling tail $kind gap across filter refresh until retry", async ({ kind, reason }) => {
+    const refusal = { source: "Security", kind, reason };
+    useEvtxStore.setState({
+      sourceMode: "live",
+      loadedChannels: new Set(["Application"]),
+      selectedChannels: new Set(["Application", "Security"]),
+      filterEventIds: "",
+      tailCoverageGaps: [
+        refusal,
+        { ...refusal, source: "HOST-B/Security", remoteMachine: "HOST-B", unreadChannel: "Security" },
+        { ...refusal, source: "System" },
+      ],
+    });
+    const queried = () => invoke.mock.calls.filter(([name]) => name === "evtx_query_channels")
+      .flatMap(([, args]) => args.channels);
+    try {
+      invoke.mockResolvedValueOnce(result("Application", []));
+      useEvtxStore.getState().setFilterEventIds("4624");
+      await vi.waitFor(() => {
+        expect(queried()).toEqual(["Application"]);
+        expect(useEvtxStore.getState().isLoading).toBe(false);
+      });
+      const refreshed = useEvtxStore.getState();
+      expect.soft(refreshed.coverageDetails).toEqual([refusal]);
+      expect.soft(refreshed.coverageGaps).toEqual([`Security: ${reason}`]);
+      expect([...refreshed.loadedChannels]).toEqual(["Application"]);
+      invoke.mockResolvedValueOnce(result("Security", []));
+      await refreshed.loadSelectedChannels();
+      expect(queried()).toEqual(["Application", "Security"]);
+      const retried = useEvtxStore.getState();
+      expect(retried.loadedChannels.has("Security")).toBe(true);
+      expect(retried.coverageDetails).toEqual([]);
+      expect(retried.coverageGaps).toEqual([]);
+      expect(retried.tailCoverageGaps).toEqual([]);
+    } finally {
+      useEvtxStore.setState({ filterEventIds: "", tailCoverageGaps: [] });
+    }
+  });
+
+  it("keeps only the selected remote refusal, not a same-named local or refreshed source", async () => {
+    const remote = {
+      source: "lab-host/Security", remoteMachine: "lab-host", unreadChannel: "Security",
+      kind: "accessDenied" as const, reason: "Access is denied (5)",
+    };
+    const gaps = [
+      remote,
+      { source: "Security", kind: "accessDenied" as const, reason: "local" },
+      { ...remote, source: "lab-host/System", unreadChannel: "System" },
+      { ...remote, source: "lab-host/Other", unreadChannel: "Other" },
+      { source: "Security", kind: "cancelled" as const, reason: "operator stopped the load before this channel was read" },
+      { source: "lab-host/Other", remoteMachine: "lab-host", kind: "cancelled" as const, reason: "operator stopped the load before this channel was read" },
+    ];
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: "lab-host",
+      loadedChannels: new Set(["System"]),
+      selectedChannels: new Set(["System", "Security"]),
+      coverageDetails: gaps,
+      coverageGaps: gaps.map((gap) => `${gap.source}: ${gap.reason}`),
+    });
+    invoke.mockResolvedValueOnce(result("System", []));
+    await useEvtxStore.getState().refreshLoadedChannels();
+    expect(useEvtxStore.getState().coverageDetails).toEqual([remote]);
+    expect(useEvtxStore.getState().coverageGaps).toEqual(["lab-host/Security: Access is denied (5)"]);
+  });
+
+  it("clears a previous refusal when the criteria replay retries that exact channel", async () => {
+    const denied = { source: "Security", kind: "accessDenied" as const, reason: "Access is denied (5)" };
+    useEvtxStore.setState({
+      sourceMode: "live",
+      selectedChannels: new Set(["Security"]),
+      coverageDetails: [denied],
+      coverageGaps: ["Security: Access is denied (5)"],
+      records: [streamedRecord("Security")],
+      filterEventIds: "",
+    });
+    invoke.mockResolvedValueOnce(result("Security", []));
+    useEvtxStore.getState().setFilterEventIds("4624");
+    await vi.waitFor(() => {
+      expect(invoke).toHaveBeenCalled();
+      expect(useEvtxStore.getState().loadedChannels.has("Security")).toBe(true);
+    });
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
+    expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+    useEvtxStore.setState({ filterEventIds: "" });
   });
 
   it("records a channel whose refresh failed instead of showing the cleared view as complete", async () => {
@@ -314,6 +646,53 @@ describe("coverage gaps through the store", () => {
     expect(state.loadError).toContain("access denied");
     expect(state.isLoading).toBe(false);
   });
+  it.each([true, false])("requires an explicit queried channel count for a remote unread lane (count supplied=%s)", async (supplied) => {
+    const machine = "lab-host";
+    const channel = "Security";
+    const metadata = { name: channel, eventCount: 0, sourceType: { remote: { machine } } };
+    const gap = { source: `${machine}/${channel}`, kind: "accessDenied", reason: "Windows error 5" };
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "evtx_enumerate_remote_channels") return [metadata];
+      if (name !== "evtx_query_remote_channels") return undefined;
+      emitTerminal(channel, 0, 0);
+      return {
+        records: [], channels: supplied ? [metadata] : [], totalRecords: 0, parseErrors: 1,
+        errorMessages: [], coverageGaps: [{ ...gap, unreadChannel: channel }],
+      };
+    });
+    await useEvtxStore.getState().enumerateRemoteChannels(machine);
+    const state = useEvtxStore.getState();
+    expect(state.loadedChannels.size).toBe(0);
+    expect(state.coverageDetails).toEqual([
+      { ...gap, remoteMachine: machine, ...(supplied ? { unreadChannel: channel } : {}) },
+    ]);
+    expect(state.sourceMode).toBe(supplied ? "live" : null);
+  });
+
+  it("keeps a remote source visible when Windows reports its only channel unread", async () => {
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: "lab-host",
+      channels: [{ name: "Security", eventCount: 1, sourceType: "live" }],
+      loadedChannels: new Set(["Security"]),
+      selectedChannels: new Set(["Security"]),
+    });
+    const refused = {
+      source: "lab-host/Security",
+      kind: "accessDenied",
+      reason: "Access is denied.",
+      unreadChannel: "Security",
+    };
+    invoke.mockResolvedValueOnce({ ...result("Security", []), coverageGaps: [refused] });
+
+    await useEvtxStore.getState().refreshLoadedChannels();
+
+    const state = useEvtxStore.getState();
+    expect(state.sourceMode).toBe("live");
+    expect(state.loadedChannels.size).toBe(0);
+    expect(state.coverageDetails).toEqual([{ ...refused, remoteMachine: "lab-host" }]);
+  });
+
   it("exposes remote recovery after every refreshed channel is denied", async () => {
     useEvtxStore.setState({
       sourceMode: "live",
@@ -336,7 +715,7 @@ describe("coverage gaps through the store", () => {
     const state = useEvtxStore.getState();
     expect(state.sourceMode).toBeNull();
     expect(state.coverageGaps).toEqual([
-      "lab-host/Security: not read (access denied)",
+      "lab-host/Security: query failed (access denied)",
     ]);
     expect(state.loadError).toBe("lab-host/Security: access denied");
   });
@@ -470,6 +849,81 @@ it("preserves source manifest provenance and coverage through manifest loading",
   expect(state.records[0].sourceLabel).toBe("/logs/first/Application.evtx");
 });
 
+it.each([
+  ["unmatchedWildcard", "/logs/System-*.evtx", "wildcard did not match any filesystem path"],
+  ["wildcardAccessDenied", "/logs/Archive-*.evtx", "archived event-log sources require an elevated process"],
+  ["wildcardUnsupported", "/logs/Archive-*.evtx", "archived event-log sources are only available on Windows"],
+])("preserves %s through expansion and parsing and displays it once", async (kind, path, reason) => {
+  const { expandEventLogSources } = await import("../../lib/commands");
+  const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+  const coverage = [{ kind, path, reason }];
+  const coverageGaps = [{ kind, source: path, reason }];
+  invoke.mockResolvedValueOnce({
+    entries: [{ sourceId: "application", path: "/logs/Application.evtx", kind: "file" }],
+    coverage,
+  });
+  const manifest = await expandEventLogSources([
+    { path: "/logs/Application.evtx", kind: "file" },
+    { path, kind: "wildcard" },
+  ]);
+  expect(manifest.coverage).toEqual(coverage);
+
+  invoke.mockResolvedValueOnce({
+    records: [], channels: [], totalRecords: 0, parseErrors: 1, errorMessages: [`${path}: ${reason}`],
+    coverage, coverageGaps,
+  });
+  await useEvtxStore.getState().parseManifest(manifest);
+  const state = useEvtxStore.getState();
+  expect(state.coverageDetails).toEqual(coverageGaps);
+  expect(state.coverageGaps).toEqual([`${path}: ${reason}`]);
+  expect(
+    mergeDiagnosisCoverageGaps(
+      state.coverageDetails,
+      state.sourceManifest?.coverage ?? [],
+      state.coverageGaps,
+      state.tailCoverageGaps,
+    ),
+  ).toEqual(coverageGaps);
+});
+
+it("preserves typed manifest limits without inferring limits from unmatched prose", async () => {
+  const budget = "source manifest record budget of 1000000 records was exhausted; remaining records in this source were omitted";
+  const aggregate = "source manifest aggregate byte budget of 536870912 bytes was exhausted; later records/files were omitted";
+  const limits = [
+    { source: "first.evtx", kind: "limit", reason: budget },
+    { source: "second.evtx", kind: "limit", reason: aggregate },
+  ];
+  const errorMessages = [
+    `first.evtx: ${budget}`,
+    `second.evtx: ${aggregate}`,
+    `second.evtx: ${budget}`,
+    `first.evtx: ${aggregate}`,
+    "first.evtx: one record was unreadable",
+  ];
+  invoke.mockResolvedValueOnce({
+    records: [], channels: [], totalRecords: 0, parseErrors: errorMessages.length,
+    errorMessages, coverageGaps: limits,
+  });
+  await useEvtxStore.getState().parseManifest({
+    entries: [
+      { sourceId: "first", path: "first.evtx", kind: "file" },
+      { sourceId: "second", path: "second.evtx", kind: "file" },
+    ],
+    coverage: [],
+  });
+  const state = useEvtxStore.getState();
+  expect(state.coverageDetails).toEqual(limits);
+  expect(state.coverageGaps).toEqual(errorMessages);
+  expect(mergeDiagnosisCoverageGaps(
+    state.coverageDetails, state.sourceManifest?.coverage ?? [], state.coverageGaps, state.tailCoverageGaps,
+  )).toEqual([
+    ...limits,
+    { source: "second.evtx", kind: "record", reason: budget },
+    { source: "first.evtx", kind: "record", reason: aggregate },
+    { source: "first.evtx", kind: "record", reason: "one record was unreadable" },
+  ]);
+});
+
 it("keeps manifest coverage visible when manifest parsing rejects", async () => {
   const manifest: EventLogSourceManifest = {
     entries: [{ sourceId: "missing", path: "/logs/missing.evtx", kind: "file" }],
@@ -597,6 +1051,11 @@ describe("live batch delivery through initial and refresh loads", () => {
     expect(useEvtxStore.getState().coverageGaps).toContain(
       "Application: 1 of 2 events did not reach the view"
     );
+    expect(useEvtxStore.getState().coverageDetails).toContainEqual({
+      source: "Application",
+      kind: "limitReached",
+      reason: "1 of 2 events did not reach the view",
+    });
   });
   it("keeps streamed records while reporting enumeration parse gaps", async () => {
     invoke.mockImplementation(async (name: string) => {
@@ -725,6 +1184,35 @@ describe("live batch delivery through initial and refresh loads", () => {
       errorMessages: [],
     });
     await freshLoad;
+    expect(useEvtxStore.getState().isLoading).toBe(false);
+  });
+
+  it("preserves a newer query started synchronously by a request subscriber", async () => {
+    const reply = deferred<unknown>();
+    let systemId: string | undefined;
+    invoke.mockImplementation((_name: string, args: { channels: string[]; requestId: string }) => {
+      if (args.channels[0] === "System") {
+        systemId = args.requestId;
+        return reply.promise;
+      }
+      return result("Application", []);
+    });
+    let newer: Promise<void> | undefined;
+    const unsubscribe = useEvtxStore.subscribe(() => {
+      unsubscribe();
+      newer = useEvtxStore.getState().queryChannels(["System"]);
+    });
+
+    await useEvtxStore.getState().queryChannels(["Application"]);
+    if (!newer || !systemId) throw new Error("Subscriber did not start the System query");
+    const stillLoading = useEvtxStore.getState().isLoading;
+    emitBatch("System", 0, [streamedRecord("System", 99)], systemId);
+    emitTerminal("System", 1, 1, systemId);
+    reply.resolve({ ...result("System", [], 1), then: undefined, totalRecords: 1 });
+    await newer;
+
+    expect(stillLoading).toBe(true);
+    expect(useEvtxStore.getState().records.map((record) => record.eventRecordId)).toEqual([99]);
     expect(useEvtxStore.getState().isLoading).toBe(false);
   });
 
@@ -907,7 +1395,7 @@ describe("a multi-channel query is delivered one channel at a time", () => {
 
     const state = useEvtxStore.getState();
     expect(state.loadError).toBe("lab-host/Security: access denied");
-    expect(state.coverageGaps).toContain("lab-host/Security: not read (access denied)");
+    expect(state.coverageGaps).toContain("lab-host/Security: query failed (access denied)");
   });
 });
 
@@ -1346,9 +1834,33 @@ describe("records that arrive in batches while the query runs", () => {
       1, 2, 3,
     ]);
     expect(useEvtxStore.getState().coverageGaps).toContain(
-      "Security: not read (access denied)"
+      "Security: query failed (access denied)"
     );
+    const failure = useEvtxStore.getState().coverageDetails.find(
+      (gap) => gap.source === "Security" && gap.kind === "record",
+    );
+    expect(failure?.reason).toContain("access denied");
+    expect(failure?.unreadChannel).toBeUndefined();
   });
+  it.each([
+    ["equivalent copy", {}, 1],
+    ["different original channel", { eventChannel: "Security" }, 2],
+    ["missing computer", { computerMissing: true }, 2],
+    ["missing descriptor", { eventDescriptorMissing: true }, 2],
+    ["missing Event ID versus zero", { eventIdMissing: true }, 2],
+  ] as const)("reconciles a numbered forwarded record with a terminal %s", async (_, change, count) => {
+    const channel = "ForwardedEvents";
+    const first = { ...streamedRecord(channel, 1), eventId: 0, eventChannel: "System" };
+    invoke.mockImplementationOnce(async () => {
+      emitBatch(channel, 0, [first]);
+      emitTerminal(channel, 1, 2);
+      return { ...streamedReply(channel, 2), records: [{ ...first, ...change }] };
+    });
+    await useEvtxStore.getState().queryChannels([channel]);
+    expect(useEvtxStore.getState().records).toHaveLength(count);
+    expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+  });
+
   it("deduplicates an equivalent producerless terminal record after a streamed batch", async () => {
     const streamed = {
       ...record("Application", 0),
@@ -1491,6 +2003,63 @@ describe("records that arrive in batches while the query runs", () => {
     expect(useEvtxStore.getState().loadedChannels.has("System")).toBe(false);
   });
 
+  it.each(["shortfall", "record"])("retains a zero-row Security %s until Security is retried", async (kind) => {
+    useEvtxStore.setState({
+      sourceMode: "live",
+      selectedChannels: new Set(["System", "Security"]),
+      coverageDetails: [],
+      filterEventIds: "",
+    });
+    const queried: string[] = [];
+    invoke.mockImplementation(async (name: string, args: { channels: string[]; requestId: string }) => {
+      if (name !== "evtx_query_channels") return undefined;
+      const channel = args.channels[0];
+      const firstSecurity = channel === "Security" && !queried.includes(channel);
+      queried.push(channel);
+      if (firstSecurity && kind === "record") {
+        emitTerminal(channel, 0, 0, args.requestId);
+        return {
+          ...streamedReply(channel, 0),
+          coverageGaps: [{ source: channel, kind: "record", reason: "one record was unreadable" }],
+        };
+      }
+      if (!firstSecurity) emitBatch(channel, 0, [streamedRecord(channel, 1)], args.requestId);
+      emitTerminal(channel, 1, 1, args.requestId);
+      return streamedReply(channel, 1);
+    });
+
+    try {
+      await useEvtxStore.getState().queryChannels(["System", "Security"]);
+      const initial = useEvtxStore.getState();
+      expect(initial.loadedChannels).toEqual(new Set(["System"]));
+      expect(initial.records.map((row) => row.channel)).toEqual(["System"]);
+      const reason = kind === "shortfall" ? "1 of 1 events did not reach the view" : "one record was unreadable";
+      expect(initial.coverageDetails).toContainEqual(expect.objectContaining({
+        source: "Security", kind: kind === "shortfall" ? "limitReached" : "record", reason,
+      }));
+      expect(initial.coverageGaps).toContain(`Security: ${reason}`);
+
+      initial.setFilterEventIds("1");
+      await vi.waitFor(() => {
+        expect(queried.slice(2)).toEqual(["System"]);
+        expect(useEvtxStore.getState().isLoading).toBe(false);
+      });
+      const refreshed = useEvtxStore.getState();
+      expect(refreshed.coverageDetails).toEqual(initial.coverageDetails);
+      expect(refreshed.coverageGaps).toEqual(initial.coverageGaps);
+      expect(refreshed.loadedChannels).toEqual(new Set(["System"]));
+
+      await refreshed.loadSelectedChannels();
+      expect(queried.slice(2)).toEqual(["System", "Security"]);
+      const retried = useEvtxStore.getState();
+      expect(retried.loadedChannels.has("Security")).toBe(true);
+      expect(retried.coverageDetails).toEqual([]);
+      expect(retried.coverageGaps).toEqual([]);
+    } finally {
+      useEvtxStore.setState({ filterEventIds: "" });
+    }
+  });
+
   it("leaves a channel unloaded when no streamed records arrive", async () => {
     invoke.mockImplementationOnce(async () => {
       emitTerminal("System", 1, 1);
@@ -1604,6 +2173,44 @@ describe("records that arrive in batches while the query runs", () => {
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
   });
 
+  it.each(["failed", "delivered", "unrelated"])("handles a %s terminal notification", async (delivery) => {
+    vi.useFakeTimers();
+    try {
+      const channel = "System";
+      const gap = { source: channel, kind: "limitReached", reason: "Query diagnostic" };
+      invoke.mockImplementationOnce((_name, { requestId }: { requestId: string }) => ({
+        ...streamedReply(channel, 3),
+        coverageGaps: [gap],
+        undeliveredTerminals: delivery === "delivered" ? [] : [{
+          requestId: delivery === "failed" ? requestId : "other",
+          channel, sequenceCount: 2, totalRecords: 3,
+        }],
+      }));
+      const query = useEvtxStore.getState().queryChannels([channel]);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(useEvtxStore.getState().isLoading).toBe(true);
+      emitBatch(channel, 0, [record(channel, 1)]);
+      await vi.advanceTimersByTimeAsync(25);
+      expect(useEvtxStore.getState().isLoading).toBe(delivery !== "failed");
+      if (delivery !== "failed") {
+        emitTerminal(channel, 2, 3);
+        await vi.advanceTimersByTimeAsync(30);
+      }
+      await query;
+      const state = useEvtxStore.getState();
+      expect(state.records.map((row) => row.eventRecordId)).toEqual([1]);
+      expect(state.coverageDetails).toEqual(expect.arrayContaining([
+        gap,
+        { source: channel, kind: "limitReached", reason: "1 batches of events were not received" },
+        { source: channel, kind: "limitReached", reason: "2 of 3 events did not reach the view" },
+      ]));
+      expect(state.loadedChannels.has(channel)).toBe(false);
+    } finally {
+      useEvtxStore.getState().reset();
+      vi.useRealTimers();
+    }
+  });
+
   it("reconciles a reply-before-terminal stream without using the reply as proof of coverage", async () => {
     let resolveReply!: (value: unknown) => void;
     invoke.mockImplementationOnce(
@@ -1666,13 +2273,16 @@ describe("records that arrive in batches while the query runs", () => {
     expect(useEvtxStore.getState().coverageGaps).toEqual([]);
   });
 
-  it("remaps selection when a query merge reorders records", async () => {
-    const selected = { ...record("Selection", 100), id: 1 } as unknown as EvtxRecord;
+  it.each([1, 100])("remaps selection when a query merge inserts producer ID %i", async (recordId) => {
+    const selected: EvtxRecord = {
+      ...record("Selection", 100), id: 1, message: "Selected event",
+      level: "Information", mapped: undefined,
+    };
     useEvtxStore.setState({ records: [selected], selectedRecordId: 1 });
     invoke.mockImplementationOnce(async () => {
       emitTerminal("Selection", 0, 2);
       return {
-        records: [{ ...record("Selection", 1), id: 0 }],
+        records: [{ ...record("Selection", recordId), id: 0, timestampEpoch: 1 }],
         channels: [{ name: "Selection", eventCount: 2, sourceType: "live" as const }],
         totalRecords: 2,
         parseErrors: 0,
@@ -1683,8 +2293,8 @@ describe("records that arrive in batches while the query runs", () => {
     await useEvtxStore.getState().queryChannels(["Selection"]);
 
     const state = useEvtxStore.getState();
-    expect(state.records.map((item) => item.eventRecordId)).toEqual([1, 100]);
-    expect(state.records[state.selectedRecordId ?? -1]?.eventRecordId).toBe(100);
+    expect(state.records.map((item) => item.eventRecordId)).toEqual([recordId, 100]);
+    expect(state.records[state.selectedRecordId ?? -1]?.message).toBe("Selected event");
   });
 
   it("remaps selection when enumerate merges a refreshed channel", async () => {
@@ -1713,6 +2323,104 @@ describe("records that arrive in batches while the query runs", () => {
     expect(state.records[state.selectedRecordId ?? -1]?.eventRecordId).toBe(100);
   });
 
+  it.each([
+    ["select", "batch"],
+    ["clear", "batch"],
+    ["select", "reply"],
+    ["clear", "reply"],
+  ])("honors an explicit %s during refresh when the old row returns in a %s", async (action, via) => {
+    const original = { ...streamedRecord("Application", 42), id: 0, timestampEpoch: 1_042 };
+    const newer = { ...original, timestampEpoch: original.timestampEpoch + 1, message: "Selected event" };
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      loadedChannels: new Set(["Application"]),
+      records: [original],
+      selectedRecordId: 0,
+    });
+    const reply = deferred<unknown>();
+    invoke.mockReturnValueOnce(reply.promise);
+    const refresh = useEvtxStore.getState().refreshLoadedChannels();
+    await Promise.resolve();
+    emitBatch("Application", 0, [newer]);
+    await Promise.resolve();
+
+    const visible = useEvtxStore.getState();
+    expect(visible.records).toEqual([newer]);
+    expect(visible.selectedRecordId).toBeNull();
+    visible.setSelectedRecordId(action === "select" ? newer.id : null);
+
+    if (via === "batch") {
+      emitBatch("Application", 1, [{ ...original }]);
+      await Promise.resolve();
+    }
+    const beforeReply = useEvtxStore.getState().selectedRecordId;
+    emitTerminal("Application", via === "batch" ? 2 : 1, 2);
+    reply.resolve({ ...streamedReply("Application", 2), records: via === "reply" ? [{ ...original }] : [] });
+    await refresh;
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.message)).toEqual([original.message, newer.message]);
+    const expected = action === "select" ? 1 : null;
+    if (via === "batch") expect(beforeReply).toBe(expected);
+    expect(state.selectedRecordId).toBe(expected);
+  });
+
+  it("keeps the pending selection until its channel finishes enumeration", async () => {
+    const selected = streamedRecord("System", 100);
+    const channels = ["Application", "System"].map((name) => ({
+      name, eventCount: 1, sourceType: "live" as const,
+    }));
+    useEvtxStore.setState({ records: [selected], selectedRecordId: selected.id });
+    const system = deferred<void>();
+    invoke.mockImplementation(async (command: string, args: { channels: string[]; requestId: string }) => {
+      if (command === "evtx_enumerate_channels") return channels;
+      const [channel] = args.channels;
+      if (channel === "System") await system.promise;
+      emitTerminal(channel, 0, 1, args.requestId);
+      const row = channel === "System" ? selected : streamedRecord(channel, 1);
+      return { ...streamedReply(channel, 1), records: [row] };
+    });
+    const loading = useEvtxStore.getState().enumerateChannels();
+    await vi.waitFor(() => expect(useEvtxStore.getState().loadedChannels.has("Application")).toBe(true));
+    system.resolve();
+    await loading;
+    const state = useEvtxStore.getState();
+    expect(state.records[state.selectedRecordId ?? -1]?.channel).toBe("System");
+  });
+
+  it.each([
+    { other: ["", "m"], selected: ["m", ""] },
+    { other: null, selected: [] },
+    { other: undefined, selected: [] },
+  ])("restores insertion strings $selected separately from $other on refresh", async ({ other, selected }) => {
+    const base = streamedRecord("Application", 42);
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      loadedChannels: new Set(["Application"]),
+      records: [{ ...base, id: 0, insertionStrings: selected }],
+      selectedRecordId: 0,
+    });
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, [
+        { ...base, id: 0, insertionStrings: other },
+        { ...base, id: 1, insertionStrings: [...selected] },
+      ]);
+      emitTerminal("Application", 1, 3);
+      const copy = {
+        ...base, id: 99, insertionStrings: [...selected],
+        mapped: [{ property: "Data", text: "m", complete: true }],
+      };
+      return { ...streamedReply("Application", 3), records: [copy] };
+    });
+
+    await useEvtxStore.getState().refreshLoadedChannels();
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.insertionStrings)).toEqual([other, selected]);
+    expect(state.selectedRecordId).toBe(1);
+    expect(state.coverageGaps).toEqual([]);
+  });
+
   it("remaps selection when refresh merges a replacement channel", async () => {
     const selected = { ...record("Application", 100), id: 1 } as unknown as EvtxRecord;
     useEvtxStore.setState({
@@ -1739,6 +2447,31 @@ describe("records that arrive in batches while the query runs", () => {
 
     const state = useEvtxStore.getState();
     expect(state.records[state.selectedRecordId ?? -1]?.eventRecordId).toBe(100);
+  });
+
+  it.each([1, 2])("counts only producerless occurrences when refreshing selection %i", async (selectedRecordId) => {
+    const numbered: EvtxRecord = {
+      ...record("Application", 10), level: "Information", mapped: undefined,
+    };
+    const first = { ...numbered, id: 1, eventRecordId: 0, eventRecordIdText: null };
+    const records = [numbered, first, { ...first, id: 2 }];
+    useEvtxStore.setState({
+      channels: [{ name: "Application", eventCount: 3, sourceType: "live" }],
+      loadedChannels: new Set(["Application"]),
+      records,
+      selectedRecordId,
+    });
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, [record("Application", 1), ...records.map((row) => ({ ...row }))]);
+      emitTerminal("Application", 1, 4);
+      return streamedReply("Application", 4);
+    });
+
+    await useEvtxStore.getState().refreshLoadedChannels();
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.eventRecordId)).toEqual([1, 10, 0, 0]);
+    expect(state.selectedRecordId).toBe(selectedRecordId + 1);
   });
 
   it("preserves a selected producer-less row when refresh returns a clone", async () => {
@@ -1827,6 +2560,40 @@ describe("records that arrive in batches while the query runs", () => {
     expect(records.filter((item) => item.eventRecordId === 0)).toHaveLength(2);
   });
 
+  it("reconciles overlapping numbered copies without serializing event payloads", async () => {
+    const payload = "overlap-payload-".repeat(256);
+    const rows = Array.from({ length: 32 }, (_, index) => ({
+      ...streamedRecord("Application", index + 1),
+      message: payload,
+      eventData: [{ name: "Data", value: payload }],
+      rawXml: `<Event><EventData>${payload}</EventData></Event>`,
+    }));
+    const copies = rows.map((row) => ({
+      ...row,
+      eventData: row.eventData.map((field) => ({ ...field })),
+    }));
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, rows);
+      emitTerminal("Application", 1, rows.length + copies.length);
+      return { ...streamedReply("Application", rows.length + copies.length), records: copies };
+    });
+
+    const stringify = vi.spyOn(JSON, "stringify");
+    let serializedPayload = false;
+    try {
+      await useEvtxStore.getState().queryChannels(["Application"]);
+      serializedPayload = stringify.mock.results.some(
+        ({ value }) => typeof value === "string" && value.includes(payload)
+      );
+    } finally {
+      stringify.mockRestore();
+    }
+    const state = useEvtxStore.getState();
+    expect(state.records.map((row) => row.eventRecordId)).toEqual(rows.map((row) => row.eventRecordId));
+    expect(state.coverageGaps).toEqual([]);
+    expect(serializedPayload).toBe(false);
+  });
+
   it("deduplicates equivalent numeric and textual producer IDs without a false shortfall", async () => {
     const numeric = { ...record("Application", 42), eventRecordIdText: undefined };
     const textual = { ...numeric, eventRecordIdText: "00042" };
@@ -1849,6 +2616,33 @@ describe("records that arrive in batches while the query runs", () => {
     expect(state.records[0].eventRecordId).toBe(42);
     expect(state.coverageGaps).toEqual([]);
   });
+
+  it("keeps distinct events with the same producer ID while reconciling a transport copy", async () => {
+    const later = { ...record("Application", 42), timestampEpoch: 2000, message: "Later event" };
+    const earlier = { ...later, timestampEpoch: 1000, message: "Earlier event" };
+    const sameInstant = { ...later, message: "Second event at the same instant" };
+    invoke.mockImplementationOnce(async () => {
+      emitBatch("Application", 0, [later, sameInstant]);
+      emitTerminal("Application", 1, 4);
+      return {
+        records: [earlier, { ...later, id: 99, eventRecordIdText: "00042" }],
+        channels: [{ name: "Application", eventCount: 4, sourceType: "live" as const }],
+        totalRecords: 4,
+        parseErrors: 0,
+        errorMessages: [],
+      };
+    });
+
+    await useEvtxStore.getState().queryChannels(["Application"]);
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((item) => item.message)).toEqual([
+      "Earlier event",
+      "Later event",
+      "Second event at the same instant",
+    ]);
+    expect(state.coverageGaps).toEqual([]);
+  });
 });
 describe("remote event sources", () => {
   beforeEach(() => {
@@ -1860,6 +2654,40 @@ describe("remote event sources", () => {
       loadedChannels: new Set<string>(),
       selectedChannels: new Set<string>(),
       remoteMachine: null,
+    });
+  });
+
+  it.each(["generation", "reset", "normalized", "local switch"])("preserves a newer remote enumeration started during %s publication", async (phase) => {
+    useEvtxStore.setState({ remoteMachine: "prior-host", isLoading: false });
+    invoke.mockResolvedValue([]);
+    let newer: Promise<void> | undefined;
+    const unsubscribe = useEvtxStore.subscribe((state, previous) => {
+      const changed = phase === "generation"
+        ? state.loadGeneration !== previous.loadGeneration
+        : phase === "normalized"
+          ? state.remoteMachine === "old-host"
+          : previous.remoteMachine === "prior-host" && state.remoteMachine === null;
+      if (!changed) return;
+      unsubscribe();
+      newer = state.enumerateRemoteChannels("new-host");
+    });
+    try {
+      if (phase === "local switch") {
+        await useEvtxStore.getState().enumerateLocalChannels();
+      } else {
+        await useEvtxStore.getState().enumerateRemoteChannels("old-host");
+      }
+      if (!newer) throw new Error("Subscriber did not start the newer enumeration");
+      await newer;
+    } finally {
+      unsubscribe();
+    }
+    expect(invoke.mock.calls.filter(([name]) => name === "evtx_enumerate_remote_channels"))
+      .toEqual([["evtx_enumerate_remote_channels", { machine: "new-host" }]]);
+    expect(useEvtxStore.getState()).toMatchObject({
+      remoteMachine: "new-host",
+      isLoading: false,
+      coverageGaps: ["new-host: remote source is empty (no channels available)"],
     });
   });
 
@@ -1909,12 +2737,42 @@ describe("remote event sources", () => {
     ]);
   });
 
-  it("rejects control characters before sending a remote machine name", async () => {
-    await useEvtxStore.getState().enumerateRemoteChannels("lab\0host");
+  it.each(["lab\0host", "\\\\\tlab-host", "\\\\\u0085lab-host", "\\\\  ", "LAB-A/extra", "\\\\LAB-A\\extra"])(
+    "rejects an invalid remote machine before IPC (%j)",
+    async (machine) => {
+      await useEvtxStore.getState().enumerateRemoteChannels(machine);
 
-    expect(invoke).not.toHaveBeenCalled();
-    expect(useEvtxStore.getState().remoteMachine).toBeNull();
-    expect(useEvtxStore.getState().loadError).toBe("Enter a valid remote computer name.");
+      expect(invoke).not.toHaveBeenCalled();
+      expect(useEvtxStore.getState().remoteMachine).toBeNull();
+      expect(useEvtxStore.getState().loadError).toBe("Enter a valid remote computer name.");
+    },
+  );
+
+  it.each([
+    { kind: "accessDenied", reason: "EvtOpenChannelEnum: Accès refusé (5)" },
+    { kind: "accessDenied", reason: "Zugriff verweigert (1314)" },
+    { kind: "record", reason: "access denied" },
+  ] as const)("uses typed remote enumeration coverage for $reason", async ({ kind, reason }) => {
+    const machine = "2001:db8::1";
+    invoke.mockRejectedValueOnce({ kind, reason });
+    await useEvtxStore.getState().enumerateRemoteChannels(machine);
+
+    const state = useEvtxStore.getState();
+    const expected = { source: machine, remoteMachine: machine, kind, reason };
+    expect(state.loadError).toContain(reason);
+    expect(state.coverageGaps).toEqual([`${machine}: ${reason}`]);
+    expect(state.coverageDetails).toEqual([expected]);
+    expect(mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    )).toEqual([expected]);
+  });
+
+  it("never infers remote enumeration refusal from an untyped exception", async () => {
+    invoke.mockRejectedValueOnce(new Error("access denied"));
+    await useEvtxStore.getState().enumerateRemoteChannels("lab-host");
+    expect(useEvtxStore.getState().coverageDetails).toEqual([{
+      source: "lab-host", remoteMachine: "lab-host", kind: "record", reason: "access denied",
+    }]);
   });
 
   it("clears local data before a failed remote source switch", async () => {
@@ -1924,7 +2782,7 @@ describe("remote event sources", () => {
       channels: [{ name: "Application", eventCount: 3, sourceType: "live" }],
       records: [{ ...streamedRecord("Application"), id: 0 }],
     });
-    invoke.mockRejectedValueOnce(new Error("access denied"));
+    invoke.mockRejectedValueOnce({ kind: "accessDenied", reason: "remote source access denied (access denied)" });
 
     await useEvtxStore.getState().enumerateRemoteChannels("lab-host");
 
@@ -1937,10 +2795,23 @@ describe("remote event sources", () => {
     ]);
   });
 
+  it("qualifies remote enumeration denial once without inventing a channel", async () => {
+    const machine = "LAB-REDACTION-Q7";
+    const reason = `remote source access denied (${machine}, error 5)`;
+    invoke.mockRejectedValueOnce({ kind: "accessDenied", reason });
+
+    await useEvtxStore.getState().enumerateRemoteChannels(machine);
+
+    const state = useEvtxStore.getState();
+    expect(state.records).toEqual([]);
+    expect(state.coverageGaps).toEqual([`${machine}: ${reason}`]);
+    expect(mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    )).toEqual([{ source: machine, remoteMachine: machine, kind: "accessDenied", reason }]);
+  });
+
   it("records remote enumeration denial or unavailability as coverage", async () => {
-    invoke.mockRejectedValueOnce(
-      new Error("lab-host: remote source unavailable (error 53)")
-    );
+    invoke.mockRejectedValueOnce({ kind: "record", reason: "remote source unavailable (error 53)" });
 
     await useEvtxStore.getState().enumerateRemoteChannels("lab-host");
 
@@ -1986,6 +2857,47 @@ describe("remote event sources", () => {
     expect(state.channels[0]?.eventCount).toBe(0);
     expect(state.coverageGaps).toEqual(["lab-host/Security: access denied"]);
   });
+  it.each([
+    ["enumerate", "rejected"],
+    ["manual", "rejected"],
+    ["manual", "malformed"],
+    ["refresh", "rejected"],
+    ["refresh", "malformed"],
+  ] as const)("retains the remote diagnosis owner after a %s query is %s", async (path, failure) => {
+    const machine = "lab-host";
+    const channel = "Security";
+    const channels = [{ name: channel, eventCount: 0, sourceType: { remote: { machine } } }];
+    useEvtxStore.setState({
+      sourceMode: "live",
+      remoteMachine: machine,
+      channels,
+      loadedChannels: new Set(path === "refresh" ? [channel] : []),
+      coverageDetails: [],
+      tailCoverageGaps: [],
+    });
+    invoke.mockImplementation(async (name: string) => {
+      if (name === "evtx_enumerate_remote_channels") return channels;
+      if (name !== "evtx_query_remote_channels") return undefined;
+      if (failure === "rejected") throw new Error("access denied");
+      emitTerminal(channel, 0, 0);
+      return { records: [], channels, totalRecords: 0, parseErrors: 1, errorMessages: ["real gap", 42] };
+    });
+
+    if (path === "enumerate") await useEvtxStore.getState().enumerateRemoteChannels(machine);
+    else if (path === "refresh") await useEvtxStore.getState().refreshLoadedChannels();
+    else await useEvtxStore.getState().queryChannels([channel]);
+
+    const state = useEvtxStore.getState();
+    expect(state.records).toEqual([]);
+    const reason = failure === "rejected" ? "access denied" : "invalid errorMessages at index 1";
+    expect(state.loadError).toContain(reason);
+    expect(mergeDiagnosisCoverageGaps(
+      state.coverageDetails, [], state.coverageGaps, state.tailCoverageGaps,
+    )).toEqual([expect.objectContaining({
+      source: "lab-host/Security", remoteMachine: machine, reason: expect.stringContaining(reason),
+    })]);
+  });
+
   it("records a denied core channel during remote enumeration", async () => {
     invoke.mockImplementation(async (name: string) => {
       if (name === "evtx_enumerate_remote_channels") {
@@ -2004,7 +2916,7 @@ describe("remote event sources", () => {
 
     const state = useEvtxStore.getState();
     expect(state.coverageGaps).toHaveLength(1);
-    expect(state.coverageGaps).toContain("lab-host/Security: not read (access denied)");
+    expect(state.coverageGaps).toContain("lab-host/Security: query failed (access denied)");
     expect(state.loadError).toBe("lab-host/Security: access denied");
     expect(state.sourceMode).toBeNull();
     expect(state.records).toEqual([]);
@@ -2044,6 +2956,47 @@ describe("remote event sources", () => {
     expect(state.sourceMode).toBeNull();
     expect(state.coverageGaps).toContain("lab-host/Security: access denied");
   });
+  it.each(["manual", "filter"])("keeps an unqueried remote refusal through a %s refresh", async (mode) => {
+    const machine = "lab-host";
+    const metadata = (name: string) => ({ name, eventCount: 0, sourceType: { remote: { machine } } });
+    const gap = { source: "lab-host/Security", kind: "accessDenied", unreadChannel: "Security", reason: "Windows error 5" };
+    const owned = { ...gap, remoteMachine: machine };
+    const reads: string[] = [];
+    let denied = true;
+    useEvtxStore.setState({ timeWindow: "1h" });
+    invoke.mockImplementation(async (name: string, args: { channels: string[]; requestId: string }) => {
+      if (name === "evtx_enumerate_remote_channels") return [metadata("Application"), metadata("Security")];
+      if (name !== "evtx_query_remote_channels") return undefined;
+      reads.push(...args.channels);
+      const [channel] = args.channels;
+      emitTerminal(channel, 0, 0, args.requestId);
+      const coverageGaps = denied && channel === "Security" ? [gap] : [];
+      return { records: [], channels: [metadata(channel)], totalRecords: 0, parseErrors: coverageGaps.length, errorMessages: [], coverageGaps };
+    });
+    await useEvtxStore.getState().enumerateRemoteChannels(machine);
+    expect(useEvtxStore.getState().loadedChannels).toEqual(new Set(["Application"]));
+    expect(useEvtxStore.getState().coverageDetails).toEqual([owned]);
+    reads.length = 0;
+    if (mode === "manual") await useEvtxStore.getState().refreshLoadedChannels();
+    else {
+      useEvtxStore.getState().setTimeWindow("all");
+      await vi.waitFor(() => expect(reads.length).toBeGreaterThan(0));
+      await vi.waitFor(() => expect(useEvtxStore.getState().isLoading).toBe(false));
+    }
+    const state = useEvtxStore.getState();
+    expect(reads).toEqual(["Application"]);
+    expect(state.selectedChannels.has("Security")).toBe(true);
+    expect(state.loadedChannels).toEqual(new Set(["Application"]));
+    expect(state.coverageDetails).toEqual([owned]);
+    expect(state.coverageGaps).toEqual(["lab-host/Security: Windows error 5"]);
+    denied = false;
+    await state.loadSelectedChannels();
+    expect(reads).toEqual(["Application", "Security"]);
+    expect(useEvtxStore.getState().loadedChannels.has("Security")).toBe(true);
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
+    expect(useEvtxStore.getState().coverageGaps).toEqual([]);
+  });
+
   it("preserves successful remote channels when another core channel is denied", async () => {
     invoke.mockImplementation(async (name: string, args?: { channels?: string[] }) => {
       if (name === "evtx_enumerate_remote_channels") {
@@ -2076,7 +3029,7 @@ describe("remote event sources", () => {
     const state = useEvtxStore.getState();
     expect(state.sourceMode).toBe("live");
     expect(state.channels.map((channel) => channel.name)).toEqual(["Application", "Security"]);
-    expect(state.coverageGaps).toContain("lab-host/Security: not read (access denied)");
+    expect(state.coverageGaps).toContain("lab-host/Security: query failed (access denied)");
   });
 
   it("keeps local source selection local after a remote attempt", async () => {
@@ -2494,8 +3447,8 @@ describe("channel eligibility", () => {
     // Sorted because the channels are acquired with bounded concurrency, so the order in which
     // their gaps are merged is not the order they were asked in.
     expect([...useEvtxStore.getState().coverageGaps].sort()).toEqual([
-      "Application: not read (Access is denied.)",
-      "System: not read (Access is denied.)",
+      "Application: query failed (Access is denied.)",
+      "System: query failed (Access is denied.)",
     ]);
   });
 });

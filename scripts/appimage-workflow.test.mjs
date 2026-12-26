@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), "utf8");
+const workflow = (name) => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
 
 test("Linux CI refreshes the preinstalled FreeType provider before archive inspection", () => {
   const build = workflow("cmtrace-ci").split("\n  build:\n")[1];
@@ -16,6 +16,15 @@ test("Linux CI refreshes the preinstalled FreeType provider before archive inspe
   assert.match(packages, /\blibfreetype6\b/);
   assert.doesNotMatch(install, /apt-get (?:upgrade|dist-upgrade)|allow-unauthenticated|trusted=yes/);
   assert.ok(build.indexOf("- name: Install Linux dependencies") < build.indexOf("- name: Build Tauri app"));
+});
+
+test("Linux package producers refresh Expat from the archive before building", () => {
+  for (const name of ["cmtrace-ci", "cmtrace-release"]) {
+    const workflowText = workflow(name);
+    const install = workflowText.split("- name: Install Linux dependencies\n")[1].split("\n      - name:")[0];
+    assert.match(install, /sudo apt-get update[\s\S]*sudo apt-get install -y[\s\S]*\blibexpat1\b/, name);
+    assert.ok(workflowText.indexOf(install) < workflowText.indexOf("uses: tauri-apps/tauri-action@"), name);
+  }
 });
 
 test("only application package producers select the Ubuntu 22.04 baseline", () => {
@@ -55,27 +64,35 @@ test("CI runs the archive policy and wrapper regressions", () => {
   assert.ok(text.includes(".appimage-abi-venv/bin/python -B -m unittest discover -s scripts -p appimage_abi_test.py"));
 });
 
+for (const [name, step] of [["cmtrace-ci", "Upload artifacts"], ["cmtrace-release", "Attest release artifacts"]]) {
+  test(`${name} excludes staged tooling from ${step}`, () => {
+    const body = workflow(name).split(`      - name: ${step}\n`)[1].split("\n      - name:")[0];
+    const images = body.split("\n").map((line) => line.trim()).filter((line) => line.endsWith(".AppImage"));
+    assert.deepEqual(images, ["src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage"]);
+  });
+}
+
 test("release evidence retains the uploaded AppImage and report under their bundle directories", () => {
   const steps = workflow("cmtrace-release").split("\n      - name: ");
   const buildIndex = steps.findIndex((step) => step.startsWith("Build and create release\n"));
   assert.ok(buildIndex >= 0);
   const build = steps[buildIndex];
   const evidence = steps[buildIndex + 1];
-  // The pinned action awaits buildProject(), then uploadReleaseAssets(). Keep
-  // this upload immediately after it, with no rebuild, signing or copy step.
-  assert.match(build, /uses: tauri-apps\/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f /);
+  // The action builds locally. Retain the inspected bundle immediately,
+  // before another step can rebuild, sign or copy it.
+  assert.match(build, /^\s*uses: tauri-apps\/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1\.0\.1\s*$/m);
   assert.ok(build.includes("TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}"));
   assert.ok(build.includes("args: --target ${{ matrix.target }}"));
   assert.ok(evidence.startsWith("Upload AppImage inspection evidence\n"));
   assert.match(evidence, /if: runner\.os == 'Linux'\n/);
-  assert.match(evidence, /uses: actions\/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a /);
+  assert.match(evidence, /uses: actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 /);
   assert.ok(evidence.includes("name: appimage-abi-${{ matrix.label }}"));
   assert.match(evidence, /if-no-files-found: error/);
   assert.doesNotMatch(evidence, /continue-on-error|always\(\)|\n\s+run:/);
   const paths = evidence.match(/          path: \|\n((?:            .+\n)+)/)?.[1]
     .trim().split("\n").map((path) => path.trim());
   const root = "src-tauri/target/${{ matrix.target }}/release/bundle/";
-  // upload-artifact@043fb46's multi-path LCA is bundle/, so the downloaded
+  // upload-artifact's multi-path root is bundle/, so the downloaded
   // artifact has appimage/<name>.AppImage and provenance/appimage-abi.json.
   assert.deepEqual(paths, [root + "appimage/*.AppImage", root + "provenance/appimage-abi.json"]);
 });
@@ -212,5 +229,8 @@ test("every verified upload bundle format has build provenance", () => {
   const upload = text.split("      - name: Upload verified release bundles\n")[1];
   const formats = [...upload.matchAll(/\$BUNDLE_ROOT\/[^\n]*?"\*(\.[A-Za-z.]+)\s*$/gm)].map(match => match[1]);
   assert.equal(new Set(formats).size, 5, "inspect all five actual upload bundle formats");
-  for (const format of formats) assert.ok(attest.includes(`/**/*${format}`), `missing provenance for ${format}`);
+  for (const format of formats) {
+    const directory = format === ".AppImage" ? "appimage" : "**";
+    assert.ok(attest.includes(`/bundle/${directory}/*${format}`), `missing provenance for ${format}`);
+  }
 });

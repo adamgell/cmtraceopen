@@ -1,10 +1,14 @@
 import type { Marker } from "../../types/markers";
 import { useMarkerStore } from "../../stores/marker-store";
 import {
+  compileFieldQuery,
   EVTX_STRING_QUERY_SEPARATOR,
   type EvtxQuickFilter,
 } from "./evtx-filter";
+import type { EvtxColumnId } from "./evtx-columns";
+import type { EvtxQueryField } from "./evtx-query-grammar";
 import type { EvtxRecord } from "./types";
+import { eventContent } from "./evtx-record-identity";
 
 export const DEFAULT_EVTX_QUICK_FILTER: EvtxQuickFilter = {
   mode: "oneString",
@@ -15,12 +19,9 @@ export const DEFAULT_EVTX_QUICK_FILTER: EvtxQuickFilter = {
   highlight: true,
 };
 
-/**
- * Marker files are still persisted by the existing line-marker store. This prefix keeps EVTX
- * markers out of a text-log file's namespace while retaining the established load/save seam.
- */
+/** Keep markers with different event identity formats in separate files. */
 export function evtxMarkerFileKey(sourceLabel: string): string {
-  return `event-log:${sourceLabel}`;
+  return `event-log-v2:${sourceLabel}`;
 }
 
 /**
@@ -53,20 +54,20 @@ export function isEvtxMarkerAddressable(record: EvtxRecord): boolean {
   return evtxMarkerRecordIdentity(record) !== null;
 }
 
-/**
- * Build a source-scoped projection key. The unaddressable fallback is for row rendering only;
- * marker lookup and mutation fail closed unless the producer supplied EventRecordID.
- */
+const markerKeys = new WeakMap<EvtxRecord, string>();
+
+/** Cache the bounded projection for each immutable record, never its full event payload. */
 export function evtxMarkerKey(record: EvtxRecord): string {
-  const recordIdentity =
-    evtxMarkerRecordIdentity(record) ??
-    `unaddressable:${evtxOccurrenceDigest(record)}`;
-  return JSON.stringify([
-    record.originKind ?? "event",
-    record.sourceLabel,
-    record.channel,
-    recordIdentity,
-  ]);
+  const cached = markerKeys.get(record);
+  if (cached !== undefined) return cached;
+
+  const producer = evtxMarkerRecordIdentity(record) ?? "unaddressable";
+  const content = eventContent(record);
+  const first = hashEvtxMarkerKey(content, hashEvtxMarkerKey(producer));
+  const second = hashEvtxMarkerKey(content, hashEvtxMarkerKey(producer, 2166136261 ^ 0x9e3779b9));
+  const key = first.toString(16).padStart(8, "0") + second.toString(16).padStart(8, "0");
+  markerKeys.set(record, key);
+  return key;
 }
 
 function hashEvtxMarkerKey(key: string, seed = 2166136261): number {
@@ -81,32 +82,6 @@ function hashEvtxMarkerKey(key: string, seed = 2166136261): number {
 /** A deterministic non-positional ID for the existing numeric marker persistence format. */
 export function evtxMarkerLineId(record: EvtxRecord): number {
   return hashEvtxMarkerKey(evtxMarkerKey(record));
-}
-
-/** Bounded projection identity for malformed records without a producer record ID. */
-function evtxOccurrenceDigest(record: EvtxRecord): string {
-  let first = 2166136261;
-  let second = first ^ 0x9e3779b9;
-  const feed = (value: string) => {
-    const framed = String(value.length) + ":" + value;
-    first = hashEvtxMarkerKey(framed, first);
-    second = hashEvtxMarkerKey(framed, second);
-  };
-  feed(String(record.timestampEpoch));
-  feed(record.eventRecordIdText ?? "");
-  feed(String(record.eventId));
-  feed(record.provider);
-  feed(record.message);
-  feed(String(record.eventData.length));
-  for (const field of record.eventData) {
-    feed(field.name);
-    feed(field.value);
-  }
-  feed(record.rawXml);
-  return (
-    first.toString(16).padStart(8, "0") +
-    second.toString(16).padStart(8, "0")
-  );
 }
 
 interface EvtxMarkerMatch {
@@ -247,28 +222,74 @@ export function toggleEvtxBookmark(record: EvtxRecord): void {
   persistEvtxMarkers(record.sourceLabel);
 }
 
+/**
+ * The text a row marks for its quick filter. Row visibility still comes from the centralized
+ * matcher; these only choose what is drawn as <mark>.
+ */
+export interface EvtxHighlightTerms {
+  /** Free text, marked in any cell, with the quick filter's Case setting. */
+  text: string[];
+  /**
+   * Field-term values by the column that renders the field the term tested. Each is marked only
+   * in that column's cell, in any case, as field values match (spec 8.3).
+   */
+  columns: Partial<Record<EvtxColumnId, string[]>>;
+}
+
+/**
+ * The grid column that renders each field a term can test. `source:` has no column (the grid does
+ * not render the source label) and `data.<Name>:` has none (the grid renders no EventData field),
+ * so their values mark nothing; `id:` and `level:` values are not text the row contains as typed.
+ */
+const FIELD_HIGHLIGHT_COLUMNS: Partial<Record<EvtxQueryField, EvtxColumnId>> = {
+  provider: "provider",
+  channel: "channel",
+  computer: "computer",
+};
+
 /** Select the terms rendered as <mark> nodes; row visibility still comes from the centralized matcher. */
-export function evtxQuickFilterTerms(
-  quickFilter: EvtxQuickFilter,
-): string[] {
+export function evtxQuickFilterTerms(quickFilter: EvtxQuickFilter): EvtxHighlightTerms {
   const query = quickFilter.query.trim();
-  if (!query || quickFilter.mode === "eventIds") {
+  if (quickFilter.mode === "fieldQuery") return fieldQueryHighlightTerms(query);
+  return { text: textModeTerms(quickFilter.mode, query), columns: {} };
+}
+
+function textModeTerms(mode: EvtxQuickFilter["mode"], query: string): string[] {
+  if (!query || mode === "eventIds") {
     return query ? query.split(/[\s,;]+/).filter(Boolean) : [];
   }
-  if (
-    quickFilter.mode === "multipleStrings" ||
-    quickFilter.mode === "allStrings"
-  ) {
+  if (mode === "multipleStrings" || mode === "allStrings") {
     return query
       .split(EVTX_STRING_QUERY_SEPARATOR)
       .map((part) => part.trim())
       .filter(Boolean);
   }
-  if (quickFilter.mode === "multipleWords" || quickFilter.mode === "allWords") {
+  if (mode === "multipleWords" || mode === "allWords") {
     return query
       .split(/\s+/)
       .map((part) => part.trim())
       .filter(Boolean);
   }
   return [query];
+}
+
+/**
+ * A field query's marks: its free text, bare or quoted, for every cell, and each field term's value
+ * for its own column's cell only. A negated term names what a matching row lacks, so it marks
+ * nothing, and a query that does not parse marks nothing.
+ */
+function fieldQueryHighlightTerms(query: string): EvtxHighlightTerms {
+  const terms: EvtxHighlightTerms = { text: [], columns: {} };
+  const compiled = compileFieldQuery(query, false);
+  if (!compiled.ok) return terms;
+  for (const term of compiled.parsed.clauses.flat()) {
+    if (term.negated) continue;
+    if (term.kind === "text") {
+      terms.text.push(term.value);
+    } else if (term.kind === "field") {
+      const column = FIELD_HIGHLIGHT_COLUMNS[term.field];
+      if (column) (terms.columns[column] ??= []).push(term.value);
+    }
+  }
+  return terms;
 }
