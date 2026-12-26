@@ -185,6 +185,22 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.getByText("PRT refresh failed")).toBeInTheDocument();
   });
 
+  it("returns focus to analysis when the sidebar is collapsed", () => {
+    seedReady();
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(<DsregcmdWorkspace />);
+
+    const back = screen.getByRole("button", { name: "Back to analysis" });
+    back.focus();
+    expect(back).toHaveFocus();
+    fireEvent.click(back, { detail: 0 });
+
+    const analysis = document.getElementById("dsregcmd-section-overview")?.parentElement;
+    expect(analysis).toHaveFocus();
+    expect(analysis).toBeVisible();
+    expect(analysis).toHaveAccessibleName(/analysis/i);
+  });
+
   it("exposes filtered positions and set size on the measured event list items", () => {
     const result = analysisResult();
     const events = result.eventLogAnalysis!;
