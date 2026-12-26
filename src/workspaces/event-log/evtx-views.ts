@@ -14,8 +14,8 @@
  * as written is skipped and counted, never approximated: `sanitizeCriteria` quietly turns an
  * unknown level list into every level, a missing or unknown window into 24 hours and an unknown
  * quick-filter mode into "One string", and a view that did that would not filter the way its author
- * meant. So a view must carry every key (except the optional channel list), and the only value
- * coerced is a layout panel this build cannot show yet (`dock: true` reads as `false`).
+ * meant. So a view must carry every key (except the optional channel list). The layout preserves
+ * each available panel's visibility and turns off any unavailable panel.
  */
 import {
   DEFAULT_QUICK_FILTER,
