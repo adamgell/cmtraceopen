@@ -2682,6 +2682,154 @@ fn update_identity_bridges_only_unambiguous_partial_readings() {
 }
 
 #[test]
+fn a_complete_service_report_selects_only_its_exact_client_revision() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        ServiceReportedState, NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    let mut bundle = single_install_event();
+    let template = bundle.events.remove(0);
+    let guid = "{aaaaaaaa-0000-0000-0000-000000000001}";
+    let kb = "KB5000001";
+    let clients = [
+        (Some("1"), "install-1"),
+        (Some("2"), "install-2"),
+        (None, "install-unknown"),
+    ];
+    for (revision, id) in clients {
+        let mut event = template.clone();
+        event.context.evidence_ref.evidence_id = id.into();
+        event.message = None;
+        event.named_data = [
+            (NAMED_UPDATE_GUID, Some(guid)),
+            (NAMED_KB_ARTICLE_IDS, Some(kb)),
+            (NAMED_UPDATE_REVISION, revision),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            Some(IntuneNamedValue {
+                name: name.into(),
+                value: value?.into(),
+            })
+        })
+        .collect();
+        bundle.events.push(event);
+    }
+
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut report = build_bundle(scenario, &manifest).service_reports.remove(0);
+    report.context.evidence_ref.evidence_id = "service-r1".into();
+    report.key.update_id = Some(guid.into());
+    report.key.kb_article = Some(kb.into());
+    report.key.revision = Some("1".into());
+    report.state = ServiceReportedState::Failed;
+    let mut partial = report.clone();
+    partial.context.evidence_ref.evidence_id = "service-unknown".into();
+    partial.key.revision = None;
+    bundle.service_reports = vec![report, partial];
+
+    for report_guid in ["AAAAAAAA-0000-0000-0000-000000000001", guid] {
+        bundle.service_reports[0].key.update_id = Some(report_guid.into());
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let transactions = &snapshot.update_chain.transactions;
+            assert_eq!(transactions.len(), 3);
+            for (revision, id) in clients {
+                let tx = transactions
+                    .iter()
+                    .find(|tx| tx.key.revision.as_deref() == revision)
+                    .expect("each client revision stays distinct");
+                assert_eq!(tx.key.update_id.as_deref(), Some(guid));
+                assert_eq!(tx.key.kb_article.as_deref(), Some(kb));
+                assert_eq!(tx.state, UpdateTransactionState::Installed);
+                assert_eq!(tx.evidence.len(), 1);
+                assert_eq!(tx.evidence[0].evidence_id, id);
+                let finding_id = format!(
+                    "{UPDATE_FINDING_PREFIX}/reporting-mismatch/{}",
+                    tx.key.label()
+                );
+                let mut citations = cited_evidence(&snapshot, &finding_id);
+                if revision == Some("1") {
+                    assert_eq!(tx.service_evidence.len(), 1);
+                    assert_eq!(tx.service_evidence[0].evidence_id, "service-r1");
+                    assert_eq!(tx.service_state, Some(ServiceReportedState::Failed));
+                    citations.sort();
+                    assert_eq!(citations, ["install-1", "service-r1"]);
+                } else {
+                    assert!(tx.service_evidence.is_empty());
+                    assert_eq!(tx.service_state, None);
+                    assert!(citations.is_empty());
+                }
+            }
+            bundle.events.reverse();
+            bundle.service_reports.reverse();
+        }
+    }
+
+    // A and B share KB/1. The GUID-less client and report cannot choose either.
+    let other = "{bbbbbbbb-0000-0000-0000-000000000002}";
+    bundle.events.truncate(2);
+    let mut second = bundle.events[0].clone();
+    second.context.evidence_ref.evidence_id = "install-b".into();
+    second
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_GUID)
+        .unwrap()
+        .value = other.into();
+    let mut ambiguous = second.clone();
+    ambiguous.context.evidence_ref.evidence_id = "install-kb".into();
+    ambiguous
+        .named_data
+        .retain(|field| field.name != NAMED_UPDATE_GUID);
+    bundle.events.extend([second, ambiguous]);
+    bundle.service_reports[1].key.update_id = None;
+    bundle.service_reports[1].key.revision = Some("1".into());
+
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        let transactions = &snapshot.update_chain.transactions;
+        assert_eq!(transactions.len(), 4);
+        for (update_id, revision, id) in [
+            (Some(guid), "1", "install-1"),
+            (Some(guid), "2", "install-2"),
+            (Some(other), "1", "install-b"),
+            (None, "1", "install-kb"),
+        ] {
+            let tx = transactions
+                .iter()
+                .find(|tx| {
+                    tx.key.update_id.as_deref() == update_id
+                        && tx.key.kb_article.as_deref() == Some(kb)
+                        && tx.key.revision.as_deref() == Some(revision)
+                })
+                .expect("each client keeps its own identity");
+            assert_eq!(tx.evidence.len(), 1);
+            assert_eq!(tx.evidence[0].evidence_id, id);
+            if id == "install-1" {
+                assert_eq!(tx.state, UpdateTransactionState::Installed);
+                assert_eq!(tx.service_evidence.len(), 1);
+                assert_eq!(tx.service_evidence[0].evidence_id, "service-r1");
+                assert_eq!(tx.service_state, Some(ServiceReportedState::Failed));
+                let finding_id = format!(
+                    "{UPDATE_FINDING_PREFIX}/reporting-mismatch/{}",
+                    tx.key.label()
+                );
+                let mut citations = cited_evidence(&snapshot, &finding_id);
+                citations.sort();
+                assert_eq!(citations, ["install-1", "service-r1"]);
+            } else {
+                assert!(tx.service_evidence.is_empty());
+                assert_eq!(tx.service_state, None);
+            }
+        }
+        bundle.events.reverse();
+        bundle.service_reports.reverse();
+    }
+}
+
+#[test]
 fn conflicting_service_reports_do_not_choose_a_winner_by_input_order() {
     use cmtraceopen_parser::intune::device::windows::updates::ServiceReportedState;
 
@@ -3141,6 +3289,82 @@ fn pending_then_completed_restart() -> UpdateEvidenceBundle {
         });
     }
     bundle
+}
+
+fn unkeyed_restart_history() -> UpdateEvidenceBundle {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE,
+    };
+
+    let mut bundle = pending_then_completed_restart();
+    for event in &mut bundle.events {
+        event.message = None;
+        event.named_data.retain(|field| {
+            field.name == NAMED_ADAPTER_PHASE || field.name == NAMED_ADAPTER_OUTCOME
+        });
+    }
+    bundle
+}
+
+#[test]
+fn unkeyed_restart_requires_a_strictly_later_completion_and_complete_coverage() {
+    let mut bundle = unkeyed_restart_history();
+    let earlier = bundle.events[0].context.source_timestamp.clone();
+    let later = bundle.events[1].context.source_timestamp.clone();
+    for (pending, completed, expected) in [
+        (earlier.clone(), later.clone(), Some(false)),
+        (later.clone(), later.clone(), None),
+        (None, later.clone(), None),
+        (earlier, None, None),
+    ] {
+        bundle.events[0].context.source_timestamp = pending;
+        bundle.events[1].context.source_timestamp = completed;
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            assert!(snapshot.update_chain.transactions.is_empty());
+            assert_eq!(snapshot.update_chain.unkeyed_observations.len(), 2);
+            assert_eq!(snapshot.update_chain.reboot_pending, expected);
+            assert_ne!(snapshot.update_chain.state, UpdateChainState::RebootPending);
+            assert!(reboot_confidence(&snapshot).is_none());
+            bundle.events.reverse();
+        }
+    }
+
+    let mut capped = unkeyed_restart_history();
+    for entry in &mut capped.coverage {
+        if entry.family == "windowsUpdateClient" {
+            entry.status = IntuneArtifactStatus::Capped;
+        }
+    }
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&capped);
+        assert_eq!(snapshot.update_chain.reboot_pending, None);
+        assert!(reboot_confidence(&snapshot).is_none());
+        capped.events.reverse();
+    }
+}
+
+#[test]
+fn unkeyed_completion_preserves_only_the_keyed_pending_restart_citation() {
+    use cmtraceopen_parser::intune::device::windows::updates::UpdateOutcome;
+
+    let mut bundle = unkeyed_restart_history();
+    let mut keyed = pending_then_completed_restart().events[0].clone();
+    keyed.context.evidence_ref.evidence_id = "keyed-pending".into();
+    bundle.events.push(keyed);
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        let [tx] = snapshot.update_chain.transactions.as_slice() else {
+            panic!("only the keyed requirement identifies an update");
+        };
+        assert_eq!(tx.restart_outcome, Some(UpdateOutcome::Pending));
+        assert_eq!(snapshot.update_chain.reboot_pending, Some(true));
+        assert_eq!(
+            cited_evidence(&snapshot, "intune/windows/updates/update/reboot-pending"),
+            ["keyed-pending"]
+        );
+        bundle.events.reverse();
+    }
 }
 
 #[test]

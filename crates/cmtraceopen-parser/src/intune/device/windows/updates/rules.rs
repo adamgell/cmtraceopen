@@ -607,13 +607,23 @@ fn push_reboot_pending(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFindi
     }
     let mut evidence = Vec::new();
     let mut high_confidence = true;
-    for observation in &snapshot.update_chain.unkeyed_observations {
-        if observation.is_update_client_evidence()
-            && observation.phase == UpdatePhase::Reboot
-            && observation.outcome == UpdateOutcome::Pending
-        {
-            evidence.push(observation.context.evidence_ref.clone());
-            high_confidence &= super::reducer::context_instant(&observation.context).is_some();
+    let unkeyed = &snapshot.update_chain.unkeyed_observations;
+    if super::reducer::latest_restart_outcome(unkeyed) == Some(UpdateOutcome::Pending) {
+        let restarts = unkeyed.iter().filter(|observation| {
+            observation.is_update_client_evidence() && observation.phase == UpdatePhase::Reboot
+        });
+        let completed = restarts
+            .clone()
+            .filter(|reading| reading.outcome == UpdateOutcome::Succeeded)
+            .filter_map(|reading| super::reducer::context_instant(&reading.context))
+            .max();
+        for reading in restarts.filter(|reading| reading.outcome == UpdateOutcome::Pending) {
+            let at = super::reducer::context_instant(&reading.context);
+            if completed.is_some() && at <= completed {
+                continue;
+            }
+            evidence.push(reading.context.evidence_ref.clone());
+            high_confidence &= at.is_some();
         }
     }
     for transaction in &snapshot.update_chain.transactions {

@@ -748,7 +748,20 @@ fn build_update_chain(
     let mut unmatched_reports = Vec::new();
     for report in &bundle.service_reports {
         if record_can_be_read(&report.context) {
-            if let Some(key) = target(&report.key) {
+            let key = target(&report.key).or_else(|| {
+                let complete = |key: &UpdateKey| {
+                    key.update_id.is_some() && key.kb_article.is_some() && key.revision.is_some()
+                };
+                if !complete(&report.key) {
+                    return None;
+                }
+                let mut matches = clients
+                    .iter()
+                    .filter(|client| complete(client) && client.joins(&report.key));
+                let exact = matches.next()?;
+                matches.next().is_none().then(|| exact.clone())
+            });
+            if let Some(key) = key {
                 reports.entry(key).or_default().push(report);
             } else {
                 unmatched_reports.push(report.context.evidence_ref.clone());
@@ -827,7 +840,7 @@ fn build_update_chain(
 pub(super) struct DeviceSignals {
     pub(super) scan_failed: Option<IntuneEvidenceRef>,
     pub(super) no_applicable_update: Option<IntuneEvidenceRef>,
-    reboot_pending: Option<IntuneEvidenceRef>,
+    restart_outcome: Option<UpdateOutcome>,
     client_evidence_present: bool,
 }
 
@@ -835,7 +848,7 @@ pub(super) fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSigna
     let mut signals = DeviceSignals {
         scan_failed: None,
         no_applicable_update: None,
-        reboot_pending: None,
+        restart_outcome: latest_restart_outcome(unkeyed),
         client_evidence_present: false,
     };
     let mut scan_time = None;
@@ -871,11 +884,6 @@ pub(super) fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSigna
                 signals.no_applicable_update = (observation.outcome
                     == UpdateOutcome::NotApplicable)
                     .then(|| reference.clone());
-            }
-            (UpdatePhase::Reboot, UpdateOutcome::Pending) => {
-                signals
-                    .reboot_pending
-                    .get_or_insert_with(|| reference.clone());
             }
             _ => {}
         }
@@ -1118,7 +1126,7 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
 }
 
 /// Resolve client restart readings while their timestamps are still available.
-fn latest_restart_outcome(observations: &[UpdateObservation]) -> Option<UpdateOutcome> {
+pub(super) fn latest_restart_outcome(observations: &[UpdateObservation]) -> Option<UpdateOutcome> {
     let mut restarts = observations.iter().rev().filter(|observation| {
         observation.is_update_client_evidence()
             && observation.phase == UpdatePhase::Reboot
@@ -1292,7 +1300,7 @@ fn chain_state(transactions: &[UpdateTransaction], signals: &DeviceSignals) -> U
         }
     }
 
-    if signals.reboot_pending.is_some() {
+    if signals.restart_outcome == Some(UpdateOutcome::Pending) {
         return UpdateChainState::RebootPending;
     }
     if signals.no_applicable_update.is_some() {
@@ -1337,7 +1345,7 @@ fn reboot_pending_flag(
     coverage: &[IntuneArtifactCoverage],
     client_input_incomplete: bool,
 ) -> Option<bool> {
-    if signals.reboot_pending.is_some()
+    if signals.restart_outcome == Some(UpdateOutcome::Pending)
         || transactions
             .iter()
             .any(|transaction| transaction.restart_outcome == Some(UpdateOutcome::Pending))
@@ -1348,7 +1356,8 @@ fn reboot_pending_flag(
         return None;
     }
     // A missing or unsupported profile or an excluded client record can hide a restart.
-    if client_input_incomplete
+    if signals.restart_outcome == Some(UpdateOutcome::Unknown)
+        || client_input_incomplete
         || client_capture_is_incomplete(coverage)
         || transactions.iter().any(|transaction| {
             !transaction.evidence.is_empty()
