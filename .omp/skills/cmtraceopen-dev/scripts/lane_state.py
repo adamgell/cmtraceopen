@@ -16,8 +16,9 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Callable, Iterator, NoReturn, Protocol, Sequence
-from urllib.parse import unquote, urlparse
+from typing import Callable, Iterator, NamedTuple, NoReturn, Protocol, Sequence
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 FEATURE_OWNER_STATES = ("active", "blocked", "released")
 
@@ -395,6 +396,18 @@ def _read_hashed_json_uri(
 ) -> dict[str, object]:
     uri = _require_nonempty_string(uri_value, f"{label}.uri")
     expected_sha256 = _require_sha256(sha256_value, f"{label}.sha256")
+    path = _local_artifact_path(uri, label)
+    actual_sha256, content = _read_artifact_bytes(path, label)
+    if actual_sha256 != expected_sha256:
+        _fail(f"{label}.sha256 does not match artifact content")
+    try:
+        text = content.decode("utf-8")
+    except UnicodeError as error:
+        raise ValueError(f"{label} is not valid UTF-8") from error
+    return decode_json_object(text, uri)
+
+
+def _local_artifact_path(uri: str, label: str) -> Path:
     parsed = urlparse(uri)
     if (
         parsed.scheme != "file"
@@ -403,17 +416,41 @@ def _read_hashed_json_uri(
         or parsed.fragment
     ):
         _fail(f"{label}.uri must be a local file:// URI")
-    path = Path(unquote(parsed.path))
-    if not path.is_absolute():
-        _fail(f"{label}.uri must identify an absolute path")
+    try:
+        path = Path(url2pathname(parsed.path))
+    except OSError as error:
+        raise ValueError(f"{label}.uri must identify a local path") from error
+    if not path.is_absolute() or (os.name == "nt" and not re.fullmatch(r"[A-Za-z]:", path.drive)):
+        _fail(f"{label}.uri must identify an absolute path on a local drive")
+    return path
+
+
+def _read_artifact_bytes(path: Path, label: str) -> tuple[str, bytes]:
     try:
         expected = path.lstat()
+        if stat.S_ISLNK(expected.st_mode):
+            _fail(f"{label} must not be a symlink")
         if not stat.S_ISREG(expected.st_mode):
             _fail(f"{label}.uri must identify a regular file")
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        if os.name == "nt":
+            descriptor = _windows_state_fd(path)
+        else:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             opened = os.fstat(descriptor)
-            if _stable_stat_identity(opened) != _stable_stat_identity(expected):
+            # Windows lstat and fstat can report different meanings for ctime.
+            # Compare like timestamps across the open, then recheck each full
+            # identity against the same stat API after reading.
+            if os.name == "nt":
+                matches = (
+                    os.path.samestat(opened, expected)
+                    and stat.S_ISREG(opened.st_mode)
+                    and opened.st_size == expected.st_size
+                    and opened.st_mtime_ns == expected.st_mtime_ns
+                )
+            else:
+                matches = _stable_stat_identity(opened) == _stable_stat_identity(expected)
+            if not matches:
                 _fail(f"{label} changed while opening")
             digest = hashlib.sha256()
             chunks: list[bytes] = []
@@ -430,13 +467,7 @@ def _read_hashed_json_uri(
             _fail(f"{label} path changed while reading")
     except OSError as error:
         raise ValueError(f"cannot read {label}: {error}") from error
-    if digest.hexdigest() != expected_sha256:
-        _fail(f"{label}.sha256 does not match artifact content")
-    try:
-        text = b"".join(chunks).decode("utf-8")
-    except UnicodeError as error:
-        raise ValueError(f"{label} is not valid UTF-8") from error
-    return decode_json_object(text, uri)
+    return digest.hexdigest(), b"".join(chunks)
 
 
 def _read_observation_artifact(
@@ -1478,7 +1509,7 @@ def _worktree_path_identity(path: Path) -> dict[str, int]:
 def _registered_worktree_fields(repo: Path) -> dict[bytes, bytes]:
     output = _git_bytes(repo, "worktree", "list", "--porcelain", "-z")
     _normalized_worktree_registrations(output)
-    encoded_path = os.fsencode(str(repo))
+    encoded_path = os.fsencode(repo.as_posix())
     matches: list[dict[bytes, bytes]] = []
     for record in output[:-2].split(b"\0\0"):
         fields: dict[bytes, bytes] = {}
@@ -2067,8 +2098,8 @@ def _non_symlink_parent_chain(path: Path) -> tuple[tuple[int, int, int], ...]:
             raise ValueError(
                 f"cannot inspect protected control parent {current}: {error}"
             ) from error
-        if stat.S_ISLNK(info.st_mode):
-            _fail(f"protected control path contains symlink: {current}")
+        if stat.S_ISLNK(info.st_mode) or (os.name == "nt" and _is_reparse_point(info)):
+            _fail(f"protected control path contains symlink or reparse point: {current}")
         if not stat.S_ISDIR(info.st_mode):
             _fail(f"protected control parent is not a directory: {current}")
         identities.append((info.st_dev, info.st_ino, info.st_mode))
@@ -2456,6 +2487,58 @@ def root_snapshot(repo: Path) -> dict[str, object]:
     return second
 
 
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _windows_state_fd(path: Path, *, directory: bool = False, lock: bool = False) -> int:
+    import _winapi
+    import msvcrt
+
+    # FILE_GENERIC_READ and no FILE_SHARE_DELETE pin the directory and lock
+    # against rename. Open the reparse point itself so we can refuse it.
+    access = _winapi.FILE_GENERIC_READ | (_winapi.FILE_GENERIC_WRITE if lock else 0)
+    # Ordinary file reads exclude writers. Directories and locks share writes.
+    share = 3 if directory or lock else 1  # FILE_SHARE_READ plus optional FILE_SHARE_WRITE
+    flags = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT
+    if directory:
+        flags |= 0x02000000  # FILE_FLAG_BACKUP_SEMANTICS
+    disposition = 4 if lock else _winapi.OPEN_EXISTING  # OPEN_ALWAYS for the lock
+    handle = _winapi.CreateFile(str(path), access, share, 0, disposition, flags, 0)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_BINARY | (os.O_RDWR if lock else os.O_RDONLY))
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+    try:
+        opened = os.fstat(fd)
+        named = path.lstat()
+        expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+        if (
+            _is_reparse_point(opened)
+            or _is_reparse_point(named)
+            or not expected_type(opened.st_mode)
+            or not expected_type(named.st_mode)
+            or not os.path.samestat(opened, named)
+        ):
+            raise OSError(f"unsafe or replaced state path: {path}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class _StateDirectory(NamedTuple):
+    fd: int
+    path: Path
+
+    def unlink(self, name: str) -> None:
+        if os.name == "nt":
+            os.unlink(self.path / name)
+        else:
+            os.unlink(name, dir_fd=self.fd)
+
+
 def ensure_state_dir(path: Path) -> None:
     parent = path.parent
     try:
@@ -2483,7 +2566,7 @@ def ensure_state_dir(path: Path) -> None:
     except OSError as error:
         raise ValueError(f"cannot inspect state directory {path}: {error}") from error
 
-    if created:
+    if created and os.name != "nt":
         directory_fd = os.open(
             path,
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
@@ -2497,14 +2580,14 @@ def ensure_state_dir(path: Path) -> None:
         finally:
             os.close(directory_fd)
 
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or _is_reparse_point(info) or not stat.S_ISDIR(info.st_mode):
         _fail(f"state directory must be a real directory: {path}")
-    if stat.S_IMODE(info.st_mode) != 0o700:
+    if os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o700:
         _fail(f"state directory must have mode 0700: {path}")
 
 
 @contextmanager
-def _open_state_dir(path: Path, *, create: bool = True) -> Iterator[int]:
+def _open_state_dir(path: Path, *, create: bool = True) -> Iterator[_StateDirectory]:
     if create:
         ensure_state_dir(path)
     try:
@@ -2513,29 +2596,37 @@ def _open_state_dir(path: Path, *, create: bool = True) -> Iterator[int]:
         raise ValueError(
             f"cannot inspect state directory {path}: {error}"
         ) from error
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        directory_fd = os.open(path, flags)
+        if os.name == "nt":
+            path = path.parent.resolve(strict=True) / path.name
+            directory_fd = _windows_state_fd(path, directory=True)
+        else:
+            directory_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as error:
         raise ValueError(f"cannot securely open state directory {path}: {error}") from error
     try:
         opened = os.fstat(directory_fd)
-        if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+        if _is_reparse_point(before) or not os.path.samestat(before, opened):
             _fail(f"state directory changed while opening: {path}")
-        if not stat.S_ISDIR(opened.st_mode) or stat.S_IMODE(opened.st_mode) != 0o700:
+        if not stat.S_ISDIR(opened.st_mode) or (
+            os.name != "nt" and stat.S_IMODE(opened.st_mode) != 0o700
+        ):
             _fail(f"opened state directory must be a mode 0700 directory: {path}")
-        yield directory_fd
+        yield _StateDirectory(directory_fd, path)
     finally:
         os.close(directory_fd)
 
 
 def _load_json_object_at(
-    directory_fd: int,
+    directory: _StateDirectory,
     name: str,
     source: str,
 ) -> dict[str, object]:
     try:
-        file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+        if os.name == "nt":
+            file_fd = _windows_state_fd(directory.path / name)
+        else:
+            file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory.fd)
         with os.fdopen(file_fd, encoding="utf-8") as source_file:
             text = source_file.read()
     except (OSError, UnicodeError) as error:
@@ -2544,37 +2635,37 @@ def _load_json_object_at(
 
 
 def _load_json_object(path: Path) -> dict[str, object]:
-    with _open_state_dir(path.parent) as directory_fd:
-        return _load_json_object_at(directory_fd, path.name, str(path))
+    with _open_state_dir(path.parent) as directory:
+        return _load_json_object_at(directory, path.name, str(path))
 
 
-def _load_manifest_at(directory_fd: int, name: str, source: str) -> dict[str, object]:
-    data = _load_json_object_at(directory_fd, name, source)
+def _load_manifest_at(directory: _StateDirectory, name: str, source: str) -> dict[str, object]:
+    data = _load_json_object_at(directory, name, source)
     validate_manifest(data)
     return data
 
 
 def load_manifest(path: Path) -> dict[str, object]:
-    with _open_state_dir(path.parent) as directory_fd:
-        return _load_manifest_at(directory_fd, path.name, str(path))
+    with _open_state_dir(path.parent) as directory:
+        return _load_manifest_at(directory, path.name, str(path))
 
 def load_manifest_readonly(path: Path) -> dict[str, object]:
-    with _open_state_dir(path.parent, create=False) as directory_fd:
-        return _load_manifest_at(directory_fd, path.name, str(path))
+    with _open_state_dir(path.parent, create=False) as directory:
+        return _load_manifest_at(directory, path.name, str(path))
 
 
 
-def _write_temporary_json(directory_fd: int, data: dict[str, object]) -> str:
+def _write_temporary_json(directory: _StateDirectory, data: dict[str, object]) -> str:
     for _ in range(128):
         temporary_name = f".lane-state-{secrets.token_hex(16)}.tmp"
         try:
-
-            temporary_fd = os.open(
-                temporary_name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=directory_fd,
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if os.name == "nt":
+                temporary_fd = os.open(directory.path / temporary_name, flags | os.O_BINARY, 0o600)
+            else:
+                temporary_fd = os.open(
+                    temporary_name, flags | os.O_NOFOLLOW, 0o600, dir_fd=directory.fd
+                )
         except FileExistsError:
             continue
         try:
@@ -2584,70 +2675,107 @@ def _write_temporary_json(directory_fd: int, data: dict[str, object]) -> str:
                 temporary.flush()
                 os.fsync(temporary.fileno())
         except BaseException:
-            os.unlink(temporary_name, dir_fd=directory_fd)
+            directory.unlink(temporary_name)
             raise
         return temporary_name
     raise OSError("cannot allocate a unique state-directory temporary file")
 
 
+def _windows_replace_state(source: Path, target: Path) -> None:
+    import _winapi
+
+    for attempt in range(2):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as error:
+            if error.winerror == 32:  # ERROR_SHARING_VIOLATION
+                raise RetriableConflict("state file is contended") from error
+            if error.winerror != 5:
+                raise
+
+            # MoveFileEx reports access denied for both an open destination and a
+            # read-only one. Probe without following links or changing file contents.
+            try:
+                handle = _winapi.CreateFile(
+                    str(target), _winapi.FILE_GENERIC_READ, 0, 0,
+                    _winapi.OPEN_EXISTING, 0x00200000, 0,
+                )
+            except OSError as error:
+                if error.winerror == 32:
+                    raise RetriableConflict("state file is contended") from error
+                raise
+            _winapi.CloseHandle(handle)
+            # Retry once if a reader may have exited before the probe.
+            if attempt:
+                raise
+
+
 def _atomic_json_write_at(
-    directory_fd: int,
+    directory: _StateDirectory,
     name: str,
     data: dict[str, object],
 ) -> None:
-    temporary_name = _write_temporary_json(directory_fd, data)
+    temporary_name = _write_temporary_json(directory, data)
     try:
-        os.replace(
-            temporary_name,
-            name,
-            src_dir_fd=directory_fd,
-            dst_dir_fd=directory_fd,
-        )
+        if os.name == "nt":
+            _windows_replace_state(directory.path / temporary_name, directory.path / name)
+        else:
+            os.replace(
+                temporary_name, name, src_dir_fd=directory.fd, dst_dir_fd=directory.fd
+            )
     finally:
         try:
-            os.unlink(temporary_name, dir_fd=directory_fd)
+            directory.unlink(temporary_name)
         except FileNotFoundError:
             pass
 
 
 def _atomic_json_create_at(
-    directory_fd: int,
+    directory: _StateDirectory,
     name: str,
     data: dict[str, object],
 ) -> bool:
-    temporary_name = _write_temporary_json(directory_fd, data)
+    temporary_name = _write_temporary_json(directory, data)
     try:
         try:
-            os.link(
-                temporary_name,
-                name,
-                src_dir_fd=directory_fd,
-                dst_dir_fd=directory_fd,
-                follow_symlinks=False,
-            )
+            if os.name == "nt":
+                # Windows rename fails if the destination already exists.
+                os.rename(directory.path / temporary_name, directory.path / name)
+            else:
+                os.link(
+                    temporary_name,
+                    name,
+                    src_dir_fd=directory.fd,
+                    dst_dir_fd=directory.fd,
+                    follow_symlinks=False,
+                )
         except FileExistsError:
             return False
         return True
     finally:
-        os.unlink(temporary_name, dir_fd=directory_fd)
+        try:
+            directory.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
 
 
 def _atomic_json_write(path: Path, data: dict[str, object]) -> None:
-    with _open_state_dir(path.parent) as directory_fd:
-        opened = os.fstat(directory_fd)
+    with _open_state_dir(path.parent) as directory:
+        opened = os.fstat(directory.fd)
         identity = (opened.st_dev, opened.st_ino)
-        _require_pinned_directory_path(path.parent, directory_fd, identity)
-        _atomic_json_write_at(directory_fd, path.name, data)
-        _require_pinned_directory_path(path.parent, directory_fd, identity)
+        _require_pinned_directory_path(path.parent, directory, identity)
+        _atomic_json_write_at(directory, path.name, data)
+        _require_pinned_directory_path(path.parent, directory, identity)
 
 
 def _atomic_json_create(path: Path, data: dict[str, object]) -> bool:
-    with _open_state_dir(path.parent) as directory_fd:
-        opened = os.fstat(directory_fd)
+    with _open_state_dir(path.parent) as directory:
+        opened = os.fstat(directory.fd)
         identity = (opened.st_dev, opened.st_ino)
-        _require_pinned_directory_path(path.parent, directory_fd, identity)
-        created = _atomic_json_create_at(directory_fd, path.name, data)
-        _require_pinned_directory_path(path.parent, directory_fd, identity)
+        _require_pinned_directory_path(path.parent, directory, identity)
+        created = _atomic_json_create_at(directory, path.name, data)
+        _require_pinned_directory_path(path.parent, directory, identity)
         return created
 
 
@@ -2659,16 +2787,16 @@ def atomic_write(path: Path, data: dict[str, object]) -> None:
 def initialize_manifest(path: Path) -> tuple[dict[str, object], bool]:
     data = empty_manifest()
     validate_manifest(data)
-    with _open_state_dir(path.parent) as directory_fd:
-        opened = os.fstat(directory_fd)
+    with _open_state_dir(path.parent) as directory:
+        opened = os.fstat(directory.fd)
         identity = (opened.st_dev, opened.st_ino)
-        _require_pinned_directory_path(path.parent, directory_fd, identity)
-        created = _atomic_json_create_at(directory_fd, path.name, data)
-        _require_pinned_directory_path(path.parent, directory_fd, identity)
+        _require_pinned_directory_path(path.parent, directory, identity)
+        created = _atomic_json_create_at(directory, path.name, data)
+        _require_pinned_directory_path(path.parent, directory, identity)
         if created:
             return data, True
-        existing = _load_manifest_at(directory_fd, path.name, str(path))
-        _require_pinned_directory_path(path.parent, directory_fd, identity)
+        existing = _load_manifest_at(directory, path.name, str(path))
+        _require_pinned_directory_path(path.parent, directory, identity)
         return existing, False
 
 
@@ -3318,14 +3446,17 @@ def _unlock_fd(lock_fd: int) -> None:
     fcntl.flock(lock_fd, fcntl.LOCK_UN)
 
 
-def _acquire_lock(directory_fd: int, lock_name: str) -> int:
+def _acquire_lock(directory: _StateDirectory, lock_name: str) -> int:
     try:
-        lock_fd = os.open(
-            lock_name,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=directory_fd,
-        )
+        if os.name == "nt":
+            lock_fd = _windows_state_fd(directory.path / lock_name, lock=True)
+        else:
+            lock_fd = os.open(
+                lock_name,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=directory.fd,
+            )
     except OSError as error:
         raise TerminalRejection(f"cannot open manifest lock: {error}") from error
     deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
@@ -3347,12 +3478,12 @@ def _acquire_lock(directory_fd: int, lock_name: str) -> int:
 
 def _require_pinned_directory_path(
     path: Path,
-    directory_fd: int,
+    directory: _StateDirectory,
     identity: tuple[int, int],
 ) -> None:
     try:
         named = path.lstat()
-        opened = os.fstat(directory_fd)
+        opened = os.fstat(directory.fd)
     except OSError as error:
         raise ValueError(
             f"cannot revalidate state directory path {path}: {error}"
@@ -3361,8 +3492,10 @@ def _require_pinned_directory_path(
         stat.S_ISLNK(named.st_mode)
         or not stat.S_ISDIR(named.st_mode)
         or not stat.S_ISDIR(opened.st_mode)
-        or stat.S_IMODE(named.st_mode) != 0o700
-        or stat.S_IMODE(opened.st_mode) != 0o700
+        or _is_reparse_point(named)
+        or _is_reparse_point(opened)
+        or (os.name != "nt" and stat.S_IMODE(named.st_mode) != 0o700)
+        or (os.name != "nt" and stat.S_IMODE(opened.st_mode) != 0o700)
         or (named.st_dev, named.st_ino) != identity
         or (opened.st_dev, opened.st_ino) != identity
     ):
@@ -3370,14 +3503,14 @@ def _require_pinned_directory_path(
 
 
 def _persist_mutation(
-    directory_fd: int,
+    directory: _StateDirectory,
     name: str,
     data: dict[str, object],
     previous_updated_at: str,
 ) -> None:
     data["updatedAt"] = _strictly_new_updated_at(previous_updated_at)
     validate_manifest(data)
-    _atomic_json_write_at(directory_fd, name, data)
+    _atomic_json_write_at(directory, name, data)
 
 
 def _revalidate_passed_base_evidence(data: dict[str, object]) -> None:
@@ -3405,16 +3538,16 @@ def _mutate_manifest(
     mutation: Callable[[dict[str, object]], None],
 ) -> dict[str, object]:
     _require_utc(expected_updated_at, "expected updatedAt")
-    with _open_state_dir(path.parent) as directory_fd:
-        pinned_directory = os.fstat(directory_fd)
+    with _open_state_dir(path.parent) as directory:
+        pinned_directory = os.fstat(directory.fd)
         pinned_directory_identity = (
             pinned_directory.st_dev,
             pinned_directory.st_ino,
         )
-        lock_fd = _acquire_lock(directory_fd, f"{path.name}.lock")
+        lock_fd = _acquire_lock(directory, f"{path.name}.lock")
         try:
             try:
-                current = _load_manifest_at(directory_fd, path.name, str(path))
+                current = _load_manifest_at(directory, path.name, str(path))
                 if current["updatedAt"] != expected_updated_at:
                     raise RetriableConflict("manifest updatedAt is stale")
                 _revalidate_passed_base_evidence(current)
@@ -3425,18 +3558,18 @@ def _mutate_manifest(
                     if candidate != current:
                         _require_pinned_directory_path(
                             path.parent,
-                            directory_fd,
+                            directory,
                             pinned_directory_identity,
                         )
                         _persist_mutation(
-                            directory_fd,
+                            directory,
                             path.name,
                             candidate,
                             current["updatedAt"],
                         )
                         _require_pinned_directory_path(
                             path.parent,
-                            directory_fd,
+                            directory,
                             pinned_directory_identity,
                         )
                     raise
@@ -3444,18 +3577,18 @@ def _mutate_manifest(
                     raise TerminalRejection(str(error)) from error
                 _require_pinned_directory_path(
                     path.parent,
-                    directory_fd,
+                    directory,
                     pinned_directory_identity,
                 )
                 _persist_mutation(
-                    directory_fd,
+                    directory,
                     path.name,
                     candidate,
                     current["updatedAt"],
                 )
                 _require_pinned_directory_path(
                     path.parent,
-                    directory_fd,
+                    directory,
                     pinned_directory_identity,
                 )
                 return candidate
@@ -3627,58 +3760,10 @@ def _validate_root_snapshot_payload(snapshot: dict[str, object]) -> None:
 def _read_valid_root_snapshot_artifact(
     artifact_uri: str,
 ) -> tuple[str, dict[str, object]]:
-    parsed = urlparse(artifact_uri)
-    if (
-        parsed.scheme != "file"
-        or parsed.netloc not in {"", "localhost"}
-        or parsed.query
-        or parsed.fragment
-    ):
-        _fail("root snapshot artifact must be a local file:// URI")
-    artifact_path = Path(unquote(parsed.path))
+    label = "root snapshot artifact"
+    artifact_path = _local_artifact_path(artifact_uri, label)
     before_parents = _non_symlink_parent_chain(artifact_path)
-    file_descriptor: int | None = None
-    try:
-        expected = artifact_path.lstat()
-        if stat.S_ISLNK(expected.st_mode):
-            _fail("root snapshot artifact must not be a symlink")
-        if not stat.S_ISREG(expected.st_mode):
-            _fail("root snapshot artifact must be a regular file")
-        file_descriptor = os.open(
-            artifact_path,
-            os.O_RDONLY | os.O_NOFOLLOW,
-        )
-        opened = os.fstat(file_descriptor)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or _stable_stat_identity(expected)
-            != _stable_stat_identity(opened)
-        ):
-            _fail("root snapshot artifact changed while opening")
-        digest = hashlib.sha256()
-        content = bytearray()
-        while chunk := os.read(file_descriptor, ARTIFACT_HASH_CHUNK_SIZE):
-            digest.update(chunk)
-            content.extend(chunk)
-        if (
-            _stable_stat_identity(opened)
-            != _stable_stat_identity(os.fstat(file_descriptor))
-        ):
-            _fail("root snapshot artifact changed while reading")
-    except OSError as error:
-        raise ValueError(f"cannot read root snapshot artifact: {error}") from error
-    finally:
-        if file_descriptor is not None:
-            os.close(file_descriptor)
-    try:
-        current = artifact_path.lstat()
-    except OSError as error:
-        raise ValueError(f"cannot verify root snapshot artifact: {error}") from error
-    if (
-        _stable_stat_identity(expected)
-        != _stable_stat_identity(current)
-    ):
-        _fail("root snapshot artifact changed while reading")
+    digest, content = _read_artifact_bytes(artifact_path, label)
     if before_parents != _non_symlink_parent_chain(artifact_path):
         _fail("root snapshot artifact path changed while reading")
     try:
@@ -3689,7 +3774,7 @@ def _read_valid_root_snapshot_artifact(
         ) from error
     snapshot = decode_json_object(artifact_text, str(artifact_path))
     _validate_root_snapshot_payload(snapshot)
-    return digest.hexdigest(), snapshot
+    return digest, snapshot
 
 
 def record_root_snapshot(

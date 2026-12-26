@@ -1060,7 +1060,8 @@ impl TimelineBuilder {
         self.push_analysis_record(record, false);
     }
 
-    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
+    /// Returns the zero-based position in the submitted records, before timeline sorting.
+    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) -> usize {
         let mut origin = origin_of(record, 0);
         if projected && !is_transport_projected(&origin) {
             if let TimelineOrigin::Event {
@@ -1099,11 +1100,13 @@ impl TimelineBuilder {
                 PendingEventItem::Unplaced(*item)
             }
         };
+        let input_record_index = self.events.len();
         self.events.push(PendingEvent {
             sort_timestamp: parsed_timestamp,
             sort_severity,
             item,
         });
+        input_record_index
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize) {

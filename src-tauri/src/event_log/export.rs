@@ -1199,6 +1199,7 @@ mod tests {
                 machine: None,
                 channel: None,
                 activity_id: None,
+                input_record_index: None,
             })],
             ..Default::default()
         });

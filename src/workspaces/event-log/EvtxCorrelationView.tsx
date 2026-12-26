@@ -429,9 +429,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const viewRef = useRef<HTMLDivElement>(null);
   const retryRef = useRef<HTMLButtonElement>(null);
   const emptyResultRef = useRef<HTMLDivElement>(null);
+  const firstNewWhy = useRef<HTMLTableRowElement>(null);
+  const firstNewSequence = useRef<HTMLLIElement>(null);
   const detachedTarget = useRef<HTMLElement | null>(null);
   // React clears each ref before the focused element leaves the document.
-  const { bindList, bindRetry, bindEmpty } = useMemo(() => {
+  const { bindList, bindRetry, bindEmpty, bindWhy, bindSequence } = useMemo(() => {
     const bind = <T extends HTMLElement,>(ref: { current: T | null }) => (node: T | null) => {
       const previous = ref.current;
       if (!node && previous && previous.ownerDocument.activeElement === previous && previous.ownerDocument.hasFocus()) {
@@ -439,7 +441,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       }
       ref.current = node;
     };
-    return { bindList: bind(listRef), bindRetry: bind(retryRef), bindEmpty: bind(emptyResultRef) };
+    return {
+      bindList: bind(listRef),
+      bindRetry: bind(retryRef),
+      bindEmpty: bind(emptyResultRef),
+      bindWhy: bind(firstNewWhy),
+      bindSequence: bind(firstNewSequence),
+    };
   }, []);
   const initialRetryOwner = useRef<typeof data | null>(null);
   const palette = useMemo<Palette>(
@@ -615,8 +623,6 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   const [showAllSequence, setShowAllSequence] = useState(false);
   const [showAllWhy, setShowAllWhy] = useState(false);
-  const firstNewWhy = useRef<HTMLTableRowElement>(null);
-  const firstNewSequence = useRef<HTMLLIElement>(null);
   const expansion = useRef<{ section: "why" | "sequence"; chainId: string | undefined } | null>(null);
   const expand = (button: HTMLElement, section: "why" | "sequence") => {
     expansion.current = button.ownerDocument.activeElement === button && button.ownerDocument.hasFocus()
@@ -1224,7 +1230,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                       {visibleWhy.map((row, index) => (
                         <tr
                           key={`${row.originId}|${row.field}|${row.value}`}
-                          ref={index === CORRELATION_SEQUENCE_INITIAL ? firstNewWhy : undefined}
+                          ref={index === CORRELATION_SEQUENCE_INITIAL ? bindWhy : undefined}
                           tabIndex={index === CORRELATION_SEQUENCE_INITIAL ? -1 : undefined}
                         >
                           <td style={{ padding: "3px 6px", color: tokens.colorNeutralForeground1, fontFamily: tokens.fontFamilyNumeric }}>
@@ -1271,7 +1277,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                       <li
                         key={entry.id}
                         data-sequence-entry={entry.id}
-                        ref={entry.index === CORRELATION_SEQUENCE_INITIAL ? firstNewSequence : undefined}
+                        ref={entry.index === CORRELATION_SEQUENCE_INITIAL ? bindSequence : undefined}
                         tabIndex={entry.index === CORRELATION_SEQUENCE_INITIAL ? -1 : undefined}
                         style={{ color: tokens.colorNeutralForeground1, fontWeight: entry.highestSeverity ? 600 : 400 }}
                       >
