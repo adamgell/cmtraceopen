@@ -47,6 +47,29 @@ fn provider_missing_survives_an_absent_event_id() {
 }
 
 #[test]
+fn event_origin_distinguishes_missing_provider_from_literal_unknown() {
+    use super::super::super::rendered::parse_xml_to_record;
+    use cmtraceopen_parser::eventmap::MapRegistry;
+
+    for (provider, missing) in [("<Provider Name='Unknown'/>", false), ("", true)] {
+        let xml = format!(
+            "<Event><System>{provider}<EventID>76</EventID><Channel>System</Channel></System></Event>"
+        );
+        let record = parse_xml_to_record(&xml, "System", &MapRegistry::new(), None).unwrap();
+        let wire = serde_json::to_value(origin_of(&record, 0)).unwrap();
+        assert_eq!(wire["provider"], "Unknown");
+        assert_eq!(wire["eventId"], 76);
+        assert_eq!(wire["recordId"], 0);
+        assert!(wire["machine"].is_null());
+        assert_eq!(
+            wire["providerMissing"].as_bool().unwrap_or(false),
+            missing,
+            "{xml}"
+        );
+    }
+}
+
+#[test]
 fn event_id_missing_survives_record_serialization() {
     use super::super::super::rendered::parse_xml_to_record;
     use cmtraceopen_parser::eventmap::MapRegistry;

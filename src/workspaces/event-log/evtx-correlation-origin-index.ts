@@ -97,7 +97,7 @@ export function originLookup(
     const id = timelineOriginId(origin);
     return origin.kind === "event"
       ? JSON.stringify([id, origin.eventIdMissing ? null : origin.eventId, originIdentityText(origin),
-          origin.provider, origin.channel, origin.source, origin.machine])
+          Boolean(origin.providerMissing), origin.provider, origin.channel, origin.source, origin.machine])
       : JSON.stringify([id]);
   };
   const placed = new Map<string, TimelineItem>();
@@ -181,6 +181,7 @@ export function originIdentityText(origin: EventOrigin): string | null {
  */
 function fieldsAgree(origin: EventOrigin, record: EvtxRecord): boolean {
   if (origin.eventId !== record.eventId) return false;
+  if (Boolean(origin.providerMissing) !== Boolean(record.providerMissing)) return false;
   if (!timelineTextMatches(origin.provider, record.provider, "provider")) return false;
   if (!timelineTextMatches(origin.channel, record.channel, "channel")) return false;
   if (!timelineTextMatches(origin.source, record.sourceLabel)) return false;
@@ -244,7 +245,7 @@ function addUnknownLane(lanes: Map<string, UnknownLane> | undefined, origin: Eve
   }
   const eventId = origin.eventIdMissing ? null : origin.eventId;
   lane.eventIds.add(eventId);
-  const providerId = providerKey(provider);
+  const providerId = origin.providerMissing ? "" : providerKey(provider);
   let bucket = lane.providers.get(providerId);
   if (bucket === undefined) {
     bucket = { provider, eventIds: new Set() };
@@ -500,7 +501,7 @@ export function linkCountsByRecord(
   if (unknownLanes.size > 0) {
     for (const record of options.records) {
       if (record.originKind === "log") continue;
-      const provider = providerKey(record.provider);
+      const provider = record.providerMissing ? "" : providerKey(record.provider);
       const includesEvent = (ids: ReadonlySet<number | null> | undefined) =>
         ids !== undefined && (record.eventIdMissing || ids.has(null) || ids.has(record.eventId));
       for (const { source, channel, machine, eventIds, providers } of unknownLanes.values()) {
