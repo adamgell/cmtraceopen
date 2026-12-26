@@ -819,6 +819,37 @@ describe("event-viewer shared font metrics", () => {
     expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
     timeline.unmount();
   });
+  it("announces the active Provider sort and keeps row navigation after column changes", () => {
+    seedEventLog();
+    useEvtxStore.setState({
+      records: [
+        { ...RECORD, provider: "Zulu" },
+        { ...RECORD, id: 2, eventRecordId: 2, provider: "Alpha" },
+      ],
+      groupBy: [],
+      sortField: "provider",
+      sortDirection: "asc",
+    });
+    const timeline = render(<EvtxTimeline />);
+    const grid = timeline.getByRole("grid");
+    act(() => {
+      useEvtxStore.setState({
+        columnConfig: { order: ["provider", "eventId", "message"], widths: { provider: 210 } },
+      });
+    });
+
+    expect(within(grid).queryByRole("columnheader", { name: "Event Time" })).toBeNull();
+    const provider = within(grid).getByRole("columnheader", { name: "Provider" });
+    expect(provider).toHaveAttribute("aria-colindex", "1");
+    expect(provider.style.width).toBe("210px");
+    const [first, second] = recordGridRows(timeline.container);
+    expect(first).toHaveTextContent("Alpha");
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(second).toHaveFocus();
+    expect(provider).toHaveAttribute("aria-sort", "ascending");
+    expect(grid.querySelectorAll("[aria-sort]")).toHaveLength(1);
+  });
   it("keeps the header over its columns when the grid scrolls sideways", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: [] });
