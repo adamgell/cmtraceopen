@@ -347,6 +347,8 @@ export interface UseEvtxCorrelationOptions {
   initialPage: EventLogAnalysisTimelinePage | null;
   /** A session is being built, so a null `status` is a gap and not an end. */
   pending: boolean;
+  /** A failed build has no session to read. The workspace must rebuild its snapshot. */
+  buildFailure?: { error: string; retry: () => void } | null;
   /**
    * What THIS session (`status` and `initialPage`) was built from, given together with them so the
    * hook can store it with the models it builds. Null when there is no session or it is not known.
@@ -667,7 +669,14 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     setRun(run.detail ? { ...run, detail: updated } : { ...run, counts: updated });
   }
 
+  const buildFailure = options.buildFailure;
   return useMemo<EvtxCorrelationData>(() => {
+    if (key === null && buildFailure) {
+      return { ...UNAVAILABLE_CORRELATION, stage: "pending", ...buildFailure };
+    }
+    // A fresh attempt starts before the loading effect runs. Keep keyboard focus in the
+    // view during that render instead of briefly announcing that no data is available.
+    if (pending && run.phase === "unavailable") return { ...UNAVAILABLE_CORRELATION, stage: "pending" };
     const primary = run.detail ?? run.counts;
     const countsAreCurrent = key !== null && run.counts?.builtFor === key;
     const scanIsCurrent = needItems && countsAreCurrent && run.phase === "scanning";
@@ -702,7 +711,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: run.error,
       retry,
     };
-  }, [run, key, needItems, retry]);
+  }, [run, key, needItems, retry, pending, buildFailure]);
 }
 
 const EvtxCorrelationContext = createContext<EvtxCorrelationData>(UNAVAILABLE_CORRELATION);
