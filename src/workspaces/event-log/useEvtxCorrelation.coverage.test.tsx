@@ -3,9 +3,8 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvalidCommandResponseError } from "../../lib/commands";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
-import { linkCountsByRecord, recordLinkStatus, scopeForChain } from "./evtx-correlation-origin-index";
+import { buildOriginIndex, linkCountsByRecord, recordLinkStatus, scopeForChain } from "./evtx-correlation-origin-index";
 import { eventItem, fixtureEdges, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
-import { buildEvidenceIndex } from "./evtx-insights-data";
 import { useEvtxCorrelation } from "./useEvtxCorrelation";
 
 const SESSION_ID = "00000000-0000-4000-8000-0000000008a1";
@@ -57,7 +56,7 @@ async function linkStatuses({ props, records }: ReturnType<typeof session>) {
   const { linkPartners, origins, edges, scan, gaps } = result.current;
   expect(edges.complete).toBe(true);
   expect(scan.state).toBe("complete");
-  const index = linkCountsByRecord(linkPartners, origins, buildEvidenceIndex(records), {
+  const index = linkCountsByRecord(linkPartners, origins, buildOriginIndex(records), {
     records,
     edgeInputComplete: edges.complete,
     scanComplete: scan.state === "complete",
@@ -205,14 +204,14 @@ describe("structural correlation coverage", () => {
     expect(scan.state).toBe(needItems ? "complete" : "idle");
     const omitted = { ...recordFor(needItems ? 1 : 2), id: 3, provider: "Other" };
     const records = [recordFor(1), recordFor(2), omitted];
-    const index = linkCountsByRecord(linkPartners, origins, buildEvidenceIndex(records), {
+    const index = linkCountsByRecord(linkPartners, origins, buildOriginIndex(records), {
       records, edgeInputComplete: edges.complete, scanComplete: scan.state === "complete", gaps,
     });
     expect(records.map((record) => recordLinkStatus(index, record).kind)).toEqual(["unknown", "unknown", "unknown"]);
     expect(linkPartners.get(rid(1))).toBe(1);
     if (needItems) expect(result.current.itemsById.has(rid(1))).toBe(true);
     const scope = scopeForChain(
-      { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] }, origins, buildEvidenceIndex(records),
+      { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] }, origins, buildOriginIndex(records),
       { edgeInputComplete: edges.complete },
     );
     expect(scope.records).toEqual([]);

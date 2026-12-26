@@ -77,6 +77,7 @@ import {
 } from "./evtx-correlation-origin-index";
 import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
+import type { EvtxRecord } from "./types";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 
@@ -161,6 +162,8 @@ export interface CorrelationCounts {
 }
 
 export interface EvtxCorrelationData {
+  /** Original record slots of the displayed model, even during a later scan. */
+  inputRecords: readonly EvtxRecord[];
   /** How far the NEWEST session has got. The fields below describe `model`, which may be older. */
   stage: CorrelationStage;
   /** The `sessionId:revision` `model` was built for, or null. */
@@ -240,6 +243,7 @@ export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
   model: null,
   hasItems: false,
   itemsById: NO_ITEMS,
+  inputRecords: [],
   origins: NO_ORIGINS,
   edges: NO_EDGES,
   gaps: UNKNOWN_CORRELATION_GAPS,
@@ -256,6 +260,7 @@ export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
 
 /** One model with everything that was true when it was built, so nothing is paired across runs. */
 interface ModelState {
+  inputRecords: readonly EvtxRecord[];
   builtFor: string;
   model: CorrelationChainModel;
   hasItems: boolean;
@@ -306,6 +311,7 @@ interface SessionCache {
 }
 
 export interface UseEvtxCorrelationOptions {
+  inputRecords?: readonly EvtxRecord[];
   /** The published session, or null while none is. */
   status: EventLogAnalysisSessionStatus | null;
   /**
@@ -335,6 +341,7 @@ function sessionKeyOf(status: EventLogAnalysisSessionStatus | null): string | nu
 
 export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorrelationData {
   const { status, initialPage, pending, needItems, scope } = options;
+  const inputRecords = options.inputRecords ?? [];
   const settleMs = options.settleMs ?? CORRELATION_SETTLE_MS;
   const depsRef = useRef(options.deps);
   depsRef.current = options.deps;
@@ -474,6 +481,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             edges: edgeState(loadedEdges),
             gaps,
             scope,
+            inputRecords,
             scan: IDLE_SCAN,
             unplaced: unplacedEvidence(false),
             linkPartners: linkPartnerCounts(model.linkedPairs),
@@ -582,6 +590,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           edges: edgeState(loadedEdges),
           gaps: counts.gaps,
           scope,
+          inputRecords,
           scan: {
             state: linked.complete ? "complete" : "incomplete",
             progress: {
@@ -650,6 +659,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       edges: primary?.edges ?? NO_EDGES,
       gaps: primary?.gaps ?? UNKNOWN_CORRELATION_GAPS,
       scope: primary?.scope ?? null,
+      inputRecords: primary?.inputRecords ?? [],
       scan: primary?.scan ?? IDLE_SCAN,
       nextScan: scanIsCurrent ? run.nextScan : null,
       unplaced: primary?.unplaced ?? NO_UNPLACED,
