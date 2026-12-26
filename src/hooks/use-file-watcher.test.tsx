@@ -507,6 +507,74 @@ describe("useFileWatcher tail start state", () => {
     expect(stopTailMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["single-file", "ordinary"],
+    ["single-file", "Firewall"],
+    ["aggregate-folder", "ordinary"],
+    ["aggregate-folder", "Firewall"],
+  ] as const)("retires only the current rejected start in a %s %s watch", async (mode, kind) => {
+    const entry = multilineEntry();
+    const ordinary = {
+      filePath: entry.filePath, formatDetected: "Timestamped" as const, parserSelection: PLAIN_SELECTION,
+      byteOffset: 512, ordinaryTailSeed: "fixture-seed", fileSize: 512, modifiedUnixMs: null,
+      totalLines: 1, parseErrors: 0, entries: [entry],
+    };
+    const firewall = firewallSnapshot("/logs/firewall.log");
+    const target = kind === "ordinary" ? ordinary : firewall;
+    const path = target.filePath;
+    const count = mode === "single-file" ? 1 : 2;
+    if (mode === "single-file") {
+      vi.mocked(openLogSourceFile).mockResolvedValueOnce(target);
+      await loadLogSource({ kind: "file", path });
+    } else {
+      vi.mocked(parseFilesBatch).mockResolvedValueOnce([ordinary, firewall]);
+      await loadFilesAsLogSource([ordinary.filePath, firewall.filePath]);
+    }
+    const loaded = { ...useLogStore.getState().sourceStatus, detail: "One file was skipped." };
+    expect(loaded.kind).toBe("loaded");
+    useLogStore.getState().setSourceStatus(loaded);
+    const entries = useLogStore.getState().entries;
+    const retired = deferred<void>();
+    const current = deferred<void>();
+    for (const start of [retired, current]) {
+      for (let i = 0; i < count; i++) {
+        startTailMock.mockImplementationOnce((file) => file === path ? start.promise : Promise.resolve());
+      }
+    }
+    const first = renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(count));
+    first.unmount();
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2 * count));
+    const starts = startTailMock.mock.calls.filter(([file]) => file === path);
+    expect(starts).toHaveLength(2);
+    expect(startControl(starts[1][1])).not.toEqual(startControl(starts[0][1]));
+    const before = useLogStore.getState();
+    if (kind === "ordinary") expect(before.ordinaryWatchEpochs.get(path)).toEqual(startControl(starts[1][1]));
+    else expect(before.firewallSources[path]).toMatchObject({ active: true, sessionId: firewall.firewallSessionId });
+
+    await act(async () => { retired.reject(new Error("retired native diagnostic")); });
+    const winner = useLogStore.getState();
+    expect(winner.sourceStatus).toEqual(loaded);
+    expect(winner.ordinaryWatchEpochs).toEqual(before.ordinaryWatchEpochs);
+    expect(winner.firewallSources).toEqual(before.firewallSources);
+
+    await act(async () => { current.reject(new Error("private native diagnostic")); });
+    const failed = useLogStore.getState();
+    expect(failed.entries).toBe(entries);
+    if (kind === "ordinary") {
+      expect.soft(failed.ordinaryWatchEpochs.has(path)).toBe(false);
+      expect(failed.firewallSources).toEqual(before.firewallSources);
+    } else {
+      expect.soft(failed.firewallSources[path]).toEqual({ ...before.firewallSources[path], active: false });
+      expect(failed.ordinaryWatchEpochs).toEqual(before.ordinaryWatchEpochs);
+    }
+    const name = kind === "ordinary" ? "Log_1.log" : "firewall.log";
+    expect(failed.sourceStatus).toEqual({
+      ...loaded, detail: `${loaded.detail} Live updates did not start for ${name}. Reopen the log to resume.`,
+    });
+  });
+
   it("restarts aggregate tails when the same files are explicitly reloaded", async () => {
     const aggregateFiles: AggregateSourceFile[] = [
       {

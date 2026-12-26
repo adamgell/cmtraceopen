@@ -1,3 +1,4 @@
+import { getBaseName } from "../lib/file-paths";
 import { sameFirewallControl } from "../stores/firewall-state";
 import { useEffect, useRef } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -27,7 +28,7 @@ interface SourceWatch {
 function launchSourceWatch(
   path: string,
   start: TailWatchStart,
-  onFailure: (error: unknown) => void = err => console.error("Failed to start tail:", err),
+  onFailure: () => void,
   onStarted?: () => void,
 ) {
   const control = "ordinaryWatchEpoch" in start ? start.ordinaryWatchEpoch : start.firewallControl;
@@ -71,6 +72,44 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
   const stopWatch = (path: string, control: TailWatchControl) => {
     stopTail(path, control).catch(err => console.error("Failed to stop tail:", err));
   };
+
+  const failedNames: string[] = [];
+  let failedCount = 0;
+  let lastNotice = "";
+  function startFailed(path: string, control: TailWatchControl) {
+    useLogStore.setState(state => {
+      if (disposed || state.aggregateTailGeneration !== generation) return state;
+      const mode = getTailSourceOpenMode(state);
+      const displayed = mode === "aggregate-folder"
+        ? state.aggregateFiles.some(file => file.filePath === path)
+        : mode === "single-file" && state.openFilePath === path;
+      if (!displayed) return state;
+
+      let { ordinaryWatchEpochs, firewallSources } = state;
+      if (typeof control === "number") {
+        if (ordinaryWatchEpochs.get(path) !== control) return state;
+        const remaining = new Map(ordinaryWatchEpochs);
+        remaining.delete(path);
+        ordinaryWatchEpochs = remaining;
+      } else {
+        const owner = firewallSources[path];
+        if (!owner?.active || !sameFirewallControl(owner, control)) return state;
+        firewallSources = { ...firewallSources, [path]: { ...owner, active: false } };
+      }
+
+      // Replace this batch's warning as failures arrive. Keep the load detail intact.
+      failedCount++;
+      if (failedNames.length < 3) failedNames.push(getBaseName(path).slice(0, 120));
+      const more = failedCount > 3 ? ` and ${failedCount - 3} more` : "";
+      const detail = state.sourceStatus.detail ?? "";
+      const prior = lastNotice && detail.endsWith(lastNotice) ? detail.slice(0, -lastNotice.length).trimEnd() : detail;
+      lastNotice = `Live updates did not start for ${failedNames.join(", ")}${more}. Reopen ${failedCount === 1 ? "the log" : "the affected logs"} to resume.`;
+      return {
+        ordinaryWatchEpochs, firewallSources,
+        sourceStatus: { ...state.sourceStatus, detail: prior ? `${prior} ${lastNotice}` : lastNotice },
+      };
+    });
+  }
 
   const retries = new Set<ReturnType<typeof setTimeout>>();
   const mergedTails = useLogStore.getState().mergedTabState?.sourceTails;
@@ -139,7 +178,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
           if (mergedTails && getTailSourceOpenMode(useLogStore.getState()) === "merged") {
             startMerged(path, ordinaryTailSeed, epoch);
           } else {
-            launchSourceWatch(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed });
+            launchSourceWatch(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed }, () => startFailed(path, epoch));
           }
         }
       }
@@ -150,7 +189,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
         const control = state.beginFirewallWatch(path, epoch);
         if (control === undefined) continue;
         firewallWatches.set(path, control);
-        if (isCurrent()) launchSourceWatch(path, { firewallControl: control });
+        if (isCurrent()) launchSourceWatch(path, { firewallControl: control }, () => startFailed(path, control));
       }
     }, err => {
       if (!isCurrent()) return;

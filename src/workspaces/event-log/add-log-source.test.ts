@@ -743,6 +743,86 @@ describe("a folder", () => {
     }
   });
 
+  it.each([
+    ["windows", "folder Firewall", "cancelled"],
+    ["windows", "folder ordinary", "cancelled"],
+    ["windows", "folder inactive", "notAdded"],
+    ["windows", "single Firewall", "cancelled"],
+    ["windows", "single ordinary", "cancelled"],
+    ["linux", "single Firewall", "notAdded"],
+  ] as const)("interrupted folder warning on %s after a newer %s read", async (platform, kind, expected) => {
+    const { loadPathAsLogSource } = await import("../../lib/log-source");
+    useUiStore.setState({ currentPlatform: platform });
+    const root = platform === "windows" ? folder : "/logs/bundle";
+    const watched = platform === "windows" ? files[0] : `${root}/one.log`;
+    const winnerFolder = root.replace("bundle", "BUNDLE");
+    const alias = watched.replace(root, winnerFolder);
+    const single = kind.startsWith("single");
+    const ordinary = kind.endsWith("ordinary");
+    const other = files[1].replace(folder, winnerFolder);
+    const replacement = ordinary
+      ? { ...parsed(alias, 0), ordinaryTailSeed: alias }
+      : { ...parsed(alias, 0), firewallSessionId: "fresh-firewall" };
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parsed(watched), firewallSessionId: "existing-firewall",
+    });
+    dialog.open.mockResolvedValueOnce([watched]).mockResolvedValueOnce(root);
+    expect((await addLogSource("file")).status).toBe("added");
+    const original = useLogStore.getState().beginFirewallWatch(watched, 1);
+    expect(original).toBeDefined();
+    const started = deferred<void>();
+    const pending = deferred<ParseResult[]>();
+    const first = listing([watched]);
+    first.entries[0].name = "one.log";
+    commands.listLogSourceFolder.mockResolvedValueOnce({
+      ...first, source: { kind: "folder", path: root },
+    });
+    commands.parseFilesBatch.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+
+    const older = addLogSource("folder");
+    await started.promise;
+    expect(commands.stopTail).toHaveBeenCalledWith(watched, original);
+    if (single) {
+      commands.openLogSourceFile.mockResolvedValueOnce(replacement);
+      await loadPathAsLogSource(alias, { fallbackToFolder: false });
+      expect(useLogStore.getState()).toMatchObject({ sourceOpenMode: "single-file", openFilePath: alias });
+    } else {
+      commands.listLogSourceFolder.mockResolvedValueOnce({
+        ...listing([alias, other, `${winnerFolder}\\three.log`]), source: { kind: "folder", path: winnerFolder },
+      });
+      commands.parseFilesBatch.mockResolvedValueOnce([replacement, parsed(other)]);
+      await loadPathAsLogSource(winnerFolder, { preferFolder: true });
+      expect(useLogStore.getState().aggregateFiles.map((file) => file.filePath)).toEqual([alias, other]);
+    }
+    if (ordinary) {
+      useLogStore.getState().beginOrdinaryWatches(new Map([[alias, 2]]));
+    } else if (kind !== "folder inactive") {
+      expect(useLogStore.getState().beginFirewallWatch(alias, 2)).toEqual({
+        sourceSessionId: "fresh-firewall", watchEpoch: 2,
+      });
+    }
+    pending.resolve([]);
+    const outcome = await older;
+
+    expect(correlated(platform).map(({ path, entries }) => [path, entries])).toEqual(single ? [] : [[other, 2]]);
+    const live = useLogStore.getState();
+    expect(live.firewallSources[watched]).toMatchObject({ sessionId: "existing-firewall", active: false });
+    if (ordinary) {
+      expect(live.ordinaryWatchEpochs.get(alias)).toBe(2);
+    } else {
+      expect(live.firewallSources[alias]).toMatchObject({
+        sessionId: "fresh-firewall", active: kind !== "folder inactive",
+      });
+    }
+    expect(outcome).toEqual(expected === "cancelled" ? { status: "cancelled" } : {
+      status: "notAdded",
+      message: "Not added: the read was interrupted. Live updates stopped for one.log. Reopen the log to resume.",
+    });
+  });
+
   it("reports a stopped existing Firewall watch when a mixed folder add skips its reread", async () => {
     vi.doMock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
     const { useEvtxStore } = await import("./evtx-store");
