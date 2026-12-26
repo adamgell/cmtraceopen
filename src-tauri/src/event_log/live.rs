@@ -119,7 +119,10 @@ impl ChannelScan {
     pub fn is_entirely_unread(&self) -> bool {
         self.delivered == 0
             && !self.cancelled
-            && self.gaps.iter().all(|gap| gap.read_failure_path.is_some())
+            && self
+                .gaps
+                .iter()
+                .all(|gap| gap.read_failure_path.is_some() || gap.status_inspection_failed)
     }
     #[cfg(any(target_os = "windows", test))]
     fn with_configuration(
@@ -191,6 +194,8 @@ pub struct ScanGap {
     pub kind: EvtxCoverageGapKind,
     /// Exact qualified path for a failure reported by the Windows Event Log service.
     pub read_failure_path: Option<String>,
+    /// Missing query metadata says nothing about whether an event was fetched.
+    pub status_inspection_failed: bool,
     /// Operator-facing explanation, prefixed with the channel path it describes.
     pub message: String,
     pub coalesced_count: u128,
@@ -202,8 +207,17 @@ impl ScanGap {
         Self {
             kind: EvtxCoverageGapKind::Record,
             read_failure_path: None,
+            status_inspection_failed: false,
             message,
             coalesced_count: 0,
+        }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn status_inspection(message: String) -> Self {
+        Self {
+            status_inspection_failed: true,
+            ..Self::record(message)
         }
     }
 
@@ -214,6 +228,7 @@ impl ScanGap {
         Self {
             kind: failure.coverage_kind(remote, EvtxCoverageGapKind::Record),
             read_failure_path: failure.code.map(|_| source.to_string()),
+            status_inspection_failed: false,
             message: failure.message,
             coalesced_count: 0,
         }
@@ -275,6 +290,7 @@ pub(super) fn append_query_status_gaps(
                             EvtxCoverageGapKind::Record,
                         ),
                         read_failure_path: Some(status.path.clone()),
+                        status_inspection_failed: false,
                         message: format!(
                             "{}: the Event Log service {}",
                             status.path,
@@ -290,7 +306,7 @@ pub(super) fn append_query_status_gaps(
         QueryStatusInspection::Unavailable { path, detail } => {
             push_bounded_scan_gap(
                 &mut scan.gaps,
-                ScanGap::record(format!(
+                ScanGap::status_inspection(format!(
                     "{path}: query status could not be inspected after EvtQuery; channel completeness is unknown ({detail})"
                 )),
             );
@@ -3735,12 +3751,14 @@ mod portable_tests {
                 ScanGap {
                     kind: EvtxCoverageGapKind::AccessDenied,
                     read_failure_path: Some("Security".to_string()),
+                    status_inspection_failed: false,
                     message: "Security: the Event Log service refused the channel query (Windows error 5: Access is denied)".to_string(),
                     coalesced_count: 0,
                 },
                 ScanGap {
                     kind: EvtxCoverageGapKind::AccessDenied,
                     read_failure_path: Some("System".to_string()),
+                    status_inspection_failed: false,
                     message: "System: the Event Log service refused the channel query (Windows error 1314: A required privilege is not held by the client)".to_string(),
                     coalesced_count: 0,
                 },
@@ -3825,7 +3843,7 @@ mod portable_tests {
         assert_eq!(scan.records[0].message, "kept record");
         assert_eq!(
             scan.gaps,
-            vec![ScanGap::record(
+            vec![ScanGap::status_inspection(
                 "Application: query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryNames): Windows error 122)".to_string(),
             )]
         );
@@ -3917,7 +3935,7 @@ mod portable_tests {
         // completeness, a record gap, and never an access-denied claim about the channel.
         assert_eq!(
             scan.gaps,
-            vec![ScanGap::record(
+            vec![ScanGap::status_inspection(
                 "Security: query status could not be inspected after EvtQuery; channel completeness is unknown (EvtGetQueryInfo(EvtQueryStatuses): Windows error 5)".to_string(),
             )]
         );
@@ -4160,6 +4178,7 @@ mod portable_tests {
         let mut gaps = vec![ScanGap {
             kind: EvtxCoverageGapKind::AccessDenied,
             read_failure_path: Some("Security".to_string()),
+            status_inspection_failed: false,
             message: "Security: refused".to_string(),
             coalesced_count: 0,
         }];
@@ -4180,6 +4199,7 @@ mod portable_tests {
             ScanGap {
                 kind: EvtxCoverageGapKind::AccessDenied,
                 read_failure_path: Some("Security".to_string()),
+                status_inspection_failed: false,
                 message: "overflow".to_string(),
                 coalesced_count: 0,
             },
