@@ -167,6 +167,26 @@ describe("when the section reads its window", () => {
     return { deps, queryWindow, queryTimelinePage };
   }
 
+  it("retains the validated prefix when the last narrow read finds only the selected event", async () => {
+    const earlier = Array.from({ length: 6_000 }, (_, i) => eventItem(15_999 - i, t - 1));
+    const selected = eventItem(20, t);
+    const later = Array.from({ length: 11 }, (_, i) => eventItem(20_000 + i, t + 2));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, selected, ...later]);
+    render(tree({ deps }));
+
+    const context = within(section());
+    await waitFor(() => expect(context.getAllByRole("listitem")).toHaveLength(12));
+    const rows = context.getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual([
+      ...Array.from({ length: 11 }, (_, i) => `message ${11_000 + i}`),
+      selected.message,
+    ]);
+    expect(rows[11]).toHaveAttribute("aria-current", "true");
+    expect(context.getByText(`12 nearest of the ${(5_001).toLocaleString()} entries read`)).toBeInTheDocument();
+    expect(section()).toHaveTextContent(`Showing ${(5_001).toLocaleString()} of ${(6_012).toLocaleString()} entries within ±5 s`);
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
+  });
+
   it.each(["transport", "revision"] as const)("handles a final narrow probe failure (%s) after five validated pages", async (failure) => {
     const burst = Array.from({ length: 6_000 }, (_, i) => eventItem(15_999 - i, t - 4_000));
     const nearest = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + i));

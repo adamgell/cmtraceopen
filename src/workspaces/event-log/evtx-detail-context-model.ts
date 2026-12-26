@@ -329,7 +329,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
     });
 
   // ---- is "nearest" proven? ----
-  // A read that stopped holds the earliest entries of the window, in time order. Everything unread is
+  // A centered probe can leave an interior gap. Only a contiguous prefix guarantees that everything unread is
   // at or after the last entry read, so once the read has passed the event every unread entry is at
   // least (last - center) away; the rows are the nearest overall when there are 12 and the farthest
   // is strictly nearer than that (an unread entry tied with the last one read is exactly that far).
@@ -350,7 +350,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   const repeatsNearer = repeats.some((item) => Math.abs(item.timestampMs - center) < farthest);
   const nearestProven =
     window.complete ||
-    (chosen.length === DETAIL_CONTEXT_ROW_CAP && last !== null && farthest < last - center);
+    (!window.hasUnreadGap && chosen.length === DETAIL_CONTEXT_ROW_CAP && last !== null && farthest < last - center);
 
   // ---- notices, in the order they are shown ----
   const notices: string[] = [];

@@ -98,6 +98,8 @@ export interface LoadedCorrelationWindow {
   windowItems: number | null;
   /** In-window items that were not read: exact when `windowItems` is known, else null. */
   omittedItems: number | null;
+  /** A centered probe contributed rows beyond an unread part of the interval. */
+  hasUnreadGap?: true;
   /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
   stoppedBy: WindowStopReason | null;
@@ -185,6 +187,7 @@ export async function loadCorrelationWindow(
 async function readCorrelationWindow(
   input: LoadCorrelationWindowInput,
   probes?: { totalItems?: number },
+  outer?: { nextOffset: number; centerOffset: number; endOffset: number },
 ): Promise<LoadedCorrelationWindow & { requestFailed?: true }> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
   const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...input.deps };
@@ -254,6 +257,13 @@ async function readCorrelationWindow(
       return dropped("The event-log analysis session changed while paging.", calls);
     }
   }
+  if (outer && (
+    first.offset < outer.nextOffset ||
+    first.offset + first.windowItemsBeforeCenter !== outer.centerOffset ||
+    first.offset + first.windowItems > outer.endOffset
+  )) {
+    return dropped("The event-log analysis session changed while paging.", calls);
+  }
   if (first.items.length > limit) {
     return dropped("The event-log analysis returned more rows than were asked for.", calls);
   }
@@ -316,12 +326,25 @@ async function readCorrelationWindow(
         halfWidthMs: centerMs - last.timestampMs - 1,
         maxCalls: maxCalls - calls,
         byteBudget: byteBudget - retainedBytes,
-      }, probes);
+      }, probes, {
+        nextOffset: offset,
+        centerOffset: first.offset + first.windowItemsBeforeCenter,
+        endOffset: first.offset + windowItems,
+      });
       calls += narrower.calls;
       retainedBytes += narrower.retainedBytes;
-      // A failed request leaves the validated prefix usable. Invalid replies still discard it.
       if (narrower.requestFailed) return result("error", narrower.error);
-      return { ...narrower, calls, retainedBytes };
+      if (narrower.windowItems === null || input.widening.hasEnough(narrower)) {
+        return { ...narrower, calls, retainedBytes };
+      }
+      // The probe starts strictly after the prefix. Keep both sets of rows and
+      // the original total when the probe alone cannot fill the context list.
+      items.push(...narrower.items);
+      if (items.length === windowItems) return result(null, null);
+      const stop = narrower.stoppedBy ?? (
+        byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT ? "budget" : "callLimit"
+      );
+      return { ...result(stop, narrower.error), hasUnreadGap: true };
     }
     const at = offset;
     const clip = Math.min(limit, remaining);

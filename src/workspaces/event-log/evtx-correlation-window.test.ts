@@ -177,6 +177,22 @@ function everySecond(count: number, before = 0): number[] {
 }
 
 describe("what it asks for", () => {
+  it("retains the prefix and original counts when the final centered probe is empty", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 6_000, CENTER - 1, CENTER - 1, CENTER + 2] });
+    const loaded = await engine.load({
+      limit: 1, maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(engine.windowCalls[1]).toEqual({ startMs: CENTER, endMs: CENTER, limit: 1 });
+    expect(engine.pageCalls).toHaveLength(0);
+    expect(loaded.items).toEqual(engine.items.slice(1, 2));
+    expect(loaded).toMatchObject({
+      halfWidthMs: 5_000, windowItems: 3, omittedItems: 2, complete: false,
+      calls: 2, retainedBytes: 2_000, stoppedBy: "callLimit", error: null,
+    });
+  });
+
   it("keeps a complete centered probe when a wider prefix stops short of the center with fewer rows", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 1_000], replyCap: 1 });
     const window = await engine.load({
@@ -479,6 +495,20 @@ describe("a reply for a session that is not the one asked about", () => {
     expect(loaded.complete).toBe(false);
     expect(loaded.stoppedBy).toBe("error");
   };
+
+  it("drops a final probe whose absolute center offset changes at the same revision and total", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 6_000, CENTER - 1, CENTER - 1, CENTER, CENTER + 2] });
+    // Offset 4 still fits the outer interval but disagrees with its center offset of 3.
+    engine.tamperWindow.set(1, (reply) => ({ ...reply, offset: reply.offset + 1 }));
+    const loaded = await engine.load({
+      limit: 1, maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(engine.pageCalls).toHaveLength(0);
+    expect(loaded.calls).toBe(2);
+    dropped(loaded);
+  });
 
   it("drops widening probes whose session totals disagree at the same revision", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(2) });
