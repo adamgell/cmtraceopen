@@ -663,6 +663,24 @@ describe("a chain scope applied to the store keeps its by-reference counts (6a r
     return { a, b, twin };
   }
 
+  it("keeps a provider collision ambiguous when pruning leaves one loaded match", () => {
+    const { a, b } = setup();
+    const ghost = { ...b.source, id: 9, provider: "Other" };
+    const scope = scopeForChain(
+      { memberIds: [rid(1), rid(2)], unresolvedMemberIds: [] },
+      originLookup([a.item, b.item, itemOf(originOf(ghost, { stableId: rid(2) }))], []),
+      indexOf([a.source, b.source, ghost]),
+      { edgeInputComplete: true },
+    );
+    expect(scope.counts.ambiguous).toBe(1);
+    expect(useEvtxStore.getState().setRecordScope({
+      ...scope, kind: "chain", title: "Chain", records: new Set(scope.records),
+    })).toBe(true);
+    const held = useEvtxStore.getState().recordScope;
+    expect(held?.references).toEqual([[a.source], [b.source]]);
+    expect(held?.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 1, bounded: false });
+  });
+
   it("passes references to setRecordScope, so a record that leaves is not a not-loaded reference when its twin stays", () => {
     const { a, b, twin } = setup();
     // The scope is made while a third record of reference 2 is still loaded, then it is not.
@@ -1223,6 +1241,12 @@ describe("linkCountsByRecord", () => {
       );
       for (const row of [first, second]) {
         const loaded = [a.source, row];
+        const scope = scopeForChain(
+          { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] }, origins, indexOf(loaded), { edgeInputComplete: true },
+        );
+        expect(scope.records).toEqual([a.source, row]);
+        expect(scope.references).toEqual([[a.source], [row]]);
+        expect.soft(scope.counts).toEqual({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 1, bounded: false });
         const result = linkCountsByRecord(partners, origins, indexOf(loaded), complete(loaded));
         expect(result.ambiguousOrigins).toBe(1);
         expect(recordLinkStatus(result, row)).toEqual({ kind: "unknown" });
