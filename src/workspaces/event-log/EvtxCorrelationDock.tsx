@@ -86,13 +86,14 @@ interface EvtxCorrelationDockProps {
   sessionSettleMs?: number;
 }
 
-/** Failed marker resolutions apply only to the same window and loaded record set. */
+/** Failed marker resolutions apply only to the same window, paired inputs and loaded records. */
 interface ClickResults {
   window: LoadedCorrelationWindow | null;
+  inputRecords: DockCounts["inputRecords"];
   byId: ReadonlyMap<string, MarkerSelectability>;
 }
 const NO_CLICKS: ReadonlyMap<string, MarkerSelectability> = new Map();
-const EMPTY_CLICKS: ClickResults = { window: null, byId: NO_CLICKS };
+const EMPTY_CLICKS: ClickResults = { window: null, inputRecords: undefined, byId: NO_CLICKS };
 
 export default function EvtxCorrelationDock({
   windowDeps,
@@ -136,6 +137,7 @@ export default function EvtxCorrelationDock({
   // model is rebuilt only when one of those parts is.
   const countsModel = counts?.model;
   const countsBuiltFor = counts?.builtFor;
+  const countsInputRecords = counts?.inputRecords;
   const countsPartners = counts?.linkPartners;
   const countsGaps = counts?.gaps;
   const countsScope = counts?.scope;
@@ -156,6 +158,7 @@ export default function EvtxCorrelationDock({
         : {
             model: countsModel,
             builtFor: countsBuiltFor,
+            inputRecords: countsInputRecords,
             linkPartners: countsPartners,
             gaps: countsGaps,
             scope: countsScope,
@@ -163,7 +166,7 @@ export default function EvtxCorrelationDock({
             unplacedListComplete: countsUnplacedComplete,
             updating: countsUpdating,
           },
-    [countsModel, countsBuiltFor, countsPartners, countsGaps, countsScope, countsUnplaced, countsUnplacedComplete, countsUpdating],
+    [countsModel, countsBuiltFor, countsInputRecords, countsPartners, countsGaps, countsScope, countsUnplaced, countsUnplacedComplete, countsUpdating],
   );
   const window = read !== null && read.centerMs === centerMs && read.halfWidthMs === halfWidthMs
     ? visibleCorrelationWindow(read, status, dockCounts, analysisSessionState(status, stage)) : null;
@@ -179,7 +182,8 @@ export default function EvtxCorrelationDock({
   useLayoutEffect(() => useEvtxStore.subscribe((state, previous) => {
     if (state.records !== previous.records) setClicks(EMPTY_CLICKS);
   }), []);
-  const clickResults = clicks.window === window ? clicks.byId : NO_CLICKS;
+  const inputRecords = ready?.paired ? dockCounts?.inputRecords : undefined;
+  const clickResults = clicks.window === window && clicks.inputRecords === inputRecords ? clicks.byId : NO_CLICKS;
   const windowItems = useMemo(
     () => (window === null ? new Map() : itemsByOriginId(window.items)),
     [window],
@@ -188,18 +192,25 @@ export default function EvtxCorrelationDock({
     (marker: PlotMarker) => {
       const item = windowItems.get(marker.id);
       if (item === undefined || ready === null) return;
-      if (ready.facts.get(marker.id)?.selectability === "selected") return;
-      const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
+      const selectability = ready.facts.get(marker.id)?.selectability;
+      if (selectability === "selected" || (item.origin.kind === "log" && selectability !== "logLine")) return;
+      const click = resolveMarkerClick(
+        item.origin, useEvtxStore.getState().records, undefined, false,
+        inputRecords,
+      );
       if (click.kind === "select") {
         selectRecordAndShowDetails(click.recordId);
         return;
       }
       setClicks((previous) => ({
         window,
-        byId: new Map(previous.window === window ? previous.byId : NO_CLICKS).set(marker.id, click.selectability),
+        inputRecords,
+        byId: new Map(
+          previous.window === window && previous.inputRecords === inputRecords ? previous.byId : NO_CLICKS,
+        ).set(marker.id, click.selectability),
       }));
     },
-    [windowItems, ready, window],
+    [windowItems, ready, window, inputRecords],
   );
   const markerName = useCallback(
     (marker: PlotMarker) =>

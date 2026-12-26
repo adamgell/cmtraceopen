@@ -126,6 +126,9 @@ function renderDock(
     options.queryWindow ??
     vi.fn<QueryWindow>(async (_session, startMs, endMs) => windowReply(items, startMs, endMs));
   let data = makeData({ items, edges: sceneEdges(), ...options.data });
+  if (data.counts !== null && items.some((item) => item.origin.kind === "log")) {
+    data = { ...data, counts: { ...data.counts, inputRecords: useEvtxStore.getState().records } };
+  }
   let status = options.status === undefined ? STATUS : options.status;
   let unreadSources = options.unreadSources ?? false;
   const tree = () => (
@@ -738,6 +741,26 @@ describe("collapse and close", () => {
 });
 
 describe("a click on a marker (A1 ruling 6)", () => {
+  it.each([true, false])("uses the window session ordinal for an archive opened twice (target still loaded: %s)", async (present) => {
+    const center = recordFor(1);
+    const target = { ...recordFor(9), sourceLabel: "same.zip::System.evtx" };
+    const twin = { ...target, id: 90 };
+    const text = { ...recordFor(7), originKind: "log" as const };
+    const anchor = eventItem(1, center.timestampEpoch);
+    const marker = eventItem(9, target.timestampEpoch);
+    Object.assign(anchor.origin, { inputOrdinal: 2 });
+    Object.assign(marker.origin, { source: target.sourceLabel, inputOrdinal: 1 });
+    seedRecords([center, twin, text, ...(present ? [target] : [])], center.id);
+    const { data, rerender } = renderDock({ items: [anchor, marker], data: { edges: [] } });
+    // The earlier full model names the other copy. Only the counts belong to the new window.
+    const counts = { ...data.counts!, inputRecords: [text, target, center] };
+    rerender({ data: { ...data, counts, builtFor: "earlier:1", inputRecords: [text, twin, center], updating: true } });
+    await ready();
+    fireEvent.click(markerFor(9));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(present ? target.id : center.id);
+    if (present) await waitFor(() => expect(markerFor(9)).toHaveAccessibleName(/the selected event$/));
+  });
+
   it("selects the record when exactly one loaded record matches, and the dock recenters on it", async () => {
     const { queryWindow } = renderDock();
     await ready();
@@ -782,15 +805,41 @@ describe("a click on a marker (A1 ruling 6)", () => {
     expect(markerFor(9)).toHaveAccessibleName(/more than one loaded record matches, so activating it selects nothing$/);
   });
 
+  it("forgets a failed ordinal click when counts pair with the same window", async () => {
+    const center = recordFor(1);
+    const target = recordFor(9);
+    const inputRecords = [center, target];
+    const marker = eventItem(9, target.timestampEpoch);
+    Object.assign(marker.origin, { inputOrdinal: 1 });
+    const items = [eventItem(1, center.timestampEpoch), marker];
+    seedRecords(inputRecords, center.id);
+    const { data, rerender, queryWindow } = renderDock({ items, data: { edges: [], counts: null } });
+    await ready();
+    fireEvent.click(markerFor(9));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(center.id);
+    expect(markerFor(9)).toHaveAccessibleName(/no loaded record matches/);
+
+    const counts = { ...makeData({ items, edges: [] }).counts!, inputRecords };
+    rerender({ data: { ...data, counts } });
+    expect(queryWindow).toHaveBeenCalledTimes(1);
+    expect(useEvtxStore.getState().records).toBe(inputRecords);
+    expect.soft(markerFor(9)).toHaveAccessibleName(/activate to select this event$/);
+    fireEvent.click(markerFor(9));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+  });
+
   it("forgets a failed marker selection when the loaded records change in the same window", async () => {
     const selected = recordFor(1);
-    seedRecords([selected, recordFor(2)], selected.id);
-    const { queryWindow } = renderDock();
+    const partner = recordFor(2);
+    const arrived = { ...recordFor(9), id: 90 };
+    const inputRecords = [selected, partner, arrived, recordFor(10)];
+    seedRecords([selected, partner], selected.id);
+    const { data, rerender, queryWindow } = renderDock();
+    rerender({ data: { ...data, inputRecords, counts: { ...data.counts!, inputRecords } } });
     await ready();
     fireEvent.click(markerFor(9));
     expect(markerFor(9)).toHaveAccessibleName(/no loaded record matches/);
-    const arrived = { ...recordFor(9), id: 90 };
-    act(() => useEvtxStore.setState({ records: [selected, recordFor(2), arrived] }));
+    act(() => useEvtxStore.setState({ records: [selected, partner, arrived] }));
     expect(markerFor(9)).toHaveAccessibleName(/activate to select this event$/);
     expect(queryWindow).toHaveBeenCalledTimes(1);
     fireEvent.click(markerFor(9));
@@ -890,6 +939,22 @@ describe("a click on the marker of a log entry (F0)", () => {
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(2));
     expect(queryWindow.mock.calls[1]![1]).toBe(T + 2_000 - 75_000);
+  });
+
+  it.each([true, false])("refuses an archive input replacement when counts are unpaired (missing: %s)", async (missing) => {
+    const item = logItem(4);
+    const original = archiveRow(4, { message: item.message });
+    const replacement = { ...original, id: 905 };
+    const events = allRecords();
+    seedRecords([...events, original], 1);
+    const { data, rerender } = renderDock({ items: [...scene(), item] });
+    const counts = missing ? null : { ...data.counts!, builtFor: "session:2", inputRecords: [...events, replacement] };
+    rerender({ data: { ...data, counts } });
+    await ready();
+    act(() => useEvtxStore.setState({ records: [...events, replacement] }));
+    expect(logMarker()).toHaveAccessibleName(/original log record cannot be verified/);
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBe(1);
   });
 
   it("selects nothing when two identical archive rows match, and says so", async () => {

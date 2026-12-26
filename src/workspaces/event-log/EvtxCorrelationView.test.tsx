@@ -101,11 +101,12 @@ function mixedData(extra: Partial<DataOptions> = {}): EvtxCorrelationData {
 
 function pairData(extra: Partial<DataOptions> = {}): EvtxCorrelationData {
   const edges = fixtureEdges("exactPair");
-  return makeData({
+  const data = makeData({
     items: [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")],
     edges,
     ...extra,
   });
+  return { ...data, inputRecords: useEvtxStore.getState().records };
 }
 
 function seedStore(records: EvtxRecord[] = []) {
@@ -1161,7 +1162,7 @@ describe("Filter table to chain (acceptance 6 to 8)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     expect(useEvtxStore.getState().recordScope).toBeNull();
     const text = alertText().textContent ?? "";
-    expect(text).toContain("2 entries of this chain could not be matched to a record because their timeline items were not read.");
+    expect(text).toContain("2 entries of this chain could not be matched to a record.");
     expect(text).not.toMatch(/no loaded events?/i);
     expect(text).not.toMatch(/not loaded/i);
   });
@@ -1413,21 +1414,23 @@ describe("the evidence index (P8)", () => {
     expect(indexBuilds).not.toHaveBeenCalled();
   });
 
-  it("is built once for a marker click, from the records loaded at that moment", () => {
-    seedStore([recordFor(1)]);
-    show(pairData());
-    act(() => useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] }));
+  it("builds the field index once on click and checks session objects against current membership", () => {
+    const inputs = [recordFor(1), recordFor(2)];
+    seedStore([inputs[0]!]);
+    show({ ...pairData(), inputRecords: inputs });
+    act(() => useEvtxStore.setState({ records: inputs }));
     expect(indexBuilds).not.toHaveBeenCalled();
     fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
     expect(indexBuilds).toHaveBeenCalledTimes(1);
-    // Record 2 arrived after the view was shown, and the click finds it.
+    // The session's second object is loaded again by the time the marker is clicked.
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
   });
 
-  it("is built once for Filter table to chain, from the records loaded at that moment", () => {
-    seedStore([recordFor(1)]);
-    show(pairData());
-    act(() => useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] }));
+  it("builds the field index once on chain filtering and checks current membership", () => {
+    const inputs = [recordFor(1), recordFor(2)];
+    seedStore([inputs[0]!]);
+    show({ ...pairData(), inputRecords: inputs });
+    act(() => useEvtxStore.setState({ records: inputs }));
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     expect(indexBuilds).toHaveBeenCalledTimes(1);
     expect([...(useEvtxStore.getState().recordScope?.records ?? [])].map((r) => r.eventRecordId).sort()).toEqual([1, 2]);
@@ -1457,10 +1460,11 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
       message: "log line 4",
       origin: { kind: "log", file, component: "CcmExec", line: 4, source: file, machine: null, bundle: null, recordId: 4 },
     };
-    return makeData({
+    const data = makeData({
       items: [eventItem(1, T0, "error", "first failed"), log],
       edges: [synthetic("l", rid(1), timelineOriginId(log.origin))],
     });
+    return { ...data, inputRecords: useEvtxStore.getState().records };
   }
   const logMarker = () => document.querySelector<HTMLElement>('button[data-kind="log"]')!;
 
@@ -1481,11 +1485,45 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
     };
     useEvtxCorrelationStore.setState({ unplacedOpen: true });
     render(<EvtxTimeline nowEpoch={T0} />);
-    show(mixedData({ unplacedList: { items: [item], total: 1 } }));
+    show({ ...mixedData({ unplacedList: { items: [item], total: 1 } }), inputRecords: records });
     fireEvent.click(screen.getByRole("button", { name: /^Show in table:/ }));
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");
     expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
     expect(useEvtxStore.getState().collapsedGroups).toEqual(allGroupKeys([peer], ["channel", "provider"]));
+  });
+
+  it.each([false, true])("keeps a timed archive marker bound to its session row (replaced: %s)", (replaced) => {
+    const cited = archiveRow(4, { timestampEpoch: T0 + 3_000 });
+    const inputs = [recordFor(1), cited];
+    seedStore(inputs);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    show({ ...chainWithLog(), inputRecords: inputs });
+    if (replaced) {
+      act(() => useEvtxStore.setState({ records: [inputs[0]!, { ...cited, id: 905 }] }));
+    }
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBe(replaced ? null : cited.id);
+    expect(useEvtxLayoutStore.getState().railTab).toBe(replaced ? "insights" : "details");
+    if (replaced) expect(status()).toHaveTextContent("No loaded log record matches this entry");
+  });
+
+  it("does not retarget an unplaced archive citation after a matching replacement renders", () => {
+    const file = "C:\\Logs\\a.zip::logs/Client.log";
+    const cited = archiveRow(4, { sourceLabel: file, channel: file, timestampEpoch: null, message: "Repeated line" });
+    const item: UnplacedItem = {
+      message: cited.message, reason: "missingTimestamp",
+      origin: { kind: "log", file, source: file, component: "CcmExec", machine: null, bundle: null, line: 4, recordId: 4 },
+    };
+    seedStore([cited]);
+    useEvtxStore.setState({ selectedChannels: new Set([file]), timeWindow: "all" });
+    useEvtxCorrelationStore.setState({ unplacedOpen: true });
+    show({ ...mixedData({ unplacedList: { items: [item], total: 1 } }), inputRecords: [cited] });
+    const action = () => screen.getByRole("button", { name: /^Show in table:/ });
+    expect(action()).not.toHaveAttribute("aria-disabled", "true");
+    act(() => useEvtxStore.setState({ records: [{ ...cited, id: 905 }] }));
+    fireEvent.click(action());
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
   });
 
   it("selects the archive row when exactly one loaded row matches, and opens Details", () => {
@@ -1523,13 +1561,14 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
   });
 
   it("shares the dock's resolver rather than keeping a matcher of its own", () => {
-    expect(viewSource).toMatch(/resolveMarkerClick\(item\.origin, useEvtxStore\.getState\(\)\.records\)/);
+    expect(viewSource).toMatch(/resolveMarkerClick\(\s*item\.origin,\s*useEvtxStore\.getState\(\)\.records,\s*undefined,\s*false,\s*data\.inputRecords,?\s*\)/);
     expect(viewSource).not.toMatch(/logOriginNamesRecord/);
   });
 
   it("leaves the event branch as it was: an event entry still names its record through the origin join", () => {
-    seedStore([recordFor(1), archiveRow(4)]);
-    show(chainWithLog());
+    const inputs = [recordFor(1), archiveRow(4)];
+    seedStore(inputs);
+    show({ ...chainWithLog(), inputRecords: inputs });
     fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
     expect(useEvtxStore.getState().selectedRecordId).toBe(1);
   });
@@ -1639,14 +1678,27 @@ describe("selecting an entry's record from the plot", () => {
 
   it("selects nothing and says why when no loaded record matches, or several do", () => {
     seedStore([]);
-    show(pairData());
+    const view = show(pairData());
     fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     expect(status()).toHaveTextContent("No loaded event matches this entry, so no record is selected.");
     act(() => seedStore([recordFor(1), { ...recordFor(1), id: 77 }]));
+    view.update(pairData({ builtFor: "twins:1" }));
     fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
     expect(status()).toHaveTextContent("2 loaded events match this entry, so none is selected.");
+  });
+
+  it("refuses to navigate to a replacement with identical fields", () => {
+    seedStore([recordFor(1)]);
+    show(pairData());
+    act(() => useEvtxStore.setState({ records: [{ ...recordFor(1), id: 77 }] }));
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(status()).toHaveTextContent("The original input record could not be verified");
+    fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
+    expect(alertText()).toHaveTextContent("1 entry of this chain could not be matched to a record.");
+    expect(alertText()).not.toHaveTextContent("was not read");
   });
 
   it("moves focus back to the chain list on Escape, without clearing a time range", () => {

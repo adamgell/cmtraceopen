@@ -18,6 +18,7 @@ import {
   LINKS_LOADING_TEXT,
   NOT_IN_TIMELINE_NOTE,
   NOT_READ_NOTE,
+  UNRESOLVED_INPUT_NOTE,
   ANALYSIS_BUILDING_TEXT,
   CHAIN_COUNT_NOT_KNOWN_TEXT,
   CHAIN_ENTRIES_BEING_READ_TEXT,
@@ -709,6 +710,7 @@ describe("no string claims an entry is unplaced without proof", () => {
     "LINKS_LOADING_TEXT",
     "NOT_IN_TIMELINE_NOTE",
     "NOT_READ_NOTE",
+    "UNRESOLVED_INPUT_NOTE",
     "ANALYSIS_BUILDING_TEXT",
     "CHAIN_COUNT_NOT_KNOWN_TEXT",
     "CHAIN_ENTRIES_BEING_READ_TEXT",
@@ -861,6 +863,7 @@ describe("no string claims an entry is unplaced without proof", () => {
       LINKS_LOADING_TEXT,
       NOT_IN_TIMELINE_NOTE,
       NOT_READ_NOTE,
+      UNRESOLVED_INPUT_NOTE,
       NO_SELECTION_TEXT,
       ANALYSIS_BUILDING_TEXT,
       NO_SESSION_TEXT,
@@ -904,7 +907,7 @@ describe("no string claims an entry is unplaced without proof", () => {
       ...(["notLinked", "noLoadedLink", "inAnotherChain", "linkUnknownToEvent", "ambiguousWithEvent", "coverageBlockedWithEvent"] as const).map((reason) => nearbyReason(reason)),
       dockOmissionNotice({ omittedMarkers: 2, omittedNearby: 3, omittedConnectors: 1, omittedSources: 2, omittedSourceEntries: 9, conflictingMarkers: 2 }) ?? "",
       dockOmissionNotice({ omittedMarkers: 1, omittedNearby: 1, omittedConnectors: 0, omittedSources: 1, omittedSourceEntries: 1, conflictingMarkers: 1 }) ?? "",
-      ...(["loading", "notInTimeline", "notRead", "unmatchable", "notInChain", "unverified", "ambiguous"] as const).map((reason) => openDisabledText(reason)),
+      ...(["loading", "notInTimeline", "notRead", "unresolvedInput", "unmatchable", "notInChain", "unverified", "ambiguous"] as const).map((reason) => openDisabledText(reason)),
     ];
   }
 
@@ -1430,8 +1433,9 @@ describe("the dock's words (spec 8.12, #842)", () => {
 
   describe("openDisabledText", () => {
     it("gives each reason its own visible words", () => {
-      const reasons = (["loading", "notInTimeline", "notRead", "unmatchable", "notInChain", "unverified", "ambiguous"] as const).map((r) => openDisabledText(r));
-      expect(new Set(reasons).size).toBe(7);
+      const reasons = (["loading", "notInTimeline", "notRead", "unresolvedInput", "unmatchable", "notInChain", "unverified", "ambiguous"] as const).map((r) => openDisabledText(r));
+      expect(new Set(reasons).size).toBe(8);
+      expect(openDisabledText("unresolvedInput")).toBe("The timeline entry for this record cannot be verified.");
       expect(openDisabledText("notInChain")).toBe("Not in a loaded chain.");
     });
   });
@@ -1442,6 +1446,7 @@ describe("the dock's words (spec 8.12, #842)", () => {
       ambiguousEventNote(3),
       unmatchableNote(40, 75_000),
       NOT_READ_NOTE,
+      UNRESOLVED_INPUT_NOTE,
       DOCK_SCOPE_NOTE,
       LINKS_LOADING_TEXT,
       NOT_IN_TIMELINE_NOTE,

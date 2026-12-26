@@ -12,6 +12,7 @@ import {
   LINKS_LOADING_TEXT,
   NOT_IN_TIMELINE_NOTE,
   NOT_READ_NOTE,
+  UNRESOLVED_INPUT_NOTE,
   UNREAD_SOURCES_NOTE,
   ambiguousEventNote,
   nearbyReason,
@@ -183,6 +184,46 @@ describe("which state the dock is in", () => {
 });
 
 describe("the selected event, found in the window", () => {
+  it("qualifies an unresolved input ordinal only for a possible selected event", () => {
+    const { input, record, edges } = pairScene();
+    const own = eventItem(1, record.timestampEpoch);
+    const unrelated = eventItem(2, record.timestampEpoch);
+    for (const item of [own, unrelated]) Object.assign(item.origin, { inputOrdinal: 0 });
+    const window = windowAround(record, [own]);
+    const stale = { ...counts(edges, { builtFor: "session:2" }), inputRecords: [record] };
+    const short = { ...counts(edges), inputRecords: [] };
+    for (const snapshot of [null, stale, short]) {
+      const model = ready({ ...input, window, counts: snapshot });
+      expect.soft(model.selected).toEqual({ status: "unresolvedInput" });
+      expect.soft(model.notices).toContain(UNRESOLVED_INPUT_NOTE);
+      expect.soft(model.notices).not.toContain(NOT_IN_TIMELINE_NOTE);
+      expect.soft(model.notices).not.toContain(NOT_READ_NOTE);
+      expect.soft(model.row).toBeNull();
+      expect.soft(model.open).toEqual({ disabled: "unresolvedInput" });
+    }
+    const paired = { ...counts(edges), inputRecords: [record] };
+    expect(ready({ ...input, window, counts: paired }).selected).toEqual({ status: "found", originId: rid(1) });
+    expect(ready({ ...input, window: windowAround(record, [unrelated]), counts: null }).selected.status).toBe("notInTimeline");
+  });
+
+  it("names only the selected archive copy at its session ordinal and withholds a shared ID", () => {
+    const { input, record, edges } = pairScene();
+    const twin = { ...record, id: 90 };
+    const text = { ...recordFor(7), originKind: "log" as const };
+    const paired = { ...counts(edges), inputRecords: [twin, text, record] };
+    const own = eventItem(1, record.timestampEpoch);
+    const other = eventItem(1, record.timestampEpoch);
+    Object.assign(own.origin, { inputOrdinal: 2 });
+    Object.assign(other.origin, { inputOrdinal: 0 });
+    const modelFor = (items: TimelineItem[]) => ready({ ...input, counts: paired, window: windowAround(record, items) });
+    expect.soft(modelFor([own]).selected).toEqual({ status: "found", originId: rid(1) });
+    expect.soft(modelFor([other]).selected.status).not.toBe("found");
+    const collision = modelFor([own, other]);
+    expect.soft(collision.selected).toEqual({ status: "ambiguous", candidates: 2 });
+    expect.soft(collision.row).toBeNull();
+    expect.soft(collision.facts.has(rid(1))).toBe(false);
+  });
+
   it("finds the origin the record names, with the origin join's own matchers", () => {
     const model = ready(pairScene().input);
     expect(model.selected).toEqual({ status: "found", originId: rid(1) });
@@ -414,9 +455,81 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
     const t = T0 + 5_000;
     const row = logRow(7, t);
 
+    it("keeps a timed archive origin bound to the same object in both directions", () => {
+      const item = logItemFor(7, t);
+      const inputs = [row];
+      const paired = { ...counts([]), inputRecords: inputs };
+      const modelFor = (record: EvtxRecord) => ready({
+        record, window: windowAround(record, [item]), counts: paired, unreadSources: false,
+      });
+      const click = (record: EvtxRecord) => resolveMarkerClick(item.origin, [record], undefined, false, inputs);
+      expect(modelFor(row).selected.status).toBe("found");
+      expect(click(row)).toEqual({ kind: "select", recordId: row.id });
+      const replacement = { ...row, id: 905 };
+      const model = modelFor(replacement);
+      expect.soft(model.selected.status).not.toBe("found");
+      expect.soft(model.plot.members).toHaveLength(0);
+      expect.soft(click(replacement)).toEqual({ kind: "nothing", selectability: "notLoaded" });
+    });
+
+    it("bounds session input reads for repeated centered archive entries", () => {
+      const item = logItemFor(7, t);
+      if (item.origin.kind !== "log") throw new Error("expected a log origin");
+      const other: TimelineItem = {
+        ...item, severity: "error", message: "wrong component",
+        origin: { ...item.origin, component: "Other" },
+      };
+      expect(timelineOriginId(other.origin)).toBe(timelineOriginId(item.origin));
+      const rows = [...Array.from({ length: 63 }, (_, i) => logRow(100 + i, t)), row];
+      let reads = 0;
+      const inputRecords = new Proxy(rows, {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const items = [other, ...Array.from({ length: 32 }, () => logItemFor(7, t))];
+      const model = ready({ record: row, window: windowAround(row, items), counts: { ...counts([]), inputRecords }, unreadSources: false });
+      expect(model.selected.status).toBe("found");
+      expect(model.plot.members.map((marker) => marker.message)).toEqual([item.message]);
+      expect(reads).toBeGreaterThan(0);
+      expect(reads).toBeLessThanOrEqual(4 * rows.length);
+    });
+
+    it("withholds one origin shared by two archive input rows even after pruning", () => {
+      const item = logItemFor(7, t);
+      const cited = { ...row, message: item.message };
+      const twin = { ...cited, id: 905 };
+      const inputRecords = [cited, twin];
+      const window = windowAround(cited, [item]);
+      for (const record of inputRecords) {
+        expect(resolveMarkerClick(item.origin, [record], undefined, false, inputRecords)).toEqual({
+          kind: "nothing", selectability: "ambiguous",
+        });
+        const model = ready({ record, window, counts: { ...counts([]), inputRecords }, unreadSources: false });
+        expect.soft(model.selected.status).toBe("unresolvedInput");
+        expect.soft(model.plot.members).toHaveLength(0);
+        expect.soft(model.plot.nearby).toHaveLength(0);
+      }
+    });
+
+    it("does not identify an archive input replacement before matching counts arrive", () => {
+      const item = logItemFor(7, t);
+      const original = { ...row, message: item.message };
+      const replacement = { ...original, id: 905 };
+      const window = windowAround(original, [item]);
+      const stale = { ...counts([], { builtFor: "session:2" }), inputRecords: [replacement] };
+      for (const snapshot of [null, stale]) {
+        const model = ready({ record: replacement, window, counts: snapshot, unreadSources: false });
+        expect.soft(model.selected.status).toBe("unresolvedInput");
+        expect.soft(model.plot.members).toHaveLength(0);
+        expect.soft(model.plot.nearby).toHaveLength(0);
+      }
+    });
+
     it("is found by the strict log matcher, and is the selected entry rather than context", () => {
       const items = [logItemFor(7, t), eventItem(2, t + 3_000)];
-      const model = ready({ record: row, window: windowAround(row, items), counts: counts([]), unreadSources: false });
+      const model = ready({ record: row, window: windowAround(row, items), counts: { ...counts([]), inputRecords: [row] }, unreadSources: false });
       expect(model.selected.status).toBe("found");
       expect(model.plot.members.map((m) => m.kind)).toEqual(["log"]);
       expect(model.plot.nearby.map((m) => m.id)).toEqual([rid(2)]);
@@ -426,7 +539,7 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
 
     it("is not unmatchable for lacking an event identity, even numbered 0", () => {
       const zero = logRow(0, t, { eventRecordId: 0, eventRecordIdText: null });
-      const model = ready({ record: zero, window: windowAround(zero, [logItemFor(0, t)]), counts: counts([]), unreadSources: false });
+      const model = ready({ record: zero, window: windowAround(zero, [logItemFor(0, t)]), counts: { ...counts([]), inputRecords: [zero] }, unreadSources: false });
       expect(model.selected.status).toBe("found");
     });
 
@@ -444,7 +557,7 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
 
     it("is found by its own line among the other lines of the same file, which are context", () => {
       const items = [logItemFor(6, t - 1_000), logItemFor(7, t), logItemFor(8, t + 1_000)];
-      const model = ready({ record: row, window: windowAround(row, items), counts: counts([]), unreadSources: false });
+      const model = ready({ record: row, window: windowAround(row, items), counts: { ...counts([]), inputRecords: [row] }, unreadSources: false });
       expect(model.selected.status).toBe("found");
       expect(model.plot.members).toHaveLength(1);
       expect(model.plot.nearby).toHaveLength(2);
@@ -611,7 +724,7 @@ describe("a record whose identity text the engine compacted is found, never 'not
         recordId: 7,
       },
     };
-    const model = ready({ record: row, window: windowAround(row, [item, eventItem(2, t + 3_000)]), counts: counts([]), unreadSources: false });
+    const model = ready({ record: row, window: windowAround(row, [item, eventItem(2, t + 3_000)]), counts: { ...counts([]), inputRecords: [row] }, unreadSources: false });
     expect(model.selected.status).toBe("found");
     expect(model.notices).not.toContain(NOT_IN_TIMELINE_NOTE);
     expect(model.plot.members.map((m) => m.kind)).toEqual(["log"]);
@@ -653,7 +766,7 @@ describe("a record whose identity text the engine compacted is found, never 'not
           ...originFields,
         },
       };
-      return ready({ record: row, window: windowAround(row, [item, eventItem(2, t + 3_000)]), counts: counts([]), unreadSources: false });
+      return ready({ record: row, window: windowAround(row, [item, eventItem(2, t + 3_000)]), counts: { ...counts([]), inputRecords: [row] }, unreadSources: false });
     }
 
     it("finds a row whose machine and component the engine trimmed before it built the origin", () => {
@@ -1135,7 +1248,7 @@ describe("context: the other entries of the window, by time and no more", () => 
       message: "log line 4",
       origin: { kind: "log", file: "C:\\Logs\\AppEnforce.log", component: null, line: 4, source: "writer.cpp", machine: null, bundle: null, recordId: 4 },
     };
-    const model = build([log]);
+    const model = build([log], { counts: { ...counts(exactPair()), inputRecords: [record] } });
     expect(model.plot.lanes.map((lane) => lane.label)).toEqual(["System", "AppEnforce.log"]);
     const marker = model.plot.nearby[0]!;
     expect(model.facts.get(marker.id)?.selectability).toBe("logLine");
@@ -1698,7 +1811,7 @@ describe("what a click on a marker does (#842, A1 ruling 6)", () => {
       const model = ready({
         record,
         window: windowAround(record, [{ timestampMs: T0 + 2_000, severity: "info", message: "x", origin: logOrigin(5, compacted) }]),
-        counts: null,
+        counts: { ...counts([]), inputRecords: [record] },
         unreadSources: false,
       });
       expect(model.selected.status).toBe("found");
@@ -1708,7 +1821,7 @@ describe("what a click on a marker does (#842, A1 ruling 6)", () => {
       const record = recordFor(1);
       const t = record.timestampEpoch;
       const line: TimelineItem = { timestampMs: t + 2_000, severity: "warning", message: "log line 4", origin: logOrigin(4) };
-      const model = ready({ record, window: windowAround(record, [eventItem(1, t), line]), counts: null, unreadSources: false });
+      const model = ready({ record, window: windowAround(record, [eventItem(1, t), line]), counts: { ...counts([]), inputRecords: [record, archiveRow(4)] }, unreadSources: false });
       const marker = [...model.plot.members, ...model.plot.nearby].find((m) => m.kind === "log")!;
       expect(model.facts.get(marker.id)?.selectability).toBe("logLine");
       const before = dockMarkerName(model, marker, "utc");

@@ -38,6 +38,7 @@ import {
   LINKS_LOADING_TEXT,
   NOT_IN_TIMELINE_NOTE,
   NOT_READ_NOTE,
+  UNRESOLVED_INPUT_NOTE,
   NO_SESSION_TEXT,
   READING_WINDOW_TEXT,
   STRENGTH_LABELS,
@@ -340,7 +341,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   // A row is "the nearest" only if nothing set aside is nearer: the entries that may be an ambiguous
   // event are left out of the rows, and one of them may be closer to the event than the farthest row.
   const nearerSetAside =
-    selected.status === "ambiguous" && read.naming.size > 1 &&
+    (selected.status === "unresolvedInput" || (selected.status === "ambiguous" && read.naming.size > 1)) &&
     [...read.naming].some((id) => {
       const setAside = read.byId.get(id);
       return setAside !== undefined && Math.abs(setAside.timestampMs - center) < farthest;
@@ -381,6 +382,7 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
   if (updating) push(UPDATING_CORRELATION_TEXT);
   if (selected.status === "notInTimeline") push(NOT_IN_TIMELINE_NOTE);
   if (selected.status === "notRead") push(NOT_READ_NOTE);
+  if (selected.status === "unresolvedInput") push(UNRESOLVED_INPUT_NOTE);
   if (selected.status === "ambiguous") push(ambiguousEventNote(selected.candidates, "list"));
   if (selected.status === "unmatchable") push(unmatchableNote(read.windowItems, window.halfWidthMs, "list"));
 
@@ -449,8 +451,12 @@ function buildReady(read: WindowRead, unreadSources: boolean): DetailContextRead
 }
 
 /** Whether this window contains enough displayable entries to stop widening. */
-export function detailContextHasEnough(record: DetailContextInput["record"], window: DetailContextInput["window"]): boolean {
-  const facts = readWindowFacts({ record, window, counts: null, unreadSources: false });
+export function detailContextHasEnough(
+  record: DetailContextInput["record"],
+  window: DetailContextInput["window"],
+  counts: DetailContextInput["counts"],
+): boolean {
+  const facts = readWindowFacts({ record, window, counts, unreadSources: false });
   return facts.kind === "read" && facts.usable.length >= DETAIL_CONTEXT_ROW_CAP;
 }
 
