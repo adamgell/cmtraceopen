@@ -21,7 +21,7 @@
  */
 import { formatCoverageGap } from "./evtx-coverage";
 import type { ChannelReadRecord } from "./evtx-store";
-import { buildGroupedRows, type EvtxGroupField } from "./evtx-filter";
+import { buildGroupedRows, compareEventIds, type EvtxGroupField } from "./evtx-filter";
 import { compareEventTimes, subMillisecondTicks, type EvtxTimeZoneMode } from "./evtx-time";
 import {
   EVTX_TIME_WINDOW_MS,
@@ -540,9 +540,9 @@ function summarize(
   };
 }
 
-function compareValues(field: EvtxGroupField, a: string, b: string): number {
-  if (field === "eventId") return Number(a) - Number(b);
-  return a.localeCompare(b);
+function compareValues(field: EvtxGroupField, a: EvtxGroupSummary, b: EvtxGroupSummary): number {
+  if (field === "eventId") return compareEventIds(a.recent[0], b.recent[0]);
+  return a.value.localeCompare(b.value);
 }
 
 /**
@@ -593,7 +593,7 @@ export function buildGroupSummaries(source: GroupSummariesInput): GroupSummaries
       LEVEL_RANK[a.level] - LEVEL_RANK[b.level] ||
       b.count - a.count ||
       compareNewest(a.recent[0], b.recent[0]) ||
-      compareValues(input.field, a.value, b.value),
+      compareValues(input.field, a, b),
   );
   return { field: input.field, span, summaries };
 }

@@ -183,6 +183,19 @@ describe("buildGroupSummaries: grouping, counts and sort (spec 8.8)", () => {
     ]);
   });
 
+  it("sorts tied numeric Event IDs before missing IDs in either input order", () => {
+    const records = [
+      rec({ eventId: 0, eventIdMissing: true }),
+      rec({ eventId: 20 }),
+      rec({ eventId: 0 }),
+      rec({ eventId: 3 }),
+    ];
+    for (const rows of [records, [...records].reverse()]) {
+      const order = buildGroupSummaries(input({ records: rows })).summaries.map((s) => s.value);
+      expect(order).toEqual(["0", "3", "20", "(no event ID)"]);
+    }
+  });
+
   it("ranks a group at its most severe level", () => {
     const records = [
       rec({ eventId: 1000, level: "Information" }),
