@@ -290,33 +290,131 @@ describe("the lanes and markers", () => {
     expect(CORRELATION_LANE_LABEL_PX).toBe(184);
   });
 
-  it.each([
-    [70, [0]],
-    [180, [0, 4]],
-    [300, [0, 2, 4]],
-    [640, [0, 1, 2, 3, 4]],
-  ] as const)("fits large clocks on a %i px lane axis without moving ticks", (width, indices) => {
-    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
-    try {
-      const plot = exactPlot();
-      draw(plot, { sizes: correlationSizes(20) });
-      const clocks = Array.from(document.querySelectorAll("[data-axis] > span"), (node) => node.textContent);
-      expect(clocks).toEqual(indices.map((index) => formatClock(plot.ticks[index]!, "utc", true)));
-    } finally {
-      measured.mockRestore();
-    }
-  });
+  describe("the axis labels (R9)", () => {
+    const axis = () =>
+      Array.from((document.querySelector("[data-axis]") as HTMLElement).children).map((n) => n.textContent);
+    // The year rule compares with the current year, so the clock is pinned to the fixture's year.
+    const pinNow = (iso: string) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(iso));
+    };
+    afterEach(() => vi.useRealTimers());
 
-  it("draws five axis ticks in the chosen time zone", () => {
-    const plot = exactPlot();
-    draw(plot);
-    const ticks = Array.from((document.querySelector("[data-axis]") as HTMLElement).children).map((n) => n.textContent);
-    expect(ticks).toEqual(plot.ticks.map((tick) => formatClock(tick, "utc", true)));
-    expect(ticks).toHaveLength(5);
+    it.each([
+      [70, [0]],
+      [180, [0, 4]],
+      [300, [0, 2, 4]],
+      [640, [0, 1, 2, 3, 4]],
+    ] as const)("fits large clocks on a %i px lane axis without moving ticks", (width, indices) => {
+      pinNow("2026-10-16T12:00:00Z");
+      const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+      try {
+        const plot = exactPlot();
+        draw(plot, { sizes: correlationSizes(20) });
+        expect(axis()).toEqual(indices.map((index) => formatClock(plot.ticks[index]!, "utc", true)));
+      } finally {
+        measured.mockRestore();
+      }
+    });
+
+    it("keeps both dates, years and seconds on a narrow historical lane", () => {
+      pinNow("2026-10-16T12:00:00Z");
+      const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(420);
+      try {
+        const startMs = Date.UTC(2025, 9, 6, 23, 59, 50);
+        draw(exactPlot({ window: { startMs, endMs: startMs + 20_000 } }), { sizes: correlationSizes(20) });
+        expect(axis()).toEqual(["Oct 6 2025 23:59:50", "Oct 7 2025 00:00:10"]);
+      } finally {
+        measured.mockRestore();
+      }
+    });
+
+    it("draws five axis ticks in the chosen time zone", () => {
+      pinNow("2026-10-16T12:00:00Z");
+      const plot = exactPlot();
+      draw(plot);
+      expect(axis()).toEqual(plot.ticks.map((tick) => formatClock(tick, "utc", true)));
+      expect(axis()).toHaveLength(5);
+    });
+
+    it("keeps the seconds when the ticks are a minute or more apart, where the shared default would drop them", () => {
+      // The lane plot asks for seconds explicitly: its window can be as narrow as 10 s, and a wide
+      // one is read to the second as well. At 60 s between ticks the shared default is minutes only.
+      pinNow("2026-10-16T12:00:00Z");
+      const start = Date.UTC(2026, 9, 6, 10, 20, 5);
+      draw(exactPlot({ window: { startMs: start, endMs: start + 4 * 60_000 } }));
+      expect(axis()).toEqual(["10:20:05", "10:21:05", "10:22:05", "10:23:05", "10:24:05"]);
+    });
+
+    it("names the day on every tick once the window crosses midnight, so a clock never names two days", () => {
+      pinNow("2026-10-16T12:00:00Z");
+      const start = Date.UTC(2026, 9, 6, 23, 59, 50);
+      draw(exactPlot({ window: { startMs: start, endMs: start + 20_000 } }));
+      expect(axis()).toEqual([
+        "Oct 6 23:59:50",
+        "Oct 6 23:59:55",
+        "Oct 7 00:00:00",
+        "Oct 7 00:00:05",
+        "Oct 7 00:00:10",
+      ]);
+    });
+
+    it("keeps the labels apart on a window of several days", () => {
+      pinNow("2026-10-16T12:00:00Z");
+      const start = Date.UTC(2026, 9, 6, 10, 0, 0);
+      draw(exactPlot({ window: { startMs: start, endMs: start + 48 * 3_600_000 } }));
+      expect(new Set(axis()).size).toBe(5);
+    });
+
+    it("names the year too when the window is not in the current year, as the histogram does", () => {
+      pinNow("2027-02-01T12:00:00Z");
+      const plot = exactPlot();
+      draw(plot);
+      expect(axis()[0]).toMatch(/^Oct 6 2026 10:19:\d\d$/);
+    });
   });
 });
 
 describe("connectors (acceptance 3 and 4)", () => {
+  it.each([
+    ["before", "System"],
+    ["after", "System"],
+    ["before", "Application"],
+    ["after", "Application"],
+  ] as const)("routes the outer candidate around the middle marker pinned %s the window (first two in %s)", (side, channel) => {
+    const items = [eventItem(1, T0, "info", channel), eventItem(2, T0 + 2_000, "info", channel), eventItem(3, T0 + 4_000)];
+    const chain = chainOf(fixtureEdges("secondaryGroup3"), items);
+    const startMs = side === "before" ? T0 + 5_000 : T0 - 2_000;
+    const window = { startMs, endMs: startMs + 1_000 };
+    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(400);
+    try {
+      draw(buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW, window }));
+    } finally {
+      measured.mockRestore();
+    }
+
+    expect(document.querySelectorAll("[data-lane]")).toHaveLength(channel === "System" ? 1 : 2);
+    const y = (n: number) => {
+      const button = requireFixture(document.querySelector<HTMLElement>(
+        `button[data-marker="${rid(n)}"][data-pinned="${side}"]`,
+      ));
+      const lane = requireFixture(button.closest<HTMLElement>("[data-lane]"));
+      return parseFloat(lane.style.top) + parseFloat(button.style.top) + 12;
+    };
+    const lines = Array.from(document.querySelectorAll("line[data-connector]"));
+    expect(lines.map((line) => [Number(line.getAttribute("y1")), Number(line.getAttribute("y2"))])).toEqual([
+      [y(1), y(2)], [y(2), y(3)],
+    ]);
+    expect(document.querySelectorAll("[data-connector]")).toHaveLength(3);
+    const path = requireFixture(document.querySelector('path[data-connector][data-strength="candidate"]'));
+    expect(path.getAttribute("stroke-dasharray")).toBe("5 4");
+    expect(path.getAttribute("fill")).toBe("none");
+    const x = side === "before" ? 0 : 400;
+    // A quadratic reaches half the control point's offset at the middle marker.
+    const controlX = side === "before" ? -32 : 432;
+    expect(path.getAttribute("d")).toBe(`M ${x} ${y(1)} Q ${controlX} ${y(2)} ${x} ${y(3)}`);
+  });
+
   it("draws an exact connector 2.5 px solid with a non-scaling stroke in the exact color", () => {
     const visuals = buildEvtxVisualTokens(requireFixture(getAllThemes()[0]));
     draw(exactPlot());

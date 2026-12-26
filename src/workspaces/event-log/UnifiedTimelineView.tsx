@@ -9,6 +9,7 @@ import { formatEventTime } from "./evtx-time";
 import { knownTotal } from "./evtx-correlation-load";
 import { useEvtxStore } from "./evtx-store";
 import { useUnifiedTimelinePaging, type UnifiedTimelineSource } from "./useUnifiedTimelinePaging";
+import { EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT } from "./evtx-timeline-paging";
 import {
   isEventOrigin,
   originContext,
@@ -19,8 +20,21 @@ import {
   type UnifiedTimeline,
 } from "./unified-timeline";
 import { timelineStripLayout } from "./evtx-timeline-strip";
+import { messagePreviewProps, unplacedMessageNotice } from "./evtx-unplaced";
 
-const UNPLACED_PREVIEW_LIMIT = 100;
+/**
+ * Evidence rows listed under one correlation edge. A display cap of this view: an edge's evidence is
+ * not an engine preview, so it is not `EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT`, though the numbers
+ * are equal today.
+ */
+const EDGE_EVIDENCE_ROWS_SHOWN = 100;
+const unplacedMessageStyle = {
+  width: "100%",
+  minWidth: 0,
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+  color: tokens.colorNeutralForeground1,
+} as const;
 
 /**
  * The total a page reports for a preview IT carries, or null when it cannot be trusted: missing,
@@ -131,14 +145,15 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
         : `${unplacedCount.toLocaleString()} timeline ${unplacedCount === 1 ? "item" : "items"} could not be placed: no timestamp`;
   const unplacedPreview = previewTimeline.unplaced.slice(
     0,
-    UNPLACED_PREVIEW_LIMIT,
+    EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,
   );
+  const messageNotice = unplacedMessageNotice(unplacedPreview);
   const unplacedOmittedCount =
     unplacedCount === null ? 0 : unplacedCount - unplacedPreview.length;
-  const correlationPreview = correlationEdges.slice(0, UNPLACED_PREVIEW_LIMIT);
+  const correlationPreview = correlationEdges.slice(0, EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT);
   const correlationOmittedCount =
     totalCorrelationEdges === null ? 0 : totalCorrelationEdges - correlationPreview.length;
-  const coverageGapPreview = coverageGaps.slice(0, UNPLACED_PREVIEW_LIMIT);
+  const coverageGapPreview = coverageGaps.slice(0, EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT);
   const coverageGapOmittedCount =
     coverageGapCount === null ? 0 : coverageGapCount - coverageGapPreview.length;
 
@@ -308,16 +323,16 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                 {edge.candidateIds.length > 0 && (
                   <span>candidate IDs: {edge.candidateIds.join(", ")}</span>
                 )}
-                {edge.evidence.slice(0, UNPLACED_PREVIEW_LIMIT).map((evidence) => (
+                {edge.evidence.slice(0, EDGE_EVIDENCE_ROWS_SHOWN).map((evidence) => (
                   <span key={`${edge.id}-${evidence.originId}-${evidence.field}`}>
                     {evidence.field}: {evidence.value} ({evidence.originId})
                   </span>
                 ))}
-                {edge.evidence.length > UNPLACED_PREVIEW_LIMIT && (
+                {edge.evidence.length > EDGE_EVIDENCE_ROWS_SHOWN && (
                   <span>
-                    Showing the first {UNPLACED_PREVIEW_LIMIT.toLocaleString()} of{" "}
+                    Showing the first {EDGE_EVIDENCE_ROWS_SHOWN.toLocaleString()} of{" "}
                     {edge.evidence.length.toLocaleString()} evidence items;{" "}
-                    {(edge.evidence.length - UNPLACED_PREVIEW_LIMIT).toLocaleString()} omitted.
+                    {(edge.evidence.length - EDGE_EVIDENCE_ROWS_SHOWN).toLocaleString()} omitted.
                   </span>
                 )}
                 {edge.coverage.gap && (
@@ -405,6 +420,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                     title={originDetail(entry.origin)}
                     style={{
                       display: "flex",
+                      flexWrap: "wrap",
                       alignItems: "center",
                       gap: "10px",
                       padding: "6px 8px",
@@ -448,9 +464,11 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                       {originContext(entry.origin)}
                     </span>
                     <span style={{ color: tokens.colorNeutralForeground3 }}>No timestamp</span>
+                    {entry.message && <div {...messagePreviewProps(entry)} style={unplacedMessageStyle}>{entry.message}</div>}
                   </div>
                 ))}
               </div>
+              {messageNotice && <div style={{ fontSize: `${smallFontSize}px` }}>{messageNotice}</div>}
               {unplacedCount === null && unplacedPreview.length > 0 && (
                 <div style={{ marginTop: "12px", fontSize: `${smallFontSize}px` }}>
                   Showing the first {unplacedPreview.length.toLocaleString()} unplaced entries; the number
@@ -603,7 +621,7 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                       whiteSpace: "nowrap",
                       color: tokens.colorNeutralForeground1,
                     }}
-                    title={item.message}
+                    {...messagePreviewProps(item, item.message)}
                   >
                     {item.message}
                   </span>
@@ -627,8 +645,10 @@ export function UnifiedTimelineView({ pending = false, ...source }: UnifiedTimel
                 >
                   {isEventOrigin(unplaced.origin) ? "Unplaced event" : "Unplaced log"}: no timestamp ·{" "}
                   {originContext(unplaced.origin)}
+                  {unplaced.message && <div {...messagePreviewProps(unplaced)} style={unplacedMessageStyle}>{unplaced.message}</div>}
                 </div>
               ))}
+              {messageNotice && <div style={{ fontSize: `${smallFontSize}px` }}>{messageNotice}</div>}
               {unplacedCount === null && (
                 <div style={{ padding: "4px 0" }}>
                   Showing the first {unplacedPreview.length.toLocaleString()} unplaced entries; the
