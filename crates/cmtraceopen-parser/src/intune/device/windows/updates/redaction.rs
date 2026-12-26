@@ -56,6 +56,7 @@ pub fn redacted_export_projection(
     mask_untrusted_utc(&mut projected.generated_at_utc);
 
     projected.device = redact_device(&snapshot.device);
+    projected.linkage.basis = redact_text(&snapshot.linkage.basis);
 
     for observation in &mut projected.policy_chain.observations {
         redact_context(&mut observation.context);
@@ -545,6 +546,29 @@ fn redact_context(context: &mut IntuneObservationContext) {
         }
     }
     context.provenance.file_path = None;
+    // Nested provenance is supplied independently of the classified event.
+    // Preserve Windows coordinates, never arbitrary provider or channel text.
+    if let Some(event) = context.provenance.event.as_mut() {
+        use super::sources::{MDM_DIAGNOSTICS_PROVIDER, WINDOWS_UPDATE_CLIENT_PROVIDER};
+
+        if ![MDM_DIAGNOSTICS_PROVIDER, WINDOWS_UPDATE_CLIENT_PROVIDER]
+            .iter()
+            .any(|name| event.provider.eq_ignore_ascii_case(name))
+        {
+            event.provider = REDACTED.to_owned();
+        }
+        if ![
+            "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+            "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Operational",
+            "Microsoft-Windows-WindowsUpdateClient/Operational",
+            "System",
+        ]
+        .iter()
+        .any(|name| event.channel.eq_ignore_ascii_case(name))
+        {
+            event.channel = REDACTED.to_owned();
+        }
+    }
     if super::sources::machine_registry(context)
         .is_none_or(|registry| !update_policy_key(&registry.key))
     {

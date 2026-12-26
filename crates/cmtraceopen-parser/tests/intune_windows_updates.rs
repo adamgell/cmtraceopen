@@ -701,6 +701,67 @@ fn the_serialized_snapshot_keeps_its_documented_camel_case_shape() {
 // ── Redacted export ─────────────────────────────────────────────────────────
 
 #[test]
+fn public_update_export_scrubs_linkage_prose_but_preserves_known_coordinates() {
+    use cmtraceopen_parser::intune::device::windows::updates::WINDOWS_UPDATE_CLIENT_PROVIDER;
+
+    let scenario = "scan-failure";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let snapshot = analyze_fixture(&build_bundle(scenario, &manifest));
+    let mut data = serde_json::to_value(&snapshot).unwrap();
+    let owner = "fixture.owner@example.invalid";
+    data["linkage"]["basis"] = serde_json::json!(format!("Scanned by {owner}"));
+    let imported = serde_json::from_value(data).unwrap();
+    let exported = redacted_export_projection(&imported).unwrap();
+    let context = &exported.update_chain.unkeyed_observations[0].context;
+    let event = context.provenance.event.as_ref().unwrap();
+    assert_eq!(event.provider, WINDOWS_UPDATE_CLIENT_PROVIDER);
+    assert_eq!(
+        event.channel,
+        "Microsoft-Windows-WindowsUpdateClient/Operational"
+    );
+    assert!(!exported.linkage.basis.contains(owner));
+    assert_eq!(exported.linkage.state, snapshot.linkage.state);
+}
+
+#[test]
+fn public_update_export_protects_nested_event_provenance() {
+    let scenario = "scan-failure";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let scan = bundle.events.iter_mut().find(|e| e.event_id == 25).unwrap();
+    let event = scan.context.provenance.event.as_mut().unwrap();
+    let provider = "fixture.owner@example.invalid";
+    let channel = "LAB-PC-365";
+    event.provider = provider.into();
+    event.channel = channel.into();
+
+    let snapshot = analyze_fixture(&bundle);
+    let raw = &snapshot.update_chain.unkeyed_observations[0]
+        .context
+        .provenance;
+    let event = raw.event.as_ref().unwrap();
+    assert_eq!(event.provider, provider);
+    assert_eq!(event.channel, channel);
+
+    let exported = redacted_export_projection(&snapshot).unwrap();
+    assert_eq!(exported.update_chain.state, UpdateChainState::ScanFailed);
+    let projected = &exported.update_chain.unkeyed_observations[0]
+        .context
+        .provenance;
+    let event = projected.event.as_ref().unwrap();
+    assert_eq!((event.event_id, event.record_id), (25, Some(201)));
+    let json = serde_json::to_string(&exported).unwrap();
+    assert!(
+        !json.contains(provider),
+        "private event provider survived export"
+    );
+    assert!(
+        !json.contains(channel),
+        "private event channel survived export"
+    );
+}
+
+#[test]
 fn public_update_export_masks_vendor_formats_without_promoting_corroboration() {
     use cmtraceopen_parser::intune::device::windows::updates::read_supplemental;
 
@@ -2616,6 +2677,119 @@ fn unsupported_typed_schema_cannot_establish_installation() {
         assert!(!derive_findings(&stale)
             .iter()
             .any(|f| f.finding_id.starts_with(UPDATE_FINDING_PREFIX)));
+    }
+}
+
+#[test]
+fn duplicate_update_guids_must_agree_before_attributing_installation() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    for (second, agrees) in [
+        ("AAAAAAAA-0000-0000-0000-000000000001", true),
+        ("{cccccccc-0000-0000-0000-000000000003}", false),
+        ("not-a-guid", false),
+        ("", false),
+    ] {
+        let mut bundle = single_install_event();
+        let event = &mut bundle.events[0];
+        event.message = None;
+        event
+            .named_data
+            .retain(|field| field.name == NAMED_UPDATE_GUID);
+        assert_eq!(event.named_data.len(), 1);
+        event.named_data.push(IntuneNamedValue {
+            name: "UPDATEGUID".into(),
+            value: second.into(),
+        });
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            if agrees {
+                assert_eq!(chain.state, UpdateChainState::Installed);
+                assert_eq!(chain.transactions.len(), 1);
+                assert_eq!(
+                    chain.transactions[0].key.update_id.as_deref(),
+                    Some("{aaaaaaaa-0000-0000-0000-000000000001}")
+                );
+            } else {
+                assert!(chain.transactions.is_empty(), "{:?}", chain.transactions);
+                assert_eq!(chain.unkeyed_observations.len(), 1);
+                assert_ne!(chain.state, UpdateChainState::Installed);
+                assert!(!snapshot
+                    .findings
+                    .iter()
+                    .any(|f| f.finding_id.contains("/installed/")));
+            }
+            bundle.events[0].named_data.reverse();
+        }
+    }
+}
+
+#[test]
+fn one_article_list_cannot_establish_two_different_installations() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_KB_ARTICLE_IDS;
+
+    let mut bundle = single_install_event();
+    bundle.events[0].named_data.push(IntuneNamedValue {
+        name: NAMED_KB_ARTICLE_IDS.into(),
+        value: "KB5000001; KB5000002".into(),
+    });
+    let chain = analyze_fixture(&bundle).update_chain;
+    assert!(chain.transactions.is_empty());
+    assert_eq!(chain.unkeyed_observations.len(), 1);
+    assert_ne!(chain.state, UpdateChainState::Installed);
+}
+
+#[test]
+fn duplicate_update_keys_cannot_be_rescued_by_the_title_or_message() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    for (name, other, agrees) in [
+        (
+            NAMED_UPDATE_GUID,
+            "{cccccccc-0000-0000-0000-000000000003}",
+            false,
+        ),
+        (NAMED_UPDATE_REVISION, "001", true),
+        (NAMED_UPDATE_REVISION, "2", false),
+        (NAMED_UPDATE_REVISION, "?", false),
+        (NAMED_KB_ARTICLE_IDS, "kb5000001", true),
+        (NAMED_KB_ARTICLE_IDS, "KB5000002", false),
+        (NAMED_KB_ARTICLE_IDS, "KB5000001, KB5000002", false),
+        (NAMED_KB_ARTICLE_IDS, "KB5000001; kb5000001", true),
+        (NAMED_KB_ARTICLE_IDS, "", false),
+    ] {
+        let mut bundle = single_install_event();
+        let fields = &mut bundle.events[0].named_data;
+        if name == NAMED_KB_ARTICLE_IDS {
+            fields.push(IntuneNamedValue {
+                name: name.into(),
+                value: "KB5000001".into(),
+            });
+        }
+        assert_eq!(fields.iter().filter(|field| field.name == name).count(), 1);
+        fields.push(IntuneNamedValue {
+            name: name.to_ascii_uppercase(),
+            value: other.into(),
+        });
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            if agrees {
+                assert_eq!(chain.state, UpdateChainState::Installed);
+                assert_eq!(chain.transactions.len(), 1);
+                let key = &chain.transactions[0].key;
+                assert_eq!(key.revision.as_deref(), Some("1"));
+                assert_eq!(key.kb_article.as_deref(), Some("KB5000001"));
+            } else {
+                assert!(chain.transactions.is_empty(), "{name} = {other}");
+                assert_eq!(chain.unkeyed_observations.len(), 1);
+                assert_ne!(chain.state, UpdateChainState::Installed);
+            }
+            bundle.events[0].named_data.reverse();
+        }
     }
 }
 

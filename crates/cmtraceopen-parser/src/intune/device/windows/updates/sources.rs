@@ -420,20 +420,52 @@ fn normalize_revision(value: &str) -> Option<String> {
 /// Read the update GUID only from `updateGuid`. A message can name an
 /// unrelated activity or service GUID, but can still supply a KB article.
 pub fn update_key_from(named_data: &[IntuneNamedValue], text: Option<&str>) -> UpdateKey {
+    // An absent or single malformed field can leave a weaker key. Conflicting
+    // copies cannot establish which update this observation belongs to.
+    let agreed = |name: &str, normalize: fn(&str) -> Option<String>| {
+        let mut values = named_data
+            .iter()
+            .filter(|field| field.name.eq_ignore_ascii_case(name))
+            .map(|field| normalize(&field.value));
+        let first = values.next().flatten();
+        if values.any(|other| first.is_none() || other != first) {
+            return Err(());
+        }
+        Ok(first)
+    };
+    let (Ok(update_id), Ok(kb_article), Ok(revision)) = (
+        agreed(NAMED_UPDATE_GUID, normalize_guid),
+        agreed(NAMED_KB_ARTICLE_IDS, first_kb),
+        agreed(NAMED_UPDATE_REVISION, normalize_revision),
+    ) else {
+        return UpdateKey::default();
+    };
+    // The adapter can supply several articles in one field. The first KB
+    // alone cannot identify a single revision if the list names another.
+    if let Some(article) = &kb_article {
+        for field in named_data
+            .iter()
+            .filter(|field| field.name.eq_ignore_ascii_case(NAMED_KB_ARTICLE_IDS))
+        {
+            if kb_re()
+                .captures_iter(&field.value)
+                .skip(1)
+                .any(|caps| caps[1] != article[2..])
+            {
+                return UpdateKey::default();
+            }
+        }
+    }
     UpdateKey {
-        update_id: named(named_data, NAMED_UPDATE_GUID).and_then(|value| normalize_guid(&value)),
-        kb_article: named(named_data, NAMED_KB_ARTICLE_IDS)
-            .as_deref()
-            .and_then(first_kb)
+        update_id,
+        kb_article: kb_article
             .or_else(|| {
                 named(named_data, NAMED_UPDATE_TITLE)
                     .as_deref()
                     .and_then(first_kb)
             })
             .or_else(|| text.and_then(first_kb)),
-        revision: named(named_data, NAMED_UPDATE_REVISION)
-            .as_deref()
-            .and_then(normalize_revision),
+        revision,
     }
 }
 
