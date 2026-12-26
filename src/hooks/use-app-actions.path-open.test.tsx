@@ -1,12 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
-import { renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { open } from "@tauri-apps/plugin-dialog";
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useDsregcmdStore } from "../workspaces/dsregcmd/dsregcmd-store";
 import { useUiStore } from "../stores/ui-store";
 
 const analyzeDsregcmdPath = vi.hoisted(() => vi.fn());
 const recordRecentPath = vi.hoisted(() => vi.fn());
 const inspectPathKind = vi.hoisted(() => vi.fn());
 const expandEventLogSources = vi.hoisted(() => vi.fn());
+const exportDsregcmdShareableBundle = vi.hoisted(() => vi.fn());
+const revealInFileManager = vi.hoisted(() => vi.fn());
 
 vi.mock("../lib/dsregcmd-source", () => ({
   analyzeDsregcmdPath,
@@ -22,6 +26,8 @@ vi.mock("../lib/recent-entries", () => ({
 vi.mock("../lib/commands", () => ({
   inspectPathKind,
   expandEventLogSources,
+  exportDsregcmdShareableBundle,
+  revealInFileManager,
 }));
 
 const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
@@ -45,6 +51,96 @@ describe("openPathForActiveWorkspace dsregcmd", () => {
       activeView: "dsregcmd",
       currentPlatform: "windows",
       enabledWorkspaces: null,
+    });
+  });
+
+  describe("DSRegCmd bundle export", () => {
+    const bundlePath = "C:/Evidence/old";
+    const destination = "C:/Export";
+    const exportedPath = "C:/Export/shareable";
+
+    beforeEach(() => {
+      useDsregcmdStore.getState().clear();
+      useDsregcmdStore.setState((state) => ({
+        sourceContext: { ...state.sourceContext, bundlePath },
+      }));
+      exportDsregcmdShareableBundle.mockResolvedValue({ bundlePath: exportedPath });
+    });
+
+    afterEach(() => {
+      act(() => {
+        useDsregcmdStore.getState().clear();
+      });
+    });
+
+    it("skips the write when results change at the same path while the picker is open", async () => {
+      vi.mocked(open).mockResolvedValueOnce(destination);
+      const { result } = renderHook(() => useAppActions());
+
+      await act(async () => {
+        const pending = result.current.exportDsregcmdBundle();
+        expect(open).toHaveBeenCalledWith({ multiple: false, directory: true });
+        useDsregcmdStore.setState((state) => ({ resultRevision: state.resultRevision + 1 }));
+        await pending;
+      });
+
+      expect(exportDsregcmdShareableBundle).not.toHaveBeenCalled();
+      expect(revealInFileManager).not.toHaveBeenCalled();
+    });
+
+    it("skips the write when the bundle is cleared while the picker is open", async () => {
+      vi.mocked(open).mockResolvedValueOnce(destination);
+      const { result } = renderHook(() => useAppActions());
+
+      await act(async () => {
+        const pending = result.current.exportDsregcmdBundle();
+        expect(open).toHaveBeenCalledOnce();
+        useDsregcmdStore.getState().clear();
+        await pending;
+      });
+
+      expect(exportDsregcmdShareableBundle).not.toHaveBeenCalled();
+      expect(revealInFileManager).not.toHaveBeenCalled();
+    });
+
+    it("exports and reveals the bundle when the result stays current", async () => {
+      vi.mocked(open).mockResolvedValueOnce(destination);
+      const { result } = renderHook(() => useAppActions());
+
+      await act(async () => {
+        await result.current.exportDsregcmdBundle();
+      });
+
+      expect(exportDsregcmdShareableBundle).toHaveBeenCalledWith(bundlePath, destination);
+      expect(revealInFileManager).toHaveBeenCalledWith(exportedPath);
+    });
+
+    it("returns only the generated folder name when export succeeds but reveal fails", async () => {
+      vi.mocked(open).mockResolvedValueOnce(destination);
+      revealInFileManager.mockRejectedValueOnce(new Error(`Could not reveal ${exportedPath} from ${bundlePath}`));
+      const { result } = renderHook(() => useAppActions());
+
+      await act(async () => {
+        await expect(result.current.exportDsregcmdBundle()).resolves.toEqual({
+          unrevealedFolderName: "shareable",
+        });
+      });
+
+      expect(exportDsregcmdShareableBundle).toHaveBeenCalledWith(bundlePath, destination);
+      expect(revealInFileManager).toHaveBeenCalledWith(exportedPath);
+    });
+
+    it("skips the write when the folder picker is cancelled", async () => {
+      vi.mocked(open).mockResolvedValueOnce(null);
+      const { result } = renderHook(() => useAppActions());
+
+      await act(async () => {
+        await result.current.exportDsregcmdBundle();
+      });
+
+      expect(open).toHaveBeenCalledOnce();
+      expect(exportDsregcmdShareableBundle).not.toHaveBeenCalled();
+      expect(revealInFileManager).not.toHaveBeenCalled();
     });
   });
 

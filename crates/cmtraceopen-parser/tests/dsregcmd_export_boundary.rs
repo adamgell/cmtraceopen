@@ -494,12 +494,17 @@ fn status_text_that_does_not_parse_still_gets_the_shaped_rules() {
 /// A value too short to be told apart from prose is not scrubbed out of it.
 #[test]
 fn a_short_value_does_not_scrub_unrelated_narrative() {
-    let capture = " TenantId : ad\n TenantName : ad\n DeviceId : ad\n";
-    let projected = redacted_status_text(capture);
-
-    assert!(
-        projected.contains("ad"),
-        "a two-character value was scrubbed out of the capture: {projected:?}"
+    let capture = concat!(
+        " TenantId : ad\n TenantName : ad\n DeviceId : ad\n",
+        " Server Message : discovery failed for ad\n",
+    );
+    let tenant = redact_field_value("tenant", "ad");
+    let device = redact_field_value("sensitive", "ad");
+    assert_eq!(
+        redacted_status_text(capture),
+        format!(
+            " TenantId : {tenant}\n TenantName : {tenant}\n DeviceId : {device}\n Server Message : discovery failed for ad\n"
+        )
     );
 }
 
@@ -574,10 +579,15 @@ fn domain_history_keeps_first_token_and_strictest_boundary() {
 fn short_domain_fields_preserve_physical_lines_and_missing_values() {
     let display_name = redact_field_value("tenant", "domainname");
     let domain = redact_field_value("tenant", "zx");
-    let input = " TenantName : DomainName\r\n DomainName = ZX  \r\n";
+    let input = concat!(
+        " TenantName : DomainName\r\n DomainName = ZX  \r\n",
+        " Server Message : discovery failed for DomainName\r\n",
+    );
     assert_eq!(
         redacted_status_text(input),
-        format!(" TenantName : {display_name}\r\n {display_name} = {domain}  \r\n")
+        format!(
+            " TenantName : {display_name}\r\n DomainName = {domain}  \r\n Server Message : discovery failed for {display_name}\r\n"
+        )
     );
 
     let missing = " DomainName :\r\n Server Message : proof row\r\n DomainName : n/a\r\n";
@@ -2280,4 +2290,201 @@ fn domain_gap_blank_tenant_keeps_the_next_label_and_masks_a_same_line_value() {
             format!(" TenantId :{eol} DomainName : {domain}{eol} TenantId : {tenant}{eol}")
         );
     }
+}
+
+#[test]
+fn live_capture_reuses_typed_guid_tokens_in_status_and_event_artifacts() {
+    assert_live_capture_guid_tokens("", "");
+}
+
+#[test]
+fn live_capture_preserves_single_quoted_guid_tokens() {
+    assert_live_capture_guid_tokens("'", "");
+}
+
+#[test]
+fn live_capture_preserves_double_quoted_guid_tokens() {
+    assert_live_capture_guid_tokens("\"", "");
+}
+
+#[test]
+fn live_capture_reuses_the_device_token_in_a_labeled_event() {
+    assert_live_capture_guid_tokens("", "DeviceId=");
+}
+
+#[test]
+fn live_capture_guid_fields_keep_adjacent_secrets_private_and_error_codes_visible() {
+    let device = redact_field_value("device", DEVICE_ID);
+    let unknown = redact_field_value("sensitive", EMBEDDED_GUID);
+    for (message, expected, code) in [
+        (
+            format!("registration failed for \"DeviceId\":\"{DEVICE_ID}\"; DeviceId={EMBEDDED_GUID}\r\nAccount Name: fixture-private\r\nErrorCode=0x801c03f2"),
+            format!("\"DeviceId\":\"{device}\"; DeviceId={unknown}"),
+            "ErrorCode=0x801c03f2",
+        ),
+        (
+            format!("<Message>registration failed for DeviceId={DEVICE_ID}; DeviceId={EMBEDDED_GUID}; <Password>fixture-private</Password></Message><ErrorCode>0x801c03f2</ErrorCode>"),
+            format!("DeviceId={device}; DeviceId={unknown}"),
+            "<ErrorCode>0x801c03f2</ErrorCode>",
+        ),
+    ] {
+        let evidence = DsregcmdBundleEvidence {
+            event_log_analysis: Some(attached_events(message)),
+            ..Default::default()
+        };
+        let result = analyze_text_with_evidence(STATUS_CAPTURE, evidence, Timestamp::UNIX_EPOCH).unwrap();
+        let text = &result.event_log_analysis.as_ref().unwrap().entries[0].message;
+        assert!(!text.contains("fixture-private"));
+        assert!(!text.to_ascii_lowercase().contains(DEVICE_ID));
+        assert!(!text.to_ascii_lowercase().contains(EMBEDDED_GUID));
+        assert!(text.contains(code), "lost error code: {text}");
+        assert!(text.contains(&expected), "wrong field projection: {text}");
+    }
+}
+
+fn projected_event_message(message: String) -> String {
+    use cmtraceopen_parser::dsregcmd::{redacted_bundle_artifacts, DsregcmdBundleArtifact};
+
+    let events = attached_events(message);
+    let artifact = DsregcmdBundleArtifact {
+        relative_path: "evidence/event-logs/dsregcmd-events.json".into(),
+        text: serde_json::to_string(&events).unwrap(),
+    };
+    let evidence = DsregcmdBundleEvidence {
+        event_log_analysis: Some(events),
+        ..Default::default()
+    };
+    let at = Timestamp::UNIX_EPOCH;
+    let result = analyze_text_with_evidence(STATUS_CAPTURE, evidence.clone(), at).unwrap();
+    let text = &result.event_log_analysis.as_ref().unwrap().entries[0].message;
+    let exported = redacted_bundle_artifacts(STATUS_CAPTURE, evidence, vec![artifact], at).unwrap();
+    let log: Value = serde_json::from_str(&exported[0].text).unwrap();
+    assert_eq!(log["entries"][0]["message"], text.as_str());
+    assert!(!text.contains("fixture-private"));
+    assert!(!text.to_ascii_lowercase().contains(DEVICE_ID));
+    text.clone()
+}
+
+#[test]
+fn live_capture_event_comparisons_do_not_hide_account_labels() {
+    let text = projected_event_message(format!(
+        "DeviceId={DEVICE_ID};\r\nThreshold < 10\r\nAccount Name: fixture-private\r\nResult > 0"
+    ));
+    let device = redact_field_value("device", DEVICE_ID);
+    assert!(text.starts_with(&format!(
+        "DeviceId={device};\r\nThreshold < 10\r\nAccount Name:"
+    )));
+    assert!(text.ends_with("\r\nResult > 0"));
+}
+
+#[test]
+fn live_capture_event_preserves_diagnostics_after_device_id() {
+    let text = projected_event_message(format!("DeviceId={DEVICE_ID} failed 0x801c03f2"));
+    let device = redact_field_value("device", DEVICE_ID);
+    assert_eq!(text, format!("DeviceId={device} failed 0x801c03f2"));
+}
+
+#[test]
+fn live_capture_event_recognizes_device_id_between_xml_tags() {
+    let text = projected_event_message(format!("<Message>DeviceId={DEVICE_ID}</Message>"));
+    let device = redact_field_value("device", DEVICE_ID);
+    assert_eq!(text, format!("<Message>DeviceId={device}</Message>"));
+}
+
+fn assert_padded_event_guid(label: &str, kind: &str) {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_text;
+
+    for padding in [" ", "\t"] {
+        let value = format!("{{{padding}{EMBEDDED_GUID}{padding}}}");
+        let message = format!("{label}={value} failed 0x801c03f2");
+        let token = redact_field_value(kind, &value);
+        let expected = format!("{label}={token} failed 0x801c03f2");
+        let rendered = redact_text(&message);
+        let projected = projected_event_message(message);
+        for text in [rendered, projected] {
+            assert!(
+                !text.to_ascii_lowercase().contains(EMBEDDED_GUID),
+                "{label} leaked"
+            );
+            assert_eq!(text, expected);
+        }
+    }
+}
+
+#[test]
+fn live_capture_event_masks_padded_unclassified_device_guid() {
+    assert_padded_event_guid("DeviceId", "sensitive");
+}
+
+#[test]
+fn live_capture_event_masks_padded_unclassified_tenant_guid() {
+    assert_padded_event_guid("TenantId", "tenant");
+}
+
+fn assert_live_capture_guid_tokens(quote: &str, label: &str) {
+    use cmtraceopen_parser::dsregcmd::{redacted_bundle_artifacts, DsregcmdBundleArtifact};
+
+    let capture = STATUS_CAPTURE
+        .replace(TENANT_ID, &TENANT_ID.to_ascii_uppercase())
+        .replace(
+            &format!("TenantId : {}", TENANT_ID.to_ascii_uppercase()),
+            &format!(
+                "TenantId : {quote}{}{quote}",
+                TENANT_ID.to_ascii_uppercase()
+            ),
+        )
+        .replace(
+            &format!("DeviceId : {DEVICE_ID}"),
+            &format!("DeviceId : {quote}{DEVICE_ID}{quote}"),
+        );
+    let events = attached_events(format!("registration failed for {label}{DEVICE_ID}"));
+    let artifacts = vec![
+        DsregcmdBundleArtifact {
+            relative_path: "evidence/command-output/dsregcmd-status.txt".into(),
+            text: capture.clone(),
+        },
+        DsregcmdBundleArtifact {
+            relative_path: "evidence/event-logs/dsregcmd-events.json".into(),
+            text: serde_json::to_string(&events).unwrap(),
+        },
+    ];
+    let evidence = DsregcmdBundleEvidence {
+        event_log_analysis: Some(events),
+        ..Default::default()
+    };
+    let at = Timestamp::UNIX_EPOCH;
+    let result = analyze_text_with_evidence(&capture, evidence.clone(), at).unwrap();
+    let device = result.facts.device_details.device_id.as_deref().unwrap();
+    let tenant = result.facts.tenant_details.tenant_id.as_deref().unwrap();
+    assert!(device.starts_with("[device:") && tenant.starts_with("[tenant:"));
+    let entry = &result.event_log_analysis.as_ref().unwrap().entries[0];
+    let expected_device = format!("{quote}{device}{quote}");
+    let expected_tenant = format!("{quote}{tenant}{quote}");
+    assert_eq!(entry.timestamp, "2026-08-11T09:15:00Z");
+    let exported = redacted_bundle_artifacts(&capture, evidence, artifacts, at).unwrap();
+    let log: Value = serde_json::from_str(&exported[1].text).unwrap();
+    assert_eq!(log["entries"][0]["message"], entry.message);
+    assert_eq!(log["entries"][0]["timestamp"], entry.timestamp);
+    let copied = redacted_status_text(&capture);
+    for status in [&copied, &exported[0].text] {
+        assert!(status.contains("Previous Prt Attempt : 2025-03-10 08:30:00.000 UTC"));
+        assert!(!status.to_ascii_lowercase().contains(DEVICE_ID));
+        assert!(!status.to_ascii_lowercase().contains(TENANT_ID));
+        let field = |label: &str| {
+            status
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(label))
+        };
+        assert_eq!(
+            (field("DeviceId : "), field("TenantId : ")),
+            (
+                Some(expected_device.as_str()),
+                Some(expected_tenant.as_str())
+            )
+        );
+    }
+    assert_eq!(
+        entry.message,
+        format!("registration failed for {label}{device}")
+    );
 }
