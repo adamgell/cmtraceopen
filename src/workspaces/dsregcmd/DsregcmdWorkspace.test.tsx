@@ -251,6 +251,11 @@ describe("DsregcmdWorkspace export boundary", () => {
   const filename = `${identifier}.txt`;
   const path = `C:\\temp\\${filename}`;
 
+  beforeEach(() => {
+    vi.mocked(writeText).mockClear();
+    vi.mocked(invoke).mockClear();
+  });
+
   function seedFileAnalysis() {
     useDsregcmdStore.getState().setResults(
       ` User Identity : ${identifier}`,
@@ -268,7 +273,6 @@ describe("DsregcmdWorkspace export boundary", () => {
 
   it("DSREG-008 excludes identifiers in the source filename from copied summaries", async () => {
     seedFileAnalysis();
-    vi.mocked(writeText).mockClear();
     render(<DsregcmdWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: "Copy summary" }));
@@ -288,7 +292,6 @@ describe("DsregcmdWorkspace export boundary", () => {
     vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => {
       finishSave = resolve;
     }));
-    vi.mocked(invoke).mockClear();
     render(<DsregcmdWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: `Save ${kind}...` }));
@@ -312,7 +315,6 @@ describe("DsregcmdWorkspace export boundary", () => {
     vi.mocked(save).mockClear().mockReturnValueOnce(new Promise<string>((_, reject) => {
       rejectSave = reject;
     }));
-    vi.mocked(invoke).mockClear();
     render(<DsregcmdWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: "Save summary..." }));
@@ -335,17 +337,40 @@ describe("DsregcmdWorkspace export boundary", () => {
     useDsregcmdStore
       .getState()
       .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
-    vi.mocked(invoke).mockResolvedValue(PROJECTED_STATUS);
+    vi.mocked(invoke).mockResolvedValueOnce(PROJECTED_STATUS);
     render(<DsregcmdWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
 
-    await waitFor(() => expect(writeText).toHaveBeenCalled());
-    const calls = vi.mocked(writeText).mock.calls;
-    const copied = calls[calls.length - 1]?.[0] ?? "";
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = vi.mocked(writeText).mock.calls[0][0];
     expect(copied).not.toContain(CLEARTEXT_STATUS_UPN);
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
+    expect(copied).toBe(PROJECTED_STATUS);
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
       input: CLEARTEXT_STATUS,
     });
+  });
+
+  it("DSREG-011 discards a pending status copy when the source changes", async () => {
+    useDsregcmdStore
+      .getState()
+      .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
+    let finishProjection!: (text: string) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<string>((resolve) => {
+      finishProjection = resolve;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
+      input: CLEARTEXT_STATUS,
+    });
+    act(() => seedFileAnalysis());
+    await act(async () => {
+      finishProjection(PROJECTED_STATUS);
+    });
+
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByText(/dsregcmd status text to the clipboard/i)).not.toBeInTheDocument();
   });
 });
