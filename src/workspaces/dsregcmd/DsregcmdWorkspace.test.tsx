@@ -279,7 +279,10 @@ describe("DsregcmdWorkspace export boundary", () => {
     expect(copied).not.toContain(identifier);
   });
 
-  it("DSREG-009 never saves an old source identifier when the analysis changes during Save summary", async () => {
+  it.each([
+    { kind: "summary", defaultPath: "dsregcmd-summary.txt" },
+    { kind: "JSON", defaultPath: "dsregcmd-analysis.json" },
+  ])("DSREG-009 cancels Save $kind when the analysis changes", async ({ kind, defaultPath }) => {
     seedFileAnalysis();
     let finishSave!: (destination: string) => void;
     vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => {
@@ -288,17 +291,15 @@ describe("DsregcmdWorkspace export boundary", () => {
     vi.mocked(invoke).mockClear();
     render(<DsregcmdWorkspace />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Save summary..." }));
-    expect(save).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "dsregcmd-summary.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: `Save ${kind}...` }));
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath }));
     act(() => seedReady());
     await act(async () => {
-      finishSave("C:\\temp\\summary.txt");
+      finishSave(`C:\\temp\\${defaultPath}`);
     });
 
     const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
-    for (const [, args] of writes) {
-      expect(args).not.toEqual(expect.objectContaining({ contents: expect.stringContaining(identifier) }));
-    }
+    expect(writes).toHaveLength(0);
   });
 
   it("DSREG-007 projects the raw status text before it reaches the clipboard", async () => {
