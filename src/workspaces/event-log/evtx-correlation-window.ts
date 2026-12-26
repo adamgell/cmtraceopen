@@ -53,6 +53,7 @@ import {
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
   EVENT_LOG_TIMELINE_PAGE_SIZE,
 } from "./evtx-timeline-paging";
+import { DETAIL_CONTEXT_ROW_CAP } from "./evtx-detail-context-model";
 import type { TimelineItem } from "./unified-timeline";
 
 /** Rows asked for per call: the most one call can return (`MAX_ANALYSIS_TIMELINE_PAGE_ITEMS`). */
@@ -348,6 +349,14 @@ async function readCorrelationWindow(
     stoppedBy: WindowStopReason | null,
     error: string | null,
   ): LoadedCorrelationWindow => {
+    if (prior && error === null && (stoppedBy === "callLimit" || stoppedBy === "budget")) {
+      // The prefix and prior probe share absolute offsets. Append only the contiguous unread suffix.
+      const overlap = first.offset + items.length - prior.offset;
+      if (overlap >= 0 && overlap < prior.items.length) {
+        items.push(...prior.items.slice(overlap));
+        if (items.length === windowItems) stoppedBy = null;
+      }
+    }
     const complete = stoppedBy === null && error === null && items.length === windowItems;
     if (complete && probes) probes.complete = { offset: first.offset, startMs, endMs, items };
     return {
@@ -371,14 +380,16 @@ async function readCorrelationWindow(
       return result("budget", null);
     }
     if (calls >= maxCalls) return result("callLimit", null);
-    // Narrow only when even a full final page would contain exclusively pre-center entries.
-    // Otherwise continue by offset to preserve boundary ties and potentially prove proximity.
+    // Prefer a page that can finish the window. Otherwise reserve the last read for
+    // the center if a full page would leave too few slots for the context list.
+    const slotsFromCenter = items.length + limit - first.windowItemsBeforeCenter;
     const last = items[items.length - 1];
     const lastReply = calls + 1 === maxCalls || byteBudget - retainedBytes < 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
     if (
       input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0] &&
       lastReply && last && last.timestampMs < centerMs &&
-      first.windowItemsBeforeCenter - items.length >= limit
+      remaining > limit &&
+      (slotsFromCenter <= 0 || (limit >= DETAIL_CONTEXT_ROW_CAP && slotsFromCenter < DETAIL_CONTEXT_ROW_CAP))
     ) {
       const narrower = await readCorrelationWindow({
         ...input,
@@ -411,6 +422,7 @@ async function readCorrelationWindow(
       page = await request(() => deps.queryTimelinePage(status.sessionId, at, clip));
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
+      if (error instanceof InvalidCommandResponseError) return dropped(messageOf(error), calls);
       return result("error", messageOf(error));
     }
     const problem = replyProblem(page, status, at);

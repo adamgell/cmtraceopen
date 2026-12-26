@@ -294,17 +294,47 @@ describe("what it asks for", () => {
     }
   });
 
-  it("keeps a complete centered probe when a wider prefix stops short of the center with fewer rows", async () => {
+  it("joins 5,000 preceding rows to the center without a seventh read", async () => {
+    const engine = new FakeEngine({
+      timestamps: [...Array.from({ length: 5_000 }, (_, i) => CENTER - 11_000 + i), CENTER],
+    });
+    const window = await engine.load({
+      halfWidthMs: 30_000,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: (w) => w.items.length >= 12 },
+    });
+    expect(engine.windowCalls.length + engine.pageCalls.length).toBe(6);
+    expect(window.items).toHaveLength(5_001);
+    expect(window.items.map(idOf)).toEqual(engine.items.map(idOf));
+    expect(window).toMatchObject({
+      halfWidthMs: 30_000, windowItems: 5_001, omittedItems: 0, complete: true,
+      calls: 6, retainedBytes: 6_000, stoppedBy: null, error: null,
+    });
+  });
+
+  it("counts only the unread tail after joining an adjacent centered probe", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 10_000], replyCap: 1 });
+    const window = await engine.load({
+      maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(window.items).toEqual(engine.items.slice(0, 2));
+    expect(window).toMatchObject({
+      halfWidthMs: 75_000, complete: false, windowItems: 3, omittedItems: 1,
+      stoppedBy: "callLimit", calls: 2, retainedBytes: 2_000, error: null,
+    });
+  });
+
+  it("joins a wider prefix ending immediately before the complete centered probe", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 1_000], replyCap: 1 });
     const window = await engine.load({
       maxCalls: 3,
       widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
     });
     expect(engine.windowCalls).toHaveLength(2);
-    expect(window.items).toEqual(engine.items.slice(1));
+    expect(window.items).toEqual(engine.items);
     expect(window).toMatchObject({
-      halfWidthMs: 5_000, complete: true, windowItems: 2, omittedItems: 0,
-      stoppedBy: "callLimit", calls: 3, retainedBytes: 3_000,
+      halfWidthMs: 75_000, complete: true, windowItems: 3, omittedItems: 0,
+      stoppedBy: null, calls: 3, retainedBytes: 3_000, error: null,
     });
   });
 
@@ -334,10 +364,10 @@ describe("what it asks for", () => {
       widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
     });
     expect(engine.windowCalls).toHaveLength(2);
-    expect(window.items).toEqual(engine.items.slice(1));
+    expect(window.items).toEqual(engine.items);
     expect(window).toMatchObject({
-      halfWidthMs: 5_000, complete: true, windowItems: 2, omittedItems: 0,
-      stoppedBy: "callLimit", calls: 2, retainedBytes: 2_000,
+      halfWidthMs: 75_000, complete: true, windowItems: 3, omittedItems: 0,
+      stoppedBy: null, calls: 2, retainedBytes: 2_000, error: null,
     });
   });
 
@@ -596,6 +626,18 @@ describe("a reply for a session that is not the one asked about", () => {
     expect(loaded.complete).toBe(false);
     expect(loaded.stoppedBy).toBe("error");
   };
+
+  it("drops a prefix that proves the nearest 12 when the continuation is malformed", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(14), replyCap: 13 });
+    engine.tamperPage.set(0, new InvalidCommandResponseError("invalid continuation"));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [30_000], hasEnough: (w) => w.items.length >= 12 },
+    });
+    expect(engine.pageCalls).toEqual([{ offset: 13, limit: 1 }]);
+    expect(engine.sleeps).toEqual([]);
+    dropped(loaded);
+    expect(loaded).toMatchObject({ calls: 2, error: "invalid continuation" });
+  });
 
   it("drops a final probe whose absolute center offset changes at the same revision and total", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 6_000, CENTER - 1, CENTER - 1, CENTER, CENTER + 2] });
