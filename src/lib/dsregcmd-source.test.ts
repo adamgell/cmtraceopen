@@ -155,7 +155,10 @@ it.each(["clear", "replacement capture"])("retires event filters and disclosure 
     store.clear();
   } else {
     const next = analysisResult();
-    const events = next.eventLogAnalysis!;
+    const events = next.eventLogAnalysis;
+    if (!events) {
+      throw new Error("Expected the dsregcmd fixture to include event log analysis");
+    }
     events.entries[0].severity = "Warning";
     events.errorEntryCount = events.channelSummaries[0].errorCount = 0;
     events.warningEntryCount = events.channelSummaries[0].warningCount = 1;

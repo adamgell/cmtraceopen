@@ -203,13 +203,16 @@ describe("DsregcmdWorkspace fixtures", () => {
 
   it("exposes filtered positions and set size on the measured event list items", () => {
     const result = analysisResult();
-    const events = result.eventLogAnalysis!;
+    const events = result.eventLogAnalysis;
+    if (!events?.liveQuery) {
+      throw new Error("Expected the dsregcmd fixture to include a live event log query");
+    }
     events.entries.push({ ...events.entries[0], id: 1, severity: "Warning", message: "PRT refresh delayed" });
     events.totalEntryCount = 2;
     events.warningEntryCount = 1;
     events.channelSummaries[0].entryCount = 2;
     events.channelSummaries[0].warningCount = 1;
-    events.liveQuery!.channels[0].entryCount = 2;
+    events.liveQuery.channels[0].entryCount = 2;
     useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext());
     useDsregcmdStore.getState().setActiveTab("event-logs");
     render(<DsregcmdWorkspace />);
