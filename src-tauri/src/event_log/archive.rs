@@ -1170,7 +1170,8 @@ mod tests {
         EvtxCoverageGap, EvtxCoverageGapKind,
     };
     use super::super::parser::{
-        parse_evtx_manifest, EventLogSource, EventLogSourceKind, EventLogSourceManifest,
+        parse_evtx_files, parse_evtx_manifest, EventLogSource, EventLogSourceKind,
+        EventLogSourceManifest,
     };
     use super::{
         account_archive_bytes, archive_budget_allows, archive_member_count, archive_member_kind,
@@ -1703,6 +1704,117 @@ mod tests {
         assert_eq!(metadata.kind, EvtxArchiveMemberKind::Text);
         assert_eq!(metadata.sha256.as_deref(), Some("abc123"));
         assert_eq!(metadata.outcome, EvtxArchiveMemberOutcome::Unsupported);
+    }
+
+    #[test]
+    fn archive_inventory_only_members_are_distinct_from_unsupported_reads() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let path = root.path().join("inventory.zip");
+        let file = File::create(&path).expect("create archive");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .add_directory("inventory/", options)
+            .expect("write directory");
+        for member in ["inventory/settings.reg", "inventory/cached.bin"] {
+            writer
+                .start_file(member, options)
+                .expect("create inventory member");
+            writer
+                .write_all(b"synthetic inventory")
+                .expect("write inventory");
+        }
+        writer
+            .add_symlink("Security.evtx", "inventory/cached.bin", options)
+            .expect("write unsupported member");
+        writer.finish().expect("finish archive");
+
+        let maps = RwLock::new(MapRegistry::new());
+        let providers = RwLock::new(super::super::provider_db::ProviderStore::default());
+        let parsed = parse_evtx_files(&[path.to_string_lossy().into_owned()], &maps, &providers)
+            .expect("open inventory archive");
+
+        assert!(parsed.records.is_empty());
+        assert_eq!(parsed.parse_errors, 1);
+        assert_eq!(parsed.error_messages.len(), 1);
+        let [gap] = parsed.coverage_gaps.as_slice() else {
+            panic!(
+                "expected one unsupported read, got {:?}",
+                parsed.coverage_gaps
+            );
+        };
+        assert!(gap.source.ends_with("::Security.evtx"));
+        assert_eq!(gap.kind, EvtxCoverageGapKind::Unsupported);
+
+        assert_eq!(parsed.archive_members.len(), 4);
+        let metadata = serde_json::to_value(&parsed.archive_members).expect("serialize inventory");
+        assert_eq!(metadata[0]["kind"], "directory");
+        assert_eq!(metadata[0]["outcome"], "inventoryOnly");
+        assert!(metadata[0].get("sha256").is_none());
+        for (index, kind) in [(1, "registry"), (2, "binary")] {
+            assert_eq!(metadata[index]["kind"], kind);
+            assert_eq!(metadata[index]["outcome"], "inventoryOnly");
+            assert_eq!(metadata[index]["sha256"].as_str().unwrap().len(), 64);
+        }
+        assert_eq!(metadata[3]["kind"], "evtx");
+        assert_eq!(metadata[3]["outcome"], "unsupported");
+    }
+
+    #[test]
+    fn archive_inventory_metadata_limit_does_not_mark_sources_unread() {
+        let root = tempfile::tempdir().expect("create fixture directory");
+        let template = root.path().join("template.zip");
+        let file = File::create(&template).expect("create archive");
+        let mut writer = zip::ZipWriter::new(file);
+        for index in 0..MAX_ARCHIVE_MEMBERS {
+            writer
+                .add_directory(
+                    format!("inventory-{index}/"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .expect("write inventory directory");
+        }
+        writer.finish().expect("finish archive");
+
+        let archive_count = 9;
+        let entries = (0..archive_count)
+            .map(|index| {
+                let path = root.path().join(format!("bundle-{index}.zip"));
+                fs::copy(&template, &path).expect("copy inventory fixture");
+                EventLogSource {
+                    source_id: format!("bundle-{index}"),
+                    path: path.to_string_lossy().into_owned(),
+                    kind: EventLogSourceKind::Archive,
+                }
+            })
+            .collect();
+        let manifest = EventLogSourceManifest {
+            entries,
+            coverage: Vec::new(),
+        };
+        let result = parse_evtx_manifest(
+            &manifest,
+            &RwLock::new(MapRegistry::new()),
+            &RwLock::new(super::super::provider_db::ProviderStore::default()),
+        )
+        .expect("read the archive manifest");
+
+        assert_eq!(result.parse_errors, 0);
+        assert!(result.error_messages.is_empty());
+        assert!(result.coverage_gaps.is_empty());
+        let (summary, retained) = result
+            .archive_members
+            .split_last()
+            .expect("inventory provenance");
+        let omitted = archive_count * MAX_ARCHIVE_MEMBERS - retained.len();
+        assert!(omitted > 0);
+        assert_eq!(
+            summary.path,
+            format!("<archive member metadata: {omitted} omitted>")
+        );
+        assert!(retained
+            .iter()
+            .all(|member| member.outcome == EvtxArchiveMemberOutcome::InventoryOnly));
     }
     #[test]
     fn text_archive_members_use_existing_parser_and_preserve_source() {
