@@ -408,6 +408,13 @@ describe("the links column", () => {
       scope,
     });
 
+    it("distinguishes a missing XML ID from a recorded zero", () => {
+      const missing = { ...zeroless, eventRecordId: 0, eventRecordIdText: null };
+      expect(columnValue({ ...missing, eventRecordIdText: "0" }, "recordId")).toBe("0");
+      expect(columnValue(missing, "recordId")).toBe("");
+      expect(matchesQuickFilter(missing, search("visibleColumns"), ["recordId"], "utc")).toBe(false);
+    });
+
     it("never finds a value in the links column of the visible columns", () => {
       expect(matchesQuickFilter(zeroless, search("visibleColumns"), ["links"], "utc")).toBe(false);
       // Control: the matcher does find the digit in a visible column that holds it.
