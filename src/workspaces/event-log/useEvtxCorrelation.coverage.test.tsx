@@ -50,8 +50,11 @@ function session(size: number, totalCoverageGaps: number, overrides: Partial<Wir
   return { props, records };
 }
 
-async function linkStatuses({ props, records }: ReturnType<typeof session>) {
-  const { result } = renderHook(() => useEvtxCorrelation(props));
+async function linkStatuses(
+  { props, records }: ReturnType<typeof session>,
+  scope: Parameters<typeof useEvtxCorrelation>[0]["scope"] = null,
+) {
+  const { result } = renderHook(() => useEvtxCorrelation({ ...props, scope }));
   await waitFor(() => expect(result.current.stage).toBe("ready"));
   const { linkPartners, origins, edges, scan, gaps } = result.current;
   expect(edges.complete).toBe(true);
@@ -239,6 +242,68 @@ describe("structural correlation coverage", () => {
     const records = [record, { ...record, id: 2, provider: "Other" }, recordFor(3)];
     expect(await linkStatuses({ props, records })).toEqual(["unknown", "unknown", "none"]);
   });
+  function cutLogPreview(size: number) {
+    const sources = Array.from({ length: 257 }, (_, i) => ({ source: rid(i + 1) }));
+    const input = session(size, sources.length, {
+      totalUnplaced: 101,
+      unplacedPreview: Array.from({ length: 100 }, (_, i) => ({
+        reason: "missingTimestamp" as const,
+        origin: { kind: "log" as const, file: "a.log", source: "a.log", line: i + 1,
+          recordId: i + 1, component: null, machine: null, bundle: null },
+      })),
+      coverageGapsPreview: sources.slice(0, 100).map(({ source }) => ({
+        source, reason: "exact ActivityId identity group exceeds the 256-member correlation limit",
+      })),
+      coverageGapSources: { sources, totalSources: sources.length },
+    });
+    input.props.status = { ...input.props.status, totalUnplaced: 101 };
+    return input;
+  }
+
+  it.each([
+    ["valid prefix", "none"],
+    ["skipped offset", "unknown"],
+    ["unexpected placed log", "unknown"],
+  ] as const)("attributes paged event gaps with a cut log preview and %s", async (mode, quiet) => {
+    const { props, records } = cutLogPreview(1001);
+    const page = props.initialPage;
+    const items = page.items.slice(0, 1000);
+    if (mode === "unexpected placed log") {
+      items[999] = { ...requireFixture(items[999]), origin: requireFixture(page.unplacedPreview[0]).origin };
+    }
+    const queryOriginItems = vi.fn(async (sessionId: string, revision: number, ids: readonly string[]) => ({
+      sessionId, revision, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, notFoundIds: [], omittedBy: null,
+      serializedBytes: ids.length * 100,
+      items: page.items.filter(({ origin }) => origin.kind === "event" && ids.includes(origin.stableId)),
+    }));
+    const input = {
+      ...props,
+      initialPage: { ...page, items, nextOffset: mode === "skipped offset" ? 1001 : 1000 },
+      deps: { ...props.deps, queryOriginItems },
+    };
+    const statuses = await linkStatuses({ props: input, records }, {
+      visibleCount: 1001, loadedCount: 1001, textLogCount: 101,
+    });
+    expect(queryOriginItems.mock.calls.flatMap(([, , ids]) => ids)).toEqual(
+      Array.from({ length: 257 }, (_, i) => rid(i + 1)),
+    );
+    expect(statuses.slice(0, 257)).toEqual(Array(257).fill("unknown"));
+    expect(statuses.slice(257)).toEqual(Array(744).fill(quiet));
+  });
+
+  it.each([
+    [258, 101, "none"],
+    [259, 100, "unknown"],
+    [null, 101, "unknown"],
+  ] as const)("attributes placed gaps with a cut unplaced preview (events=%s, logs=%i)", async (visibleCount, textLogCount, quiet) => {
+    const input = cutLogPreview(258);
+    const scope = visibleCount === null ? null : { visibleCount, loadedCount: visibleCount, textLogCount };
+    const statuses = await linkStatuses(input, scope);
+    expect(statuses.slice(0, 257)).toEqual(Array(257).fill("unknown"));
+    expect(statuses[257]).toBe(quiet);
+  });
+
   it("marks only the 257 members of an oversized exact ActivityId group unknown", async () => {
     const sources = Array.from({ length: 257 }, (_, i) => ({ source: rid(i + 1) }));
     const statuses = await linkStatuses(session(258, sources.length, {

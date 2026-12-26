@@ -120,6 +120,14 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function pressEnter(button: HTMLElement) {
+  if (fireEvent.keyDown(button, { key: "Enter", code: "Enter" })) {
+    // jsdom does not dispatch the native keyboard click.
+    fireEvent.click(button, { detail: 0 });
+  }
+  fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
+}
+
 describe("without a model", () => {
   it("says there is no analysis when none exists, and claims nothing", () => {
     show(UNAVAILABLE_CORRELATION);
@@ -140,13 +148,6 @@ describe("without a model", () => {
     const retry = vi.fn();
     const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
     const retryButton = () => screen.getByRole("button", { name: "Retry" });
-    const pressEnter = (button: HTMLElement) => {
-      if (fireEvent.keyDown(button, { key: "Enter", code: "Enter" })) {
-        // jsdom does not dispatch the native keyboard click.
-        fireEvent.click(button, { detail: 0 });
-      }
-      fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
-    };
     render(<button type="button">Outside Correlation</button>);
     const outside = screen.getByRole("button", { name: "Outside Correlation" });
     const { update } = show(pending);
@@ -181,6 +182,26 @@ describe("without a model", () => {
 });
 
 describe("the chain list (spec 8.11)", () => {
+  it.each([2, 0])("counts %i linked chains separately from nonlinking groups", (count) => {
+    const data = count === 2 ? mixedData() : mixedData({
+      edges: [
+        ...fixtureEdges("pairAndGroupDisjoint").filter((edge) => edge.strength === "ambiguous"),
+        ...fixtureEdges("gappedPair", 20),
+      ],
+    });
+    show(data);
+    const heading = screen.getByText(/chains . strongest first/i);
+    expect(heading).toBeVisible();
+    for (const summary of [heading, announcer()]) {
+      expect(summary).toHaveTextContent(new RegExp(`^${count} chains`, "i"));
+      expect(summary).toHaveTextContent(/1 ambiguous group/i);
+      expect(summary).toHaveTextContent(/1 coverage[ -]blocked group/i);
+    }
+    expect(rows()).toHaveLength(count + 2);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(rows()[count + 1]).toHaveAttribute("aria-selected", "true");
+  });
+
   it("lists the rows in the model's own order, strongest first, in a labelled listbox", () => {
     const data = mixedData();
     show(data);
@@ -378,6 +399,8 @@ describe("the chain list (spec 8.11)", () => {
     }
     show(makeData({ items, edges }));
     expect(rows()).toHaveLength(100);
+    expect(announcer()).toHaveTextContent(/^120 chains/);
+    expect(screen.getByText(/chains . strongest first/i)).toHaveTextContent(/^120 chains/i);
     const notices = screen.getByTestId("correlation-notices").textContent ?? "";
     expect(notices).toContain("Showing the first 100 of 120; 20 omitted.");
     expect(notices).not.toMatch(/paged and bounded/);
@@ -612,6 +635,21 @@ describe("the notices", () => {
     cleanup();
     show(pairData({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
     expect(screen.queryByTestId("correlation-notices")).toBeNull();
+  });
+
+  it("keeps keyboard focus in the view when a read retry removes its button", () => {
+    const retry = vi.fn(() => document.activeElement);
+    const { update } = show(pairData({ edgeState: { error: "edges down", complete: false }, retry }));
+    const view = screen.getByRole("region", { name: "Correlation" });
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    expect(button).toHaveFocus();
+    pressEnter(button);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry.mock.results[0]?.value).toBe(view);
+    update(pairData({ retry }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(view).toHaveFocus();
   });
 
   it("shows a stopped read and an edge failure, each with a Retry that calls the hook's retry", () => {
@@ -1473,7 +1511,9 @@ describe("the live region (acceptance 22)", () => {
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(announcer().textContent).toMatch(/^4 chains/);
+    expect(announcer().textContent).toMatch(/^2 chains/);
+    expect(announcer()).toHaveTextContent(/1 ambiguous group/i);
+    expect(announcer()).toHaveTextContent(/1 coverage[ -]blocked group/i);
   });
 
   it("says when the edges are partial", () => {
