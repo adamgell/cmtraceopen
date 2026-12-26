@@ -1025,14 +1025,16 @@ describe("linkCountsByRecord", () => {
     for (const count of result.counts.values()) expect(count).toBeGreaterThan(0);
   });
 
-  it("marks every record of the source and channel an identity-less origin could be in as unknown, and no other", () => {
+  it("limits a linked origin without record identity to compatible Windows events in its lane", () => {
     const a = fixturePair(1);
-    const unnumbered = record(0, { eventRecordIdText: "0", eventId: 150 });
-    const noIdentity = itemOf(originOf(unnumbered, { stableId: "no-id", recordId: 0, recordIdText: null }));
-    const sameChannel = record(30, { eventId: 140 });
-    const otherChannel = record(31, { eventId: 141, channel: "Application" });
-    const otherSource = record(32, { eventId: 142, sourceLabel: "b.evtx" });
-    const loaded = [a.source, unnumbered, sameChannel, otherChannel, otherSource];
+    const noIdentity = itemOf(originOf(record(0, { eventId: 0, eventRecordIdText: null }), { stableId: "no-id" }));
+    const sameType = record(30, { eventId: 0 });
+    const otherType = record(31, { eventId: 150 });
+    const otherChannel = record(32, { eventId: 0, channel: "Application" });
+    const otherSource = record(33, { eventId: 0, sourceLabel: "b.evtx" });
+    const otherMachine = record(34, { eventId: 0, computer: "DESKTOP-02" });
+    const archivedText = record(35, { eventId: 0, originKind: "log" });
+    const loaded = [a.source, sameType, otherType, otherChannel, otherSource, otherMachine, archivedText];
     const result = linkCountsByRecord(
       linkPartnerCounts([{ left: rid(1), right: "no-id" }]),
       originLookup([a.item, noIdentity], []),
@@ -1040,12 +1042,11 @@ describe("linkCountsByRecord", () => {
       complete(loaded),
     );
     expect(result.complete).toBe(true);
-    expect(recordLinkStatus(result, unnumbered)).toEqual({ kind: "unknown" });
-    expect(recordLinkStatus(result, sameChannel)).toEqual({ kind: "unknown" });
-    expect(recordLinkStatus(result, otherChannel)).toEqual({ kind: "none" });
-    expect(recordLinkStatus(result, otherSource)).toEqual({ kind: "none" });
-    // a is in the same source and channel, so it cannot be spoken for either, though it has a count.
-    expect(recordLinkStatus(result, a.source)).toEqual({ kind: "linked", count: 1, atLeast: true });
+    expect(recordLinkStatus(result, sameType)).toEqual({ kind: "unknown" });
+    expect(recordLinkStatus(result, a.source)).toEqual({ kind: "linked", count: 1, atLeast: false });
+    for (const row of [otherType, otherChannel, otherSource, otherMachine, archivedText]) {
+      expect.soft(recordLinkStatus(result, row), `record ${row.id}`).toEqual({ kind: "none" });
+    }
   });
 
   it("does not make a record unknown for an origin whose record is not loaded", () => {
@@ -1463,12 +1464,16 @@ describe("linkCountsByRecord", () => {
       expect(recordLinkStatus(result, copy)).toEqual({ kind: "unknown" });
     });
 
-    it("marks the source and channel unknown for a gap on an origin with no usable identity", () => {
+    it.each([
+      { eventId: 150, eventIdMissing: false, quietKind: "none" },
+      { eventId: 0, eventIdMissing: true, quietKind: "unknown" },
+    ])("limits an identity-less gap with event ID $eventId and missing flag $eventIdMissing", ({ eventId, eventIdMissing, quietKind }) => {
       const { linked, partner, quiet, loaded, partners } = setup();
-      const unnumbered = record(0, { eventRecordIdText: "0", eventId: 150 });
-      const noIdentity = itemOf(originOf(unnumbered, { stableId: "no-id", recordId: 0, recordIdText: null }));
-      const otherChannel = record(40, { eventId: 140, channel: "Application" });
-      const all = [...loaded, unnumbered, otherChannel];
+      const unnumbered = record(0, { eventRecordIdText: null, eventId, eventIdMissing });
+      const noIdentity = itemOf(originOf(unnumbered, { stableId: "no-id" }));
+      const sameType = record(39, { eventId: 150 });
+      const otherChannel = record(40, { eventId: 150, channel: "Application" });
+      const all = [...loaded, sameType, otherChannel];
       const gaps = classifyCoverageGaps([gapOn("no-id", "machine identity unavailable; exact correlation is restricted")], 1);
       const result = linkCountsByRecord(
         partners,
@@ -1476,9 +1481,43 @@ describe("linkCountsByRecord", () => {
         indexOf(all),
         complete(all, gaps),
       );
-      // Everything else in System of that source is unknown; another channel is not.
-      expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: "unknown" });
+      expect(result.complete).toBe(true);
+      expect(recordLinkStatus(result, sameType)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: quietKind });
       expect(recordLinkStatus(result, otherChannel)).toEqual({ kind: "none" });
+    });
+
+    it.each(["links", "gaps"])("keeps distinct identity-less origins in one lane from %s in either order", (input) => {
+      const partner = fixturePair(1);
+      const unidentified = [150, 151].map((eventId) =>
+        itemOf(originOf(record(0, { eventId, eventRecordIdText: null }), { stableId: `no-id-${eventId}` })),
+      );
+      const rows = [
+        record(30, { eventId: 150 }),
+        record(31, { eventId: 151 }),
+        record(32, { eventId: 0, eventIdMissing: true }),
+        record(33, { eventId: 0 }),
+      ];
+      const loaded = [...rows, partner.source];
+      for (const items of [unidentified, [...unidentified].reverse()]) {
+        const ids = items.map(({ origin }) => timelineOriginId(origin));
+        const partners = input === "links"
+          ? linkPartnerCounts(ids.map((id) => ({ left: rid(1), right: id })))
+          : new Map<string, number>();
+        const gaps = input === "gaps"
+          ? classifyCoverageGaps(ids.map((id) => gapOn(id)), ids.length)
+          : CLEAR_GAPS;
+        const result = linkCountsByRecord(
+          partners,
+          originLookup([...items, partner.item], []),
+          indexOf(loaded),
+          complete(loaded, gaps),
+        );
+        expect(result.complete).toBe(true);
+        expect.soft(rows.map((row) => recordLinkStatus(result, row).kind), ids.join(", ")).toEqual([
+          "unknown", "unknown", "unknown", "none",
+        ]);
+      }
     });
 
     it("ignores a gap on a text-log origin: it is not a record", () => {
