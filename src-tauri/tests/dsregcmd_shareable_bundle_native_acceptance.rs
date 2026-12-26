@@ -649,12 +649,33 @@ mod windows {
     }
 
     fn occurrences(haystack: &str, needle: &str) -> usize {
+        fn continues_identifier(mut neighbors: impl Iterator<Item = char>) -> bool {
+            let adjacent = match neighbors.next() {
+                Some('.') => neighbors.next(),
+                character => character,
+            };
+            adjacent.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+        }
+
         if needle.is_empty() {
             return 0;
         }
+        let bounded = (4..6).contains(&needle.len())
+            && needle
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+        let haystack = haystack.to_lowercase();
+        let needle = needle.to_lowercase();
+        if !bounded {
+            return haystack.matches(needle.as_str()).count();
+        }
         haystack
-            .to_lowercase()
-            .matches(&needle.to_lowercase())
+            .match_indices(needle.as_str())
+            .filter(|&(start, matched)| {
+                let end = start + matched.len();
+                !continues_identifier(haystack[..start].chars().rev())
+                    && !continues_identifier(haystack[end..].chars())
+            })
             .count()
     }
 
@@ -778,24 +799,42 @@ mod windows {
 
     /// Status labels that the projection classifies as identities.
     fn captured_identity_values(status: &str) -> Vec<(&'static str, String)> {
-        const LABELS: &[&str] = &[
-            "TenantId",
-            "TenantName",
-            "DomainName",
-            "DeviceId",
-            "Thumbprint",
-            "User Identity",
-        ];
         let mut found: Vec<(&str, String)> = Vec::new();
-        for (label, value) in status.lines().filter_map(|line| line.split_once(':')) {
-            let Some(label) = LABELS
-                .iter()
-                .copied()
-                .find(|expected| expected.eq_ignore_ascii_case(label.trim()))
-            else {
+        let mut lines = status.lines().peekable();
+        while let Some(line) = lines.next() {
+            let Some((label, value)) = line.split_once(':') else {
                 continue;
             };
+            let key: String = label
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            let label = match key.as_str() {
+                "tenantid" => "TenantId",
+                "tenantname" => "TenantName",
+                "domainname" => "DomainName",
+                "deviceid" => "DeviceId",
+                "thumbprint" => "Thumbprint",
+                "useridentity" => "User Identity",
+                _ => continue,
+            };
             let value = value.trim();
+            let value = if label == "User Identity" && value.is_empty() {
+                while lines.peek().is_some_and(|line| line.trim().is_empty()) {
+                    let _ = lines.next();
+                }
+                let Some(wrapped) = lines.peek().copied().map(str::trim) else {
+                    continue;
+                };
+                if wrapped.starts_with(['+', '|', '[', '{']) || wrapped.contains([':', '=']) {
+                    continue;
+                }
+                let _ = lines.next();
+                wrapped
+            } else {
+                value
+            };
             if value.len() < 4 || matches!(value, "(missing)" | "(none)" | "(unknown)" | "(no UPN)")
             {
                 continue;
@@ -850,6 +889,22 @@ mod windows {
     }
 
     #[test]
+    fn acceptance_counts_short_domain_only_at_identity_boundaries() {
+        let guid = "8f9b2b41-1c0d-4f3a-9a1b-7d2e5c6f8a90";
+        let compound = format!("receipt-{}-metadata", guid.to_ascii_uppercase());
+        assert_eq!(occurrences(&compound, guid), 1);
+        assert_eq!(
+            occurrences(
+                r"bundle=C:\Fixture\TEMP\export\manifest.json",
+                r"c:\fixture\temp"
+            ),
+            1,
+        );
+        assert_eq!(occurrences(r"AcMe aCmE\fixture", "acME"), 2);
+        assert_eq!(occurrences("ACMECORP myAcme ACME2 AcMe-Corp", "acME"), 0);
+    }
+
+    #[test]
     fn acceptance_decodes_the_supported_artifact_encodings() {
         assert_eq!(decode(&[0xfe, 0xff, 0, b'A', 0, b'B']), "AB");
         assert_eq!(decode(&[0xff, 0xfe, b'A', 0, b'B', 0]), "AB");
@@ -870,6 +925,22 @@ mod windows {
                 .map(|(label, _)| *label)
                 .collect::<Vec<_>>(),
             ["TenantId", "User Identity"],
+        );
+    }
+
+    #[test]
+    fn acceptance_inventories_wrapped_user_identity() {
+        let status = concat!(
+            "TenantId : fixture-tenant\r\n",
+            "uSeRiDeNtItY :\r\n",
+            "    Fixture.User@example.test\r\n",
+        );
+        assert_eq!(
+            captured_identity_values(status),
+            vec![
+                ("TenantId", "fixture-tenant".to_owned()),
+                ("User Identity", "Fixture.User@example.test".to_owned()),
+            ],
         );
     }
 
