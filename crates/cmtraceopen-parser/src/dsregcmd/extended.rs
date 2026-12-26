@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use crate::dsregcmd::models::{
     DsregcmdAnalysisResult, DsregcmdDiagnosticInsight, DsregcmdJoinType,
 };
-use crate::intune::apps::windows::ime::models::IntuneDiagnosticSeverity;
+use crate::intune::apps::windows::ime::models::{
+    EventLogChannel, EventLogSeverity, IntuneDiagnosticSeverity,
+};
 
 use super::derive::issue;
 
@@ -479,8 +481,8 @@ pub fn build_event_log_diagnostics(
 
     let has_tpm_errors = result.diagnostics.iter().any(|d| d.id.starts_with("tpm-"));
 
-    // Check for time sync issues near join failures
-    let time_sync_errors = event_log.entries.iter().any(|e| {
+    // A time synchronization message alone establishes neither failure nor timing.
+    let mentions_time_sync = event_log.entries.iter().any(|e| {
         let channel_display = e.channel_display.to_ascii_lowercase();
         let message_lower = e.message.to_ascii_lowercase();
         (channel_display.contains("time service") || channel_display.contains("system"))
@@ -488,46 +490,44 @@ pub fn build_event_log_diagnostics(
                 || message_lower.contains("time synchronization"))
     });
 
-    if time_sync_errors && has_join_failures {
+    if mentions_time_sync && has_join_failures {
         diagnostics.push(issue(
             "event-log-time-skew",
             IntuneDiagnosticSeverity::Warning,
             "configuration",
-            "Event logs show time synchronization issues near join failures",
-            "The Windows event logs contain time sync or clock skew events that may correlate with authentication or join failures.",
-            vec!["Time sync events detected in System or Time Service logs.".to_string()],
+            "Event logs mention time synchronization",
+            "An event log message mentions time synchronization. Its timing relative to the join was not established.",
+            vec!["A System or Time Service log message mentions time synchronization or time skew.".to_string()],
             vec![
                 "Check device clock accuracy and NTP configuration.".to_string(),
-                "Review whether time skew is causing certificate validation or token failures.".to_string(),
+                "Compare the event timestamp with any recorded join attempt.".to_string(),
             ],
-            vec!["Fix time synchronization before retrying device registration.".to_string()],
+            vec!["Correct the device clock if you confirm it is inaccurate.".to_string()],
         ));
     }
 
-    // Check for DPAPI failures near TPM errors
-    let dpapi_failures = event_log.entries.iter().any(|e| {
-        let channel_display = e.channel_display.to_ascii_lowercase();
-        let message_lower = e.message.to_ascii_lowercase();
-        channel_display.contains("dpapi")
-            && (message_lower.contains("failed")
-                || message_lower.contains("error")
-                || message_lower.contains("cannot"))
-    });
-
-    if dpapi_failures && has_tpm_errors {
-        diagnostics.push(issue(
-            "event-log-dpapi-failure",
-            IntuneDiagnosticSeverity::Warning,
-            "configuration",
-            "DPAPI key failures detected alongside TPM errors",
-            "The DPAPI operational log shows key protection failures that may be related to the TPM issues observed in the dsregcmd output.",
-            vec!["DPAPI operational log errors present alongside TPM diagnostics.".to_string()],
-            vec![
-                "Check TPM health and whether DPAPI key material is protected by the TPM.".to_string(),
-                "Review whether clearing the TPM or re-provisioning keys would resolve the issue.".to_string(),
-            ],
-            Vec::new(),
-        ));
+    if has_tpm_errors {
+        if let Some(entry) = event_log.entries.iter().find(|entry| {
+            entry.channel == EventLogChannel::CryptoDpapiOperational
+                && matches!(
+                    entry.severity,
+                    EventLogSeverity::Error | EventLogSeverity::Critical
+                )
+        }) {
+            diagnostics.push(issue(
+                "event-log-dpapi-failure",
+                IntuneDiagnosticSeverity::Warning,
+                "configuration",
+                "DPAPI operational log contains an error",
+                "The capture also contains a TPM diagnostic. These observations do not establish what caused the DPAPI error.",
+                vec![format!(
+                    "Crypto DPAPI Operational event {} ({:?})",
+                    entry.event_id, entry.severity
+                )],
+                vec!["Review the DPAPI event details to identify the affected operation.".to_string()],
+                Vec::new(),
+            ));
+        }
     }
 
     // Check for AAD operational errors
