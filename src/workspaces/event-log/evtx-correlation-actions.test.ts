@@ -77,6 +77,28 @@ describe("filterTableToChain", () => {
     expect(scope?.counts).toMatchObject({ notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false });
   });
 
+  it("keeps a provider collision ambiguous after filtering and pruning to one match", () => {
+    const first = recordFor(1);
+    const survivor = recordFor(2);
+    const other = { ...survivor, id: 3, provider: "Other" };
+    seedStore([first, survivor, other]);
+    const duplicate = eventItem(2, survivor.timestampEpoch);
+    Object.assign(duplicate.origin, { provider: other.provider });
+    const { chain, origins } = pair({
+      items: [eventItem(1, first.timestampEpoch), eventItem(2, survivor.timestampEpoch), duplicate],
+    });
+    expect(filterTableToChain({ chain, origins, edgeInputComplete: true })).toEqual({ applied: true });
+    const applied = useEvtxStore.getState().recordScope!;
+    expect(applied.records).toEqual(new Set([first, survivor, other]));
+    expect(applied.counts).toMatchObject({ ambiguous: 1, notLoaded: 0 });
+
+    useEvtxStore.setState({ records: [first, survivor] });
+    expect(useEvtxStore.getState().setRecordScope(applied)).toBe(true);
+    const pruned = useEvtxStore.getState().recordScope!;
+    expect(pruned.references).toEqual([[first], [survivor]]);
+    expect(pruned.counts).toEqual({ ambiguous: 1, notLoaded: 0, noUsableIdentity: 0, bounded: false });
+  });
+
   it("switches to Table and moves focus to its tab, only when the scope was applied", () => {
     seedStore([recordFor(1), recordFor(2)]);
     const tab = arm("table");

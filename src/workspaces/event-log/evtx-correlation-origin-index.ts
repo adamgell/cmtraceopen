@@ -403,6 +403,8 @@ export interface ChainScope {
    * built without it counts every pruned record as one "not loaded" reference (6a record 24).
    */
   references: EvtxRecord[][];
+  /** Reference indexes whose timeline ID has distinct event origins. */
+  conflictingOrigins?: ReadonlySet<number>;
   counts: EvtxRecordScopeCounts;
 }
 
@@ -434,6 +436,7 @@ export function scopeForChain(
 ): ChainScope {
   const records = new Set<EvtxRecord>();
   const references: EvtxRecord[][] = [];
+  const conflictingOrigins = new Set<number>();
   let noUsableIdentity = 0;
   let unresolved = 0;
   for (const memberId of new Set([...chain.memberIds, ...chain.unresolvedMemberIds])) {
@@ -448,17 +451,20 @@ export function scopeForChain(
       noUsableIdentity += 1;
       continue;
     }
+    if (Array.isArray(origin)) conflictingOrigins.add(references.length);
     references.push([...resolution.records]);
     for (const record of resolution.records) records.add(record);
   }
   return {
     records: [...records],
     references,
+    ...(conflictingOrigins.size > 0 ? { conflictingOrigins } : {}),
     counts: countScopeReferences(
       references,
       noUsableIdentity,
       !options.edgeInputComplete,
       unresolved,
+      conflictingOrigins,
     ),
   };
 }

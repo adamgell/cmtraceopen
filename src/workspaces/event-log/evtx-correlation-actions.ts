@@ -62,11 +62,10 @@ export function filterTableToChain(input: {
   });
   const store = useEvtxStore.getState();
   const applied = store.setRecordScope({
+    ...chainScope,
     kind: "chain",
     title: chainTitle(input.chain),
     records: new Set(chainScope.records),
-    references: chainScope.references,
-    counts: chainScope.counts,
   });
   if (!applied) {
     return { applied: false, text: scopeFailureText(chainScope.counts, useEvtxStore.getState().isLoading) };
