@@ -32,7 +32,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     let mut input_coverage = UpdateInputCoverage::default();
     let mut policy_observations = Vec::new();
     let mut update_observations = Vec::new();
-    let mut conflicting_client_sources = Vec::new();
+    let mut invalid_client_sources = Vec::new();
     let mut unknown_providers = BTreeSet::new();
     let mut unmapped_ids = BTreeSet::new();
     let mut client_record_gap = false;
@@ -63,10 +63,10 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         match classify_event(event) {
             EventClassification::Policy(observation) => policy_observations.push(*observation),
             EventClassification::Update(observation) => {
-                if observation.source.is_none()
-                    && super::sources::client_service_source(event).is_err()
-                {
-                    conflicting_client_sources.push((observation.phase, &event.context));
+                if observation.source.is_none() {
+                    if let Err(issue) = super::sources::client_service_source(event) {
+                        invalid_client_sources.push((observation.phase, &event.context, issue));
+                    }
                 }
                 update_observations.push(*observation);
             }
@@ -171,7 +171,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         &device,
         &policy_observations,
         &client_observations,
-        &conflicting_client_sources,
+        &invalid_client_sources,
     );
     let update_chain = build_update_chain(
         bundle,
@@ -308,7 +308,11 @@ fn build_policy_chain(
     device: &UpdateDeviceFacts,
     observations: &[PolicyObservation],
     client_observations: &[UpdateObservation],
-    conflicting_client_sources: &[(UpdatePhase, &IntuneObservationContext)],
+    invalid_client_sources: &[(
+        UpdatePhase,
+        &IntuneObservationContext,
+        super::sources::ServiceGuidIssue,
+    )],
 ) -> PolicyChain {
     let workload_owner = device
         .update_workload_owner
@@ -321,7 +325,7 @@ fn build_policy_chain(
         device,
         observations,
         client_observations,
-        conflicting_client_sources,
+        invalid_client_sources,
     );
 
     let mut evidence: Vec<IntuneEvidenceRef> = observations
@@ -498,7 +502,11 @@ fn assess_effective_source(
     device: &UpdateDeviceFacts,
     policy_observations: &[PolicyObservation],
     update_observations: &[UpdateObservation],
-    conflicting_client_sources: &[(UpdatePhase, &IntuneObservationContext)],
+    invalid_client_sources: &[(
+        UpdatePhase,
+        &IntuneObservationContext,
+        super::sources::ServiceGuidIssue,
+    )],
 ) -> EffectiveSourceAssessment {
     let mut configured_evidence = Vec::new();
     let mut use_wu_server = LatestSource::default();
@@ -565,9 +573,9 @@ fn assess_effective_source(
     let has_detection_source = update_observations
         .iter()
         .any(|reading| detection(reading.phase) && reading.source.is_some())
-        || conflicting_client_sources
+        || invalid_client_sources
             .iter()
-            .any(|(phase, _)| detection(*phase));
+            .any(|(phase, _, _)| detection(*phase));
     let counts_for_scan =
         |phase| detection(phase) || (!has_detection_source && phase == UpdatePhase::Install);
     for observation in update_observations {
@@ -579,10 +587,13 @@ fn assess_effective_source(
             scanned_evidence.push(observation.context.evidence_ref.clone());
         }
     }
-    for &(phase, context) in conflicting_client_sources {
+    for &(phase, context, issue) in invalid_client_sources {
         if counts_for_scan(phase) {
             scans.observe_conflict(context);
-            scanned_evidence.push(context.evidence_ref.clone());
+            // A malformed field invalidates a stale scan but names no service.
+            if matches!(issue, super::sources::ServiceGuidIssue::Conflict) {
+                scanned_evidence.push(context.evidence_ref.clone());
+            }
         }
     }
     let scanned = scans.source;

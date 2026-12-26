@@ -1559,6 +1559,39 @@ fn an_undated_wsus_detection_has_at_most_medium_mismatch_confidence() {
 }
 
 #[test]
+fn a_newer_malformed_service_guid_cannot_inherit_a_prior_scan_source() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let mut newer = bundle.events[0].clone();
+    newer.context.evidence_ref.evidence_id = "wu-27".into();
+    let time = newer.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    newer
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == "serviceGuid")
+        .unwrap()
+        .value = "not-a-guid".into();
+    bundle.events.push(newer);
+
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        assert_eq!(snapshot.update_chain.unkeyed_observations.len(), 2);
+        assert_eq!(snapshot.input_coverage.unusable_records, 0);
+        let source = &snapshot.policy_chain.effective_source;
+        assert_eq!(source.scanned, None);
+        assert_eq!(source.configured, Some(UpdateSource::Wsus));
+        assert!(!snapshot.findings.iter().any(|finding| {
+            finding.finding_id.ends_with("/effective-source-mismatch")
+                && finding.confidence == IntuneFindingConfidence::High
+        }));
+        bundle.events.reverse();
+    }
+}
+
+#[test]
 fn a_newer_scan_with_conflicting_service_guids_cannot_inherit_an_older_source() {
     let scenario = "effective-wsus-source-when-wufb-expected";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));

@@ -152,10 +152,14 @@ pub fn source_for_service_id(raw: &str) -> Option<UpdateSource> {
         .or_else(|| Some(UpdateSource::Unknown(raw.to_owned())))
 }
 
-/// An error denotes disagreement between two valid service GUIDs.
+#[derive(Clone, Copy)]
+pub(super) enum ServiceGuidIssue {
+    Malformed,
+    Conflict,
+}
 pub(super) fn client_service_source(
     event: &NormalizedWindowsEvent,
-) -> Result<Option<UpdateSource>, ()> {
+) -> Result<Option<UpdateSource>, ServiceGuidIssue> {
     if !matches!(
         (event.event_version, event.event_id),
         (None | Some(1), 19 | 20 | 25 | 26)
@@ -177,7 +181,7 @@ pub(super) fn client_service_source(
         };
         if let Some((first, chosen)) = found {
             if !first.eq_ignore_ascii_case(id) {
-                return Err(());
+                return Err(ServiceGuidIssue::Conflict);
             }
             // Equivalent GUIDs retain a captured spelling independent of field order.
             found = Some((first, chosen.min(raw)));
@@ -186,7 +190,7 @@ pub(super) fn client_service_source(
         }
     }
     if malformed {
-        return Ok(None);
+        return Err(ServiceGuidIssue::Malformed);
     }
     Ok(found.and_then(|(_, raw)| source_for_service_id(raw)))
 }
