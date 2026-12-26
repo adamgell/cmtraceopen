@@ -303,9 +303,9 @@ impl UpdateKey {
             (None, Some(id), None) => id.clone(),
             (None, None, _) => "unidentified".to_owned(),
         };
-        match &self.update_id {
-            Some(id) => format!("{base}.{id}"),
-            None => base,
+        match (&self.kb_article, &self.update_id) {
+            (Some(_), Some(id)) => format!("{base}.{id}"),
+            _ => base,
         }
     }
 

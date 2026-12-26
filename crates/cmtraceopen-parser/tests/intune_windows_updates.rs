@@ -402,6 +402,22 @@ fn assert_update_chain(scenario: &str, actual: &Value, expected: &Value) {
     }
 }
 
+#[test]
+fn update_labels_include_the_guid_exactly_once() {
+    use cmtraceopen_parser::intune::device::windows::updates::UpdateKey;
+
+    let id = "{aaaaaaaa-0000-0000-0000-000000000001}";
+    let mut key = UpdateKey {
+        update_id: Some(id.into()),
+        ..UpdateKey::default()
+    };
+    assert_eq!(key.label(), id);
+    key.revision = Some("1".into());
+    assert_eq!(key.label(), format!("{id}.1"));
+    key.kb_article = Some("KB5000001".into());
+    assert_eq!(key.label(), format!("KB5000001.1.{id}"));
+}
+
 /// Rebuild the human label the analyzer uses in finding ids, from the key.
 fn transaction_label(transaction: &Value) -> String {
     let key = &transaction["key"];
@@ -3740,6 +3756,102 @@ fn a_keyed_scan_failure_cites_only_the_active_failure() {
         cited_evidence(&snapshot, &format!("{UPDATE_FINDING_PREFIX}/scan-failed")),
         ["active-scan-failure"]
     );
+}
+
+#[test]
+fn keyed_scan_success_cannot_decide_an_install_or_hide_a_tie() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    for (install, later) in [(false, false), (false, true), (true, true)] {
+        let mut bundle = failed_and_empty_scans();
+        if install {
+            bundle.events[0] = single_install_event().events.into_iter().next().unwrap();
+            bundle.events[0].named_data.clear();
+            bundle.events[0].message = None;
+        }
+        bundle.events[1]
+            .named_data
+            .iter_mut()
+            .find(|v| v.name == "updateCount")
+            .unwrap()
+            .value = "1".into();
+        for (index, event) in bundle.events.iter_mut().enumerate() {
+            event.named_data.push(IntuneNamedValue {
+                name: NAMED_UPDATE_GUID.into(),
+                value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+            });
+            let time = event.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = if later && index == 1 {
+                "2026-07-31T02:00:00Z"
+            } else {
+                "2026-07-31T01:00:00Z"
+            }
+            .into();
+            time.normalized_utc = Some(time.raw_text.clone());
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_update_bundle(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("expected one keyed transaction");
+            };
+            assert_eq!(tx.evidence.len(), 2);
+            if install {
+                assert_eq!(tx.state, UpdateTransactionState::Installed);
+                assert_eq!(snapshot.update_chain.state, UpdateChainState::Installed);
+            } else {
+                assert_eq!(
+                    tx.state,
+                    UpdateTransactionState::InsufficientEvidence,
+                    "later={later}"
+                );
+                assert_eq!(tx.confidence, IntuneFindingConfidence::Low);
+                assert!(tx.error.is_none());
+                assert_eq!(
+                    snapshot.update_chain.state,
+                    UpdateChainState::InsufficientEvidence
+                );
+            }
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/scan-failed")));
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn later_positive_keyed_scan_cannot_revive_a_tied_empty_detection() {
+    let mut bundle = failed_and_empty_scans();
+    for event in &mut bundle.events {
+        event.named_data.push(IntuneNamedValue {
+            name: "updateGuid".into(),
+            value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+        });
+    }
+    let mut later = bundle.events[1].clone();
+    later.context.evidence_ref.evidence_id = "later-positive".into();
+    let time = later.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    later
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == "updateCount")
+        .unwrap()
+        .value = "1".into();
+    bundle.events.push(later);
+    for _ in 0..2 {
+        let snapshot = analyze_update_bundle(&bundle);
+        let tx = &snapshot.update_chain.transactions[0];
+        assert_eq!(tx.evidence.len(), 3);
+        assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+        assert_eq!(
+            snapshot.update_chain.state,
+            UpdateChainState::InsufficientEvidence
+        );
+        bundle.events.reverse();
+    }
 }
 
 #[test]

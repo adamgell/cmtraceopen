@@ -1054,6 +1054,27 @@ fn build_transaction(
 /// state; they never establish one, which is what keeps them from becoming
 /// hidden requirements.
 fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionState {
+    use super::sources::{named, NAMED_UPDATE_COUNT};
+
+    // A successful scan can clear a scan failure. Only an explicit positive
+    // count contradicts an empty detection. Neither decides an installation.
+    let mut last_scan_success = None;
+    let mut last_positive_detection = None;
+    for reading in observations.iter().filter(|reading| {
+        reading.is_update_client_evidence()
+            && reading.phase == UpdatePhase::Scan
+            && reading.outcome == UpdateOutcome::Succeeded
+    }) {
+        let instant = context_instant(&reading.context);
+        last_scan_success = last_scan_success.max(instant);
+        if reading.event_id == Some(26)
+            && named(&reading.named_data, NAMED_UPDATE_COUNT)
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .is_some_and(|count| count > 0)
+        {
+            last_positive_detection = last_positive_detection.max(instant);
+        }
+    }
     let mut state = UpdateTransactionState::InsufficientEvidence;
     let mut latest = None;
     let mut reboot_completed = false;
@@ -1070,9 +1091,23 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
         }
         let next = match (observation.phase, observation.outcome) {
             (_, UpdateOutcome::Deferred) => UpdateTransactionState::Deferred,
-            (UpdatePhase::Scan, UpdateOutcome::Failed) => UpdateTransactionState::ScanFailed,
-            (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
-                UpdateTransactionState::NoApplicableUpdate
+            (UpdatePhase::Scan, UpdateOutcome::Failed)
+            | (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
+                let (opponent, verdict) = if observation.phase == UpdatePhase::Scan {
+                    (last_scan_success, UpdateTransactionState::ScanFailed)
+                } else {
+                    (
+                        last_positive_detection,
+                        UpdateTransactionState::NoApplicableUpdate,
+                    )
+                };
+                if opponent == instant {
+                    return UpdateTransactionState::InsufficientEvidence;
+                }
+                if opponent > instant {
+                    continue;
+                }
+                verdict
             }
             (UpdatePhase::Download, UpdateOutcome::Failed) => {
                 UpdateTransactionState::DownloadFailed
