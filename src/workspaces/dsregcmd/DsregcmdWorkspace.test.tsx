@@ -137,7 +137,10 @@ describe("DsregcmdWorkspace fixtures", () => {
     render(<DsregcmdWorkspace />);
 
     const status = within(screen.getByRole("list", { name: "Status" }));
-    const chip = status.getByText("PRT").closest<HTMLElement>('[role="listitem"]')!;
+    const chip = status.getByText("PRT").closest<HTMLElement>('[role="listitem"]');
+    if (!chip) {
+      throw new Error("Expected PRT to appear in a status list item");
+    }
     expect(chip).toHaveTextContent(label);
     expect(within(chip).getByRole("img", { name: icon })).toBeVisible();
     const caption = chip.getAttribute("aria-description");
@@ -317,7 +320,11 @@ const PROJECTED_STATUS = ` TenantId : [tenant:2f1b8a6d5c4e3f20]
 describe("DsregcmdWorkspace export boundary", () => {
   it("#862 renders the Entra verdict, seven status chips and the Export menu", async () => {
     seedReady(null, null);
-    const result = structuredClone(useDsregcmdStore.getState().result!);
+    const storedResult = useDsregcmdStore.getState().result;
+    if (!storedResult) {
+      throw new Error("Expected the dsregcmd store to contain a fixture result");
+    }
+    const result = structuredClone(storedResult);
     result.facts.joinState.domainJoined = false;
     result.derived.joinType = "EntraIdJoined";
     result.derived.joinTypeLabel = "Entra ID Joined";
@@ -333,13 +340,16 @@ describe("DsregcmdWorkspace export boundary", () => {
     for (const key of ["Join", "Device auth", "PRT", "MDM", "WHfB", "Certificate", "Stage"]) {
       expect(verdict.getByText(key)).toBeVisible();
     }
-    const mdm = verdict.getByText("MDM").closest('[role="listitem"]')!;
+    const mdm = verdict.getByText("MDM").closest<HTMLElement>('[role="listitem"]');
+    if (!mdm) {
+      throw new Error("Expected MDM to appear in a verdict list item");
+    }
     expect(mdm).toHaveTextContent("No URLs");
     expect(mdm).toHaveAttribute(
       "aria-description",
       "Empty MDM URLs mean MDM isn't configured or this user isn't in MDM scope. They don't show whether the device is managed.",
     );
-    expect(within(mdm as HTMLElement).getByRole("img", { name: "Neutral" })).toBeVisible();
+    expect(within(mdm).getByRole("img", { name: "Neutral" })).toBeVisible();
     expect(verdict.getByRole("button", { name: "Copy summary" })).toBeVisible();
 
     fireEvent.click(verdict.getByRole("button", { name: "Export" }));
