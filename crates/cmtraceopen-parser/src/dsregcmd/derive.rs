@@ -79,13 +79,15 @@ pub(super) fn derive_facts(
         .as_deref()
         .and_then(parse_dsregcmd_timestamp);
     let prt_age_hours = match (prt_reference_time, prt_last_update) {
-        (Some(reference_time), Some(last_update)) => {
-            let age_hours = reference_time.duration_since(last_update).as_mins() as f64 / 60.0;
-            Some(age_hours.max(0.0))
+        (Some(reference_time), Some(last_update)) if reference_time >= last_update => {
+            Some(reference_time.duration_since(last_update).as_mins() as f64 / 60.0)
         }
         _ => None,
     };
-    let stale_prt = prt_age_hours.map(|hours| hours > 4.0);
+    let stale_prt = match (azure_ad_prt_present, prt_age_hours) {
+        (Some(true), Some(hours)) => Some(hours > 4.0),
+        _ => None,
+    };
     let tpm_protected = facts.device_details.tpm_protected;
     let (certificate_valid_from, certificate_valid_to) = facts
         .device_details

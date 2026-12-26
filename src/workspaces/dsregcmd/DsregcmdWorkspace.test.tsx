@@ -97,6 +97,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  vi.clearAllMocks();
   useUiStore.setState({ currentPlatform: "windows" });
   useDsregcmdStore.getState().clear();
 });
@@ -106,36 +107,103 @@ const NO_HEADER_BUTTONS = /^(Capture|Paste|Open (Text File|Evidence Folder))/;
 
 describe("DsregcmdWorkspace fixtures", () => {
   it.each([
-    { mdmEnrolled: false, mdmUrlsPresent: true, label: "Not enrolled" },
-    { mdmEnrolled: null, mdmUrlsPresent: true, label: "Present" },
-    { mdmEnrolled: true, mdmUrlsPresent: null, label: "Registry only" },
-    { mdmEnrolled: null, mdmUrlsPresent: null, label: "Unknown" },
+    { mdmEnrolled: false, mdmUrlsPresent: true, label: "No enrollment (registry)", visibility: "Not enrolled" },
+    { mdmEnrolled: null, mdmUrlsPresent: true, label: "URLs present", visibility: "Present" },
+    { mdmEnrolled: true, mdmUrlsPresent: null, label: "Enrolled (registry)", visibility: "Registry only" },
+    { mdmEnrolled: null, mdmUrlsPresent: null, label: "No URLs", visibility: "Unknown" },
   ])(
-    "shows $label on the MDM Signals card for enrollment $mdmEnrolled and URL presence $mdmUrlsPresent",
-    ({ mdmEnrolled, mdmUrlsPresent, label }) => {
+    "shows $label in the verdict and $visibility in the management flow",
+    ({ mdmEnrolled, mdmUrlsPresent, label, visibility }) => {
       seedReady(mdmEnrolled, mdmUrlsPresent);
       render(<DsregcmdWorkspace />);
 
-      const factsCard = screen.getByText("MDM Signals").parentElement;
-      expect(factsCard).toHaveTextContent(label);
+      const status = within(screen.getByRole("list", { name: "Status" }));
+      expect(status.getByText("MDM").parentElement).toHaveTextContent(label);
+      expect(screen.getByText(new RegExp(`MDM visibility is ${visibility} and`, "i"))).toBeVisible();
     },
   );
 
-  it("DSREG-003 shows health cards and the issues overview", () => {
+  it.each([
+    { present: false, label: "Missing", icon: "Bad" },
+    { present: null, label: "Not reported", icon: "Neutral" },
+    { present: true, label: "Present · stale 6 h", icon: "Warn" },
+  ])("keeps the PRT verdict tooltip consistent with $label despite an old update time", ({ present, label, icon }) => {
+    const result = analysisResult();
+    result.facts.ssoState.azureAdPrt = present;
+    result.derived.azureAdPrtPresent = present;
+    expect(result.derived.stalePrt).toBe(true);
+    expect(result.derived.prtAgeHours).toBe(6);
+    useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const status = within(screen.getByRole("list", { name: "Status" }));
+    const chip = status.getByText("PRT").closest<HTMLElement>('[role="listitem"]')!;
+    expect(chip).toHaveTextContent(label);
+    expect(within(chip).getByRole("img", { name: icon })).toBeVisible();
+    const caption = chip.getAttribute("aria-description");
+    expect(caption).toBeTruthy();
+    if (present) {
+      expect(caption).toMatch(/stale.*6 hr/i);
+    } else {
+      expect(caption).not.toMatch(/stale|6 hr/i);
+    }
+  });
+
+  it.each([
+    { reference: true, age: "6 hr", verdict: /Present . stale 6 h$/ },
+    { reference: false, age: "(unknown)", verdict: /Present$/ },
+  ])("shows live PRT age $age from capture evidence at a later display time", ({ reference, age, verdict }) => {
+    const result = analysisResult();
+    if (!reference) {
+      result.facts.diagnostics.clientTime = null;
+      result.derived.prtReferenceTime = null;
+      result.derived.prtAgeHours = null;
+      result.derived.stalePrt = null;
+      result.diagnostics = result.diagnostics.filter((item) => item.id !== "stale-prt");
+    }
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-15T14:00:00Z"));
+      useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext("capture"));
+      render(<DsregcmdWorkspace />);
+      const status = within(screen.getByRole("list", { name: "Status" }));
+      expect(status.getByText("PRT").parentElement).toHaveTextContent(verdict);
+      expect(screen.getByText("PRT Age Hours").nextElementSibling?.textContent).toBe(age);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("DSREG-003 shows the verdict and the issues overview", () => {
     seedReady();
     render(<DsregcmdWorkspace />);
 
-    expect(screen.getAllByText("Join Type").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Current Stage").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Capture Confidence").length).toBeGreaterThan(0);
-    expect(screen.getByText("PRT State")).toBeInTheDocument();
-    expect(screen.getByText("MDM Signals")).toBeInTheDocument();
-    const factsCard = screen.getByText("MDM Signals").parentElement;
-    expect(factsCard).toHaveTextContent("Present");
-    expect(screen.getByText("NGC")).toBeInTheDocument();
-    expect(screen.getAllByText("Certificate").length).toBeGreaterThan(0);
-    expect(screen.getByText("90 days")).toBeInTheDocument();
+    const banner = screen.getByRole("region", { name: "Verdict" });
+    const verdict = within(banner);
+    expect(verdict.getByRole("heading", { level: 1 })).toHaveTextContent(
+      "Hybrid Entra joined · MDM enrollment confirmed in registry",
+    );
+    expect(verdict.getByRole("img", { name: "Warning" })).toBeVisible();
+    expect(banner).toHaveTextContent("0 errors · 1 warning · 3 info · Capture confidence: High");
+    expect(verdict.queryByText(/Top issue:/)).toBeNull();
+    const status = within(verdict.getByRole("list", { name: "Status" }));
+    expect(status.getAllByRole("listitem")).toHaveLength(7);
+    for (const [key, value] of [
+      ["Join", "Hybrid Entra ID Joined"],
+      ["Device auth", "SUCCESS"],
+      ["PRT", "Present · stale 6 h"],
+      ["MDM", "Enrolled (registry)"],
+      ["WHfB", "Configured"],
+      ["Certificate", "90 days left"],
+      ["Stage", "Post-Join"],
+    ]) {
+      expect(status.getByText(key).parentElement).toHaveTextContent(value);
+    }
+    expect(screen.queryByText("Health Summary")).toBeNull();
+    expect(screen.queryByText("MDM Signals")).toBeNull();
     expect(screen.getByText("Issues Overview")).toBeInTheDocument();
+    expect(screen.getByText("How to read the verdict")).toBeVisible();
+    expect(screen.queryByText("What the health cards mean")).not.toBeInTheDocument();
     const stalePrtCard = screen.getAllByRole("article").find(
       (card) => within(card).queryByText("Azure AD PRT appears stale") !== null,
     );
@@ -215,13 +283,14 @@ describe("DsregcmdWorkspace fixtures", () => {
     seedReady();
     render(<DsregcmdWorkspace />);
 
-    expect(screen.getByText("Export")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy JSON" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy status text" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy summary" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save JSON..." })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save summary..." })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Show raw input" })).toBeInTheDocument();
+    const controls = within(screen.getByRole("region", { name: "Export" }));
+    expect(controls.getByText("Export")).toBeVisible();
+    for (const name of [
+      "Copy JSON", "Copy status text", "Copy summary", "Save JSON...",
+      "Save summary...", "Show raw input",
+    ]) {
+      expect(controls.getByRole("button", { name })).toBeVisible();
+    }
   });
 });
 
@@ -246,6 +315,43 @@ const PROJECTED_STATUS = ` TenantId : [tenant:2f1b8a6d5c4e3f20]
 `;
 
 describe("DsregcmdWorkspace export boundary", () => {
+  it("#862 renders the Entra verdict, seven status chips and the Export menu", async () => {
+    seedReady(null, null);
+    const result = structuredClone(useDsregcmdStore.getState().result!);
+    result.facts.joinState.domainJoined = false;
+    result.derived.joinType = "EntraIdJoined";
+    result.derived.joinTypeLabel = "Entra ID Joined";
+    result.diagnostics = [];
+    const input = "AzureAdJoined : YES\nDomainJoined : NO";
+    useDsregcmdStore.getState().setResults(input, result, sourceContext());
+    vi.mocked(invoke).mockResolvedValue(PROJECTED_STATUS);
+    render(<DsregcmdWorkspace />);
+
+    const verdict = within(screen.getByRole("region", { name: "Verdict" }));
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+    expect(verdict.getByRole("heading", { level: 1, name: "Entra joined · No MDM URLs reported" }).tagName).toBe("H1");
+    for (const key of ["Join", "Device auth", "PRT", "MDM", "WHfB", "Certificate", "Stage"]) {
+      expect(verdict.getByText(key)).toBeVisible();
+    }
+    const mdm = verdict.getByText("MDM").closest('[role="listitem"]')!;
+    expect(mdm).toHaveTextContent("No URLs");
+    expect(mdm).toHaveAttribute(
+      "aria-description",
+      "Empty MDM URLs mean MDM isn't configured or this user isn't in MDM scope. They don't show whether the device is managed.",
+    );
+    expect(within(mdm as HTMLElement).getByRole("img", { name: "Neutral" })).toBeVisible();
+    expect(verdict.getByRole("button", { name: "Copy summary" })).toBeVisible();
+
+    fireEvent.click(verdict.getByRole("button", { name: "Export" }));
+    const menu = within(await screen.findByRole("menu"));
+    for (const name of ["Copy JSON", "Save JSON...", "Save summary...", "Show raw input"]) {
+      expect(menu.getByRole("menuitem", { name })).toBeVisible();
+    }
+    fireEvent.click(menu.getByRole("menuitem", { name: "Copy status text" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(PROJECTED_STATUS));
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", { input });
+  });
+
   it("DSREG-007 projects the raw status text before it reaches the clipboard", async () => {
     useDsregcmdStore
       .getState()
