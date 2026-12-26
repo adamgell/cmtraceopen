@@ -24,7 +24,7 @@ import {
   summarizeRecords,
   summaryIsBounded,
 } from "./evtx-insights-data";
-import { soleRecordForOrigin } from "./evtx-correlation-origin-index";
+import { buildOriginIndex, soleRecordForOrigin } from "./evtx-correlation-origin-index";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 
 vi.mock("../../lib/commands", async (importOriginal) => ({
@@ -70,17 +70,17 @@ describe("summarizeRecords", () => {
     expect(findingForRecord([finding], zero, rows)).toBe(finding);
     expect(findingForRecord([finding], missing, rows)).toBeNull();
     expect(scopeForFinding(finding, rows, false).records).toEqual([zero]);
-    const index = buildEvidenceIndex(rows);
     const origin = {
       kind: "event" as const, stableId: "shared", source: zero.sourceLabel, machine: zero.computer,
       provider: zero.provider, channel: zero.channel, bundle: null, processId: null,
       eventId: 0, recordId: zero.eventRecordId,
     };
-    expect(soleRecordForOrigin(origin, index)).toBe(zero);
+    const originIndex = buildOriginIndex(rows);
+    expect(soleRecordForOrigin(origin, originIndex)).toBe(zero);
     const missingOrigin = { ...origin, eventIdMissing: true };
-    expect(soleRecordForOrigin(missingOrigin, index)).toBe(missing);
-    expect(soleRecordForOrigin(missingOrigin, buildEvidenceIndex([zero]))).toBeNull();
-    expect(soleRecordForOrigin(origin, buildEvidenceIndex([missing]))).toBeNull();
+    expect(soleRecordForOrigin(missingOrigin, originIndex)).toBe(missing);
+    expect(soleRecordForOrigin(missingOrigin, buildOriginIndex([zero]))).toBeNull();
+    expect(soleRecordForOrigin(origin, buildOriginIndex([missing]))).toBeNull();
   });
 
   it("counts levels most severe first and ranks IDs by count then ID", () => {
@@ -654,7 +654,7 @@ describe("describeScopeCounts", () => {
       ).toEqual([
         "2 events of this chain are not loaded.",
         "1 event of this chain cannot be matched to a loaded event: no usable record identity.",
-        "4 entries of this chain could not be matched to a record because their timeline items were not read.",
+        "4 entries of this chain could not be matched to a record.",
         "3 entries of this chain have an ambiguous event identity. Every loaded match is included.",
         "Edges were not all loaded, so this chain may include more events.",
       ]);
@@ -663,7 +663,7 @@ describe("describeScopeCounts", () => {
     it("uses the singular for one", () => {
       expect(describeScopeCounts(counts({ notLoaded: 1 }), "chain")).toEqual(["1 event of this chain is not loaded."]);
       expect(describeScopeCounts(counts({ unresolved: 1 }), "chain")).toEqual([
-        "1 entry of this chain could not be matched to a record because its timeline item was not read.",
+        "1 entry of this chain could not be matched to a record.",
       ]);
       expect(describeScopeCounts(counts({ ambiguous: 1 }), "chain")).toEqual([
         "1 entry of this chain has an ambiguous event identity. Every loaded match is included.",

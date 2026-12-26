@@ -279,3 +279,18 @@ fn missing_record_identity_distinguishes_unknown_time_from_epoch_zero() {
     assert_eq!(origin_id(&timeline.unplaced[0].origin), retained);
     assert_ne!(origin_id(&timeline.items[0].origin), retained);
 }
+
+#[test]
+fn restored_builder_returns_the_same_index_as_the_event_origin() {
+    let mut builder = super::TimelineBuilder {
+        input_record_count: 2,
+        ..Default::default()
+    };
+    let event = super::record(1_000, "same event", super::EvtxLevel::Information);
+    let index = builder.push_analysis_record(&event, false);
+    let super::TimelineOrigin::Event { input_ordinal, .. } = builder.events[0].origin() else {
+        panic!("expected an event origin");
+    };
+    assert_eq!(*input_ordinal, Some(2));
+    assert_eq!(Some(index), *input_ordinal);
+}

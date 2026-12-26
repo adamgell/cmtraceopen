@@ -142,6 +142,7 @@ export async function groupedLinkedRecordIds(
       timelineTextMatches(origin.provider, record.provider, "provider") &&
       Boolean(record.providerMissing) === Boolean(origin.providerMissing) &&
       Boolean(record.eventIdMissing) === Boolean(origin.eventIdMissing) &&
+      (origin.inputOrdinal === undefined || records[origin.inputOrdinal] === record) &&
       record.eventId === origin.eventId && record.timestampEpoch === at;
     origins.set(id, resolved ? key : undefined);
   }
