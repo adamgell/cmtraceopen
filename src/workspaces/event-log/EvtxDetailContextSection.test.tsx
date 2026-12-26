@@ -183,14 +183,16 @@ describe("when the section reads its window", () => {
   });
 
   it.each([
-    [4_999, 1],
-    [5_000, 1],
-    [5_000, 2],
-    [5_001, 2],
-  ])("proves the nearest 12 when the sixth page passes %i tied entries %i ms before the selection", async (count, distance) => {
+    [4_999, 1, 1_001],
+    [5_000, 1, 1_001],
+    [5_000, 2, 1_001],
+    [5_001, 2, 1_001],
+    [5_000, 2, 1_011],
+    [5_001, 2, 1_011],
+  ])("proves the nearest 12 when the sixth page passes %i tied entries %i ms before the selection with %i later entries", async (count, distance, laterCount) => {
     const earlier = Array.from({ length: count }, (_, i) => eventItem(10_000 + count - 1 - i, t - distance));
     const selected = eventItem(20, t);
-    const later = Array.from({ length: 1_001 }, (_, i) => eventItem(20_000 + i, t + distance + 1));
+    const later = Array.from({ length: laterCount }, (_, i) => eventItem(20_000 + i, t + distance + 1));
     const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, selected, ...later]);
 
     render(tree({ deps }));
