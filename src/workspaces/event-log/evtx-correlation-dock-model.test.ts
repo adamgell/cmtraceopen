@@ -451,6 +451,23 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
     });
   });
 
+  it("finds an unnumbered event through its validated input ordinal", () => {
+    const record = unnumbered(T0);
+    const item = eventItem(1, T0);
+    if (item.origin.kind !== "event") throw new Error("an event origin");
+    const addressed = {
+      ...item,
+      origin: { ...item.origin, recordId: 0, recordIdText: null, inputOrdinal: 0 },
+    };
+    const model = ready({
+      record,
+      window: windowAround(record, [addressed], { inputRecords: [record] }),
+      counts: counts([]),
+      unreadSources: false,
+    });
+    expect(model.selected).toEqual({ status: "found", originId: rid(1) });
+  });
+
   describe("unmatchable: an event with no record identity cannot be told from the entries", () => {
     const record = unnumbered(recordFor(1).timestampEpoch);
     const t = record.timestampEpoch;

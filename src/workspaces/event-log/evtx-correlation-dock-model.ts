@@ -161,9 +161,9 @@ interface DockRow {
 /**
  * Which entry of the window is the selected event, decided in this order (an untimed record never
  * reaches here: it is `DockModel`'s "untimed"):
- * - `unmatchable`: an event record with no usable record identity, which the join can never name.
- *   Decided from the record alone, before any entry is looked at. No entry is drawn as context,
- *   since any of them could be the event itself (an origin input ordinal, #957, is the way out);
+ * - `unmatchable`: an event with no usable record identity and no verified candidate in the window.
+ *   An input ordinal verified against the session snapshot can name an unnumbered event.
+ *   No entry is drawn as context when it could be the event itself;
  * - `found`: exactly one entry names the record;
  * - `ambiguous`: several do. They are left out of the context and counted;
  * - `notInTimeline`: none does, in a window that was read WHOLE, for a record the join could match;
@@ -384,8 +384,7 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
   const pairedCounts = paired ? counts : null;
   const updating = pairedCounts !== null && pairedCounts.updating;
   const byId = itemsByOriginId(window.items);
-  const unmatchable = isUnmatchableEvent(record);
-  const naming = unmatchable ? new Set<string>() : originsNaming(record, window.items, window.inputRecords);
+  const naming = originsNaming(record, window.items, window.inputRecords);
   // Distinct matching origins remain ambiguous even when only one matches the instant.
   if (naming.size === 1) {
     const id = [...naming][0]!;
@@ -410,7 +409,7 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
     }
   }
   const items = [...byId.values()];
-  const selected: DockSelected = unmatchable
+  const selected: DockSelected = candidates === 0 && isUnmatchableEvent(record)
     ? { status: "unmatchable" }
     : candidates === 1
       ? { status: "found", originId: [...naming][0] as string }
