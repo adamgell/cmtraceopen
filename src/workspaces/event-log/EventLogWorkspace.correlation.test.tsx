@@ -156,6 +156,7 @@ const lastRailScope = (): RailScope => {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.queryOrigins.mockReset();
+  mocks.buildAnalysis.mockReset();
   localStorage.clear();
   mocks.closeAnalysis.mockResolvedValue(undefined);
   let built = 0;
@@ -206,6 +207,46 @@ describe("what the workspace gives the shared hook", () => {
     await waitFor(() => expect(lastHookCall().needItems).toBe(false));
     fireEvent.click(tab("Charts"));
     expect(lastHookCall().needItems).toBe(false);
+  });
+
+  it("rebuilds the session from Correlation after a failed first build and repeated failure", async () => {
+    mocks.buildAnalysis.mockRejectedValueOnce(new Error("first failure")).mockRejectedValueOnce(new Error("second failure"));
+    render(<EventLogWorkspace />);
+    fireEvent.click(tab("Correlation"));
+    const view = await screen.findByTestId("correlation-view");
+    await screen.findByText(/Unified timeline could not be built: first failure/);
+    const retry = within(view).getByRole("button", { name: "Retry" });
+    retry.focus();
+    fireEvent.click(retry);
+    const next = await screen.findByText(/Correlation could not be built: second failure/);
+    expect(next).toBeVisible();
+    const again = within(screen.getByTestId("correlation-view")).getByRole("button", { name: "Retry" });
+    expect(again).toHaveFocus();
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2);
+    for (const read of [mocks.queryTimeline, mocks.queryOrigins, mocks.queryEdges]) expect(read).not.toHaveBeenCalled();
+
+    fireEvent.click(again);
+    const list = await screen.findByRole("listbox", { name: /Correlation chains/ });
+    expect(list).toHaveFocus();
+    expect(await within(list).findByRole("option", { name: /Exact/ })).toBeVisible();
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(3);
+    expect(mocks.buildAnalysis.mock.calls[2]?.[0].records).toBe(mocks.buildAnalysis.mock.calls[0]?.[0].records);
+    expect(screen.queryByText(/could not be built/i)).toBeNull();
+  });
+
+  it("keeps Retry focused after a replacement session fails twice", async () => {
+    render(<EventLogWorkspace />);
+    fireEvent.click(tab("Correlation"));
+    await screen.findByRole("option", { name: /Exact/ });
+    mocks.buildAnalysis.mockRejectedValueOnce(new Error("replacement failed")).mockRejectedValueOnce(new Error("failed again"));
+    act(() => useEvtxStore.setState({ filterLevels: new Set(["Information"]) }));
+    await screen.findByText("Correlation could not be built: replacement failed");
+    const retry = within(screen.getByTestId("correlation-view")).getByRole("button", { name: "Retry" });
+    retry.focus();
+    fireEvent.click(retry);
+    await screen.findByText("Correlation could not be built: failed again");
+    expect(within(screen.getByTestId("correlation-view")).getByRole("button", { name: "Retry" })).toHaveFocus();
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -262,11 +303,66 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(notice).not.toHaveTextContent("Text logs are not scoped.");
   });
 
+  async function expectTextOnlyClippingDisclosure() {
+    const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+    const clipboard = vi.mocked(writeText).mockClear().mockResolvedValueOnce(undefined);
+    fireEvent.click(tab("Correlation"));
+    await within(await screen.findByTestId("correlation-view")).findByRole("figure", { name: /^Lane plot for / }, { timeout: 3_000 });
+    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await waitFor(() => expect(clipboard).toHaveBeenCalledOnce());
+    const copied = requireFixture(clipboard.mock.calls[0])[0];
+    for (const text of [screen.queryByTestId("correlation-notices")?.textContent ?? "", copied]) {
+      expect.soft(text).toContain("Text log entries were limited to the active time range.");
+      expect.soft(text).not.toContain("Text logs are not scoped.");
+      expect.soft(text).not.toContain("Events outside the view");
+    }
+  }
+
+  it.each([0, 1])("discloses text-only time clipping with %i retained log lines", async (count) => {
+    useEvtxStore.setState({ records: [recordFor(1), recordFor(2)] });
+    const entries = [{ ...logEntry(1), timestamp: T0 + 4_000 }, { ...logEntry(2), timestamp: T0 + 500 }];
+    useLogStore.setState({ entries, sourceOpenMode: "merged" });
+    useEvtxStore.getState().setTimeRange({ startMs: T0 + (count ? 0 : 1_000), endMs: T0 + 4_000 });
+    render(<EventLogWorkspace />);
+    await expectTextOnlyClippingDisclosure();
+    expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 2, textLogCount: count });
+  });
+
+  it("discloses an archived log clipped at the exclusive brush end while all Windows events remain visible", async () => {
+    const channel = "bundle.zip::logs/app.log";
+    const archived = { ...recordFor(3), channel, sourceLabel: channel, originKind: "log" as const };
+    const events = [recordFor(1), recordFor(2)];
+    useEvtxStore.setState({
+      records: [...events, archived],
+      selectedChannels: new Set(["System", channel]),
+      loadedChannels: new Set(["System", channel]),
+    });
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(lastHookCall().scope).toMatchObject({
+      visibleCount: 2, loadedCount: 2, visibleTextCount: 1, textLogCount: 0,
+    }));
+    expect(lastHookCall().scope?.textLogsTimeClipped).toBeUndefined();
+    const firstSession = lastHookCall().status?.sessionId;
+    act(() => { useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 3_000 }); });
+    await waitFor(() => {
+      expect(lastHookCall().status).not.toBeNull();
+      expect(lastHookCall().status?.sessionId).not.toBe(firstSession);
+    });
+    const calls = mocks.buildAnalysis.mock.calls;
+    expect(requireFixture(calls[calls.length - 1])[0].records).toEqual(events);
+    expect(lastRailScope()).toBe(lastHookCall().scope);
+    expect(lastHookCall().scope).toMatchObject({
+      visibleCount: 2, loadedCount: 2, textLogCount: 0, textLogsTimeClipped: true,
+    });
+    await expectTextOnlyClippingDisclosure();
+  });
+
   it("keeps all three histogram events while correlation uses the two brushed events", async () => {
     useEvtxStore.getState().setTimeRange({ startMs: T0, endMs: T0 + 3_000 });
     render(<EventLogWorkspace />);
     fireEvent.click(tab("Correlation"));
     await waitFor(() => expect(lastHookCall().scope).toMatchObject({ visibleCount: 2, loadedCount: 3 }));
+    expect(lastHookCall().scope?.textLogsTimeClipped).toBeUndefined();
     expect(lastRailScope()).toBe(lastHookCall().scope);
     const histogram = screen.getByRole("figure", { name: /^Events per / });
     const rows = within(histogram).getAllByRole("row").slice(1);

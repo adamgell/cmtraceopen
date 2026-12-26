@@ -206,6 +206,18 @@ describe("scopeDisclosure (decision 10)", () => {
     expect(disclosure?.textLogNote).toBeNull();
   });
 
+  it("reports clipped text alongside a narrowed or unknown Windows event scope", () => {
+    const textScope = { loadedCount: 4, textLogCount: 0, textLogsScoped: true, textLogsTimeClipped: true } as const;
+    const note = "Text log entries were limited to the active time range.";
+    const mixed = scopeDisclosure({ ...textScope, visibleCount: 2 });
+    expect(mixed?.strengthNote).toContain("2 events visible");
+    expect(mixed?.textLogNote).toBe(note);
+    expect(scopeDisclosure({ ...textScope, visibleCount: null })).toEqual({
+      strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: note,
+    });
+    expect(scopeDisclosure({ visibleCount: 4, loadedCount: 4, textLogCount: 1, textLogsScoped: true })).toBeNull();
+  });
+
   it("is narrowed by even one event", () => {
     expect(scopeDisclosure({ visibleCount: 4, loadedCount: 5, textLogCount: 0 })).not.toBeNull();
   });
