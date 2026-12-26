@@ -850,6 +850,43 @@ describe("event-viewer shared font metrics", () => {
     expect(provider).toHaveAttribute("aria-sort", "ascending");
     expect(grid.querySelectorAll("[aria-sort]")).toHaveLength(1);
   });
+  it("describes the active Provider sort while its column is hidden", () => {
+    seedEventLog();
+    useEvtxStore.setState({
+      records: [
+        { ...RECORD, provider: "Zulu", message: "First captured" },
+        { ...RECORD, id: 2, eventRecordId: 2, provider: "Alpha", message: "Second captured" },
+      ],
+      groupBy: [],
+      sortField: "provider",
+      sortDirection: "asc",
+    });
+    const timeline = render(<EvtxTimeline />);
+    const name = "Event log timeline - 2 records";
+    const grid = timeline.getByRole("grid", { name });
+    const provider = () => within(grid).queryByRole("columnheader", { name: "Provider" });
+    expect(provider()).toHaveAttribute("aria-sort", "ascending");
+    expect(grid).not.toHaveAccessibleDescription();
+
+    act(() => useEvtxStore.getState().toggleColumnVisible("provider"));
+    const checkHidden = (direction: string, first: string) => {
+      expect(grid).toHaveAccessibleName(name);
+      expect(provider()).toBeNull();
+      expect(grid.querySelector("[aria-sort]")).toBeNull();
+      expect(grid.querySelectorAll('[tabindex="0"]')).toHaveLength(1);
+      expect(recordGridRows(grid)[0]).toHaveTextContent(first);
+      expect.soft(grid).toHaveAccessibleDescription(`Sorted by Provider, ${direction}.`);
+    };
+    checkHidden("ascending", "Second captured");
+    act(() => useEvtxStore.getState().setSortDirection("desc"));
+    checkHidden("descending", "First captured");
+
+    act(() => useEvtxStore.getState().toggleColumnVisible("provider"));
+    expect(provider()).toHaveAttribute("aria-sort", "descending");
+    expect(grid.querySelectorAll("[aria-sort]")).toHaveLength(1);
+    expect(grid).not.toHaveAccessibleDescription();
+  });
+
   it("keeps the header over its columns when the grid scrolls sideways", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: [] });
