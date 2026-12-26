@@ -135,9 +135,47 @@ describe("without a model", () => {
     expect(document.body.textContent).not.toMatch(/\b0 chains\b/);
   });
 
-  it("shows a failure that is not a load result as an alert", () => {
-    show({ ...UNAVAILABLE_CORRELATION, stage: "pending", error: "boom" });
+  it("keeps keyboard focus through a first-build retry and repeated failure", () => {
+    const retry = vi.fn();
+    const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
+    const retryButton = () => screen.getByRole("button", { name: "Retry" });
+    const pressEnter = (button: HTMLElement) => {
+      if (fireEvent.keyDown(button, { key: "Enter", code: "Enter" })) {
+        // jsdom does not dispatch the native keyboard click.
+        fireEvent.click(button, { detail: 0 });
+      }
+      fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
+    };
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const { update } = show(pending);
+    outside.focus();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+    update({ ...pending, error: "boom" });
     expect(screen.getByRole("alert")).toHaveTextContent("Correlation could not be built: boom");
+    expect(outside).toHaveFocus();
+    retryButton().focus();
+    pressEnter(retryButton());
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    update(pending);
+    const focused = requireFixture(document.activeElement);
+    expect(screen.getByTestId("correlation-view").contains(focused)).toBe(true);
+    if (focused !== screen.queryByRole("button", { name: "Retry" })) {
+      expect(focused).toHaveTextContent("Reading correlation edges");
+    }
+
+    update({ ...pending, error: "still down" });
+    expect(screen.getByRole("alert")).toHaveTextContent("Correlation could not be built: still down");
+    expect(retryButton()).toHaveFocus();
+    pressEnter(retryButton());
+    expect(retry).toHaveBeenCalledTimes(2);
+
+    update(pending);
+    outside.focus();
+    update({ ...pending, error: "failed again" });
+    expect(outside).toHaveFocus();
   });
 });
 
@@ -213,6 +251,93 @@ describe("the chain list (spec 8.11)", () => {
     show(data);
     expect(rows()[2]).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", requireFixture(rows()[2]).id);
+  });
+
+  it("scrolls only the chain list on remount and reorder", () => {
+    const data = mixedData();
+    const model = requireFixture(data.model);
+    const lastIndex = model.chains.length - 1;
+    const selected = requireFixture(model.chains[lastIndex]);
+    const content = (value: EvtxCorrelationData | null) => (
+      <>
+        <button type="button">Outside the chain list</button>
+        <div data-testid="correlation-scroll-ancestor">
+          {value && <EvtxCorrelationProvider value={value}><EvtxCorrelationView /></EvtxCorrelationProvider>}
+        </div>
+      </>
+    );
+    const view = render(content(data));
+    fireEvent.click(requireFixture(rows()[lastIndex]));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected.id);
+    view.rerender(content(null));
+    const focusTarget = screen.getByRole("button", { name: "Outside the chain list" });
+    focusTarget.focus();
+    const ancestor = screen.getByTestId("correlation-scroll-ancestor");
+    ancestor.scrollTop = 17;
+
+    let selectedOffset = 110;
+    const isListbox = (element: Element) => element.getAttribute("role") === "listbox";
+    const height = vi.spyOn(Element.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: Element) { return isListbox(this) ? 100 : 0; });
+    const border = vi.spyOn(Element.prototype, "clientTop", "get")
+      .mockImplementation(function (this: Element) { return isListbox(this) ? 4 : 0; });
+    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: Element) {
+        if (isListbox(this)) return new DOMRect(0, 100, 200, 112);
+        const list = this.closest<HTMLElement>('[role="listbox"]');
+        return list && this.getAttribute("data-chain-id") === selected.id
+          ? new DOMRect(0, 104 + selectedOffset - list.scrollTop, 200, 20)
+          : new DOMRect();
+      });
+    const prototype = HTMLElement.prototype;
+    const original = Object.getOwnPropertyDescriptor(prototype, "scrollIntoView");
+    const scroll = vi.fn(() => { ancestor.scrollTop += 10; });
+    Object.defineProperty(prototype, "scrollIntoView", { configurable: true, value: scroll });
+
+    try {
+      view.rerender(content(data));
+      const list = screen.getByRole("listbox");
+      expect(requireFixture(rows()[lastIndex])).toHaveAttribute("aria-selected", "true");
+      // The inner viewport is 104–204. The row ends at 234.
+      expect.soft(list.scrollTop).toBe(30);
+      expect.soft(ancestor.scrollTop).toBe(17);
+      expect(focusTarget).toHaveFocus();
+
+      ancestor.scrollTop = 17;
+      list.scrollTop = 65;
+      selectedOffset = 45;
+      const chains = [...model.chains.slice(0, -2), selected, requireFixture(model.chains[lastIndex - 1])];
+      const reordered = { ...data, model: { ...model, chains } };
+      view.rerender(content(reordered));
+      expect(requireFixture(rows()[lastIndex - 1])).toHaveAttribute("data-chain-id", selected.id);
+      // Reordering puts the row's top at 84, twenty pixels above the viewport.
+      expect.soft(list.scrollTop).toBe(45);
+      expect.soft(ancestor.scrollTop).toBe(17);
+      expect(focusTarget).toHaveFocus();
+
+      const withProgress = (checkedIds: number): EvtxCorrelationData => ({
+        ...reordered,
+        stage: "scanning",
+        updating: true,
+        nextScan: {
+          state: "running", progress: { checkedIds, totalIds: 4, retainedItems: checkedIds },
+          stoppedBy: null, error: null,
+        },
+      });
+      view.rerender(content(withProgress(1)));
+      list.scrollTop = 80;
+      view.rerender(content(withProgress(2)));
+      expect(screen.getByTestId("correlation-updating")).toHaveTextContent("2 of 4");
+      expect(list.scrollTop).toBe(80);
+      expect(focusTarget).toHaveFocus();
+      expect(scroll).not.toHaveBeenCalled();
+    } finally {
+      rect.mockRestore();
+      border.mockRestore();
+      height.mockRestore();
+      if (original) Object.defineProperty(prototype, "scrollIntoView", original);
+      else Reflect.deleteProperty(prototype, "scrollIntoView");
+    }
   });
 
   it("selects on click and moves the selection with the arrow keys, Home and End", () => {
