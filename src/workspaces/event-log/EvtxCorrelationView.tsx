@@ -638,11 +638,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       edgeInputComplete: model.edgeInputComplete,
     });
     const applied = useEvtxStore.getState().setRecordScope({
+      ...chainScope,
       kind: "chain",
       title: chainTitle(chain),
       records: new Set(chainScope.records),
-      references: chainScope.references,
-      counts: chainScope.counts,
     });
     if (!applied) {
       fail(scopeFailureText(chainScope.counts, useEvtxStore.getState().isLoading));
