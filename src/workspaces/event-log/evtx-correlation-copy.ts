@@ -535,11 +535,11 @@ export const NOT_IN_TIMELINE_NOTE =
   "This event is not among the entries this timeline was built from (the current filters can hide it), so its links cannot be shown.";
 
 /**
- * The read of the window stopped before this event was found. It may be among the entries that
- * were not read, so nothing is said about whether it is in the timeline or what it is linked to.
+ * A partial read may include the selected event but stop before all entries at its timestamp
+ * have been read. The match and its links remain uncertain.
  */
 export const NOT_READ_NOTE =
-  "The read of this window stopped before this event was found, so whether it is among the entries, and what it is linked to, are not known.";
+  "Only part of this window was read. The timeline cannot confirm a match for the selected event or show its links.";
 
 /** Several entries match the event or share an ID that prevents a unique identification. */
 export function ambiguousEventNote(candidates: number): string {
@@ -685,7 +685,7 @@ export function openDisabledText(reason: OpenDisabled): string {
     case "notInTimeline":
       return "Not in the timeline built for these filters.";
     case "notRead":
-      return "The read of this window did not reach this event.";
+      return "The partial read cannot confirm a match for this event.";
     case "unmatchable":
       return "This event cannot be matched to an entry.";
     case "unverified":
