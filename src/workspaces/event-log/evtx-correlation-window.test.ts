@@ -14,6 +14,7 @@ import type {
 } from "../../lib/commands";
 import {
   EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+  InvalidCommandResponseError,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
 } from "../../lib/commands";
@@ -177,6 +178,78 @@ function everySecond(count: number, before = 0): number[] {
 }
 
 describe("what it asks for", () => {
+  it("charges early retries to the six widening attempts across windows and pages", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(5, -6), replyCap: 1 });
+    engine.tamperWindow.set(0, new Error("transient window"));
+    engine.tamperPage.set(0, new Error("transient page"));
+    const loaded = await engine.load({
+      halfWidthMs: 300_000,
+      widening: { narrowHalfWidthsMs: [5_000, 30_000], hasEnough: () => false },
+    });
+    expect(engine.sleeps).toEqual([100, 100]);
+    expect(engine.windowCalls.map(({ startMs }) => CENTER - startMs)).toEqual([5_000, 5_000, 30_000]);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 1, 2]);
+    expect(engine.windowCalls.length + engine.pageCalls.length).toBe(6);
+    expect(loaded.items).toEqual(engine.items.slice(0, 3));
+    expect(loaded).toMatchObject({
+      halfWidthMs: 30_000, windowItems: 5, omittedItems: 2, complete: false,
+      calls: 6, retainedBytes: 4_000, stoppedBy: "callLimit", error: null,
+    });
+  });
+
+  it("keeps the prefix when the sixth widening attempt fails on a continuation", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(7), replyCap: 1 });
+    engine.tamperPage.set(4, new Error("last page down"));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [30_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 2, 3, 4, 5]);
+    expect(engine.sleeps).toEqual([]);
+    expect(loaded.items).toEqual(engine.items.slice(0, 5));
+    expect(loaded).toMatchObject({
+      halfWidthMs: 30_000, windowItems: 7, omittedItems: 2, complete: false,
+      calls: 6, retainedBytes: 5_000, stoppedBy: "error", error: "last page down",
+    });
+  });
+
+  it("accepts a successful retry on the sixth widening attempt", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(5), replyCap: 1 });
+    engine.tamperPage.set(3, new Error("retry last page"));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [30_000], hasEnough: () => true },
+    });
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 2, 3, 4, 4]);
+    expect(engine.sleeps).toEqual([100]);
+    expect(loaded).toMatchObject({
+      items: engine.items, calls: 6, retainedBytes: 5_000, complete: true,
+      omittedItems: 0, stoppedBy: null, error: null,
+    });
+  });
+
+  it("honors cancellation during backoff before the sixth widening attempt", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(5), replyCap: 1 });
+    engine.tamperPage.set(3, new Error("retry last page"));
+    let cancelled = false;
+    await expect(engine.load({
+      widening: { narrowHalfWidthsMs: [30_000], hasEnough: () => true },
+      isCancelled: () => cancelled,
+      deps: { ...engine.deps(), sleep: async () => { cancelled = true; } },
+    })).rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 2, 3, 4]);
+  });
+
+  it("keeps ordinary dock retries outside its logical page limit", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(2), replyCap: 1 });
+    engine.tamperPage.set(0, new Error("retry this page"));
+    const loaded = await engine.load({ maxCalls: 2 });
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 1]);
+    expect(engine.sleeps).toEqual([100]);
+    expect(loaded).toMatchObject({ calls: 2, complete: true, stoppedBy: null, items: engine.items });
+  });
+
   it("retains the prefix and original counts when the final centered probe is empty", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 6_000, CENTER - 1, CENTER - 1, CENTER + 2] });
     const loaded = await engine.load({
@@ -191,6 +264,33 @@ describe("what it asks for", () => {
       halfWidthMs: 5_000, windowItems: 3, omittedItems: 2, complete: false,
       calls: 2, retainedBytes: 2_000, stoppedBy: "callLimit", error: null,
     });
+  });
+
+  it.each(["transport", "revision", "invalid"] as const)("handles a failed wider first reply on attempt six (%s)", async (failure) => {
+    const engine = new FakeEngine({ timestamps: everySecond(5), replyCap: 1 });
+    if (failure === "transport") engine.tamperWindow.set(1, new Error("wider read down"));
+    if (failure === "invalid") engine.tamperWindow.set(1, new InvalidCommandResponseError("invalid wider reply"));
+    if (failure === "revision") engine.tamperWindow.set(1, (reply) => ({ ...reply, revision: STATUS.revision + 1 }));
+    const loaded = await engine.load({
+      halfWidthMs: 300_000,
+      widening: { narrowHalfWidthsMs: [5_000, 30_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls.map(({ startMs }) => CENTER - startMs)).toEqual([5_000, 30_000]);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 2, 3, 4]);
+    expect(engine.sleeps).toEqual([]);
+    expect(loaded).toMatchObject({ calls: 6, retainedBytes: 5_000, stoppedBy: "error" });
+    if (failure === "transport") {
+      expect(loaded.items).toEqual(engine.items);
+      expect(loaded).toMatchObject({
+        halfWidthMs: 5_000, startMs: CENTER - 5_000, endMs: CENTER + 5_000,
+        complete: true, windowItems: 5, omittedItems: 0, error: "wider read down",
+      });
+    } else {
+      expect(loaded).toMatchObject({
+        items: [], complete: false, windowItems: null, omittedItems: null,
+        error: failure === "invalid" ? "invalid wider reply" : "The event-log analysis session changed while paging.",
+      });
+    }
   });
 
   it("keeps a complete centered probe when a wider prefix stops short of the center with fewer rows", async () => {

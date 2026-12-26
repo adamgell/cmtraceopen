@@ -187,6 +187,27 @@ describe("when the section reads its window", () => {
     expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
   });
 
+  it("discloses a failed wider first reply without overstating the retained interval", async () => {
+    const items = Array.from({ length: 5 }, (_, i) => eventItem(20 + i, t + i * 1_000));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps(items);
+    const readWindow = queryWindow.getMockImplementation()!;
+    const readPage = queryTimelinePage.getMockImplementation()!;
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs) => {
+      if (startMs !== t - 5_000) throw new Error("wider read down");
+      return readWindow(sessionId, startMs, endMs, 1);
+    });
+    queryTimelinePage.mockImplementation((sessionId, offset) => readPage(sessionId, offset, 1));
+    render(tree({ deps }));
+    await waitFor(() => expect(section()).toHaveTextContent("wider read down"));
+    expect(queryWindow.mock.calls.map(([, startMs]) => t - startMs)).toEqual([5_000, 30_000]);
+    expect(queryTimelinePage.mock.calls.map(([, offset]) => offset)).toEqual([1, 2, 3, 4]);
+    const context = within(section());
+    expect(context.getAllByRole("listitem").map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual(items.map((item) => item.message));
+    expect(context.getByText("5 entries within ±5 s")).toBeInTheDocument();
+    expect(section()).toHaveTextContent("The search stopped at ±5 s because a wider read failed (wider read down).");
+    expect(section()).not.toHaveTextContent(/nearest|within ±30 s|within ±5 min/i);
+  });
+
   it.each(["transport", "revision"] as const)("handles a final narrow probe failure (%s) after five validated pages", async (failure) => {
     const burst = Array.from({ length: 6_000 }, (_, i) => eventItem(15_999 - i, t - 4_000));
     const nearest = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + i));
@@ -202,7 +223,8 @@ describe("when the section reads its window", () => {
     const error = failure === "transport" ? "narrow probe down" : "The event-log analysis session changed while paging.";
     await waitFor(() => expect(section()).toHaveTextContent(error));
     expect(queryTimelinePage.mock.calls.map(([, offset]) => offset)).toEqual([1_000, 2_000, 3_000, 4_000]);
-    expect(queryWindow).toHaveBeenCalledTimes(failure === "transport" ? 4 : 2);
+    expect(queryWindow).toHaveBeenCalledTimes(2);
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
     expect(queryWindow).toHaveBeenLastCalledWith(STATUS.sessionId, t - 3_999, t + 3_999, 1_000);
     const context = within(section());
     if (failure === "revision") {
