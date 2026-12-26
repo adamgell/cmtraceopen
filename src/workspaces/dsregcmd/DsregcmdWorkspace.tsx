@@ -83,12 +83,12 @@ export function DsregcmdWorkspace() {
       result && displayPhase && displayConfidence
         ? getSummaryText(
             result,
-            sourceContext.displayLabel,
+            sourceContext.source?.kind ?? "Unknown",
             displayPhase,
             displayConfidence,
           )
         : "",
-    [displayConfidence, displayPhase, result, sourceContext.displayLabel],
+    [displayConfidence, displayPhase, result, sourceContext.source?.kind],
   );
   const timelineItems = useMemo(
     () => (result ? buildTimelineItems(result.facts, result) : []),
@@ -243,23 +243,13 @@ export function DsregcmdWorkspace() {
     }
   };
 
-  const getExportSummary = () =>
-    result && displayPhase && displayConfidence
-      ? getSummaryText(
-          result,
-          sourceContext.source?.kind ?? "Unknown",
-          displayPhase,
-          displayConfidence,
-        )
-      : "";
-
   const handleCopySummary = async () => {
     if (!result) {
       return;
     }
 
     try {
-      await writeText(getExportSummary());
+      await writeText(summaryText);
       setExportSuccess("Copied dsregcmd summary to the clipboard.");
     } catch (error) {
       console.error("[dsregcmd] failed to copy summary export", { error });
@@ -317,8 +307,7 @@ export function DsregcmdWorkspace() {
         return;
       }
 
-      const contents =
-        kind === "json" ? JSON.stringify(result, null, 2) : getExportSummary();
+      const contents = kind === "json" ? JSON.stringify(result, null, 2) : summaryText;
       await writeTextOutputFile(destination, contents);
       setExportSuccess(
         `Saved ${kind === "json" ? "JSON export" : "summary export"} to ${destination}.`,
