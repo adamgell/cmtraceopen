@@ -1,0 +1,53 @@
+name: Verify lane-state locks
+
+on:
+  push:
+    branches: [codex/902-platform-probe-157]
+
+permissions:
+  contents: read
+
+jobs:
+  locks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Run standalone lane-state tests
+        shell: python -B {0}
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          import os, re, subprocess, sys, tempfile
+
+          args = [sys.executable, '-I', '-B', '.omp/skills/cmtraceopen-dev/tests/test_lane_state.py', '-v']
+          if sys.platform == 'win32':
+              args.extend([
+                  'ManifestTests', 'WindowsLockBranchTests', 'PosixLockHelperTests',
+                  'MutationRetryTests', 'WorktreeIdentityTests',
+                  'RootSnapshotTests.test_root_artifact_is_chunk_hashed_inside_manifest_mutation',
+              ])
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as root:
+              env = dict(os.environ, TMPDIR=root, TMP=root, TEMP=root)
+              result = subprocess.run(args, env=env, capture_output=True, text=True, errors='replace')
+          count = 0
+          for line in result.stderr.splitlines():
+              failure = re.match(r'^(FAIL|ERROR): (test_\w+) \(([\w.]+)\)', line)
+              if failure:
+                  print(failure[1], failure[3])
+              ran = re.fullmatch(r'Ran (\d+) tests? in [\d.]+s', line)
+              if ran:
+                  count = int(ran[1])
+                  print('Tests run', count)
+              if re.fullmatch(r'(?:OK|FAILED)(?: \([a-z=0-9, ]+\))?', line):
+                  print(line)
+          sys.exit(result.returncode or int(count == 0))
