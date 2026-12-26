@@ -300,12 +300,13 @@ async function readCorrelationWindow(
       return result("budget", null);
     }
     if (calls >= maxCalls) return result("callLimit", null);
-    // A dense early prefix can consume every remaining call before reaching the selection.
-    // Start a separate centered read, excluding the entire boundary tie, without merging prefixes.
+    // Continue until the last guaranteed reply: a prefix can prove the nearest rows without
+    // finishing the window. Narrow only if still before the center and one page cannot finish.
     const last = items[items.length - 1];
+    const lastReply = calls + 1 === maxCalls || byteBudget - retainedBytes < 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
     if (
       input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0] &&
-      last && last.timestampMs < centerMs && remaining > (maxCalls - calls) * limit
+      lastReply && last && last.timestampMs < centerMs && remaining > limit
     ) {
       const narrower = await readCorrelationWindow({
         ...input,

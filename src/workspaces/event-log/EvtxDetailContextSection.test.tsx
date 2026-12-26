@@ -178,6 +178,48 @@ describe("when the section reads its window", () => {
     expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBeLessThanOrEqual(6);
   });
 
+  it("proves the nearest 12 when the sixth page passes a dense tie just before the selection", async () => {
+    const { deps, queryWindow, queryTimelinePage } = makeDeps();
+    const earlier = Array.from({ length: 4_999 }, (_, i) => eventItem(14_998 - i, t - 1));
+    const selected = eventItem(20, t);
+    const later = Array.from({ length: 1_001 }, (_, i) => eventItem(20_000 + i, t + 2));
+    const items = [...earlier, selected, ...later];
+    const totalItems = items.length;
+    queryWindow.mockImplementation(async (sessionId, startMs, endMs, limit) => {
+      const matching = items.filter((item) => item.timestampMs >= startMs && item.timestampMs <= endMs);
+      const offset = items.filter((item) => item.timestampMs < startMs).length;
+      const page = matching.slice(0, limit);
+      const omittedItems = matching.length - page.length;
+      return {
+        ...windowReplyFor(sessionId, STATUS.revision, startMs, endMs, page),
+        offset, totalItems, windowItems: matching.length, omittedItems,
+        nextOffset: omittedItems > 0 ? offset + page.length : null,
+        serializedBytes: 1_000_000,
+      };
+    });
+    queryTimelinePage.mockImplementation(async (sessionId, offset, limit) => {
+      const page = items.slice(offset, offset + limit);
+      const next = offset + page.length;
+      return {
+        sessionId, revision: STATUS.revision, offset, nextOffset: next < totalItems ? next : null,
+        totalItems, eventItems: totalItems, logItems: 0, totalUnplaced: 0, totalEdges: 0, totalCoverageGaps: 0,
+        items: page, serializedBytes: 1_000_000, coverageGapSources: null,
+        unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [],
+      };
+    });
+
+    render(tree({ deps }));
+    await waitFor(() => expect(within(section()).getAllByRole("listitem")).toHaveLength(12));
+    const rows = within(section()).getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual([
+      ...Array.from({ length: 11 }, (_, i) => `message ${10_000 + i}`),
+      selected.message,
+    ]);
+    expect(rows[11]).toHaveAttribute("aria-current", "true");
+    expect(section()).toHaveTextContent("12 nearest entries within ±5 s");
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBeLessThanOrEqual(6);
+  });
+
   it("proves the nearest 12 in a dense session without requesting the wide prefix", async () => {
     const { deps, queryWindow, queryTimelinePage } = makeDeps();
     const nearest = Array.from({ length: 12 }, (_, i) => eventItem(15 + i, t + (i - 5) * 100));
