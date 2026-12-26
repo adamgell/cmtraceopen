@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Windows Update for Business evidence (#365, #661)**. The parser distinguishes configured update services from observed scans, links install and restart findings to their source records, and reports gaps in collection. Its export masks private paths and unrecognized field names.
 - **Insertion-string columns (#664)**: Show native insertion values as optional String 1–10 columns. Empty insertion positions and shorter records remain blank; records without positional data show “Unavailable”. Arranged columns remain available to hide and re-enable after loading narrower records or restoring a column configuration.
 
 ### Fixed
