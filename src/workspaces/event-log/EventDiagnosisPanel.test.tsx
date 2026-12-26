@@ -917,13 +917,18 @@ describe("EventDiagnosisPanel", () => {
     });
 
     it("counts chains by strength from the model, not from the diagnosis summary", () => {
-      // The summary says 849 relations and previews one candidate edge; the model has an exact pair
-      // and an ambiguous group. The card shows the model.
-      renderCard(counted(), {
+      const edges = [
+        ...fixtureEdges("pairAndGroupDisjoint"),
+        ...fixtureEdges("secondaryPair", 100),
+        ...fixtureEdges("gappedPair", 200),
+      ];
+      renderCard(counted({ edges }), {
         summary: { ...summary, overview: { ...summary.overview, correlationCount: 849 } },
       });
-      expect(card()).toHaveTextContent("2 chains");
-      expect(card()).toHaveTextContent("1 exact \u00b7 0 candidate \u00b7 1 ambiguous");
+      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent(/^2 chains$/);
+      expect(card()).toHaveTextContent("1 exact \u00b7 1 candidate");
+      expect(card()).toHaveTextContent("1 ambiguous");
+      expect(card()).toHaveTextContent("1 coverage blocked");
       expect(card()).not.toHaveTextContent(/849|Showing the first/);
     });
 
@@ -948,7 +953,17 @@ describe("EventDiagnosisPanel", () => {
       expect(card()).toHaveTextContent(
         "Correlation details are paged and bounded: 8 correlation edges were not loaded, so chains may be incomplete.",
       );
-      expect(card()).toHaveTextContent("2 chains");
+      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent(/^1 chain$/);
+    });
+
+    it("keeps ambiguous and coverage blocked groups actionable with no linked chains", () => {
+      const edges = [...fixtureEdges("group3"), ...fixtureEdges("gappedPair", 100)];
+      renderCard(counted({ edges }));
+      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent(/^0 chains$/);
+      expect(card()).toHaveTextContent("1 ambiguous");
+      expect(card()).toHaveTextContent("1 coverage blocked");
+      fireEvent.click(within(card()).getByRole("button", { name: "Open correlation view" }));
+      expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
     });
 
     it("counts a coverage blocked row apart, never as a chain", () => {
@@ -978,7 +993,7 @@ describe("EventDiagnosisPanel", () => {
 
       it("states the chains that were found when only an origin is uncorrelated, with the note saying so", () => {
         renderCard(counted({ gaps: classifyCoverageGaps([{ source: rid(1), reason: "alias conflict" }], 1) }));
-        expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("2 chains");
+        expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent(/^1 chain$/);
         expect(card()).toHaveTextContent("1 event could not be fully correlated, so links involving it may be missing.");
       });
 
@@ -1171,7 +1186,8 @@ describe("EventDiagnosisPanel", () => {
       const data = counted();
       expect(data.hasItems).toBe(false);
       renderCard(data);
-      expect(card()).toHaveTextContent("2 chains");
+      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent(/^1 chain$/);
+      expect(card()).toHaveTextContent("1 ambiguous");
     });
   });
 

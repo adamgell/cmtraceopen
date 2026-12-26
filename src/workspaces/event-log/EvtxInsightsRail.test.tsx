@@ -1250,10 +1250,10 @@ describe("the Chains tab of the rail (#841)", () => {
   afterEach(cleanup);
 
   describe("its number", () => {
-    it("is the card's chain count, in the tab's name: three exact, candidate and ambiguous chains, a blocked row apart", () => {
+    it("is the card's chain count, in the tab's name: only exact and candidate chains", () => {
       inRail(data());
-      expect(tab("Chains 3")).toBeInTheDocument();
-      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("3 chains");
+      expect(tab("Chains 2")).toBeInTheDocument();
+      expect(screen.getByTestId("correlation-card-headline")).toHaveTextContent("2 chains");
     });
 
     it("is no number, and never 0, when there is no model", () => {
@@ -1290,7 +1290,7 @@ describe("the Chains tab of the rail (#841)", () => {
       const newest = data();
       inRail({ ...older, counts: newest.counts });
       // The counts are the newest session's and are current; the model on show is an earlier one.
-      expect(tab("Chains 3")).toBeInTheDocument();
+      expect(tab("Chains 2")).toBeInTheDocument();
     });
 
     it("is read by a label of its own, so a scan's progress re-renders that label and not the rail", () => {
@@ -1304,12 +1304,12 @@ describe("the Chains tab of the rail (#841)", () => {
     it("is mounted on demand, behind the lazy import, in the tabpanel the tab controls", async () => {
       inRail(data());
       expect(screen.queryByTestId("rail-chains")).toBeNull();
-      fireEvent.click(tab("Chains 3"));
+      fireEvent.click(tab("Chains 2"));
       const body = await screen.findByTestId("rail-chains");
       const panel = body.closest('[role="tabpanel"]') as HTMLElement;
       expect(panel.id).toBe(evtxRailPanelId("chains"));
       expect(panel.getAttribute("aria-labelledby")).toBe(evtxRailTabId("chains"));
-      expect(tab("Chains 3")).toHaveAttribute("aria-controls", evtxRailPanelId("chains"));
+      expect(tab("Chains 2")).toHaveAttribute("aria-controls", evtxRailPanelId("chains"));
       expect(useEvtxLayoutStore.getState().railTab).toBe("chains");
       expect(panel.style.overflowY).toBe("auto");
       expect(panel.style.padding).toBe("12px");

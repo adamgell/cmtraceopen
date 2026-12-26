@@ -61,7 +61,7 @@ import {
   whyStatement,
   UPDATING_CORRELATION_TEXT,
 } from "./evtx-correlation-copy";
-import { chainCountForGaps, correlationChainCount, type CorrelationChain } from "./evtx-correlation-chains";
+import { chainCountForGaps, linkingChainCount, type CorrelationChain } from "./evtx-correlation-chains";
 import {
   resolveOriginRecords,
 } from "./evtx-correlation-origin-index";
@@ -97,6 +97,7 @@ import {
   isPartialChain,
   keyHeader,
   listedRows,
+  isLinkingStrength,
   memberLinkSummary,
   reconcileSelection,
   sessionSpeaksForAbsenceOverall,
@@ -549,7 +550,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       chainIds: listed.rows.map((row) => row.id),
       showPane,
       unplacedPresent,
-      chainShown: chain !== null,
+      chainShown: chain !== null && isLinkingStrength(chain.strength),
     }),
     [listed, showPane, unplacedPresent, chain],
   );
@@ -676,21 +677,23 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   );
 
   const lossSentence = spokenLoss(loss, lossFacts);
+  const chainCount = model === null ? null : chainCountForGaps(linkingChainCount(model.counts), gaps);
+  const chainLabel = chainCount === null
+    ? CHAIN_COUNT_NOT_KNOWN_TEXT
+    : `${chainCount.toLocaleString()} ${chainCount === 1 ? "chain" : "chains"}`;
+  const { ambiguous = 0, coverageBlocked = 0 } = model?.counts ?? {};
+  const groupLabels = chainCount === null ? null : [
+    ambiguous > 0 ? `${ambiguous.toLocaleString()} ambiguous ${ambiguous === 1 ? "group" : "groups"}` : null,
+    coverageBlocked > 0 ? `${coverageBlocked.toLocaleString()} coverage blocked ${coverageBlocked === 1 ? "group" : "groups"}` : null,
+  ].filter(Boolean).join(". ") || null;
   const announcement = useMemo(() => {
     if (model === null) {
-      // Without a model the one polite status says where things stand; a failure is an alert.
       if (data.error !== null) return "";
       return data.stage === "unavailable" ? NO_ANALYSIS_TEXT : READING_EDGES_TEXT;
     }
-    // The chain count the Insights card and the Chains tab state, by the rule they ask: a coverage
-    // blocked row is a coverage state and is said apart, never counted as a chain, and a number the
-    // engine's gaps leave unproven is not said at all.
-    const chainCount = chainCountForGaps(correlationChainCount(model.counts), gaps);
-    const blocked = model.counts.coverageBlocked;
     return [
-      chainCount === null
-        ? CHAIN_COUNT_NOT_KNOWN_TEXT
-        : `${chainCount.toLocaleString()} ${chainCount === 1 ? "chain" : "chains"}${blocked > 0 ? `, ${blocked.toLocaleString()} coverage blocked` : ""}`,
+      chainLabel,
+      groupLabels,
       model.edgeInputComplete ? null : "Correlation edges are partial",
       lossSentence,
       data.updating ? "Updating" : null,
@@ -698,7 +701,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     ]
       .filter((part): part is string => part !== null)
       .join(". ");
-  }, [model, gaps, lossSentence, data.updating, data.error, data.stage]);
+  }, [model, gaps, chainLabel, groupLabels, lossSentence, data.updating, data.error, data.stage]);
   const spoken = useThrottledValue(announcement, CORRELATION_ANNOUNCE_MS);
   // The publications of the throttle, counted here because the throttle does not report them (it is
   // shared and stays as it is): the region's text changes exactly when it publishes.
@@ -993,7 +996,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
             color: palette.listSecondary,
           }}
         >
-          Chains {"·"} strongest first
+          {chainLabel} · strongest first{groupLabels && `. ${groupLabels}`}
         </div>
         {model.chains.length === 0 && (
           <div ref={emptyResultRef} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>

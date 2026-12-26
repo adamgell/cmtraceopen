@@ -50,7 +50,7 @@ import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens
 import { Disclosure, RailCard, useRailSizes, type RailSizes } from "./EvtxRailParts";
 import { useRailTextColors } from "./evtx-rail-text";
 import { EvtxArchiveRecordAction, type ArchiveRecordNavigation } from "./EvtxArchiveRecordAction";
-import { chainCountForGaps, correlationChainCount } from "./evtx-correlation-chains";
+import { chainCountForGaps, linkingChainCount } from "./evtx-correlation-chains";
 import { coverageGapNotice, edgeInputNotice, uncorrelatedOriginsNotice } from "./evtx-correlation-copy";
 import { openChainInCorrelationView, openUnplacedInCorrelationView } from "./evtx-correlation-actions";
 import { archiveLogOrigin } from "./evtx-correlation-origin-index";
@@ -833,7 +833,7 @@ function TopEventIdsCard({
  *   in the Correlation view's own words;
  * - the engine's gaps can leave the number unproven (`chainCountForGaps`, the rule the Chains tab
  *   asks): the headline is then "unknown", with the gap notes below it;
- * - a coverage blocked row is a coverage state and is counted apart, never as a correlation;
+ * - ambiguous and coverage blocked groups are counted separately from linked chains;
  * - a session known to hold no edge at all has nothing to summarise, so there is no card.
  */
 function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boolean }) {
@@ -850,7 +850,7 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
   const lineStyle = { fontSize: `${sizes.small}px`, color: tokens.colorNeutralForeground2 };
   const mutedStyle = { fontSize: `${sizes.small}px`, color: cardSecondary };
   // The number the gaps allow: the Chains tab's rule, so the card and the tab never disagree on it.
-  const correlations = counts === null ? null : chainCountForGaps(correlationChainCount(counts.model.counts), counts.gaps);
+  const correlations = counts === null ? null : chainCountForGaps(linkingChainCount(counts.model.counts), counts.gaps);
   const known = counts !== null && counts.edges.totalEdges !== null && correlations !== null;
   // A session known to hold no edge has nothing to summarise, unless it has unplaced items to review.
   if (counts !== null && counts.edges.totalEdges === 0 && counts.model.edgeInputComplete && !unplacedToReview) {
@@ -877,8 +877,12 @@ function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boo
       </div>
       {known && rows !== undefined && correlations > 0 && (
         <div style={lineStyle}>
-          <Count value={rows.exact} /> exact {"\u00b7"} <Count value={rows.candidate} /> candidate{" "}
-          {"\u00b7"} <Count value={rows.ambiguous} /> ambiguous
+          <Count value={rows.exact} /> exact {"\u00b7"} <Count value={rows.candidate} /> candidate
+        </div>
+      )}
+      {known && rows !== undefined && rows.ambiguous > 0 && (
+        <div style={mutedStyle}>
+          <Count value={rows.ambiguous} /> ambiguous
         </div>
       )}
       {known && rows !== undefined && rows.coverageBlocked > 0 && (

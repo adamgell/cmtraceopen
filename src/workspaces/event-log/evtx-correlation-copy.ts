@@ -84,12 +84,14 @@ export interface ScopeDisclosureInput {
   textLogCount: number;
   /** Present when a source query or time range scoped the session's open log entries. */
   textLogsScoped?: true;
+  /** The active time range excluded at least one otherwise eligible log entry. */
+  textLogsTimeClipped?: true;
 }
 
 export interface ScopeDisclosure {
   /** Always present when the view is narrowed. */
   strengthNote: string;
-  /** Present when text logs were given to the session unscoped. */
+  /** Additional text-log scope information when the main note is about Windows events. */
   textLogNote: string | null;
 }
 
@@ -113,20 +115,21 @@ export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclo
   } else if (input.visibleCount < input.loadedCount) {
     notes.push(`Links and strengths are computed over the ${events(input.visibleCount)} visible.`);
   }
+  const clipped = input.textLogsTimeClipped ? "Text log entries were limited to the active time range." : null;
   if (input.archivedTextScoped) notes.push("This analysis excludes some archived text rows.");
-  if (input.textLogsScoped) notes.push("Text logs are limited by the current source or time range.");
-  if (notes.length === 0) return null;
+  if (input.textLogsScoped && !clipped) notes.push("Text logs are limited by the current source or time range.");
+  if (notes.length === 0) return clipped ? { strengthNote: clipped, textLogNote: null } : null;
   if (input.visibleCount !== null) {
-    notes.push(input.archivedTextScoped || input.textLogsScoped
+    notes.push(input.archivedTextScoped || input.textLogsScoped || clipped
       ? "Entries outside that scope can make an Exact link ambiguous."
       : "Events outside the view can make an Exact link ambiguous.");
   }
   const unscopedLogs = input.visibleCount !== null && input.textLogCount > 0 && !input.textLogsScoped;
   return {
     strengthNote: notes.join(" "),
-    textLogNote: unscopedLogs
+    textLogNote: clipped ?? (unscopedLogs
       ? input.archivedTextScoped ? "Open text logs are not scoped." : "Text logs are not scoped."
-      : null,
+      : null),
   };
 }
 

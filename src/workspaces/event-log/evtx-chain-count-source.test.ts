@@ -1,7 +1,7 @@
 /**
  * One chain count (#841, ruling R1). Every surface that says "{n} chains" takes the number from
- * `correlationChainCount` (evtx-correlation-chains.ts): exact + candidate + ambiguous, with a coverage
- * blocked row counted apart. A second sum written inside a component could drift from it, so no source
+ * `linkingChainCount` (evtx-correlation-chains.ts): exact + candidate, with ambiguous and coverage
+ * blocked rows counted apart. A second sum written inside a component could drift from it, so no source
  * of the workspace adds two of the strengths itself, and the surfaces that state a count call the one
  * function.
  *
@@ -45,7 +45,7 @@ const COUNTING_SURFACES = ["EventDiagnosisPanel.tsx", "EvtxCorrelationView.tsx"]
 describe("the chain count has one definition", () => {
   it("sees the workspace and the module that owns the count", () => {
     expect(Object.keys(sources).length).toBeGreaterThan(50);
-    expect(sources[THE_DEFINITION]).toMatch(/export function correlationChainCount\(/);
+    expect(sources[THE_DEFINITION]).toMatch(/export function linkingChainCount\(/);
   });
 
   describe("recognises a hand-written sum", () => {
@@ -95,7 +95,7 @@ describe("the chain count has one definition", () => {
 
     it("does not see a call, a single strength, a difference, or a longer name", () => {
       for (const text of [
-        "correlationChainCount(rows)",
+        "linkingChainCount(rows)",
         "rows.exact + 1",
         "1 + rows.candidate",
         "rows.exact - rows.candidate",
@@ -131,7 +131,7 @@ describe("the chain count has one definition", () => {
   });
 
   it.each(COUNTING_SURFACES)("is called by %s", (file) => {
-    expect(sources[file], file).toMatch(/\bcorrelationChainCount\(/);
+    expect(sources[file], file).toMatch(/\blinkingChainCount\(/);
   });
 
   // The number is stated only where the engine's gaps leave it proven (review L1): one rule, so the

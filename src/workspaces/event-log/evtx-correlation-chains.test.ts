@@ -5,7 +5,7 @@ import {
   buildCorrelationChains,
   chainCountForGaps,
   chainsTabCount,
-  correlationChainCount,
+  linkingChainCount,
   derivedTitle,
   strongestRowOf,
   type CorrelationChain,
@@ -1735,12 +1735,12 @@ describe("the exported D19 title (#842)", () => {
 });
 
 describe("the chain count (#841)", () => {
-  it("counts exact, candidate and ambiguous rows, and leaves coverage blocked apart", () => {
-    expect(correlationChainCount({ exact: 3, candidate: 2, ambiguous: 1, coverageBlocked: 5 })).toBe(6);
+  it("counts only exact and candidate rows", () => {
+    expect(linkingChainCount({ exact: 3, candidate: 2, ambiguous: 1, coverageBlocked: 5 })).toBe(5);
   });
 
-  it("is 0 only when no row of the three kinds exists, whatever the blocked count", () => {
-    expect(correlationChainCount({ exact: 0, candidate: 0, ambiguous: 0, coverageBlocked: 4 })).toBe(0);
+  it("counts no links in ambiguous and blocked groups", () => {
+    expect(linkingChainCount({ exact: 0, candidate: 0, ambiguous: 1, coverageBlocked: 4 })).toBe(0);
   });
 
   it("reads the model's own counts: a blocked row is a row of the model and not a chain", () => {
@@ -1759,7 +1759,7 @@ describe("the chain count (#841)", () => {
     });
     expect(model.totalCount).toBe(2);
     expect(model.counts.coverageBlocked).toBe(1);
-    expect(correlationChainCount(model.counts)).toBe(1);
+    expect(linkingChainCount(model.counts)).toBe(1);
   });
 });
 
@@ -1849,11 +1849,11 @@ describe("chainsTabCount, the number the Chains tab shows (#841)", () => {
       ],
     });
 
-  it("is the chain count of the card: exact, candidate and ambiguous, with a blocked row apart", () => {
+  it("counts the same exact and candidate chains as the card", () => {
     const model = mixed();
     expect(model.counts).toEqual({ exact: 1, candidate: 1, ambiguous: 1, coverageBlocked: 1 });
-    expect(chainsTabCount(countsOf(model))).toBe(3);
-    expect(chainsTabCount(countsOf(model))).toBe(correlationChainCount(model.counts));
+    expect(chainsTabCount(countsOf(model))).toBe(2);
+    expect(chainsTabCount(countsOf(model))).toBe(linkingChainCount(model.counts));
   });
 
   it("is a known 0 for a session whose every edge was loaded and holds none, never null", () => {
@@ -1894,7 +1894,7 @@ describe("chainsTabCount, the number the Chains tab shows (#841)", () => {
 
   it("states the chains found when an origin is uncorrelated, and no 0 (that would claim an absence)", () => {
     const originGap = classifyCoverageGaps([{ source: "source4:Live|machine10:HOST|channel3:App|record5", reason: "x" }], 1);
-    expect(chainsTabCount(countsOf(mixed(), false, originGap))).toBe(3);
+    expect(chainsTabCount(countsOf(mixed(), false, originGap))).toBe(2);
     expect(chainsTabCount(countsOf(build({}), false, originGap))).toBeNull();
   });
 });
