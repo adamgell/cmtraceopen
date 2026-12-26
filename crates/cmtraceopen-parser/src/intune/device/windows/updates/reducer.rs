@@ -1099,7 +1099,6 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
     }
     let mut state = UpdateTransactionState::InsufficientEvidence;
     let mut latest = None;
-    let mut reboot_completed = false;
     for observation in observations.iter().rev() {
         if !observation.is_update_client_evidence() {
             continue;
@@ -1136,11 +1135,9 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
             }
             (UpdatePhase::Install, UpdateOutcome::Failed) => UpdateTransactionState::InstallFailed,
             (UpdatePhase::Install, UpdateOutcome::Succeeded) => UpdateTransactionState::Installed,
-            (UpdatePhase::Reboot, UpdateOutcome::Pending) => UpdateTransactionState::RebootPending,
-            (UpdatePhase::Reboot, UpdateOutcome::Succeeded) => {
-                reboot_completed = true;
-                UpdateTransactionState::Installed
-            }
+            // Restart history is resolved separately. Neither reading establishes
+            // installation or supersedes an earlier execution failure.
+            (UpdatePhase::Reboot, UpdateOutcome::Pending | UpdateOutcome::Succeeded) => continue,
             (UpdatePhase::Download, UpdateOutcome::Succeeded)
             | (_, UpdateOutcome::Started)
             | (_, UpdateOutcome::Pending) => UpdateTransactionState::InProgress,
@@ -1148,29 +1145,14 @@ fn transaction_state(observations: &[UpdateObservation]) -> UpdateTransactionSta
         };
         // Evidence pointers give tied records a stable display order only.
         if latest.is_some() && state != next {
-            use UpdateTransactionState::{Installed, RebootPending};
-
-            // A successful install can still require a restart. A completed
-            // restart and a pending one at the same instant disagree.
-            if !reboot_completed
-                && matches!(
-                    (state, next),
-                    (Installed, RebootPending) | (RebootPending, Installed)
-                )
-            {
-                state = RebootPending;
-                continue;
-            }
             return UpdateTransactionState::InsufficientEvidence;
         }
         latest = instant;
         state = next;
     }
-    // A later install does not establish that a pending restart completed.
-    if matches!(
-        state,
-        UpdateTransactionState::Installed | UpdateTransactionState::RebootPending
-    ) {
+    // A pending restart can stand alone or qualify a successful installation.
+    // Other execution outcomes and their error codes remain independently visible.
+    if latest.is_none() || state == UpdateTransactionState::Installed {
         match latest_restart_outcome(observations) {
             Some(UpdateOutcome::Unknown) => return UpdateTransactionState::InsufficientEvidence,
             Some(UpdateOutcome::Pending) => {
@@ -1334,7 +1316,22 @@ fn chain_state(transactions: &[UpdateTransaction], signals: &DeviceSignals) -> U
         .iter()
         .map(|transaction| transaction.state)
         .collect();
-    if signals.placed_pending_restart && signals.restart_outcome == Some(UpdateOutcome::Pending) {
+    let keyed_pending = transactions.iter().any(|tx| {
+        matches!(
+            tx.state,
+            UpdateTransactionState::InProgress | UpdateTransactionState::NoApplicableUpdate
+        ) && tx.restart_outcome == Some(UpdateOutcome::Pending)
+            && tx.phases.iter().any(|phase| {
+                phase.supplemental.is_none()
+                    && phase.is_placed
+                    && phase.phase == UpdatePhase::Reboot
+                    && phase.outcome == UpdateOutcome::Pending
+            })
+    });
+    if keyed_pending
+        || (signals.placed_pending_restart
+            && signals.restart_outcome == Some(UpdateOutcome::Pending))
+    {
         states.insert(UpdateTransactionState::RebootPending);
     }
 
@@ -1431,9 +1428,25 @@ fn reboot_pending_flag(
         || client_input_incomplete
         || client_capture_is_incomplete(coverage)
         || transactions.iter().any(|transaction| {
-            !transaction.evidence.is_empty()
-                && (transaction.state == UpdateTransactionState::InsufficientEvidence
-                    || transaction.restart_outcome == Some(UpdateOutcome::Unknown))
+            if transaction.evidence.is_empty() {
+                return false;
+            }
+            if transaction.restart_outcome == Some(UpdateOutcome::Unknown) {
+                return true;
+            }
+            // A completed restart-only history answers the restart question even
+            // though the installation outcome is still unknown.
+            transaction.state == UpdateTransactionState::InsufficientEvidence
+                && !(transaction.restart_outcome == Some(UpdateOutcome::Succeeded)
+                    && transaction.readings_are_placed
+                    && transaction.phases.iter().all(|phase| {
+                        phase.supplemental.is_some()
+                            || (phase.phase == UpdatePhase::Reboot
+                                && matches!(
+                                    phase.outcome,
+                                    UpdateOutcome::Pending | UpdateOutcome::Succeeded
+                                ))
+                    }))
         })
     {
         return None;

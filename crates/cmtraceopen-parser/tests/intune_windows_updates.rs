@@ -3907,6 +3907,88 @@ fn unkeyed_pending_restart_without_a_timestamp_is_not_terminal() {
 }
 
 #[test]
+fn placed_keyed_pending_restart_outranks_in_progress_without_changing_execution() {
+    use cmtraceopen_parser::intune::device::windows::updates::UpdateOutcome;
+
+    let scenario = "reboot-pending";
+    let mut bundle = build_bundle(
+        scenario,
+        &load_json(&scenario_root(scenario).join("manifest.json")),
+    );
+    bundle
+        .events
+        .retain(|event| matches!(event.event_id, 19 | 21));
+    assert_eq!(
+        (bundle.events[0].event_id, bundle.events[1].event_id),
+        (19, 21)
+    );
+    bundle.events[0].event_id = 43;
+    bundle.events[0].context.evidence_ref.evidence_id = "wu-43".into();
+
+    let mut failed = bundle.clone();
+    failed.events[0].event_id = 20;
+    failed.events[0].context.evidence_ref.evidence_id = "wu-20".into();
+    let chain = analyze_fixture(&failed).update_chain;
+    assert_eq!(chain.reboot_pending, Some(true));
+    assert_eq!(chain.state, UpdateChainState::InstallFailed);
+
+    let mut undated = bundle.clone();
+    undated.events[1].context.source_timestamp = None;
+    let chain = analyze_fixture(&undated).update_chain;
+    assert_eq!(chain.reboot_pending, Some(true));
+    assert_eq!(chain.state, UpdateChainState::InProgress);
+
+    let mut closed = bundle.clone();
+    let mut completion = pending_then_completed_restart().events.pop().unwrap();
+    completion.context.source_timestamp = bundle.events[1].context.source_timestamp.clone();
+    closed.events.push(completion);
+    let tied = analyze_fixture(&closed).update_chain;
+    assert_eq!(tied.reboot_pending, None);
+    assert_eq!(tied.state, UpdateChainState::InProgress);
+    closed.events[1].context.source_timestamp = bundle.events[0].context.source_timestamp.clone();
+    let resolved = analyze_fixture(&closed).update_chain;
+    assert_eq!(resolved.reboot_pending, Some(false));
+    assert_eq!(resolved.state, UpdateChainState::InProgress);
+
+    let mut empty_detection = bundle.clone();
+    let detection = &mut empty_detection.events[0];
+    detection.event_id = 26;
+    detection.context.evidence_ref.evidence_id = "wu-26".into();
+    detection.named_data.push(IntuneNamedValue {
+        name: cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_COUNT.into(),
+        value: "0".into(),
+    });
+    for (mut input, expected) in [
+        (bundle, UpdateTransactionState::InProgress),
+        (empty_detection, UpdateTransactionState::NoApplicableUpdate),
+    ] {
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&input);
+            let chain = &snapshot.update_chain;
+            let [tx] = chain.transactions.as_slice() else {
+                panic!("one keyed update")
+            };
+            assert_eq!(tx.state, expected);
+            assert_eq!(tx.restart_outcome, Some(UpdateOutcome::Pending));
+            assert_eq!(chain.reboot_pending, Some(true));
+            assert_eq!(
+                cited_evidence(
+                    &snapshot,
+                    &format!("{UPDATE_FINDING_PREFIX}/reboot-pending")
+                ),
+                ["wu-21"]
+            );
+            assert_eq!(chain.state, UpdateChainState::RebootPending, "{expected:?}");
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/no-applicable-update")));
+            input.events.reverse();
+        }
+    }
+}
+
+#[test]
 fn placed_unkeyed_pending_restart_outranks_a_keyed_install() {
     let scenario = "reboot-pending";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
@@ -4044,6 +4126,93 @@ fn unkeyed_completion_preserves_only_the_keyed_pending_restart_citation() {
             cited_evidence(&snapshot, "intune/windows/updates/update/reboot-pending"),
             ["keyed-pending"]
         );
+        bundle.events.reverse();
+    }
+}
+
+#[test]
+fn completed_restart_requires_independent_install_evidence() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        parse_update_bundle, UpdateOutcome,
+    };
+
+    let mut installed = pending_then_completed_restart();
+    installed.events[0].event_id = 19;
+    installed.events[0].context.evidence_ref.evidence_id = "wu-19".into();
+    let control = analyze_fixture(&installed);
+    assert_eq!(control.update_chain.state, UpdateChainState::Installed);
+    assert!(control
+        .findings
+        .iter()
+        .any(|f| f.finding_id.contains("/installed/")
+            && f.evidence.iter().any(|e| e.evidence_id == "wu-19")));
+
+    for had_pending in [false, true] {
+        let mut bundle = pending_then_completed_restart();
+        if !had_pending {
+            bundle.events.retain(|event| event.event_id == 9999);
+        }
+        let parsed = parse_update_bundle(&serde_json::to_string(&bundle).unwrap()).unwrap();
+        for input in [&bundle, &parsed] {
+            let snapshot = analyze_fixture(input);
+            let chain = &snapshot.update_chain;
+            let [tx] = chain.transactions.as_slice() else {
+                panic!("one keyed restart history")
+            };
+            assert_eq!(tx.restart_outcome, Some(UpdateOutcome::Succeeded));
+            assert!(tx.phases.iter().all(|p| p.phase == UpdatePhase::Reboot));
+            assert_eq!(chain.reboot_pending, Some(false));
+            assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+            assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.contains("/installed/")));
+        }
+    }
+}
+
+#[test]
+fn completed_restart_for_b_cannot_borrow_an_install_from_pending_a() {
+    use cmtraceopen_parser::intune::device::windows::updates::{UpdateOutcome, NAMED_UPDATE_GUID};
+
+    let mut bundle = unkeyed_restart_history();
+    for (event, guid) in bundle.events.iter_mut().zip([
+        "{aaaaaaaa-0000-0000-0000-000000000001}",
+        "{bbbbbbbb-0000-0000-0000-000000000002}",
+    ]) {
+        event.named_data.push(IntuneNamedValue {
+            name: NAMED_UPDATE_GUID.into(),
+            value: guid.into(),
+        });
+    }
+    let mut install_a = bundle.events[0].clone();
+    install_a.event_id = 19;
+    install_a.context.evidence_ref.evidence_id = "wu-19-a".into();
+    bundle.events.push(install_a);
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        let chain = &snapshot.update_chain;
+        assert_eq!(chain.transactions.len(), 2);
+        assert_eq!(chain.state, UpdateChainState::RebootPending);
+        assert_eq!(chain.reboot_pending, Some(true));
+        let pending = cited_evidence(
+            &snapshot,
+            &format!("{UPDATE_FINDING_PREFIX}/reboot-pending"),
+        );
+        assert!(pending.iter().any(|id| id == "wu-21"));
+        assert!(!pending.iter().any(|id| id == "wu-9999"));
+        let b = chain
+            .transactions
+            .iter()
+            .find(|tx| tx.evidence.iter().any(|e| e.evidence_id == "wu-9999"))
+            .unwrap();
+        assert_eq!(b.restart_outcome, Some(UpdateOutcome::Succeeded));
+        assert_eq!(b.state, UpdateTransactionState::InsufficientEvidence);
+        assert!(!snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.contains("/installed/")));
         bundle.events.reverse();
     }
 }
