@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildDiagnosticsGroup,
   buildEndpointConnectivityGroup,
   buildEnrollmentStatusGroup,
   buildEnterpriseMgmtTasksGroup,
   buildProxyConfigGroup,
+  buildTenantDeviceGroup,
 } from "./fact-group-builders";
 import {
   buildAnalysisResult,
@@ -31,6 +33,26 @@ function resultWith(
     ...overrides,
   };
 }
+
+describe("reported fact values", () => {
+  it.each([
+    { raw: null, isNotReported: true },
+    { raw: "", isNotReported: true },
+    { raw: "Not reported", isNotReported: false },
+  ])("preserves reporting status for $raw", ({ raw, isNotReported }) => {
+    const result = buildAnalysisResult();
+    result.facts.registration.serverMessage = raw;
+    result.facts.tenantDetails.tenantId = raw;
+
+    const expected = { value: "Not reported", isNotReported };
+    expect.soft(buildDiagnosticsGroup(result).rows).toContainEqual(
+      expect.objectContaining({ label: "Server Message", ...expected }),
+    );
+    expect.soft(buildTenantDeviceGroup(result).rows).toContainEqual(
+      expect.objectContaining({ label: "Tenant Id", ...expected }),
+    );
+  });
+});
 
 describe("buildEndpointConnectivityGroup", () => {
   it("renders malformed endpoint strings without throwing", () => {

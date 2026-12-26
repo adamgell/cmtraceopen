@@ -113,7 +113,7 @@ function getPathBaseName(path: string): string {
 export function getPolicyDisplayValue(
   dsregValue: boolean | null | undefined,
   policyValue: DsregcmdPolicyEvidenceValue,
-): string {
+): string | null {
   if (dsregValue != null) {
     return `${formatBool(dsregValue)} (dsregcmd)`;
   }
@@ -125,7 +125,7 @@ export function getPolicyDisplayValue(
       : formatBool(policyValue.displayValue);
   }
 
-  return NOT_REPORTED_LABEL;
+  return null;
 }
 
 export function getPolicyValueTone(
@@ -141,9 +141,9 @@ export function getPolicyValueTone(
 
 export function formatPolicyEvidenceValue(
   value: DsregcmdPolicyEvidenceValue,
-): string {
+): string | null {
   if (value.displayValue == null) {
-    return NOT_REPORTED_LABEL;
+    return null;
   }
 
   const currentLabel =
@@ -174,7 +174,7 @@ export function formatPolicyEvidenceValue(
 
 export function getPolicyEvidenceSummary(
   result: DsregcmdAnalysisResult,
-): string {
+): string | null {
   const notes = [
     result.policyEvidence.policyEnabled.note,
     result.policyEvidence.postLogonEnabled.note,
@@ -182,7 +182,7 @@ export function getPolicyEvidenceSummary(
 
   const uniqueNotes = Array.from(new Set(notes));
   if (uniqueNotes.length === 0) {
-    return NOT_REPORTED_LABEL;
+    return null;
   }
 
   const firstNote = uniqueNotes[0];
@@ -197,9 +197,9 @@ export function getPolicyEvidenceSummary(
   return firstNote;
 }
 
-export function formatRegistryArtifacts(paths: string[]): string {
+export function formatRegistryArtifacts(paths: string[]): string | null {
   if (paths.length === 0) {
-    return NOT_REPORTED_LABEL;
+    return null;
   }
 
   const names = Array.from(new Set(paths.map(getPathBaseName)));
@@ -253,7 +253,7 @@ export function formatCertificateValidityRange(
   rawValue: string | null | undefined,
   validFrom: string | null | undefined,
   validTo: string | null | undefined,
-): string {
+): string | null {
   const parsedRange = parseCertificateValidityRange(rawValue);
   const from =
     formatLocalDateTime(validFrom) ?? formatLocalDateTime(parsedRange?.from);
@@ -264,7 +264,7 @@ export function formatCertificateValidityRange(
     return `${from} to ${to}`;
   }
 
-  return formatValue(rawValue);
+  return rawValue ?? null;
 }
 
 export function formatHourDuration(
@@ -290,8 +290,8 @@ export function formatHourDuration(
 
 export function formatDateTimeValue(
   value: string | null | undefined,
-): string {
-  return formatLocalDateTime(value) ?? formatValue(value);
+): string | null {
+  return formatLocalDateTime(value) ?? value ?? null;
 }
 
 export function toneForBool(
@@ -699,10 +699,16 @@ export function selectTopFindings<T extends { severity: DsregcmdSeverity }>(
     .map((entry) => entry.diagnostic);
 }
 
-export function withNotReportedMetadata(rows: FactRow[]): FactRow[] {
+export function withNotReportedMetadata(
+  rows: (Omit<FactRow, "value" | "isNotReported"> & {
+    value: string | number | boolean | null | undefined;
+  })[],
+): FactRow[] {
+  // A server message may literally say "Not reported". Decide before formatting.
   return rows.map((row) => ({
     ...row,
-    isNotReported: row.isNotReported ?? row.value === NOT_REPORTED_LABEL,
+    isNotReported: row.value == null || row.value === "",
+    value: formatValue(row.value),
   }));
 }
 
@@ -817,19 +823,19 @@ export function buildTimelineItems(
     {
       id: "previous-prt",
       label: "Previous PRT attempt",
-      value: formatDateTimeValue(facts.diagnostics.previousPrtAttempt),
+      value: formatValue(formatDateTimeValue(facts.diagnostics.previousPrtAttempt)),
       tone: "neutral" as const,
     },
     {
       id: "prt-update",
       label: "Azure AD PRT update",
-      value: formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime),
+      value: formatValue(formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime)),
       tone: result.derived.stalePrt ? ("warn" as const) : ("good" as const),
     },
     {
       id: "client-time",
       label: "Client reference time",
-      value: formatDateTimeValue(facts.diagnostics.clientTime),
+      value: formatValue(formatDateTimeValue(facts.diagnostics.clientTime)),
       tone: "neutral" as const,
     },
   ].filter((item) => item.value);

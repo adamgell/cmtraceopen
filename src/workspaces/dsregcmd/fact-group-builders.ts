@@ -98,7 +98,7 @@ export function buildNgcRows(
     },
     {
       label: "PreReq Result",
-      value: formatValue(facts.registration.preReqResult),
+      value: facts.registration.preReqResult,
       tone: toneForNgcReadiness(result),
     },
   ]);
@@ -109,7 +109,7 @@ export function buildNgcRows(
   ) {
     ngcRows.push({
       label: "Cert Enrollment",
-      value: formatValue(facts.registration.certEnrollment),
+      value: facts.registration.certEnrollment,
       tone: "neutral",
     });
   }
@@ -133,7 +133,7 @@ export function buildNgcRows(
   if (facts.registration.logonCertTemplateReady) {
     ngcRows.push({
       label: "Logon Cert Template",
-      value: formatValue(facts.registration.logonCertTemplateReady),
+      value: facts.registration.logonCertTemplateReady,
       tone: facts.registration.logonCertTemplateReady.includes("StateReady")
         ? "good"
         : "neutral",
@@ -199,35 +199,35 @@ export function buildPhaseEvidenceGroup(
       },
       {
         label: "Error Phase",
-        value: formatValue(facts.registration.errorPhase),
+        value: facts.registration.errorPhase,
       },
       {
         label: "Client Error",
-        value: formatValue(facts.registration.clientErrorCode),
+        value: facts.registration.clientErrorCode,
       },
       {
         label: "DRS Discovery",
-        value: formatValue(facts.preJoinTests.drsDiscoveryTest),
+        value: facts.preJoinTests.drsDiscoveryTest,
       },
       {
         label: "Token Acquisition",
-        value: formatValue(facts.preJoinTests.tokenAcquisitionTest),
+        value: facts.preJoinTests.tokenAcquisitionTest,
       },
       {
         label: "Attempt Status",
-        value: formatValue(facts.diagnostics.attemptStatus),
+        value: facts.diagnostics.attemptStatus,
       },
       {
         label: "HTTP Status",
-        value: formatValue(facts.diagnostics.httpStatus),
+        value: facts.diagnostics.httpStatus,
       },
       {
         label: "Endpoint URI",
-        value: formatValue(facts.diagnostics.endpointUri),
+        value: facts.diagnostics.endpointUri,
       },
       {
         label: "User Context",
-        value: formatValue(facts.diagnostics.userContext),
+        value: facts.diagnostics.userContext,
       },
     ]),
   };
@@ -248,7 +248,7 @@ export function buildJoinStateGroup(
     rows: withNotReportedMetadata([
       {
         label: "Join Type",
-        value: formatValue(derived.joinTypeLabel),
+        value: derived.joinTypeLabel,
         tone: "good",
       },
       {
@@ -273,7 +273,7 @@ export function buildJoinStateGroup(
       },
       {
         label: "Device Auth Status",
-        value: formatValue(facts.deviceDetails.deviceAuthStatus),
+        value: facts.deviceDetails.deviceAuthStatus,
         tone:
           facts.deviceDetails.deviceAuthStatus?.toUpperCase() === "SUCCESS"
             ? "good"
@@ -300,23 +300,23 @@ export function buildTenantDeviceGroup(
     rows: withNotReportedMetadata([
       {
         label: "Tenant Id",
-        value: formatValue(facts.tenantDetails.tenantId),
+        value: facts.tenantDetails.tenantId,
       },
       {
         label: "Tenant Name",
-        value: formatValue(facts.tenantDetails.tenantName),
+        value: facts.tenantDetails.tenantName,
       },
       {
         label: "Domain Name",
-        value: formatValue(facts.tenantDetails.domainName),
+        value: facts.tenantDetails.domainName,
       },
       {
         label: "Device Id",
-        value: formatValue(facts.deviceDetails.deviceId),
+        value: facts.deviceDetails.deviceId,
       },
       {
         label: "Thumbprint",
-        value: formatValue(facts.deviceDetails.thumbprint),
+        value: facts.deviceDetails.thumbprint,
       },
       {
         label: "TPM Protected",
@@ -357,25 +357,25 @@ export function buildManagementGroup(
       },
       {
         label: "MDM URL",
-        value: formatValue(facts.managementDetails.mdmUrl),
+        value: facts.managementDetails.mdmUrl,
         tone: derived.missingMdm ? "neutral" : "neutral",
       },
       {
         label: "Compliance URL",
-        value: formatValue(facts.managementDetails.mdmComplianceUrl),
+        value: facts.managementDetails.mdmComplianceUrl,
         tone: derived.missingComplianceUrl ? "neutral" : "neutral",
       },
       {
         label: "Settings URL",
-        value: formatValue(facts.managementDetails.settingsUrl),
+        value: facts.managementDetails.settingsUrl,
       },
       {
         label: "DM Service URL",
-        value: formatValue(facts.managementDetails.deviceManagementSrvUrl),
+        value: facts.managementDetails.deviceManagementSrvUrl,
       },
       {
         label: "DM Service ID",
-        value: formatValue(facts.managementDetails.deviceManagementSrvId),
+        value: facts.managementDetails.deviceManagementSrvId,
       },
     ]),
   };
@@ -422,7 +422,7 @@ export function buildSsoGroup(
       },
       {
         label: "User Context",
-        value: formatValue(facts.diagnostics.userContext),
+        value: facts.diagnostics.userContext,
         tone: derived.remoteSessionSystem ? "warn" : "neutral",
       },
     ]),
@@ -444,39 +444,39 @@ export function buildDiagnosticsGroup(
     rows: withNotReportedMetadata([
       {
         label: "Attempt Status",
-        value: formatValue(facts.diagnostics.attemptStatus),
+        value: facts.diagnostics.attemptStatus,
       },
       {
         label: "HTTP Error",
-        value: formatValue(facts.diagnostics.httpError),
+        value: facts.diagnostics.httpError,
       },
       {
         label: "HTTP Status",
-        value: formatValue(facts.diagnostics.httpStatus),
+        value: facts.diagnostics.httpStatus,
       },
       {
         label: "Endpoint URI",
-        value: formatValue(facts.diagnostics.endpointUri),
+        value: facts.diagnostics.endpointUri,
       },
       {
         label: "Correlation ID",
-        value: formatValue(facts.diagnostics.correlationId),
+        value: facts.diagnostics.correlationId,
       },
       {
         label: "Request ID",
-        value: formatValue(facts.diagnostics.requestId),
+        value: facts.diagnostics.requestId,
       },
       {
         label: "Client Error",
-        value: formatValue(facts.registration.clientErrorCode),
+        value: facts.registration.clientErrorCode,
       },
       {
         label: "Server Error",
-        value: formatValue(facts.registration.serverErrorCode),
+        value: facts.registration.serverErrorCode,
       },
       {
         label: "Server Message",
-        value: formatValue(facts.registration.serverMessage),
+        value: facts.registration.serverMessage,
       },
     ]),
   };
@@ -497,35 +497,35 @@ export function buildPreJoinGroup(
     rows: withNotReportedMetadata([
       {
         label: "AD Connectivity",
-        value: formatValue(facts.preJoinTests.adConnectivityTest),
+        value: facts.preJoinTests.adConnectivityTest,
       },
       {
         label: "AD Configuration",
-        value: formatValue(facts.preJoinTests.adConfigurationTest),
+        value: facts.preJoinTests.adConfigurationTest,
       },
       {
         label: "DRS Discovery",
-        value: formatValue(facts.preJoinTests.drsDiscoveryTest),
+        value: facts.preJoinTests.drsDiscoveryTest,
       },
       {
         label: "DRS Connectivity",
-        value: formatValue(facts.preJoinTests.drsConnectivityTest),
+        value: facts.preJoinTests.drsConnectivityTest,
       },
       {
         label: "Token Acquisition",
-        value: formatValue(facts.preJoinTests.tokenAcquisitionTest),
+        value: facts.preJoinTests.tokenAcquisitionTest,
       },
       {
         label: "Fallback to Sync-Join",
-        value: formatValue(facts.preJoinTests.fallbackToSyncJoin),
+        value: facts.preJoinTests.fallbackToSyncJoin,
       },
       {
         label: "Error Phase",
-        value: formatValue(facts.registration.errorPhase),
+        value: facts.registration.errorPhase,
       },
       {
         label: "Logon Cert Template",
-        value: formatValue(facts.registration.logonCertTemplateReady),
+        value: facts.registration.logonCertTemplateReady,
       },
     ]),
   };
@@ -621,27 +621,27 @@ export function buildServiceEndpointsGroup(
     rows: withNotReportedMetadata([
       {
         label: "Join Server URL",
-        value: formatValue(facts.serviceEndpoints.joinSrvUrl),
+        value: facts.serviceEndpoints.joinSrvUrl,
       },
       {
         label: "Join Server ID",
-        value: formatValue(facts.serviceEndpoints.joinSrvId),
+        value: facts.serviceEndpoints.joinSrvId,
       },
       {
         label: "Key Server URL",
-        value: formatValue(facts.serviceEndpoints.keySrvUrl),
+        value: facts.serviceEndpoints.keySrvUrl,
       },
       {
         label: "Auth Code URL",
-        value: formatValue(facts.serviceEndpoints.authCodeUrl),
+        value: facts.serviceEndpoints.authCodeUrl,
       },
       {
         label: "Access Token URL",
-        value: formatValue(facts.serviceEndpoints.accessTokenUrl),
+        value: facts.serviceEndpoints.accessTokenUrl,
       },
       {
         label: "WebAuthn Service URL",
-        value: formatValue(facts.serviceEndpoints.webAuthnSrvUrl),
+        value: facts.serviceEndpoints.webAuthnSrvUrl,
       },
     ]),
   };
@@ -665,23 +665,23 @@ export function buildOsVersionGroup(
       rows: withNotReportedMetadata([
         {
           label: "Product Name",
-          value: formatValue(result.osVersion.productName),
+          value: result.osVersion.productName,
         },
         {
           label: "Display Version",
-          value: formatValue(result.osVersion.displayVersion),
+          value: result.osVersion.displayVersion,
         },
         {
           label: "Current Build",
-          value: formatValue(result.osVersion.currentBuild),
+          value: result.osVersion.currentBuild,
         },
         {
           label: "UBR",
-          value: formatValue(result.osVersion.ubr),
+          value: result.osVersion.ubr,
         },
         {
           label: "Edition",
-          value: formatValue(result.osVersion.editionId),
+          value: result.osVersion.editionId,
         },
       ]),
     },
@@ -713,15 +713,15 @@ export function buildProxyConfigGroup(
         },
         {
           label: "Proxy Server",
-          value: formatValue(result.proxyEvidence.proxyServer),
+          value: result.proxyEvidence.proxyServer,
         },
         {
           label: "Proxy Override",
-          value: formatValue(result.proxyEvidence.proxyOverride),
+          value: result.proxyEvidence.proxyOverride,
         },
         {
           label: "Auto Config URL",
-          value: formatValue(result.proxyEvidence.autoConfigUrl),
+          value: result.proxyEvidence.autoConfigUrl,
         },
         {
           label: "WPAD Detected",
@@ -763,7 +763,7 @@ export function buildEnrollmentStatusGroup(
         },
         {
           label: "Confirmed enrollments in this capture",
-          value: formatValue(confirmedCount),
+          value: confirmedCount,
           tone: (confirmedCount ?? 0) > 1 ? ("warn" as const) : ("neutral" as const),
         },
         ...(() => {
@@ -934,15 +934,15 @@ export function buildScpConfigGroup(
         },
         {
           label: "Tenant Domain",
-          value: formatValue(result.activeEvidence.scpQuery.tenantDomain),
+          value: result.activeEvidence.scpQuery.tenantDomain,
         },
         {
           label: "Azure AD ID",
-          value: formatValue(result.activeEvidence.scpQuery.azureadId),
+          value: result.activeEvidence.scpQuery.azureadId,
         },
         {
           label: "Domain Controller",
-          value: formatValue(result.activeEvidence.scpQuery.domainController),
+          value: result.activeEvidence.scpQuery.domainController,
         },
         ...(result.activeEvidence.scpQuery.error
           ? [
@@ -974,11 +974,11 @@ export function buildSourceDetailsGroup(
       { label: "Source", value: sourceContext.displayLabel },
       {
         label: "Resolved Path",
-        value: formatValue(sourceContext.resolvedPath),
+        value: sourceContext.resolvedPath,
       },
       {
         label: "Evidence File",
-        value: formatValue(sourceContext.evidenceFilePath),
+        value: sourceContext.evidenceFilePath,
       },
       { label: "Lines", value: String(sourceContext.rawLineCount) },
       { label: "Characters", value: String(sourceContext.rawCharCount) },

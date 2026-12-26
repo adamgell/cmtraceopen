@@ -815,7 +815,7 @@ export function DsregcmdWorkspace() {
               title="NGC readiness"
               detail={qualifyByCaptureConfidence(
                 confidence.confidence,
-                `NGC is ${formatBool(result.facts.userState.ngcSet)}, policy enabled is ${getPolicyDisplayValue(result.facts.userState.policyEnabled, result.policyEvidence.policyEnabled)}, PreReq Result is ${formatValue(result.facts.registration.preReqResult)}, and device eligible is ${formatBool(result.facts.userState.deviceEligible)}.`,
+                `NGC is ${formatBool(result.facts.userState.ngcSet)}, policy enabled is ${formatValue(getPolicyDisplayValue(result.facts.userState.policyEnabled, result.policyEvidence.policyEnabled))}, PreReq Result is ${formatValue(result.facts.registration.preReqResult)}, and device eligible is ${formatBool(result.facts.userState.deviceEligible)}.`,
               )}
               tone={toneForNgcReadiness(result)}
             />
