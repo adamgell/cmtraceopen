@@ -33,6 +33,7 @@
  *   of a failure: a call that fails because the caller itself closed the session is not reported.
  */
 import {
+  EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
   type EventLogAnalysisSessionStatus,
@@ -96,7 +97,7 @@ export interface LoadedCorrelationWindow {
   windowItems: number | null;
   /** In-window items that were not read: exact when `windowItems` is known, else null. */
   omittedItems: number | null;
-  /** Every in-window item was read. False for an unknown count, a stop and a dropped read. */
+  /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
   stoppedBy: WindowStopReason | null;
   error: string | null;
@@ -104,6 +105,23 @@ export interface LoadedCorrelationWindow {
   retainedBytes: number;
   /** Calls made, the window call included. */
   calls: number;
+}
+
+/** Only the published revision or its explicitly refreshing prior pair may reach a surface. */
+export function visibleCorrelationWindow(
+  read: LoadedCorrelationWindow | null,
+  status: LoadCorrelationWindowInput["status"] | null,
+  counts: { updating: boolean; builtFor: string | null } | null,
+  session: import("./evtx-analysis-session").EvtxAnalysisSessionState,
+): LoadedCorrelationWindow | null {
+  if (read === null || session === "none") return null;
+  const refreshingPair = read.windowItems !== null && counts?.updating && counts.builtFor === read.sessionKey;
+  return read.sessionKey === sessionKeyOf(status) || refreshingPair ? read : null;
+}
+
+export interface CorrelationWindowWidening {
+  narrowHalfWidthsMs: readonly number[];
+  hasEnough: (window: LoadedCorrelationWindow) => boolean;
 }
 
 interface LoadCorrelationWindowInput {
@@ -118,6 +136,7 @@ interface LoadCorrelationWindowInput {
   /** Most bytes (as the engine serialized them) to keep. Defaults to the timeline cache bound. */
   byteBudget?: number;
   deps?: Partial<CorrelationWindowDeps>;
+  widening?: CorrelationWindowWidening;
 }
 
 /**
@@ -126,6 +145,45 @@ interface LoadCorrelationWindowInput {
  */
 export async function loadCorrelationWindow(
   input: LoadCorrelationWindowInput,
+): Promise<LoadedCorrelationWindow> {
+  const { widening } = input;
+  if (widening === undefined) return readCorrelationWindow(input);
+
+  const maxCalls = Math.min(input.maxCalls ?? CORRELATION_WINDOW_MAX_CALLS, CORRELATION_WINDOW_MAX_CALLS);
+  const byteBudget = Math.min(input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT, EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT);
+  let calls = 0;
+  let retainedBytes = 0;
+  const probes: { totalItems?: number } = {};
+  let lastComplete: LoadedCorrelationWindow | undefined;
+  for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
+    const window = await readCorrelationWindow({
+      ...input, halfWidthMs, maxCalls: maxCalls - calls, byteBudget: byteBudget - retainedBytes,
+    }, probes);
+    calls += window.calls;
+    retainedBytes += window.retainedBytes;
+    const result = { ...window, calls, retainedBytes };
+    // A validated wider prefix can split a tie or omit centered rows even after passing the center.
+    if (lastComplete && !window.complete && window.windowItems !== null && window.stoppedBy !== null) {
+      let covered = 0;
+      for (const item of window.items) {
+        if (item.timestampMs > lastComplete.endMs) break;
+        if (item.timestampMs >= lastComplete.startMs) covered += 1;
+      }
+      if (covered < lastComplete.items.length) {
+        return { ...lastComplete, calls, retainedBytes, stoppedBy: window.stoppedBy, error: window.error };
+      }
+    }
+    if (!window.complete || halfWidthMs === input.halfWidthMs || widening.hasEnough(window)) return result;
+    if (window.items.length > 0) lastComplete = window;
+    if (byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) return { ...result, stoppedBy: "budget" };
+    if (calls >= maxCalls) return { ...result, stoppedBy: "callLimit" };
+  }
+  throw new Error("Missing final correlation window.");
+}
+
+async function readCorrelationWindow(
+  input: LoadCorrelationWindowInput,
+  probes?: { totalItems?: number },
 ): Promise<LoadedCorrelationWindow> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
   const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...input.deps };
@@ -164,6 +222,12 @@ export async function loadCorrelationWindow(
     return dropped(`The correlation window reads 1 to ${CORRELATION_WINDOW_LIMIT} rows per call.`, 0);
   }
 
+  if (!Number.isSafeInteger(maxCalls) || !Number.isSafeInteger(byteBudget) || byteBudget < 0) {
+    return dropped("Invalid correlation read limits.", 0);
+  }
+  if (input.widening && byteBudget < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
+    return { ...dropped("The correlation window cannot fit one page.", 0), stoppedBy: "budget" };
+  }
   let calls = 1;
   let first: EventLogAnalysisTimelineWindow;
   try {
@@ -182,6 +246,12 @@ export async function loadCorrelationWindow(
       ? "The event-log analysis returned another window."
       : null);
   if (mismatch !== null) return dropped(mismatch, calls);
+  if (probes !== undefined) {
+    probes.totalItems ??= first.totalItems;
+    if (first.totalItems !== probes.totalItems) {
+      return dropped("The event-log analysis session changed while paging.", calls);
+    }
+  }
   if (first.items.length > limit) {
     return dropped("The event-log analysis returned more rows than were asked for.", calls);
   }
@@ -226,7 +296,9 @@ export async function loadCorrelationWindow(
     if (offset === null) {
       return result("error", "The event-log analysis lost track of where the window continues.");
     }
-    if (retainedBytes > byteBudget) return result("budget", null);
+    if (input.widening ? byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT : retainedBytes > byteBudget) {
+      return result("budget", null);
+    }
     if (calls >= maxCalls) return result("callLimit", null);
     const at = offset;
     const clip = Math.min(limit, remaining);

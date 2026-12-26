@@ -13,6 +13,7 @@ import type {
   EventLogAnalysisTimelineWindow,
 } from "../../lib/commands";
 import {
+  EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
 } from "../../lib/commands";
@@ -173,6 +174,96 @@ function everySecond(count: number, before = 0): number[] {
 }
 
 describe("what it asks for", () => {
+  it("keeps a complete centered probe when a wider prefix stops short of the center with fewer rows", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 1_000], replyCap: 1 });
+    const window = await engine.load({
+      maxCalls: 3,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(window.items).toEqual(engine.items.slice(1));
+    expect(window).toMatchObject({
+      halfWidthMs: 5_000, complete: true, windowItems: 2, omittedItems: 0,
+      stoppedBy: "callLimit", calls: 3, retainedBytes: 3_000,
+    });
+  });
+
+  it("keeps the last complete probe when a much larger budget-limited prefix misses it", async () => {
+    const engine = new FakeEngine({
+      timestamps: [...Array<number>(300).fill(CENTER - 200_000), CENTER, CENTER + 10_000],
+      replyCap: 100,
+    });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const window = await engine.load({
+      halfWidthMs: 300_000,
+      byteBudget: 3 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+      widening: { narrowHalfWidthsMs: [5_000, 30_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(3);
+    expect(window.items).toEqual(engine.items.slice(300));
+    expect(window).toMatchObject({
+      halfWidthMs: 30_000, complete: true, windowItems: 2, omittedItems: 0,
+      stoppedBy: "budget", calls: 3, retainedBytes: 3 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+    });
+  });
+
+  it("keeps both center rows when widening cuts through a timestamp tie", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 20_000, CENTER, CENTER], replyCap: 2 });
+    const window = await engine.load({
+      maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(window.items).toEqual(engine.items.slice(1));
+    expect(window).toMatchObject({
+      halfWidthMs: 5_000, complete: true, windowItems: 2, omittedItems: 0,
+      stoppedBy: "callLimit", calls: 2, retainedBytes: 2_000,
+    });
+  });
+
+  it("explains a call limit after a complete narrow probe", async () => {
+    const { windowNotice } = await import("./evtx-correlation-copy");
+    const engine = new FakeEngine({ timestamps: everySecond(4) });
+    const window = await engine.load({
+      maxCalls: 1,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: (w) => w.items.length >= 12 },
+    });
+    expect(window).toMatchObject({ complete: true, stoppedBy: "callLimit", halfWidthMs: 5_000, calls: 1 });
+    expect(windowNotice(window)).toMatch(/search stopped at ±5 s.*call limit/i);
+  });
+
+  it("reserves the widest window's continuation budget across all narrower probes", async () => {
+    const engine = new FakeEngine({
+      timestamps: [...Array<number>(100).fill(CENTER - 200_000), ...everySecond(100, 50), ...Array<number>(300).fill(CENTER + 200_000)],
+      replyCap: 100,
+    });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    for (const index of [0, 1, 2]) {
+      engine.tamperWindow.set(index, (reply) => ({ ...reply, serializedBytes: 1_000_000 }));
+    }
+    const window = await engine.load({
+      halfWidthMs: 300_000,
+      widening: { narrowHalfWidthsMs: [5_000, 30_000, 120_000], hasEnough: () => false },
+    });
+
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000, 120_000, 300_000]);
+    expect(engine.pageCalls).toEqual([{ offset: 100, limit: 400 }]);
+    expect(window).toMatchObject({ halfWidthMs: 300_000, complete: false, stoppedBy: "budget", omittedItems: 300 });
+  });
+
+  it("stops widening when the next reply could exceed the shared byte budget", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(500, 200), replyCap: 1 });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const window = await engine.load({
+      halfWidthMs: 300_000,
+      widening: { narrowHalfWidthsMs: [5_000, 30_000, 120_000], hasEnough: () => true },
+    });
+
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000]);
+    expect(engine.pageCalls).toEqual([{ offset: 196, limit: 10 }, { offset: 197, limit: 9 }]);
+    expect(window).toMatchObject({ halfWidthMs: 5_000, complete: false, stoppedBy: "budget", calls: 3, omittedItems: 8 });
+  });
+
   it("asks the closed interval around the center, with the most rows one call can return", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(10) });
     await engine.load({ halfWidthMs: 30_000 });
@@ -385,6 +476,16 @@ describe("a reply for a session that is not the one asked about", () => {
     expect(loaded.complete).toBe(false);
     expect(loaded.stoppedBy).toBe("error");
   };
+
+  it("drops widening probes whose session totals disagree at the same revision", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(2) });
+    engine.tamperWindow.set(1, (reply) => ({ ...reply, totalItems: reply.totalItems + 1 }));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    dropped(loaded);
+  });
 
   it("drops the read when the window reply is for another revision, and asks for nothing more", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(300), replyCap: 100 });

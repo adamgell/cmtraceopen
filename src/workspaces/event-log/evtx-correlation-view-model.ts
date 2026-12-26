@@ -335,14 +335,13 @@ function keyGroup(kind: string): string {
  * The evidence rows that back one edge: rows of one of its two endpoints, for a key the edge
  * carries (same value, and the same key kind). The row's `field` can name the related-activity
  * alias while the edge names the activity id, so the kinds are compared as the engine compares them.
- * The model keeps evidence per chain, not per edge, so this is how a connector is traced.
+ * Only observations of this pair can support its connector or Details link.
  */
 export function evidenceForEdge(
-  chain: Pick<CorrelationChain, "evidence">,
-  edge: Pick<CorrelationChainEdge, "left" | "right" | "keys">,
+  edge: Pick<CorrelationChainEdge, "left" | "right" | "keys" | "evidence">,
 ): CorrelationEvidenceRow[] {
   if (edge.right === null) return [];
-  return chain.evidence.filter(
+  return edge.evidence.filter(
     (row) =>
       (row.originId === edge.left || row.originId === edge.right) &&
       edge.keys.some(
@@ -513,22 +512,47 @@ function isLinkingStrength(strength: CorrelationChainStrength): strength is "exa
   return strength === "exact" || strength === "candidate";
 }
 
+interface AbsenceInput {
+  /** Every timeline edge of the session was loaded. */
+  edgeInputComplete: boolean;
+  /** The view is narrowed (see `ChainPlotInput.narrowed`). */
+  narrowed: boolean;
+  gaps: CorrelationGaps;
+  /** Every member of the row the entry is compared with, placed or not. */
+  memberIds: Iterable<string>;
+}
+
+/**
+ * Whether the session can speak for the ABSENCE of a link: "Not linked" is a claim about the whole
+ * session, so it needs every edge, every event and every origin correlated. A gap that names an
+ * entry's own origin withdraws it for that entry alone (a per-entry check the caller makes with
+ * `gaps.originIds`). A gap that names a MEMBER of the row withdraws it for every entry and the
+ * legend: some gaps are specific to one observation (an identity alias conflict, an invalid process
+ * start), and for such a member the key it would share with a context entry was never computed.
+ * Every member counts, not only the drawn ones, because the key was lost whether or not the member
+ * is drawn.
+ *
+ * The plot's labels read it, and so does the Details context list, which decides with it whether a
+ * missing link icon needs a caveat: one rule for "no link was found, and that means something".
+ */
+export function sessionSpeaksForAbsence(input: AbsenceInput): boolean {
+  if (!input.edgeInputComplete || input.narrowed || gapsClearCompleteness(input.gaps)) return false;
+  for (const id of input.memberIds) {
+    if (input.gaps.originIds.has(id)) return false;
+  }
+  return true;
+}
+
 export function buildChainPlot(input: ChainPlotInput): ChainPlot {
   const { chain, itemsById } = input;
-  // "Not linked" is a claim about the whole session; it needs every edge, every event and every
-  // origin correlated. A gap that names an entry's own origin withdraws it for that entry alone.
-  // A gap that names a CHAIN MEMBER withdraws it for every entry and the legend: some gaps are
-  // specific to one observation (an identity alias conflict, an invalid process start), and for
-  // such a member the key it would share with a context entry was never computed. Every member
-  // counts, not only the drawn ones, because the key was lost whether or not the member is drawn.
-  const memberHasGap = [...chain.memberIds, ...chain.unresolvedMemberIds].some((id) =>
-    input.gaps.originIds.has(id),
-  );
-  const chainClear =
-    input.edgeInputComplete &&
-    !input.narrowed &&
-    !gapsClearCompleteness(input.gaps) &&
-    !memberHasGap;
+  // A gap that names an entry's own origin withdraws "Not linked" for that entry alone (`labelFor`);
+  // the rest of the rule is `sessionSpeaksForAbsence`.
+  const chainClear = sessionSpeaksForAbsence({
+    edgeInputComplete: input.edgeInputComplete,
+    narrowed: input.narrowed,
+    gaps: input.gaps,
+    memberIds: [...chain.memberIds, ...chain.unresolvedMemberIds],
+  });
   const labelFor = (originId: string) => {
     // A loaded partner is a fact, whatever else is incomplete: say it first.
     if ((input.linkPartners?.get(originId) ?? 0) > 0) {
@@ -638,7 +662,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
       undrawnEdges.push({ ...base, reason: "beyondMarkerCap" });
       continue;
     }
-    const evidence = evidenceForEdge(chain, edge);
+    const evidence = evidenceForEdge(edge);
     if (evidence.length === 0) {
       undrawnEdges.push({ ...base, reason: "noEvidence" });
       continue;
