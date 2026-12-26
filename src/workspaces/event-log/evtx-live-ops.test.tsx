@@ -3277,6 +3277,95 @@ describe("event-log live operations", () => {
     expect(useEvtxStore.getState().tailCoverageGaps.some((gap) => gap.source === "Application")).toBe(false);
   });
 
+  it.each(["late earlier denial", "late earlier read", "same-batch denial", "wrong-channel row"])(
+    "orders Live Tail unread evidence by channel and sequence for a %s",
+    async (scenario) => {
+      const channel = "Application";
+      const history: EvtxCoverageGap = { source: channel, kind: "accessDenied", reason: "Access denied" };
+      const denied = { ...history, unreadChannel: channel };
+      useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+      await useEvtxStore.getState().startLiveTail();
+      const watch = { requestId: requiredTailId(), channel, mode: "subscription" };
+      const emit = requiredListener("evtx-tail-batch");
+      const deliver = (sequence: number, records: EvtxRecord[], coverageGaps: EvtxCoverageGap[] = []) =>
+        emit({ payload: { ...watch, sequence, records, coverageGaps } });
+
+      if (scenario === "late earlier denial") {
+        deliver(1, [tailRecord(11)]);
+        deliver(0, [], [denied]);
+      } else if (scenario === "late earlier read") {
+        deliver(1, [], [denied]);
+        deliver(0, [tailRecord(11)]);
+      } else if (scenario === "same-batch denial") {
+        deliver(0, [tailRecord(11)], [denied]);
+      } else {
+        deliver(0, [], [denied]);
+        deliver(1, [{ ...tailRecord(11), channel: "System" }]);
+      }
+      expect(useEvtxStore.getState().tailCoverageGaps).toEqual([
+        scenario === "late earlier denial" ? history : denied,
+      ]);
+      deliver(scenario === "same-batch denial" ? 1 : 2, [tailRecord(12)]);
+      expect(useEvtxStore.getState().tailCoverageGaps).toEqual([history]);
+    },
+  );
+
+  it("clears only the recovered unread marker after a denied Live Tail retry delivers records", async () => {
+    const channel = "Application";
+    const history: EvtxCoverageGap = { source: channel, kind: "accessDenied", reason: "Access denied" };
+    const denied = { ...history, unreadChannel: channel };
+    const sibling = { ...denied, source: "System", unreadChannel: "System" };
+    const remote = { ...denied, source: "LAB-B/Application", remoteMachine: "LAB-B" };
+    useEvtxStore.setState({ loadedChannels: new Set([channel, "System"]), coverageDetails: [remote] });
+    for (const gap of [denied, sibling]) {
+      invoke.mockImplementationOnce(async (_name: string, args: Record<string, unknown>) => ({
+        requestId: args.requestId, channel: args.channel, mode: "unsupported", active: false, nextSequence: 0,
+        coverageGaps: [gap],
+      }));
+    }
+
+    const { startLiveTail } = useEvtxStore.getState();
+    expect((await startLiveTail())[0].active).toBe(false);
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(denied);
+    const retry = startLiveTail();
+    expect(useEvtxStore.getState().tailCoverageGaps).toContainEqual(denied);
+    expect((await retry)[0].active).toBe(true);
+    requiredListener("evtx-tail-batch")({ payload: {
+      requestId: requiredTailId(), channel, sequence: 0, mode: "subscription",
+      records: [tailRecord(11)], coverageGaps: [],
+    } });
+
+    const state = useEvtxStore.getState();
+    expect(state.records.map((record) => record.eventRecordId)).toEqual([11]);
+    expect(state.coverageDetails).toContainEqual(remote);
+    expect(state.tailCoverageGaps).toContainEqual(sibling);
+    expect(state.tailCoverageGaps).toContainEqual(history);
+    expect(state.tailCoverageGaps).not.toContainEqual(denied);
+  });
+
+  it("removes only the recovered remote Live Tail note for the same channel on two hosts", async () => {
+    const channel = "Application";
+    const history: EvtxCoverageGap = { source: "LAB-A/Application", kind: "accessDenied", reason: "Access denied" };
+    const other = { ...history, source: "LAB-B/Application", remoteMachine: "LAB-B", unreadChannel: channel };
+    useEvtxStore.setState({ remoteMachine: "LAB-A", loadedChannels: new Set([channel]) });
+    await useEvtxStore.getState().startLiveTail();
+    const watch = { requestId: requiredTailId(), channel, mode: "subscription" };
+    const emit = requiredListener("evtx-tail-batch");
+    emit({ payload: { ...watch, sequence: 0, records: [], coverageGaps: [{ ...history, unreadChannel: channel }] } });
+    // A different host's retained refusal cannot come from LAB-A's native batch.
+    useEvtxStore.setState((state) => ({ tailCoverageGaps: [...state.tailCoverageGaps, other] }));
+    const rail = render(<EvtxCoverageBanner variant="rail" visible />);
+    const note = (host: string) => `Application channel on ${host} not read. Findings may be incomplete.`;
+    expect(rail.getByText(note("LAB-A"))).toBeVisible();
+    expect(rail.getByText(note("LAB-B"))).toBeVisible();
+
+    act(() => emit({ payload: { ...watch, sequence: 1, records: [tailRecord(11)], coverageGaps: [] } }));
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([{ ...history, remoteMachine: "LAB-A" }, other]);
+    expect(rail.queryByText(note("LAB-A"))).toBeNull();
+    expect(rail.getByText(note("LAB-B"))).toBeVisible();
+    expect(rail.queryByRole("button", { name: /Elevate/ })).toBeNull();
+  });
+
   it("keeps a recovered polling refusal visible under both coverage limits", async () => {
     const { mergeDiagnosisCoverageGaps, formatCoverageGap } = await import("./evtx-coverage");
     const channel = "Application";
@@ -3923,6 +4012,111 @@ describe("event-log live operations", () => {
     fireEvent.click(previous);
     expect(banner.getByText(totals[150])).toBeInTheDocument();
     expect(banner.queryByText(totals[255])).not.toBeInTheDocument();
+  });
+
+  it.each(["same watch", "replacement watch"])(
+    "keeps a retired denial historical after a newer read on the %s",
+    async (scenario) => {
+      const channel = "Application";
+      const history: EvtxCoverageGap = { source: channel, kind: "accessDenied", reason: "Access denied" };
+      useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+      const { startLiveTail, stopLiveTail } = useEvtxStore.getState();
+      await startLiveTail();
+      const first = { requestId: requiredTailId(), channel, mode: "subscription" };
+      const emit = requiredListener("evtx-tail-batch");
+      const read = (sequence: number) => emit({ payload: {
+        ...first, requestId: requiredTailId(), sequence, records: [tailRecord(11)], coverageGaps: [],
+      } });
+      const restart = scenario === "replacement watch";
+      if (!restart) read(1);
+      invoke.mockResolvedValueOnce({ ...first, active: false, nextSequence: restart ? 1 : 2, coverageGaps: [] });
+      await stopLiveTail();
+      expect(useEvtxStore.getState().tailCoverageGaps).toEqual([missingReceipt(first.requestId, 0)]);
+      if (restart) {
+        await startLiveTail();
+        expect(requiredTailId()).not.toBe(first.requestId);
+        read(0);
+      }
+      emit({ payload: {
+        ...first, sequence: 0, records: [], coverageGaps: [{ ...history, unreadChannel: channel }],
+      } });
+      const state = useEvtxStore.getState();
+      expect(state.records.map((record) => record.eventRecordId)).toEqual([11]);
+      expect(state.coverageDetails).toEqual([]);
+      expect(state.tailCoverageGaps).toEqual([history]);
+    },
+  );
+
+  // Logical events are the first denial (0), matching read (1), and repeated denial (2).
+  const denialOrders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  it.each([
+    ...denialOrders.map((order) => ({ order, scenario: "same watch" })),
+    ...denialOrders.map((order) => ({ order, scenario: "retired batch" })),
+    { order: [2, 1], scenario: "carried denial" },
+    { order: [2, 0, 1], scenario: "deferred Stop" },
+  ])("keeps identical denials on both sides of a read for $order with $scenario", async ({ order, scenario }) => {
+    const { mergeDiagnosisCoverageGaps } = await import("./evtx-coverage");
+    const channel = "Application";
+    const remoteMachine = "LAB-A";
+    const refusal: EvtxCoverageGap = { source: "LAB-A/Application", kind: "accessDenied", reason: "Access denied" };
+    const history = { ...refusal, remoteMachine };
+    useEvtxStore.setState({ remoteMachine, loadedChannels: new Set([channel]) });
+    const { startLiveTail, stopLiveTail } = useEvtxStore.getState();
+    const emit = requiredListener("evtx-tail-batch");
+    const denied = { ...refusal, unreadChannel: channel };
+    const deliver = (requestId: string, sequence: number, read = false) => emit({ payload: {
+      requestId, channel, mode: "subscription", sequence,
+      records: read ? [tailRecord(11)] : [], coverageGaps: read ? [] : [denied],
+    } });
+    await startLiveTail();
+    const first = requiredTailId();
+    const reply = deferred<EvtxTailStatus>();
+    let stopping: Promise<void> | undefined;
+    if (scenario !== "same watch") {
+      if (scenario === "carried denial") deliver(first, 0);
+      if (scenario === "deferred Stop") {
+        invoke.mockImplementationOnce(() => reply.promise);
+        stopping = stopLiveTail();
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith("evtx_stop_tail", { requestId: first, channel }));
+      } else {
+        await stopLiveTail();
+      }
+      await startLiveTail();
+      expect(requiredTailId()).not.toBe(first);
+    }
+    for (const event of order) {
+      if (event === 0 && scenario === "deferred Stop") {
+        reply.resolve({ requestId: first, channel, mode: "subscription", active: false, nextSequence: 0, coverageGaps: [denied] });
+        await stopping;
+      } else if (event === 0) {
+        deliver(first, 0);
+      } else {
+        deliver(requiredTailId(), scenario === "same watch" ? event : event - 1, event === 1);
+      }
+    }
+    expect(useEvtxStore.getState().coverageDetails).toEqual([]);
+
+    const { coverageDetails, coverageGaps, tailCoverageGaps } = useEvtxStore.getState();
+    const diagnosis = mergeDiagnosisCoverageGaps(coverageDetails, [], coverageGaps, tailCoverageGaps);
+    for (const gaps of [tailCoverageGaps, diagnosis]) {
+      expect(gaps).toHaveLength(2);
+      expect(gaps).toContainEqual(history);
+      expect(gaps).toContainEqual({ ...history, unreadChannel: channel });
+    }
+  });
+
+  it("keeps a newer read error without reviving an earlier access denial", async () => {
+    const channel = "Application";
+    const history: EvtxCoverageGap = { source: channel, kind: "accessDenied", reason: "Access denied" };
+    const failure: EvtxCoverageGap = { source: channel, kind: "file", reason: "Read failed", unreadChannel: channel };
+    useEvtxStore.setState({ loadedChannels: new Set([channel]) });
+    await useEvtxStore.getState().startLiveTail();
+    const watch = { requestId: requiredTailId(), channel, mode: "subscription" };
+    const emit = requiredListener("evtx-tail-batch");
+    emit({ payload: { ...watch, sequence: 0, records: [], coverageGaps: [{ ...history, unreadChannel: channel }] } });
+    emit({ payload: { ...watch, sequence: 2, records: [], coverageGaps: [failure] } });
+    emit({ payload: { ...watch, sequence: 1, records: [tailRecord(11)], coverageGaps: [] } });
+    expect(useEvtxStore.getState().tailCoverageGaps).toEqual([history, failure]);
   });
 
   it("keeps a retired local receipt open after a foreign refusal claims the local channel", async () => {
