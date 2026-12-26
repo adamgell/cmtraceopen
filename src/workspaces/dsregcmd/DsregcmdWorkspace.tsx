@@ -385,7 +385,12 @@ export function DsregcmdWorkspace() {
               appearance="subtle"
               size="small"
               icon={<ArrowLeft16Regular />}
-              onClick={() => setActiveTab("analysis")}
+              onClick={() => {
+                setActiveTab("analysis");
+                document
+                  .querySelector<HTMLAnchorElement>(`a[href="#${dsregcmdSectionDomId("event-logs")}"]`)
+                  ?.focus({ preventScroll: true });
+              }}
             >
               Back to analysis
             </Button>

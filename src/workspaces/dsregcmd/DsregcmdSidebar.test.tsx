@@ -266,9 +266,13 @@ describe("DsregcmdSidebar on this page", () => {
     );
     expect(screen.getByRole("link", { name: "Overview" })).not.toHaveAttribute("aria-current");
 
-    fireEvent.click(screen.getByRole("button", { name: "Back to analysis" }));
+    const back = screen.getByRole("button", { name: "Back to analysis" });
+    back.focus();
+    expect(back).toHaveFocus();
+    fireEvent.click(back);
     expect(useDsregcmdStore.getState().activeTab).toBe("analysis");
     expect(screen.queryByText("Channel:")).toBeNull();
+    expect(screen.getByRole("link", { name: /^Event logs/ })).toHaveFocus();
   });
 
   it("another item leaves the event-log view and scrolls to its section", () => {
