@@ -5,7 +5,7 @@
  * This is the acceptance path of spec 8.19: a text log opened from the pane shows up in "Also
  * correlating" with its count, and the note says what the session is given.
  */
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LogEntry, ParseResult } from "../../types/log";
 
@@ -255,10 +255,11 @@ describe("adding a text log from the channel pane", () => {
   });
 
   it("announces a failed start again after reopening a log with no add notice", async () => {
-    render(<WatchedPicker />);
-    const pane = within(section());
-    const status = pane.getByRole("status");
+    renderHook(useFileWatcher);
+    const { rerender } = render(<ChannelPicker />);
     for (const epoch of [3, 4]) {
+      const pane = within(section());
+      const status = pane.getByRole("status");
       const start = deferred<void>();
       commands.overrides.allocateTailWatchEpoch.mockResolvedValueOnce(epoch);
       commands.overrides.openLogSourceFile.mockResolvedValueOnce({
@@ -273,8 +274,16 @@ describe("adding a text log from the channel pane", () => {
 
       expect(status).toHaveTextContent("Live updates did not start for CBS.log.");
       expect(status).toHaveTextContent("1 text log is now correlated.");
+      const { sourceStatus } = useLogStore.getState();
+      expect(sourceStatus.detail).toContain("Live updates did not start for CBS.log.");
       fireEvent.click(pane.getByRole("button", { name: "Dismiss" }));
       expect(status).toBeEmptyDOMElement();
+
+      rerender(<ChannelPicker key={epoch} />);
+      expect(status).not.toBeInTheDocument();
+      expect(within(section()).getByRole("status")).toBeEmptyDOMElement();
+      expect(within(section()).queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+      expect(useLogStore.getState().sourceStatus).toEqual(sourceStatus);
     }
   });
 

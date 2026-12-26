@@ -54,8 +54,7 @@ export function AddLogSourceControl({
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<Report | null>(null);
   const watchNotice = useLogStore((state) => state.watchStartNotice);
-  const [dismissedWatch, setDismissedWatch] = useState<typeof watchNotice>(null);
-  const showWatch = watchNotice !== null && watchNotice !== dismissedWatch;
+  const showWatch = watchNotice !== null;
   const hasReport = report !== null || showWatch;
   const linkRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
@@ -142,7 +141,11 @@ export function AddLogSourceControl({
           as="button"
           onClick={() => {
             setReport(null);
-            setDismissedWatch(watchNotice);
+            if (watchNotice) {
+              useLogStore.setState((state) =>
+                state.watchStartNotice === watchNotice ? { watchStartNotice: null } : state,
+              );
+            }
             linkRef.current?.focus();
           }}
           style={{ fontSize: `${captionFontSize}px` }}
