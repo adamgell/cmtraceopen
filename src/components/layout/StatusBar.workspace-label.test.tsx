@@ -52,9 +52,16 @@ describe("StatusBar dsregcmd", () => {
     expect(screen.getByTestId("status-bar-left")).toHaveTextContent(
       "dsregcmd · dsregcmd.txt · Hybrid Entra ID Joined · MDM URLs present",
     );
-    expect(screen.getByTestId("status-bar-right").textContent).toBe(
-      "0 errors | 1 warnings | 2 info",
-    );
+    const right = screen.getByTestId("status-bar-right");
+    const counts = "0 errors | 1 warnings | 2 info";
+    expect(right.textContent).toBe(counts);
+    expect(right).toHaveAttribute("title", counts);
+    const spans = Array.from(right.querySelectorAll("span"));
+    expect(spans.map((span) => span.textContent)).toEqual(["0", "1", "2"]);
+    for (const span of spans) {
+      expect(span.style.fontFamily).toBe(tokens.fontFamilyNumeric);
+      expect(span.style.fontVariantNumeric).toBe("tabular-nums");
+    }
   });
 
   it("drops the previous verdict and counts during capture, failure and clear", () => {

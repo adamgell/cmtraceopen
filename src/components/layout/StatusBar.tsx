@@ -883,11 +883,16 @@ export function StatusBar() {
           `MDM ${getMdmState(dsregcmdResult).label}`,
         ].join(" · "),
       ];
-      rightStatusText = [
-        `${errorCount} errors`,
-        `${warningCount} warnings`,
-        `${infoCount} info`,
-      ].join(" | ");
+      rightSegments = [
+        [
+          { text: String(errorCount), numeric: true },
+          { text: " errors | " },
+          { text: String(warningCount), numeric: true },
+          { text: " warnings | " },
+          { text: String(infoCount), numeric: true },
+          { text: " info" },
+        ],
+      ];
     } else {
       rightStatusText = dsregcmdAnalysisState.message;
     }
