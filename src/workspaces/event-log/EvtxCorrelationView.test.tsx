@@ -194,6 +194,26 @@ describe("without a model", () => {
 });
 
 describe("the chain list (spec 8.11)", () => {
+  it.each([2, 0])("counts %i linked chains separately from nonlinking groups", (count) => {
+    const data = count === 2 ? mixedData() : mixedData({
+      edges: [
+        ...fixtureEdges("pairAndGroupDisjoint").filter((edge) => edge.strength === "ambiguous"),
+        ...fixtureEdges("gappedPair", 20),
+      ],
+    });
+    show(data);
+    const heading = screen.getByText(/chains . strongest first/i);
+    expect(heading).toBeVisible();
+    for (const summary of [heading, announcer()]) {
+      expect(summary).toHaveTextContent(new RegExp(`^${count} chains`, "i"));
+      expect(summary).toHaveTextContent(/1 ambiguous group/i);
+      expect(summary).toHaveTextContent(/1 coverage[ -]blocked group/i);
+    }
+    expect(rows()).toHaveLength(count + 2);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(rows()[count + 1]).toHaveAttribute("aria-selected", "true");
+  });
+
   it("lists the rows in the model's own order, strongest first, in a labelled listbox", () => {
     const data = mixedData();
     show(data);
@@ -391,6 +411,8 @@ describe("the chain list (spec 8.11)", () => {
     }
     show(makeData({ items, edges }));
     expect(rows()).toHaveLength(100);
+    expect(announcer()).toHaveTextContent(/^120 chains/);
+    expect(screen.getByText(/chains . strongest first/i)).toHaveTextContent(/^120 chains/i);
     const notices = screen.getByTestId("correlation-notices").textContent ?? "";
     expect(notices).toContain("Showing the first 100 of 120; 20 omitted.");
     expect(notices).not.toMatch(/paged and bounded/);
@@ -1700,7 +1722,9 @@ describe("the live region (acceptance 22)", () => {
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(announcer().textContent).toMatch(/^4 chains/);
+    expect(announcer().textContent).toMatch(/^2 chains/);
+    expect(announcer()).toHaveTextContent(/1 ambiguous group/i);
+    expect(announcer()).toHaveTextContent(/1 coverage[ -]blocked group/i);
   });
 
   it("says when the edges are partial", () => {
@@ -2344,6 +2368,21 @@ describe("a lost selection is an event, said once and by what exists (the sticky
   const spokenCount = (heard: string[], sentence: string) => heard.filter((text) => text.includes(sentence)).length;
 
   describe("the Not placed pane that is left", () => {
+    it.each(["ambiguous", "coverageBlocked"] as const)("does not announce a chain when only a %s group replaces the pane", (strength) => {
+      vi.useFakeTimers();
+      useEvtxCorrelationStore.setState({ unplacedOpen: true });
+      const view = show(zeroChains({ unplacedList: three() }));
+      const edges = strength === "ambiguous"
+        ? fixtureEdges("pairAndGroupDisjoint").filter((edge) => edge.strength === "ambiguous")
+        : fixtureEdges("gappedPair");
+      view.update(mixedData({ edges, unplacedList: none, builtFor: "session:2" }));
+      settle();
+      expect(rows()).toHaveLength(1);
+      expect(announcer().textContent).toMatch(/^0 chains/);
+      expect(announcer().textContent).toContain(NOTHING_LISTED);
+      expect(announcer().textContent).not.toContain("showing a chain");
+    });
+
     it("names no chain when there are none, and is said once, not again after a later model or update", () => {
       vi.useFakeTimers();
       useEvtxCorrelationStore.setState({ unplacedOpen: true });
@@ -2419,6 +2458,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
 
   describe("the receipt: said by a publication made after the record, never by an earlier one", () => {
     const ZERO = "The selected chain is no longer present";
+    const MIXED = "2 chains. 1 ambiguous group. 1 coverage blocked group";
     const SHOWN = `${ZERO}, showing another`;
     /** Time passes in quarter seconds; every distinct text the region holds is kept, in order. */
     const heard: string[] = [];
@@ -2454,7 +2494,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       const view = show(mixedData());
       hear();
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard[heard.length - 1]).toBe(`4 chains. ${SHOWN}`);
+      expect(heard[heard.length - 1]).toBe(`${MIXED}. ${SHOWN}`);
       // The next tail rebuild drops the chain the operator was moved to, before the first publication is replaced.
       view.update(secondaryOnly({ builtFor: "session:2" }));
       advance(CORRELATION_ANNOUNCE_MS + 100);
@@ -2475,7 +2515,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       const view = show(mixedData());
       hear();
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard[heard.length - 1]).toBe(`4 chains. ${SHOWN}`);
+      expect(heard[heard.length - 1]).toBe(`${MIXED}. ${SHOWN}`);
       // The operator's selection goes again, and now there is no chain at all.
       act(() => {
         useEvtxCorrelationStore.setState({ selectedChainId: "gone-2" });
@@ -2501,7 +2541,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
         view.update(mixedData({ builtFor: "session:2" }));
       });
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard).toContain(`4 chains. ${SHOWN}`);
+      expect(heard).toContain(`${MIXED}. ${SHOWN}`);
       expect(saidCount(SHOWN)).toBe(1);
     });
 
@@ -2513,7 +2553,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       view.update(mixedData({ unplacedList: { items: [], total: 0 }, builtFor: "session:2" }));
       hear();
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard[heard.length - 1]).toBe(`4 chains. ${NOTHING}`);
+      expect(heard[heard.length - 1]).toBe(`${MIXED}. ${NOTHING}`);
       // Items are listed again and the operator opens the pane from the rail; then they go again.
       view.update(mixedData({ unplacedList: { items: unplacedItems(2), total: 2 }, builtFor: "session:3" }));
       act(() => openUnplacedList());
@@ -2530,7 +2570,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       const view = show(mixedData());
       hear();
       advance(CORRELATION_ANNOUNCE_MS - 250);
-      expect(announcer().textContent).toBe("4 chains");
+      expect(announcer().textContent).toBe(MIXED);
       // The timer fires and the data starts updating in one step, so the announcement composed with the
       // sentence is no longer the text that was published. The publication still said it.
       act(() => {
@@ -2538,7 +2578,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
         view.update(mixedData({ builtFor: "session:2", updating: true }));
       });
       hear();
-      expect(heard).toContain(`4 chains. ${SHOWN}`);
+      expect(heard).toContain(`${MIXED}. ${SHOWN}`);
       advance(3 * (CORRELATION_ANNOUNCE_MS + 100));
       expect(saidCount(SHOWN)).toBe(1);
     });
@@ -2568,7 +2608,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       // A session returns with the replacement shown. No new loss is recorded: the first is still unsaid.
       view.update(mixedData({ builtFor: "session:2" }));
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard).toContain(`4 chains. ${SHOWN}`);
+      expect(heard).toContain(`${MIXED}. ${SHOWN}`);
       expect(saidCount(SHOWN)).toBe(1);
       // Said once: nothing later says it again.
       view.update(mixedData({ builtFor: "session:3", updating: true }));
@@ -2590,7 +2630,7 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       expect(heard.filter((text) => text.includes(NOTHING))).toHaveLength(0);
       view.update(mixedData({ unplacedList: { items: [], total: 0 }, builtFor: "session:3" }));
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard).toContain(`4 chains. ${NOTHING}`);
+      expect(heard).toContain(`${MIXED}. ${NOTHING}`);
       expect(heard.filter((text) => text.includes(NOTHING))).toHaveLength(1);
     });
 
@@ -2600,15 +2640,15 @@ describe("a lost selection is an event, said once and by what exists (the sticky
       show(mixedData());
       hear();
       advance(CORRELATION_ANNOUNCE_MS + 100);
-      expect(heard[heard.length - 1]).toBe(`4 chains. ${SHOWN}`);
+      expect(heard[heard.length - 1]).toBe(`${MIXED}. ${SHOWN}`);
       // A second loss of the same kind in the same model composes exactly the text the region holds.
       act(() => useEvtxCorrelationStore.setState({ selectedChainId: "gone-2" }));
       hear();
-      expect(announcer().textContent).toBe(`4 chains. ${SHOWN}`);
+      expect(announcer().textContent).toBe(`${MIXED}. ${SHOWN}`);
       advance(2 * (CORRELATION_ANNOUNCE_MS + 100));
       // The region held the sentence once, then dropped it. It did not stay in every later announcement,
       // and it was not published a second time.
-      expect(heard).toEqual(["4 chains", `4 chains. ${SHOWN}`, "4 chains"]);
+      expect(heard).toEqual([MIXED, `${MIXED}. ${SHOWN}`, MIXED]);
     });
   });
 
