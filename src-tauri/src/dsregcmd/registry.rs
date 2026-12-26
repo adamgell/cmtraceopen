@@ -276,25 +276,29 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             if let Some(path) = reg_key_header(line) {
                 saw_key = true;
                 enrollment_key = enrollment_key_of(path).is_some_and(|(key, _, _)| key == path);
-                // A lost line break can make two key headers look like one path.
+                const HIVES: &[&str] = &[
+                    "HKEY_LOCAL_MACHINE",
+                    "HKEY_CURRENT_USER",
+                    "HKEY_USERS",
+                    "HKEY_CLASSES_ROOT",
+                    "HKEY_CURRENT_CONFIG",
+                ];
+                // Without a bracket, require a complete hive to avoid matching
+                // ordinary names such as TouchKey_Backup. After a bracket, even
+                // a damaged HKEY_ prefix is suspect unless its label closes first.
                 static JOINED_HEADER: std::sync::LazyLock<regex::Regex> =
                     std::sync::LazyLock::new(|| {
-                        regex::Regex::new(r"(?i)\]\s*(?:\[\s*)?HKEY_")
-                            .expect("valid joined key boundary")
+                        regex::Regex::new(&format!(
+                            r"(?i)[^\\](?:{})\\|[\[\]]\s*HKEY[_-][^\\\]]*(?:\\|$)",
+                            HIVES.join("|")
+                        ))
+                        .expect("valid joined key boundary")
                     });
                 let mut components = path.split('\\');
                 let hive = components.next().unwrap_or_default();
                 return JOINED_HEADER.is_match(path)
                     || components.any(str::is_empty)
-                    || ![
-                        "HKEY_LOCAL_MACHINE",
-                        "HKEY_CURRENT_USER",
-                        "HKEY_USERS",
-                        "HKEY_CLASSES_ROOT",
-                        "HKEY_CURRENT_CONFIG",
-                    ]
-                    .iter()
-                    .any(|known| hive.eq_ignore_ascii_case(known));
+                    || !HIVES.iter().any(|known| hive.eq_ignore_ascii_case(known));
             }
             // A damaged header can lose the brackets and the spelling of its hive.
             // Only recognized rows can safely continue the previous key.
@@ -349,16 +353,15 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // Context, Ownership and Status are ordinary metadata. A broken GUID
             // could hide an enrollment, so it cannot support an empty result.
             let segment = child.split('\\').next().unwrap_or_default();
-            // Ignore stray brackets only to detect damage. A repaired name must
-            // never be counted as an enrollment or matched to a task.
+            // Count digits only to detect damage. Never use a repaired name
+            // as an enrollment identity.
+            let digits = segment.bytes().filter(u8::is_ascii_hexdigit).count();
+            let unwrapped = segment.trim_matches(['[', ']']);
+            let hex = |ch: char| ch.is_ascii_hexdigit();
             if segment.contains(['{', '}'])
-                || (segment.len() == 32 && segment.bytes().all(|b| b.is_ascii_hexdigit()))
-                || (segment.contains(['[', ']']) && {
-                    let stripped = segment.replace(['[', ']'], "");
-                    unbraced_guid(&stripped).is_some()
-                        || (matches!(stripped.len(), 31 | 32)
-                            && stripped.bytes().all(|b| b.is_ascii_hexdigit()))
-                })
+                || (digits == 32 && unwrapped.starts_with(hex) && unwrapped.ends_with(hex))
+                || (digits == 31
+                    && segment.chars().filter(|c| !matches!(c, '[' | ']')).count() <= 32)
                 || segment
                     .split('-')
                     .map(|group| group.chars().count())
