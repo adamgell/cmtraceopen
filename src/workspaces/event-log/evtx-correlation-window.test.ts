@@ -610,6 +610,47 @@ describe("a reply for a session that is not the one asked about", () => {
     dropped(loaded);
   });
 
+  const tied = itemAt(1, CENTER);
+  it.each([
+    ["window", 14, itemAt(1, CENTER + 6_000)],
+    ["continuation", 1, itemAt(999, CENTER)],
+    ["window with a changed provider", 14, { ...tied, origin: { ...tied.origin, provider: "Q" } }],
+    ["continuation with a changed event ID", 1, { ...tied, origin: { ...tied.origin, eventId: 101 } }],
+  ] as const)("drops a conflicting center tie in the wider %s", async (_, limit, replacement) => {
+    const engine = new FakeEngine({ timestamps: [CENTER, CENTER, ...everySecond(12, -7)] });
+    engine.tamperWindow.set(1, ({ startMs, endMs }) => {
+      engine.items[1] = replacement;
+      return engine.window(startMs, endMs, limit);
+    });
+    const loaded = await engine.load({
+      halfWidthMs: 30_000,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000]);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual(limit === 1 ? [1] : []);
+    dropped(loaded);
+    expect(loaded.error).toMatch(/session changed/i);
+  });
+
+  it.each([
+    ["fills the endpoint of an empty probe", CENTER + 6_000, CENTER + 5_000],
+    ["excludes the last known row", CENTER + 5_000, CENTER + 31_000],
+  ] as const)("drops a wider interval that %s", async (_, original, changed) => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 10_000, original] });
+    engine.tamperWindow.set(1, ({ startMs, endMs }) => {
+      engine.items[1] = itemAt(1, changed);
+      return engine.window(startMs, endMs, 2);
+    });
+    const loaded = await engine.load({
+      halfWidthMs: 30_000,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(engine.pageCalls).toHaveLength(0);
+    dropped(loaded);
+    expect(loaded.error).toMatch(/session changed/i);
+  });
+
   it("drops widening probes whose session totals disagree at the same revision", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(2) });
     engine.tamperWindow.set(1, (reply) => ({ ...reply, totalItems: reply.totalItems + 1 }));

@@ -156,7 +156,7 @@ export async function loadCorrelationWindow(
   const byteBudget = Math.min(input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT, EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT);
   let calls = 0;
   let retainedBytes = 0;
-  const probes: { totalItems?: number; centerOffset?: number } = {};
+  const probes: ProbeState = {};
   let lastComplete: LoadedCorrelationWindow | undefined;
   for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
     const window = await readCorrelationWindow({
@@ -187,9 +187,15 @@ export async function loadCorrelationWindow(
   throw new Error("Missing final correlation window.");
 }
 
+interface ProbeState {
+  totalItems?: number;
+  centerOffset?: number;
+  complete?: { offset: number; startMs: number; endMs: number; items: TimelineItem[] };
+}
+
 async function readCorrelationWindow(
   input: LoadCorrelationWindowInput,
-  probes?: { totalItems?: number; centerOffset?: number },
+  probes?: ProbeState,
   outer?: { nextOffset: number; endOffset: number },
 ): Promise<LoadedCorrelationWindow & { requestFailed?: true }> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
@@ -268,6 +274,14 @@ async function readCorrelationWindow(
       return dropped("The event-log analysis session changed while paging.", calls);
     }
   }
+  const prior = probes?.complete;
+  if (prior && (
+    startMs > prior.startMs || endMs < prior.endMs ||
+    first.offset > prior.offset ||
+    first.offset + first.windowItems < prior.offset + prior.items.length
+  )) {
+    return dropped("The event-log analysis session changed while paging.", calls);
+  }
   if (outer && (
     first.offset < outer.nextOffset ||
     first.offset + first.windowItems > outer.endOffset
@@ -290,6 +304,20 @@ async function readCorrelationWindow(
       if ((item.timestampMs < centerMs) !== (items.length + index < first.windowItemsBeforeCenter)) {
         return "The event-log analysis session changed while paging.";
       }
+      if (prior) {
+        // A complete probe fixes both the rows at its offsets and the limits of its closed interval.
+        const expected = prior.items[first.offset + items.length + index - prior.offset];
+        const inside = item.timestampMs >= prior.startMs && item.timestampMs <= prior.endMs;
+        if (expected === undefined ? inside : (
+          item.timestampMs !== expected.timestampMs ||
+          // decodeTimelineOrigin emits fields in a fixed order, including details outside the stable ID.
+          JSON.stringify(item.origin) !== JSON.stringify(expected.origin) ||
+          item.severity !== expected.severity || item.message !== expected.message ||
+          item.messageProjected !== expected.messageProjected
+        )) {
+          return "The event-log analysis session changed while paging.";
+        }
+      }
       previous = item.timestampMs;
     }
     return null;
@@ -305,17 +333,21 @@ async function readCorrelationWindow(
   const result = (
     stoppedBy: WindowStopReason | null,
     error: string | null,
-  ): LoadedCorrelationWindow => ({
-    ...base,
-    items,
-    windowItems,
-    omittedItems: windowItems - items.length,
-    complete: stoppedBy === null && error === null && items.length === windowItems,
-    stoppedBy,
-    error,
-    retainedBytes,
-    calls,
-  });
+  ): LoadedCorrelationWindow => {
+    const complete = stoppedBy === null && error === null && items.length === windowItems;
+    if (complete && probes) probes.complete = { offset: first.offset, startMs, endMs, items };
+    return {
+      ...base,
+      items,
+      windowItems,
+      omittedItems: windowItems - items.length,
+      complete,
+      stoppedBy,
+      error,
+      retainedBytes,
+      calls,
+    };
+  };
 
   while (remaining > 0) {
     if (offset === null) {
