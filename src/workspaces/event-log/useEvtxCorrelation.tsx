@@ -78,7 +78,7 @@ import {
 import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
-import { timelineOriginId, type TimelineItem } from "./unified-timeline";
+import { timelineOriginId, type TimelineItem, type UnplacedItem } from "./unified-timeline";
 
 /** Wait before any IPC, so a session that is replaced inside it costs nothing. */
 export const CORRELATION_SETTLE_MS = 500;
@@ -181,6 +181,21 @@ export interface CorrelationEdgeState {
   error: string | null;
 }
 
+/**
+ * The engine's unplaced list as the session's first reply gave it, with that SAME reply's own count.
+ * The list is a bounded preview (at most 100 items, within a byte budget, with no pager), so the
+ * count is what says how many more there are. Both come from the page the model was built from.
+ */
+interface UnplacedListData {
+  /** The preview, in the engine's order. Each item is on the engine's unplaced list, so each is proven. */
+  items: readonly UnplacedItem[];
+  /**
+   * The page's own `totalUnplaced`, or null when it was not a trusted count (missing, negative,
+   * fractional, not a number). Never 0 for "not known": a count nobody gave is not an empty list.
+   */
+  total: number | null;
+}
+
 /** The counts-only model of the newest session, for a consumer that needs no items. */
 export interface CorrelationCounts {
   /** Built from edges alone: correct counts and row count, no titles, spans or positions. */
@@ -188,6 +203,11 @@ export interface CorrelationCounts {
   builtFor: string;
   edges: CorrelationEdgeState;
   linkPartners: ReadonlyMap<string, number>;
+  /**
+   * The newest session's unplaced list and count: a counts-only consumer (the Insights card)
+   * reads them here, never from the model-side field, which may belong to an earlier session.
+   */
+  unplacedList: UnplacedListData;
   /** An earlier session's counts, shown while the newest is loaded. */
   updating: boolean;
 }
@@ -233,6 +253,15 @@ export interface EvtxCorrelationData {
    * built from, never from a newer status that has not replaced it.
    */
   unplaced: UnplacedEvidence;
+  /**
+   * The unplaced list and count of the page `model` was built from (the Correlation view's "Not
+   * placed" pane). Read it only together with `model`; the newest session's is in `counts`.
+   *
+   * Null is NO RUN: there is no session, so nothing was counted. It is not the same as a run whose
+   * count was not trusted, `{ items: [], total: null }`, which may have unplaced items nobody
+   * counted and so is shown as unknown. The two are told apart by type, never by a value.
+   */
+  unplacedList: UnplacedListData | null;
   /** Distinct exact and candidate partners per origin id, from the uncapped pairs of `model`. */
   linkPartners: ReadonlyMap<string, number>;
   /** The newest session's counts-only model, or null. */
@@ -279,6 +308,7 @@ export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
   scan: IDLE_SCAN,
   nextScan: null,
   unplaced: NO_UNPLACED,
+  unplacedList: null,
   linkPartners: NO_PARTNERS,
   counts: null,
   updating: false,
@@ -298,6 +328,7 @@ interface ModelState {
   scope: ScopeDisclosureInput | null;
   scan: CorrelationScanState;
   unplaced: UnplacedEvidence;
+  unplacedList: UnplacedListData;
   linkPartners: ReadonlyMap<string, number>;
 }
 
@@ -400,8 +431,15 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       return stop;
     }
 
-    if (cacheRef.current?.page !== initialPage) cacheRef.current = { page: initialPage };
-    const cache = cacheRef.current;
+    const page = initialPage.sessionId === status.sessionId &&
+      initialPage.revision === status.revision && initialPage.offset === 0 ? initialPage : null;
+    if (page === null) {
+      cacheRef.current = null;
+      setRun(EMPTY_RUN);
+    } else if (cacheRef.current?.page !== page) {
+      cacheRef.current = { page };
+    }
+    const cache: SessionCache = cacheRef.current ?? { page: initialPage };
     if (retryRef.current) {
       retryRef.current = false;
       if (cache.edges !== undefined && !cache.edges.complete) {
@@ -436,15 +474,22 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
       });
-    const gaps = readCorrelationGaps(status, initialPage);
-    // From this run's own page and status, so the evidence belongs to the model it is stored with.
+    const gaps = page === null ? UNKNOWN_CORRELATION_GAPS : readCorrelationGaps(status, page);
+    const preview = page?.unplacedPreview ?? [];
+    const pageTotal = knownTotal(page?.totalUnplaced);
+    // A contradictory zero would dismiss the pane and announce that nothing remains.
+    const unplacedList: UnplacedListData = {
+      items: preview,
+      total: pageTotal === 0 && (status.totalUnplaced > 0 || preview.length > 0) ? null : pageTotal,
+    };
     const unplacedListComplete =
-      initialPage.unplacedPreview.length === initialPage.totalUnplaced &&
-      initialPage.totalUnplaced === status.totalUnplaced;
+      unplacedList.total !== null &&
+      unplacedList.items.length === unplacedList.total &&
+      unplacedList.total === status.totalUnplaced;
     const unplacedEvidence = (scanComplete: boolean) => ({
       scanComplete,
       unplacedListComplete,
-      unplacedIds: new Set(initialPage.unplacedPreview.map((entry) => timelineOriginId(entry.origin))),
+      unplacedIds: new Set(unplacedList.items.map((entry) => timelineOriginId(entry.origin))),
     });
 
     // A finished full model serves every consumer; a counts-only one serves a consumer that needs
@@ -481,12 +526,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         let edges = cache.edges;
         if (edges === undefined) {
           // The first reply's preview is enough when it holds every edge that same reply counts.
-          const total = knownTotal(initialPage.totalEdges);
-          if (total === null || initialPage.edgesPreview.length < total) {
+          const total = knownTotal(page?.totalEdges);
+          if (page !== null && (total === null || page.edgesPreview.length < total)) {
             await deps.sleep(settleMs);
             if (cancelled()) return;
           }
-          edges = await loadAnalysisEdges({ status, initialPage, isCancelled: cancelled, deps });
+          edges = await loadAnalysisEdges({ status, initialPage: page, isCancelled: cancelled, deps });
           cache.edges = edges;
         }
         const loadedEdges = edges;
@@ -508,6 +553,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             scope,
             scan: IDLE_SCAN,
             unplaced: unplacedEvidence(false),
+            unplacedList,
             linkPartners: linkPartnerCounts(model.linkedPairs),
           };
           cache.counts = counts;
@@ -549,14 +595,14 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         let linked = previous;
         if (!linked || wantedIds.size > 0) {
           update({ nextScan: { state: "running", progress: null, stoppedBy: null, error: null } });
-          if (initialPage.nextOffset !== null && wantedIds.size > 0) {
+          if (page !== null && page.nextOffset !== null && wantedIds.size > 0) {
             await deps.sleep(settleMs);
             if (cancelled()) return;
           }
           const retained = previous?.checkedIds ?? 0;
           const extra = await loadLinkedItems({
             status,
-            initialPage,
+            initialPage: page,
             wantedIds,
             byteBudget: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT - (previous?.retainedBytes ?? 0),
             isCancelled: cancelled,
@@ -592,7 +638,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         // A stopped lookup can have read only part of an origin's duplicate group.
         const pendingIds = new Set(linked.pendingIds);
         const resolvedItems = linked.items.filter(({ origin }) => !pendingIds.has(timelineOriginId(origin)));
-        const resolvedUnplaced = initialPage.unplacedPreview.filter(
+        const resolvedUnplaced = unplacedList.items.filter(
           ({ origin }) => !pendingIds.has(timelineOriginId(origin)),
         );
         const unplaced = unplacedEvidence(linked.complete);
@@ -627,6 +673,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             error: linked.error,
           },
           unplaced,
+          unplacedList,
           linkPartners: linkPartnerCounts(full.linkedPairs),
         };
         cache.detail = detail;
@@ -687,6 +734,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       scan: primary?.scan ?? IDLE_SCAN,
       nextScan: scanIsCurrent ? run.nextScan : null,
       unplaced: primary?.unplaced ?? NO_UNPLACED,
+      unplacedList: primary?.unplacedList ?? null,
       linkPartners: primary?.linkPartners ?? NO_PARTNERS,
       counts:
         run.counts === null
@@ -696,6 +744,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
               builtFor: run.counts.builtFor,
               edges: run.counts.edges,
               linkPartners: run.counts.linkPartners,
+              unplacedList: run.counts.unplacedList,
               updating: run.counts.builtFor !== key,
             },
       updating: primary !== null && primary.builtFor !== key,
