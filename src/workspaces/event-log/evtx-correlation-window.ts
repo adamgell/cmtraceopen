@@ -156,7 +156,7 @@ export async function loadCorrelationWindow(
   const byteBudget = Math.min(input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT, EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT);
   let calls = 0;
   let retainedBytes = 0;
-  const probes: { totalItems?: number } = {};
+  const probes: { totalItems?: number; centerOffset?: number } = {};
   let lastComplete: LoadedCorrelationWindow | undefined;
   for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
     const window = await readCorrelationWindow({
@@ -189,8 +189,8 @@ export async function loadCorrelationWindow(
 
 async function readCorrelationWindow(
   input: LoadCorrelationWindowInput,
-  probes?: { totalItems?: number },
-  outer?: { nextOffset: number; centerOffset: number; endOffset: number },
+  probes?: { totalItems?: number; centerOffset?: number },
+  outer?: { nextOffset: number; endOffset: number },
 ): Promise<LoadedCorrelationWindow & { requestFailed?: true }> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
   const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...input.deps };
@@ -261,14 +261,15 @@ async function readCorrelationWindow(
       : null);
   if (mismatch !== null) return dropped(mismatch, calls);
   if (probes !== undefined) {
+    const centerOffset = first.offset + first.windowItemsBeforeCenter;
     probes.totalItems ??= first.totalItems;
-    if (first.totalItems !== probes.totalItems) {
+    probes.centerOffset ??= centerOffset;
+    if (first.totalItems !== probes.totalItems || centerOffset !== probes.centerOffset) {
       return dropped("The event-log analysis session changed while paging.", calls);
     }
   }
   if (outer && (
     first.offset < outer.nextOffset ||
-    first.offset + first.windowItemsBeforeCenter !== outer.centerOffset ||
     first.offset + first.windowItems > outer.endOffset
   )) {
     return dropped("The event-log analysis session changed while paging.", calls);
@@ -282,9 +283,12 @@ async function readCorrelationWindow(
   // Items must lie in the window and never go back in time. Returns why not, or null.
   const itemProblem = (read: readonly TimelineItem[]): string | null => {
     let previous = items.length > 0 ? (items[items.length - 1] as TimelineItem).timestampMs : startMs;
-    for (const item of read) {
+    for (const [index, item] of read.entries()) {
       if (item.timestampMs < startMs || item.timestampMs > endMs || item.timestampMs < previous) {
         return "The event-log analysis returned an entry outside the window or out of order.";
+      }
+      if ((item.timestampMs < centerMs) !== (items.length + index < first.windowItemsBeforeCenter)) {
+        return "The event-log analysis session changed while paging.";
       }
       previous = item.timestampMs;
     }
@@ -337,7 +341,6 @@ async function readCorrelationWindow(
         byteBudget: byteBudget - retainedBytes,
       }, probes, {
         nextOffset: offset,
-        centerOffset: first.offset + first.windowItemsBeforeCenter,
         endOffset: first.offset + windowItems,
       });
       calls += narrower.calls;

@@ -686,6 +686,50 @@ describe("a reply for a session that is not the one asked about", () => {
     expect(engine.pageCalls).toEqual([]);
   });
 
+  it.each([
+    [1, -1], // The first at-or-after slot is too early.
+    [0, 0],  // A center tie is not strictly before center.
+    [0, 1],  // The last before-center slot is too late.
+  ] as const)("drops a sorted continuation contradicting the center count (slot %i, delta %i)", async (slot, delta) => {
+    const engine = new FakeEngine({
+      timestamps: [-90_000, -30_000, -10_000, -2, 2, 10_000, 30_000, 90_000].map((d) => CENTER + d),
+      replyCap: 2,
+    });
+    engine.tamperPage.set(0, (reply) => ({
+      ...reply,
+      items: reply.items.map((item, i) => i === slot ? { ...item, timestampMs: CENTER + delta } : item),
+    }));
+    const loaded = await engine.load();
+    dropped(loaded);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([3]);
+    expect(engine.sleeps).toEqual([]);
+  });
+
+  it("accepts a center tie split across continuation pages at a nonzero window offset", async () => {
+    const engine = new FakeEngine({
+      timestamps: [-90_000, -30_000, -10_000, -2, 0, 0, 30_000, 90_000].map((d) => CENTER + d),
+      replyCap: 2,
+    });
+    const loaded = await engine.load();
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([3, 5]);
+    expect(loaded.items).toEqual(engine.items.slice(1, 7));
+    expect(loaded).toMatchObject({ complete: true, windowItems: 6, omittedItems: 0, calls: 3, error: null });
+  });
+
+  it("drops both probes if widening moves the absolute center offset", async () => {
+    const engine = new FakeEngine({
+      timestamps: [CENTER - 6_000, CENTER - 5_999, CENTER, CENTER + 6_000],
+      replyCap: 1,
+    });
+    engine.tamperWindow.set(1, (reply) => ({ ...reply, windowItemsBeforeCenter: 3 }));
+    const loaded = await engine.load({
+      maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    dropped(loaded);
+    expect(loaded.calls).toBe(2);
+  });
+
   it("drops a continuation whose session total contradicts the initial window", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(3), replyCap: 2 });
     const changed = new FakeEngine({ timestamps: everySecond(4) });
