@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "unknown-windows-event-schema",
   "workload": "device/windows/updates",
   "description": "Records this build cannot classify are counted, not dropped. An absent signal here means unknown, not that nothing happened.",

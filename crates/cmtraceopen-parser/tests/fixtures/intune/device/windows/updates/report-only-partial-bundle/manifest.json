@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "report-only-partial-bundle",
   "workload": "device/windows/updates",
   "description": "Only MDM setting reports were collected. Policy delivery is conclusive; nothing at all may be said about update execution.",

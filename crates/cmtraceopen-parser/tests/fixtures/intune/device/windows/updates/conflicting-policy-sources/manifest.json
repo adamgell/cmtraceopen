@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "conflicting-policy-sources",
   "workload": "device/windows/updates",
   "description": "Two assigned policies claim the same Update CSP node. One wins; the other is not in force.",

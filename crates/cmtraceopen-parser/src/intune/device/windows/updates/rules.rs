@@ -40,24 +40,26 @@ pub const EVIDENCE_FINDING_PREFIX: &str = "intune/windows/updates/evidence";
 pub fn derive_findings(snapshot: &UpdateSnapshot) -> Vec<IntuneFinding> {
     let mut findings = Vec::new();
 
-    push_workload_not_owned_by_intune(snapshot, &mut findings);
-    push_policy_delivery_failed(snapshot, &mut findings);
-    push_policy_conflict(snapshot, &mut findings);
-    push_policy_unsupported_value(snapshot, &mut findings);
-    push_effective_source_mismatch(snapshot, &mut findings);
-    push_policy_not_observed(snapshot, &mut findings);
-    push_policy_applied(snapshot, &mut findings);
+    if snapshot.input_coverage.profile_admitted() {
+        push_workload_not_owned_by_intune(snapshot, &mut findings);
+        push_policy_delivery_failed(snapshot, &mut findings);
+        push_policy_conflict(snapshot, &mut findings);
+        push_policy_unsupported_value(snapshot, &mut findings);
+        push_effective_source_mismatch(snapshot, &mut findings);
+        push_policy_not_observed(snapshot, &mut findings);
+        push_policy_applied(snapshot, &mut findings);
 
-    push_scan_failure(snapshot, &mut findings);
-    push_no_applicable_update(snapshot, &mut findings);
-    push_download_failure(snapshot, &mut findings);
-    push_install_failure(snapshot, &mut findings);
-    push_deferral(snapshot, &mut findings);
-    push_reboot_pending(snapshot, &mut findings);
-    push_installed(snapshot, &mut findings);
-    push_reporting_mismatch(snapshot, &mut findings);
+        push_scan_failure(snapshot, &mut findings);
+        push_no_applicable_update(snapshot, &mut findings);
+        push_download_failure(snapshot, &mut findings);
+        push_install_failure(snapshot, &mut findings);
+        push_deferral(snapshot, &mut findings);
+        push_reboot_pending(snapshot, &mut findings);
+        push_installed(snapshot, &mut findings);
+        push_reporting_mismatch(snapshot, &mut findings);
 
-    push_order_contradiction(snapshot, &mut findings);
+        push_order_contradiction(snapshot, &mut findings);
+    }
     push_unknown_schema(snapshot, &mut findings);
     push_unusable_records(snapshot, &mut findings);
     push_coverage_gaps(snapshot, &mut findings);

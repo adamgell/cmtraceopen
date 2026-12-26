@@ -1,6 +1,7 @@
 {
   "intuneManifestVersion": 1,
   "syntheticFixture": true,
+  "extractionProfile": "intune-windows-updates-1",
   "scenario": "csp-policy-delivery-failure",
   "workload": "device/windows/updates",
   "description": "The Update CSP rejected a delivered value. No update-client evidence was collected, so nothing may be said about whether Windows installed anything.",

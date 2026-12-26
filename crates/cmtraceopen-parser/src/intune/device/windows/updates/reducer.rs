@@ -152,6 +152,29 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     sort_evidence(&mut input_coverage.evidence);
     sort_evidence(&mut input_coverage.unusable_evidence);
 
+    let mut snapshot = UpdateSnapshot {
+        schema_version: INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION,
+        generated_at_utc: bundle.generated_at_utc.clone(),
+        device,
+        input_coverage,
+        coverage: sorted_coverage(&bundle.coverage),
+        ..Default::default()
+    };
+    // Keep capture and gap evidence. Neither chain can interpret an unknown extraction.
+    if !snapshot.input_coverage.profile_admitted() {
+        if !policy_observations.is_empty()
+            || snapshot.device.update_workload_owner.is_some()
+            || workload_owner_from(&snapshot.device.named_data).is_some()
+        {
+            snapshot.policy_chain.state = PolicyChainState::InsufficientEvidence;
+        }
+        if !update_observations.is_empty() || !bundle.service_reports.is_empty() {
+            snapshot.update_chain.state = UpdateChainState::InsufficientEvidence;
+        }
+        snapshot.findings = derive_findings(&snapshot);
+        return snapshot;
+    }
+
     // Both chains read their readings in canonical order, never in the order
     // the caller happened to list the artifacts in.
     sort_policy_readings(&mut policy_observations);
@@ -167,33 +190,19 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         .cloned()
         .collect();
 
-    let policy_chain = build_policy_chain(
-        &device,
+    snapshot.policy_chain = build_policy_chain(
+        &snapshot.device,
         &policy_observations,
         &client_observations,
         &invalid_client_sources,
     );
-    let update_chain = build_update_chain(
+    snapshot.update_chain = build_update_chain(
         bundle,
         update_observations,
         excluded_install_failures,
-        input_coverage.extraction_profile.is_none()
-            || input_coverage.extraction_profile_unsupported
-            || client_record_gap,
+        client_record_gap,
     );
-    let linkage = link_chains(&policy_chain);
-
-    let mut snapshot = UpdateSnapshot {
-        schema_version: INTUNE_WINDOWS_UPDATES_SCHEMA_VERSION,
-        generated_at_utc: bundle.generated_at_utc.clone(),
-        device,
-        policy_chain,
-        update_chain,
-        linkage,
-        input_coverage,
-        coverage: sorted_coverage(&bundle.coverage),
-        findings: Vec::new(),
-    };
+    snapshot.linkage = link_chains(&snapshot.policy_chain);
     snapshot.findings = derive_findings(&snapshot);
     snapshot
 }
@@ -1401,7 +1410,7 @@ fn reboot_pending_flag(
     if transactions.is_empty() && !signals.client_evidence_present {
         return None;
     }
-    // A missing or unsupported profile or an excluded client record can hide a restart.
+    // An excluded client record can hide a restart.
     if signals.restart_outcome == Some(UpdateOutcome::Unknown)
         || client_input_incomplete
         || client_capture_is_incomplete(coverage)

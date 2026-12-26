@@ -32,7 +32,7 @@ use cmtraceopen_parser::intune::device::windows::updates::{
     PolicySignal, SupplementalLogKind, UpdateChainState, UpdateEvidenceBundle, UpdatePhase,
     UpdateSnapshot, UpdateSource, UpdateSupplementalLog, UpdateTransactionState,
     UpdateWorkloadOwner, EVIDENCE_FINDING_PREFIX, POLICY_FINDING_PREFIX, REDACTED,
-    UPDATE_FINDING_PREFIX,
+    UPDATES_EXTRACTION_PROFILE, UPDATE_FINDING_PREFIX,
 };
 use cmtraceopen_parser::intune::evidence::IntuneTimestampKind;
 use cmtraceopen_parser::intune::evidence::{
@@ -807,6 +807,7 @@ fn export_keeps_coverage_citations_without_publishing_a_private_artifact_path() 
             ),
             coverage_entry("cbs-log", "servicing", IntuneArtifactStatus::Available),
         ],
+        extraction_profile: Some(UPDATES_EXTRACTION_PROFILE.to_owned()),
         ..Default::default()
     };
     let snapshot = analyze_update_bundle(&bundle);
@@ -847,6 +848,7 @@ fn artifact_export_keeps_distinct_coverage_rows_and_gap_citations() {
         .into_iter()
         .map(|id| coverage_entry(id, "servicing", IntuneArtifactStatus::Missing))
         .collect(),
+        extraction_profile: Some(UPDATES_EXTRACTION_PROFILE.to_owned()),
         ..Default::default()
     };
     let snapshot = analyze_update_bundle(&bundle);
@@ -932,6 +934,7 @@ fn export_masks_an_unknown_coverage_family_without_losing_the_gap() {
             ),
             coverage_entry("cbs-log", "servicing", IntuneArtifactStatus::Available),
         ],
+        extraction_profile: Some(UPDATES_EXTRACTION_PROFILE.to_owned()),
         ..Default::default()
     });
     let finding_id = format!("{EVIDENCE_FINDING_PREFIX}/coverage-gap/{artifact_id}");
@@ -981,6 +984,7 @@ fn artifact_export_refuses_a_private_reference_without_a_coverage_row() {
         .push(evidence_ref("wu-42", r"C:\Users\fixture.user\other.evtx"));
     let snapshot = analyze_update_bundle(&UpdateEvidenceBundle {
         coverage: vec![row],
+        extraction_profile: Some(UPDATES_EXTRACTION_PROFILE.to_owned()),
         ..Default::default()
     });
     assert_eq!(redacted_export_projection(&snapshot).unwrap_err(),
@@ -993,6 +997,7 @@ fn artifact_export_refuses_an_ambiguous_private_coverage_target() {
     let row = coverage_entry(path, "windowsUpdateClient", IntuneArtifactStatus::Missing);
     let snapshot = analyze_update_bundle(&UpdateEvidenceBundle {
         coverage: vec![row.clone(), row],
+        extraction_profile: Some(UPDATES_EXTRACTION_PROFILE.to_owned()),
         ..Default::default()
     });
     assert_eq!(redacted_export_projection(&snapshot).unwrap_err(),
@@ -1163,6 +1168,7 @@ fn an_unusable_servicing_log_does_not_explain_a_missing_policy_record() {
             "servicing",
             IntuneArtifactStatus::Missing,
         )],
+        extraction_profile: Some(UPDATES_EXTRACTION_PROFILE.to_owned()),
         ..Default::default()
     };
     assert!(
@@ -1179,6 +1185,7 @@ fn an_unusable_servicing_log_does_not_explain_a_missing_policy_record() {
                 IntuneArtifactStatus::Missing,
             ),
         ],
+        extraction_profile: Some(UPDATES_EXTRACTION_PROFILE.to_owned()),
         ..Default::default()
     };
     assert!(
@@ -1210,45 +1217,208 @@ fn has_policy_not_observed(snapshot: &UpdateSnapshot) -> bool {
 }
 
 #[test]
-fn unsupported_extraction_preserves_installation_but_cannot_prove_restart_absence() {
-    use cmtraceopen_parser::intune::device::windows::updates::UPDATES_EXTRACTION_PROFILE;
+fn extraction_profile_gates_both_chains_for_typed_and_parsed_evidence() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        parse_update_bundle, ChainLinkState,
+    };
 
     let scenario = "policy-applied-update-installed-no-observed-restart";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
     let mut bundle = build_bundle(scenario, &manifest);
-    let baseline = analyze_update_bundle(&bundle);
-    assert_eq!(baseline.update_chain.reboot_pending, Some(false));
-    bundle.extraction_profile = None;
-    let undeclared = analyze_update_bundle(&bundle);
-    assert_eq!(undeclared.input_coverage.extraction_profile, None);
-    assert!(!undeclared.input_coverage.extraction_profile_unsupported);
-    assert_eq!(undeclared.update_chain.state, UpdateChainState::Installed);
     assert_eq!(
-        undeclared.update_chain.transactions[0].evidence,
-        baseline.update_chain.transactions[0].evidence
+        bundle.extraction_profile.as_deref(),
+        Some(UPDATES_EXTRACTION_PROFILE)
     );
-    assert_eq!(undeclared.update_chain.reboot_pending, None);
+    let baseline = analyze_update_bundle(&bundle);
+    assert_eq!(baseline.policy_chain.state, PolicyChainState::Applied);
+    assert_eq!(baseline.update_chain.state, UpdateChainState::Installed);
+    assert_eq!(baseline.update_chain.reboot_pending, Some(false));
 
-    let pending = [UPDATES_EXTRACTION_PROFILE, "", "  ", "future-profile-v99"].map(|profile| {
-        bundle.extraction_profile = Some(profile.to_owned());
-        let snapshot = analyze_update_bundle(&bundle);
+    let mut capped = bundle.clone();
+    for entry in &mut capped.coverage {
+        if entry.family == "windowsUpdateClient" {
+            entry.status = IntuneArtifactStatus::Capped;
+        }
+    }
+    let partial = analyze_update_bundle(&capped);
+    assert_eq!(partial.policy_chain.state, PolicyChainState::Applied);
+    assert_eq!(partial.update_chain.state, UpdateChainState::Installed);
+    assert_eq!(partial.update_chain.reboot_pending, None);
+
+    for profile in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("future-profile-v99"),
+        Some("intune-windows-updates-1 "),
+    ] {
+        bundle.extraction_profile = profile.map(str::to_owned);
+        let empty = analyze_update_bundle(&UpdateEvidenceBundle {
+            extraction_profile: bundle.extraction_profile.clone(),
+            ..Default::default()
+        });
+        assert_eq!(empty.policy_chain.state, PolicyChainState::NotObserved);
+        assert_eq!(empty.update_chain.state, UpdateChainState::NotObserved);
+        let parsed = parse_update_bundle(&serde_json::to_string(&bundle).unwrap()).unwrap();
+        for input in [&bundle, &parsed] {
+            let snapshot = analyze_update_bundle(input);
+            assert_eq!(
+                (snapshot.policy_chain.state, snapshot.update_chain.state),
+                (
+                    PolicyChainState::InsufficientEvidence,
+                    UpdateChainState::InsufficientEvidence
+                ),
+                "profile {profile:?}"
+            );
+            assert_eq!(
+                snapshot.input_coverage.extraction_profile.as_deref(),
+                profile
+            );
+            assert_eq!(
+                snapshot.input_coverage.extraction_profile_unsupported,
+                profile.is_some()
+            );
+            assert_eq!(snapshot.generated_at_utc, baseline.generated_at_utc);
+            assert_eq!(snapshot.coverage, baseline.coverage);
+            assert_eq!(snapshot.update_chain.reboot_pending, None);
+            assert_eq!(snapshot.linkage.state, ChainLinkState::NotLinked);
+            assert!(snapshot.update_chain.transactions.is_empty());
+            assert!(snapshot
+                .findings
+                .iter()
+                .all(|f| !f.finding_id.starts_with(POLICY_FINDING_PREFIX)
+                    && !f.finding_id.starts_with(UPDATE_FINDING_PREFIX)));
+        }
+    }
+}
+
+#[test]
+fn extraction_profile_gates_only_the_chain_with_supplied_records() {
+    use cmtraceopen_parser::intune::device::windows::updates::ChainLinkState;
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let fixture = build_bundle(scenario, &manifest);
+    for (id, policy, update, admitted_policy, admitted_update) in [
+        (
+            814,
+            PolicyChainState::InsufficientEvidence,
+            UpdateChainState::NotObserved,
+            PolicyChainState::Applied,
+            UpdateChainState::NotObserved,
+        ),
+        (
+            19,
+            PolicyChainState::NotObserved,
+            UpdateChainState::InsufficientEvidence,
+            PolicyChainState::NotObserved,
+            UpdateChainState::Installed,
+        ),
+    ] {
+        let event = fixture
+            .events
+            .iter()
+            .find(|event| event.event_id == id)
+            .unwrap();
+        let mut input = UpdateEvidenceBundle {
+            events: vec![event.clone()],
+            ..Default::default()
+        };
+        for profile in [None, Some("future-profile-v99")] {
+            input.extraction_profile = profile.map(str::to_owned);
+            let withheld = analyze_update_bundle(&input);
+            assert_eq!(withheld.policy_chain.state, policy);
+            assert_eq!(withheld.update_chain.state, update);
+            assert!(withheld.update_chain.transactions.is_empty());
+            assert_eq!(withheld.linkage.state, ChainLinkState::NotLinked);
+            assert!(withheld.findings.is_empty());
+        }
+        input.extraction_profile = fixture.extraction_profile.clone();
+        let admitted = analyze_update_bundle(&input);
+        assert_eq!(admitted.policy_chain.state, admitted_policy);
+        assert_eq!(admitted.update_chain.state, admitted_update);
+    }
+}
+
+#[test]
+fn extraction_profile_rejects_non_string_values_before_reduction() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        parse_update_bundle, UpdateBundleError,
+    };
+
+    let mut input = serde_json::to_value(single_install_event()).unwrap();
+    for invalid in [
+        serde_json::json!(1),
+        serde_json::json!(true),
+        serde_json::json!({}),
+        serde_json::json!([]),
+    ] {
+        input["extractionProfile"] = invalid;
+        assert!(matches!(
+            parse_update_bundle(&input.to_string()),
+            Err(UpdateBundleError::InvalidJson(_))
+        ));
+    }
+    input["extractionProfile"] = Value::Null;
+    let parsed = parse_update_bundle(&input.to_string()).unwrap();
+    assert_eq!(parsed.extraction_profile, None);
+    assert_eq!(
+        analyze_update_bundle(&parsed).update_chain.state,
+        UpdateChainState::InsufficientEvidence
+    );
+}
+
+#[test]
+fn extraction_profile_is_rechecked_when_deriving_findings_from_a_populated_snapshot() {
+    let (mut snapshot, _, _) = analyze("contradictory-order-with-unreadable-artifact");
+    let admitted = derive_findings(&snapshot);
+    assert!(admitted
+        .iter()
+        .any(|f| f.finding_id == "intune/windows/updates/policy/applied"));
+    assert!(admitted.iter().any(|f| f
+        .finding_id
+        .starts_with("intune/windows/updates/evidence/contradictory-order/")));
+    let gap = admitted
+        .iter()
+        .find(|f| {
+            f.finding_id
+                == "intune/windows/updates/evidence/coverage-gap/wu-client-events-malformed"
+        })
+        .unwrap();
+    assert_eq!(gap.coverage_gap_ids, ["wu-client-events-malformed"]);
+    for (profile, unsupported) in [
+        (None, false),
+        (Some("future-profile-v99"), true),
+        (Some("future-profile-v99"), false),
+        (Some(UPDATES_EXTRACTION_PROFILE), true),
+    ] {
+        snapshot.input_coverage.extraction_profile = profile.map(str::to_owned);
+        snapshot.input_coverage.extraction_profile_unsupported = unsupported;
         assert_eq!(
-            snapshot.input_coverage.extraction_profile.as_deref(),
-            Some(profile)
+            derive_findings(&snapshot).as_slice(),
+            std::slice::from_ref(gap),
+            "profile {profile:?}, unsupported {unsupported}"
         );
-        assert_eq!(
-            snapshot.input_coverage.extraction_profile_unsupported,
-            profile != UPDATES_EXTRACTION_PROFILE
-        );
-        assert_eq!(snapshot.coverage, baseline.coverage);
-        assert_eq!(snapshot.update_chain.state, UpdateChainState::Installed);
-        assert_eq!(
-            snapshot.update_chain.evidence,
-            baseline.update_chain.evidence
-        );
-        snapshot.update_chain.reboot_pending
-    });
-    assert_eq!(pending, [Some(false), None, None, None]);
+    }
+}
+
+#[test]
+fn unsupported_extraction_cannot_establish_a_pending_restart() {
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    assert_eq!(
+        analyze_update_bundle(&bundle).update_chain.reboot_pending,
+        Some(true)
+    );
+    bundle.extraction_profile = Some("future-profile-v99".into());
+    let snapshot = analyze_update_bundle(&bundle);
+    assert!(snapshot.input_coverage.extraction_profile_unsupported);
+    assert_eq!(
+        snapshot.update_chain.state,
+        UpdateChainState::InsufficientEvidence
+    );
+    assert_eq!(snapshot.update_chain.reboot_pending, None);
+    assert!(reboot_confidence(&snapshot).is_none());
 }
 
 /// "No restart is pending" is withheld when the capture never described the
@@ -1284,12 +1454,9 @@ fn excluded_client_restart_records_prevent_a_negative_restart_claim() {
 
     let mut undeclared = bundle.clone();
     undeclared.extraction_profile = None;
-    assert_eq!(
-        analyze_update_bundle(&undeclared)
-            .update_chain
-            .reboot_pending,
-        Some(true)
-    );
+    let undeclared = analyze_update_bundle(&undeclared);
+    assert_eq!(undeclared.update_chain.reboot_pending, None);
+    assert!(reboot_confidence(&undeclared).is_none());
 
     let mut control = bundle.clone();
     control.events.retain(|event| event.event_id != 21);
@@ -1334,7 +1501,10 @@ fn an_undated_restart_survives_a_dated_install_and_incomplete_extraction() {
     let scenario = "reboot-pending";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
     let mut bundle = build_bundle(scenario, &manifest);
-    bundle.extraction_profile = Some("future-profile-v99".into());
+    assert_eq!(
+        bundle.extraction_profile.as_deref(),
+        Some(UPDATES_EXTRACTION_PROFILE)
+    );
     bundle
         .coverage
         .iter_mut()
@@ -1342,7 +1512,7 @@ fn an_undated_restart_survives_a_dated_install_and_incomplete_extraction() {
         .unwrap()
         .status = IntuneArtifactStatus::Capped;
     let placed = analyze_update_bundle(&bundle);
-    assert!(placed.input_coverage.extraction_profile_unsupported);
+    assert!(!placed.input_coverage.extraction_profile_unsupported);
     assert_eq!(placed.update_chain.reboot_pending, Some(true));
     assert!(reboot_confidence(&placed).is_some());
 
@@ -1535,6 +1705,7 @@ fn an_undated_wsus_detection_has_at_most_medium_mismatch_confidence() {
     let snapshot = analyze_update_bundle(&UpdateEvidenceBundle {
         device: fixture.device,
         events: vec![event],
+        extraction_profile: fixture.extraction_profile,
         ..Default::default()
     });
 
@@ -2100,6 +2271,7 @@ fn single_install_event() -> UpdateEvidenceBundle {
     UpdateEvidenceBundle {
         events: bundle.events,
         coverage: bundle.coverage,
+        extraction_profile: bundle.extraction_profile,
         ..Default::default()
     }
 }

@@ -770,11 +770,7 @@ pub struct UpdateInputCoverage {
     /// The extraction profile the bundle declared, when it declared one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extraction_profile: Option<String>,
-    /// Whether that profile is one this build knows how to extract.
-    ///
-    /// A bundle extracted by a different profile is still analyzed, but its
-    /// records were read with this build's rules: fields the other profile added
-    /// are absent rather than empty, and a reader has to be told that.
+    /// True for a declared but unrecognized profile. Missing profiles also withhold verdicts.
     #[serde(default)]
     pub extraction_profile_unsupported: bool,
     /// Evidence refs for the unclassified records, so a finding can cite them.
@@ -790,6 +786,14 @@ pub struct UpdateInputCoverage {
 }
 
 impl UpdateInputCoverage {
+    pub(super) fn profile_admitted(&self) -> bool {
+        !self.extraction_profile_unsupported
+            && self
+                .extraction_profile
+                .as_deref()
+                .is_some_and(|profile| profile.eq_ignore_ascii_case(UPDATES_EXTRACTION_PROFILE))
+    }
+
     pub fn has_unknowns(&self) -> bool {
         self.unknown_provider_events > 0 || self.unmapped_event_ids > 0
     }
