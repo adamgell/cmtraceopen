@@ -1,0 +1,95 @@
+name: Verify unelevated Security denial
+
+on:
+  push:
+    branches: [codex/931-unelevated-check-ea0fa42e]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ea0fa42e0afd9d1bdf5ebe0bf7878a77973be307
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+      - name: Compile and verify zero-record Security denial
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'compile'
+          try {
+            $tests = @(cargo test --locked -p cmtrace-open --lib --all-features --no-run --message-format=json 2>$null |
+              ForEach-Object { $_ | ConvertFrom-Json } |
+              Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq 'app_lib' -and $_.profile.test -and $_.executable })
+            if ($LASTEXITCODE -ne 0) { throw 'compile' }
+            $stage = 'test executable selection'
+            if ($tests.Count -ne 1 -or ![IO.File]::Exists($tests[0].executable)) { throw 'artifact' }
+            $stage = 'temporary script path validation'
+            $dir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
+            $script = Join-Path $dir 'verify.ps1'
+            if ($script -cnotmatch '\A[A-Za-z]:\\(?:[A-Za-z0-9_-]+\\)+verify\.ps1\z') { throw 'path' }
+            $stage = 'temporary script setup'
+            $null = New-Item -ItemType Directory -Path $dir
+            $done = Join-Path $dir 'done'
+            [IO.File]::WriteAllText((Join-Path $dir 'exe'), $tests[0].executable)
+            @'
+          $ErrorActionPreference = 'Stop'
+          $result = 'test launch'
+          try {
+            $exe = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'exe'))
+            $name = 'event_log::commands::tests::zero_record_security_query_reports_access_denied'
+            $lines = @(& $exe $name --exact --ignored --nocapture 2>&1)
+            $status = $LASTEXITCODE
+            $outputText = $lines -join "`n"
+            if ($outputText.Contains('the querying process must have a verified unelevated Windows token')) {
+              $result = 'elevation probe'
+            } elseif ($lines -cmatch '^running 0 tests$') {
+              $result = 'zero matches'
+            } elseif ($status -ne 0 -or @($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
+              $result = 'test assertion or execution'
+            } else {
+              $result = 'evidence shape'
+              $json = [regex]::Matches($outputText, '\{[^{}\r\n]*\}')
+              if ($json.Count -ne 1) { throw 'evidence' }
+              $e = $json[0].Value | ConvertFrom-Json
+              if ($e.elevated -isnot [bool] -or $e.elevated -or
+                  $e.channel -isnot [string] -or $e.channel -cne 'Security' -or
+                  $e.accessDenied -isnot [bool] -or !$e.accessDenied -or
+                  ($e.recordCount -isnot [int] -and $e.recordCount -isnot [long]) -or $e.recordCount -ne 0 -or
+                  $e.PSObject.Properties.Name -cnotcontains 'win32Code') { throw 'evidence' }
+              if ($null -eq $e.win32Code) { $result = 'null' }
+              elseif (($e.win32Code -is [int] -or $e.win32Code -is [long]) -and $e.win32Code -in 5,1314) { $result = [string]$e.win32Code }
+            }
+          } catch { }
+          $pending = Join-Path $PSScriptRoot 'pending'
+          [IO.File]::WriteAllText($pending, $result)
+          [IO.File]::Move($pending, (Join-Path $PSScriptRoot 'done'))
+          '@ | Set-Content -LiteralPath $script -Encoding ascii
+            $stage = 'restricted launch'
+            & "$env:SystemRoot\System32\runas.exe" /trustlevel:0x20000 "pwsh.exe -NoProfile -NonInteractive -File $script" *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'launch' }
+            $stage = 'restricted completion timeout'
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while (![IO.File]::Exists($done)) {
+              if ($timer.Elapsed.TotalSeconds -ge 45) { throw 'timeout' }
+              Start-Sleep -Milliseconds 250
+            }
+            $stage = 'result validation'
+            $code = [IO.File]::ReadAllText($done)
+            if ($code -cin 'test launch','elevation probe','zero matches','test assertion or execution','evidence shape') {
+              $stage = $code
+              throw 'failed'
+            }
+            if ($code -cnotin '5','1314','null') { throw 'evidence' }
+            Write-Output ('{"passed":1,"channel":"Security","elevated":false,"accessDenied":true,"recordCount":0,"win32Code":' + $code + '}')
+          } catch {
+            Write-Output "Verification failed during $stage."
+            exit 1
+          }
