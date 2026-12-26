@@ -3022,7 +3022,7 @@ mod tests {
         let raw_before = read_bundle_tree_text(bundle.path());
         for (label, marker) in EXPORT_IDENTIFIERS {
             assert!(
-                raw_before.contains(marker),
+                raw_before.to_lowercase().contains(&marker.to_lowercase()),
                 "the fixture no longer plants the {label}; the export assertion is vacuous"
             );
         }
@@ -3050,8 +3050,8 @@ mod tests {
         let shareable = read_bundle_tree_text(shareable_root);
         for (label, marker) in EXPORT_IDENTIFIERS {
             assert!(
-                !shareable.contains(marker),
-                "the shareable bundle leaks the {label} ({marker}): {shareable}"
+                !shareable.to_lowercase().contains(&marker.to_lowercase()),
+                "the shareable bundle leaks the {label}"
             );
         }
         assert!(

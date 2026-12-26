@@ -2381,8 +2381,8 @@ mod tests {
 
         for (label, marker) in BUNDLE_IDENTIFIERS {
             assert!(
-                raw.contains(marker),
-                "the bundle fixture no longer carries the {label} ({marker}); the hand-off assertion is vacuous"
+                raw.to_lowercase().contains(&marker.to_lowercase()),
+                "the bundle fixture no longer carries the {label}"
             );
         }
         assert_eq!(
@@ -2497,8 +2497,8 @@ mod tests {
 
         for (label, marker) in BUNDLE_IDENTIFIERS {
             assert!(
-                !shareable.contains(marker),
-                "the shareable bundle leaks the {label} ({marker}): {shareable}"
+                !shareable.to_lowercase().contains(&marker.to_lowercase()),
+                "the shareable bundle leaks the {label}"
             );
         }
     }

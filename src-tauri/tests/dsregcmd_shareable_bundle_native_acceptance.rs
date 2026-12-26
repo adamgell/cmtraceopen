@@ -893,6 +893,113 @@ mod windows {
         found
     }
 
+    /// Inspect the raw supporting files independently of the hand-off. A typed
+    /// registry preview can be truncated, so check every direct JoinInfo child.
+    fn bundle_identities(
+        root: &Path,
+        status: &str,
+        raw: &[(String, String)],
+    ) -> Vec<(&'static str, String)> {
+        use app_lib::dsregcmd::registry::load_enrollment_evidence;
+        use cmtraceopen_parser::dsregcmd::{
+            extended::unbraced_guid, models::DsregcmdScpQueryResult,
+        };
+        let mut found = captured_identity_values(status);
+        let mut add = |label: &'static str, value: &str| {
+            let value = value.trim();
+            if !value.is_empty()
+                && !found.iter().any(|(class, seen)| {
+                    *class == label && seen.to_lowercase() == value.to_lowercase()
+                })
+            {
+                found.push((label, value.to_owned()));
+            }
+        };
+        for (path, text) in raw {
+            match path.to_ascii_lowercase().as_str() {
+                "evidence/registry/cdj-joininfo.reg" => {
+                    let mut child = false;
+                    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+                        if line.starts_with('[') {
+                            child = false;
+                            let Some((parent, id)) = line.trim_end_matches(']').rsplit_once('\\')
+                            else {
+                                continue;
+                            };
+                            if !parent
+                                .to_ascii_lowercase()
+                                .ends_with(r"\clouddomainjoin\joininfo")
+                            {
+                                continue;
+                            }
+                            child = true;
+                            if let Some(guid) = unbraced_guid(id) {
+                                add("JoinInfo GUID", guid);
+                            } else if matches!(id.len(), 40 | 64)
+                                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                            {
+                                add("Thumbprint", id);
+                            }
+                        } else if child {
+                            if let Some((field, value)) = line.split_once('=') {
+                                let name = field.trim().trim_matches('"');
+                                let value = value.trim().trim_matches('"');
+                                if name.eq_ignore_ascii_case("UserEmail") {
+                                    add("User Identity", value);
+                                } else if name.eq_ignore_ascii_case("IdpDomain") {
+                                    add("TenantName", value);
+                                }
+                            }
+                        }
+                    }
+                }
+                "evidence/registry/enrollments.reg" => {
+                    let evidence =
+                        load_enrollment_evidence(root).expect("read captured enrollment evidence");
+                    for entry in evidence.enrollments {
+                        if let Some(upn) = entry.upn {
+                            add("User Identity", &upn);
+                        }
+                    }
+                }
+                "evidence/connectivity/scp-query.json" => {
+                    let scp: DsregcmdScpQueryResult = serde_json::from_str(text)
+                        .unwrap_or_else(|_| panic!("invalid SCP evidence"));
+                    for (class, value) in [
+                        ("TenantId", scp.azuread_id),
+                        ("TenantName", scp.tenant_domain),
+                        ("DomainController", scp.domain_controller),
+                    ] {
+                        if let Some(value) = value {
+                            add(class, &value);
+                        }
+                    }
+                    for keyword in scp.keywords {
+                        if let Some((key, value)) = keyword.trim().split_once(':') {
+                            if key.eq_ignore_ascii_case("azureADName") {
+                                add("TenantName", value);
+                            }
+                            if key.eq_ignore_ascii_case("azureADId") {
+                                add("TenantId", value);
+                            }
+                        }
+                    }
+                }
+                "evidence/event-logs/dsregcmd-events.json" => {
+                    let log: EventLogAnalysis = serde_json::from_str(text)
+                        .unwrap_or_else(|_| panic!("invalid event evidence"));
+                    for entry in log.entries {
+                        if let Some(computer) = entry.computer {
+                            add("Computer", &computer);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
     fn reopen_analysis(bundle_path: String) -> DsregcmdAnalysisResult {
         let source = load_dsregcmd_source(DsregcmdPathSourceKind::Folder, bundle_path)
             .unwrap_or_else(|_| panic!("reopen DsRegCmd bundle"));
@@ -1004,6 +1111,59 @@ mod windows {
     }
 
     #[test]
+    fn acceptance_inventories_status_and_registry_only_identities() {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-500";
+        let tenant = "8f9b2b41-1c0d-4f3a-9a1b-7d2e5c6f8a90";
+        let upn = "bruno.diaz@contoso.onmicrosoft.com";
+        let status = format!("AzureAdJoined : NO\nDomainJoined : YES\nUser Identity : {sid}\n");
+        let registry = format!(
+            "Windows Registry Editor Version 5.00\n\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo\\{tenant}]\n\"UserEmail\"=\"{upn}\"\n"
+        );
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let root = source.path();
+        fs::write(root.join("manifest.json"), "{}").unwrap();
+        fs::write(root.join("dsregcmd-status.txt"), &status).unwrap();
+        fs::create_dir_all(root.join("evidence/registry")).unwrap();
+        fs::write(root.join("evidence/registry/cdj-joininfo.reg"), registry).unwrap();
+        let raw = read_artifacts(root);
+        let identities = bundle_identities(root, &status, &raw);
+        let exported = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+            root.to_string_lossy().into_owned(),
+            destination.path().to_string_lossy().into_owned(),
+        ))
+        .expect("export synthetic identity bundle");
+        let values = |artifacts: &[(String, String)]| {
+            artifacts
+                .iter()
+                .flat_map(|(path, text)| decoded_values(path, text))
+                .collect::<Vec<_>>()
+        };
+        let before = values(&raw);
+        let after = values(&read_artifacts(Path::new(&exported.bundle_path)));
+        for (class, expected) in [("SID", sid), ("UPN", upn), ("tenant", tenant)] {
+            let needle = expected.to_ascii_lowercase();
+            let needle = if needle == expected {
+                expected.to_ascii_uppercase()
+            } else {
+                needle
+            };
+            assert_eq!(count_values(&before, &needle), 1, "missing raw {class}");
+            assert_eq!(
+                count_values(&after, &needle),
+                0,
+                "projected {class} survived"
+            );
+            assert!(
+                identities
+                    .iter()
+                    .any(|(_, value)| value.eq_ignore_ascii_case(expected)),
+                "acceptance omitted {class}"
+            );
+        }
+    }
+
+    #[test]
     fn acceptance_inventories_wrapped_user_identity() {
         let status = concat!(
             "TenantId : fixture-tenant\r\n",
@@ -1054,6 +1214,54 @@ mod windows {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn acceptance_inventories_only_typed_supporting_identities() {
+        let source = tempfile::tempdir().unwrap();
+        let root = source.path();
+        let mut log = synthetic_event_log("Registration failed at step 3.");
+        log.entries[0].computer = Some("HELPDESK-LAPTOP01.corp.contoso.com".into());
+        let mut raw = vec![
+            (
+                "evidence/connectivity/SCP-QUERY.JSON".into(),
+                serde_json::json!({
+                    "scpFound": true, "tenantDomain": "contoso.com",
+                    "azureadId": "8f9b2b41-1c0d-4f3a-9a1b-7d2e5c6f8a90",
+                    "keywords": ["azureADName:CONTOSO.COM", "LAB remains available"],
+                    "domainController": "dc1.contoso.com", "error": null
+                })
+                .to_string(),
+            ),
+            (
+                "evidence/event-logs/dsregcmd-events.json".into(),
+                serde_json::to_string(&log).unwrap(),
+            ),
+        ];
+        let mut expected = vec![
+            (
+                "TenantId",
+                "8f9b2b41-1c0d-4f3a-9a1b-7d2e5c6f8a90".to_owned(),
+            ),
+            ("TenantName", "contoso.com".to_owned()),
+            ("DomainController", "dc1.contoso.com".to_owned()),
+            ("Computer", "HELPDESK-LAPTOP01.corp.contoso.com".to_owned()),
+        ];
+        let status = "AzureAdJoined : NO\n";
+        assert_eq!(bundle_identities(root, status, &raw), expected);
+
+        let path = "evidence/registry/enrollments.reg";
+        let export = concat!(
+            "Windows Registry Editor Version 5.00\r\n\r\n",
+            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\r\n\r\n",
+            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments\\{11111111-2222-3333-4444-555555555555}]\r\n",
+            "\"UPN\"=\"user@contoso.com\"\r\n\"ProviderID\"=\"MS DM Server\"\r\n"
+        );
+        fs::create_dir_all(root.join("evidence/registry")).unwrap();
+        fs::write(root.join(path), export).unwrap();
+        raw.push((path.into(), export.into()));
+        expected.push(("User Identity", "user@contoso.com".to_owned()));
+        assert_eq!(bundle_identities(root, status, &raw), expected);
     }
 
     #[test]
@@ -1313,7 +1521,7 @@ mod windows {
             .iter()
             .flat_map(|(path, text)| decoded_values(path, text))
             .collect();
-        let identities = captured_identity_values(&capture.input);
+        let identities = bundle_identities(Path::new(&bundle_path), &capture.input, &raw);
         assert!(
             !identities.is_empty(),
             "this lab capture carries no eligible identities"
