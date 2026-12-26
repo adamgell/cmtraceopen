@@ -7,6 +7,8 @@ import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
 import { useDsregcmdStore } from "./dsregcmd-store";
 import { analysisResult, sourceContext } from "./dsregcmd-test-fixtures";
+import { contrastRatio, readableOn } from "../../lib/color-contrast";
+import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 
 vi.mock("../../hooks/use-app-actions", () => ({
@@ -176,6 +178,29 @@ describe("DsregcmdWorkspace fixtures", () => {
       expect(screen.getByText("PRT Age Hours").nextElementSibling?.textContent).toBe(age);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it.each(["solarized-dark", "light"] as const)("keeps the warning verdict subline readable in %s", (themeId) => {
+    const previousTheme = useUiStore.getState().themeId;
+    try {
+      useUiStore.setState({ themeId });
+      seedReady();
+      render(<DsregcmdWorkspace />);
+
+      const banner = screen.getByRole("region", { name: "Verdict" });
+      expect(banner.style.backgroundColor).toBe(tokens.colorPaletteYellowBackground1);
+      const subline = within(banner).getByText(/Capture confidence: High/);
+      expect(subline).toHaveTextContent("0 errors · 1 warning · 3 info");
+      const { fluentTheme } = getThemeById(themeId);
+      const fill = fluentTheme.colorPaletteYellowBackground1;
+      const preferred = fluentTheme.colorNeutralForeground2;
+      const foreground = readableOn(fill, preferred, 4.5);
+      expect(contrastRatio(foreground, fill)).toBeGreaterThanOrEqual(4.5);
+      expect(subline).toHaveStyle({ color: foreground });
+    } finally {
+      cleanup();
+      useUiStore.setState({ themeId: previousTheme });
     }
   });
 

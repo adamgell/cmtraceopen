@@ -200,7 +200,9 @@ export function DsregcmdVerdict({
             {topIssue && <div style={{ marginTop: 4, fontSize, fontWeight: 600 }}>{topIssue}</div>}
             <div style={{
               marginTop: 4, fontSize: fontSize - 1, lineHeight: 1.5,
-              color: tone === "error" ? "inherit" : tokens.colorNeutralForeground2,
+              color: tone === "error" ? "inherit"
+                : tone === "warning" ? readableOn(warning.background, fluentTheme.colorNeutralForeground2, 4.5)
+                : tokens.colorNeutralForeground2,
             }}>
               <span style={numeric}>
                 {errorCount} {errorCount === 1 ? "error" : "errors"} · {warningCount}{" "}
