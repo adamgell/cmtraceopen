@@ -805,8 +805,8 @@ export interface EvtxTimelineHeaderProps {
 
 /**
  * The column header (spec 8.7): `colorNeutralBackground3`, a `colorNeutralStroke1` bottom border,
- * 600 weight at the font size minus one. The time header carries the sort direction,
- * and the filter bar's Sort control changes it.
+ * 600 weight at the font size minus one. The active sort header announces the direction.
+ * Only the time header displays a sort chevron.
  */
 export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderProps>(
   function EvtxTimelineHeader(
@@ -821,7 +821,8 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
     ref
   ) {
     const SortChevron = sortDirection === "desc" ? ChevronDown12Regular : ChevronUp12Regular;
-    const timeSort = sortDirection === "asc" ? "ascending" : "descending";
+    const sortColumn = sortField === "time" ? "timestamp" : sortField;
+    const ariaSort = sortDirection === "asc" ? "ascending" : "descending";
     return (
       <div
         ref={ref}
@@ -857,7 +858,7 @@ export const EvtxTimelineHeader = forwardRef<HTMLDivElement, EvtxTimelineHeaderP
               role="columnheader"
               aria-label={column.label}
               aria-colindex={index + 1}
-              aria-sort={sortedByTime ? timeSort : undefined}
+              aria-sort={column.id === sortColumn ? ariaSort : undefined}
               data-evtx-header-cell={column.id}
               title={column.label}
               style={{
