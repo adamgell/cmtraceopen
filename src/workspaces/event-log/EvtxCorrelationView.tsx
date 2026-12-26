@@ -473,7 +473,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const viewRef = useRef<HTMLDivElement>(null);
   const initialRetryRef = useRef<HTMLButtonElement>(null);
   const emptyResultRef = useRef<HTMLDivElement>(null);
-  const initialRetryOwner = useRef<typeof data | null>(null);
+  const retryOwner = useRef<typeof data | null>(null);
   const palette = useMemo<Palette>(
     () => ({
       sizes,
@@ -488,14 +488,14 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   // One snapshot: all of these were stored together with the model.
   const { model, itemsById, origins, gaps, scan, unplaced, edges, hasItems } = data;
   useLayoutEffect(() => {
-    if (initialRetryOwner.current === null || initialRetryOwner.current === data) return;
+    if (retryOwner.current === null || retryOwner.current === data) return;
     if (document.activeElement !== viewRef.current || data.stage === "unavailable") {
-      initialRetryOwner.current = null;
+      retryOwner.current = null;
       return;
     }
     if (model === null && data.error === null) return;
 
-    initialRetryOwner.current = null;
+    retryOwner.current = null;
     const target = model === null ? initialRetryRef.current : listRef.current ?? emptyResultRef.current;
     target?.focus({ preventScroll: true });
   }, [data, model]);
@@ -898,6 +898,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       )}
     </>
   );
+  const retryFrom = (button: HTMLElement) => {
+    if (button.ownerDocument.activeElement === button) {
+      retryOwner.current = data;
+      viewRef.current?.focus({ preventScroll: true });
+    }
+    data.retry();
+  };
   if (model === null) {
     const initialStatusId = `${uid}-initial-status`;
     return (
@@ -906,7 +913,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         viewRef={viewRef}
         style={rootStyle}
         describedBy={initialStatusId}
-        onRegionBlur={() => { initialRetryOwner.current = null; }}
+        onRegionBlur={() => { retryOwner.current = null; }}
       >
         {announcer}
         {data.error !== null ? (
@@ -919,13 +926,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
               ref={initialRetryRef}
               size="small"
               appearance="secondary"
-              onClick={(event) => {
-                if (document.activeElement === event.currentTarget) {
-                  initialRetryOwner.current = data;
-                  viewRef.current?.focus({ preventScroll: true });
-                }
-                data.retry();
-              }}
+              onClick={(event) => retryFrom(event.currentTarget)}
             >
               Retry
             </Button>
@@ -973,7 +974,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   });
 
   return (
-    <CorrelationRegion listRef={listRef} viewRef={viewRef} style={rootStyle}>
+    <CorrelationRegion
+      listRef={listRef}
+      viewRef={viewRef}
+      style={rootStyle}
+      onRegionBlur={() => { retryOwner.current = null; }}
+    >
       {announcer}
       <div
         style={{
@@ -1071,7 +1077,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           ))
         ) && (
           <div>
-            <Button size="small" appearance="secondary" onClick={data.retry}>
+            <Button size="small" appearance="secondary" onClick={(event) => retryFrom(event.currentTarget)}>
               Retry
             </Button>
           </div>

@@ -133,6 +133,14 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function pressEnter(button: HTMLElement) {
+  if (fireEvent.keyDown(button, { key: "Enter", code: "Enter" })) {
+    // jsdom does not dispatch the native keyboard click.
+    fireEvent.click(button, { detail: 0 });
+  }
+  fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
+}
+
 describe("without a model", () => {
   it("says there is no analysis when none exists, and claims nothing", () => {
     show(UNAVAILABLE_CORRELATION);
@@ -153,13 +161,6 @@ describe("without a model", () => {
     const retry = vi.fn();
     const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
     const retryButton = () => screen.getByRole("button", { name: "Retry" });
-    const pressEnter = (button: HTMLElement) => {
-      if (fireEvent.keyDown(button, { key: "Enter", code: "Enter" })) {
-        // jsdom does not dispatch the native keyboard click.
-        fireEvent.click(button, { detail: 0 });
-      }
-      fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
-    };
     render(<button type="button">Outside Correlation</button>);
     const outside = screen.getByRole("button", { name: "Outside Correlation" });
     const { update } = show(pending);
@@ -900,6 +901,34 @@ describe("the notices", () => {
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
       "At least 1 event could not be fully correlated, so links involving it may be missing.",
     );
+  });
+
+  it("keeps keyboard focus in the view when a read retry removes its button", () => {
+    const retry = vi.fn(() => document.activeElement);
+    const { update } = show(pairData({ edgeState: { error: "edges down", complete: false }, retry }));
+    const view = screen.getByRole("region", { name: "Correlation" });
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    expect(button).toHaveFocus();
+    pressEnter(button);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry.mock.results[0]?.value).toBe(view);
+    update(pairData({ retry }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(within(view).getByRole("listbox")).toHaveFocus();
+  });
+
+  it("does not reclaim focus after the user leaves a read retry", () => {
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const { update } = show(pairData({ edgeState: { error: "edges down", complete: false } }));
+    const button = screen.getByRole("button", { name: "Retry" });
+    button.focus();
+    pressEnter(button);
+    expect(screen.getByRole("region", { name: "Correlation" })).toHaveFocus();
+    outside.focus();
+    update(pairData());
+    expect(outside).toHaveFocus();
   });
 
   it("shows a stopped read and an edge failure, each with a Retry that calls the hook's retry", () => {
