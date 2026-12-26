@@ -37,7 +37,7 @@ it("withholds the recorded analysis when the final chunk never arrives", async (
   await import("../event-logs.spec");
   const { buildParseResult, engineInputSha256, loadEngineReplays } = await import("../../fixtures/event-log-data");
   const parsed = buildParseResult();
-  const full = loadEngineReplays(parsed)[engineInputSha256(parsed)];
+  const full = loadEngineReplays(parsed)[engineInputSha256(parsed, "full")];
   if (!full) throw new Error("Missing full event-log capture");
   const { records, replies } = full;
   const installed = new Error("replay installed");

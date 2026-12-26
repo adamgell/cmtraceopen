@@ -114,12 +114,12 @@ describe("applyView", () => {
     expect(useEvtxStore.getState().recordScope).toBeNull();
   });
 
-  it("applies a layout when the view has one, and leaves the panels it cannot show off", () => {
-    useEvtxLayoutStore.setState({ activeView: "table", panels: { channels: true, insights: true, dock: false } });
-    applyView(view({ activeView: "grouped", panels: { channels: false, insights: false, dock: true } }));
+  it.each([true, false])("applies the saved layout with dock=%s", (dock) => {
+    useEvtxLayoutStore.setState({ activeView: "table", panels: { channels: true, insights: true, dock: !dock } });
+    applyView(view({ activeView: "grouped", panels: { channels: false, insights: false, dock } }));
     const layout = useEvtxLayoutStore.getState();
     expect(layout.activeView).toBe("grouped");
-    expect(layout.panels).toEqual({ channels: false, insights: false, dock: false });
+    expect(layout.panels).toEqual({ channels: false, insights: false, dock });
   });
 
   it("leaves the layout alone when the view has none", () => {
