@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -50,6 +49,7 @@ import {
 
 export function DsregcmdWorkspace() {
   const result = useDsregcmdStore((s) => s.result);
+  const resultRevision = useDsregcmdStore((s) => s.resultRevision);
   const rawInput = useDsregcmdStore((s) => s.rawInput);
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
   const analysisState = useDsregcmdStore((s) => s.analysisState);
@@ -84,12 +84,12 @@ export function DsregcmdWorkspace() {
       result && displayPhase && displayConfidence
         ? getSummaryText(
             result,
-            sourceContext.displayLabel,
+            sourceContext.source?.kind ?? "Unknown",
             displayPhase,
             displayConfidence,
           )
         : "",
-    [displayConfidence, displayPhase, result, sourceContext.displayLabel],
+    [displayConfidence, displayPhase, result, sourceContext.source?.kind],
   );
   const timelineItems = useMemo(
     () => (result ? buildTimelineItems(result.facts, result) : []),
@@ -220,13 +220,22 @@ export function DsregcmdWorkspace() {
     clearPendingScroll();
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
-  const setExportSuccess = useCallback((message: string) => {
-    setExportStatus({ tone: "success", message });
-  }, []);
+  useLayoutEffect(() => {
+    setExportStatus(null);
+  }, [result, resultRevision]);
 
-  const setExportError = useCallback((message: string) => {
-    setExportStatus({ tone: "error", message });
-  }, []);
+  const isCurrentAnalysis = () => {
+    const current = useDsregcmdStore.getState();
+    return current.result === result && current.resultRevision === resultRevision;
+  };
+
+  const setExportSuccess = (message: string) => {
+    if (isCurrentAnalysis()) setExportStatus({ tone: "success", message });
+  };
+
+  const setExportError = (message: string) => {
+    if (isCurrentAnalysis()) setExportStatus({ tone: "error", message });
+  };
 
   const handleCopyJson = async () => {
     if (!result) {
@@ -275,7 +284,9 @@ export function DsregcmdWorkspace() {
       // workspace holds unprojected. The projection is asked for rather than
       // applied here: masking at this call site is the per-lane hygiene rule
       // issue #556 rejects.
-      await writeText(await redactDsregcmdStatusText(rawInput));
+      const redacted = await redactDsregcmdStatusText(rawInput);
+      if (!isCurrentAnalysis()) return;
+      await writeText(redacted);
       setExportSuccess("Copied dsregcmd status text to the clipboard.");
     } catch (error) {
       console.error("[dsregcmd] failed to copy raw status", { error });
@@ -304,12 +315,11 @@ export function DsregcmdWorkspace() {
             : [{ name: "Text", extensions: ["txt"] }],
       });
 
-      if (!destination) {
+      if (!destination || !isCurrentAnalysis()) {
         return;
       }
 
-      const contents =
-        kind === "json" ? JSON.stringify(result, null, 2) : summaryText;
+      const contents = kind === "json" ? JSON.stringify(result, null, 2) : summaryText;
       await writeTextOutputFile(destination, contents);
       setExportSuccess(
         `Saved ${kind === "json" ? "JSON export" : "summary export"} to ${destination}.`,
