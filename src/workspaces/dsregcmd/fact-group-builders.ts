@@ -820,15 +820,21 @@ export function buildEnterpriseMgmtTasksGroup(
     ? "No matching enrollment registry entry"
     : "Registry evidence unavailable";
   const enrollments = result.enrollmentEvidence?.enrollments ?? [];
-  const enrollmentByGuid = new Map<
-    string,
-    (typeof enrollments)[number]
-  >();
-  for (const enrollment of enrollments) {
+  const indicesByGuid = new Map<string, number[]>();
+  enrollments.forEach((enrollment, index) => {
     const key = enrollmentGuidKey(enrollment.guid);
-    if (key !== null && !enrollmentByGuid.has(key)) {
-      enrollmentByGuid.set(key, enrollment);
-    }
+    if (key === null) return;
+    const indices = indicesByGuid.get(key);
+    if (indices) indices.push(index);
+    else indicesByGuid.set(key, [index]);
+  });
+  function formatRegistryMatches(matches: readonly number[]): string {
+    const entries = matches
+      .filter((index) => Number.isInteger(index) && enrollments[index] != null)
+      .map((index) => `entry ${index + 1}`);
+    return entries.length
+      ? `Registry match — ${entries.join(", ")}`
+      : matches.length ? "Registry evidence unavailable" : unmatchedValue;
   }
   return [
     {
@@ -843,28 +849,21 @@ export function buildEnterpriseMgmtTasksGroup(
         },
         ...visibleGuids.map((guid) => {
           const guidKey = enrollmentGuidKey(guid);
-          const matchingEnrollment =
-            guidKey === null ? undefined : enrollmentByGuid.get(guidKey);
+          const matches = guidKey === null ? [] : indicesByGuid.get(guidKey) ?? [];
+          const matchingEnrollment = matches.length === 1 ? enrollments[matches[0]] : undefined;
           return {
             label: guid,
             value: matchingEnrollment
               ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
-              : unmatchedValue,
+              : formatRegistryMatches(matches),
             tone: "neutral" as const,
           };
         }),
-        ...maskedMatches.map((matches, i) => {
-          const entries = matches
-            .filter((index) => Number.isInteger(index) && enrollments[index] != null)
-            .map((index) => `entry ${index + 1}`);
-          return {
-            label: `Task ${visibleGuids.length + i + 1} (GUID hidden)`,
-            value: entries.length
-              ? `Registry match — ${entries.join(", ")}`
-              : matches.length ? "Registry evidence unavailable" : unmatchedValue,
-            tone: "neutral" as const,
-          };
-        }),
+        ...maskedMatches.map((matches, i) => ({
+          label: `Task ${visibleGuids.length + i + 1} (GUID hidden)`,
+          value: formatRegistryMatches(matches),
+          tone: "neutral" as const,
+        })),
       ]),
     },
   ];

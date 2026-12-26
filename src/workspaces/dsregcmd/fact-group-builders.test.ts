@@ -133,6 +133,31 @@ describe("enrollment and task GUID cross-reference", () => {
     expect(row?.tone ?? "neutral").toBe("neutral");
   });
 
+  it("links a visible task to every matching registry row and excludes a broken brace", () => {
+    const evidence = buildAnalysisResult({
+      ...result,
+      derived: buildDerived({ mdmEnrolled: null, confirmedEnrollmentCount: 0 }),
+      enrollmentEvidence: {
+        enrollmentCount: 1,
+        enrollments: [
+          matchedEnrollment,
+          buildEnrollmentEntry({ guid: bracedTaskGuid.slice(0, -1), enrollmentState: 1 }),
+          buildEnrollmentEntry({ guid: bracedTaskGuid, enrollmentState: 6 }),
+        ],
+      },
+    });
+    const [registry] = buildEnrollmentStatusGroup(evidence);
+    expect(registry.rows[2].value).toContain("task-matched");
+    expect(registry.rows[3].value).not.toContain("task-matched");
+    expect(registry.rows[4].value).toContain("task-matched");
+
+    const [tasks] = buildEnterpriseMgmtTasksGroup(evidence);
+    expect(tasks.rows).toMatchObject([
+      { label: "Task GUID Count", value: "1" },
+      { label: bracedTaskGuid, value: "Registry match — entry 1, entry 3" },
+    ]);
+  });
+
   it("keeps the task match unknown when the enrollment registry was unreadable", () => {
     const [group] = buildEnterpriseMgmtTasksGroup({
       ...result,
