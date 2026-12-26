@@ -860,6 +860,13 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       )}
     </>
   );
+  const retryFrom = (button: HTMLElement) => {
+    if (button.ownerDocument.activeElement === button) {
+      if (model === null) initialRetryOwner.current = data;
+      viewRef.current?.focus({ preventScroll: true });
+    }
+    data.retry();
+  };
   if (model === null) {
     const initialStatusId = `${uid}-initial-status`;
     return (
@@ -886,13 +893,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
               ref={initialRetryRef}
               size="small"
               appearance="secondary"
-              onClick={(event) => {
-                if (document.activeElement === event.currentTarget) {
-                  initialRetryOwner.current = data;
-                  viewRef.current?.focus();
-                }
-                data.retry();
-              }}
+              onClick={(event) => retryFrom(event.currentTarget)}
             >
               Retry
             </Button>
@@ -936,7 +937,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       : "Wait for the entries of this chain to be read.";
 
   return (
-    <div ref={viewRef} tabIndex={-1} data-testid="correlation-view" style={rootStyle}>
+    <div ref={viewRef} tabIndex={-1} role="region" aria-label="Correlation" data-testid="correlation-view" style={rootStyle}>
       {announcer}
       <div
         style={{
@@ -1039,7 +1040,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           ))
         ) && (
           <div>
-            <Button size="small" appearance="secondary" onClick={data.retry}>
+            <Button size="small" appearance="secondary" onClick={(event) => retryFrom(event.currentTarget)}>
               Retry
             </Button>
           </div>

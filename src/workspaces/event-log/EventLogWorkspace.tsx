@@ -58,6 +58,7 @@ import {
 import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
+  isWithinTimeRange,
   selectAnalysisLogEntries,
   selectVisibleRecords,
   type VisibleRecordsInput,
@@ -378,7 +379,7 @@ export function EventLogWorkspace() {
     [filteredEntries, timeRange],
   );
   const analysisEntries = useStableRecordMembership(analysisLogEntries);
-  const textLogsTimeClipped = analysisLogEntries.length < filteredEntries.length;
+  const openLogsTimeClipped = analysisLogEntries.length < filteredEntries.length;
   const textLogsScoped = scopedLogEntries.length > 0 && (sourceScoped || timeRange !== null);
   // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
   const nowEpoch = useMemo(
@@ -424,6 +425,13 @@ export function EventLogWorkspace() {
   const visibleRecords = useMemo(
     () => (timeRange === null ? contextRecords : selectVisibleRecords(visibleInput)),
     [timeRange, contextRecords, visibleInput],
+  );
+  const textLogsTimeClipped = useMemo(
+    () => openLogsTimeClipped || (
+      timeRange !== null && visibleRecords.length < contextRecords.length &&
+      contextRecords.some((record) => !isWindowsEvent(record) && !isWithinTimeRange(record, timeRange))
+    ),
+    [openLogsTimeClipped, timeRange, visibleRecords, contextRecords],
   );
   // Events a time range hides only because they carry no usable timestamp (spec 8.4 chip tooltip).
   const untimedHiddenCount = useMemo(
