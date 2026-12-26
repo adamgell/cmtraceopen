@@ -24,6 +24,7 @@ import {
   loadCorrelationWindow,
   type CorrelationWindowDeps,
 } from "./evtx-correlation-window";
+import { logItem } from "./evtx-detail-context-test-helpers";
 import { EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT } from "./evtx-timeline-paging";
 import type { TimelineItem } from "./unified-timeline";
 
@@ -649,6 +650,36 @@ describe("a reply for a session that is not the one asked about", () => {
     expect(engine.pageCalls).toHaveLength(0);
     dropped(loaded);
     expect(loaded.error).toMatch(/session changed/i);
+  });
+
+  it.each([
+    ["within one window", 1, 1],
+    ["across widening", 6_000, 2],
+  ] as const)("drops contradictory event and log counts %s", async (_, delta, changedPage) => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 1, CENTER, CENTER + delta], replyCap: 1 });
+    if (changedPage === 2) {
+      engine.tamperPage.set(1, (reply) => ({ ...reply, eventItems: 2, logItems: 1 }));
+    }
+    engine.tamperPage.set(changedPage, (reply) => ({
+      ...reply, eventItems: 2, logItems: 1, items: [logItem(7, CENTER + delta)],
+    }));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: (window) => window.items.length === 3 },
+    });
+    dropped(loaded);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual(delta === 1 ? [1, 2] : [1, 1]);
+    expect(loaded.calls).toBe(delta === 1 ? 3 : 4);
+  });
+
+  it("drops a first continuation reporting fewer events than the window prefix", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 1, CENTER, CENTER + 1], replyCap: 2 });
+    engine.tamperPage.set(0, (reply) => ({
+      ...reply, eventItems: 1, logItems: 2, items: [logItem(7, CENTER + 1)],
+    }));
+    const loaded = await engine.load();
+    expect(engine.pageCalls).toEqual([{ offset: 2, limit: 1 }]);
+    expect(loaded.calls).toBe(2);
+    dropped(loaded);
   });
 
   it("drops widening probes whose session totals disagree at the same revision", async () => {

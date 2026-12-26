@@ -156,7 +156,7 @@ export async function loadCorrelationWindow(
   const byteBudget = Math.min(input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT, EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT);
   let calls = 0;
   let retainedBytes = 0;
-  const probes: ProbeState = {};
+  const probes: ProbeState = { seenEvents: 0, seenLogs: 0 };
   let lastComplete: LoadedCorrelationWindow | undefined;
   for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
     const window = await readCorrelationWindow({
@@ -188,6 +188,9 @@ export async function loadCorrelationWindow(
 }
 
 interface ProbeState {
+  seenEvents: number;
+  seenLogs: number;
+  counts?: Pick<EventLogAnalysisTimelinePage, "eventItems" | "logItems">;
   totalItems?: number;
   centerOffset?: number;
   complete?: { offset: number; startMs: number; endMs: number; items: TimelineItem[] };
@@ -292,6 +295,7 @@ async function readCorrelationWindow(
     return dropped("The event-log analysis returned more rows than were asked for.", calls);
   }
 
+  const observed: ProbeState = probes ?? { seenEvents: 0, seenLogs: 0 };
   const items: TimelineItem[] = [];
   let retainedBytes = 0;
   // Items must lie in the window and never go back in time. Returns why not, or null.
@@ -304,9 +308,10 @@ async function readCorrelationWindow(
       if ((item.timestampMs < centerMs) !== (items.length + index < first.windowItemsBeforeCenter)) {
         return "The event-log analysis session changed while paging.";
       }
+      // Widening repeats the prior complete interval. A final narrower probe is disjoint from its prefix.
+      const expected = prior?.items[first.offset + items.length + index - prior.offset];
       if (prior) {
         // A complete probe fixes both the rows at its offsets and the limits of its closed interval.
-        const expected = prior.items[first.offset + items.length + index - prior.offset];
         const inside = item.timestampMs >= prior.startMs && item.timestampMs <= prior.endMs;
         if (expected === undefined ? inside : (
           item.timestampMs !== expected.timestampMs ||
@@ -318,7 +323,16 @@ async function readCorrelationWindow(
           return "The event-log analysis session changed while paging.";
         }
       }
+      if (expected === undefined) {
+        if (item.origin.kind === "event") observed.seenEvents += 1;
+        else observed.seenLogs += 1;
+      }
       previous = item.timestampMs;
+    }
+    if (observed.counts && (
+      observed.seenEvents > observed.counts.eventItems || observed.seenLogs > observed.counts.logItems
+    )) {
+      return "The event-log analysis session changed while paging.";
     }
     return null;
   };
@@ -401,7 +415,11 @@ async function readCorrelationWindow(
     }
     const problem = replyProblem(page, status, at);
     if (problem !== null) return dropped(problem, calls);
-    if (page.totalItems !== first.totalItems) {
+    observed.counts ??= { eventItems: page.eventItems, logItems: page.logItems };
+    if (
+      page.totalItems !== first.totalItems || page.eventItems + page.logItems !== first.totalItems ||
+      page.eventItems !== observed.counts.eventItems || page.logItems !== observed.counts.logItems
+    ) {
       return dropped("The event-log analysis session changed while paging.", calls);
     }
     if (page.items.length > clip) {
