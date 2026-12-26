@@ -284,13 +284,22 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
                     "HKEY_CURRENT_CONFIG",
                 ];
                 // Without a bracket, require a complete hive to avoid matching
-                // ordinary names such as TouchKey_Backup. After a bracket, even
-                // a damaged HKEY_ prefix is suspect unless its label closes first.
+                // ordinary names such as TouchKey_Backup. After a bracket, the
+                // enrollment path can identify a damaged hive unless its label
+                // closes before the path separator.
                 static JOINED_HEADER: std::sync::LazyLock<regex::Regex> =
                     std::sync::LazyLock::new(|| {
+                        let (_, suffix) = ENROLLMENTS_ROOT_KEY
+                            .split_once('\\')
+                            .expect("enrollment root has a hive");
                         regex::Regex::new(&format!(
-                            r"(?i)[^\\](?:{})\\|[\[\]]\s*HKEY[_-][^\\\]]*(?:\\|$)",
-                            HIVES.join("|")
+                            concat!(
+                                r"(?i)[^\\](?:{})\\",
+                                r"|[\[\]]\s*HKEY[_-][^\\\]]*(?:\\|$)",
+                                r"|(?:\[|[\[\]][^\\\[\]]+)\\{}(?:\\|$)",
+                            ),
+                            HIVES.join("|"),
+                            regex::escape(suffix),
                         ))
                         .expect("valid joined key boundary")
                     });

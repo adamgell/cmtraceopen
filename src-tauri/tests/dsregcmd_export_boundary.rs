@@ -470,6 +470,31 @@ fn joined_enrollment_header_after_metadata_cannot_establish_absence() {
 }
 
 #[test]
+fn joined_enrollment_header_with_damaged_hive_prefix_cannot_establish_absence() {
+    let suffix = ENROLLMENTS.strip_prefix("HKEY_LOCAL_MACHINE").unwrap();
+    let metadata = format!(r"[{ENROLLMENTS}\Status[Backup]{suffix}]");
+    assert_eq!(enrollment_export(&metadata).unwrap().enrollment_count, 0);
+
+    let missing = format!(r"[{ENROLLMENTS}\Status][{suffix}\{DEVICE_ID}]");
+    assert_eq!(enrollment_export(&missing), None, "{missing}");
+
+    for hive in [
+        "HKEYLOCAL_MACHINE",
+        "KEY_LOCAL_MACHINE",
+        "HKY_LOCAL_MACHINE",
+    ] {
+        let metadata = format!(r"[{ENROLLMENTS}\Status[Backup][{hive}]\Settings]");
+        assert_eq!(enrollment_export(&metadata).unwrap().enrollment_count, 0);
+
+        let root = ENROLLMENTS.replacen("HKEY_LOCAL_MACHINE", hive, 1);
+        for boundary in ["][", "] \t[", "[", "]"] {
+            let body = format!(r"[{ENROLLMENTS}\Status{boundary}{root}\{DEVICE_ID}]");
+            assert_eq!(enrollment_export(&body), None, "{body}");
+        }
+    }
+}
+
+#[test]
 fn joined_enrollment_header_with_truncated_hive_cannot_establish_absence() {
     let entry = format!(r"{ENROLLMENTS}\{DEVICE_ID}");
     for damaged in [
