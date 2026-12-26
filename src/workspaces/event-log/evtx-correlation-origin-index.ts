@@ -5,10 +5,9 @@
  * disagree: the chain's record scope ("Filter table to chain"), selecting a marker's record, and
  * the per-record links count.
  *
- * Nothing in the engine's reply names the record an origin came from. The join therefore compares
- * the ORIGIN'S OWN FIELDS with the record's. It never reads, parses or rebuilds a stable id
- * string: an origin whose record has no usable identity is recognised from `recordIdText` and
- * `recordId`, not from the `|missing` marker the stable id would carry.
+ * The input ordinal addresses the session's original record array. Check the exact object is
+ * still loaded and its fields agree. Only an origin without an ordinal uses the field lookup.
+ * Neither path reads, parses or rebuilds a stable id string.
  *
  * The origin is what the ENGINE made of the record, and the engine changes three things on the way
  * (event_log/timeline.rs, analysis_session.rs): it compacts every identity text over 256 UTF-8 bytes
@@ -21,10 +20,8 @@
  * - A record names the origin only when the event ID, the record identity (the engine's order, as
  *   the engine left it on the origin), the provider, the channel, the source label and the
  *   normalized machine ALL agree.
- * - Several matching records are ONE ambiguous reference. Every candidate is kept and counted, and
- *   none is guessed. Identical duplicates, such as the same archive loaded twice, are therefore
- *   reported as ambiguous.
- * - An origin with no usable identity matches nothing.
+ * - Without an ordinal, several matching records are ONE ambiguous reference. Every candidate
+ *   is kept and counted. A field lookup with no usable identity matches nothing.
  * - A text-log origin is not a grid record and is never counted, as finding evidence is.
  * - Nothing here holds a record id: `EvtxRecord.id` is renumbered on every merge, so a result is
  *   held by record OBJECT and resolved at use time.
@@ -35,7 +32,10 @@ import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
 import {
   ENGINE_TIMELINE_IDENTITY_TEXT_BYTES,
+  buildEvidenceIndex,
   engineRecordIdentity,
+  engineTimelineRecordIdentity,
+  isWindowsEvent,
   recordsForOriginIdentity,
   timelineTextMatches,
   type EvidenceIndex,
@@ -51,6 +51,10 @@ import {
 } from "./unified-timeline";
 
 type EventOrigin = Extract<TimelineOrigin, { kind: "event" }>;
+
+function joinEventId(event: EventOrigin | EvtxRecord): number | null {
+  return event.eventIdMissing ? null : event.eventId;
+}
 
 /** Pick the same representative for a placed origin as the chain title. */
 export function itemsByOriginId(
@@ -96,7 +100,7 @@ export function originLookup(
   const joinKey = (origin: TimelineOrigin) => {
     const id = timelineOriginId(origin);
     return origin.kind === "event"
-      ? JSON.stringify([id, origin.eventIdMissing ? null : origin.eventId, originIdentityText(origin),
+      ? JSON.stringify([id, origin.inputOrdinal, joinEventId(origin), originIdentityText(origin),
           origin.provider, origin.channel, origin.source, origin.machine])
       : JSON.stringify([id]);
   };
@@ -180,7 +184,7 @@ export function originIdentityText(origin: EventOrigin): string | null {
  * compared (`provenanceAgrees`), which is the engine's order.
  */
 function fieldsAgree(origin: EventOrigin, record: EvtxRecord): boolean {
-  if (origin.eventId !== record.eventId) return false;
+  if (joinEventId(origin) !== joinEventId(record)) return false;
   if (!timelineTextMatches(origin.provider, record.provider, "provider")) return false;
   if (!timelineTextMatches(origin.channel, record.channel, "channel")) return false;
   if (!timelineTextMatches(origin.source, record.sourceLabel)) return false;
@@ -192,32 +196,97 @@ export type OriginResolution =
   | { kind: "notEvent" }
   /** The record carried no identity a record can be matched on. */
   | { kind: "noUsableIdentity" }
+  /** The session input is unavailable or contradicts the origin. */
+  | { kind: "unresolvedInput" }
   /** The loaded records the origin names: none (not loaded), one, or several (ambiguous). */
   | { kind: "matches"; records: readonly EvtxRecord[] };
 
-/**
- * The loaded records one timeline origin names. `index` is `buildEvidenceIndex(records)`; build it
- * once per record set and resolve many origins against it.
- */
+/** Build only the lookup a reply needs. Original input slots include archived text rows. */
+export function buildOriginIndex(loaded: readonly EvtxRecord[], inputs?: readonly EvtxRecord[]) {
+  let fields: EvidenceIndex | undefined;
+  let membership: Set<EvtxRecord> | undefined;
+  return {
+    inputs,
+    has(record: EvtxRecord) {
+      return (membership ??= new Set(loaded)).has(record);
+    },
+    get fields() {
+      return (fields ??= buildEvidenceIndex(inputs ?? loaded));
+    },
+  };
+}
+
+type OriginIndex = ReturnType<typeof buildOriginIndex>;
+type ProviderBuckets = Map<string, Map<string, EvtxRecord[]>>;
+
+const providerKey = (name: string) =>
+  boundUtf8WithDigest(name, ENGINE_TIMELINE_IDENTITY_TEXT_BYTES, true);
+
+/** Multiple providers can share an event and record identity. Read that evidence bucket once. */
+function fieldCandidates(
+  index: EvidenceIndex,
+  origin: EventOrigin,
+  identity: string,
+  buckets?: ProviderBuckets,
+): readonly EvtxRecord[] {
+  const eventId = joinEventId(origin);
+  if (!buckets) return recordsForOriginIdentity(index, eventId, identity);
+  const key = JSON.stringify([eventId, identity]);
+  let providers = buckets.get(key);
+  if (providers === undefined) {
+    providers = new Map<string, EvtxRecord[]>();
+    buckets.set(key, providers);
+    for (const row of recordsForOriginIdentity(index, eventId, identity)) {
+      const provider = providerKey(row.provider);
+      const rows = providers.get(provider);
+      if (rows) rows.push(row);
+      else providers.set(provider, [row]);
+    }
+  }
+  return providers.get(providerKey(origin.provider)) ?? [];
+}
+
 export function resolveOriginRecords(
   origin: TimelineOrigin,
-  index: EvidenceIndex,
+  index: OriginIndex,
 ): OriginResolution {
   if (origin.kind !== "event") return { kind: "notEvent" };
+  return resolveEventOrigin(origin, index);
+}
+
+function resolveEventOrigin(
+  origin: EventOrigin,
+  index: OriginIndex,
+  buckets?: ProviderBuckets,
+): OriginResolution {
   const identity = originIdentityText(origin);
+  if (origin.inputOrdinal !== undefined) {
+    const record = index.inputs?.[origin.inputOrdinal];
+    if (
+      record === undefined ||
+      !isWindowsEvent(record) ||
+      engineTimelineRecordIdentity(record) !== identity ||
+      !fieldsAgree(origin, record)
+    ) {
+      return { kind: "unresolvedInput" };
+    }
+    return { kind: "matches", records: index.has(record) ? [record] : [] };
+  }
   if (identity === null) return { kind: "noUsableIdentity" };
-  return {
-    kind: "matches",
-    records: recordsForOriginIdentity(index, origin.eventIdMissing ? null : origin.eventId, identity).filter((record) =>
-      fieldsAgree(origin, record),
-    ),
-  };
+  const records = fieldCandidates(index.fields, origin, identity, buckets).filter((record) =>
+    fieldsAgree(origin, record),
+  );
+  // Losing a session candidate cannot make its twin the unique source of this origin.
+  if (index.inputs !== undefined && records.some((record) => !index.has(record))) {
+    return { kind: "unresolvedInput" };
+  }
+  return { kind: "matches", records };
 }
 
 /** The one record an origin names, or null when it names none or several (never a guess). */
 export function soleRecordForOrigin(
   origin: TimelineOrigin,
-  index: EvidenceIndex,
+  index: OriginIndex,
 ): EvtxRecord | null {
   const resolution = resolveOriginRecords(origin, index);
   return resolution.kind === "matches" && resolution.records.length === 1
@@ -243,46 +312,39 @@ function addUnknownLane(lanes: Map<string, UnknownLane> | undefined, origin: Eve
 
 function resolveLookupOrigin(
   origin: LookupOrigin,
-  index: EvidenceIndex,
+  index: OriginIndex,
   unknownLanes?: Map<string, UnknownLane>,
+  unknownRecords?: Set<EvtxRecord>,
 ): OriginResolution {
-  if (!Array.isArray(origin)) {
-    const result = resolveOriginRecords(origin, index);
-    if (origin.kind === "event" && result.kind === "noUsableIdentity") {
-      addUnknownLane(unknownLanes, origin);
-    }
-    return result;
-  }
-
-  // Each event/record identity can have many providers. Read its evidence
-  // bucket once and still check every join field on potential matches.
-  const buckets = new Map<string, Map<string, EvtxRecord[]>>();
-  const providerKey = (name: string) => boundUtf8WithDigest(name, ENGINE_TIMELINE_IDENTITY_TEXT_BYTES, true);
-  const records = new Set<EvtxRecord>();
-  for (const candidate of origin) {
-    const identity = originIdentityText(candidate);
-    if (identity === null) {
+  if (!Array.isArray(origin) && origin.kind !== "event") return { kind: "notEvent" };
+  const candidates = Array.isArray(origin) ? origin : [origin];
+  const buckets: ProviderBuckets | undefined = candidates.length > 1 ? new Map() : undefined;
+  let records: Set<EvtxRecord> | undefined;
+  let unresolvedInput = false;
+  let removedInput = false;
+  for (const candidate of candidates) {
+    const resolution = resolveEventOrigin(candidate, index, buckets);
+    if (resolution.kind !== "matches") {
+      if (resolution.kind === "unresolvedInput") {
+        unresolvedInput = true;
+        // The slot may point outside the source and channel claimed by the origin.
+        const slot = candidate.inputOrdinal === undefined ? undefined : index.inputs?.[candidate.inputOrdinal];
+        if (slot && index.has(slot)) unknownRecords?.add(slot);
+      }
       addUnknownLane(unknownLanes, candidate);
       continue;
     }
-    const eventId = candidate.eventIdMissing ? null : candidate.eventId;
-    const key = JSON.stringify([eventId, identity]);
-    let providers = buckets.get(key);
-    if (providers === undefined) {
-      providers = new Map<string, EvtxRecord[]>();
-      buckets.set(key, providers);
-      for (const row of recordsForOriginIdentity(index, eventId, identity)) {
-        const provider = providerKey(row.provider);
-        const rows = providers.get(provider);
-        if (rows) rows.push(row);
-        else providers.set(provider, [row]);
-      }
-    }
-    for (const row of providers.get(providerKey(candidate.provider)) ?? []) {
-      if (fieldsAgree(candidate, row)) records.add(row);
-    }
+    if (candidates.length === 1) return resolution;
+    if (candidate.inputOrdinal !== undefined && resolution.records.length === 0) removedInput = true;
+    records ??= new Set<EvtxRecord>();
+    for (const record of resolution.records) records.add(record);
   }
-  return buckets.size > 0 ? { kind: "matches", records: [...records] } : { kind: "noUsableIdentity" };
+  // A contradictory or removed input cannot make the remaining candidate a unique match.
+  if (unresolvedInput || (removedInput && records?.size === 1)) {
+    if (records) for (const record of records) unknownRecords?.add(record);
+    return { kind: "unresolvedInput" };
+  }
+  return records ? { kind: "matches", records: [...records] } : { kind: "noUsableIdentity" };
 }
 
 export interface ChainScope {
@@ -320,7 +382,7 @@ export interface ChainScopeOptions {
 export function scopeForChain(
   chain: Pick<CorrelationChain, "memberIds" | "unresolvedMemberIds">,
   origins: OriginLookup,
-  index: EvidenceIndex,
+  index: OriginIndex,
   options: ChainScopeOptions,
 ): ChainScope {
   const records = new Set<EvtxRecord>();
@@ -335,6 +397,10 @@ export function scopeForChain(
     }
     const resolution = resolveLookupOrigin(origin, index);
     if (resolution.kind === "notEvent") continue;
+    if (resolution.kind === "unresolvedInput") {
+      unresolved += 1;
+      continue;
+    }
     if (resolution.kind === "noUsableIdentity") {
       noUsableIdentity += 1;
       continue;
@@ -445,7 +511,7 @@ export type RecordLinkStatus =
 export function linkCountsByRecord(
   partnerCounts: ReadonlyMap<string, number>,
   origins: OriginLookup,
-  index: EvidenceIndex,
+  index: OriginIndex,
   options: LinkIndexOptions,
 ): RecordLinkCounts {
   const counts = new Map<EvtxRecord, number>();
@@ -461,7 +527,7 @@ export function linkCountsByRecord(
       unmatchedOrigins += 1;
       continue;
     }
-    const resolution = resolveLookupOrigin(origin, index, unknownLanes);
+    const resolution = resolveLookupOrigin(origin, index, unknownLanes, unknownRecords);
     if (resolution.kind !== "matches") continue;
     if (resolution.records.length === 0) {
       unloadedOrigins += 1;
@@ -482,7 +548,7 @@ export function linkCountsByRecord(
       unattributedGapOrigins += 1;
       continue;
     }
-    const resolution = resolveLookupOrigin(origin, index, unknownLanes);
+    const resolution = resolveLookupOrigin(origin, index, unknownLanes, unknownRecords);
     if (resolution.kind !== "matches") continue;
     for (const record of resolution.records) unknownRecords.add(record);
   }
