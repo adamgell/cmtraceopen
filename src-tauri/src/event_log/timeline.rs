@@ -513,9 +513,9 @@ fn parsed_timestamp_epoch(record: &EvtxRecord) -> Option<i64> {
     crate::parser::windows_event_millis(record.timestamp.trim())
 }
 
-/// Converts one event, or reports why it has no position.
-pub fn from_event(record: &EvtxRecord) -> Result<TimelineItem, Box<UnplacedItem>> {
-    from_event_with_origin(record, origin_of(record, 0))
+#[cfg(test)]
+pub(crate) fn from_event(record: &EvtxRecord) -> Result<TimelineItem, Box<UnplacedItem>> {
+    from_event_with_timestamp(record, origin_of(record, 0), parsed_timestamp_epoch(record))
 }
 
 fn from_event_with_timestamp(
@@ -539,13 +539,6 @@ fn from_event_with_timestamp(
         omission: None,
         origin,
     })
-}
-
-fn from_event_with_origin(
-    record: &EvtxRecord,
-    origin: TimelineOrigin,
-) -> Result<TimelineItem, Box<UnplacedItem>> {
-    from_event_with_timestamp(record, origin, parsed_timestamp_epoch(record))
 }
 
 #[derive(Default)]
@@ -1286,6 +1279,9 @@ pub fn build(entries: &[LogEntry], records: &[EvtxRecord]) -> UnifiedTimeline {
 }
 
 /// Appends new log and event records while preserving existing placed and unplaced items.
+///
+/// Start with [`build`] and preserve `input_record_count` across appends. The parser's
+/// [`merge`] cannot distinguish archived text records from separate log entries.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[EvtxRecord]) {
     let prior_counts = timeline.projection;
     let retained: usize = timeline

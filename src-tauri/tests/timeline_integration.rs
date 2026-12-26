@@ -64,9 +64,14 @@ fn archived_mixed_syslog_keeps_yearless_time_separate_from_epoch_zero() {
     assert_eq!(records.len(), 4);
     let yearless = records.iter().find(|r| r.event_record_id == 3).unwrap();
     assert_eq!(yearless.timestamp, "Jul 29 09:15:32");
-    assert!(timeline::from_event(yearless).is_err());
+    let mut merged = timeline::build(&[], std::slice::from_ref(yearless));
+    assert_eq!(merged.unplaced.len(), 1);
     let epoch = records.iter().find(|r| r.event_record_id == 1).unwrap();
-    assert_eq!(timeline::from_event(epoch).unwrap().timestamp_ms, 0);
+    timeline::append(&mut merged, &[], std::slice::from_ref(epoch));
+    assert_eq!(merged.items.len(), 1);
+    assert_eq!(merged.items[0].timestamp_ms, 0);
+    assert_eq!(merged.unplaced.len(), 1);
+    assert_eq!(merged.input_record_count, 2);
 }
 
 #[test]
@@ -417,6 +422,35 @@ fn tied_native_previews_keep_the_same_navigation_endpoints() {
             *input_ordinal = Some(positions[input_ordinal.unwrap()]);
         }
         assert_eq!(expected, permuted.items);
+    }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn append_preserves_event_input_positions_after_build() {
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+
+    for timestamp in [Some(2_000), None] {
+        let mut first = activity_event();
+        first.timestamp_epoch = timestamp;
+        let mut second = activity_event();
+        second.message.push_str(" (appended)");
+        let mut timeline = build(&[], &[first]);
+        append(&mut timeline, &[], &[second]);
+
+        let ordinal = |origin: &TimelineOrigin| match origin {
+            TimelineOrigin::Event { input_ordinal, .. } => *input_ordinal,
+            _ => panic!("expected an event"),
+        };
+        let original = if timestamp.is_some() {
+            &timeline.items[1].origin
+        } else {
+            &timeline.unplaced[0].origin
+        };
+        assert_eq!(ordinal(original), Some(0));
+        assert_eq!(ordinal(&timeline.items[0].origin), Some(1));
+        assert_eq!(timeline.input_record_count, 2);
     }
 }
 
