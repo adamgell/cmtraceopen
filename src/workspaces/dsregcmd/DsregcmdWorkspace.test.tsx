@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -344,17 +345,140 @@ describe("DsregcmdWorkspace export boundary", () => {
     useDsregcmdStore
       .getState()
       .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
-    vi.mocked(invoke).mockResolvedValue(PROJECTED_STATUS);
+    vi.mocked(invoke).mockResolvedValueOnce(PROJECTED_STATUS);
     render(<DsregcmdWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
 
-    await waitFor(() => expect(writeText).toHaveBeenCalled());
-    const calls = vi.mocked(writeText).mock.calls;
-    const copied = calls[calls.length - 1]?.[0] ?? "";
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = vi.mocked(writeText).mock.calls[0][0];
     expect(copied).not.toContain(CLEARTEXT_STATUS_UPN);
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
+    expect(copied).toBe(PROJECTED_STATUS);
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
       input: CLEARTEXT_STATUS,
     });
+  });
+
+  const identifier = "case865@example.invalid";
+  const filename = `${identifier}.txt`;
+  const path = `C:\\temp\\${filename}`;
+
+  beforeEach(() => {
+    vi.mocked(writeText).mockClear();
+    vi.mocked(invoke).mockClear();
+  });
+
+  function seedFileAnalysis() {
+    useDsregcmdStore.getState().setResults(
+      ` User Identity : ${identifier}`,
+      analysisResult(false),
+      {
+        ...sourceContext("file"),
+        source: { kind: "file", path },
+        requestedPath: path,
+        resolvedPath: path,
+        evidenceFilePath: path,
+        displayLabel: filename,
+      },
+    );
+  }
+
+  it("DSREG-008 keeps the source filename on the source card and out of summaries", async () => {
+    seedFileAnalysis();
+    render(
+      <>
+        <DsregcmdSidebar />
+        <DsregcmdWorkspace />
+      </>,
+    );
+
+    const source = within(screen.getByRole("navigation", { name: "Source and sections" }));
+    expect(source.getByText(filename)).toBeVisible();
+    const exportSection = document.getElementById("dsregcmd-section-export");
+    if (!exportSection) throw new Error("Expected the dsregcmd Export section");
+    fireEvent.click(within(exportSection).getByRole("button", { name: "Copy summary" }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = vi.mocked(writeText).mock.calls[0][0];
+    expect(copied).toMatch(/^Source: file\n/);
+    expect(copied).toContain("Join type:");
+    expect(copied).not.toContain(identifier);
+    expect(screen.queryByText(`Source: ${filename}`, { exact: false })).not.toBeInTheDocument();
+    for (const summary of screen.queryAllByText(/^Source: .*Join type:/)) {
+      expect(summary.textContent).toBe(copied);
+    }
+  });
+
+  it.each([
+    { kind: "summary", defaultPath: "dsregcmd-summary.txt" },
+    { kind: "JSON", defaultPath: "dsregcmd-analysis.json" },
+  ])("DSREG-009 cancels Save $kind when the analysis changes", async ({ kind, defaultPath }) => {
+    seedFileAnalysis();
+    let finishSave!: (destination: string) => void;
+    vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => {
+      finishSave = resolve;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: `Save ${kind}...` }));
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath }));
+    act(() => seedReady());
+    await act(async () => {
+      finishSave(`C:\\temp\\${defaultPath}`);
+    });
+
+    const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
+    expect(writes).toHaveLength(0);
+  });
+
+  it.each([
+    { switched: true, expected: "hides" },
+    { switched: false, expected: "shows" },
+  ])("DSREG-010 $expected a save dialog error when switched=$switched", async ({ switched }) => {
+    seedFileAnalysis();
+    const message = "Could not open the save dialog for case865@example.invalid.";
+    let rejectSave!: (error: Error) => void;
+    vi.mocked(save).mockClear().mockReturnValueOnce(new Promise<string>((_, reject) => {
+      rejectSave = reject;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save summary..." }));
+    expect(save).toHaveBeenCalledTimes(1);
+    if (switched) act(() => seedReady());
+    await act(async () => {
+      rejectSave(new Error(message));
+    });
+
+    const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
+    expect(writes).toHaveLength(0);
+    if (switched) {
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText(message)).toBeInTheDocument();
+    }
+  });
+
+  it("DSREG-011 discards a pending status copy when the source changes", async () => {
+    useDsregcmdStore
+      .getState()
+      .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
+    let finishProjection!: (text: string) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<string>((resolve) => {
+      finishProjection = resolve;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
+      input: CLEARTEXT_STATUS,
+    });
+    act(() => seedFileAnalysis());
+    await act(async () => {
+      finishProjection(PROJECTED_STATUS);
+    });
+
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByText(/dsregcmd status text to the clipboard/i)).not.toBeInTheDocument();
   });
 });
