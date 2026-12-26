@@ -43,6 +43,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 function seedReady(
   mdmEnrolled: boolean | null = true,
   mdmUrlsPresent: boolean | null = true,
+  registryMissing = false,
 ) {
   const result = analysisResult();
   const urls = mdmUrlsPresent === true;
@@ -57,7 +58,7 @@ function seedReady(
   result.derived.mdmEnrolled = mdmEnrolled;
   result.derived.confirmedEnrollmentCount = mdmEnrolled === null ? null : Number(mdmEnrolled);
   if (mdmEnrolled === null) {
-    result.enrollmentEvidence = null;
+    result.enrollmentEvidence = registryMissing ? null : { enrollmentCount: 0, enrollments: [] };
     result.scheduledTaskEvidence = null;
   } else if (mdmEnrolled === false) {
     result.enrollmentEvidence = { enrollmentCount: 0, enrollments: [] };
@@ -118,6 +119,30 @@ describe("DsregcmdWorkspace fixtures", () => {
 
       const factsCard = screen.getByText("MDM Signals").parentElement;
       expect(factsCard).toHaveTextContent(label);
+      if (mdmEnrolled === null) {
+        expect(factsCard).not.toHaveTextContent("Not enrolled");
+        expect(screen.queryByText("No MDM enrollment found on a joined device")).not.toBeInTheDocument();
+        expect(screen.getByText("Distinct enrollment registry GUIDs").nextElementSibling).toHaveTextContent(/^0$/);
+        fireEvent.click(screen.getByRole("button", { name: "Show not reported fields" }));
+        expect(screen.getByText("Confirmed enrollments in this capture").nextElementSibling).toHaveTextContent(/^Not Reported$/);
+      }
+    },
+  );
+
+  it.each([
+    { mdmUrlsPresent: true, label: "Present" },
+    { mdmUrlsPresent: null, label: "Unknown" },
+  ])(
+    "shows $label on the MDM Signals card when registry and task evidence are missing",
+    ({ mdmUrlsPresent, label }) => {
+      seedReady(null, mdmUrlsPresent, true);
+      render(<DsregcmdWorkspace />);
+
+      const factsCard = screen.getByText("MDM Signals").parentElement;
+      expect(factsCard).toHaveTextContent(label);
+      expect(factsCard).not.toHaveTextContent("Not enrolled");
+      expect(screen.queryByText("Enrollment Status")).not.toBeInTheDocument();
+      expect(screen.queryByText("No MDM enrollment found on a joined device")).not.toBeInTheDocument();
     },
   );
 
