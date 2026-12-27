@@ -164,11 +164,11 @@ interface DockRow {
  * - `unmatchable`: an event record with no usable record identity, which the join can never name.
  *   Decided from the record alone, before any entry is looked at. No entry is drawn as context,
  *   since any of them could be the event itself (an origin input ordinal, #957, is the way out);
- * - `found`: exactly one entry names the record;
+ * - `found`: one origin names the record. A Windows event must be placed at center, with every
+ *   entry at that millisecond read.
  * - `ambiguous`: several do. They are left out of the context and counted;
  * - `notInTimeline`: none does, in a window that was read WHOLE, for a record the join could match;
- * - `notRead`: none does in what was read, and the read stopped early: the event may be in the part
- *   that was not read, so nothing is said about whether it is in the timeline.
+ * - `notRead`: a partial read could not establish the selected entry or finish its timestamp tie.
  */
 export type DockSelected =
   | { status: "found"; originId: string }
@@ -447,11 +447,18 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
       if (naming.size === 1 && naming.has(id)) candidates = origins.length;
     }
   }
+  let candidateId = candidates === 1 ? [...naming][0] : undefined;
+  if (candidateId !== undefined && record.originKind !== "log") {
+    // Ending at center can leave tied entries unread unless a complete probe covered them.
+    const last = window.items[window.items.length - 1];
+    const centerRead = window.complete || window.centerComplete || (last !== undefined && last.timestampMs > center);
+    if (!centerRead) candidateId = undefined;
+  }
   const items = [...byId.values()];
   const selected: DockSelected = unmatchable
     ? { status: "unmatchable" }
-    : candidates === 1
-      ? { status: "found", originId: [...naming][0] as string }
+    : candidateId !== undefined
+      ? { status: "found", originId: candidateId }
       : candidates > 1
         ? { status: "ambiguous", candidates }
         : window.complete
@@ -810,6 +817,22 @@ type MarkerClick =
   | { kind: "select"; recordId: number }
   | { kind: "nothing"; selectability: Exclude<MarkerSelectability, "event" | "logLine" | "selected"> };
 
+/** Keep the unique archive object so a later grid renumbering cannot change its identity. */
+function resolveLogMarkerRecord(
+  origin: Extract<TimelineOrigin, { kind: "log" }>,
+  records: readonly EvtxRecord[],
+  untimedOnly = false,
+): { kind: "match"; record: EvtxRecord } | Extract<MarkerClick, { kind: "nothing" }> {
+  const rows = records.filter((record) => record.originKind === "log");
+  const named = rows.filter((row) => (!untimedOnly || row.timestampEpoch === null) && logOriginNamesRecord(origin, row));
+  if (named.length === 1) return { kind: "match", record: named[0]! };
+  if (named.length > 1) return { kind: "nothing", selectability: "ambiguous" };
+  return {
+    kind: "nothing",
+    selectability: rows.some((row) => timelineTextMatches(origin.file, row.sourceLabel)) ? "notLoaded" : "log",
+  };
+}
+
 /**
  * What a click on a marker does, decided from the loaded records (`records`, scanned when the click
  * needs it): it selects the record only when EXACTLY ONE loaded record matches the entry's origin.
@@ -831,18 +854,10 @@ export function resolveMarkerClick(
   untimedOnly = false,
 ): MarkerClick {
   if (origin.kind === "log") {
-    const rows = records.filter((record) => record.originKind === "log");
-    const named = rows.filter((row) => (!untimedOnly || row.timestampEpoch === null) && logOriginNamesRecord(origin, row));
-    if (named.length === 1) {
-      const match = named[0]!;
-      if (citedRecord !== undefined && match !== citedRecord) return { kind: "nothing", selectability: "notLoaded" };
-      return { kind: "select", recordId: match.id };
-    }
-    if (named.length > 1) return { kind: "nothing", selectability: "ambiguous" };
-    return {
-      kind: "nothing",
-      selectability: rows.some((row) => timelineTextMatches(origin.file, row.sourceLabel)) ? "notLoaded" : "log",
-    };
+    const match = resolveLogMarkerRecord(origin, records, untimedOnly);
+    if (match.kind === "nothing") return match;
+    if (citedRecord !== undefined && match.record !== citedRecord) return { kind: "nothing", selectability: "notLoaded" };
+    return { kind: "select", recordId: match.record.id };
   }
   const resolution = resolveOriginRecords(origin, buildEvidenceIndex(records));
   if (resolution.kind === "noUsableIdentity") return { kind: "nothing", selectability: "noIdentity" };
@@ -853,6 +868,18 @@ export function resolveMarkerClick(
     kind: "nothing",
     selectability: resolution.kind === "matches" && resolution.records.length > 1 ? "ambiguous" : "notLoaded",
   };
+}
+
+/** Archive markers must still resolve to the object submitted for this session. */
+export function resolveSessionMarkerClick(
+  origin: TimelineOrigin,
+  inputRecords: readonly EvtxRecord[] | undefined,
+  records: readonly EvtxRecord[],
+): MarkerClick {
+  if (origin.kind === "event") return resolveMarkerClick(origin, records);
+  if (inputRecords === undefined) return { kind: "nothing", selectability: "notLoaded" };
+  const cited = resolveLogMarkerRecord(origin, inputRecords);
+  return cited.kind === "match" ? resolveMarkerClick(origin, records, cited.record) : cited;
 }
 
 /**

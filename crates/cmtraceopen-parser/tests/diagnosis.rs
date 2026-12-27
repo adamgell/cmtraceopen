@@ -31,6 +31,7 @@ fn remote_credential_codes_survive_numeric_machine_redaction() {
                 machine: Some(machine.clone()),
                 channel: None,
                 activity_id: None,
+                input_record_index: None,
             }));
             summary.coverage_gaps.push(finding.coverage_gaps[0].clone());
             summary.findings.push(finding);
@@ -63,6 +64,7 @@ fn machine_redaction_scrubs_raw_lookalikes_but_preserves_generated_tokens() {
             machine: Some(machine.into()),
             channel: None,
             activity_id: None,
+            input_record_index: None,
         }));
     }
     summary.overview.headline =

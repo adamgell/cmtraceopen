@@ -24,7 +24,13 @@ import {
   type EvtxFixedColumnId,
 } from "./evtx-columns";
 import { assertParseResultShape, formatCoverageGap, mergeCoverageGaps, unmatchedReadErrors } from "./evtx-coverage";
-import { compileFieldQuery, isEventRecord, selectVisibleRecords, type VisibleRecordsInput } from "./evtx-filter";
+import {
+  compileFieldQuery,
+  isEventRecord,
+  quickFilterHasTextTerms,
+  selectVisibleRecords,
+  type VisibleRecordsInput,
+} from "./evtx-filter";
 import {
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
@@ -870,7 +876,7 @@ export function comparisonProjection(visibility: ComparisonVisibility): Comparis
   };
   if (collectFields(visibility.filterSearch, false)) fields.add("message");
   const quick = visibility.quickFilter;
-  const textQuick = quick && quick.query.trim() && quick.mode !== "eventIds" &&
+  const textQuick = quick && quickFilterHasTextTerms(quick) &&
     (quick.mode !== "fieldQuery" || collectFields(quick.query, quick.caseSensitive))
     ? quick : undefined;
   const allMapped =
@@ -1335,7 +1341,12 @@ interface ChannelStream {
   foreignRows: number;
   sequences: Set<number>;
   terminal?: { sequenceCount: number; totalRecords: number };
-  reply?: { expected: number | null; gaps: string[]; replyRecords: number };
+  reply?: {
+    expected: number | null;
+    gaps: string[];
+    replyRecords: number;
+    emptyWithUnmarkedScanGaps: boolean;
+  };
   failure?: string;
   /** Events the query reports having scanned so far (progress events). */
   fetched: number;
@@ -1443,8 +1454,10 @@ function describeChannel(channel: string, stream: ChannelStream): void {
     }
   }
   stream.gaps = gaps;
-  // A channel that delivered nothing and has something to report is not a channel with no events.
-  stream.unread = !anyUsable && gaps.length > 0;
+  // A refusal can follow a conversion failure without making the whole channel unread.
+  // Any additional stream gap still counts against a channel with no usable events.
+  const uncertainEmpty = reply?.emptyWithUnmarkedScanGaps && gaps.length === reply.gaps.length;
+  stream.unread = !anyUsable && gaps.length > 0 && !uncertainEmpty;
 }
 
 function finishIfSettled(session: ActiveSession): void {
@@ -1637,13 +1650,21 @@ export function beginLiveComparison(input: LiveComparisonInput): LiveComparisonS
       if (!stream || stream.settled) return;
       try {
         const checked = assertParseResultShape(result);
-        const gaps = checked.coverageGaps
-          .filter((gap) => gap.kind !== "provider" || session.providerGapsMatter)
-          .map(formatCoverageGap);
+        const coverage = checked.coverageGaps.filter(
+          (gap) => gap.kind !== "provider" || session.providerGapsMatter
+        );
+        const errors = unmatchedReadErrors(checked);
         stream.reply = {
           expected: checked.totalRecords,
-          gaps: mergeCoverageGaps(gaps, unmatchedReadErrors(checked)),
+          gaps: mergeCoverageGaps(coverage.map(formatCoverageGap), errors),
           replyRecords: checked.records.length,
+          emptyWithUnmarkedScanGaps:
+            checked.totalRecords === 0 &&
+            errors.length === 0 &&
+            coverage.length > 0 &&
+            coverage.every(
+              (gap) => gap.unreadChannel === undefined && (gap.kind === "record" || gap.kind === "accessDenied")
+            ),
         };
       } catch (error) {
         stream.failure = error instanceof Error ? error.message : String(error);

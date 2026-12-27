@@ -418,6 +418,14 @@ describe("a scope's counts are of references", () => {
     expect(held()?.counts).toEqual({ notLoaded: 1, noUsableIdentity: 2, ambiguous: 0, bounded: true });
   });
 
+  it("keeps withheld citations separate when a loaded record leaves the scope", async () => {
+    useEvtxStore.getState().setRecordScope(
+      refScope([[loaded[3]], [loaded[0]]], { unattributed: 1 }),
+    );
+    await clearApplication();
+    expect(held()?.counts).toMatchObject({ notLoaded: 1, unattributed: 1, ambiguous: 0 });
+  });
+
   it("keeps the unresolved count through a prune, as its own class and not as not loaded", async () => {
     useEvtxStore.getState().setRecordScope(
       refScope([[loaded[3]], [loaded[0]]], { unresolved: 4 }),

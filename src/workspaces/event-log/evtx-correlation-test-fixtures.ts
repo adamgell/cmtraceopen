@@ -126,6 +126,7 @@ export function recordFor(n: number): EvtxRecord & { timestampEpoch: number } {
 }
 
 export interface DataOptions {
+  inputRecords?: readonly EvtxRecord[];
   items: TimelineItem[];
   edges: TimelineCorrelationEdge[];
   totalEdges?: number;
@@ -251,6 +252,7 @@ export function makeData(options: DataOptions): EvtxCorrelationData {
   const itemsById = itemsByOriginId(items);
   return {
     ...UNAVAILABLE_CORRELATION,
+    inputRecords: options.inputRecords ?? [],
     stage: options.stage ?? "ready",
     builtFor: options.builtFor ?? "session:1",
     model,

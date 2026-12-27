@@ -101,6 +101,8 @@ export interface LoadedCorrelationWindow {
   omittedItems: number | null;
   /** A centered probe contributed rows beyond an unread part of the interval. */
   hasUnreadGap?: true;
+  /** A retained complete probe includes every entry at center despite omissions elsewhere. */
+  centerComplete?: true;
   /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
   stoppedBy: WindowStopReason | null;
@@ -180,7 +182,12 @@ export async function loadCorrelationWindow(
         return { ...lastComplete, calls, retainedBytes, stoppedBy: window.stoppedBy, error: window.error };
       }
     }
-    if (!window.complete || halfWidthMs === input.halfWidthMs || widening.hasEnough(window)) return result;
+    if (!window.complete) {
+      return window.windowItems !== null && probes.complete !== undefined
+        ? { ...result, centerComplete: true }
+        : result;
+    }
+    if (halfWidthMs === input.halfWidthMs || widening.hasEnough(window)) return result;
     if (window.items.length > 0) lastComplete = window;
     if (byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) return { ...result, stoppedBy: "budget" };
     if (calls >= maxCalls) return { ...result, stoppedBy: "callLimit" };

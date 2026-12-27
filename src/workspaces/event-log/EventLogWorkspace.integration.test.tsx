@@ -361,6 +361,22 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     });
   });
 
+  it("retires a diagnosis on the first render with an identical replacement row", async () => {
+    const first = analysisResult("first");
+    mocks.buildAnalysis.mockResolvedValueOnce(first);
+    seed([RECORD]);
+    render(<EventLogWorkspace />);
+    const rail = () => mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0];
+    await waitFor(() => expect(rail()?.summary).toBe(first.diagnosis));
+    expect(rail().records).toBe(mocks.buildAnalysis.mock.calls[0][0].records);
+    mocks.rail.mockClear();
+    const twin = { ...RECORD };
+    act(() => useEvtxStore.setState({ records: [twin] }));
+    expect(mocks.rail.mock.calls[0]?.[0]).toMatchObject({ summary: null, pending: true });
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+    expect(mocks.buildAnalysis.mock.calls[1][0].records[0]).toBe(twin);
+  });
+
   it("pairs diagnosis with the archive IDs sent before live grid IDs change", async () => {
     const archive: EvtxRecord = {
       ...RECORD, id: 42, originKind: "log", sourceLabel: "sample.zip::Client.log",

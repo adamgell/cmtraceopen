@@ -53,13 +53,14 @@ import {
   dockCenterMs,
   dockMarkerName,
   dockSelectionLabel,
-  resolveMarkerClick,
+  resolveSessionMarkerClick,
   type DockCounts,
   type DockModel,
   type DockReady,
   type MarkerSelectability,
 } from "./evtx-correlation-dock-model";
 import { analysisSessionState, useEvtxAnalysisSession, type EvtxAnalysisSession } from "./evtx-analysis-session";
+import { sessionKeyOf } from "./evtx-correlation-load";
 import { visibleCorrelationWindow } from "./evtx-correlation-window";
 import { itemsByOriginId } from "./evtx-correlation-origin-index";
 import { openCorrelationView } from "./evtx-correlation-store";
@@ -76,12 +77,15 @@ import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { formatClock } from "./evtx-time";
 import type { PlotMarker } from "./evtx-correlation-view-model";
+import type { EvtxRecord } from "./types";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { useEvtxCorrelationData, type EvtxCorrelationData } from "./useEvtxCorrelation";
 import { useEvtxCorrelationWindow } from "./useEvtxCorrelationWindow";
 import { useUnreadSources } from "./useUnreadSources";
 
 interface EvtxCorrelationDockProps {
+  /** Original grid objects submitted for the published analysis session. */
+  inputRecords?: readonly EvtxRecord[];
   /** Test seams: the window reader's IO and its two settle times. */
   windowDeps?: Partial<CorrelationWindowDeps>;
   selectionSettleMs?: number;
@@ -97,6 +101,7 @@ const NO_CLICKS: ReadonlyMap<string, MarkerSelectability> = new Map();
 const EMPTY_CLICKS: ClickResults = { window: null, byId: NO_CLICKS };
 
 export default function EvtxCorrelationDock({
+  inputRecords,
   windowDeps,
   selectionSettleMs,
   sessionSettleMs,
@@ -191,7 +196,8 @@ export default function EvtxCorrelationDock({
       const item = windowItems.get(marker.id);
       if (item === undefined || ready === null) return;
       if (ready.facts.get(marker.id)?.selectability === "selected") return;
-      const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
+      const submitted = ready.sessionKey === sessionKeyOf(status) ? inputRecords : undefined;
+      const click = resolveSessionMarkerClick(item.origin, submitted, useEvtxStore.getState().records);
       if (click.kind === "select") {
         selectRecordAndShowDetails(click.recordId);
         return;
@@ -201,7 +207,7 @@ export default function EvtxCorrelationDock({
         byId: new Map(previous.window === window ? previous.byId : NO_CLICKS).set(marker.id, click.selectability),
       }));
     },
-    [windowItems, ready, window],
+    [windowItems, ready, window, status, inputRecords],
   );
   const markerName = useCallback(
     (marker: PlotMarker) =>
