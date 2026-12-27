@@ -61,12 +61,23 @@ pub fn inspect_registry_snapshot_file(path: &Path) -> Option<RegistrySnapshotSum
 }
 
 pub fn load_whfb_policy_evidence(bundle_path: &Path) -> DsregcmdWhfbPolicyEvidence {
-    let mut evidence = DsregcmdWhfbPolicyEvidence::default();
+    whfb_policy_evidence(|name| {
+        let path = registry_file_path(bundle_path, name)?;
+        let registry = load_registry_map(&path)?;
+        Some((path.to_string_lossy().into_owned(), registry))
+    })
+}
 
-    let mut load = |name| {
-        registry_file_path(bundle_path, name)
-            .map(|path| load_registry_map_or_empty(&path, &mut evidence.artifact_paths))
-            .unwrap_or_default()
+fn whfb_policy_evidence(
+    read: impl Fn(&str) -> Option<(String, RegistryKeyMap)>,
+) -> DsregcmdWhfbPolicyEvidence {
+    let mut evidence = DsregcmdWhfbPolicyEvidence::default();
+    let mut load = |name: &str| {
+        let Some((path, registry)) = read(name) else {
+            return RegistryKeyMap::new();
+        };
+        evidence.artifact_paths.push(path);
+        registry
     };
     let current_registry = load(POLICYMANAGER_CURRENT_FILE);
     let provider_registry = load(POLICYMANAGER_PROVIDERS_FILE);
@@ -173,50 +184,61 @@ pub fn load_whfb_policy_evidence(bundle_path: &Path) -> DsregcmdWhfbPolicyEviden
 
 pub fn load_os_version_evidence(bundle_path: &Path) -> Option<DsregcmdOsVersionEvidence> {
     let path = registry_file_path(bundle_path, OS_VERSION_FILE)?;
-    let registry = load_registry_map(&path)?;
+    load_registry_map(&path).map(os_version_evidence)
+}
 
-    let mut evidence = DsregcmdOsVersionEvidence::default();
-    for (key_path, values) in &registry {
-        let lower = key_path.to_ascii_lowercase();
-        if !lower.contains("\\windows nt\\currentversion") {
-            continue;
+/// Only the exact export root owns these fields. Conflicting spellings
+/// of the same key cannot select a value by hash-map iteration order.
+fn root_values<'a>(
+    registry: &'a RegistryKeyMap,
+    root: &str,
+) -> Option<&'a HashMap<String, RegistryValue>> {
+    let mut found = None;
+    for (path, values) in registry {
+        if path.eq_ignore_ascii_case(root) {
+            record_vote(&mut found, Some(values));
         }
+    }
+    found.flatten()
+}
+
+fn os_version_evidence(registry: RegistryKeyMap) -> DsregcmdOsVersionEvidence {
+    const ROOT: &str = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let mut evidence = DsregcmdOsVersionEvidence::default();
+    if let Some(values) = root_values(&registry, ROOT) {
         evidence.current_build = extract_string_value(values, "CurrentBuild")
             .or_else(|| extract_string_value(values, "CurrentBuildNumber"));
         evidence.display_version = extract_string_value(values, "DisplayVersion");
         evidence.product_name = extract_string_value(values, "ProductName");
         evidence.ubr = extract_dword_value(values, "UBR");
         evidence.edition_id = extract_string_value(values, "EditionID");
-        break;
     }
 
-    Some(evidence)
+    evidence
 }
 
 pub fn load_proxy_evidence(bundle_path: &Path) -> Option<DsregcmdProxyEvidence> {
     let ie_path = registry_file_path(bundle_path, PROXY_INTERNET_SETTINGS_FILE)?;
+    load_registry_map(&ie_path).map(proxy_evidence)
+}
 
-    let ie_registry = load_registry_map(&ie_path)?;
-
+fn proxy_evidence(ie_registry: RegistryKeyMap) -> DsregcmdProxyEvidence {
+    const ROOT: &str =
+        r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     let mut evidence = DsregcmdProxyEvidence::default();
 
-    for (key_path, values) in &ie_registry {
-        let lower = key_path.to_ascii_lowercase();
-        if !lower.contains("\\internet settings") {
-            continue;
-        }
+    if let Some(values) = root_values(&ie_registry, ROOT) {
         evidence.proxy_enabled = extract_dword_value(values, "ProxyEnable").map(|v| v != 0);
         evidence.proxy_server = extract_string_value(values, "ProxyServer");
         evidence.proxy_override = extract_string_value(values, "ProxyOverride");
         evidence.auto_config_url = extract_string_value(values, "AutoConfigURL");
-        break;
     }
 
     if let Some(url) = &evidence.auto_config_url {
         evidence.wpad_detected = url.to_ascii_lowercase().contains("wpad");
     }
 
-    Some(evidence)
+    evidence
 }
 
 /// Read the enrollments export.
@@ -581,16 +603,22 @@ fn read_registry_export(path: &Path, strict_utf16: bool) -> Option<String> {
     collected.then_some(content)
 }
 
-/// Like [`load_registry_map`] for the WHFB policy lookups, which merge several
-/// optional exports. The artifact path is recorded only for a collected export,
-/// so `artifact_paths` means "collected", never "attempted".
-fn load_registry_map_or_empty(path: &Path, artifact_paths: &mut Vec<String>) -> RegistryKeyMap {
-    match load_registry_map(path) {
-        Some(registry) => {
-            artifact_paths.push(path.to_string_lossy().to_string());
-            registry
-        }
-        None => HashMap::new(),
+/// Interpret decoded exports using the disk reader's key-header requirement.
+pub(crate) fn parse_bundle_registry_evidence<'a>(
+    read: impl Fn(&str) -> Option<&'a str>,
+) -> super::DsregcmdBundleEvidence {
+    let registry = |name: &str| {
+        let path = format!("evidence/registry/{name}");
+        let text = read(&path)?;
+        reg_key_headers(text).next()?;
+        Some((path, parse_reg_snapshot(text)))
+    };
+    super::DsregcmdBundleEvidence {
+        policy_evidence: whfb_policy_evidence(registry),
+        os_version: registry(OS_VERSION_FILE).map(|(_, map)| os_version_evidence(map)),
+        proxy_evidence: registry(PROXY_INTERNET_SETTINGS_FILE).map(|(_, map)| proxy_evidence(map)),
+        enrollment_evidence: read(ENROLLMENTS_PATH).and_then(parse_enrollment_evidence),
+        ..Default::default()
     }
 }
 
@@ -726,13 +754,18 @@ fn policy_value_from_keys(
 ) -> Option<bool> {
     let value_name = value_name.to_ascii_lowercase();
 
-    registry.iter().find_map(|(path, values)| {
+    // The same policy can appear under several providers. A disagreement
+    // must give the same result on both reads of the snapshot.
+    let mut found = None;
+    for (path, values) in registry {
         if !matches_key(path) {
-            return None;
+            continue;
         }
-
-        values.get(&value_name).and_then(parse_registry_bool)
-    })
+        if let Some(value) = values.get(&value_name).and_then(parse_registry_bool) {
+            record_vote(&mut found, Some(value));
+        }
+    }
+    found.flatten()
 }
 
 fn build_policy_value(

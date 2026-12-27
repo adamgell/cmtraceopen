@@ -455,6 +455,58 @@ fn bundle_projection_collision_preserves_time_skew_diagnostic_or_refuses() {
 }
 
 #[test]
+fn bundle_projection_refuses_loss_of_builtin_admin_diagnosis() {
+    use cmtraceopen_parser::dsregcmd::{analyze_text, redacted_status_text};
+
+    // Keep the SID from redaction.rs's bundle_capture and change only the join flag.
+    let sid = "S-1-5-21-3623811015-3361044348-30300820-500";
+    let status = format!("AzureAdJoined : NO\nDomainJoined : YES\nUser Identity : {sid}\n");
+    let at = "2026-03-10T10:30:00Z".parse().unwrap();
+    let has_admin_finding = |text: &str| {
+        analyze_text(text, at)
+            .unwrap()
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "builtin-admin-cannot-join")
+    };
+    let export = |capture: &str, artifact: &str| {
+        redacted_bundle_artifacts(
+            capture,
+            Default::default(),
+            vec![DsregcmdBundleArtifact {
+                relative_path: STATUS.into(),
+                text: artifact.into(),
+            }],
+            at,
+        )
+    };
+
+    let joined = status.replace("AzureAdJoined : NO", "AzureAdJoined : YES");
+    assert!(!has_admin_finding(&joined));
+    let projected = export(&joined, &joined).expect("a joined device can mask the same SID");
+    assert_eq!(projected.len(), 1);
+    let reopened = &projected[0].text;
+    assert!(!reopened.contains(sid));
+    assert!(!has_admin_finding(reopened));
+    assert!(analyze_text(reopened, at)
+        .unwrap()
+        .facts
+        .diagnostics
+        .user_identity
+        .is_some());
+
+    assert!(has_admin_finding(&status));
+    let masked = redacted_status_text(&status);
+    assert!(!masked.contains(sid));
+    assert!(!has_admin_finding(&masked));
+    for capture in [status.as_str(), "AzureAdJoined : NO"] {
+        let error = export(capture, &status).expect_err("masking loses the administrator finding");
+        assert!(error.contains("status diagnostics"));
+        assert!(!error.contains(sid));
+    }
+}
+
+#[test]
 fn bundle_projection_status_collision_preserves_ad_connectivity_failure_or_refuses() {
     let status = "AzureAdJoined : NO\nAD Connectivity Test : FAIL [0x54b]\n";
     check_event_collision(status, collision_events("FAIL"), |result| {
