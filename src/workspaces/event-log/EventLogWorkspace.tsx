@@ -388,7 +388,7 @@ export function EventLogWorkspace() {
   );
   const analysisEntries = useStableRecordMembership(analysisLogEntries);
   const openLogsTimeClipped = analysisLogEntries.length < filteredEntries.length;
-  const textLogsScoped = scopedLogEntries.length > 0 && (sourceScoped || timeRange !== null);
+  const openLogsScoped = scopedLogEntries.length > 0 && (sourceScoped || timeRange !== null);
   // Measure saved windows from the capture's end. Inspecting a live result keeps its boundary.
   const nowEpoch = useMemo(
     () => (sourceMode === "files" ? filesWindowAnchor(records, Date.now()) : Date.now()),
@@ -465,6 +465,17 @@ export function EventLogWorkspace() {
     () => countTextLogSources(scopedLogEntries, records),
     [scopedLogEntries, records],
   );
+  const textLogsScoped = useMemo(() => {
+    if (openLogsScoped) return true;
+    if (sourceMode === "live" || textLogSourceCount === 0 || contextRecords.length === records.length) return false;
+    // The pre-brush selection preserves input order. Only skipped archive rows narrow text here.
+    let next = 0;
+    for (const record of records) {
+      if (record === contextRecords[next]) next++;
+      else if (!isWindowsEvent(record)) return true;
+    }
+    return false;
+  }, [openLogsScoped, sourceMode, textLogSourceCount, records, contextRecords]);
   const readState = useMemo(
     () => readStateFor({ sourceMode, loadedChannelCount: loadedChannels.size, records }),
     [sourceMode, loadedChannels, records],
