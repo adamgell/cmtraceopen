@@ -58,6 +58,7 @@ function reply(items: TimelineItem[], startMs: number, endMs: number): EventLogA
     nextOffset: null,
     totalItems: items.length,
     windowItems: inside.length,
+    windowItemsBeforeCenter: inside.filter((item) => item.timestampMs - startMs < endMs - item.timestampMs).length,
     omittedItems: 0,
     items: inside,
     serializedBytes: 1_000,
@@ -84,7 +85,7 @@ async function draw(items: TimelineItem[], options: { unreadSources?: boolean; s
 const scene = (): TimelineItem[] => [
   eventItem(1, T, "error", "the selected event failed"),
   eventItem(2, T + 6_000),
-  eventItem(9, T + 3_000, "warning", "context"),
+  eventItem(9, recordFor(9).timestampEpoch, "warning", "context"),
   eventItem(10, T + 4_000),
 ];
 

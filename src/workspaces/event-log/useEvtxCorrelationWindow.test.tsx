@@ -38,6 +38,7 @@ function replyFor(
     nextOffset: null,
     totalItems: 1,
     windowItems: 1,
+    windowItemsBeforeCenter: endMs - startMs > 2 ? 1 : 0,
     omittedItems: 0,
     items: [
       {

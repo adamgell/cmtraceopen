@@ -29,6 +29,7 @@ import { tokens } from "@fluentui/react-components";
 import { useUiStore } from "../../stores/ui-store";
 import EvtxCorrelationDock from "./EvtxCorrelationDock";
 import { EvtxAnalysisSessionProvider } from "./evtx-analysis-session";
+import { sessionKeyOf } from "./evtx-correlation-load";
 import dockSource from "./EvtxCorrelationDock.tsx?raw";
 import dockWindowSource from "./useEvtxCorrelationWindow.ts?raw";
 import {
@@ -97,6 +98,7 @@ function windowReply(items: readonly TimelineItem[], startMs: number, endMs: num
     nextOffset: null,
     totalItems: items.length,
     windowItems: inside.length,
+    windowItemsBeforeCenter: inside.filter((item) => item.timestampMs - startMs < endMs - item.timestampMs).length,
     omittedItems: 0,
     items: inside,
     serializedBytes: 1_000,
@@ -124,13 +126,20 @@ function renderDock(
   const queryWindow =
     options.queryWindow ??
     vi.fn<QueryWindow>(async (_session, startMs, endMs) => windowReply(items, startMs, endMs));
-  let data = makeData({ items, edges: sceneEdges(), ...options.data });
+  let inputRecords = useEvtxStore.getState().records;
+  let data = makeData({
+    inputRecords,
+    items,
+    edges: sceneEdges(),
+    ...options.data,
+  });
   let status = options.status === undefined ? STATUS : options.status;
   let unreadSources = options.unreadSources ?? false;
   const tree = () => (
     <EvtxAnalysisSessionProvider value={status}>
       <EvtxCorrelationProvider value={data}>
         <EvtxCorrelationDock
+          inputRecords={inputRecords}
           windowDeps={{ queryWindow, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }}
           selectionSettleMs={options.settle ?? 0}
           sessionSettleMs={options.sessionSettle ?? options.settle ?? 0}
@@ -147,7 +156,10 @@ function renderDock(
     queryWindow,
     rerender: (next = {}) => {
       if (next.data !== undefined) data = next.data;
-      if (next.status !== undefined) status = next.status;
+      if (next.status !== undefined) {
+        if (sessionKeyOf(next.status) !== sessionKeyOf(status)) inputRecords = useEvtxStore.getState().records;
+        status = next.status;
+      }
       if (next.unreadSources !== undefined) {
         unreadSources = next.unreadSources;
         act(() => setUnreadSources(unreadSources));
@@ -880,15 +892,28 @@ describe("a click on the marker of a log entry (F0)", () => {
     expect(logMarker().getAttribute("aria-label")).not.toMatch(/not an event record/);
   });
 
-  it("selects the archive row when exactly one loaded row matches, shows Details, and recenters on it", async () => {
+  it.each([true, false])("selects the original archive row, shows Details, and recenters (counts ready %s)", async (countsReady) => {
     seedRecords([...allRecords(), archiveRow(4)], 1);
-    const { queryWindow } = renderDock({ items: [...scene(), logItem(4)] });
+    const { queryWindow } = renderDock({ items: [...scene(), logItem(4)], data: countsReady ? {} : { counts: null } });
     await ready();
     fireEvent.click(logMarker());
     expect(useEvtxStore.getState().selectedRecordId).toBe(archiveRow(4).id);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(2));
     expect(queryWindow.mock.calls[1]![1]).toBe(T + 2_000 - 75_000);
+  });
+
+  it.each([true, false])("rejects an identical replacement archive row after render (counts ready %s)", async (countsReady) => {
+    const events = allRecords();
+    const original = archiveRow(4);
+    seedRecords([...events, original], 1);
+    renderDock({ items: [...scene(), logItem(4)], data: countsReady ? {} : { counts: null } });
+    await ready();
+    expect(logMarker()).toBeInTheDocument();
+    act(() => useEvtxStore.setState({ records: [...events, { ...original }] }));
+    fireEvent.click(logMarker());
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBe(1);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
   });
 
   it("selects nothing when two identical archive rows match, and says so", async () => {

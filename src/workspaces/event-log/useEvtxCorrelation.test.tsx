@@ -149,7 +149,7 @@ class FakeSession {
       items: slice,
       unplacedPreview: Array.from({ length: this.options.unplacedCount ?? 0 }, (_, i) => ({
         origin: itemAt(10_000 + i).origin,
-        reason: "missingTimestamp" as const,
+        message: "", reason: "missingTimestamp" as const,
       })),
       edgesPreview: offset === 0 ? this.edges.slice(0, this.previewEdges) : [],
       coverageGapsPreview: offset === 0 ? gaps.slice(0, 100) : [],
@@ -604,7 +604,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       needItems: true,
       initialPage: {
         ...session.page(),
-        unplacedPreview: [{ origin: partial.origin, reason: "missingTimestamp" }],
+        unplacedPreview: [{ origin: partial.origin, message: null, reason: "missingTimestamp" }],
       },
       deps: {
         ...session.deps(),
@@ -708,6 +708,33 @@ describe("items (the Correlation view and the Chains tab)", () => {
     // Every member of every chain was searched for: none is left unresolved.
     expect(result.current.model?.chains.every((chain) => chain.unresolvedMemberIds.length === 0)).toBe(true);
     expect(result.current.model?.chains.every((chain) => chain.title !== null)).toBe(true);
+  });
+
+  it("withholds stale input records while a previous full model remains visible after new counts arrive", async () => {
+    const one = new FakeSession({ itemCount: 2, pairs: [[0, 1]] });
+    const two = new FakeSession({ id: "00000000-0000-4000-8000-0000000008a2", itemCount: 2, pairs: [[0, 1]] });
+    const first = one.props({ needItems: true, inputRecords: [recordFor(1), recordFor(2)] });
+    const next = two.props({ needItems: false, inputRecords: [recordFor(1), recordFor(2)] });
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: first,
+    });
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const full = result.current.model;
+    expect(result.current.inputRecords).toBe(first.inputRecords);
+
+    rerender({ ...first, needItems: false });
+    rerender(next);
+    await waitFor(() => expect(result.current.counts?.builtFor).toBe(`${two.id}:1`));
+    expect(result.current).toMatchObject({ stage: "edgesOnly", builtFor: `${one.id}:1`, updating: true });
+    expect(result.current.model).toBe(full);
+    expect.soft(result.current.inputRecords).toHaveLength(0);
+
+    rerender({ ...next, needItems: true });
+    await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:1`));
+    expect(result.current.updating).toBe(false);
+    expect(result.current.inputRecords).toBe(next.inputRecords);
+    rerender({ ...next, needItems: true, inputRecords: [recordFor(1), recordFor(2)] });
+    expect(result.current.inputRecords).toBe(next.inputRecords);
   });
 
   it("keeps the previous FULL model, marked updating, while a new revision's scan runs, and offers the newest counts apart (G6)", async () => {
@@ -1314,7 +1341,7 @@ describe("a session that changes", () => {
       needItems: true,
       initialPage: {
         ...two.page(),
-        unplacedPreview: [{ origin: freshOrigin, reason: "missingTimestamp" }],
+        unplacedPreview: [{ origin: freshOrigin, reason: "missingTimestamp", message: itemAt(20_000).message }],
       },
     });
     rerender({ ...replacement, initialPage: one.page() });

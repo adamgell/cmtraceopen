@@ -1,5 +1,5 @@
 use super::*;
-use cmtraceopen_parser::unified_timeline::origin_id;
+use cmtraceopen_parser::unified_timeline::{origin_id, UnplacedReason};
 
 #[test]
 fn provider_missing_survives_an_absent_event_id() {

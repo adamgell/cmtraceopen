@@ -532,6 +532,7 @@ export function EventLogWorkspace() {
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
     diagnosis: DiagnosisSummary;
+    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord>;
     coverageInput: readonly string[];
     status: EventLogAnalysisSessionStatus;
     page: EventLogAnalysisTimelinePage;
@@ -715,8 +716,18 @@ export function EventLogWorkspace() {
       const snapshot = pump.pending;
       pump.pending = null;
       pump.running = true;
+      // The grid can reassign IDs while the async builder sends chunks. Freeze the archive IDs
+      // for transport and keep their original objects so findings can check current membership.
+      const archiveEvidenceRecords = new Map<number, EvtxRecord>();
+      const analysisInputRecords = snapshot.records.some((record) => record.originKind === "log")
+        ? snapshot.records.map((record) => {
+            if (record.originKind !== "log") return record;
+            archiveEvidenceRecords.set(record.id, record);
+            return { ...record };
+          })
+        : snapshot.records;
       void buildEventLogAnalysisSession({
-        records: snapshot.records,
+        records: analysisInputRecords,
         entries: snapshot.entries,
         coverageGaps: snapshot.coverageGaps,
         cancelled: () =>
@@ -756,6 +767,7 @@ export function EventLogWorkspace() {
           setAnalysis({
             snapshot,
             diagnosis: result.diagnosis,
+            archiveEvidenceRecords,
             coverageInput: coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
             status: result.status,
             page: result.initialPage,
@@ -763,6 +775,7 @@ export function EventLogWorkspace() {
               visibleCount: eventsRead ? visibleEvents : null,
               loadedCount,
               ...(visibleTextCount > 0 ? { visibleTextCount } : {}),
+              ...(current.records.length - loadedCount > visibleTextCount ? { archivedTextScoped: true } : {}),
               textLogCount: snapshot.entries.length,
               ...(snapshot.textLogsScoped ? { textLogsScoped: true } : {}),
               ...(snapshot.textLogsTimeClipped ? { textLogsTimeClipped: true } : {}),
@@ -816,6 +829,7 @@ export function EventLogWorkspace() {
     },
   }, [analysisError]);
   const correlation = useEvtxCorrelation({
+    inputRecords: analysis?.snapshot.records,
     status: analysisStatus,
     initialPage: initialTimelinePage,
     pending: timelinePending,
@@ -1175,7 +1189,7 @@ export function EventLogWorkspace() {
                 <div data-evtx-dock-scroll="" style={{ height: dockCollapsed ? "auto" : "100%", overflow: "auto" }}>
                   {panels.dock && (
                     <Suspense fallback={null}>
-                      <EvtxCorrelationDock />
+                      <EvtxCorrelationDock inputRecords={analysis?.snapshot.records} />
                     </Suspense>
                   )}
                 </div>
@@ -1223,6 +1237,7 @@ export function EventLogWorkspace() {
                 <EvtxInsightsRail
                   summary={currentAnalysis?.diagnosis ?? null}
                   records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
+                  archiveEvidenceRecords={currentAnalysis?.archiveEvidenceRecords}
                   navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
                   pending={timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis)}
                   error={diagnosisError}
