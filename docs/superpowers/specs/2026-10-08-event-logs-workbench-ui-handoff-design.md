@@ -696,7 +696,7 @@ Each subsection gives the mockup reference, the structure, the data source and t
    - row 1: strength badge, spacer, and the span (numeric, *f* − 3, fg3);
    - title (*f*, 600 weight, D19);
    - `key: {kind} {value}` (mono, *f* − 3, fg2);
-   - steps (an ordered list of up to 6): a level dot (8 px, `levels.<L>.dotColor`, outlined per the marks rule on the selected card), the time (numeric, *f* − 3, 52 px), a kind chip (`EVT` or `LOG`, mono *f* − 4, 700 weight; `EVT` on the blue triplet background, `LOG` on bg4), then the message. Further steps collapse into "+{n} more";
+   - steps (an ordered list of up to 6): a level dot (8 px, `levels.<L>.dotColor`, outlined per the marks rule on the selected card), the time (numeric, *f* − 3, 52 px), a kind chip (`EVT` or `LOG`, mono *f* − 4, 700 weight; `EVT` on the blue triplet background with a `markOutline("selected")` boundary, `LOG` on bg4), then the message. The EVT boundary reaches 3:1 on the selected card. Further steps collapse into "+{n} more";
    - actions: "Show in table" (applies the record-scope chip and switches to Table) and "Open in correlation view".
 3. **Ambiguous and Coverage blocked** items follow as compact rows (badge, title, span), with no steps.
 4. **"Nearby, not linked ({n})"**: a collapsed disclosure listing time-adjacent items with the reason "time only, not linked". It has no strength badge and no connector vocabulary (D7).
@@ -724,7 +724,7 @@ Each subsection gives the mockup reference, the structure, the data source and t
    - User SID (mono, raw).
 5. **EventData preview**: the first 6 fields, styled per D12, with "Show all" expanding into the existing `EvtxDetailPane` sections.
 6. **"Same ID in {window}"** card:
-   - a 24-bin sparkline, 22 px tall;
+   - a 24-bin sparkline, 22 px tall, using `singleSeries` on the neutral card. Sparklines on a selection background use `selectedDataColor`;
    - "{n} occurrences · first {time}".
 7. **Context ±5 min** (from `Selected`):
    - eyebrow "CONTEXT ±5 MIN", with "events + text logs" right-aligned (fg3);

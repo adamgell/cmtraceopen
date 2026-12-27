@@ -20,7 +20,7 @@
  *   Event ID list) are not reported as exclusions.
  */
 import type { ComparableWindow } from "./evtx-comparison";
-import type { CorrelationChainModel } from "./evtx-correlation-chains";
+import { linkingChainCount, type CorrelationChainModel } from "./evtx-correlation-chains";
 import { EVTX_STRING_QUERY_SEPARATOR, isEventRecord, parseEventIdSelectors, type EvtxQuickFilter } from "./evtx-filter";
 import type { EvtxTimeZoneMode } from "./evtx-time";
 import type { EvtxLevel, EvtxRecord, EvtxTimeWindow } from "./types";
@@ -546,7 +546,7 @@ export function buildEvtxChartData(input: EvtxChartInput): EvtxChartData {
 
   // An omitted edge can veto a link, so even a nonzero preview is not a lower bound.
   const counts = chains?.edgeInputComplete ? chains.counts : null;
-  const chainCount = counts ? counts.exact + counts.candidate : null;
+  const chainCount = counts ? linkingChainCount(counts) : null;
   const chainsSublabel = chains && !chains.edgeInputComplete
     ? "Not all edges loaded"
     : counts && chainCount

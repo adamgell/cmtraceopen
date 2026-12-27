@@ -11,9 +11,9 @@
  * Rules the component itself keeps:
  * - It has no live region (R7). Recentering is the operator's own action and the Details tab already
  *   announces a selection; a failed read is an alert, and nothing else speaks.
- * - Activating a marker selects its record only when exactly one loaded record matches
- *   (`resolveMarkerClick`); otherwise it does nothing, and the marker's accessible name then says why.
- * - Open in Correlation view opens the row through `openCorrelationView`, which counts as an open
+ * - `resolveSessionMarkerClick` requires one loaded match and checks archive rows against the
+ *   submitted object. The marker's accessible name explains a failed selection.
+ * - Open in Correlation view opens the row through `openChainInCorrelationView`, which counts as an open
  *   (the view drops a loss it held), and moves focus to the Correlation tab, like Phase 10's
  *   "Filter table to chain" moves it to the Table tab. It is aria-disabled, with its reason visible
  *   beside it, when there is no row to open.
@@ -61,14 +61,12 @@ import {
 } from "./evtx-correlation-dock-model";
 import { analysisSessionState, useEvtxAnalysisSession, type EvtxAnalysisSession } from "./evtx-analysis-session";
 import { sessionKeyOf } from "./evtx-correlation-load";
-import { visibleCorrelationWindow } from "./evtx-correlation-window";
+import { openChainInCorrelationView } from "./evtx-correlation-actions";
 import { itemsByOriginId } from "./evtx-correlation-origin-index";
-import { openCorrelationView } from "./evtx-correlation-store";
-import type { CorrelationWindowDeps, LoadedCorrelationWindow } from "./evtx-correlation-window";
+import { visibleCorrelationWindow, type CorrelationWindowDeps, type LoadedCorrelationWindow } from "./evtx-correlation-window";
 import {
   EVTX_DOCK_WINDOW_OPTIONS_MS,
   evtxPanelToggleId,
-  evtxViewTabId,
   useEvtxLayoutStore,
 } from "./evtx-layout-store";
 import { findRecordById } from "./evtx-insights-data";
@@ -223,8 +221,7 @@ export default function EvtxCorrelationDock({
   const openRow = () => {
     if (ready === null || !("rowId" in ready.open)) return;
     // The view's own loss record is dropped by an open (evtx-correlation-store's `openChain`).
-    openCorrelationView(ready.open.rowId);
-    document.getElementById(evtxViewTabId("correlation"))?.focus();
+    openChainInCorrelationView(ready.open.rowId);
   };
   const close = () => {
     useEvtxLayoutStore.getState().setPanel("dock", false);

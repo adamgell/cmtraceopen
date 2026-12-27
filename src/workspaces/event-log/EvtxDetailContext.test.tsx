@@ -163,6 +163,8 @@ describe("a section with a window", () => {
     expect(marked[0]).toHaveTextContent("this event");
     expect(marked[0]?.style.backgroundColor).toBe(tokens.colorPaletteBlueBackground2);
     expect(marked[0]?.style.color).toBe(tokens.colorPaletteBlueForeground2);
+    const chip = within(marked[0]!).getByRole("img", { name: "Windows event" });
+    expect(chip.style.outlineColor).toBe(tokens.colorPaletteBlueForeground2);
     expect(rows().filter((row) => row !== marked[0]).every((row) => !row.hasAttribute("aria-current"))).toBe(true);
   });
 
