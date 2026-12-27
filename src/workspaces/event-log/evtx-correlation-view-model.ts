@@ -471,7 +471,16 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     showsNotLinkedLegend: false,
     notLinkedLabel: chainClear ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL,
   };
-  if (window === null) return empty;
+  if (window === null) {
+    if (placed.length === 0) {
+      for (const { left, right, strength } of chain.edges) {
+        if (right !== null && isLinkingStrength(strength)) {
+          empty.undrawnEdges.push({ left, right, strength, reason: "endpointWithoutItem" });
+        }
+      }
+    }
+    return empty;
+  }
 
   // A context entry that belongs to the chain is a member, never a "Not linked" marker.
   const chainIds = new Set([...chain.memberIds, ...chain.unresolvedMemberIds]);
@@ -646,7 +655,9 @@ export function whyRows(
     ).map((lane) => [lane.key, lane]),
   );
   const position = new Map(chain.memberIds.map((id, index) => [id, index]));
-  return [...chain.evidence]
+  const unresolved = new Set(chain.unresolvedMemberIds);
+  return chain.evidence
+    .filter(({ originId }) => position.has(originId) || unresolved.has(originId))
     .sort(
       (a, b) =>
         (position.get(a.originId) ?? Number.MAX_SAFE_INTEGER) -

@@ -460,6 +460,37 @@ describe("chainCopyText", () => {
     }
   });
 
+  it.each([
+    { kind: "placed", loaded: items },
+    { kind: "unresolved", loaded: items.slice(0, 1) },
+  ])("warns when a coverage gap names a $kind member of the selected pair", ({ loaded }) => {
+    const chain = chainFor("exactPair", loaded);
+    const gaps = classifyCoverageGaps([{ source: rid(2) }], 1);
+    const text = chainCopyText(copyInput(chain, loaded, { gaps }));
+    expect(text.split("\n")).toContain(
+      "A coverage gap affects an entry in this chain, so some links may be missing.",
+    );
+    expect(text).not.toMatch(/limited correlation|more coverage gaps|no link|not linked/i);
+  });
+
+  it("omits a coverage warning for a gap on a loaded entry outside the selected pair", () => {
+    const loaded = [...items, eventItem(3, T0 + 7_000)];
+    const chain = chainFor("exactPair", loaded);
+    const gaps = classifyCoverageGaps([{ source: rid(3) }], 1);
+    const text = chainCopyText(copyInput(chain, loaded, { gaps }));
+    expect(text).not.toMatch(/coverage gap|limited correlation|links may be missing/i);
+  });
+
+  it("excludes evidence from a loaded entry outside the selected pair", () => {
+    const loaded = [...items, eventItem(3, T0 + 7_000)];
+    const chain = chainFor("exactPair", loaded);
+    chain.evidence.push({ ...requireFixture(chain.evidence[0]), originId: rid(3), value: "outside-pair" });
+    const text = chainCopyText(copyInput(chain, loaded));
+    expect(text).toContain("  72 · System: activityId = x");
+    expect(text).toContain("  76 · System: activityId = x");
+    expect(text).not.toMatch(/103 · System|outside-pair/);
+  });
+
   it("copies the title, keys, span, counts, sequence with offsets, and the evidence rows", () => {
     const chain = chainFor("exactPair", items);
     const text = chainCopyText(copyInput(chain, items));
@@ -473,6 +504,20 @@ describe("chainCopyText", () => {
     expect(text).toContain("Why these are linked\nOne ActivityId value matches across 2 entries on one machine.");
     expect(text).toContain("  72 · System: activityId = x");
     expect(text).toContain("  76 · System: activityId = x");
+  });
+
+  it("copies only the visible 140 code points of each message, keeping boundary emoji intact", () => {
+    const first = requireFixture(items[0]);
+    const prefix = first.message.padEnd(138, ".");
+    const exact = `${prefix}.😀`;
+    const pair = [
+      { ...first, message: exact },
+      { ...requireFixture(items[1]), message: `  ${prefix.replace(" ", "\t  ")}😀\nstatus 0x80192ee7` },
+    ];
+    const text = chainCopyText(copyInput(chainFor("exactPair", pair), pair));
+    expect(text).toContain(`[System]  ${exact}\n`);
+    expect(text).toContain(`[System]  ${prefix}😀…\n`);
+    expect(text).not.toContain("status 0x80192ee7");
   });
 
   it("says that order is by recorded time and never says one entry caused another", () => {
@@ -499,12 +544,12 @@ describe("chainCopyText", () => {
     expect(text).toContain("1 of 2 entries has no loaded timeline position");
     // The scan did not finish, so nothing is proven unplaced: none of it may say so.
     expect(text).toContain("Entries: 2 (1 placed, 1 with no loaded position)");
-    expect(text).toContain("Entries with no loaded timeline position:");
+    expect(text).toContain("Entries with no loaded timeline position: 1\n");
     expect(text).not.toMatch(NO_UNPROVEN_CLAIM);
-    expect(text).toContain(rid(2));
+    expect(text).not.toContain(rid(2));
   });
 
-  it("lists at most 20 unplaced ids and counts the rest", () => {
+  it("counts every unknown position without copying any internal ids", () => {
     const edges = Array.from({ length: 24 }, (_, i) => ({
       ...requireFixture(fixtureEdges("exactPair")[0]),
       id: `e${i}`,
@@ -519,8 +564,10 @@ describe("chainCopyText", () => {
       findings: [],
     });
     const text = chainCopyText(copyInput(requireFixture(model.chains[0]), []));
-    expect(text.match(/source4:Live/g)?.length).toBe(20);
-    expect(text).toContain("and 5 more");
+    expect(text).toContain("Entries: 25 (0 placed, 25 with no loaded position)");
+    expect(text).toContain("Entries with no loaded timeline position: 25\n");
+    expect(text).not.toMatch(/source4:Live|DESKTOP-01|record\d+|and 5 more/);
+    expect(text).not.toMatch(NO_UNPROVEN_CLAIM);
   });
 
   it("keeps multiline evidence subordinate and in displayed order", () => {
@@ -784,12 +831,17 @@ describe("no string claims an entry is unplaced without proof", () => {
     );
     const text = chainCopyText(copyInput(chain, [requireFixture(items[0])], { unplaced: proof }));
     expect(text).toContain("Entries: 2 (1 placed, 1 not placed)");
-    expect(text).toContain("Entries without a timeline position:");
+    expect(text).toContain("Entries without a timeline position: 1\n");
+    expect(text).not.toContain(rid(2));
     expect(text).toContain("Entry without a timeline position: activityId = x");
   });
 
   it("splits a chain's itemless entries into the proven and the unknown when only some are proven", () => {
-    const edges = [rid(5), rid(6), rid(7)].map((to, i) => ({
+    const logId = (line: number) => timelineOriginId({
+      kind: "log", file: "C:\\Logs\\AppEnforce.log", component: null, line,
+      source: "writer.cpp", machine: null, bundle: null, recordId: line,
+    });
+    const edges = [rid(5), rid(6), logId(9), logId(10)].map((to, i) => ({
       ...requireFixture(fixtureEdges("exactPair")[0]),
       id: `e${i}`,
       fromId: rid(4),
@@ -805,11 +857,12 @@ describe("no string claims an entry is unplaced without proof", () => {
     const chain = requireFixture(model.chains[0]);
     const text = chainCopyText(
       copyInput(chain, [], {
-        unplaced: { scanComplete: true, unplacedListComplete: true, unplacedIds: new Set([rid(5), rid(6)]) },
+        unplaced: { ...PROVEN, unplacedIds: new Set([rid(5), logId(9)]) },
       }),
     );
-    expect(text).toContain("Entries: 4 (0 placed, 2 not placed, 2 with no loaded position)");
-    expect(text).toMatch(/Entries without a timeline position:\n {4}.*record5\n {4}.*record6/);
-    expect(text).toMatch(/Entries with no loaded timeline position:\n {4}.*record4\n {4}.*record7/);
+    expect(text).toContain("Entries: 5 (0 placed, 2 not placed, 3 with no loaded position)");
+    expect(text).toContain("Entries without a timeline position: 2\n");
+    expect(text).toContain("Entries with no loaded timeline position: 3\n");
+    expect(text).not.toMatch(/source4:Live|DESKTOP-01|record\d+|writer\.cpp|AppEnforce\.log/);
   });
 });

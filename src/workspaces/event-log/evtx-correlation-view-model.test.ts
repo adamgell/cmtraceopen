@@ -512,6 +512,10 @@ describe("buildChainPlot", () => {
     expect(plot.lanes).toEqual([]);
     expect(plot.ticks).toEqual([]);
     expect(plot.membersWithoutItem).toBe(2);
+    expect(plot.connectors).toEqual([]);
+    expect(plot.undrawnEdges).toEqual([
+      { left: rid(1), right: rid(2), strength: "exact", reason: "endpointWithoutItem" },
+    ]);
     expect(plot.omittedMarkers).toBe(0);
   });
 
@@ -861,6 +865,17 @@ describe("whyRows", () => {
       "76 · System|activityId|x",
     ]);
     expect(rows.every((row) => row.placed)).toBe(true);
+  });
+
+  it.each(["exactPair", "group3"])("excludes loaded and missing nonmembers from %s evidence", (scenario) => {
+    const items = [eventItem(1, T0), eventItem(4, T0 + 1_000)];
+    const chain = chainOf(fixtureEdges(scenario), items);
+    const row = requireFixture(chain.evidence[0]);
+    const evidence = [...chain.evidence, { ...row, originId: rid(4) }, { ...row, originId: rid(5) }];
+    const rows = whyRows({ ...chain, evidence }, mapOf(items));
+    expect(new Set(rows.map((r) => r.originId))).toEqual(
+      new Set([...chain.memberIds, ...chain.unresolvedMemberIds]),
+    );
   });
 
   it("names an entry with no item by a neutral phrase and keeps its id, last", () => {

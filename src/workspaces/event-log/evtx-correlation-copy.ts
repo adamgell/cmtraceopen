@@ -271,7 +271,21 @@ export interface ChainCopyInput {
   unplaced: UnplacedEvidence;
 }
 
-const UNPLACED_IDS_LISTED = 20;
+const MESSAGE_HEAD_CHARS = 140;
+
+/** Keep short multiline messages intact. Longer previews match the Sequence row. */
+function copiedMessage(message: string): string {
+  if (message.length <= MESSAGE_HEAD_CHARS) return message;
+  const oneLine = message.replace(/\s+/g, " ").trim();
+  let count = 0;
+  let prefixEnd = 0;
+  for (const point of oneLine) {
+    count += 1;
+    if (count > MESSAGE_HEAD_CHARS) return `${oneLine.slice(0, prefixEnd)}…`;
+    if (count < MESSAGE_HEAD_CHARS) prefixEnd += point.length;
+  }
+  return oneLine;
+}
 
 function indented(line: string): string {
   return line.replace(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/g, "\n      ");
@@ -315,7 +329,10 @@ export function chainCopyText(input: ChainCopyInput): string {
     input.scope?.strengthNote ?? null,
     input.scope?.textLogNote ?? null,
     edgeInputNotice(input.edgeInput),
-    coverageGapNotice(input.gaps),
+    coverageGapNotice(input.gaps) ??
+      ([...chain.memberIds, ...chain.unresolvedMemberIds].some((id) => input.gaps.originIds.has(id))
+        ? "A coverage gap affects an entry in this chain, so some links may be missing."
+        : null),
     // The warning belongs in the copy. Native error details can include local paths.
     scanNotice({ ...input.scan, error: null }),
     unresolvedNotice(chain, input.unplaced),
@@ -331,7 +348,7 @@ export function chainCopyText(input: ChainCopyInput): string {
         ? instant(entry.timestampMs)
         : `+${formatDelta(entry.offsetMs)}`;
     lines.push(
-      `  ${entry.index + 1}. ${when}  ${entry.level}  ${entry.entry}  [${entry.laneLabel}]  ${entry.message}`,
+      `  ${entry.index + 1}. ${when}  ${entry.level}  ${entry.entry}  [${entry.laneLabel}]  ${copiedMessage(entry.message)}`,
     );
     if (entry.sameTimeAsPrevious) {
       lines.push("      same timestamp as the entry above; their order is not established");
@@ -341,12 +358,7 @@ export function chainCopyText(input: ChainCopyInput): string {
     ["Entries without a timeline position:", parts.proven],
     ["Entries with no loaded timeline position:", parts.unknown],
   ] as const) {
-    if (ids.length === 0) continue;
-    lines.push(`  ${heading}`);
-    for (const id of ids.slice(0, UNPLACED_IDS_LISTED)) lines.push(`    ${id}`);
-    if (ids.length > UNPLACED_IDS_LISTED) {
-      lines.push(`    and ${count(ids.length - UNPLACED_IDS_LISTED)} more`);
-    }
+    if (ids.length > 0) lines.push(`  ${heading} ${count(ids.length)}`);
   }
 
   lines.push("", whyHeading(chain.strength), whyStatement(chain));
