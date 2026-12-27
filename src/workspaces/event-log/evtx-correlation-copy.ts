@@ -147,13 +147,10 @@ export interface ScanNoticeInput {
   error: string | null;
 }
 
-/**
- * Why some entries have no loaded position when reading the timeline stopped early, or null when it
- * did not. It says what stopped the read and never claims the entries have no timestamp.
- */
+/** An interrupted scan alone cannot establish whether any positions are missing. */
 export function scanNotice(scan: ScanNoticeInput): string | null {
   if (scan.state !== "incomplete") return null;
-  const tail = "so some entries have no loaded timeline position.";
+  const tail = "so some entries may have no loaded timeline position.";
   if (scan.stoppedBy === "budget") return `Reading the timeline stopped at its memory limit, ${tail}`;
   if (scan.stoppedBy === "error") {
     return `Reading the timeline stopped on an error${scan.error === null ? "" : ` (${scan.error})`}, ${tail}`;
@@ -240,15 +237,23 @@ export function whyStatement(
     case "exact":
       return only !== undefined
         ? `One ${keyKindLabel(only.kind)} value matches across ${entries} on one machine.`
-        : `${count(chain.keys.length)} identifier values link these ${entries}; each connector is backed by the rows below.`;
-    case "candidate":
-      return chain.memberCount === 2
-        ? "A secondary identifier matches across 2 entries. This is a candidate link, not a confirmed one."
-        : `At least one pair in this chain of ${entries} has a candidate link. The chain remains unconfirmed.`;
-    case "ambiguous":
-      return only !== undefined
-        ? `The ambiguous group of ${entries} includes ${keyKindLabel(only.kind)} ${only.value}. No single link between two of them is established.`
-        : `Different identifiers group these ${entries}. No single link between two of them is established.`;
+        : `${count(chain.keys.length)} identifier values link these ${entries}.`;
+    case "candidate": {
+      if (chain.memberCount !== 2) {
+        return `At least one pair in this chain of ${entries} has a candidate link. The chain remains unconfirmed.`;
+      }
+      const identifier = only?.kind === "secondary" ? "A secondary identifier" : "An identifier";
+      return `${identifier} matches across 2 entries. This is a candidate link, not a confirmed one.`;
+    }
+    case "ambiguous": {
+      const group = only !== undefined
+        ? `The ambiguous group of ${entries} includes ${keyKindLabel(only.kind)} ${only.value}.`
+        : `Different identifiers group these ${entries}.`;
+      const gap = chain.coverageGaps.length > 0
+        ? " A coverage gap indicates incomplete evidence for this group."
+        : "";
+      return `${group} No single link between two of them is established.${gap}`;
+    }
     case "coverageBlocked": {
       const reasons = chain.coverageGaps.map((gap) => gap.reason);
       const shown = reasons.slice(0, GAP_REASONS_SHOWN).join("; ");
@@ -303,18 +308,20 @@ export function chainCopyText(input: ChainCopyInput): string {
   if (chain.keys.length > 0) {
     lines.push(`Key: ${chain.keys.map((key) => `${key.kind} ${key.value}`).join("; ")}`);
   }
-  const startZone = timeZoneLabel(timeZoneMode, chain.startMs ?? Date.now());
-  const endZone = timeZoneLabel(timeZoneMode, chain.endMs ?? chain.startMs ?? Date.now());
+  const sequence = chainSequence(chain, itemsById);
+  const startMs = sequence.entries[0]?.timestampMs;
+  const endMs = sequence.entries[sequence.entries.length - 1]?.timestampMs;
+  const startZone = timeZoneLabel(timeZoneMode, startMs);
+  const endZone = endMs === undefined ? startZone : timeZoneLabel(timeZoneMode, endMs);
   const changesZone = startZone !== endZone;
   const instant = (ms: number) => formatEventTime(ms, timeZoneMode) +
     (changesZone ? ` (${timeZoneLabel(timeZoneMode, ms)})` : "");
   lines.push(`Time zone: ${changesZone ? `${startZone} to ${endZone}` : startZone}`);
   lines.push(
-    chain.startMs === null || chain.endMs === null
+    startMs === undefined || endMs === undefined
       ? "Span: not known, no entry of this chain has a loaded timeline position"
-      : `Span: ${instant(chain.startMs)} to ${instant(chain.endMs)}`,
+      : `Span: ${instant(startMs)} to ${instant(endMs)}`,
   );
-  const sequence = chainSequence(chain, itemsById);
   const parts = partitionUnplaced(sequence.itemlessIds, input.unplaced);
   lines.push(
     `Entries: ${count(chain.memberCount)} (${[
@@ -347,11 +354,13 @@ export function chainCopyText(input: ChainCopyInput): string {
       entry.index === 0
         ? instant(entry.timestampMs)
         : `+${formatDelta(entry.offsetMs)}`;
+    const projection = itemsById.get(entry.id)?.messageProjected ? "  [projected message]" : "";
     lines.push(
-      `  ${entry.index + 1}. ${when}  ${entry.level}  ${entry.entry}  [${entry.laneLabel}]  ${copiedMessage(entry.message)}`,
+      `  ${entry.index + 1}. ${when}  ${entry.level}${projection}  ${entry.entry}  [${entry.laneLabel}]  ${copiedMessage(entry.message)}`,
     );
     if (entry.sameTimeAsPrevious) {
-      lines.push("      same timestamp as the entry above; their order is not established");
+      // Four spaces distinguish this notice from the six-space indent on content continuations.
+      lines.push("    same timestamp as the entry above; their order is not established");
     }
   }
   for (const [heading, ids] of [

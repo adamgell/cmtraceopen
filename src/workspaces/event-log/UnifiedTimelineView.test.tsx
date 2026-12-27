@@ -238,6 +238,63 @@ it.each([{ sessionId: "new-session" }, { revision: 2 }])(
   },
 );
 
+describe("late timeline page rejections", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    return () => { vi.useRealTimers(); };
+  });
+
+  it.each([{ sessionId: "new-session" }, { revision: 2 }])(
+    "preserves the pending continuation after %j",
+    async (change) => {
+      const props = timelineSessionProps(timeline, 2);
+      const status = { ...props.status, ...change };
+      const row = { ...timeline.items[0] };
+      const stale = deferred<ReturnType<typeof timelinePage>>();
+      const active = deferred<ReturnType<typeof timelinePage>>();
+      props.loadPage.mockReturnValueOnce(stale.promise).mockReturnValue(active.promise);
+      const { result, rerender } = renderHook(
+        (source: typeof props) => useUnifiedTimelinePaging({
+          ...source, firstVirtualIndex: 0, lastVirtualIndex: 1,
+        }),
+        { initialProps: props },
+      );
+      expect(props.loadPage).toHaveBeenCalledTimes(1);
+      rerender({ ...props, status, initialPage: { ...props.initialPage, ...change, items: [row] } });
+      expect(props.loadPage).toHaveBeenCalledTimes(2);
+      expect(props.loadPage).toHaveBeenLastCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
+
+      await act(async () => stale.reject(new Error("stale page failure")));
+      expect(vi.getTimerCount()).toBe(0);
+      expect(props.loadPage).toHaveBeenCalledTimes(2);
+      expect(result.current.failedPage).toBeNull();
+      expect(result.current.itemAt(0)).toBe(row);
+      expect(result.current.itemAt(1)).toBeUndefined();
+
+      const page = timelinePage(status, 1);
+      await act(async () => active.resolve(page));
+      expect(result.current.itemAt(0)).toBe(row);
+      expect(result.current.itemAt(1)).toBe(page.items[0]);
+      expect(result.current.failedPage).toBeNull();
+      expect(props.loadPage).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("does not schedule a retry after unmount", async () => {
+    const props = timelineSessionProps(timeline, 2);
+    const request = deferred<ReturnType<typeof timelinePage>>();
+    props.loadPage.mockReturnValue(request.promise);
+    const { unmount } = renderHook(() => useUnifiedTimelinePaging({
+      ...props, firstVirtualIndex: 0, lastVirtualIndex: 1,
+    }));
+    expect(props.loadPage).toHaveBeenCalledTimes(1);
+    unmount();
+    await act(async () => request.reject(new Error("late page failure")));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(props.loadPage).toHaveBeenCalledTimes(1);
+  });
+});
+
 it("keeps a settled continuation when the initial page is shallow-copied", async () => {
   const props = timelineSessionProps(timeline, 2);
   const next = timelinePage(props.status, 1);

@@ -378,16 +378,191 @@ describe("connectors (acceptance 3 and 4)", () => {
   });
 });
 
+const stray = () => eventItem(9, T0 + 3_000, "warning");
+const withStray = (gaps = VIEW.gaps) =>
+  buildChainPlot({
+    chain: chainOf(fixtureEdges("exactPair"), pair()),
+    itemsById: mapOf([...pair(), stray()]),
+    ...VIEW,
+    gaps,
+    nearby: [stray()],
+  });
+
+describe("lane geometry at a measured width", () => {
+  function drawAt(plot: ChainPlot, width: number) {
+    const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+    try {
+      draw(plot);
+    } finally {
+      measured.mockRestore();
+    }
+  }
+
+  // SVG stores x as a percentage and y in px. Sample the line between its endpoints.
+  function connectorY(strength: "exact" | "candidate", x: number) {
+    const line = requireFixture(document.querySelector(`line[data-connector][data-strength="${strength}"]`));
+    const value = (key: string) => parseFloat(requireFixture(line.getAttribute(key)));
+    const fraction = (x - value("x1")) / (value("x2") - value("x1"));
+    expect(fraction).toBeGreaterThan(0);
+    expect(fraction).toBeLessThan(1);
+    return value("y1") + fraction * (value("y2") - value("y1"));
+  }
+
+  it("keeps the exact line clear of the unlinked 109 halfway between its endpoints", () => {
+    drawAt(withStray(), 400);
+    const nearby = screen.getByRole("button", { name: "109 · System, Warning, Not linked" });
+    expect(nearby.style.left).toBe("calc(50% - 12px)");
+    const y = parseFloat(nearby.style.top) + CORRELATION_MARKER_HIT_PX / 2;
+    expect(Math.abs(connectorY("exact", 50) - y)).toBeGreaterThan(
+      (CORRELATION_MARKER_PX + CONNECTOR_STYLES.exact.width) / 2,
+    );
+  });
+
+  it("keeps the dashed A–B visible alongside a longer solid A–C on the same lane", () => {
+    const items = [eventItem(1, T0), eventItem(2, T0 + 3_000), eventItem(3, T0 + 6_000)];
+    const chain = chainOf([
+      synthetic("e1", rid(1), rid(2), "candidate"),
+      synthetic("e2", rid(1), rid(3), "exact"),
+    ], items);
+    drawAt(buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW }), 400);
+    // A, B and C are at 20%, 50% and 80%. Compare the strokes halfway from A to B.
+    expect(Math.abs(connectorY("candidate", 35) - connectorY("exact", 35))).toBeGreaterThan(
+      (CONNECTOR_STYLES.candidate.width + CONNECTOR_STYLES.exact.width) / 2,
+    );
+  });
+
+  type Point = { x: number; y: number };
+
+  // On the 400 px track, include the lane offset as well as the marker's row.
+  function centre(id: string): Point {
+    const button = requireFixture(document.querySelector<HTMLElement>(`button[data-marker="${id}"]`));
+    const lane = requireFixture(button.closest<HTMLElement>("[data-lane]"));
+    return {
+      x: parseFloat(button.style.left.slice(5)) * 4,
+      y: parseFloat(lane.style.top) + parseFloat(button.style.top) + CORRELATION_MARKER_HIT_PX / 2,
+    };
+  }
+
+  function stroke(plot: ChainPlot, strength: "exact" | "candidate"): Point[] {
+    const edge = requireFixture(plot.connectors.find((link) => link.strength === strength));
+    const node = requireFixture(document.querySelector(`[data-connector][data-strength="${strength}"]`));
+    expect(node.getAttribute("stroke-dasharray")).toBe(strength === "candidate" ? "5 4" : null);
+    const points = node.getAttribute("points");
+    const value = (key: string) => parseFloat(requireFixture(node.getAttribute(key)));
+    const coords = points === null
+      ? [value("x1") * 4, value("y1"), value("x2") * 4, value("y2")]
+      : points.trim().split(/[\s,]+/).map(Number);
+    const path = Array.from({ length: coords.length / 2 }, (_, i) => ({
+      x: requireFixture(coords[2 * i]), y: requireFixture(coords[2 * i + 1]),
+    }));
+    expect(path[0]).toEqual(centre(edge.left));
+    expect(path[path.length - 1]).toEqual(centre(edge.right));
+    return path;
+  }
+
+  function clearance(path: Point[], point: Point) {
+    return Math.min(...path.slice(1).map((end, i) => {
+      const start = requireFixture(path[i]);
+      const dx = end.x - start.x;
+      const dy = end.y - start.y;
+      const x = point.x - start.x;
+      const y = point.y - start.y;
+      const t = Math.max(0, Math.min(1, (x * dx + y * dy) / (dx * dx + dy * dy || 1)));
+      return Math.hypot(x - t * dx, y - t * dy);
+    }));
+  }
+
+  it.each(["stacked", "cross-lane", "candidate branch"])("keeps the middle marker clear of the exact stroke (%s)", (mode) => {
+    const across = mode === "cross-lane";
+    const branch = mode === "candidate branch";
+    const a = eventItem(1, T0, "info", across ? "Application" : "System");
+    const b = eventItem(9, T0 + 100, "warning", across ? "Security" : "System");
+    const c = eventItem(2, T0 + 200);
+    const edges = branch
+      ? [synthetic("e1", rid(1), rid(9), "candidate"), synthetic("e2", rid(1), rid(2))]
+      : fixtureEdges("exactPair");
+    const chain = chainOf(edges, branch ? [a, b, c] : [a, c]);
+    const plot = buildChainPlot({ chain, itemsById: mapOf([a, b, c]), nearby: branch ? [] : [b], ...VIEW });
+    drawAt(plot, 400);
+    expect(plot.connectors).toHaveLength(branch ? 2 : 1);
+    expect(document.querySelectorAll("[data-connector]")).toHaveLength(plot.connectors.length);
+    const exact = stroke(plot, "exact");
+    if (branch) {
+      const candidate = stroke(plot, "candidate");
+      const gaps = candidate.slice(1).map((end, i) => {
+        const start = requireFixture(candidate[i]);
+        return clearance(exact, { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 });
+      });
+      expect(Math.max(...gaps)).toBeGreaterThan((CONNECTOR_STYLES.candidate.width + CONNECTOR_STYLES.exact.width) / 2);
+    }
+    expect(clearance(exact, centre(rid(9)))).toBeGreaterThan((CORRELATION_MARKER_PX + CONNECTOR_STYLES.exact.width) / 2);
+  });
+
+  it("keeps 72 and 76 level when only their shared channel needs ellipsis", () => {
+    const channel = "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin";
+    const items = pair().map((item, index) => item.origin.kind === "event"
+      ? { ...item, origin: { ...item.origin, channel, eventId: index === 0 ? 72 : 76 } }
+      : item);
+    const chain = chainOf(fixtureEdges("exactPair"), items);
+    drawAt(buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW }), 756);
+    const line = requireFixture(document.querySelector("line[data-connector]"));
+    expect([line.getAttribute("x1"), line.getAttribute("x2")].sort()).toEqual(["20%", "80%"]);
+    expect(line.getAttribute("y1")).toBe(line.getAttribute("y2"));
+    for (const id of ["72", "76"]) {
+      const { style } = screen.getByText(`${id} · ${channel}`, { selector: "[data-marker-label]" });
+      expect(parseFloat(style.width) * 756 / 100).toBeGreaterThanOrEqual((id.length + 1) * SIZES.label);
+    }
+  });
+
+  it("keeps ordinary captions readable when the targets are 25 px apart", () => {
+    const items = [eventItem(1, T0), eventItem(2, T0 + 625)];
+    const chain = chainOf(fixtureEdges("exactPair"), items);
+    const plot = buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW });
+    drawAt(plot, 400);
+    for (const { entry } of plot.members) {
+      const { style } = screen.getByText(entry, { selector: "[data-marker-label]" });
+      const padding = parseFloat(style.paddingInlineStart || style.paddingInlineEnd) || 0;
+      expect(parseFloat(style.width) * 4 - padding).toBeGreaterThanOrEqual(entry.length * SIZES.label / 2);
+    }
+  });
+
+  it("allows both pinned directions to wrap on a 70 px track without running into the next row", () => {
+    drawAt(exactPlot({ window: { startMs: T0 + 2_000, endMs: T0 + 3_000 } }), 70);
+    for (const text of ["101 · 2 s earlier", "102 · 3 s later"]) {
+      const label = screen.getByText(text, { selector: "[data-marker-label]" });
+      expect(label.querySelector("svg")).toBeInTheDocument();
+      expect(label.style.whiteSpace).not.toBe("nowrap");
+      const lane = requireFixture(label.closest<HTMLElement>("[data-lane]"));
+      const next = label.nextElementSibling as HTMLElement | null;
+      const bottom = parseFloat(next?.style.top ?? lane.style.height);
+      expect(bottom - parseFloat(label.style.top)).toBeGreaterThanOrEqual(2 * (SIZES.label + 2));
+    }
+  });
+
+  it.each(["24 hours", "250 ms"])("distinguishes five UTC ticks %s apart", (interval) => {
+    const items = [eventItem(1, T0), eventItem(2, T0 + 64 * 3_600_000)];
+    const plot = interval === "24 hours"
+      ? buildChainPlot({ chain: chainOf(fixtureEdges("exactPair"), items), itemsById: mapOf(items), ...VIEW })
+      : exactPlot({ window: { startMs: T0, endMs: T0 + 1_000 } });
+    drawAt(plot, 1_200);
+    const labels = Array.from(document.querySelectorAll("[data-axis] > span"), (tick) => tick.textContent);
+    expect(labels).toHaveLength(5);
+    expect(new Set(labels).size).toBe(5);
+  });
+
+  it("leaves room for the pinned arrow and distance when the next target is 25 px away", () => {
+    drawAt(exactPlot({ window: { startMs: T0 + 5_875, endMs: T0 + 7_875 } }), 400);
+    const text = "101 · 5.9 s earlier";
+    const label = screen.getByText(text, { selector: "[data-marker-label]" });
+    expect(label.querySelector("svg")).toBeInTheDocument();
+    // jsdom has no text layout. Require space for the 12 px arrow and half an em per character.
+    const width = parseFloat(label.style.width) * 400 / 100;
+    const padding = parseFloat(label.style.paddingInlineStart) || 0;
+    expect(width - padding).toBeGreaterThanOrEqual(12 + text.length * SIZES.label / 2);
+  });
+});
+
 describe("a 'Not linked' marker (acceptance 2, decision A on #838)", () => {
-  const stray = () => eventItem(9, T0 + 3_000, "warning");
-  const withStray = (gaps = VIEW.gaps) =>
-    buildChainPlot({
-      chain: chainOf(fixtureEdges("exactPair"), pair()),
-      itemsById: mapOf([...pair(), stray()]),
-      ...VIEW,
-      gaps,
-      nearby: [stray()],
-    });
 
   it("is drawn with a dotted outline, no fill and no connector, labelled by the plot", () => {
     draw(withStray());

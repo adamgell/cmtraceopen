@@ -26,7 +26,7 @@ import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-com
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useRailTextColors } from "./evtx-rail-text";
-import { formatClock, type EvtxTimeZoneMode } from "./evtx-time";
+import { eventDateKey, formatClock, formatDayClock, formatEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import type { ChainPlot, PlotConnector, PlotLane, PlotMarker } from "./evtx-correlation-view-model";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 
@@ -145,28 +145,74 @@ interface MarkerCentre {
   y: number;
 }
 
-function layoutLanes(plot: ChainPlot, width: number, rowHeight: number) {
+// Allow 5 em per eight characters in the numeric font, as for HH:mm:ss.
+const textWidth = (length: number, size: number) => length * size * 5 / 8;
+
+function layoutLanes(plot: ChainPlot, width: number, rowHeight: number, labelSize: number) {
+  // Reserve a same-lane connector's row up to its far endpoint. A shorter
+  // branch must leave that row or its stroke would coincide with the longer one.
+  const members = new Map(plot.members.map((marker) => [marker.id, marker]));
+  const reservedFor = new Map<string, PlotMarker>();
+  for (const { left, right } of plot.connectors) {
+    const a = members.get(left);
+    const b = members.get(right);
+    if (!a || !b || a.laneKey !== b.laneKey || a.placement.x === b.placement.x) continue;
+    const start = a.placement.x < b.placement.x ? a : b;
+    const end = start === a ? b : a;
+    const previous = reservedFor.get(start.id);
+    if (!previous || end.placement.x > previous.placement.x) reservedFor.set(start.id, end);
+  }
+  // Reserve the gutter and up to “101 · System” for an ordinary caption.
+  // Longer suffixes can ellipsize. Pins need the full direction and arrow.
+  const captionWidth = (marker: PlotMarker) => 12 + (marker.pinLabel === null
+    ? textWidth(Math.min(marker.entry.length, 12), labelSize)
+    : 12 + textWidth(marker.pinLabel.length + 1, labelSize));
+
   const centres = new Map<string, MarkerCentre>();
   let trackHeight = 0;
   const lanes = plot.lanes.map((lane: PlotLane) => {
     const sorted = [...lane.markers].sort(
       (a, b) => a.placement.x - b.placement.x || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
-    // Equal-sized targets free their rows in x order. Only the oldest row can be
-    // first to fit. Advance a cursor so even a whole lane of ties takes one pass.
-    const pending: { x: number; top: number; row: PlotMarker[] }[] = [];
-    let head = 0;
+    // Spans end out of order. Prefer the reserved row, then the first free row.
+    // Only the last marker of each row in this capped lane needs checking.
+    type Row = { last: PlotMarker; top: number; row: PlotMarker[] };
+    const rows: Row[] = [];
     let height = 0;
     const entries = sorted.map((marker) => {
       const x = marker.placement.x;
-      const first = pending[head];
-      const reuse = first !== undefined && x > first.x &&
-        (width === 0 || (x - first.x) * width >= CORRELATION_MARKER_HIT_PX);
-      const row: PlotMarker[] = reuse ? first.row : [];
-      const top = reuse ? first.top : height;
-      if (reuse) head += 1;
-      else height += rowHeight;
-      pending.push({ x, top, row });
+      let slot: Row | undefined;
+      for (const candidate of rows) {
+        const { last } = candidate;
+        const from = last.placement.x;
+        if (x <= from) continue;
+        const end = reservedFor.get(last.id);
+        if (end && x <= end.placement.x && end.id !== marker.id) continue;
+        if (width > 0) {
+          const gap = (x - from) * width;
+          // Facing labels share the gap, as in labelBox.
+          const space = from <= 0.5 && x > 0.5 ? gap / 2 : gap;
+          if (gap < CORRELATION_MARKER_HIT_PX || space < Math.max(captionWidth(last), captionWidth(marker))) continue;
+        }
+        if (end?.id === marker.id) {
+          slot = candidate;
+          break;
+        }
+        slot ??= candidate;
+      }
+      if (!slot) {
+        slot = { last: marker, top: height, row: [] };
+        rows.push(slot);
+        height += rowHeight;
+        // A pin too wide to share has the full track, minus its gutter, to wrap into.
+        if (width > 0 && marker.pinLabel !== null && captionWidth(marker) > width) {
+          const lines = Math.ceil((captionWidth(marker) - 12) / Math.max(labelSize, width - 12));
+          height += (lines - 1) * (labelSize + 2);
+        }
+      } else {
+        slot.last = marker;
+      }
+      const { row, top } = slot;
       const index = row.push(marker) - 1;
       centres.set(marker.id, { x, y: trackHeight + top + CORRELATION_MARKER_HIT_PX / 2 });
       return { marker, top, row, index };
@@ -224,7 +270,8 @@ function MarkerLabel({
         paddingInlineStart: gutter > 0 && !box.rightAligned ? gutter : undefined,
         paddingInlineEnd: gutter > 0 && box.rightAligned ? gutter : undefined,
         overflow: "hidden",
-        whiteSpace: "nowrap",
+        whiteSpace: pinned === null ? "nowrap" : "normal",
+        overflowWrap: "anywhere",
         textOverflow: "ellipsis",
         fontSize: `${sizes.label}px`,
         lineHeight: `${sizes.label + 2}px`,
@@ -241,27 +288,65 @@ function MarkerLabel({
   );
 }
 
+/** Keep the straight stroke unless it would cut through a third marker. */
+function connectorDetour(a: MarkerCentre, b: MarkerCentre, centres: ReadonlyMap<string, MarkerCentre>, width: number) {
+  if (!width || a.y === b.y) return;
+  const x1 = a.x * width;
+  const x2 = b.x * width;
+  const dx = x2 - x1;
+  const dy = b.y - a.y;
+  const pad = CORRELATION_MARKER_HIT_PX / 2;
+  const obstacles = [...centres.values()].filter((p) =>
+    p !== a && p !== b && p.y >= Math.min(a.y, b.y) && p.y <= Math.max(a.y, b.y),
+  );
+  const blocked = obstacles.some((p) => {
+    const x = p.x * width - x1;
+    const y = p.y - a.y;
+    const t = (x * dx + y * dy) / (dx * dx + dy * dy);
+    return t > 0 && t < 1 && Math.hypot(x - t * dx, y - t * dy) < pad;
+  });
+  if (!blocked) return;
+
+  // Turn in the gaps beside the endpoint rows. Sweep out from the midpoint
+  // once, moving the vertical leg past each intervening marker that covers it.
+  let via = (x1 + x2) / 2;
+  const direction = via <= width / 2 ? -1 : 1;
+  for (const p of obstacles.sort((u, v) => direction * (u.x - v.x))) {
+    if (p.y === a.y || p.y === b.y) continue;
+    const x = p.x * width;
+    if (Math.abs(via - x) < pad) via = x + direction * pad;
+  }
+  const start = a.y + Math.sign(dy) * pad;
+  const end = b.y - Math.sign(dy) * pad;
+  return `${x1},${a.y} ${x1},${start} ${via},${start} ${via},${end} ${x2},${end} ${x2},${b.y}`;
+}
+
 function ConnectorLine({
   connector,
   centres,
+  width,
   visuals,
 }: {
   connector: PlotConnector;
   centres: ReadonlyMap<string, MarkerCentre>;
+  width: number;
   visuals: EvtxVisualTokens;
 }) {
   const left = centres.get(connector.left);
   const right = centres.get(connector.right);
+  const points = useMemo(
+    () => left && right ? connectorDetour(left, right, centres, width) : undefined,
+    [left, right, centres, width],
+  );
   if (left === undefined || right === undefined) return null;
   const style = CONNECTOR_STYLES[connector.strength];
+  const Shape = points ? "polyline" : "line";
+  const geometry = points ? { points, fill: "none" } : { x1: pct(left.x), y1: left.y, x2: pct(right.x), y2: right.y };
   return (
-    <line
+    <Shape
+      {...geometry}
       data-connector=""
       data-strength={connector.strength}
-      x1={pct(left.x)}
-      y1={left.y}
-      x2={pct(right.x)}
-      y2={right.y}
       strokeWidth={style.width}
       strokeDasharray={style.dash}
       strokeLinecap="butt"
@@ -321,8 +406,8 @@ export function EvtxCorrelationLanes({
   const axisRef = useRef<HTMLDivElement>(null);
   const [axisWidth, setAxisWidth] = useState(0);
   const { lanes, centres, trackHeight } = useMemo(
-    () => layoutLanes(plot, axisWidth, rowHeight),
-    [plot, axisWidth, rowHeight],
+    () => layoutLanes(plot, axisWidth, rowHeight, sizes.label),
+    [plot, axisWidth, rowHeight, sizes.label],
   );
   const hasWindow = plot.window !== null;
   useLayoutEffect(() => {
@@ -400,9 +485,20 @@ export function EvtxCorrelationLanes({
   };
 
   const tickLast = plot.ticks.length - 1;
-  // Allow 5 em for HH:mm:ss and 8 px between labels. Endpoints face inward,
-  // so a centered neighbour needs another half clock of clearance.
-  const clockWidth = 5 * sizes.tick;
+  const { startMs, endMs } = plot.window;
+  const multiDay = eventDateKey(startMs, timeZoneMode) !== eventDateKey(endMs, timeZoneMode);
+  const subsecond = endMs - startMs < tickLast * 1_000;
+  const offsetChanges = timeZoneLabel(timeZoneMode, startMs) !== timeZoneLabel(timeZoneMode, endMs);
+  const tickLabels = plot.ticks.map((tick) => {
+    const clock = multiDay
+      ? formatDayClock(tick, timeZoneMode, true, true)
+      : formatClock(tick, timeZoneMode, true);
+    const fraction = subsecond ? formatEventTime(tick, timeZoneMode).slice(-4) : "";
+    const zone = offsetChanges ? ` ${timeZoneLabel(timeZoneMode, tick)}` : "";
+    return clock + fraction + zone;
+  });
+  // Endpoints face inward, so a centered neighbour needs another half label of clearance.
+  const clockWidth = textWidth(Math.max(8, ...tickLabels.map((label) => label.length)), sizes.tick);
   const spacing = 1.5 * clockWidth + 8;
   const showTick = (index: number) => {
     if (axisWidth === 0 || index === 0) return true;
@@ -477,6 +573,7 @@ export function EvtxCorrelationLanes({
                   key={`${connector.left}|${connector.right}|${connector.strength}`}
                   connector={connector}
                   centres={centres}
+                  width={axisWidth}
                   visuals={visuals}
                 />
               ))}
@@ -552,7 +649,7 @@ export function EvtxCorrelationLanes({
             data-axis=""
             style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}
           >
-            {plot.ticks.map((tick, index) => showTick(index) && (
+            {tickLabels.map((tick, index) => showTick(index) && (
               <span
                 key={index}
                 style={{
@@ -568,7 +665,7 @@ export function EvtxCorrelationLanes({
                   textOverflow: "ellipsis",
                 }}
               >
-                {formatClock(tick, timeZoneMode, true)}
+                {tick}
               </span>
             ))}
           </div>

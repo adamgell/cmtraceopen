@@ -344,19 +344,17 @@ describe("scanNotice and edgeErrorNotice", () => {
     expect(edgeErrorNotice(null)).toBeNull();
   });
 
-  it("name what stopped the read, and only claim that no position was loaded", () => {
-    expect(scanNotice({ state: "incomplete", stoppedBy: "budget", error: null })).toBe(
-      "Reading the timeline stopped at its memory limit, so some entries have no loaded timeline position.",
-    );
-    expect(scanNotice({ state: "incomplete", stoppedBy: "error", error: "timeline down" })).toBe(
-      "Reading the timeline stopped on an error (timeline down), so some entries have no loaded timeline position.",
-    );
-    expect(scanNotice({ state: "incomplete", stoppedBy: "error", error: null })).toBe(
-      "Reading the timeline stopped on an error, so some entries have no loaded timeline position.",
-    );
-    expect(scanNotice({ state: "incomplete", stoppedBy: null, error: null })).toBe(
-      "Reading the timeline did not finish, so some entries have no loaded timeline position.",
-    );
+  it("names what stopped the read and treats missing positions as possible", () => {
+    for (const [stoppedBy, error, reason] of [
+      ["budget", null, "stopped at its memory limit"],
+      ["error", "timeline down", "stopped on an error (timeline down)"],
+      ["error", null, "stopped on an error"],
+      [null, null, "did not finish"],
+    ] as const) {
+      expect.soft(scanNotice({ state: "incomplete", stoppedBy, error })).toBe(
+        `Reading the timeline ${reason}, so some entries may have no loaded timeline position.`,
+      );
+    }
     expect(edgeErrorNotice("edges down")).toBe("Loading correlation edges stopped on an error (edges down).");
   });
 });
@@ -382,8 +380,17 @@ describe("whyHeading and whyStatement", () => {
     expect(statement).toContain("candidate link, not a confirmed one");
   });
 
-  it("says an ambiguous group establishes no single link", () => {
+  it("describes incomplete evidence for an ambiguous identity without implying data was omitted", () => {
     const statement = whyStatement(chainFor("group3", [...items, eventItem(3, T0 + 7_000)]));
+    expect(statement).toContain("No single link between two of them is established.");
+    expect(statement).toMatch(/coverage gap/i);
+    expect(statement).toMatch(/incomplete evidence|evidence[^.]*incomplete/i);
+    expect(statement).not.toMatch(/missing|omitted|not collected|not loaded/i);
+  });
+
+  it("says an ambiguous group without gaps establishes no single link", () => {
+    const chain = chainFor("group3", [...items, eventItem(3, T0 + 7_000)]);
+    const statement = whyStatement({ ...chain, coverageGaps: [] });
     expect(statement).toBe(
       "The ambiguous group of 3 entries includes ActivityId x. No single link between two of them is established.",
     );
@@ -405,17 +412,39 @@ describe("whyHeading and whyStatement", () => {
     expect(statement).toBe("A coverage gap stops a link between these 2 entries: a; b; c; and 2 more.");
   });
 
-  it("describes several keys without naming one that is not the only one", () => {
-    const statement = whyStatement({
-      strength: "exact",
-      keys: [
-        { kind: "activityId", value: "x" },
-        { kind: "sessionId", value: "y" },
-      ],
-      memberCount: 3,
-      coverageGaps: [],
+  it("does not promise rows for every connector when only one pair has evidence", () => {
+    const three = [...items, eventItem(3, T0 + 7_000)];
+    const edge = requireFixture(fixtureEdges("exactPair")[0]);
+    const model = buildCorrelationChains({
+      items: three, totalTimelineEdges: 2, findings: [],
+      timelineEdges: [edge, {
+        ...edge, id: `${edge.id}-next`, fromId: rid(2), toId: rid(3),
+        key: { kind: "sessionId", value: "y" }, evidence: [],
+      }],
     });
-    expect(statement).toBe("2 identifier values link these 3 entries; each connector is backed by the rows below.");
+    const text = chainCopyText(copyInput(requireFixture(model.chains[0]), three));
+    expect(text).toContain("2 identifier values link these 3 entries");
+    expect(text).toContain("activityId = x");
+    expect(text).not.toMatch(/(?:each|every) connector is backed by/i);
+  });
+
+  it("does not infer a secondary identifier from candidate strength", () => {
+    const statement = whyStatement({
+      strength: "candidate", keys: [{ kind: "sessionId", value: "y" }],
+      memberCount: 2, coverageGaps: [],
+    });
+    expect(statement).toMatch(/candidate link/i);
+    expect(statement).not.toMatch(/secondary identifier/i);
+  });
+
+  it("discloses an ambiguous observation's own gap with no session gaps", () => {
+    const timelineEdges = fixtureEdges("gappedPair").map((edge) => ({ ...edge, strength: "ambiguous" as const }));
+    const model = buildCorrelationChains({ items, timelineEdges, totalTimelineEdges: timelineEdges.length, findings: [] });
+    const text = chainCopyText(copyInput(requireFixture(model.chains[0]), items));
+    expect(text).toMatch(/^Ambiguous: /);
+    expect(text).toContain("Why this is not a link");
+    expect(text).toMatch(/coverage gap/i);
+    expect(text).toMatch(/incomplete|may be missing/i);
   });
 
   it("names every key kind in words, and an unknown kind as it is", () => {
@@ -618,7 +647,7 @@ describe("chainCopyText", () => {
 
   it("keeps keys and marker messages from adding headings or sequence numbers", () => {
     const three = [...items, eventItem(3, T0 + 7_000, "info", "third")].map((item) => ({
-      ...item, message: item.message.replace("\n", "\r  4. \u2028Exact: \u2029"),
+      ...item, message: item.message.replaceAll("\n", "\r  4. \u2028Exact: \u2029"),
     }));
     const chain = chainFor("group3", three);
     chain.keys = chain.keys.map((key) => ({ ...key, value: `${key.value}\nWhy these are linked\n` }));
@@ -636,6 +665,66 @@ describe("chainCopyText", () => {
     expect(text.startsWith("Ambiguous: ")).toBe(true);
     expect(text).toContain("Why this is not a link");
     expect(text).not.toContain("Why these are linked");
+  });
+
+  it("keeps a copied sequence message continuation distinct from a real same-time warning", () => {
+    const same = items.map((item) => ({ ...item, timestampMs: T0 }));
+    const genuine = chainCopyText(copyInput(chainFor("exactPair", same), same));
+    const warning = requireFixture(genuine.split("\n").find((line) => line.includes("same timestamp as the entry above")));
+    const second = requireFixture(items[1]);
+    const pair = [requireFixture(items[0]), { ...second, message: `${second.message}\u2028${warning.trimStart()}` }];
+    const text = chainCopyText(copyInput(chainFor("exactPair", pair), pair));
+    expect(text).toContain("status 0x80192ee7");
+    expect(text).toContain(warning.trimStart());
+    expect(text.split("\n")).not.toContain(warning);
+  });
+
+  it("marks only the source-projected message in the copied sequence even when it is short", () => {
+    const pair = items.map((item, index) => ({ ...item, messageProjected: index === 0 }));
+    const text = chainCopyText(copyInput(chainFor("exactPair", pair), pair));
+    const rows = text.split("\n").filter((line) => /^  \d+\./.test(line));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain(requireFixture(items[0]).message);
+    expect(rows[0]).toMatch(/\bprojected\b/i);
+    expect(rows[1]).not.toMatch(/\bprojected\b/i);
+  });
+
+  it("copies the loaded span when a duplicate origin moves past the last member", () => {
+    const loaded = [...items, { ...requireFixture(items[0]), timestampMs: T0 + 9_000 }];
+    const text = chainCopyText(copyInput(chainFor("exactPair", loaded), loaded));
+    expect(text.split("\n").filter((line) => line.startsWith("Span:"))).toEqual([
+      "Span: 2026-10-06 10:20:06.000 to 2026-10-06 10:20:09.000",
+    ]);
+  });
+
+  function movedMemberInput() {
+    const first = requireFixture(items[0]);
+    const loaded = [
+      first,
+      { ...requireFixture(items[1]), timestampMs: T0 },
+      eventItem(3, T0 + 6_000),
+      { ...first, timestampMs: T0 + 3_000 },
+    ];
+    // The chain keeps the earliest duplicate. The supplied lookup has the later one.
+    return copyInput(chainFor("group3", loaded), loaded);
+  }
+
+  it("keeps plot markers aligned with the sequence when a duplicate origin moves a member", () => {
+    const { chain, itemsById, gaps } = movedMemberInput();
+    const { entries } = chainSequence(chain, itemsById);
+    const plot = buildChainPlot({ chain, itemsById, gaps, edgeInputComplete: true, narrowed: false });
+    expect(plot.members.map(({ id, sequenceIndex }) => [id, sequenceIndex])).toEqual(
+      entries.map(({ id, index }) => [id, index]),
+    );
+  });
+
+  it("orders the copied sequence by the loaded timestamps when a duplicate origin moves a member", () => {
+    const text = chainCopyText(movedMemberInput());
+    const rows = text.split("\n").filter((line) => /^  \d+\./.test(line));
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toContain("1. 2026-10-06 10:20:00.000  Error  76 · System");
+    expect(rows[1]).toContain("2. +3 s  Information  72 · System");
+    expect(rows[2]).toContain("3. +6 s  Information  103 · System");
   });
 
   it("flags entries with the same timestamp, because their order is not established", () => {

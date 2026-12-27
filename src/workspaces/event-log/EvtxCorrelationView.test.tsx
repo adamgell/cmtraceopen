@@ -1179,14 +1179,16 @@ describe("Copy as text", () => {
     {
       scenario: "overlapping groups",
       edges: fixtureEdges("sharedMember"),
-      expected: "Different identifiers group these 5 entries. No single link between two of them is established.",
+      expected: "Different identifiers group these 5 entries. No single link between two of them is established." +
+        " A coverage gap indicates incomplete evidence for this group.",
       overclaim: "5 entries share more than one identifier value",
     },
     {
       scenario: "partially loaded overlapping groups",
       edges: fixtureEdges("sharedMember").slice(0, 2),
       totalEdges: fixtureEdges("sharedMember").length,
-      expected: "The ambiguous group of 5 entries includes ActivityId x. No single link between two of them is established.",
+      expected: "The ambiguous group of 5 entries includes ActivityId x. No single link between two of them is established." +
+        " A coverage gap indicates incomplete evidence for this group.",
       overclaim: "5 entries share ActivityId x",
     },
   ])("limits the explanation to the evidence for $scenario on screen and in copied text", async ({ edges, totalEdges, expected, overclaim }) => {
