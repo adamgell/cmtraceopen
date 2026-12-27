@@ -816,6 +816,8 @@ interface LogState {
   aggregateTailGeneration: number;
   /** Basename-only startup warning for this tail generation, separate from load diagnostics. */
   watchStartNotice: { message: string } | null;
+  /** File Status ownership survives dismissal of the pane notice. */
+  watchStartStatus: { original: SourceStatus; issued: SourceStatus } | null;
   /** User-visible source loading/selection state. */
   sourceStatus: SourceStatus;
   highlightText: string;
@@ -1076,11 +1078,20 @@ function recomputeAndSetMatches(selectMatch = false): void {
   }
 }
 
+export function withoutWatchStartFailure(state: LogState) {
+  const prior = state.watchStartStatus;
+  return {
+    sourceStatus: prior?.issued === state.sourceStatus ? prior.original : state.sourceStatus,
+    watchStartNotice: null,
+    watchStartStatus: null,
+  };
+}
+
 function retireOrdinaryWatches(state: LogState) {
   return {
     ordinaryWatchEpochs: new Map<string, number>(),
     aggregateTailGeneration: state.aggregateTailGeneration + 1,
-    watchStartNotice: null,
+    ...withoutWatchStartFailure(state),
   };
 }
 
@@ -1208,6 +1219,7 @@ export const useLogStore = create<LogState>((set, get) => ({
   aggregateFiles: [],
   aggregateTailGeneration: 0,
   watchStartNotice: null,
+  watchStartStatus: null,
   sourceStatus: {
     kind: "idle",
     message: "Ready",

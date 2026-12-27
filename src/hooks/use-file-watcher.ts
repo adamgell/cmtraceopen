@@ -2,7 +2,7 @@ import { getBaseName } from "../lib/file-paths";
 import { sameFirewallControl } from "../stores/firewall-state";
 import { useEffect, useRef } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getTailSourceOpenMode, useLogStore, type SourceStatus } from "../stores/log-store";
+import { getTailSourceOpenMode, useLogStore, withoutWatchStartFailure } from "../stores/log-store";
 import {
   allocateTailWatchEpoch,
   startTail, stopTail, pauseTail, resumeTail, type TailWatchControl, type TailWatchStart,
@@ -75,26 +75,21 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
 
   const failedNames: string[] = [];
   let failedCount = 0;
-  let lastNotice = "";
 
-  // Replace this batch's warning as failures arrive. Keep the load detail intact.
-  function failureReport(sourceStatus: SourceStatus, paths: Iterable<string>, listenerFailed = false) {
+  function failureReport(state: ReturnType<typeof useLogStore.getState>, paths: Iterable<string>, listenerFailed = false) {
     for (const path of paths) {
       failedCount++;
       if (failedNames.length < 3) failedNames.push(getBaseName(path).slice(0, 120));
     }
     const more = failedCount > 3 ? ` and ${failedCount - 3} more` : "";
-    const detail = sourceStatus.detail ?? "";
-    const prior = lastNotice && detail.endsWith(lastNotice) ? detail.slice(0, -lastNotice.length).trimEnd() : detail;
+    const { sourceStatus: original } = withoutWatchStartFailure(state);
     const logs = failedCount === 1 ? "the log" : "the affected logs";
     const recovery = listenerFailed
       ? `Restart CMTrace Open, then reopen ${logs}.`
       : `Reopen ${logs} to resume.`;
-    lastNotice = `Live updates did not start for ${failedNames.join(", ")}${more}. ${recovery}`;
-    return {
-      watchStartNotice: { message: lastNotice },
-      sourceStatus: { ...sourceStatus, detail: prior ? `${prior} ${lastNotice}` : lastNotice },
-    };
+    const message = `Live updates did not start for ${failedNames.join(", ")}${more}. ${recovery}`;
+    const issued = { ...original, detail: original.detail ? `${original.detail} ${message}` : message };
+    return { watchStartNotice: { message }, watchStartStatus: { original, issued }, sourceStatus: issued };
   }
 
   function startFailed(path: string, control: TailWatchControl) {
@@ -118,7 +113,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
         firewallSources = { ...firewallSources, [path]: { ...owner, active: false } };
       }
 
-      return { ordinaryWatchEpochs, firewallSources, ...failureReport(state.sourceStatus, [path]) };
+      return { ordinaryWatchEpochs, firewallSources, ...failureReport(state, [path]) };
     });
   }
 
@@ -177,6 +172,8 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
   }
 
   if ((ordinarySources.size > 0 || firewallSourceIds.size > 0) && isCurrent()) {
+    const previous = useLogStore.getState().watchStartStatus;
+
     // Native IDs survive WebView reloads. Each source in this view shares
     // an epoch and is still addressed by its own path.
     // Reopening retries allocation but reuses the listener. Its failure takes precedence.
@@ -184,6 +181,12 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
     Promise.all([allocation, listener]).then(([epoch]) => {
       if (typeof epoch !== "number") return initializationFailed(epoch.error, false);
       if (!isCurrent()) return;
+      // Retire only the previous batch's report before any new start can fail.
+      if (previous) {
+        useLogStore.setState(state => state.watchStartStatus === previous && getTailSourceOpenMode(state) !== "merged"
+          ? withoutWatchStartFailure(state) : state);
+        if (!isCurrent()) return;
+      }
       ordinaryWatches = new Map(Array.from(ordinarySources.keys(), path => [path, epoch]));
       if (ordinaryWatches.size > 0) useLogStore.getState().beginOrdinaryWatches(ordinaryWatches);
       for (const [path, ordinaryTailSeed] of ordinarySources) {
@@ -218,10 +221,10 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
           const unavailable = new Set<string>();
           const collect = (path: string, seed?: string) => {
             const owner = state.firewallSources[path];
-            if (state.ordinaryWatchEpochs.has(path) || owner?.active) return;
+            if (state.ordinaryWatchEpochs.has(path)) return;
             if (seed !== undefined) {
               if (ordinarySources.get(path) === seed) unavailable.add(path);
-            } else if (owner && !owner.displaced && firewallSourceIds.get(path) === owner.sessionId) {
+            } else if (owner && !owner.active && !owner.displaced && firewallSourceIds.get(path) === owner.sessionId) {
               unavailable.add(path);
             }
           };
@@ -230,7 +233,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
           } else if (mode === "single-file" && state.openFilePath) {
             collect(state.openFilePath, state.ordinaryTailSeed);
           }
-          return unavailable.size ? failureReport(state.sourceStatus, unavailable, listenerFailed) : state;
+          return unavailable.size ? failureReport(state, unavailable, listenerFailed) : state;
         }
         const merged = state.mergedTabState;
         if (!mergedTails || ordinarySources.size === 0 || merged?.sourceTails !== mergedTails) return state;
