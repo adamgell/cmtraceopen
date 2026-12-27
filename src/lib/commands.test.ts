@@ -42,6 +42,8 @@ import {
   createEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
+  InvalidCommandResponseError,
+  queryEventLogAnalysisGapSources,
   queryEventLogAnalysisEdges,
   finalizeEventLogExportSession,
 } from "./commands";
@@ -2803,7 +2805,130 @@ describe("event-log analysis timeline IPC boundary", () => {
     unplacedPreview: [],
     edgesPreview: [],
     coverageGapsPreview: [],
+    coverageGapSources: null,
   };
+
+  const nearLimitSource = () => "é".repeat(256 * 1024 - 16);
+
+  async function firstPageSources(
+    totalCoverageGaps: number,
+    sources: { source: string }[],
+    totalSources: number,
+    coverageGapsPreview: { source: string; reason: string }[] = [],
+  ) {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page, offset: 0, nextOffset: 1, serializedBytes: 600_000,
+      totalCoverageGaps, coverageGapsPreview, coverageGapSources: { sources, totalSources },
+    });
+    const decoded = await queryEventLogAnalysisTimeline(page.sessionId, 0, 100);
+    expect(decoded.items).toEqual(page.items);
+    return decoded.coverageGapSources;
+  }
+
+  it("discards a distinct source total above the gap count", async () => {
+    expect(await firstPageSources(1, [{ source: "event-1" }], 2)).toBeNull();
+  });
+
+  it("discards a zero source total when gaps exist", async () => {
+    expect(await firstPageSources(1, [], 0)).toBeNull();
+  });
+
+  it("allows multiple gaps for one distinct source", async () => {
+    const sources = [{ source: "event-1" }];
+    const gaps = ["first", "second"].map(reason => ({ source: "event-1", reason }));
+    expect(await firstPageSources(2, sources, 1, gaps)).toEqual({ sources, totalSources: 1 });
+  });
+
+  it("bounds the first-page source array by serialized UTF-8 bytes", async () => {
+    const source = nearLimitSource();
+    const retained = await firstPageSources(1, [{ source }], 1);
+    expect(retained?.sources[0]?.source.length).toBe(source.length);
+    const oversized = await firstPageSources(1, [{ source: source + "é".repeat(16) }], 1);
+    expect(oversized === null).toBe(true);
+  });
+
+  describe("gap source continuation IPC", () => {
+    const request = { sessionId: page.sessionId, revision: page.revision, offset: 2 };
+    const reply = { ...request, totalSources: 4, sources: [{ source: "event-257" }] };
+    const query = () => queryEventLogAnalysisGapSources(page.sessionId, page.revision, 2);
+
+    it("includes the continuation envelope in the UTF-8 byte limit", async () => {
+      const sources = [{ source: nearLimitSource() }];
+      const oversized = { ...reply, sources };
+      const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+      expect(bytes(sources)).toBeLessThan(512 * 1024);
+      expect(bytes(oversized)).toBeGreaterThan(512 * 1024);
+      vi.mocked(invoke).mockResolvedValueOnce(oversized);
+      await expect(query().then(() => undefined)).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects a null continuation as an invalid command response", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(null);
+      await expect(query()).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("sends the session revision and source offset and decodes a short page", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(reply);
+      await expect(query()).resolves.toEqual(reply);
+      expect(invoke).toHaveBeenCalledWith("evtx_query_analysis_gap_sources", request);
+    });
+
+    it.each([
+      { sessionId: "" },
+      { revision: -1 },
+      { offset: 1.5 },
+      { sessionId: "another-session" },
+      { revision: request.revision + 1 },
+      { offset: request.offset - 1 },
+      { totalSources: Number.MAX_SAFE_INTEGER + 1 },
+      { totalSources: 2 },
+      { sources: [] },
+      { sources: [{ source: "" }] },
+      { sources: [{ source: "event-257" }, { source: "event-257" }] },
+    ])("rejects an invalid continuation (%j)", async (override) => {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, ...override });
+      const pending = query();
+      await expect(pending).rejects.toBeInstanceOf(InvalidCommandResponseError);
+      await expect(pending).rejects.toThrow("Invalid event-log analysis response: gapSourcePage");
+    });
+  });
+
+  it("decodes the first timeline page's structural gap sources", async () => {
+    const coverageGapSources = {
+      sources: [{ source: "correlation" }, { source: "event-257" }],
+      totalSources: 257,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page,
+      offset: 0,
+      nextOffset: 1,
+      totalCoverageGaps: 257,
+      coverageGapSources,
+    });
+
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 100)).resolves.toMatchObject({
+      coverageGapSources,
+    });
+  });
+
+  it.each([
+    undefined,
+    { sources: [{ source: "" }], totalSources: 1 },
+    { sources: [{ source: "event-257" }, { source: "event-257" }], totalSources: 2 },
+    { sources: [], totalSources: -1 },
+  ])("keeps the timeline usable when structural gap sources are missing or invalid (%j)", async (coverageGapSources) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page,
+      offset: 0,
+      nextOffset: 1,
+      coverageGapSources,
+    });
+
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 100)).resolves.toMatchObject({
+      items: page.items,
+      coverageGapSources: null,
+    });
+  });
 
   it("accepts a variable-size page with an exact next offset", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(page);
