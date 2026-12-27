@@ -46,6 +46,7 @@ import {
 } from "../workspaces/event-log/evtx-coverage";
 import {
   assertUnifiedTimelineShape,
+  timelineOriginId,
   type TimelineCorrelationEdge,
   type TimelineCoverageGap,
   type TimelineItem,
@@ -2696,6 +2697,54 @@ export async function queryEventLogAnalysisTimelineWindow(
   });
 }
 
+/** Check a decoded page against the ID range consumed by OriginIndex::page. */
+export function originPageMatchesRequest(
+  page: EventLogAnalysisTimelineOrigins,
+  originIds: readonly string[],
+  offset: number,
+  occurrenceOffset: number,
+): boolean {
+  const { nextOffset, nextOccurrenceOffset, items, notFoundIds } = page;
+  const end = nextOffset ?? originIds.length;
+  if (
+    page.offset !== offset || page.occurrenceOffset !== occurrenceOffset ||
+    originIds.length > EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE ||
+    ![offset, occurrenceOffset, end, nextOccurrenceOffset].every(
+      (n) => isNonNegativeCommandCount(n) && n <= 0xffff_ffff,
+    ) ||
+    offset > end || (offset === originIds.length && occurrenceOffset !== 0) ||
+    (nextOffset === null
+      ? nextOccurrenceOffset !== 0
+      : end >= originIds.length || items.length + notFoundIds.length === 0)
+  ) return false;
+
+  // Rust skips repeated IDs, including those seen before this page. Both
+  // output arrays retain request order, with adjacent hits for each ID.
+  const seen = new Set(originIds.slice(0, offset));
+  const hits = items.map(({ origin }) => timelineOriginId(origin));
+  let row = 0;
+  let miss = 0;
+  for (let i = offset; i < originIds.length && i <= end; i++) {
+    const id = originIds[i];
+    const skipped = i === offset ? occurrenceOffset : 0;
+    if (seen.has(id)) {
+      if (skipped !== 0 || i === nextOffset) return false;
+      continue;
+    }
+    seen.add(id);
+    const start = row;
+    while (row < hits.length && hits[row] === id) row++;
+    if (i === nextOffset) {
+      // The cursor names the first occurrence still outstanding for this ID.
+      if (nextOccurrenceOffset !== skipped + (row - start)) return false;
+    } else if (row === start) {
+      if (skipped !== 0 || notFoundIds[miss] !== id) return false;
+      miss++;
+    }
+  }
+  return row === hits.length && miss === notFoundIds.length;
+}
+
 /** Placed origin matches and explicit misses, bounded to the supplied analysis revision. */
 export async function queryEventLogAnalysisTimelineOrigins(
   sessionId: string,
@@ -2704,16 +2753,17 @@ export async function queryEventLogAnalysisTimelineOrigins(
   offset: number,
   occurrenceOffset: number,
 ): Promise<EventLogAnalysisTimelineOrigins> {
+  const requestedIds = [...originIds];
   const page = await invokeCommand("evtx_query_analysis_timeline_origins", {
     sessionId,
     revision,
-    originIds,
+    originIds: requestedIds,
     offset,
     occurrenceOffset,
   });
   if (
     page.sessionId !== sessionId || page.revision !== revision ||
-    page.offset !== offset || page.occurrenceOffset !== occurrenceOffset
+    !originPageMatchesRequest(page, requestedIds, offset, occurrenceOffset)
   ) {
     throw new InvalidCommandResponseError("Invalid event-log analysis response: originPage request mismatch");
   }

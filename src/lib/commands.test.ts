@@ -2980,6 +2980,51 @@ describe("event-log analysis window and edge IPC boundary", () => {
       recordId,
     },
   });
+  describe("origin replies for the submitted ID list", () => {
+    const item = eventItem(100, 11);
+    const id = item.origin.stableId;
+    const other = eventItem(200, 12);
+    const otherId = other.origin.stableId;
+    const reply = {
+      sessionId: "analysis-session", revision: 4, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+      items: [item], notFoundIds: [], serializedBytes: 2_048,
+    };
+
+    it("rejects a one-hit continuation beyond the native u32 occurrence range", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce({
+        ...reply, occurrenceOffset: 0xffff_ffff, nextOffset: 0,
+        nextOccurrenceOffset: 0x1_0000_0000, omittedBy: "bytes",
+      });
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [id], 0, 0xffff_ffff,
+      )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects a hit matching only a later mutation of the caller's ID list", async () => {
+      const ids = [id];
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, items: [other] });
+      const pending = queryEventLogAnalysisTimelineOrigins(reply.sessionId, reply.revision, ids, 0, 0);
+      ids[0] = otherId;
+      await expect(pending).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects an empty terminal reply while one distinct ID remains", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, offset: 1, items: [] });
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [otherId, id, otherId, id], 1, 0,
+      )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("keeps both hits for the remaining ID and skips repetitions of the processed prefix", async () => {
+      const matches = { ...reply, offset: 1, items: [item, eventItem(101, 11)] };
+      vi.mocked(invoke).mockResolvedValueOnce(matches);
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [otherId, id, otherId, id], 1, 0,
+      )).resolves.toMatchObject(matches);
+    });
+  });
+
   it("sends the revision and cursor and keeps explicit missing origin IDs", async () => {
     const item = eventItem(100, 11);
     const reply = {
@@ -3050,6 +3095,70 @@ describe("event-log analysis window and edge IPC boundary", () => {
     await expect(queryEventLogAnalysisTimelineOrigins(
       "analysis-session", 4, ["absent", item.origin.stableId], 1, 0,
     )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+  });
+
+  describe("origin lookup request coverage", () => {
+    const first = eventItem(100, 11);
+    const repeat = eventItem(101, 11);
+    const last = eventItem(200, 12);
+    const id = first.origin.stableId;
+    const ids = ["prior", id, id, "absent", "prior", last.origin.stableId, id];
+    const complete = { items: [first, last], notFoundIds: ["absent"] };
+    const capped = { nextOffset: 5, omittedBy: "bytes" };
+
+    function query(reply: object, offset = 1, occurrenceOffset = 0) {
+      vi.mocked(invoke).mockResolvedValueOnce({
+        sessionId: "analysis-session", revision: 4, offset, occurrenceOffset,
+        nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+        items: [], notFoundIds: [], serializedBytes: 2_048, ...reply,
+      });
+      return queryEventLogAnalysisTimelineOrigins("analysis-session", 4, ids, offset, occurrenceOffset);
+    }
+
+    it.each([
+      ["stalled cursor", { ...capped, nextOffset: 1 }],
+      ["backwards cursor", { ...capped, nextOffset: 0 }],
+      ["cursor past the final ID", { ...complete, ...capped, nextOffset: ids.length }],
+      ["cursor on a repeated ID", { ...capped, items: [first], nextOffset: 2 }],
+      ["wrong partial occurrence count", { ...complete, ...capped, nextOccurrenceOffset: 2 }],
+      ["row beyond the cursor", { ...complete, ...capped }],
+      ["skipped ID before the cursor", { ...capped, items: [first] }],
+      ["unaccounted terminal ID", { ...complete, items: [first] }],
+      ["unrelated row", { ...complete, items: [first, last, eventItem(300, 13)] }],
+      ["unrelated miss", { ...complete, notFoundIds: ["absent", "other"] }],
+      ["already consumed miss", { ...complete, notFoundIds: ["absent", "prior"] }],
+      ["found and missing ID", { ...complete, notFoundIds: ["absent", id] }],
+      ["duplicate miss", { ...complete, notFoundIds: ["absent", "absent"] }],
+    ] as const)("rejects a reply with a %s", async (_name, reply) => {
+      await expect(query(reply)).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects a miss or a nonadvancing occurrence for a resumed ID", async () => {
+      await expect(query({ items: [last], notFoundIds: [id, "absent"] }, 1, 2))
+        .rejects.toBeInstanceOf(InvalidCommandResponseError);
+      await expect(query({ ...capped, nextOffset: 1, nextOccurrenceOffset: 2 }, 1, 2))
+        .rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("skips duplicate IDs from this page and the consumed prefix", async () => {
+      const reply = { ...capped, items: [first], notFoundIds: ["absent"] };
+      await expect(query(reply)).resolves.toMatchObject(reply);
+      await expect(query({ items: [last] }, 5)).resolves.toMatchObject({ items: [last] });
+    });
+
+    it("counts occurrences only for the ID being continued", async () => {
+      const resumed = { ...capped, items: [first, repeat], nextOffset: 1, nextOccurrenceOffset: 4 };
+      await expect(query(resumed, 1, 2)).resolves.toMatchObject(resumed);
+      const later = { ...complete, ...capped, nextOccurrenceOffset: 1 };
+      await expect(query(later, 1, 2)).resolves.toMatchObject(later);
+    });
+
+    it("counts a miss as progress and accepts an exhausted suffix", async () => {
+      const misses = { ...capped, notFoundIds: ["absent"] };
+      await expect(query(misses, 3)).resolves.toMatchObject(misses);
+      await expect(query({}, 6)).resolves.toMatchObject({ items: [], notFoundIds: [], nextOffset: null });
+      await expect(query({}, ids.length)).resolves.toMatchObject({ nextOffset: null });
+    });
   });
 
   const windowReply = {
