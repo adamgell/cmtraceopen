@@ -9,6 +9,9 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (command: string) => command === "load_markers" ? null : []),
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
 }));
@@ -19,6 +22,7 @@ import { MAX_LOG_LIST_FONT_SIZE, MIN_LOG_LIST_FONT_SIZE } from "../../lib/log-ac
 import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 import EvtxCorrelationView from "./EvtxCorrelationView";
+import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import EvtxRailChains from "./EvtxRailChains";
 import cardSource from "./EvtxRailChainCard.tsx?raw";
 import tabSource from "./EvtxRailChains.tsx?raw";
@@ -88,6 +92,7 @@ function mixed(extra: Partial<DataOptions> = {}) {
 
 function pair(extra: Partial<DataOptions> = {}) {
   return makeData({
+    inputRecords: extra.updating ? [] : useEvtxStore.getState().records,
     items: [eventItem(1, T0, "error", "first failed"), eventItem(2, T0 + 6_000, "info", "second ok")],
     edges: fixtureEdges("exactPair"),
     ...extra,
@@ -169,6 +174,31 @@ describe("Chains Retry", () => {
     expect(panel.contains(document.activeElement)).toBe(true);
     expect(useEvtxCorrelationStore.getState().selectedChainId).toBeNull();
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+  });
+
+  it.each(["owned", "outside", "blur", "background"] as const)("respects focus when a live refresh removes Retry without activation (%s)", (mode) => {
+    const retry = vi.fn();
+    const data = pair({ edgeState: { error: "edges down", complete: false }, retry });
+    const outside = armTab("table");
+    const { update } = show(data);
+    const button = retryButton();
+    button.focus();
+    expect(button).toHaveFocus();
+    if (mode === "outside") outside.focus();
+    if (mode === "blur") button.blur();
+    const active = vi.spyOn(document, "hasFocus").mockReturnValue(mode !== "background");
+    try {
+      update({ ...data, stage: "pending", updating: true });
+      expect(button).not.toBeInTheDocument();
+      expect(retry).not.toHaveBeenCalled();
+      const panel = screen.getByTestId("rail-chains");
+      expect(panel).toHaveAttribute("aria-busy", "true");
+      if (mode === "owned") expect(panel).toHaveFocus();
+      else if (mode === "outside") expect(outside).toHaveFocus();
+      else expect(document.activeElement).toBe(document.body);
+    } finally {
+      active.mockRestore();
+    }
   });
 
   it("respects focus leaving during a retry and selects no returned chain", () => {
@@ -715,6 +745,41 @@ describe("the Not placed card", () => {
   });
 });
 
+it("does not mark an old chain for a replacement selected in Details before Chains reopens", async () => {
+  const first = { ...recordFor(1), timestampEpoch: T0, message: "first failed" };
+  const second = { ...recordFor(2), timestampEpoch: T0 + 6_000, message: "second ok" };
+  const original = [first, second];
+  seedStore(original);
+  useEvtxStore.setState({ selectedRecordId: first.id });
+  const data = pair({ inputRecords: original, stage: "scanning" });
+  const rail = (value: EvtxCorrelationData, records: EvtxRecord[]) => (
+    <EvtxCorrelationProvider value={value}>
+      <EvtxInsightsRail summary={null} records={records} />
+    </EvtxCorrelationProvider>
+  );
+  const view = render(rail(data, original));
+  await screen.findByTestId("rail-chains");
+  expect(card()).toHaveAttribute("aria-current", "true");
+  expect(card().getAttribute("aria-label")).toContain("contains the selected entry");
+
+  fireEvent.click(screen.getByRole("tab", { name: "Event 101" }));
+  expect(screen.queryByTestId("rail-chains")).toBeNull();
+  const replacement = { ...first, message: recordFor(1).message };
+  const next = [replacement, second];
+  act(() => useEvtxStore.setState({ records: next, selectedRecordId: null }));
+  view.rerender(rail({
+    ...data, stage: "pending", updating: true, inputRecords: [],
+    counts: data.counts && { ...data.counts, updating: true },
+  }, next));
+  act(() => useEvtxStore.getState().setSelectedRecordId(replacement.id));
+  expect(screen.getByRole("tab", { name: "Event 101" })).toHaveAttribute("aria-selected", "true");
+  fireEvent.click(screen.getByRole("tab", { name: /^Chains/ }));
+  await screen.findByTestId("rail-chains");
+  expect(card()).toHaveAttribute("aria-busy", "true");
+  expect.soft(card()).not.toHaveAttribute("aria-current");
+  expect(card().getAttribute("aria-label")).not.toContain("contains the selected entry");
+});
+
 describe("the chain of the selected event", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -738,6 +803,7 @@ describe("the chain of the selected event", () => {
     seedStore([{ ...recordFor(9), originKind: "log", sourceLabel: line.origin.file, provider: "", computer: "", timestampEpoch: line.timestampMs }]);
     useEvtxStore.setState({ selectedRecordId: 9 });
     show(makeData({
+      inputRecords: useEvtxStore.getState().records,
       items: [eventItem(1, T0), line],
       edges: [synthetic("e1", rid(1), timelineOriginId(line.origin))],
     }));
@@ -748,8 +814,11 @@ describe("the chain of the selected event", () => {
   it("rechecks the selected entry when only its placement changes during a rebuild", () => {
     seedStore([{ ...recordFor(1), timestampEpoch: T0 }]);
     useEvtxStore.setState({ selectedRecordId: 1 });
-    const first = pair({ updating: true });
-    const view = show(first);
+    const current = pair();
+    const view = show(current);
+    const first = { ...current, updating: true, inputRecords: [] };
+    view.update(first);
+    expect(card()).toHaveAttribute("aria-busy", "true");
     expect(card()).toHaveAttribute("aria-current", "true");
     const itemsById = new Map(first.itemsById);
     itemsById.set(rid(1), { ...itemsById.get(rid(1))!, timestampMs: T0 + 1 });

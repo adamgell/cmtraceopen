@@ -59,6 +59,7 @@ function scene() {
   ];
   const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000, numberOf(id) % 2 === 0 ? "error" : "warning"));
   return makeData({
+    inputRecords: useEvtxStore.getState().records,
     items,
     edges,
     totalEdges: edges.length + 5,

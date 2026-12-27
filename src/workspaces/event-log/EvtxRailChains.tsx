@@ -18,7 +18,7 @@
  *   when exactly one entry names the record.
  * - A tab left and come back to starts closed and at the top: nothing here is kept across a switch.
  */
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Link, tokens } from "@fluentui/react-components";
 import { ArrowRight12Regular } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -44,6 +44,7 @@ import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import type { EvtxRecord } from "./types";
 import type { TimelineItem } from "./unified-timeline";
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { useUnreadSources } from "./useUnreadSources";
@@ -79,7 +80,15 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const unreadSources = useUnreadSources();
   const selectedRecord = useEvtxStore((s) => findRecordById(s.records, s.selectedRecordId));
-  const record = useThrottledValue(selectedRecord, DERIVATION_THROTTLE_MS);
+  // The hook releases the submitted rows during a refresh. Keep only weak membership for this session.
+  const [submitted, setSubmitted] = useState<{ key: string; members: WeakSet<EvtxRecord> } | null>(null);
+  if (!data.updating && (submitted?.key ?? null) !== data.builtFor) {
+    setSubmitted(data.builtFor === null ? null : { key: data.builtFor, members: new WeakSet(data.inputRecords) });
+  }
+  const throttled = useThrottledValue(selectedRecord, DERIVATION_THROTTLE_MS);
+  const record = throttled !== null && throttled === selectedRecord &&
+    submitted !== null && submitted.key === data.builtFor && submitted.members.has(throttled)
+    ? throttled : null;
   const selectedRowId = useMemo(
     () => selectedRecordRowId(record, data),
     // The displayed snapshot includes placed and unplaced origins.
@@ -118,10 +127,20 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   } as const;
 
   const panelRef = useRef<HTMLDivElement>(null);
+  const retryRef = useRef<HTMLButtonElement>(null);
+  // React clears the ref before an automatic refresh removes the focused button.
+  const bindRetry = useCallback((button: HTMLButtonElement | null) => {
+    const previous = retryRef.current;
+    if (!button && previous && previous.ownerDocument.activeElement === previous && previous.ownerDocument.hasFocus()) {
+      panelRef.current?.focus({ preventScroll: true });
+    }
+    retryRef.current = button;
+  }, []);
   const panelProps = { role: "group", "aria-label": "Chains", tabIndex: -1, style: shell } as const;
   const retryButton = (
     <div>
       <Button
+        ref={bindRetry}
         size="small"
         appearance="secondary"
         onClick={(event) => {
