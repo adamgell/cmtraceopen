@@ -113,8 +113,24 @@ describe("archive record link counts", () => {
     expect(result.unknownRecords.size).toBe(2);
     expect(recordLinkStatus(result, zero)).toEqual({ kind: "unknown" });
     expect(recordLinkStatus(result, missing)).toEqual({ kind: "unknown" });
-    expect(recordLinkStatus(result, rows[0]!)).toEqual({ kind: "none" });
+    const firstRow = rows[0];
+    if (!firstRow) throw new Error("Expected a performance fixture row");
+    expect(recordLinkStatus(result, firstRow)).toEqual({ kind: "none" });
     expect(reads).toBeLessThanOrEqual(8 * (records.length + origins.size));
+  });
+
+  it.each(["Unknown", "\u0085 "])("keeps a compatible row with missing computer evidence unknown for an unresolved gap %#", (computer) => {
+    const missing = { ...original, computer };
+    const differentHost = { ...original, computer: "DESKTOP-02" };
+    const differentChannel = { ...other, computer };
+    const records = [original, missing, differentHost, differentChannel];
+    const unresolved = { ...first, stableId: "unresolved", inputOrdinal: records.length };
+    const gaps = classifyCoverageGaps([{ source: unresolved.stableId }], 1);
+    const result = links([first, unresolved], records, records, { ...complete, gaps });
+    expect(recordLinkStatus(result, original)).toEqual({ kind: "linked", count: 1, atLeast: true });
+    expect(recordLinkStatus(result, differentHost)).toEqual({ kind: "none" });
+    expect(recordLinkStatus(result, differentChannel)).toEqual({ kind: "none" });
+    expect(recordLinkStatus(result, missing)).toEqual({ kind: "unknown" });
   });
 
   it("limits a missing event ID wildcard to its compatible source", () => {

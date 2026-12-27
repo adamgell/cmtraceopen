@@ -7,7 +7,7 @@ import {
   type OriginResolution,
 } from "./evtx-origin-record";
 import { resolveLookupOrigin, type OriginLookup } from "./evtx-origin-scope";
-import { provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
+import { normalizedProvenance, provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
 import type { EvtxRecord } from "./types";
 import type { TimelineOrigin } from "./unified-timeline";
 
@@ -57,7 +57,8 @@ function couldName(origin: EventOrigin, row: EvtxRecord): boolean {
     && (origin.providerMissing || row.providerMissing || timelineTextMatches(origin.provider, row.provider, "provider"))
     && timelineTextMatches(origin.source, row.sourceLabel)
     && timelineTextMatches(origin.channel, row.channel, "channel")
-    && (origin.machine === null || provenanceAgrees(origin.machine, row.computer));
+    && (origin.machine === null || normalizedProvenance(row.computer) === null
+      || provenanceAgrees(origin.machine, row.computer));
 }
 
 export function linkCountsByRecord(
