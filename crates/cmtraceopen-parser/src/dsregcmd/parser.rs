@@ -1,7 +1,9 @@
 use regex::Regex;
 
 use crate::dsregcmd::models::DsregcmdFacts;
-use crate::intune::apps::windows::common::{starts_redacted_field, wrapped_credential_value};
+use crate::intune::apps::windows::common::{
+    is_redaction_token, starts_redacted_field, wrapped_credential_value,
+};
 use std::sync::OnceLock;
 
 fn field_line_re() -> &'static Regex {
@@ -148,6 +150,10 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
     let id = matches!(key, "tenantid" | "deviceid");
     if id && !single_id_token(row) {
         return None;
+    }
+    // The colon in a complete mask belongs to the wrapped identity.
+    if row.starts_with('[') && row.ends_with(']') && is_redaction_token(row) {
+        return Some(start..start + line.len());
     }
     let braced_id = id && row.ends_with('}');
     if row.starts_with('[')

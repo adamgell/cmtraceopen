@@ -1184,13 +1184,25 @@ mod windows {
         fs::write(root.join("dsregcmd-status.txt"), &status).unwrap();
         fs::create_dir_all(root.join("evidence/registry")).unwrap();
         fs::write(root.join("evidence/registry/cdj-joininfo.reg"), registry).unwrap();
+        let export = || {
+            tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+                root.to_string_lossy().into_owned(),
+                destination.path().to_string_lossy().into_owned(),
+            ))
+        };
+
+        // Masking the unjoined user's SID would erase builtin-admin-cannot-join.
+        let error = export().expect_err("preserve the built-in Administrator finding");
+        assert!(error.to_string().contains("status diagnostics"));
+        assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+        assert!(fs::read(root.join("dsregcmd-status.txt")).unwrap() == status.as_bytes());
+
+        // Changing just the join flag lets the same identities be inventoried safely.
+        let status = status.replacen("AzureAdJoined : NO", "AzureAdJoined : YES", 1);
+        fs::write(root.join("dsregcmd-status.txt"), &status).unwrap();
         let raw = read_artifacts(root);
         let identities = bundle_identities(root, &status, &raw);
-        let exported = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
-            root.to_string_lossy().into_owned(),
-            destination.path().to_string_lossy().into_owned(),
-        ))
-        .expect("export synthetic identity bundle");
+        let exported = export().expect("export synthetic identity bundle");
         let values = |artifacts: &[(String, String)]| {
             artifacts
                 .iter()
