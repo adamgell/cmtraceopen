@@ -295,8 +295,8 @@ impl UnplacedItem {
         use crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER;
 
         let mut message = redact_event_message(text);
-        let message_compacted =
-            message.len() > MAX_TIMELINE_MESSAGE_BYTES || message == REDACTION_OVERSIZE_MARKER;
+        let message_compacted = message.len() > MAX_TIMELINE_MESSAGE_BYTES
+            || (message == REDACTION_OVERSIZE_MARKER && text != REDACTION_OVERSIZE_MARKER);
         if message.len() > MAX_TIMELINE_MESSAGE_BYTES {
             let prefix = diagnosis_display_text_prefix(
                 &message,
@@ -2323,9 +2323,10 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
             }
         }
     }
-    let input_record_count = timeline.input_record_count;
-    *timeline = merge_projected(placed, unplaced);
-    timeline.input_record_count = input_record_count;
+    // Standalone logs do not change native record ordinals, correlations or coverage.
+    let sorted = merge_projected(placed, unplaced);
+    timeline.items = sorted.items;
+    timeline.unplaced = sorted.unplaced;
 }
 fn key_part(value: &str) -> String {
     format!("{}:{value}", value.len())

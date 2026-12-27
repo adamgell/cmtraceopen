@@ -85,6 +85,56 @@ fn unplaced_service_preview_redacts_complete_addresses_and_marks_transport_omiss
 }
 
 #[test]
+fn omitted_mdm_message_does_not_claim_the_source_lacked_status() {
+    let mut omitted = mdm_success_record(17);
+    let mut control = mdm_success_record(18);
+    for event in [&mut omitted, &mut control] {
+        event.timestamp.clear();
+        event.timestamp_epoch = None;
+        event.event_data.clear();
+    }
+    omitted.message =
+        "Message omitted by the analysis transport limit …[truncated:027f87c77529574b]".into();
+    control.message = "MDM enrollment event received".into();
+
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    session
+        .append_inputs(
+            vec![
+                EventLogAnalysisRecordInput {
+                    record: omitted,
+                    original_serialized_bytes: Some(12 * 1024 * 1024),
+                    message_omitted: true,
+                },
+                EventLogAnalysisRecordInput::complete(control),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(session.finalize().unwrap().total_unplaced, 2);
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert!(summary.coverage_gaps.iter().any(|gap| {
+        gap.source == DIAGNOSIS_INPUT_PROJECTION_SOURCE && gap.state == CoverageState::Capped
+    }));
+
+    let findings = summary
+        .findings
+        .iter()
+        .chain(summary.events.iter().flat_map(|event| &event.findings));
+    let absent_owners: BTreeSet<_> = summary
+        .coverage_gaps
+        .iter()
+        .chain(findings.flat_map(|finding| &finding.coverage_gaps))
+        .filter(|gap| gap.state == CoverageState::Absent)
+        .map(|gap| match gap.evidence.as_slice() {
+            [EvidenceRef::Event(event)] => (event.record_id, event.input_record_index),
+            _ => panic!("expected one MDM event citation for {gap:?}"),
+        })
+        .collect();
+    assert_eq!(absent_owners, BTreeSet::from([(18, Some(1))]));
+}
+
+#[test]
 fn unplaced_preview_bounds_both_messages_without_losing_navigation() {
     let lead = "Enrollment failed for ";
     let upn = "jane.doe@long-identity.fixture.redaction-boundary.example.invalid";

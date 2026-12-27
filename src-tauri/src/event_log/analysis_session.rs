@@ -365,6 +365,15 @@ impl EventLogAnalysisSession {
                     message_omitted,
                 );
 
+            // The timeline owns the transport notice. It supplies no diagnostic evidence.
+            if message_omitted {
+                if record.origin_kind == EvtxOriginKind::Log
+                    || (record.event_data.is_empty() && record.raw_xml.is_empty())
+                {
+                    continue;
+                }
+                record.message.clear();
+            }
             match record.origin_kind {
                 EvtxOriginKind::Event => {
                     if relevant_event {
@@ -436,6 +445,9 @@ impl EventLogAnalysisSession {
                 .as_mut()
                 .expect("active builder checked above")
                 .push_analysis_log_entry(&entry, message_omitted);
+            if message_omitted {
+                continue;
+            }
             if self.admitted_text_entries >= MAX_DIAGNOSIS_TEXT_ENTRIES {
                 self.omitted_text_entries += 1;
                 continue;
@@ -849,7 +861,7 @@ impl EventLogAnalysisSession {
                         DIAGNOSIS_INPUT_PROJECTION_SOURCE,
                         CoverageState::Capped,
                         format!(
-                            "{} rows totaling {} original serialized bytes were transport-projected to {} bytes; diagnosis used their bounded projected fields and cannot prove omitted fields were neutral.",
+                            "{} rows totaling {} original serialized bytes were transport-projected to {} bytes; diagnosis cannot establish whether omitted fields were neutral.",
                             self.projected_row_count,
                             self.projected_original_bytes,
                             self.projected_retained_bytes,
@@ -1095,6 +1107,9 @@ fn sanitize_malformed_timeline_record(record: &mut EvtxRecord) {
     record.user_sid = None;
     record.process_id = None;
     record.process_start_time = None;
+    if let std::borrow::Cow::Owned(masked) = super::timeline::masked_event_summary(record) {
+        record.message = masked;
+    }
     record.event_data.clear();
     record.mapped.clear();
     record.raw_xml.clear();

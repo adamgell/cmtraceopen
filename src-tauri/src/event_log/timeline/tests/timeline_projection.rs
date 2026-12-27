@@ -570,6 +570,50 @@ fn missing_record_identity_distinguishes_unknown_time_from_epoch_zero() {
 }
 
 #[test]
+fn unplaced_fallback_masks_identifiers_cut_mid_value() {
+    use super::super::super::{models::EvtxField, rendered::build_event_data_summary};
+
+    for (value, fragment) in [
+        ("jane.doe@example.invalid", "jane.doe"),
+        ("S-1-5-21-397955417-626881126-188441444-1010", "S-1-5-21"),
+    ] {
+        let mut event = record(None, "", EvtxLevel::Error);
+        event.event_record_id_text = Some(event.event_record_id.to_string());
+        event.event_data = vec![
+            EvtxField {
+                name: "Status".into(),
+                value: "Failure".into(),
+            },
+            EvtxField {
+                name: "Message".into(),
+                value: format!("{} {value}", "x".repeat(68)),
+            },
+            EvtxField {
+                name: "ErrorCode".into(),
+                value: "0x80070005".into(),
+            },
+        ];
+        event.message = build_event_data_summary(&event.event_data);
+        assert!(event.message.contains(&format!("{fragment}...; ErrorCode")));
+
+        let timeline = build(&[], std::slice::from_ref(&event));
+        assert_eq!(timeline.unplaced.len(), 1);
+        let row = &timeline.unplaced[0];
+        assert_eq!(row.origin, origin_of(&event, 0));
+        assert!(!row.message_projected);
+        let wire = serde_json::to_value(row).unwrap();
+        assert_eq!(wire["reason"], "missingTimestamp");
+        assert_eq!(wire["origin"]["kind"], "event");
+        assert_eq!(wire["origin"]["recordId"], event.event_record_id);
+        assert_eq!(wire["origin"]["inputOrdinal"], 0);
+        let message = wire["message"].as_str().unwrap();
+        assert!(message.contains("Status: Failure"));
+        assert!(message.contains("ErrorCode: 0x80070005"));
+        assert!(!wire.to_string().contains(fragment), "leaked {fragment}");
+    }
+}
+
+#[test]
 fn unplaced_utf8_previews_distinguish_clipping_from_omission() {
     let seed = "ordinary informational event ".repeat(320);
     let prefix = format!("{}山", &seed[..8_184]);
@@ -694,4 +738,98 @@ fn restored_builder_returns_the_same_index_as_the_event_origin() {
     };
     assert_eq!(*input_ordinal, Some(2));
     assert_eq!(Some(index), *input_ordinal);
+}
+
+fn assert_parser_append_preserves_native_state(restore: bool, logs: &[LogEntry]) {
+    use cmtraceopen_parser::unified_timeline::{
+        append as append_logs, TimelineCorrelationCoverageState, TimelineCorrelationStrength,
+    };
+
+    let mut first = record(1_000, "first", EvtxLevel::Information);
+    first.activity_id = Some("{activity}".into());
+    let mut second = record(2_000, "second", EvtxLevel::Error);
+    second.activity_id = first.activity_id.clone();
+    second.event_record_id += 1;
+    let text = "ordinary informational event ".repeat(320);
+    let mut undated = record(None, &text, EvtxLevel::Information);
+    undated.event_record_id += 2;
+    undated.process_id = Some(123);
+    undated.process_start_time = Some("not-a-timestamp".into());
+    let native = build(&[], &[first, second, undated]);
+    assert_eq!(native.projection.compacted_items, 1);
+    assert_eq!(native.edges.len(), 1);
+    assert_eq!(native.edges[0].strength, TimelineCorrelationStrength::Exact);
+    assert_eq!(
+        native.edges[0].coverage.state,
+        TimelineCorrelationCoverageState::Covered
+    );
+    let id = origin_id(&native.unplaced[0].origin);
+    assert!(native.coverage_gaps.iter().any(|gap| gap.source == id));
+    assert!(native
+        .coverage_gaps
+        .iter()
+        .any(|gap| gap.source == TIMELINE_ITEM_PROJECTION_SOURCE));
+
+    let mut timeline = if restore {
+        serde_json::from_value(serde_json::to_value(&native).unwrap()).unwrap()
+    } else {
+        native.clone()
+    };
+    let compacted = timeline.projection.compacted_items;
+    append_logs(&mut timeline, logs);
+    assert_eq!(timeline.input_record_count, 3);
+    assert_eq!(timeline.unplaced.len(), 1 + logs.len());
+    let retained = timeline
+        .unplaced
+        .iter()
+        .find(|row| origin_id(&row.origin) == id)
+        .unwrap();
+    assert!(matches!(
+        &retained.origin,
+        TimelineOrigin::Event {
+            input_ordinal: Some(2),
+            ..
+        }
+    ));
+    assert_eq!(retained.message, native.unplaced[0].message);
+    assert_eq!(timeline.projection.compacted_items, compacted);
+    assert_eq!(timeline.coverage_gaps, native.coverage_gaps);
+    assert_eq!(timeline.edges, native.edges);
+}
+
+#[test]
+fn parser_append_empty_preserves_native_projection() {
+    assert_parser_append_preserves_native_state(false, &[]);
+}
+
+#[test]
+fn parser_append_preserves_native_projection() {
+    assert_parser_append_preserves_native_state(false, &[entry(None, "Z")]);
+}
+
+#[test]
+fn parser_append_preserves_restored_native_projection() {
+    assert_parser_append_preserves_native_state(true, &[entry(None, "Z")]);
+}
+
+#[test]
+fn parser_projection_distinguishes_a_literal_oversize_marker() {
+    use cmtraceopen_parser::intune::apps::windows::common::MAX_REDACTION_TEXT_BYTES;
+
+    let marker = "[redacted: oversized text omitted]";
+    let oversized = "x".repeat(MAX_REDACTION_TEXT_BYTES + 1);
+    for (source, count) in [(oversized.as_str(), 1), (marker, 0)] {
+        let event = record(None, source, EvtxLevel::Information);
+        let timeline = build(&[], &[event]);
+        assert_eq!(timeline.unplaced[0].message, marker);
+        assert_eq!(timeline.projection.compacted_items, count);
+        assert_eq!(
+            timeline
+                .coverage_gaps
+                .iter()
+                .filter(|gap| gap.source == TIMELINE_ITEM_PROJECTION_SOURCE)
+                .count(),
+            count
+        );
+    }
 }

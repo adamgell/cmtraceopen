@@ -1491,51 +1491,65 @@ pub fn event_data_summary_value(value: &str) -> Cow<'_, str> {
 /// structured spelling is "name=value". Compare the two to locate the real
 /// separator even when the provider name itself contains ':' or '='.
 fn mask_clipped_event_values(message: &mut String, fields: &[String]) {
-    if message.len() > MAX_REDACTION_TEXT_BYTES || !message.contains("...") {
-        return;
-    }
-    let mut offset = 0;
-    for field in fields.iter().take(5) {
-        let rest = &message[offset..];
+    let mut fields = fields.iter();
+    let masked = mask_clipped_event_summary(message, |rest| {
+        let field = fields.next()?;
         let name_len = field
             .bytes()
             .zip(rest.bytes())
             .take_while(|(a, b)| a == b)
             .count();
-        let Some(value) = field
-            .get(name_len..)
-            .and_then(|tail| tail.strip_prefix('='))
-        else {
+        let name = field.get(..name_len)?;
+        let value = field.get(name_len..)?.strip_prefix('=')?;
+        Some((name, value))
+    });
+    if let Cow::Owned(masked) = masked {
+        *message = masked;
+    }
+}
+
+/// Mask clipped fallback values using the original structured fields. The callback
+/// receives the remaining summary so normalized assignments can recover their names.
+pub fn mask_clipped_event_summary<'m, 'f>(
+    message: &'m str,
+    mut next_field: impl FnMut(&str) -> Option<(&'f str, &'f str)>,
+) -> Cow<'m, str> {
+    let mut masked = Cow::Borrowed(message);
+    if message.len() > MAX_REDACTION_TEXT_BYTES || !message.contains("...") {
+        return masked;
+    }
+    let mut offset = 0;
+    for _ in 0..5 {
+        let rest = &message[offset..];
+        let Some((name, value)) = next_field(rest) else {
             break;
         };
-        let Some(rendered) = rest
-            .get(name_len..)
-            .and_then(|tail| tail.strip_prefix(": "))
-        else {
+        let Some(rendered) = rest.strip_prefix(name).and_then(|s| s.strip_prefix(": ")) else {
             break;
         };
         let preview = event_data_summary_value(value);
         let Some(tail) = rendered.strip_prefix(preview.as_ref()) else {
             break;
         };
-        let last = tail.is_empty();
-        if !last && !tail.starts_with("; ") {
+        if !tail.is_empty() && !tail.starts_with("; ") {
             break;
         }
-        let start = offset + name_len + 2;
+        let start = offset + name.len() + 2;
         let end = start + preview.len();
-        // A truncated account may have lost the suffix that identifies it.
-        // Keep the complete structured field for projection and error matching.
+        // Compare before clipping so the identifying suffix is still available.
         if matches!(preview, Cow::Owned(_))
             && event_data_summary_value(&redact_event_message(value)) != preview
         {
-            message.replace_range(start..end, &" ".repeat(preview.len()));
+            masked
+                .to_mut()
+                .replace_range(start..end, &" ".repeat(preview.len()));
         }
-        if last {
+        if tail.is_empty() {
             break;
         }
         offset = end + 2;
     }
+    masked
 }
 
 type RenderedFields<'a> = BTreeMap<String, Vec<Cow<'a, str>>>;

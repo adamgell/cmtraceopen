@@ -531,6 +531,13 @@ pub(crate) fn from_event(record: &EvtxRecord) -> Result<TimelineItem, Box<Unplac
     from_event_with_timestamp(record, origin_of(record, 0), parsed_timestamp_epoch(record))
 }
 
+pub(super) fn masked_event_summary(record: &EvtxRecord) -> std::borrow::Cow<'_, str> {
+    let mut fields = record.event_data.iter();
+    cmtraceopen_parser::diagnosis::mask_clipped_event_summary(&record.message, |_| {
+        fields.next().map(|f| (f.name.as_str(), f.value.as_str()))
+    })
+}
+
 fn from_event_with_timestamp(
     record: &EvtxRecord,
     origin: TimelineOrigin,
@@ -539,7 +546,7 @@ fn from_event_with_timestamp(
     let Some(timestamp_ms) = timestamp_ms else {
         return Err(Box::new(UnplacedItem::missing_timestamp(
             origin,
-            &record.message,
+            &masked_event_summary(record),
         )));
     };
 

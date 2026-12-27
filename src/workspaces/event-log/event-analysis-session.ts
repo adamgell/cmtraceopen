@@ -357,6 +357,67 @@ function omitClippedMessage(original: string, projected: { message: string }): b
   return true;
 }
 
+// Native fallback summaries repeat up to five fields. Compare against the source
+// values so a literal ellipsis or separator cannot consume the following field.
+function projectFallbackFields(record: EvtxRecord, projected: EvtxRecord): boolean {
+  if (record.originKind === "log" || !record.message.includes("...")) return false;
+  const omitFallback = (clippedValue: string) => {
+    // A shortened marker can leave less than one digest's worth of display text.
+    const original = record.message.length > 31 ? record.message : clippedValue;
+    projected.message = boundUtf8WithDigest(original, 31);
+    return omitClippedMessage(original, projected);
+  };
+  let rest = record.message;
+  let clipped: string | undefined;
+  let omitted = false;
+  const parts: string[] = [];
+  const fields: EvtxRecord["eventData"] = [];
+  for (const field of record.eventData.slice(0, 5)) {
+    const { name, value } = field;
+    if (name.length > rest.length || !rest.startsWith(`${name}: `)) return false;
+    rest = rest.slice(name.length + 2);
+    const scalars = Array.from(value.slice(0, 162));
+    let preview = value;
+    if (scalars.length > 80) {
+      const head = scalars.slice(0, 77).join("");
+      preview = `${head}...`;
+      if (!rest.startsWith(preview)) {
+        // Rust can move the cut backwards to keep a complete redaction token.
+        // Withhold that ambiguous summary instead of guessing its field boundaries.
+        const dots = rest.indexOf("...");
+        if (head.lastIndexOf("[") > head.lastIndexOf("]") &&
+            dots >= 0 && value.startsWith(rest.slice(0, dots))) {
+          return omitFallback(value);
+        }
+        return false;
+      }
+      clipped = value;
+    } else if (!rest.startsWith(value)) {
+      return false;
+    }
+    rest = rest.slice(preview.length);
+    if (value.length <= EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT &&
+        utf8Encoder.encode(value).byteLength <= EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT) {
+      fields.push(field);
+      parts.push(`${name}: ${preview}`);
+    } else {
+      // An omitted structured result could contradict a retained status.
+      if (name !== "Message" || omitted) return omitFallback(value);
+      omitted = true;
+    }
+    if (!rest) break;
+    if (!rest.startsWith("; ")) return false;
+    rest = rest.slice(2);
+  }
+  if (!clipped || rest) return false;
+  if (fields.length + Number(omitted) !== record.eventData.length || fields.length === 0) {
+    return omitFallback(clipped);
+  }
+  projected.eventData = fields;
+  if (omitted) projected.message = [...parts, "[redacted]"].join("; ");
+  return false;
+}
+
 function analysisRecordInput(record: EvtxRecord): {
   input: EventLogAnalysisRecordInput;
   serializedBytes: number;
@@ -379,7 +440,8 @@ function analysisRecordInput(record: EvtxRecord): {
   }
 
   const projected = projectRecordForAnalysis(record);
-  const messageOmitted = omitClippedMessage(record.message, projected);
+  const messageOmitted = omitClippedMessage(record.message, projected) ||
+    projectFallbackFields(record, projected);
   input = {
     record: eventLogAnalysisRecordForTransport(projected),
     originalSerializedBytes,

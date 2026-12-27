@@ -2437,6 +2437,17 @@ function decodeEventLogAnalysisTimelinePage(
   }
   let timeline: ReturnType<typeof assertUnifiedTimelineShape>;
   try {
+    // Native selection reserves 4 KiB and charges each wire row plus one separator.
+    // Count before decoding can drop optional fields or supply defaults.
+    let remaining = 512 * 1024 - 4_096;
+    for (const rows of [page.unplacedPreview, page.edgesPreview, page.coverageGapsPreview]) {
+      for (const row of rows) {
+        remaining -= sessionIdEncoder.encode(JSON.stringify(row)).byteLength + 1;
+        if (remaining < 0) {
+          throw new Error("Invalid event-log analysis response: page.previews");
+        }
+      }
+    }
     timeline = assertUnifiedTimelineShape({
       items: page.items,
       unplaced: page.unplacedPreview,
