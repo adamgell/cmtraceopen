@@ -505,6 +505,35 @@ fn synthetic_export_os_ignores_current_version_descendants() {
     );
 }
 
+const PIN_PROVIDERS_PATH: &str = "evidence/registry/policymanager-providers.reg";
+const PIN_PROVIDER_VOTES: &str = r#"Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\Providers\{11111111-1111-1111-1111-111111111111}\default\Device\PassportForWork\Policies]
+"EnablePinRecovery"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\Providers\{22222222-2222-2222-2222-222222222222}\default\Device\PassportForWork\Policies]
+"EnablePinRecovery"=dword:00000000
+"#;
+
+#[test]
+fn synthetic_pin_provider_conflict_is_distinct_from_absence() {
+    let pin = |text: &str| {
+        crate::dsregcmd::registry::parse_bundle_registry_evidence(|path| {
+            (path == PIN_PROVIDERS_PATH).then_some(text)
+        })
+        .policy_evidence
+        .pin_recovery_enabled
+    };
+    let agreed = pin(&PIN_PROVIDER_VOTES.replace("dword:00000000", "dword:00000001"));
+    assert_eq!(agreed.provider_value, Some(true));
+    let absent = pin(&PIN_PROVIDER_VOTES.replace("PassportForWork", "SomeOtherPolicy"));
+    let disputed = pin(PIN_PROVIDER_VOTES);
+    assert_eq!(disputed.provider_value, None);
+    assert_eq!(disputed.display_value, None);
+    assert!(disputed.note.is_some());
+    assert_ne!(disputed.note, absent.note);
+}
+
 #[test]
 fn synthetic_export_refuses_lost_pin_recovery_policy() {
     let bundle = super::build_shareable_export_fixture();
@@ -524,6 +553,111 @@ fn synthetic_export_refuses_lost_pin_recovery_policy() {
             result.policy_evidence.pin_recovery_enabled.display_value,
             Some(true)
         );
+    });
+}
+
+#[test]
+fn synthetic_transfer_preserves_nested_key_sign_result_or_refuses() {
+    let bundle = super::build_shareable_export_fixture();
+    let nested = super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/");
+    let top = super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE;
+    fs::write(
+        bundle.path().join(&nested),
+        "AzureAdJoined : YES\nKeySignTest : PASSED\n",
+    )
+    .unwrap();
+    let verify = |root: &str, stage: &str| {
+        let text = fs::read_to_string(PathBuf::from(root).join(&nested)).unwrap();
+        let result = {
+            let _guard = dsregcmd_test_env_lock().lock().unwrap();
+            analyze_dsregcmd_blocking(&text, Some(root)).unwrap()
+        };
+        assert_eq!(
+            result.facts.post_join_diagnostics.key_sign_test.as_deref(),
+            Some("PASSED"),
+            "{stage}"
+        );
+    };
+    fs::write(
+        bundle.path().join(top),
+        "AzureAdJoined : YES\nDomainName : UNRELATED\n",
+    )
+    .unwrap();
+    let control = tempfile::tempdir().unwrap();
+    verify(
+        &export_fixture(&bundle, &control).unwrap().bundle_path,
+        "control",
+    );
+
+    fs::write(
+        bundle.path().join(top),
+        "AzureAdJoined : YES\nDomainName : PASSED\n",
+    )
+    .unwrap();
+    verify(bundle.path().to_str().unwrap(), "original capture");
+    check_transfer(&bundle, |root| {
+        verify(root, "reopened collision");
+        let masked = fs::read_to_string(PathBuf::from(root).join(top)).unwrap();
+        assert!(masked.contains("DomainName : [tenant:"));
+        assert!(!masked.to_ascii_uppercase().contains("PASSED"));
+    });
+}
+
+#[test]
+fn synthetic_pin_provider_conflict_blocks_lower_priority_machine_policy() {
+    let bundle = super::build_shareable_export_fixture();
+    let pin =
+        || crate::dsregcmd::registry::load_whfb_policy_evidence(bundle.path()).pin_recovery_enabled;
+    fs::write(
+        bundle
+            .path()
+            .join("evidence/registry/hklm-microsoft-policies.reg"),
+        r#"Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Policies\PassportForWork]
+"EnablePinRecovery"=dword:00000001
+"#,
+    )
+    .unwrap();
+    assert_eq!(pin().display_value, Some(true));
+    fs::write(bundle.path().join(PIN_PROVIDERS_PATH), PIN_PROVIDER_VOTES).unwrap();
+    assert_eq!(pin().display_value, None);
+}
+
+#[test]
+fn synthetic_pin_provider_conflict_keeps_current_policy_visible() {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(
+        bundle
+            .path()
+            .join("evidence/registry/policymanager-device.reg"),
+        r#"Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\Current\Device\PassportForWork\Policies]
+"EnablePinRecovery"=dword:00000001
+"#,
+    )
+    .unwrap();
+    fs::write(bundle.path().join(PIN_PROVIDERS_PATH), PIN_PROVIDER_VOTES).unwrap();
+    let pin =
+        crate::dsregcmd::registry::load_whfb_policy_evidence(bundle.path()).pin_recovery_enabled;
+    assert_eq!(pin.current_value, Some(true));
+    assert_eq!(pin.display_value, Some(true));
+    assert_eq!(pin.provider_value, None);
+    assert!(
+        pin.note.is_some(),
+        "the provider dispute must remain visible"
+    );
+}
+
+#[test]
+fn synthetic_pin_provider_conflict_cannot_disappear_during_export() {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(bundle.path().join(PIN_PROVIDERS_PATH), PIN_PROVIDER_VOTES).unwrap();
+    check_bundle_collision_export(&bundle, "PASSPORTFORWORK", |result| {
+        let pin = &result.policy_evidence.pin_recovery_enabled;
+        assert_eq!(pin.provider_value, None);
+        assert_eq!(pin.display_value, None);
     });
 }
 
@@ -585,6 +719,84 @@ fn synthetic_export_allows_domain_matching_only_static_network_advice() {
         fs::read_to_string(bundle.path().join(path)).unwrap(),
         status
     );
+}
+
+// Directory entries retain their spelling even when lookup ignores case.
+fn capture_files(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut paths = Vec::new();
+    super::collect_files_for_test(root, &mut paths);
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            (name, fs::read(path).unwrap())
+        })
+        .collect()
+}
+
+fn check_transfer(bundle: &tempfile::TempDir, verify: impl FnOnce(&str)) {
+    let before = capture_files(bundle.path());
+    let destination = tempfile::tempdir().unwrap();
+    let result = export_fixture(bundle, &destination);
+    assert!(capture_files(bundle.path()) == before, "capture changed");
+    match result {
+        Ok(out) => verify(&out.bundle_path),
+        Err(error) => {
+            assert!(matches!(error, crate::error::AppError::InvalidInput(_)));
+            assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+        }
+    }
+}
+
+fn check_portable_evidence_name(relative: &str) {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(
+        bundle
+            .path()
+            .join("evidence/registry/proxy-internet-settings.reg"),
+        r#"Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
+"ProxyEnable"=dword:00000001
+"#,
+    )
+    .unwrap();
+    let control = tempfile::tempdir().unwrap();
+    let out = export_fixture(&bundle, &control).expect("canonical evidence exports");
+    let expected = capture_files(std::path::Path::new(&out.bundle_path));
+    assert!(expected.contains_key(relative));
+
+    let file = bundle.path().join(relative);
+    let upper = file.with_file_name(file.file_name().unwrap().to_ascii_uppercase());
+    let bytes = fs::read(&file).unwrap();
+    fs::remove_file(file).unwrap();
+    fs::write(upper, bytes).unwrap();
+    check_transfer(&bundle, |root| {
+        let actual = capture_files(std::path::Path::new(root));
+        assert!(
+            actual.contains_key(relative),
+            "missing exact path {relative}"
+        );
+        assert!(
+            actual == expected,
+            "source casing changed the projected bundle"
+        );
+    });
+}
+
+#[test]
+fn synthetic_transfer_uses_portable_proxy_path() {
+    check_portable_evidence_name("evidence/registry/proxy-internet-settings.reg");
+}
+
+#[test]
+fn synthetic_transfer_uses_portable_event_path() {
+    check_portable_evidence_name(ARTIFACT_EVENT_LOGS);
 }
 
 #[test]

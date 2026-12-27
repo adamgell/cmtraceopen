@@ -692,7 +692,10 @@ fn render_registry_value(value: &RegistryValue) -> (String, String) {
     }
 }
 
-fn current_policy_value(registry: &RegistryKeyMap, value_name: &str) -> Option<bool> {
+// As in record_vote, None means absent and Some(None) means conflicting votes.
+type PolicyVote = Option<Option<bool>>;
+
+fn current_policy_value(registry: &RegistryKeyMap, value_name: &str) -> PolicyVote {
     policy_value_from_keys(registry, value_name, |path| {
         let normalized = path.to_ascii_lowercase();
         normalized.contains("\\policymanager\\current\\device\\")
@@ -701,7 +704,7 @@ fn current_policy_value(registry: &RegistryKeyMap, value_name: &str) -> Option<b
     })
 }
 
-fn provider_policy_value(registry: &RegistryKeyMap, value_name: &str) -> Option<bool> {
+fn provider_policy_value(registry: &RegistryKeyMap, value_name: &str) -> PolicyVote {
     policy_value_from_keys(registry, value_name, |path| {
         let normalized = path.to_ascii_lowercase();
         normalized.contains("\\policymanager\\providers\\")
@@ -715,7 +718,7 @@ fn machine_policy_value(
     policy_registry: &RegistryKeyMap,
     microsoft_policy_registry: &RegistryKeyMap,
     value_name: &str,
-) -> Option<bool> {
+) -> PolicyVote {
     policy_value_from_keys(policy_registry, value_name, |path| {
         let normalized = path.to_ascii_lowercase();
         normalized.contains("\\software\\policies\\microsoft\\passportforwork")
@@ -733,7 +736,7 @@ fn user_policy_value(
     policy_registry: &RegistryKeyMap,
     microsoft_policy_registry: &RegistryKeyMap,
     value_name: &str,
-) -> Option<bool> {
+) -> PolicyVote {
     policy_value_from_keys(policy_registry, value_name, |path| {
         let normalized = path.to_ascii_lowercase();
         normalized.contains("\\software\\policies\\microsoft\\passportforwork")
@@ -751,7 +754,7 @@ fn policy_value_from_keys(
     registry: &RegistryKeyMap,
     value_name: &str,
     matches_key: impl Fn(&str) -> bool,
-) -> Option<bool> {
+) -> PolicyVote {
     let value_name = value_name.to_ascii_lowercase();
 
     // The same policy can appear under several providers. A disagreement
@@ -765,22 +768,28 @@ fn policy_value_from_keys(
             record_vote(&mut found, Some(value));
         }
     }
-    found.flatten()
+    found
 }
 
 fn build_policy_value(
-    current_value: Option<bool>,
-    provider_value: Option<bool>,
-    machine_policy_value: Option<bool>,
-    user_policy_value: Option<bool>,
+    current_value: PolicyVote,
+    provider_value: PolicyVote,
+    machine_policy_value: PolicyVote,
+    user_policy_value: PolicyVote,
     invert: bool,
 ) -> DsregcmdPolicyEvidenceValue {
-    let adjusted_current = current_value.map(|value| if invert { !value } else { value });
-    let adjusted_provider = provider_value.map(|value| if invert { !value } else { value });
-    let adjusted_machine = machine_policy_value.map(|value| if invert { !value } else { value });
-    let adjusted_user = user_policy_value.map(|value| if invert { !value } else { value });
+    let first_vote = current_value
+        .or(provider_value)
+        .or(machine_policy_value)
+        .or(user_policy_value);
+    let adjust = |vote: PolicyVote| vote.flatten().map(|value| value ^ invert);
+    let adjusted_current = adjust(current_value);
+    let adjusted_provider = adjust(provider_value);
+    let adjusted_machine = adjust(machine_policy_value);
+    let adjusted_user = adjust(user_policy_value);
 
-    let (display_value, source, note) = match (adjusted_current, adjusted_provider) {
+    let (display_value, source, mut note) = match (adjusted_current, adjusted_provider) {
+        _ if first_vote == Some(None) => (None, None, None),
         (Some(current), Some(provider)) if current == provider => (
             Some(current),
             Some(DsregcmdEvidenceSource::PolicyManagerComparison),
@@ -819,6 +828,23 @@ fn build_policy_value(
             (None, None) => (None, None, None),
         },
     };
+
+    for (vote, message) in [
+        (current_value, "PolicyManager current values conflict."),
+        (provider_value, "PolicyManager provider values conflict."),
+        (
+            machine_policy_value,
+            "Windows machine policy values conflict.",
+        ),
+        (user_policy_value, "Windows user policy values conflict."),
+    ] {
+        if vote == Some(None) {
+            note = Some(match note {
+                Some(text) => format!("{text} {message}"),
+                None => message.to_string(),
+            });
+        }
+    }
 
     DsregcmdPolicyEvidenceValue {
         display_value,

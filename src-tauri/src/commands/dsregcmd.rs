@@ -406,7 +406,19 @@ fn read_bundle_text_artifacts(
     paths.sort();
 
     let mut artifacts = Vec::with_capacity(paths.len());
-    let nested = DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/");
+    let mut known_paths = vec![
+        DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/"),
+        DSREGCMD_TOP_LEVEL_FALLBACK_FILE.to_owned(),
+        ARTIFACT_ENDPOINT_TESTS.to_owned(),
+        ARTIFACT_SCP_QUERY.to_owned(),
+        ARTIFACT_SCHEDULED_TASKS.to_owned(),
+        ARTIFACT_EVENT_LOGS.to_owned(),
+    ];
+    known_paths.extend(
+        LIVE_CAPTURE_REGISTRY_EXPORTS
+            .iter()
+            .map(|spec| format!("evidence/registry/{}", spec.file_name)),
+    );
     for path in paths {
         let mut relative_path = path
             .strip_prefix(bundle_root)
@@ -430,11 +442,11 @@ fn read_bundle_text_artifacts(
 
         // A case variant must resolve through the native reader on this disk.
         // Write the canonical spelling so the copy also opens on a sensitive volume.
-        for expected in [nested.as_str(), DSREGCMD_TOP_LEVEL_FALLBACK_FILE] {
+        for expected in known_paths.iter().map(String::as_str) {
             if relative_path != expected && relative_path.eq_ignore_ascii_case(expected) {
                 if bundle_file(bundle_root, expected).is_none() {
                     return Err(crate::error::AppError::InvalidInput(
-                        "Cannot resolve a dsregcmd status filename in this bundle.".into(),
+                        "Cannot resolve a dsregcmd evidence filename in this bundle.".into(),
                     ));
                 }
                 relative_path = expected.to_owned();
@@ -917,15 +929,15 @@ struct LiveCaptureBundle {
     evidence_file_path: PathBuf,
 }
 
-#[cfg(target_os = "windows")]
+// Bundle filenames are portable. Only Windows needs the live registry key.
 struct RegistryExportSpec {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     key_path: &'static str,
     file_name: &'static str,
 }
 
 const ENROLLMENTS_EXPORT_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Enrollments";
 
-#[cfg(target_os = "windows")]
 const LIVE_CAPTURE_REGISTRY_EXPORTS: &[RegistryExportSpec] = &[
     RegistryExportSpec {
         key_path: r"HKLM\SOFTWARE\Microsoft\PolicyManager\Current\Device",

@@ -875,6 +875,22 @@ fn check_status_outcome(
     let outcome = |text: &str| {
         let result =
             super::analyze_text_preserving_local_values(text, evaluated_at).map_err(|_| ERROR)?;
+        // Check the leading test result separately from free text and identities.
+        let pre = &result.facts.pre_join_tests;
+        let tests = [
+            pre.ad_connectivity_test.as_deref(),
+            pre.ad_configuration_test.as_deref(),
+            pre.drs_discovery_test.as_deref(),
+            pre.drs_connectivity_test.as_deref(),
+            pre.token_acquisition_test.as_deref(),
+            result.facts.post_join_diagnostics.key_sign_test.as_deref(),
+        ]
+        .map(|value| {
+            let first = value?.split_whitespace().next()?;
+            ["PASS", "PASSED", "FAIL", "FAILED", "ERROR", "SKIPPED"]
+                .into_iter()
+                .find(|label| first.eq_ignore_ascii_case(label))
+        });
         let mut facts = serde_json::to_value(result.facts).map_err(|_| ERROR)?;
         omit_fact_text(&mut facts);
         let derived = serde_json::to_value(result.derived).map_err(|_| ERROR)?;
@@ -891,7 +907,7 @@ fn check_status_outcome(
                 )
             })
             .collect::<Vec<_>>();
-        Ok::<_, &str>((facts, derived, findings))
+        Ok::<_, &str>((facts, tests, derived, findings))
     };
     if outcome(source)? != outcome(projected)? {
         return Err(ERROR.into());
