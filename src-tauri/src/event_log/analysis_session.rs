@@ -188,6 +188,8 @@ pub(crate) type EventLogAnalysisSessionRegistry = HashMap<String, EventLogAnalys
 pub struct EventLogAnalysisRecordInput {
     pub record: EvtxRecord,
     pub original_serialized_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_omitted: bool,
 }
 
 impl EventLogAnalysisRecordInput {
@@ -196,6 +198,7 @@ impl EventLogAnalysisRecordInput {
         Self {
             record,
             original_serialized_bytes: None,
+            message_omitted: false,
         }
     }
 }
@@ -205,6 +208,8 @@ impl EventLogAnalysisRecordInput {
 pub struct EventLogAnalysisLogEntryInput {
     pub entry: LogEntry,
     pub original_serialized_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_omitted: bool,
 }
 
 impl EventLogAnalysisLogEntryInput {
@@ -213,6 +218,7 @@ impl EventLogAnalysisLogEntryInput {
         Self {
             entry,
             original_serialized_bytes: None,
+            message_omitted: false,
         }
     }
 }
@@ -312,6 +318,7 @@ impl EventLogAnalysisSession {
             let EventLogAnalysisRecordInput {
                 mut record,
                 original_serialized_bytes,
+                message_omitted,
             } = input;
             let relevant_event = matches!(record.origin_kind, EvtxOriginKind::Event)
                 && !matches!(
@@ -344,7 +351,7 @@ impl EventLogAnalysisSession {
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_analysis_record(&record, true);
+                        .push_analysis_record(&record, true, message_omitted);
                     continue;
                 }
             }
@@ -352,7 +359,11 @@ impl EventLogAnalysisSession {
                 .builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_analysis_record(&record, original_serialized_bytes.is_some());
+                .push_analysis_record(
+                    &record,
+                    original_serialized_bytes.is_some(),
+                    message_omitted,
+                );
 
             match record.origin_kind {
                 EvtxOriginKind::Event => {
@@ -407,6 +418,7 @@ impl EventLogAnalysisSession {
             let EventLogAnalysisLogEntryInput {
                 entry,
                 original_serialized_bytes,
+                message_omitted,
             } = input;
             if let Some(original_serialized_bytes) = original_serialized_bytes {
                 let retained_bytes = serde_json::to_vec(&entry)
@@ -423,7 +435,7 @@ impl EventLogAnalysisSession {
             self.builder
                 .as_mut()
                 .expect("active builder checked above")
-                .push_log_entry(&entry);
+                .push_analysis_log_entry(&entry, message_omitted);
             if self.admitted_text_entries >= MAX_DIAGNOSIS_TEXT_ENTRIES {
                 self.omitted_text_entries += 1;
                 continue;
@@ -545,11 +557,28 @@ impl EventLogAnalysisSession {
         let status = self.status();
         let include_previews = offset == 0;
         let mut preview_bytes = MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES.saturating_sub(4_096);
-        let unplaced_preview = if include_previews {
-            bounded_preview(timeline.unplaced.iter(), &mut preview_bytes)
-        } else {
-            Vec::new()
-        };
+        // Reserve navigation first. Short messages can cost less than a flagged placeholder.
+        let mut unplaced_preview = Vec::new();
+        let mut deferred_messages = Vec::new();
+        if include_previews {
+            for original in timeline
+                .unplaced
+                .iter()
+                .take(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)
+            {
+                let mut row = original.clone();
+                row.message = "Message omitted by the preview limit".to_owned();
+                row.message_projected = true;
+                let full = serialized_len(original)?;
+                let reserved = serialized_len(&row)?.min(full);
+                let Some(remaining) = preview_bytes.checked_sub(reserved + 1) else {
+                    break;
+                };
+                preview_bytes = remaining;
+                unplaced_preview.push(row);
+                deferred_messages.push((original, full - reserved));
+            }
+        }
         let edges_preview = if include_previews {
             bounded_preview(timeline.edges.iter(), &mut preview_bytes)
         } else {
@@ -560,6 +589,14 @@ impl EventLogAnalysisSession {
         } else {
             Vec::new()
         };
+        // A large message cannot block a later small one. Restore the original projection flag too.
+        for (row, (original, extra)) in unplaced_preview.iter_mut().zip(deferred_messages) {
+            if extra <= preview_bytes {
+                preview_bytes -= extra;
+                row.message.clone_from(&original.message);
+                row.message_projected = original.message_projected;
+            }
+        }
         let mut page = EventLogAnalysisTimelinePage {
             session_id: status.session_id,
             revision: status.revision,
@@ -1084,6 +1121,16 @@ fn serialized_array_bytes<'a, T: Serialize + 'a>(
     Ok(serialized_bytes)
 }
 
+fn valid_transport_message_notice(message: &str, original_bytes: Option<u64>) -> bool {
+    original_bytes.is_some()
+        && message
+            .strip_prefix("Message omitted by the analysis transport limit …[truncated:")
+            .and_then(|digest| digest.strip_suffix(']'))
+            .is_some_and(|digest| {
+                digest.len() == 16 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+}
+
 fn validate_analysis_chunk(
     records: &[EventLogAnalysisRecordInput],
     entries: &[EventLogAnalysisLogEntryInput],
@@ -1095,6 +1142,14 @@ fn validate_analysis_chunk(
         ));
     }
     for input in records {
+        if input.message_omitted
+            && !valid_transport_message_notice(
+                &input.record.message,
+                input.original_serialized_bytes,
+            )
+        {
+            return Err("invalid omitted event message projection".to_string());
+        }
         if let Some(original_serialized_bytes) = input.original_serialized_bytes {
             if original_serialized_bytes == 0
                 || original_serialized_bytes > MAX_SAFE_EVENT_RECORD_ID
@@ -1120,6 +1175,14 @@ fn validate_analysis_chunk(
         }
     }
     for input in entries {
+        if input.message_omitted
+            && !valid_transport_message_notice(
+                &input.entry.message,
+                input.original_serialized_bytes,
+            )
+        {
+            return Err("invalid omitted log message projection".to_string());
+        }
         if let Some(original_serialized_bytes) = input.original_serialized_bytes {
             if original_serialized_bytes == 0
                 || original_serialized_bytes > MAX_SAFE_EVENT_RECORD_ID
@@ -2318,6 +2381,7 @@ mod tests {
                 vec![EventLogAnalysisRecordInput {
                     record: projected,
                     original_serialized_bytes: Some(original_bytes),
+                    message_omitted: false,
                 }],
                 Vec::new(),
             )
@@ -2368,6 +2432,7 @@ mod tests {
                 vec![EventLogAnalysisLogEntryInput {
                     entry: projected,
                     original_serialized_bytes: Some(original_bytes),
+                    message_omitted: false,
                 }],
             )
             .unwrap();
@@ -3053,6 +3118,7 @@ mod tests {
                 ..LogEntry::default()
             },
             original_serialized_bytes: None,
+            message_omitted: false,
         };
         let event = |id: u64, timestamp: i64| {
             EventLogAnalysisRecordInput::complete(record(id, timestamp, "tied event row"))

@@ -1,6 +1,188 @@
 use super::*;
 
 #[test]
+fn unplaced_service_preview_redacts_complete_addresses_and_marks_transport_omission() {
+    let prefix = format!("Service stopped. {}", " ".repeat(8134));
+    let address = "CaseyProbe@example.test";
+    let full = format!("{prefix}{address}\nThe service wrote another diagnostic line.");
+    let short = format!("Service stopped. {address}");
+    // The transport keeps the digest but never a partial account.
+    let clipped = "Message omitted by the analysis transport limit …[truncated:027f87c77529574b]";
+    assert!(full.len() > 8_192);
+    assert!(clipped.len() < 8_192);
+
+    let untimed = |id, message: &str| {
+        let mut event = record(id, 0, message);
+        event.timestamp.clear();
+        event.timestamp_epoch = None;
+        event.channel = "System".into();
+        event.provider = "Service Control Manager".into();
+        event.event_id = 7036;
+        event
+    };
+    let projected = |id, original: &str, sent: &str| {
+        let mut event = untimed(id, original);
+        let original_bytes =
+            serde_json::to_vec(&event).unwrap().len() + 8 * 1024 * 1024 + "<Event></Event>".len();
+        event.message = sent.to_owned();
+        EventLogAnalysisRecordInput {
+            record: event,
+            original_serialized_bytes: Some(original_bytes as u64),
+            message_omitted: sent != original,
+        }
+    };
+    let wire = serde_json::to_value([
+        EventLogAnalysisRecordInput::complete(untimed(7, &full)),
+        projected(8, &short, &short),
+        projected(9, &full, clipped),
+    ])
+    .unwrap();
+    assert!(wire[0]["originalSerializedBytes"].is_null());
+    for index in [1, 2] {
+        assert!(wire[index]["originalSerializedBytes"].as_u64().unwrap() > 8 * 1024 * 1024);
+    }
+    assert_eq!(wire[2]["record"]["message"].as_str(), Some(clipped));
+
+    assert!(wire[1].get("messageOmitted").is_none());
+    assert_eq!(wire[2]["messageOmitted"], true);
+    let mut invalid = wire.clone();
+    invalid[2]["record"]["message"] = serde_json::json!("CaseyProbe");
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    assert!(session
+        .append_inputs(serde_json::from_value(invalid).unwrap(), Vec::new())
+        .is_err());
+    session
+        .append_inputs(serde_json::from_value(wire).unwrap(), Vec::new())
+        .unwrap();
+    session.finalize().unwrap();
+    let page = serde_json::to_value(session.page(0, 1).unwrap()).unwrap();
+    assert_eq!(page["totalUnplaced"].as_u64(), Some(3));
+    let rows = page["unplacedPreview"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for id in [7_u64, 8, 9] {
+        let row = rows
+            .iter()
+            .find(|row| row["origin"]["recordId"].as_u64() == Some(id))
+            .expect("unplaced origin retained");
+        let id_text = id.to_string();
+        assert_eq!(
+            row["origin"]["recordIdText"].as_str(),
+            Some(id_text.as_str())
+        );
+        assert_eq!(row["reason"].as_str(), Some("missingTimestamp"));
+        let message = row["message"].as_str().unwrap();
+        assert!(!message.is_empty());
+        assert!(
+            !message.contains("CaseyProbe"),
+            "account text survived for record {id}"
+        );
+        assert_eq!(row["messageProjected"].as_bool() == Some(true), id == 9);
+        if id != 9 {
+            assert!(message.starts_with("Service stopped."));
+            assert!(message.contains("[upn:"));
+        }
+    }
+}
+
+#[test]
+fn unplaced_preview_bounds_both_messages_without_losing_navigation() {
+    let lead = "Enrollment failed for ";
+    let upn = "jane.doe@long-identity.fixture.redaction-boundary.example.invalid";
+    let text = format!("{lead}{} {upn}", "x".repeat(8192 - lead.len() - 55));
+    let mut event = record(17, 0, &text);
+    event.timestamp.clear();
+    event.timestamp_epoch = None;
+    let log = LogEntry {
+        line_number: 7,
+        message: format!("ordinary projected log entry {}", "山".repeat(3000)),
+        timestamp: None,
+        file_path: "C:/logs/example.log".to_string(),
+        ..LogEntry::default()
+    };
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    session.append(vec![event], vec![log]).unwrap();
+    session.finalize().unwrap();
+    let page = session.page(0, 1).unwrap();
+    assert_eq!(page.total_unplaced, 2);
+    assert_eq!(page.unplaced_preview.len(), 2);
+    let rows = serde_json::to_value(&page.unplaced_preview).unwrap();
+    for kind in ["event", "log"] {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["origin"]["kind"] == kind)
+            .unwrap();
+        let message = row["message"].as_str().expect("missing unplaced message");
+        assert!(message.len() <= 8 * 1024);
+        if kind == "event" {
+            assert!(message.starts_with(lead));
+            assert!(!message.contains("jane.doe"));
+            assert_eq!(row["origin"]["recordId"], 17);
+            assert!(!row["origin"]["stableId"].as_str().unwrap().is_empty());
+        } else {
+            assert!(message.starts_with("ordinary projected log entry 山"));
+            assert!(!message.contains('\u{fffd}'));
+            assert_eq!(row["origin"]["file"], "C:/logs/example.log");
+            assert_eq!(row["origin"]["line"], 7);
+        }
+    }
+}
+
+#[test]
+fn unplaced_preview_shares_the_byte_budget_and_counts_omitted_messages() {
+    let mut records = correlated_records(200);
+    let message = "ordinary\tinformational\tevent\t".repeat(320);
+    for id in 201..=280 {
+        let mut event = record(id, 0, &message);
+        event.timestamp.clear();
+        event.timestamp_epoch = None;
+        records.push(event);
+    }
+    let session = finalized_session(records);
+    let timeline = session.finalized_timeline().unwrap();
+    let page = session.page(0, 1).unwrap();
+    assert_eq!(page.total_unplaced, 80);
+    assert_eq!(page.unplaced_preview.len(), 80);
+    assert!(!page.edges_preview.is_empty());
+    assert!(!page.coverage_gaps_preview.is_empty());
+    assert_eq!(
+        page.edges_preview,
+        timeline.edges[..timeline
+            .edges
+            .len()
+            .min(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)]
+    );
+    assert_eq!(
+        page.coverage_gaps_preview,
+        timeline.coverage_gaps[..timeline
+            .coverage_gaps
+            .len()
+            .min(MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS)]
+    );
+    let mut omitted_messages = 0;
+    for (row, original) in page.unplaced_preview.iter().zip(&timeline.unplaced) {
+        assert_eq!(row.origin, original.origin);
+        assert_eq!(row.reason, original.reason);
+        assert!(!original.message_projected);
+        if row.message_projected {
+            omitted_messages += 1;
+            assert!(row.message.contains("omitted"));
+        } else {
+            assert_eq!(row.message, original.message);
+            assert!(row.message.contains('\t'));
+        }
+    }
+    assert!((1..80).contains(&omitted_messages));
+    let previews = (
+        &page.unplaced_preview,
+        &page.edges_preview,
+        &page.coverage_gaps_preview,
+    );
+    assert!(serialized_len(&previews).unwrap() <= MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES);
+}
+
+#[test]
 fn evidence_omissions_belong_to_each_finding_and_its_event_copy() {
     let mut summary = finalized_session(vec![mdm_success_record(1)])
         .diagnosis_snapshot()

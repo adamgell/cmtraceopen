@@ -81,6 +81,7 @@ const timeline: UnifiedTimeline = {
         recordId: 1234,
       },
       reason: "missingTimestamp",
+      message: "Paged event 0",
     },
   ],
   edges: [],
