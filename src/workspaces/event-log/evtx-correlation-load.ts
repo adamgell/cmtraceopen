@@ -388,6 +388,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     return result();
   }
 
+  const placedIds = new Set(initialPage.items.map(({ origin }) => timelineOriginId(origin)));
   const deps = { ...DEFAULT_CORRELATION_LOAD_DEPS, ...input.deps };
   for (let start = 0; start < ids.length; start += EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE) {
     const batch = ids.slice(start, start + EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE);
@@ -414,7 +415,8 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
             ? page.omittedBy !== null || page.nextOccurrenceOffset !== 0
             : end >= batch.length || end < offset || page.omittedBy === null ||
               (end === offset && page.nextOccurrenceOffset <= occurrenceOffset)) ||
-          !originReplyCoversRange(page, batch, end)) {
+          !originReplyCoversRange(page, batch, end) ||
+          page.notFoundIds.some((id) => placedIds.has(id))) {
         return result("error", "The event-log analysis returned an invalid origin lookup.");
       }
       if (retainedBytes + page.serializedBytes > byteBudget) return result("budget");
