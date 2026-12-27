@@ -4,6 +4,11 @@
 //! serialized back again for diagnosis. Sessions accept bounded record chunks, immediately project
 //! them into compact timeline and diagnosis models, and expose the finalized timeline by page.
 
+mod origin_lookup;
+
+pub use origin_lookup::EventLogAnalysisTimelineOriginPage;
+use origin_lookup::OriginIndex;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -215,6 +220,7 @@ pub(crate) struct EventLogAnalysisSession {
     revision: u64,
     builder: Option<TimelineBuilder>,
     timeline: Option<UnifiedTimeline>,
+    origin_index: OriginIndex,
     finalized_timeline_counts: (usize, usize, usize),
     diagnosis_events: EventDiagnosisAccumulator,
     diagnosis_text_findings: Vec<DiagnosisFinding>,
@@ -243,6 +249,7 @@ impl EventLogAnalysisSession {
             revision: 0,
             builder: Some(TimelineBuilder::default()),
             timeline: None,
+            origin_index: OriginIndex::default(),
             finalized_timeline_counts: (0, 0, 0),
             diagnosis_events: EventDiagnosisAccumulator::new(
                 relevant_event_limit,
@@ -483,6 +490,7 @@ impl EventLogAnalysisSession {
                         reason: grouped_identity_gap_detail(detail, *count),
                     }
                 }));
+            self.origin_index = OriginIndex::new(&timeline.items);
             self.timeline = Some(timeline);
             self.revision = self.revision.saturating_add(1);
         }
@@ -675,6 +683,27 @@ impl EventLogAnalysisSession {
             );
         }
         Ok(window)
+    }
+
+    fn timeline_origins(
+        &self,
+        revision: u64,
+        origin_ids: &[String],
+        offset: u32,
+        occurrence_offset: u32,
+    ) -> Result<EventLogAnalysisTimelineOriginPage, String> {
+        let timeline = self.finalized_timeline()?;
+        if revision != self.revision {
+            return Err("event-log analysis session revision changed".to_string());
+        }
+        self.origin_index.page(
+            &timeline.items,
+            &self.id,
+            self.revision,
+            origin_ids,
+            offset,
+            occurrence_offset,
+        )
     }
 
     fn coverage_gap_source_page(
@@ -1851,6 +1880,26 @@ pub async fn evtx_query_analysis_timeline_window(
 }
 
 #[tauri::command]
+pub async fn evtx_query_analysis_timeline_origins(
+    session_id: String,
+    revision: u64,
+    origin_ids: Vec<String>,
+    offset: u32,
+    occurrence_offset: u32,
+    state: tauri::State<'_, AppState>,
+) -> Result<EventLogAnalysisTimelineOriginPage, String> {
+    let sessions = Arc::clone(&state.event_log_analysis_sessions);
+    tokio::task::spawn_blocking(move || {
+        find_session_in(&sessions, &session_id)?
+            .lock()
+            .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
+            .timeline_origins(revision, &origin_ids, offset, occurrence_offset)
+    })
+    .await
+    .map_err(|error| format!("event-log analysis origin lookup task failed: {error}"))?
+}
+
+#[tauri::command]
 pub async fn evtx_query_analysis_gap_sources(
     session_id: String,
     revision: u64,
@@ -2770,6 +2819,30 @@ mod tests {
             next_offset = page.next_offset;
         }
         items
+    }
+
+    #[test]
+    fn origin_lookup_requires_a_finalized_matching_revision() {
+        let mut session = EventLogAnalysisSession::new("session".to_string());
+        assert!(session
+            .timeline_origins(0, &[], 0, 0)
+            .unwrap_err()
+            .contains("not finalized"));
+        session
+            .append(vec![record(1, 1, "message")], Vec::new())
+            .unwrap();
+        let status = session.finalize().unwrap();
+        let placed = session.page(0, 1).unwrap().items.remove(0);
+        let origin_id = cmtraceopen_parser::unified_timeline::origin_id(&placed.origin);
+        assert!(session
+            .timeline_origins(status.revision - 1, std::slice::from_ref(&origin_id), 0, 0)
+            .unwrap_err()
+            .contains("revision"));
+        let page = session
+            .timeline_origins(status.revision, &[origin_id], 0, 0)
+            .unwrap();
+        assert_eq!(page.items, vec![placed]);
+        assert_eq!(page.revision, status.revision);
     }
 
     fn item_record_id(item: &TimelineItem) -> u64 {
