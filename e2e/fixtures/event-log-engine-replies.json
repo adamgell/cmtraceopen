@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "a3c238af477e36ce1dcaa214c4866c5424348e52",
+    "engineCommit": "74c13bb0a8f03566dae0e38327ff57281f916449",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "da1e4812542fcd92895e8151f3cf130f8d5d7b396234afcdf9d1da5921182544",
-    "engineSourceSha256": "f4883481affb92cc9b2bfed2ebd127578b6801235911451e46df945d68c205c0"
+    "engineSourceSha256": "03989de02a8e36a144ef2fb54f0f3ada33c62d034abb4822f636bd9ef5e467cb"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -18085,7 +18085,11 @@
         "unplacedPreview": [],
         "edgesPreview": [],
         "coverageGapsPreview": [],
-        "serializedBytes": 505000
+        "coverageGapSources": {
+          "sources": [],
+          "totalSources": 0
+        },
+        "serializedBytes": 505053
       }
     },
     {
@@ -24065,7 +24069,8 @@
         "unplacedPreview": [],
         "edgesPreview": [],
         "coverageGapsPreview": [],
-        "serializedBytes": 170487
+        "coverageGapSources": null,
+        "serializedBytes": 170513
       }
     }
   ],
