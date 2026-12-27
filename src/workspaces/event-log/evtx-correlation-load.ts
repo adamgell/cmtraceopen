@@ -162,6 +162,7 @@ export async function loadGapSources(
   isCancelled: () => boolean,
   settleMs: number,
 ): Promise<EventLogAnalysisCoverageGapSources | "failed" | "rejected" | null> {
+  if (isCancelled()) throw new CorrelationLoadCancelled();
   const totalSources = knownTotal(first.totalSources);
   if (totalSources === null || !Array.isArray(first.sources) ||
       first.sources.length === 0 || first.sources.length > totalSources) return null;
@@ -181,6 +182,7 @@ export async function loadGapSources(
   let bytes = encoder.encode(JSON.stringify(sources)).length;
   if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
   await deps.sleep(settleMs);
+  if (isCancelled()) throw new CorrelationLoadCancelled();
   for (let i = 0; sources.length < totalSources; i += 1) {
     if (i >= MAX_GAP_SOURCE_CONTINUATIONS) return null;
     const offset = sources.length;

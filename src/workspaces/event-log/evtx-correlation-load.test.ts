@@ -227,6 +227,28 @@ describe("loadGapSources", () => {
     return loadGapSources(status, prefix, { ...session.deps(), queryGapSources }, never, 0);
   }
 
+  it("does not sleep or query when already cancelled", async () => {
+    const sleep = vi.fn(session.sleep);
+    const queryGapSources = vi.fn();
+    const deps = { ...session.deps(), sleep, queryGapSources };
+    await expect(loadGapSources(status, first, deps, () => true, 25))
+      .rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(queryGapSources).not.toHaveBeenCalled();
+  });
+
+  it("rejects a complete source list when cancelled during the settle delay", async () => {
+    const complete = { ...first, sources: [...first.sources, ...next.sources, ...last.sources] };
+    const sleep = vi.fn(session.sleep);
+    const queryGapSources = vi.fn();
+    const deps = { ...session.deps(), sleep, queryGapSources };
+    const isCancelled = () => sleep.mock.calls.length > 0;
+    await expect(loadGapSources(status, complete, deps, isCancelled, 25))
+      .rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(sleep.mock.calls).toEqual([[25]]);
+    expect(queryGapSources).not.toHaveBeenCalled();
+  });
+
   it.each([
     { source: "correlation", global: true },
     { source: "timeline-message-projection", global: false },
