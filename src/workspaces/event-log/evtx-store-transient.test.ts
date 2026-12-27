@@ -28,6 +28,9 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 // Imported after the mocks: the store subscribes to the bridge at module scope.
 const { useEvtxStore } = await import("./evtx-store");
+const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+const { buildCorrelationChains } = await import("./evtx-correlation-chains");
+const { synthetic } = await import("./evtx-correlation-test-fixtures");
 
 const NO_COUNTS: EvtxRecordScopeCounts = {
   notLoaded: 0,
@@ -256,6 +259,86 @@ describe("a load start clears both criteria", () => {
     useEvtxStore.setState({ isLoading: false });
     expect(useEvtxStore.getState().timeRange).toBeNull();
     expect(useEvtxStore.getState().recordScope).toBeNull();
+  });
+});
+
+describe("source-bound correlation selection", () => {
+  beforeEach(() => {
+    useEvtxCorrelationStore.getState().selectChain(null);
+  });
+
+  it("drops the previous selection when a replacement manifest shares the smallest member", async () => {
+    const load = async (partner: string) => {
+      const paths = ["A.evtx", partner];
+      const records = paths.map((sourceLabel, id) => ({ ...record(1), id, sourceLabel, mapped: [] }));
+      invoke.mockResolvedValueOnce({
+        records,
+        channels: paths.map((path) => ({ name: "Application", eventCount: 1, sourceType: { file: { path } } })),
+        totalRecords: 2,
+        parseErrors: 0,
+        errorMessages: [],
+      });
+      await useEvtxStore.getState().parseManifest({
+        entries: paths.map((path) => ({ path, sourceId: path.toLowerCase(), kind: "file" })),
+        coverage: [],
+      });
+      expect(useEvtxStore.getState()).toMatchObject({ sourceMode: "files", sourcePaths: paths, loadError: null });
+      const origin = (path: string) => `source6:${path}|machine4:TEST|channel11:Application|record1`;
+      const chain = buildCorrelationChains({
+        items: records.map((event) => ({
+          timestampMs: 1,
+          severity: "error" as const,
+          message: event.message,
+          origin: {
+            kind: "event" as const,
+            stableId: origin(event.sourceLabel),
+            source: event.sourceLabel,
+            machine: event.computer,
+            bundle: null,
+            channel: event.channel,
+            provider: event.provider,
+            processId: null,
+            eventId: event.eventId,
+            recordId: event.eventRecordId,
+            activityId: `key-${partner}`,
+          },
+        })),
+        timelineEdges: [synthetic(partner, origin("A.evtx"), origin(partner))],
+        totalTimelineEdges: 1,
+        findings: [],
+      }).chains[0];
+      expect(chain).toMatchObject({
+        strength: "exact",
+        memberIds: [origin("A.evtx"), origin(partner)],
+        unresolvedMemberIds: [],
+      });
+      expect(chain.id).toContain(origin("A.evtx"));
+      return chain;
+    };
+    const first = await load("B.evtx");
+    useEvtxCorrelationStore.getState().openChain(first.id);
+    const next = await load("C.evtx");
+    expect(next.memberIds).not.toEqual(first.memberIds);
+    expect(next.id).toBe(first.id);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBeNull();
+  });
+
+  it("clears both the chain and the Not placed pane on reset", () => {
+    useEvtxCorrelationStore.getState().openChain("selected");
+    useEvtxCorrelationStore.getState().showUnplaced();
+    useEvtxStore.getState().reset();
+    expect(useEvtxCorrelationStore.getState()).toMatchObject({ selectedChainId: null, unplacedOpen: false });
+  });
+
+  it("preserves selection during an abandoned open and a same-source refresh", () => {
+    useEvtxCorrelationStore.getState().openChain("selected");
+    useEvtxCorrelationStore.getState().showUnplaced();
+    const selection = { selectedChainId: "selected", unplacedOpen: true };
+    useEvtxStore.getState().beginSourceOpen().finish();
+    expect(useEvtxCorrelationStore.getState()).toMatchObject(selection);
+    void useEvtxStore.getState().refreshLoadedChannels();
+    expect(useEvtxStore.getState().isLoading).toBe(true);
+    expect(useEvtxCorrelationStore.getState()).toMatchObject(selection);
   });
 });
 
