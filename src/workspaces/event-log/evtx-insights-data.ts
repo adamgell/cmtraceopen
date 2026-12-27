@@ -203,17 +203,46 @@ const ENGINE_MAX_SAFE_EVENT_RECORD_ID = Number.MAX_SAFE_INTEGER;
 const U64_MAX = BigInt("18446744073709551615");
 
 /**
- * Whether the engine refuses this identity (`diagnosis_record_identity`, event_log/commands.rs):
- * text that is empty or not all ASCII digits (padding counts, so " 7" is refused), text outside
- * u64, text that differs from a numeric id the transport could carry exactly, or a numeric id past
- * 2^53 - 1 with no text. `sentId` is the number the transport sends.
+ * Rust checks supplied decimal u64 text against every safe number. For an unsafe
+ * number, IPC refuses safe decimal text and Rust requires exact u64 text.
  */
-function isMalformedEngineIdentity(text: string | null, sentId: number): boolean {
-  if (text === null) return sentId > ENGINE_MAX_SAFE_EVENT_RECORD_ID;
+function isMalformedEngineIdentity(text: string | null, numeric: number): boolean {
+  if (text === null) return numeric > ENGINE_MAX_SAFE_EVENT_RECORD_ID;
   if (!/^[0-9]+$/.test(text)) return true;
   const parsed = BigInt(text);
   if (parsed > U64_MAX) return true;
-  return sentId <= ENGINE_MAX_SAFE_EVENT_RECORD_ID && parsed !== BigInt(sentId);
+  return numeric <= ENGINE_MAX_SAFE_EVENT_RECORD_ID
+    ? parsed !== BigInt(numeric)
+    : parsed <= BigInt(ENGINE_MAX_SAFE_EVENT_RECORD_ID);
+}
+
+/**
+ * Timeline candidates in submission order. Even a single candidate cannot
+ * authorize navigation. Diagnosis references use their native input position.
+ */
+export function buildEvidenceIndex(records: readonly EvtxRecord[]) {
+  const buckets = new Map<string, EvtxRecord[]>();
+  const key = (eventId: number | null, identity: string) => `${eventId}:${identity}`;
+  for (const record of records) {
+    if (!isWindowsEvent(record)) continue;
+    const numeric = record.eventRecordId;
+    if (!Number.isInteger(numeric) || numeric <= 0) continue;
+    const text = record.eventRecordIdText ?? null;
+    const malformed = isMalformedEngineIdentity(text, numeric);
+    // sanitize_malformed_timeline_record retains only a safe positive number.
+    // Keep that row as a competitor without indexing its conflicting text.
+    if (malformed && !Number.isSafeInteger(numeric)) continue;
+    const identity = malformed || text === null ? String(numeric) : text;
+    const id = key(record.eventIdMissing ? null : record.eventId, identity);
+    const bucket = buckets.get(id);
+    if (bucket) bucket.push(record);
+    else buckets.set(id, [record]);
+  }
+  return {
+    candidates(eventId: number | null, identity: string): readonly EvtxRecord[] {
+      return buckets.get(key(eventId, identity)) ?? [];
+    },
+  };
 }
 
 /** Only the original submitted array gives a native position meaning. Display fields are labels. */

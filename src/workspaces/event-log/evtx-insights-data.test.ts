@@ -8,6 +8,7 @@ import {
 } from "./event-analysis-session";
 import { countByLevel, countScopeReferences, EVTX_LEVELS } from "./evtx-filter";
 import {
+  buildEvidenceIndex,
   buildSameIdSeries,
   correlationBreakdown,
   describeScopeCounts,
@@ -276,6 +277,65 @@ describe("findRecordById", () => {
     expect(findRecordById(records, 7)).toBe(records[2]);
     expect(findRecordById(records, 99)).toBeNull();
     expect(findRecordById(records, null)).toBeNull();
+  });
+});
+
+describe("event record identity", () => {
+  it("withholds a safe decimal citation for an unsafe numeric input at the cited position", () => {
+    const row = record(1, { eventRecordId: Number.MAX_SAFE_INTEGER + 1, eventRecordIdText: "1001" });
+    const finding = findingWith(evidence({ inputRecordIndex: 0, recordId: 1001, recordIdText: "1001" }));
+    expect.soft(findingForRecord([finding], row, [row])).toBeNull();
+    expect(scopeForFinding(finding, [row], false)).toMatchObject({
+      records: [], references: [], counts: { unattributed: 1, notLoaded: 0 },
+    });
+  });
+
+  it("keeps exact decimal text distinct even when the numeric IDs coincide", () => {
+    const texts = ["1001", "0001001", "9007199254740992", "9007199254740993", "18446744073709551615"];
+    const rows = texts.map((text, id) => record(id, { eventRecordId: Number(text), eventRecordIdText: text }));
+    const index = buildEvidenceIndex(rows);
+    for (const [i, text] of texts.entries()) {
+      const candidates = index.candidates(100, text);
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0]).toBe(rows[i]);
+    }
+  });
+
+  it("keeps rewritten competitors in input order only under the native numeric identity", () => {
+    const conflict = record(3, { eventRecordId: 1001, eventRecordIdText: "1002" });
+    const numeric = record(1);
+    const padded = record(4, { eventRecordId: 1001, eventRecordIdText: " 1002" });
+    const exact = record(2, { eventRecordId: 1001, eventRecordIdText: "1001" });
+    const rows = [conflict, numeric, padded, exact];
+    const index = buildEvidenceIndex(rows);
+    expect(index.candidates(100, "1001")).toEqual(rows);
+    expect(index.candidates(100, "1002")).toEqual([]);
+    const finding = findingWith(evidence({ inputRecordIndex: 0 }));
+    expect(scopeForFinding(finding, rows, false).records).toEqual([]);
+  });
+
+  it("separates EventID zero from absent EventID and excludes archived logs", () => {
+    const zero = record(1, { eventId: 0 });
+    const missing = record(2, { eventId: 0, eventIdMissing: true, eventRecordId: 1001 });
+    const log = record(3, { eventId: 0, originKind: "log", eventRecordId: 1001 });
+    const index = buildEvidenceIndex([missing, log, zero]);
+    expect(index.candidates(0, "1001")).toEqual([zero]);
+    expect(index.candidates(null, "1001")).toEqual([missing]);
+  });
+
+  it("withholds unnumbered, unsendable and unsafe identities without usable exact text", () => {
+    const unsafe = Number.MAX_SAFE_INTEGER + 1;
+    const index = buildEvidenceIndex([
+      record(1, { eventRecordId: 0, eventRecordIdText: "0" }),
+      record(2, { eventRecordId: 0 }),
+      record(3, { eventRecordId: 0, eventRecordIdText: "1001" }),
+      record(4, { eventRecordId: unsafe }),
+      record(5, { eventRecordId: unsafe, eventRecordIdText: "1001" }),
+      record(6, { eventRecordId: unsafe, eventRecordIdText: "18446744073709551616" }),
+    ]);
+    for (const text of ["0", "1001", String(unsafe), "18446744073709551616"]) {
+      expect(index.candidates(100, text)).toEqual([]);
+    }
   });
 });
 
