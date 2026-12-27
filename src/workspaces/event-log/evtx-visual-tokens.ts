@@ -3,10 +3,9 @@
  * 6 and 7.3). Components read every color from here and never index a
  * palette or write a color literal themselves.
  *
- * Values are CSS colors: Fluent token references (`var(--…)`), hex entries of
- * the active theme's severity palette, or `color-mix()` expressions, so they
- * follow every theme. Canvas and SVG consumers cannot read `var()` or
- * `color-mix()` directly and must resolve these strings themselves.
+ * Values are Fluent token references (`var(--…)`) or hex colors from the
+ * active theme's severity palette. Canvas and SVG consumers must resolve
+ * Fluent token references before drawing.
  *
  * Level marks and channel colors come from the theme's `eventLog` semantic
  * tokens, not from the Fluent palette tokens named in spec section 6.3
@@ -131,8 +130,8 @@ export interface EvtxVisualTokens {
    * background (8.6 selected channel rows).
    */
   selectedDataColor: string;
-  /** Heat-map fills, faintest first (Q-3 interim, no ramp token yet). */
-  heatSteps: readonly string[];
+  /** Sequential heat-map fills, faintest first. */
+  heatSteps: CMTraceTheme["severityPalette"]["sequential"];
   /** Bars of single-series charts (top IDs, crashes per day). */
   singleSeries: string;
   /**
@@ -156,8 +155,6 @@ const FINDING_SEVERITY_LEVEL: Record<DiagnosisFindingSeverity, EvtxLevel> = {
   error: "Error",
   critical: "Critical",
 };
-
-const HEAT_STEP_PERCENTAGES = [15, 30, 45, 60, 75, 90] as const;
 
 /**
  * Resolves a Fluent token value (`var(--name)`) to its hex in this theme,
@@ -341,10 +338,7 @@ export function buildEvtxVisualTokens(theme: CMTraceTheme): EvtxVisualTokens {
       return levels[context].iconColor;
     },
     selectedDataColor: selection.foreground,
-    heatSteps: HEAT_STEP_PERCENTAGES.map(
-      (percent) =>
-        `color-mix(in srgb, ${palette.mergeColors[0]} ${percent}%, ${tokens.colorNeutralBackground1})`,
-    ),
+    heatSteps: palette.sequential,
     singleSeries: palette.mergeColors[0],
     liveSource: {
       background: tokens.colorPaletteGreenBackground1,

@@ -18,6 +18,9 @@ export interface LogSeverityPalette {
   };
   highlightDefault: string;
 
+  /** Nonempty heat-map fills from lowest to highest count, faintest first (OQ-6). */
+  sequential: readonly [string, string, string, string, string, string, string];
+
   /** Fixed 8-color palette for merge tab / section identification (OQ-2). */
   mergeColors: [string, string, string, string, string, string, string, string];
 

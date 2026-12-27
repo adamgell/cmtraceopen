@@ -1,10 +1,9 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { tokens } from "@fluentui/react-components";
 import { describe, expect, it, vi } from "vitest";
-import { contrastRatio, parseHex } from "../../lib/color-contrast";
+import { contrastRatio } from "../../lib/color-contrast";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getAllThemes } from "../../lib/themes";
-import type { CMTraceTheme } from "../../lib/themes/types";
 import type { EvtxChartRecord } from "./evtx-chart-data";
 import type { EvtxLevel, EvtxRecord } from "./types";
 import {
@@ -58,7 +57,7 @@ const records: EvtxChartRecord[] = [
 
 function filledCellStep(cell: HTMLElement): number {
   const value = cell.dataset.cell;
-  if (!value || !/^step-[0-5]$/.test(value)) throw new Error(`Expected a filled heat cell, got ${value}`);
+  if (!value || !/^step-[0-6]$/.test(value)) throw new Error(`Expected a filled heat cell, got ${value}`);
   return Number(value.slice(5));
 }
 
@@ -233,6 +232,36 @@ describe("EvtxChartsView", () => {
   it("does not show the omitted line when every channel fits", () => {
     render(<EvtxChartsView {...props()} />);
     expect(screen.queryByText(/more channel/)).toBeNull();
+  });
+
+  it.each(themes)("keeps heat-map labels and notices at 4.5:1 in $id", (theme) => {
+    const extraChannels = Array.from({ length: 13 }, (_, i) => rec({ channel: `ch${i}`, hour: 3 }));
+    const line = rec({ originKind: "log", channel: "a.log", sourceLabel: "a.log", provider: "A", eventId: 0 });
+    render(<EvtxChartsView {...props({
+      records: [...records, ...extraChannels, line, line],
+      loadedChannelCount: 15, textLogCount: 1, visualTokens: buildEvtxVisualTokens(theme),
+    })} />);
+    const heat = screen.getByRole("figure", { name: /heat map/ });
+    const labels = within(heat).getAllByText(/\S/).filter((node) => !node.closest("table"));
+    expect(labels.map((node) => node.textContent)).toEqual(expect.arrayContaining([
+      "Activity by hour and channel", expect.stringMatching(/^hour of day, UTC/),
+      "System", "Application", "00", "06", "12", "18", "None", "Fewer", "More",
+      "+3 more channels (3 events) not shown",
+      "2 text-log lines not shown; text logs have no channel",
+    ]));
+    const surface = resolveToken(tokens.colorNeutralBackground1, theme);
+    for (const label of labels) {
+      // Ticks and legend words inherit their Fluent foreground from a container.
+      let owner = label;
+      while (owner !== heat && !owner.style.color) {
+        owner = requireElement(owner.parentElement, "heat-map label container");
+      }
+      const foreground = resolveToken(owner.style.color, theme);
+      expect.soft(
+        contrastRatio(foreground, surface),
+        `${theme.id} ${label.textContent} (${foreground} on ${surface})`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it("names the heat map without a dark or light encoding", () => {
@@ -550,6 +579,44 @@ describe("EvtxChartsView", () => {
     expect(screen.getByTestId("kpi-value-events").style.fontSize).toBe("25px");
   });
 
+  it.each([13, 16])("uses %i px log metrics and reserves numeric type for heat counts", (size) => {
+    const metrics = getLogListMetrics(size);
+    render(<EvtxChartsView {...props({ metrics })} />);
+    const table = screen.getByRole("table", { name: "Events per hour of day by channel" });
+    expect(getComputedStyle(table).fontSize).toBe(`${metrics.fontSize}px`);
+    // jsdom resolves an unset Fluent font variable to the inherited family.
+    // Compare the declarations to preserve the distinction between the tokens.
+    const ui = screen.getByTestId("evtx-charts-view").style.fontFamily;
+    expect(ui).not.toBe("");
+    expect(ui).not.toBe(tokens.fontFamilyNumeric);
+    expect(table.style.fontFamily).toBe(ui);
+    for (const label of table.querySelectorAll<HTMLElement>("caption, th, th span")) {
+      expect(label.style.fontFamily || table.style.fontFamily, label.textContent ?? "").toBe(ui);
+    }
+    for (const cell of within(table).getAllByRole("cell")) {
+      expect(cell.style.fontFamily).toBe(tokens.fontFamilyNumeric);
+      expect(getComputedStyle(cell).fontVariantNumeric).toBe("tabular-nums");
+    }
+  });
+
+  it("gives each heat count the same channel, hour and count title as the grid", () => {
+    const { container } = render(<EvtxChartsView {...props()} />);
+    const table = screen.getByRole("table", { name: "Events per hour of day by channel" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    const grid = container.querySelectorAll<HTMLElement>("[data-cell]");
+    expect(grid).toHaveLength(rows.length * 24);
+    for (const [index, row] of rows.entries()) {
+      const channel = within(row).getByRole("rowheader").textContent;
+      const cells = within(row).getAllByRole("cell");
+      expect(cells).toHaveLength(24);
+      for (const [hour, cell] of cells.entries()) {
+        const title = `${channel} · ${String(hour).padStart(2, "0")}:00 · ${cell.textContent} events`;
+        expect(grid[index * 24 + hour].title).toBe(title);
+        expect(cell.title).toBe(title);
+      }
+    }
+  });
+
   it("colors bars from the visual tokens", () => {
     const { container } = render(<EvtxChartsView {...props()} />);
     const bars = [...container.querySelectorAll<HTMLElement>('[data-bar="channel"]')];
@@ -588,20 +655,73 @@ describe("EvtxChartsView", () => {
   });
 });
 
-/** Resolves one `color-mix(in srgb, <hex> P%, var(--token))` heat step to a hex. */
-function resolveHeatStep(step: string, theme: CMTraceTheme): string {
-  const match = /^color-mix\(in srgb, (#[0-9a-fA-F]{3,6}) (\d+)%, (var\([^)]*\))\)$/.exec(step);
-  if (!match) throw new Error(`Unexpected heat step ${step}`);
-  const fg = parseHex(match[1]);
-  const bg = parseHex(resolveToken(match[3], theme));
-  const p = Number(match[2]) / 100;
-  return (
-    "#" +
-    fg
-      .map((c, i) => Math.round(c * p + bg[i] * (1 - p)).toString(16).padStart(2, "0"))
-      .join("")
+it("reveals the scrollable hourly count table in forced colors", () => {
+  const channel = records[0].channel.repeat(24);
+  const many = Array.from({ length: 1234 }, () => ({ ...records[0], channel }));
+  render(<EvtxChartsView {...props({ records: many, channelOrder: [channel] })} />);
+  const table = screen.getByRole("table", { name: "Events per hour of day by channel" });
+  const wrapper = requireElement(table.parentElement, "the heat table wrapper");
+  expect(getComputedStyle(wrapper).clip).toContain("rect");
+
+  // jsdom does not activate forced colors. Apply rules for the wrapper and its table.
+  const active = document.createElement("style");
+  const selectors = [wrapper, ...wrapper.querySelectorAll("*")].flatMap((node) =>
+    Array.from(node.classList, (name) => `.${name}`),
   );
-}
+  for (const sheet of Array.from(document.styleSheets)) {
+    for (const rule of Array.from(sheet.cssRules)) {
+      if (!(rule instanceof CSSMediaRule) || !rule.media.mediaText.includes("forced-colors: active")) continue;
+      for (const inner of Array.from(rule.cssRules)) {
+        if (inner instanceof CSSStyleRule && selectors.includes(inner.selectorText)) {
+          active.textContent += inner.cssText;
+        }
+      }
+    }
+  }
+  document.head.append(active);
+  try {
+    const style = getComputedStyle(wrapper);
+    expect(style.clip).not.toContain("rect");
+    expect(style.width).not.toBe("1px");
+    expect(style.height).not.toBe("1px");
+    expect(style.overflowX || style.overflow).toMatch(/^(auto|scroll)$/);
+    expect(table).toBeVisible();
+    const hours = within(table).getAllByRole("columnheader").slice(1);
+    expect(hours.map((cell) => cell.textContent)).toEqual(
+      Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, "0")}:00`),
+    );
+    const row = within(table).getByRole("row", { name: /^System/ });
+    const cells = within(row).getAllByRole("cell");
+    expect(cells).toHaveLength(24);
+    expect(cells[0].textContent).toBe("0");
+    expect(cells[2].textContent).toBe("1234");
+
+    const header = within(row).getByRole("rowheader", { name: channel });
+    const pinned = getComputedStyle(header);
+    expect(pinned.position).toBe("sticky");
+    expect(pinned.insetInlineStart || pinned.left).toMatch(/^0(px)?$/);
+    expect(pinned.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+
+    // Bound the sticky label against this scrollport, even in a wide window.
+    expect(style.getPropertyValue("container-type")).toBe("inline-size");
+    const label = header.querySelector<HTMLElement>("span") ?? header;
+    const layout = getComputedStyle(label);
+    // Computed widths are pixels. Check the authored scrollport-relative limit.
+    const cap = /^([0-9.]+)cqi$/.exec(label.style.width);
+    expect(Number(cap?.[1])).toBeGreaterThan(0);
+    expect(Number(cap?.[1])).toBeLessThanOrEqual(50);
+    expect(label.style.maxWidth).toBe("120px");
+    if (layout.textOverflow === "ellipsis") {
+      expect(layout.overflow).toBe("hidden");
+      expect(label.getAttribute("title") ?? header.title).toBe(channel);
+    } else {
+      expect(layout.whiteSpace).toBe("normal");
+      expect(layout.overflowWrap).toBe("anywhere");
+    }
+  } finally {
+    active.remove();
+  }
+});
 
 describe("heat map empty cell (Adam's acceptance criterion, all themes)", () => {
   it("covers all seven themes", () => {
@@ -617,7 +737,8 @@ describe("heat map empty cell (Adam's acceptance criterion, all themes)", () => 
     "%s: the empty-cell outline is distinguishable from the faintest step and from the surface",
     (_id, theme) => {
       const visual = buildEvtxVisualTokens(theme);
-      const faintest = resolveHeatStep(visual.heatSteps[0], theme);
+      expect(visual.heatSteps).toHaveLength(7);
+      const faintest = visual.heatSteps[0];
       const surface = resolveToken(tokens.colorNeutralBackground1, theme);
       const outline = resolveToken(tokens.colorNeutralStrokeAccessible, theme);
 
@@ -640,7 +761,7 @@ describe("heat map empty cell (Adam's acceptance criterion, all themes)", () => 
       const step = filledCellStep(filled);
       expect(css(visual.heatSteps[step])).not.toBe("");
       expect(filled.style.background).toBe(css(visual.heatSteps[step]));
-      expect(visual.heatSteps).toHaveLength(6);
+      expect(step).toBe(6);
     },
   );
 });
