@@ -30,7 +30,7 @@ export function engineCompactReference(value: string, limit: number, twoLanes: b
   const suffix = `...[${bytes.length} bytes; digest=${referenceDigest(bytes, twoLanes)}]`;
   let end = Math.min(Math.max(limit - suffix.length, 0), bytes.length);
   while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1;
-  return `${new TextDecoder().decode(bytes.slice(0, end))}${suffix}`;
+  return `${new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.slice(0, end))}${suffix}`;
 }
 
 /** Message text and origin identities have distinct formats. */

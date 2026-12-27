@@ -739,7 +739,7 @@ describe("EvtxInsightsRail filter actions", () => {
       expect(cards).toHaveLength(2);
       await waitFor(() => expect(cards[1]).toHaveFocus());
       fireEvent.click(within(cards[1]).getByRole("button", { name: /Filter to 1 event/ }));
-      expect([...useEvtxStore.getState().recordScope!.records]).toEqual([second]);
+      expect([...(useEvtxStore.getState().recordScope?.records ?? [])]).toEqual([second]);
     });
 
     it("does not move focus into a replacement diagnosis that reuses the finding ID", async () => {

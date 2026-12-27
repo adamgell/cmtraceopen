@@ -13,7 +13,7 @@
  * `evtx-engine-compaction-pin.test.ts`.
  */
 import { describe, expect, it } from "vitest";
-import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
+import { boundUtf8WithDigest, utf8Fingerprint } from "../../lib/bounded-utf8";
 import vectorDocument from "./__fixtures__/engine-compaction-vectors.json";
 import { provenanceAgrees, normalizedProvenance } from "./evtx-correlation-origin-index";
 import {
@@ -75,6 +75,21 @@ const vectors = vectorDocument as unknown as {
 };
 
 describe("the reference format and the engine's vectors", () => {
+  it.each([
+    { name: "timeline", reference: timelineReference, limit: TIMELINE_LIMIT, twoLanes: true },
+    { name: "display", reference: displayReference, limit: DISPLAY_LIMIT, twoLanes: false },
+  ])("preserves a leading U+FEFF as text in the $name prefix", ({ reference, limit, twoLanes }) => {
+    for (const start of ["plain", "\uFEFFplain"]) {
+      expect(reference(start)).toBe(start);
+      const input = start + "x".repeat(limit);
+      const { byteLength, digest, firstLaneDigest } = utf8Fingerprint(input, 0);
+      const suffix = `...[${byteLength} bytes; digest=${twoLanes ? digest : firstLaneDigest}]`;
+      const { prefix } = utf8Fingerprint(input, limit - suffix.length);
+      expect(prefix.startsWith(start)).toBe(true);
+      expect(reference(input)).toBe(prefix + suffix);
+    }
+  });
+
   it.each(vectors.timelineText.map((c) => [c.name, c] as const))(
     "reproduces the engine's timeline compaction of %s",
     (_name, c) => {
