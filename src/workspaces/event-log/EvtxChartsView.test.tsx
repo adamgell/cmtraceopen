@@ -234,6 +234,29 @@ describe("EvtxChartsView", () => {
     expect(screen.queryByText(/more channel/)).toBeNull();
   });
 
+  it.each(themes)("keeps heat-map labels at 4.5:1 in $id", (theme) => {
+    render(<EvtxChartsView {...props({ visualTokens: buildEvtxVisualTokens(theme) })} />);
+    const heat = screen.getByRole("figure", { name: /heat map/ });
+    const labels = within(heat).getAllByText(/\S/).filter((node) => !node.closest("table"));
+    expect(labels.map((node) => node.textContent)).toEqual(expect.arrayContaining([
+      "Activity by hour and channel", expect.stringMatching(/^hour of day, UTC/),
+      "System", "Application", "00", "06", "12", "18", "None", "Fewer", "More",
+    ]));
+    const surface = resolveToken(tokens.colorNeutralBackground1, theme);
+    for (const label of labels) {
+      // Ticks and legend words inherit their Fluent foreground from a container.
+      let owner = label;
+      while (owner !== heat && !owner.style.color) {
+        owner = requireElement(owner.parentElement, "heat-map label container");
+      }
+      const foreground = resolveToken(owner.style.color, theme);
+      expect.soft(
+        contrastRatio(foreground, surface),
+        `${theme.id} ${label.textContent} (${foreground} on ${surface})`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it("names the heat map without a dark or light encoding", () => {
     render(<EvtxChartsView {...props()} />);
     const heat = screen.getByRole("figure", { name: /heat map/ });

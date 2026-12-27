@@ -154,7 +154,7 @@ function Figure({
           {title}
         </span>
         {qualifier ? (
-          <span style={{ fontSize: Math.max(10, f - 3), color: tokens.colorNeutralForeground3 }}>
+          <span style={{ fontSize: Math.max(10, f - 3), color: tokens.colorNeutralForeground2 }}>
             {qualifier}
           </span>
         ) : null}
@@ -520,7 +520,7 @@ function HourAxis({
   suffix?: string;
 }) {
   return (
-    <div aria-hidden="true" style={{ display: "flex", gap: 8, fontSize: Math.max(9, metrics.fontSize - 4), color: tokens.colorNeutralForeground3 }}>
+    <div aria-hidden="true" style={{ display: "flex", gap: 8, fontSize: Math.max(9, metrics.fontSize - 4), color: tokens.colorNeutralForeground2 }}>
       {leading > 0 ? <span style={{ flex: `0 0 ${leading}px` }} /> : null}
       <div style={{ ...numeric, flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: `repeat(${HOURS_PER_DAY}, minmax(0, 1fr))`, gap: 2 }}>
         {Array.from({ length: HOURS_PER_DAY }, (_, hour) => (
@@ -632,7 +632,7 @@ function HeatMapFigure({
         ))}
         <HourAxis metrics={metrics} leading={HEAT_LABEL_WIDTH} />
       </div>
-      <div aria-hidden="true" className={styles.visual} style={{ alignItems: "center", gap: 4, fontSize: small, color: tokens.colorNeutralForeground3 }}>
+      <div aria-hidden="true" className={styles.visual} style={{ alignItems: "center", gap: 4, fontSize: small, color: tokens.colorNeutralForeground2 }}>
         <span>None</span>
         <span style={{ width: 14, height: 10, borderRadius: 2, boxSizing: "border-box", ...HEAT_EMPTY_CELL }} />
         <span style={{ marginLeft: 6 }}>Fewer</span>
