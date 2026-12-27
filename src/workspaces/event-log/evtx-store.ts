@@ -1476,10 +1476,10 @@ export function sourceKeyOf(source: {
 }
 
 /**
- * `scope` kept to the records still in `remaining`, or null when none are. The counts are of
- * references: each reference keeps the candidates that remain, one left with none is not loaded, and
- * only one left with several is ambiguous, so removing one of two candidates of a reference does not
- * make an event "not loaded". A scope without references counts each record that left as one.
+ * Keep the records still in `remaining`, or return null when none remain. Preserve reference
+ * indexes so a conflict between origins stays ambiguous while any candidate remains. Multiple
+ * candidates also count as ambiguous. An empty reference counts as not loaded. Unresolved
+ * entries have no reference to prune. A scope without references counts each record that left once.
  */
 function pruneRecordScope(
   scope: EvtxRecordScope | null,
@@ -1506,7 +1506,13 @@ function pruneRecordScope(
     references,
     counts: {
       ...scope.counts,
-      ...countScopeReferences(references, scope.counts.noUsableIdentity, scope.counts.bounded),
+      ...countScopeReferences(
+        references,
+        scope.counts.noUsableIdentity,
+        scope.counts.bounded,
+        scope.counts.unresolved,
+        scope.conflictingOrigins,
+      ),
     },
   };
 }
