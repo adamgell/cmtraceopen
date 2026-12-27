@@ -2,6 +2,49 @@ use super::*;
 use cmtraceopen_parser::unified_timeline::origin_id;
 
 #[test]
+fn origin_lookup_rejects_a_batch_that_cannot_fit_its_continuation() {
+    let session = finalized_session(Vec::new());
+    let status = session.status();
+    let bytes = |ids: &[String], offset: u32, occurrence: u32| {
+        serialized_len(&serde_json::json!({
+            "sessionId": status.session_id, "revision": status.revision,
+            "originIds": ids, "offset": offset, "occurrenceOffset": occurrence,
+        }))
+        .unwrap()
+    };
+    let prefix = "\u{1}".repeat(3_500);
+    let mut ids = (0..399)
+        .map(|n| format!("{prefix}{n:03}"))
+        .collect::<Vec<_>>();
+    ids.push(String::new());
+    let limit = MAX_ANALYSIS_TIMELINE_PAGE_BYTES;
+    let room = limit - bytes(&ids, u32::MAX, u32::MAX);
+    // Each escaped control character occupies six JSON bytes.
+    *ids.last_mut().unwrap() = "\u{1}".repeat(room / 6) + &"x".repeat(room % 6);
+    assert_eq!(bytes(&ids, u32::MAX, u32::MAX), limit);
+
+    let first = session
+        .timeline_origins(status.revision, &ids, 0, 0)
+        .unwrap();
+    let offset = first.next_offset.unwrap();
+    assert_eq!(offset as usize, ids.len() - 1);
+    assert_eq!(first.not_found_ids.len(), offset as usize);
+    let last = session
+        .timeline_origins(status.revision, &ids, offset, first.next_occurrence_offset)
+        .unwrap();
+    assert_eq!(last.next_offset, None);
+    assert!(last.not_found_ids == ids[offset as usize..]);
+
+    let padding = limit - bytes(&ids, 0, 0);
+    ids.last_mut().unwrap().push_str(&"x".repeat(padding));
+    assert_eq!(bytes(&ids, 0, 0), limit);
+    assert!(bytes(&ids, offset, 0) > limit);
+    assert!(session
+        .timeline_origins(status.revision, &ids, 0, 0)
+        .is_err_and(|error| error.contains("serialized byte budget")));
+}
+
+#[test]
 fn coverage_gap_source_pages_recover_every_affected_origin() {
     let mut records = overfull_activity_group_records(12);
     let label = format!(r"C:\Collected\{}\Application.evtx", "Endpoint-".repeat(16));
