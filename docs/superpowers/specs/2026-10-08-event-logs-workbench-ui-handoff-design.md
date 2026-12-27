@@ -115,7 +115,7 @@ All mockup data is fictional. This includes the Contoso machine names, the IDs, 
 | D8 | Rail finding "DNS 1014 … precedes token broker failures" | Finding cards render only `DiagnosisFinding` output from the engine. The UI never synthesizes findings or wording that implies a temporal relationship. Mockup finding copy is illustrative. | Epic non-goal; diagnosis output spec |
 | D9 | Strength labels Explicit / Secondary / Unresolved / Time only | Exact / Candidate / Ambiguous / Coverage blocked / Not linked. This aligns with `TimelineCorrelationStrength`, `DiagnosisCorrelationStatus` and the existing `UnifiedTimelineView` copy. | Consistency with the shipped vocabulary |
 | D10 | Channel hues: System blue, Application orange, AAD green, DeviceManagement amber, Security pink | Per-theme cool-hue channel tokens in `severityPalette.eventLog` (see D22), so a channel color never reads as a severity (§6.3). | DS: no invented colors; Q-17; D22 |
-| D11 | Heat-map 7-step blue ramp | No sequential ramp token exists. Per Q-3, use `color-mix()` of `mergeColors[0]` into `colorNeutralBackground1` at 6 fixed steps (15, 30, 45, 60, 75 and 90%), and file a design-system open question for a semantic ramp token. | DS: no invented colors |
+| D11 | Heat-map 7-step blue ramp | Use seven shades of one color per theme from `severityPalette.sequential`, ordered from faintest to strongest. Show the count in each cell in OS forced-colors mode. | OQ-6, Q-3 |
 | D12 | Dark EventData code block (`#121417` / `#e6e6e6`) | The existing `EvtxDetailPane` XML styling: `colorNeutralBackground3`, `colorNeutralForeground1`, `LOG_MONOSPACE_FONT_FAMILY` | DS: no invented colors |
 | D13 | Level column glyph SVGs | Fluent icons with `aria-label` = level name (§7.3). These replace the current "ERR / WARN" text badges. | DS: Fluent icons only |
 | D14 | Density select (Compact / Comfortable) | Omitted. Density follows the existing `logListFontSize` setting. | Epic Phase 3 font-sizing item |
@@ -538,7 +538,7 @@ Each subsection gives the mockup reference, the structure, the data source and t
      - the caption qualifier lists the IDs excluded by active quick-filter hide rules, for example "excluding 7036 / 16384". The list is not hard-coded.
   3. **Activity by hour and channel:**
      - a heat map: 120 px label column plus 24 cells, gap 2, 18 px tall, radius 2;
-     - colors from `heatSteps` (D11);
+     - colors from `heatSteps` (D11), with visible cell counts in OS forced-colors mode;
      - tooltip "{channel} · {HH}:00 · {n} events".
   4. **Errors and warnings per hour:**
      - stacked columns, 120 px tall, Error on the bottom and Warning on top;
@@ -897,7 +897,7 @@ This applies to all workspaces (Q-7).
 - Severity is conveyed by icon, text and row tint together, never by color alone.
 - Charts:
   - each `<figure>` has an `aria-label` describing the series;
-  - the histogram and heat map provide visually hidden tables;
+  - keep the histogram and heat map tables accessible to screen readers in all modes. Visually hide both tables in regular themes. In OS forced-colors mode, show the heat map’s hourly count table and keep the histogram table visually hidden;
   - tooltips are supplementary and never the only carrier of a value.
 - Live-tail appends announce through a polite live region at most once every 5 s ("{n} new events").
 - The high-contrast theme must be verified for each new component. Palette tokens resolve through Fluent's high-contrast mapping, and any component that looks wrong there is a defect.
@@ -941,7 +941,7 @@ This applies to all workspaces (Q-7).
 |---|---|---|---|
 | Q-1 | Which selection color should Event Logs use? | Light blue: the blue palette triplet (`colorPaletteBlueBackground2`, `colorPaletteBlueBorderActive`, `colorPaletteBlueForeground2`), as in the secureboot precedent | §6.2 |
 | Q-2 | Should the histogram brush persist in saved filters? | No. It is transient, `SAVED_FILTER_SCHEMA` stays at 2, and there is no "Custom…" time window. | §9, Phase 6a |
-| Q-3 | How should the heat map be colored without a ramp token? | Interim `color-mix()` steps of `mergeColors[0]`, and file a design-system open question for a semantic ramp token | D11, §15.2 |
+| Q-3 | How should the heat map encode quantity? | [Adam confirmed OQ-6 Option A on 2026-12-27](https://github.com/adamgell/cmtraceopen/issues/858#issuecomment-8128160804). Use seven shades of one color per theme and show cell counts in OS forced-colors mode. | D11, §15.2 |
 | Q-4 | How are correlation chains formed? | Connected components over exact and candidate edges. Strength is the weakest edge, and ambiguous edges never merge components. | §8.11, Phase 9 |
 | Q-5 | Is "+ New view" wanted? | Yes, in v1: user presets of filters plus layout | §8.15, Phase 16 |
 | Q-6 | Are the "EVTX subset" and "Markdown report" exports wanted? | Yes, in v1. The Markdown report is redacted. The EVTX subset is Windows only and unredacted, behind an explicit confirmation gate. | §8.17, Phases 18a and 18b |
@@ -1136,7 +1136,7 @@ MsiInstaller events 11707 (installation succeeded), 11708 (installation failed) 
 |---|---|---|
 | Rust correlation key kinds for `EventData` identifiers such as `EnrollmentId` | Q-9 | Child of #539. Requires cargo gates, the wasm32 parser check and Windows-lab evidence. Once it lands, such links can be Exact rather than Candidate. |
 | Windowed analysis-timeline query (`startMs`, `endMs`, `limit`) and full edge paging | Q-10 | Child of #539. Once it lands, Phase 11's client-side locator calls it instead. |
-| Design-system open question: a semantic sequential data-ramp token in all seven themes | Q-3 | Add an `OQ-n` entry to `docs/design-system/OPEN-QUESTIONS.md`. Once it lands, D11's interim `color-mix()` is replaced. |
+| Implement and validate the sequential data ramp (#858) | Q-3 | OQ-6 is DECIDED. Replace the interim mix with the seven-step per-theme ramp and verify visible counts in OS forced-colors mode. |
 
 ## 16. Corrections to earlier notes
 
@@ -1207,10 +1207,10 @@ difference is listed in spec §4 (and D20 for v2); anything else is a defect.
 ### Follow-ups (separate issues under #539)
 - [ ] EventData identifier correlation keys (Q-9)
 - [ ] Windowed analysis-timeline query (Q-10)
-- [ ] Design-system OQ: sequential data-ramp token (Q-3)
+- [ ] Implement and validate the sequential data ramp (#858, OQ-6, Q-3)
 
-### Decisions (spec §13.1, recorded 2026-10-08)
-Q-1 light-blue selection · Q-2 brush transient · Q-3 interim heat-map mix · Q-4 weakest-edge chains ·
+### Decisions (spec §13.1, recorded 2026-10-08, Q-3 updated 2026-12-27)
+Q-1 light-blue selection · Q-2 brush transient · Q-3 seven shades per theme and visible counts in OS forced-colors mode · Q-4 weakest-edge chains ·
 Q-5/6/8/11 custom views, extra exports, delta KPIs and add-log-source in v1 · Q-7 status bar to DS now ·
 Q-9/Q-10 backend follow-ups · Q-12 events 75 and 76 · Q-13 deep-link first
 
@@ -1279,7 +1279,7 @@ Spec: §6, §7.3
 ### Scope (5 files)
 - `evtx-visual-tokens.ts` (new): level → {barColor, dotColor, iconColor, textColor, icon, rowBackground, rowText}; `markOutline(context)`; `selectedDataColor`;
   strength → badge triplet; selection triplet (Q-1: colorPaletteBlueBackground2 / BorderActive / Foreground2);
-  channel colors as per-theme semantic tokens (Q-17, D22); heat-map steps (Q-3 interim color-mix).
+  channel colors as per-theme semantic tokens (Q-17, D22) and seven heat-map shades per theme (Q-3).
   live source pill triplet (`liveSource`, §8.1). v2 scenario state colors are out of scope (#855).
   Inputs: Fluent `tokens` + `getThemeById(themeId).severityPalette`.
 - `src/lib/constants.ts`, `src/lib/themes/palettes.ts`, `src/lib/color-contrast.ts` (new): the per-theme `severityPalette.eventLog` tokens (D22) and the contrast helpers behind the floors in §6.3.
@@ -1638,7 +1638,7 @@ Spec: §8.10, D11, D15
 - `evtx-chart-data.ts` (+ test, new): KPIs (derivable sublabels only), channel bars, top IDs
   (caption reflects active hide rules), hour × channel matrix, hourly errors/warnings, peak.
 - `EvtxChartsView.tsx` (+ test, new, lazy): KPI grid + 2×2 figures; HeatMapChart and VerticalStackedBarChart
-  spike recorded in the PR (fallback: token-styled SVG). Heat map uses the Q-3 interim color-mix steps.
+  spike recorded in the PR (fallback: token-styled SVG). Use the D11 ramp and show cell counts in OS forced-colors mode.
 
 ### Acceptance
 - No comparative sublabels until Phase 17b's comparison runs.
@@ -1850,16 +1850,16 @@ and chain model no longer depend on client-side page search and `edgesPreview`.
 - cargo gates; 100k-record latency recorded.
 ```
 
-### A.29 Follow-up: Design-system open question for a sequential data-ramp token
+### A.29 Follow-up: Implement and validate the sequential data ramp (#858)
 
 **Labels:** `design-system`
 
 ```markdown
 Spec: D11, §15.2, Q-3
 
-Add an OQ entry to docs/design-system/OPEN-QUESTIONS.md proposing a semantic sequential ramp
-(for heat maps and density) defined in all seven themes. When resolved, replace the Charts heat-map
-color-mix interim in `evtx-visual-tokens.ts`.
+Replace the interim mix in `evtx-visual-tokens.ts` with seven shades of one color per theme
+as decided in OQ-6. Verify step ordering, adjacent shades and label contrast in every theme,
+including high contrast. Verify visible heat-map counts in OS forced-colors mode.
 ```
 
 ## Appendix B. Mockup coverage

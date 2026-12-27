@@ -161,6 +161,11 @@
   --cmt-sev-warning-bg: #FEF3C7;  --cmt-sev-warning-fg: #78350F;
   --cmt-sev-info-bg:    #FFFFFF;  --cmt-sev-info-fg:    #111827;
   --cmt-sev-highlight:  #FDE68A;
+
+  /* OQ-6: --cmt-seq-1 through --cmt-seq-7 mirror severityPalette.sequential[0…6]
+     in every theme. Nonempty counts run from lowest (faintest) to highest. */
+  --cmt-seq-1: #d1e9f9; --cmt-seq-2: #8fcbf3; --cmt-seq-3: #4eabe9; --cmt-seq-4: #1b93e3;
+  --cmt-seq-5: #106aa6; --cmt-seq-6: #074c7a; --cmt-seq-7: #04314f;
   --cmt-find-overlay:   rgba(255, 210, 50, 0.18);
 }
 
@@ -209,6 +214,9 @@
   --cmt-sev-warning-bg: #78350F;  --cmt-sev-warning-fg: #FDE68A;
   --cmt-sev-info-bg:    #1E1E1E;  --cmt-sev-info-fg:    #D4D4D4;
   --cmt-sev-highlight:  #854D0E;
+
+  --cmt-seq-1: #0d3a58; --cmt-seq-2: #125480; --cmt-seq-3: #156fab; --cmt-seq-4: #34a0e8;
+  --cmt-seq-5: #60baf6; --cmt-seq-6: #89cefc; --cmt-seq-7: #d1ecfe;
   --cmt-find-overlay:   rgba(255, 210, 50, 0.18);
 }
 
@@ -232,6 +240,9 @@
   --cmt-sev-warning-bg: #000000; --cmt-sev-warning-fg: #FFFF00;
   --cmt-sev-info-bg: #000000;    --cmt-sev-info-fg:    #FFFFFF;
   --cmt-sev-highlight: #00FF00;
+
+  --cmt-seq-1: #013a4d; --cmt-seq-2: #005774; --cmt-seq-3: #01769d; --cmt-seq-4: #02a4da;
+  --cmt-seq-5: #0dc1fd; --cmt-seq-6: #6bdaff; --cmt-seq-7: #d3f4ff;
 }
 
 /* ── Classic CMTrace (steel + the iconic red/yellow rows) ──── */
@@ -254,6 +265,9 @@
   --cmt-sev-warning-bg: #FFFF00;  --cmt-sev-warning-fg: #000000;
   --cmt-sev-info-bg:    #FFFFFF;  --cmt-sev-info-fg:    #000000;
   --cmt-sev-highlight:  #FFFF00;
+
+  --cmt-seq-1: #dce7f2; --cmt-seq-2: #aec6de; --cmt-seq-3: #82a7cc; --cmt-seq-4: #5887b6;
+  --cmt-seq-5: #375a7d; --cmt-seq-6: #26405a; --cmt-seq-7: #18293a;
 }
 
 /* ── Solarized Dark ─────────────────────────────────────────── */
@@ -276,6 +290,9 @@
   --cmt-sev-warning-bg: #073642;  --cmt-sev-warning-fg: #BD9519;
   --cmt-sev-info-bg:    #002B36;  --cmt-sev-info-fg:    #839496;
   --cmt-sev-highlight:  #586E75;
+
+  --cmt-seq-1: #0d4c79; --cmt-seq-2: #1266a2; --cmt-seq-3: #1f81c7; --cmt-seq-4: #429dde;
+  --cmt-seq-5: #78b7e4; --cmt-seq-6: #a9d3f1; --cmt-seq-7: #d8edfc;
 }
 
 /* ── Nord ───────────────────────────────────────────────────── */
@@ -298,6 +315,9 @@
   --cmt-sev-warning-bg: #3B4252;  --cmt-sev-warning-fg: #EBCB8B;
   --cmt-sev-info-bg:    #2E3440;  --cmt-sev-info-fg:    #D8DEE9;
   --cmt-sev-highlight:  #4C566A;
+
+  --cmt-seq-1: #1c4049; --cmt-seq-2: #2b5b67; --cmt-seq-3: #3f8b9e; --cmt-seq-4: #60a8ba;
+  --cmt-seq-5: #8dc1ce; --cmt-seq-6: #b7dbe4; --cmt-seq-7: #e7f3f6;
 }
 
 /* ── Dracula ────────────────────────────────────────────────── */
@@ -320,6 +340,9 @@
   --cmt-sev-warning-bg: #44475A;  --cmt-sev-warning-fg: #F1FA8C;
   --cmt-sev-info-bg:    #282A36;  --cmt-sev-info-fg:    #F8F8F2;
   --cmt-sev-highlight:  #6272A4;
+
+  --cmt-seq-1: #0f3c45; --cmt-seq-2: #145a68; --cmt-seq-3: #1b7a8d; --cmt-seq-4: #20a2bc;
+  --cmt-seq-5: #19bedf; --cmt-seq-6: #62dff8; --cmt-seq-7: #d4f7fe;
 }
 
 /* ============================================================
