@@ -766,8 +766,10 @@ describe("loadLinkedItems", () => {
         return page;
       } },
     });
-    expect(session.originCalls).toHaveLength(Math.ceil(distinct / EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE));
-    expect(session.originCalls.every(({ ids }) => ids.length <= EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE)).toBe(true);
+    expect(EVENT_LOG_TIMELINE_PAGE_SIZE).toBe(1_000);
+    expect(CORRELATION_EDGE_PAGE_SIZE).toBe(1_000);
+    expect(session.originCalls.length).toBe(Math.ceil(distinct / 10_000));
+    expect(session.originCalls.every(({ ids }) => ids.length <= 10_000)).toBe(true);
     expect(loaded.items).toHaveLength(distinct - 1);
     expect(loaded).toMatchObject({
       checkedIds: distinct, totalIds: distinct, notFoundIds: ["absent"], pendingIds: [],
@@ -777,15 +779,37 @@ describe("loadLinkedItems", () => {
   });
 
   it("batches distinct origin IDs and reports progress against the requested total", async () => {
-    const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
-    const wanted = session.items.slice(-1_001).map(({ origin }) => timelineOriginId(origin));
+    const session = new FakeSession({ itemCount: 10_001, edgeCount: 0 });
+    const wanted = session.items.map(({ origin }) => timelineOriginId(origin));
     const onProgress = vi.fn();
     const loaded = await fromSession(session, wanted, { onProgress });
-    expect(session.originCalls.map(({ ids }) => ids.length)).toEqual([1_000, 1]);
-    expect(loaded.items).toEqual(session.items.slice(-1_001));
+    expect(session.originCalls.map(({ ids }) => ids.length)).toEqual([10_000, 1]);
+    expect(loaded.items).toEqual(session.items);
     expect(loaded.complete).toBe(true);
-    expect(onProgress.mock.calls.map(([p]) => p.checkedIds)).toEqual([1_000, 1_001]);
-    expect(onProgress).toHaveBeenLastCalledWith({ checkedIds: 1_001, totalIds: 1_001, retainedItems: 1_001 });
+    expect(onProgress.mock.calls.map(([p]) => p.checkedIds)).toEqual([10_000, 10_001]);
+    expect(onProgress).toHaveBeenLastCalledWith({ checkedIds: 10_001, totalIds: 10_001, retainedItems: 10_001 });
+  });
+
+  it("splits escaped origin IDs before either continuation cursor can exceed 8 MiB", async () => {
+    const session = new FakeSession({ itemCount: 1_001, edgeCount: 0, revision: Number.MAX_SAFE_INTEGER });
+    const limit = 8 * 1024 * 1024;
+    const bytes = (originIds: readonly string[]) => new TextEncoder().encode(JSON.stringify({
+      sessionId: SESSION, revision: session.revision, originIds, offset: 0xffff_ffff, occurrenceOffset: 0xffff_ffff,
+    })).length;
+    // Each ID is 4 KiB in UTF-8. Each control character takes six JSON bytes.
+    const control = String.fromCharCode(1);
+    const wanted = Array.from({ length: 341 }, (_, i) => String(i).padStart(4_094, control) + "é");
+    const fill = limit + 1 - bytes([...wanted, ""]);
+    wanted.push(control.repeat(Math.floor(fill / 6)) + "x".repeat(fill % 6));
+    expect(bytes(wanted)).toBe(limit + 1);
+    const loaded = await fromSession(session, wanted);
+    expect(session.originCalls.map(({ ids }) => ids.length)).toEqual([341, 1]);
+    expect(session.originCalls.every(({ ids }) => bytes(ids) <= limit)).toBe(true);
+    expect(loaded.complete).toBe(true);
+    expect(loaded.checkedIds).toBe(wanted.length);
+    expect(loaded.pendingIds).toEqual([]);
+    expect(loaded.notFoundIds.length).toBe(wanted.length);
+    expect(wanted.findIndex((id, i) => loaded.notFoundIds[i] !== id)).toBe(-1);
   });
 
   it.each(["rows", "bytes"] as const)("resumes duplicate occurrences across the %s cap", async (omittedBy) => {
@@ -808,7 +832,8 @@ describe("loadLinkedItems", () => {
       { ids: wanted, offset: 1, occurrenceOffset: 1 },
       { ids: wanted, offset: 1, occurrenceOffset: 2 },
     ]);
-    expect(onProgress.mock.calls.map(([p]) => p.checkedIds)).toEqual([1, 1, 3]);
+    expect(onProgress.mock.calls.map(([p]) => [p.checkedIds, p.retainedItems]))
+      .toEqual([[1, 0], [1, 0], [3, 4]]);
     expect(loaded).toMatchObject({
       items: [original, duplicate, last, session.items[2]], notFoundIds: ["absent"],
       pendingIds: [], complete: true,
@@ -840,6 +865,89 @@ describe("loadLinkedItems", () => {
       expect(session.originCalls).toHaveLength(1);
     });
 
+    it.each([{ provider: "AnotherProvider" }, { inputOrdinal: 2 }])(
+      "rejects a same-count preview substitution with %j before retaining any result", async (change) => {
+        const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
+        const item = requireFixture(session.items[1]);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        const origin = { ...item.origin, inputOrdinal: 1 };
+        session.items[1] = { ...item, origin };
+        session.failOrigins.set(0, (page) => ({
+          ...page, items: [{ ...item, origin: { ...origin, ...change } }],
+        }));
+        const wanted = [origin.stableId, "absent"];
+        const onProgress = vi.fn();
+        const loaded = await fromSession(session, wanted, { onProgress });
+        expect(loaded).toMatchObject({
+          complete: false, stoppedBy: "error", checkedIds: 0, pendingIds: wanted,
+          items: [], notFoundIds: [], retainedBytes: 0,
+        });
+        expect(onProgress).not.toHaveBeenCalled();
+        expect(session.originCalls).toHaveLength(1);
+      },
+    );
+
+    function splitPreviewPair(secondOrdinal: number) {
+      const { session, first, id } = duplicateSession(1);
+      if (first.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const prior = requireFixture(session.items[0]);
+      const left = { ...first, origin: { ...first.origin, inputOrdinal: 1 } };
+      const right = { ...first, origin: { ...first.origin, inputOrdinal: secondOrdinal } };
+      session.items[1] = left;
+      session.items[2] = right;
+      const wanted = [timelineOriginId(prior.origin), id];
+      session.failOrigins.set(0, (page) => ({
+        ...page, items: [prior, left], nextOffset: 1, nextOccurrenceOffset: 1, omittedBy: "bytes",
+      }));
+      return { session, wanted, id, left, right };
+    }
+
+    it.each(["budget", "error"] as const)("withholds an unfinished duplicate group on %s", async (stoppedBy) => {
+      const { session, wanted, id } = splitPreviewPair(2);
+      wanted.push("item-3");
+      const attempts = stoppedBy === "error" ? EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1 : 1;
+      if (stoppedBy === "error") {
+        for (let call = 1; call <= attempts; call++) session.failOrigins.set(call, new Error("down"));
+      }
+      const onProgress = vi.fn();
+      // FakeSession charges 300 bytes for the first page and 200 for the continuation.
+      const loaded = await fromSession(session, wanted, {
+        initialPage: session.page(0, 1), byteBudget: 499, onProgress,
+      });
+      expect(session.originCalls.slice(1)).toEqual(
+        Array.from({ length: attempts }, () => ({ ids: wanted, offset: 1, occurrenceOffset: 1 })),
+      );
+      expect(loaded).toMatchObject({
+        complete: false, stoppedBy, error: stoppedBy === "error" ? "down" : null,
+        items: [session.items[0]], notFoundIds: [], checkedIds: 1, totalIds: 3,
+        pendingIds: [id, "item-3"], retainedBytes: 300,
+      });
+      expect(onProgress).toHaveBeenCalledExactlyOnceWith({ checkedIds: 1, totalIds: 3, retainedItems: 1 });
+    });
+
+    it("does not expose a duplicate group as a unique record when a continuation replays the first ordinal", async () => {
+      const { session, wanted, id, left } = splitPreviewPair(2);
+      session.failOrigins.set(1, (page) => ({ ...page, items: [left] }));
+      const loaded = await fromSession(session, wanted);
+      expect(loaded).toMatchObject({
+        complete: false, stoppedBy: "error", checkedIds: 1, pendingIds: [id], notFoundIds: [],
+      });
+      expect(loaded.items.map(({ origin }) => timelineOriginId(origin))).toEqual([wanted[0]]);
+      expect(session.originCalls).toHaveLength(2);
+    });
+
+    it.each([1, 2])("keeps both preview occurrences across pages with second ordinal %i despite message projection", async (ordinal) => {
+      const { session, wanted, id, right } = splitPreviewPair(ordinal);
+      session.failOrigins.set(1, (page) => ({
+        ...page, items: [{ ...right, message: right.message.slice(0, 3), messageProjected: true }],
+      }));
+      const loaded = await fromSession(session, wanted);
+      expect(loaded).toMatchObject({ complete: true, checkedIds: 2, pendingIds: [], stoppedBy: null });
+      expect(loaded.items.map(({ origin }) => timelineOriginId(origin))).toEqual([wanted[0], id, id]);
+      expect(loaded.items.slice(1).map(({ origin }) => origin.kind === "event" && origin.inputOrdinal))
+        .toEqual([1, ordinal]);
+    });
+
     it("accepts grouped occurrences and explicit misses in request order", async () => {
       const { session, first, second, id } = duplicateSession(1);
       const items = [first, second, requireFixture(session.items[3])];
@@ -852,7 +960,8 @@ describe("loadLinkedItems", () => {
 
     it("keeps an earlier batch but leaves an ID pending when lookup returns fewer occurrences than the preview", async () => {
       const { session, first, id } = duplicateSession(1);
-      const previous = session.items.slice(-EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE);
+      const previous = Array.from({ length: EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE }, (_, i) => itemAt(session.items.length + i));
+      session.items.push(...previous);
       const wanted = previous.map(({ origin }) => timelineOriginId(origin));
       session.failOrigins.set(1, (page) => ({ ...page, items: [first] }));
       const onProgress = vi.fn();
@@ -925,16 +1034,22 @@ describe("loadLinkedItems", () => {
     });
   });
 
-  it("stops before retaining a reply beyond the client byte budget", async () => {
-    const session = new FakeSession({ itemCount: 4_000, edgeCount: 0 });
+  it.each([1, 3])("stops after retaining %i full origin replies at the client byte budget", async (pages) => {
+    const pageBytes = 8 * 1024 * 1024;
+    const checked = pages * 10_000;
+    const session = new FakeSession({ itemCount: checked, edgeCount: 0 });
     const wanted = ["absent", ...session.items.map(({ origin }) => timelineOriginId(origin))];
-    const loaded = await fromSession(session, wanted, { byteBudget: 150_000 });
-    expect(session.originCalls).toHaveLength(2);
+    for (let i = 0; i < pages; i++) {
+      session.failOrigins.set(i, (page) => ({ ...page, serializedBytes: pageBytes }));
+    }
+    const loaded = await fromSession(session, wanted, pages === 1 ? { byteBudget: pageBytes } : {});
+    expect(session.originCalls.length).toBe(pages + 1);
+    expect(loaded.checkedIds).toBe(checked);
     expect(loaded).toMatchObject({
-      notFoundIds: ["absent"], pendingIds: wanted.slice(1_000), complete: false,
-      checkedIds: 1_000, retainedBytes: 100_000, stoppedBy: "budget",
+      notFoundIds: ["absent"], pendingIds: wanted.slice(checked), complete: false,
+      retainedBytes: pages * pageBytes, stoppedBy: "budget",
     });
-    expect(loaded.items).toHaveLength(999);
+    expect(loaded.items).toHaveLength(checked - 1);
   });
 
   it("makes no lookup for an empty request", async () => {

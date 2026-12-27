@@ -2288,7 +2288,8 @@ export interface EventLogAnalysisTimelineWindow {
   serializedBytes: number;
 }
 
-export const EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE = 1_000;
+/** Origin IDs per request and combined hits and misses per reply. */
+export const EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE = 10_000;
 
 export interface EventLogAnalysisTimelineOrigins {
   sessionId: string;

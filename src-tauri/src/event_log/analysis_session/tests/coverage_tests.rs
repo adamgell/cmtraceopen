@@ -2,6 +2,39 @@ use super::*;
 use cmtraceopen_parser::unified_timeline::origin_id;
 
 #[test]
+fn origin_lookup_accepts_10k_ids_and_counts_misses_toward_the_row_limit() {
+    let session = finalized_session(vec![record(42, 300, "same observation"); 2]);
+    let page = session.page(0, 1_000).unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(session.page(0, 1_001).is_err());
+
+    // Finalization assigns distinct occurrence IDs even to identical event records.
+    let first_id = origin_id(&page.items[0].origin);
+    let second_id = origin_id(&page.items[1].origin);
+    assert_ne!(first_id, second_id);
+    let mut ids = (0..9_998)
+        .map(|n| format!("missing|{n}"))
+        .collect::<Vec<_>>();
+    ids.extend([first_id, second_id]);
+    assert_eq!(ids.len(), 10_000);
+
+    let reply = session
+        .timeline_origins(page.revision, &ids, 0, 0)
+        .expect("origin lookup must accept 10,000 compact IDs");
+    assert!(reply.not_found_ids == ids[..9_998]);
+    assert_eq!(reply.items, page.items);
+    assert_eq!(reply.items.len() + reply.not_found_ids.len(), 10_000);
+    assert_eq!(reply.omitted_by, None);
+    assert_eq!(reply.next_offset, None);
+    assert_eq!(reply.next_occurrence_offset, 0);
+
+    ids.push(ids[0].clone());
+    assert!(session
+        .timeline_origins(page.revision, &ids, 0, 0)
+        .is_err_and(|error| error.contains("at most")));
+}
+
+#[test]
 fn origin_lookup_rejects_a_batch_that_cannot_fit_its_continuation() {
     let session = finalized_session(Vec::new());
     let status = session.status();
