@@ -19,7 +19,7 @@ const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 function sourceHashes() {
   const src = `${crate}/src`;
   const files = readdirSync(path.join(root, src), { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
+    .filter((entry) => entry.isFile() && (entry.name.endsWith(".rs") || entry.name.endsWith(".json")))
     .map((entry) => path.relative(root, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"));
   files.push(`${crate}/Cargo.toml`, "Cargo.toml", "Cargo.lock");
   const engine = createHash("sha256");

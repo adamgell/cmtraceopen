@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import { dsregcmdScreenshotData } from "../../fixtures/screenshot-data";
 
@@ -7,6 +9,31 @@ const { cases } = JSON.parse(readFileSync("e2e/fixtures/dsregcmd-engine.json", "
 
 it("keeps the recorded DSRegCmd cases, inputs and engine sources in sync", () => {
   execFileSync(process.execPath, ["e2e/fixtures/capture-dsregcmd-replies.mjs", "--check"]);
+});
+
+it("ignores source metadata and backups but detects changed Rust code", () => {
+  const root = mkdtempSync(join(tmpdir(), "dsregcmd-replay-"));
+  const crate = "crates/cmtraceopen-parser";
+  const recorder = "e2e/fixtures/capture-dsregcmd-replies.mjs";
+  const check = () => execFileSync(process.execPath, [recorder, "--check"], { cwd: root, stdio: "pipe" });
+  try {
+    for (const input of [
+      recorder, "e2e/fixtures/dsregcmd-engine.json", "Cargo.toml", "Cargo.lock",
+      `${crate}/Cargo.toml`, `${crate}/src`, `${crate}/tests/dsregcmd_screenshot_replay.rs`,
+    ]) {
+      cpSync(input, join(root, input), { recursive: true, dereference: true });
+    }
+    check();
+    const dir = join(root, crate, "src/dsregcmd");
+    writeFileSync(join(dir, ".DS_Store"), "metadata");
+    writeFileSync(join(dir, "rules.rs.bak"), "backup");
+    check();
+
+    appendFileSync(join(dir, "rules.rs"), "\n// Changed in the temporary replay copy.\n");
+    expect(check).toThrow("engineSourceSha256 mismatch");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it.each(["healthy", "warning", "error"] as const)(
