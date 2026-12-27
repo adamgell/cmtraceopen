@@ -78,7 +78,7 @@ features = ["net"]
 version = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
-version = "=6.0.0"
+version = "=6.9.0"
 default-features = false
 features = ["tokio", "proxy", "service"]
 
@@ -97,7 +97,7 @@ features = [
 # Real private-session D-Bus tests also run on macOS; they exercise the Linux
 # transport independently of Tauri and do not substitute for Linux acceptance.
 [target.'cfg(unix)'.dev-dependencies.zbus]
-version = "=6.0.0"
+version = "=6.9.0"
 default-features = false
 features = ["tokio", "proxy", "service"]
 
