@@ -119,6 +119,7 @@ export async function withRetry<T>(
   call: () => Promise<T>,
   isCancelled: () => boolean,
   sleep: (ms: number) => Promise<void>,
+  maxAttempts = EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1,
 ): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
     if (isCancelled()) throw new CorrelationLoadCancelled();
@@ -129,7 +130,11 @@ export async function withRetry<T>(
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
       if (isCancelled()) throw new CorrelationLoadCancelled();
-      if (error instanceof InvalidCommandResponseError || attempt >= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT) {
+      if (
+        error instanceof InvalidCommandResponseError ||
+        attempt >= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT ||
+        attempt + 1 >= maxAttempts
+      ) {
         throw error;
       }
       await sleep(100 * 2 ** attempt);

@@ -9,7 +9,7 @@ vi.mock("../../fixtures/event-log-data", () => {
   if (hash !== replies.provenance.inputSha256) throw new Error("Stale full event-log capture");
   return {
     buildParseResult: () => input,
-    loadEngineReplays: () => ({ [hash]: { records: input.records, replies } }),
+    loadEngineReplays: () => ({ [hash]: { name: "full", input, records: input.records, replies } }),
     engineInputSha256: () => hash,
     buildSourceSelections: () => [],
     buildSourceManifest: () => ({}),
@@ -49,13 +49,10 @@ it("withholds the recorded analysis when the final chunk never arrives", async (
   };
   await expect(register.mock.calls[0][0]({ page }, { title: "event-logs table" })).rejects.toBe(installed);
 
-  const { sessionId, appendChunkRecordCounts: chunks } = replies;
+  const { appendChunkRecordCounts: chunks } = replies;
   const { offset, limit, page: firstPage } = replies.timelinePages[0];
-  const finalize = () => ipc.evtx_finalize_analysis_session({ sessionId });
-  const query = () => ipc.evtx_query_analysis_timeline({ sessionId, offset, limit });
-  const diagnose = () => ipc.evtx_diagnose_analysis_session({ sessionId, coverageGaps: replies.diagnoseCoverageGaps });
   function append(counts: number[]) {
-    ipc.evtx_create_analysis_session({});
+    const { sessionId } = ipc.evtx_create_analysis_session({}) as { sessionId: string };
     let start = 0;
     for (const count of counts) {
       ipc.evtx_append_analysis_chunk({
@@ -65,16 +62,23 @@ it("withholds the recorded analysis when the final chunk never arrives", async (
       });
       start += count;
     }
+    return {
+      sessionId,
+      finalize: () => ipc.evtx_finalize_analysis_session({ sessionId }),
+      query: () => ipc.evtx_query_analysis_timeline({ sessionId, offset, limit }),
+      diagnose: () => ipc.evtx_diagnose_analysis_session({ sessionId, coverageGaps: replies.diagnoseCoverageGaps }),
+    };
   }
 
   expect(chunks.length).toBeGreaterThan(1);
-  append(chunks);
-  expect(finalize()).toEqual(replies.finalize);
-  expect(query()).toEqual(firstPage);
-  expect(diagnose()).toEqual(replies.diagnosis);
+  const complete = append(chunks);
+  expect(complete.finalize()).toEqual({ ...replies.finalize, sessionId: complete.sessionId });
+  expect(complete.query()).toEqual({ ...firstPage, sessionId: complete.sessionId });
+  expect(complete.diagnose()).toEqual(replies.diagnosis);
 
-  append(chunks.slice(0, -1));
-  expect.soft(finalize).toThrow(/evtx_finalize_analysis_session/);
-  expect.soft(query).toThrow(/evtx_query_analysis_timeline/);
-  expect.soft(diagnose).toThrow(/evtx_diagnose_analysis_session/);
+  const partial = append(chunks.slice(0, -1));
+  expect(partial.sessionId).not.toBe(complete.sessionId);
+  expect.soft(partial.finalize).toThrow(/evtx_finalize_analysis_session/);
+  expect.soft(partial.query).toThrow(/evtx_query_analysis_timeline/);
+  expect.soft(partial.diagnose).toThrow(/evtx_diagnose_analysis_session/);
 });

@@ -37,13 +37,14 @@ import {
   unresolvedNotice,
   whyHeading,
   whyStatement,
+  UPDATING_CORRELATION_TEXT,
 } from "./evtx-correlation-copy";
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import {
   resolveOriginRecords,
   scopeForChain,
 } from "./evtx-correlation-origin-index";
-import { resolveMarkerClick } from "./evtx-correlation-dock-model";
+import { resolveSessionMarkerClick } from "./evtx-correlation-dock-model";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import {
   lossStillTrue,
@@ -139,7 +140,7 @@ const useStyles = makeStyles({
 });
 
 /** Why a click on a log entry's marker selected nothing (an archive text row is selected, so these are the rest). */
-const LOG_ENTRY_NO_SELECTION: Record<Extract<ReturnType<typeof resolveMarkerClick>, { kind: "nothing" }>["selectability"], string> = {
+const LOG_ENTRY_NO_SELECTION: Record<Extract<ReturnType<typeof resolveSessionMarkerClick>, { kind: "nothing" }>["selectability"], string> = {
   log: "This is a line of a log file with no record in the grid, so no record is selected.",
   notLoaded: "No loaded log record matches this entry, so no record is selected.",
   ambiguous: "More than one loaded log record matches this entry, so none is selected.",
@@ -428,7 +429,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const listRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const retryRef = useRef<HTMLButtonElement>(null);
-  const emptyResultRef = useRef<HTMLDivElement>(null);
+  const emptyResultNode = useRef<HTMLDivElement>(null);
   const firstNewWhy = useRef<HTMLTableRowElement>(null);
   const firstNewSequence = useRef<HTMLLIElement>(null);
   const detachedTarget = useRef<HTMLElement | null>(null);
@@ -444,7 +445,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     return {
       bindList: bind(listRef),
       bindRetry: bind(retryRef),
-      bindEmpty: bind(emptyResultRef),
+      bindEmpty: bind(emptyResultNode),
       bindWhy: bind(firstNewWhy),
       bindSequence: bind(firstNewSequence),
     };
@@ -480,7 +481,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         return;
       }
     }
-    const target = model === null ? retryRef.current : listRef.current ?? emptyResultRef.current;
+    const target = model === null ? retryRef.current : listRef.current ?? emptyResultNode.current;
     if (target) {
       initialRetryOwner.current = null;
       target.focus();
@@ -606,7 +607,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
     if (!previous || previous.isConnected) return;
     const doc = previous.ownerDocument;
     if (doc.activeElement !== null && doc.activeElement !== doc.body) return;
-    (listRef.current ?? emptyResultRef.current ?? viewRef.current)?.focus();
+    (listRef.current ?? emptyResultNode.current ?? viewRef.current)?.focus();
   }, [plot]);
   const sequence = useMemo(
     () => (chain !== null && hasItems ? chainSequence(chain, itemsById) : null),
@@ -804,8 +805,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
       if (item.origin.kind === "log") {
-        // An archive text row is a grid record: the dock's resolver, over the strict log matcher.
-        const click = resolveMarkerClick(item.origin, useEvtxStore.getState().records);
+        const click = resolveSessionMarkerClick(item.origin, data.inputRecords, useEvtxStore.getState().records);
         if (click.kind === "select") {
           setActionMessage(null);
           selectRecordAndShowDetails(click.recordId);
@@ -832,7 +832,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [data.updating, hasItems, itemsById, origins, reply, setActionMessage],
+    [data.updating, data.inputRecords, hasItems, itemsById, origins, reply, setActionMessage],
   );
 
   const filterToChain = () => {
@@ -1071,7 +1071,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           // Not a live region: the lookup reports each reply, which would queue an announcement
           // per page. The announcer says "Updating" once, throttled.
           <div data-testid="correlation-updating" style={{ fontSize: `${sizes.lane}px`, color: palette.caption }}>
-            {data.updating ? "Updating correlation... " : ""}
+            {data.updating ? `${UPDATING_CORRELATION_TEXT} ` : ""}
             {reading
               ? progress === null
                 ? "Looking up timeline origins..."

@@ -33,6 +33,8 @@
  *   of a failure: a call that fails because the caller itself closed the session is not reported.
  */
 import {
+  EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+  InvalidCommandResponseError,
   queryEventLogAnalysisTimeline,
   queryEventLogAnalysisTimelineWindow,
   type EventLogAnalysisSessionStatus,
@@ -51,12 +53,13 @@ import {
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
   EVENT_LOG_TIMELINE_PAGE_SIZE,
 } from "./evtx-timeline-paging";
+import { DETAIL_CONTEXT_ROW_CAP } from "./evtx-detail-context-model";
 import type { TimelineItem } from "./unified-timeline";
 
 /** Rows asked for per call: the most one call can return (`MAX_ANALYSIS_TIMELINE_PAGE_ITEMS`). */
 const CORRELATION_WINDOW_LIMIT = EVENT_LOG_TIMELINE_PAGE_SIZE;
 
-/** Calls in one read: the window call and at most five continuation pages (the issue's 6-page cap). */
+/** Six logical pages for the dock. Details widening shares six transport attempts, including retries. */
 const CORRELATION_WINDOW_MAX_CALLS = 6;
 
 export interface CorrelationWindowDeps {
@@ -96,14 +99,33 @@ export interface LoadedCorrelationWindow {
   windowItems: number | null;
   /** In-window items that were not read: exact when `windowItems` is known, else null. */
   omittedItems: number | null;
-  /** Every in-window item was read. False for an unknown count, a stop and a dropped read. */
+  /** A centered probe contributed rows beyond an unread part of the interval. */
+  hasUnreadGap?: true;
+  /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
   stoppedBy: WindowStopReason | null;
   error: string | null;
   /** The engine's serialized size of everything read: what the byte budget is measured on. */
   retainedBytes: number;
-  /** Calls made, the window call included. */
+  /** Includes the initial window. Widening counts every transport attempt, ordinary reads count pages. */
   calls: number;
+}
+
+/** Only the published revision or its explicitly refreshing prior pair may reach a surface. */
+export function visibleCorrelationWindow(
+  read: LoadedCorrelationWindow | null,
+  status: LoadCorrelationWindowInput["status"] | null,
+  counts: { updating: boolean; builtFor: string | null } | null,
+  session: import("./evtx-analysis-session").EvtxAnalysisSessionState,
+): LoadedCorrelationWindow | null {
+  if (read === null || session === "none") return null;
+  const refreshingPair = read.windowItems !== null && counts?.updating && counts.builtFor === read.sessionKey;
+  return read.sessionKey === sessionKeyOf(status) || refreshingPair ? read : null;
+}
+
+export interface CorrelationWindowWidening {
+  narrowHalfWidthsMs: readonly number[];
+  hasEnough: (window: LoadedCorrelationWindow) => boolean;
 }
 
 interface LoadCorrelationWindowInput {
@@ -118,6 +140,7 @@ interface LoadCorrelationWindowInput {
   /** Most bytes (as the engine serialized them) to keep. Defaults to the timeline cache bound. */
   byteBudget?: number;
   deps?: Partial<CorrelationWindowDeps>;
+  widening?: CorrelationWindowWidening;
 }
 
 /**
@@ -127,6 +150,58 @@ interface LoadCorrelationWindowInput {
 export async function loadCorrelationWindow(
   input: LoadCorrelationWindowInput,
 ): Promise<LoadedCorrelationWindow> {
+  const { widening } = input;
+  if (widening === undefined) return readCorrelationWindow(input);
+
+  const maxCalls = Math.min(input.maxCalls ?? CORRELATION_WINDOW_MAX_CALLS, CORRELATION_WINDOW_MAX_CALLS);
+  const byteBudget = Math.min(input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT, EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT);
+  let calls = 0;
+  let retainedBytes = 0;
+  const probes: ProbeState = { seenEvents: 0, seenLogs: 0 };
+  let lastComplete: LoadedCorrelationWindow | undefined;
+  for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
+    const window = await readCorrelationWindow({
+      ...input, halfWidthMs, maxCalls: maxCalls - calls, byteBudget: byteBudget - retainedBytes,
+    }, probes);
+    calls += window.calls;
+    retainedBytes += window.retainedBytes;
+    const result = { ...window, calls, retainedBytes };
+    if (lastComplete && window.requestFailed) {
+      return { ...lastComplete, calls, retainedBytes, stoppedBy: "error", error: window.error };
+    }
+    // A validated wider prefix can split a tie or omit centered rows even after passing the center.
+    if (lastComplete && !window.complete && window.windowItems !== null && window.stoppedBy !== null) {
+      let covered = 0;
+      for (const item of window.items) {
+        if (item.timestampMs > lastComplete.endMs) break;
+        if (item.timestampMs >= lastComplete.startMs) covered += 1;
+      }
+      if (covered < lastComplete.items.length) {
+        return { ...lastComplete, calls, retainedBytes, stoppedBy: window.stoppedBy, error: window.error };
+      }
+    }
+    if (!window.complete || halfWidthMs === input.halfWidthMs || widening.hasEnough(window)) return result;
+    if (window.items.length > 0) lastComplete = window;
+    if (byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) return { ...result, stoppedBy: "budget" };
+    if (calls >= maxCalls) return { ...result, stoppedBy: "callLimit" };
+  }
+  throw new Error("Missing final correlation window.");
+}
+
+interface ProbeState {
+  seenEvents: number;
+  seenLogs: number;
+  counts?: Pick<EventLogAnalysisTimelinePage, "eventItems" | "logItems">;
+  totalItems?: number;
+  centerOffset?: number;
+  complete?: { offset: number; startMs: number; endMs: number; items: TimelineItem[] };
+}
+
+async function readCorrelationWindow(
+  input: LoadCorrelationWindowInput,
+  probes?: ProbeState,
+  outer?: { nextOffset: number; endOffset: number },
+): Promise<LoadedCorrelationWindow & { requestFailed?: true }> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
   const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...input.deps };
   const limit = input.limit ?? CORRELATION_WINDOW_LIMIT;
@@ -164,17 +239,30 @@ export async function loadCorrelationWindow(
     return dropped(`The correlation window reads 1 to ${CORRELATION_WINDOW_LIMIT} rows per call.`, 0);
   }
 
-  let calls = 1;
+  if (!Number.isSafeInteger(maxCalls) || !Number.isSafeInteger(byteBudget) || byteBudget < 0) {
+    return dropped("Invalid correlation read limits.", 0);
+  }
+  if (input.widening && byteBudget < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
+    return { ...dropped("The correlation window cannot fit one page.", 0), stoppedBy: "budget" };
+  }
+  let calls = 0;
+  const request = <T>(call: () => Promise<T>): Promise<T> => {
+    if (!input.widening) {
+      calls += 1;
+      return withRetry(call, isCancelled, deps.sleep);
+    }
+    return withRetry(() => {
+      calls += 1;
+      return call();
+    }, isCancelled, deps.sleep, maxCalls - calls);
+  };
   let first: EventLogAnalysisTimelineWindow;
   try {
-    first = await withRetry(
-      () => deps.queryWindow(status.sessionId, startMs, endMs, limit),
-      isCancelled,
-      deps.sleep,
-    );
+    first = await request(() => deps.queryWindow(status.sessionId, startMs, endMs, limit));
   } catch (error) {
     if (error instanceof CorrelationLoadCancelled) throw error;
-    return dropped(messageOf(error), calls);
+    const failure = dropped(messageOf(error), calls);
+    return error instanceof InvalidCommandResponseError ? failure : { ...failure, requestFailed: true };
   }
   const mismatch =
     sessionProblem(first, status) ??
@@ -182,20 +270,70 @@ export async function loadCorrelationWindow(
       ? "The event-log analysis returned another window."
       : null);
   if (mismatch !== null) return dropped(mismatch, calls);
+  if (probes !== undefined) {
+    const centerOffset = first.offset + first.windowItemsBeforeCenter;
+    probes.totalItems ??= first.totalItems;
+    probes.centerOffset ??= centerOffset;
+    if (first.totalItems !== probes.totalItems || centerOffset !== probes.centerOffset) {
+      return dropped("The event-log analysis session changed while paging.", calls);
+    }
+  }
+  const prior = probes?.complete;
+  if (prior && (
+    startMs > prior.startMs || endMs < prior.endMs ||
+    first.offset > prior.offset ||
+    first.offset + first.windowItems < prior.offset + prior.items.length
+  )) {
+    return dropped("The event-log analysis session changed while paging.", calls);
+  }
+  if (outer && (
+    first.offset < outer.nextOffset ||
+    first.offset + first.windowItems > outer.endOffset
+  )) {
+    return dropped("The event-log analysis session changed while paging.", calls);
+  }
   if (first.items.length > limit) {
     return dropped("The event-log analysis returned more rows than were asked for.", calls);
   }
 
+  const observed: ProbeState = probes ?? { seenEvents: 0, seenLogs: 0 };
   const items: TimelineItem[] = [];
   let retainedBytes = 0;
   // Items must lie in the window and never go back in time. Returns why not, or null.
   const itemProblem = (read: readonly TimelineItem[]): string | null => {
     let previous = items.length > 0 ? (items[items.length - 1] as TimelineItem).timestampMs : startMs;
-    for (const item of read) {
+    for (const [index, item] of read.entries()) {
       if (item.timestampMs < startMs || item.timestampMs > endMs || item.timestampMs < previous) {
         return "The event-log analysis returned an entry outside the window or out of order.";
       }
+      if ((item.timestampMs < centerMs) !== (items.length + index < first.windowItemsBeforeCenter)) {
+        return "The event-log analysis session changed while paging.";
+      }
+      // Widening repeats the prior complete interval. A final narrower probe is disjoint from its prefix.
+      const expected = prior?.items[first.offset + items.length + index - prior.offset];
+      if (prior) {
+        // A complete probe fixes both the rows at its offsets and the limits of its closed interval.
+        const inside = item.timestampMs >= prior.startMs && item.timestampMs <= prior.endMs;
+        if (expected === undefined ? inside : (
+          item.timestampMs !== expected.timestampMs ||
+          // decodeTimelineOrigin emits fields in a fixed order, including details outside the stable ID.
+          JSON.stringify(item.origin) !== JSON.stringify(expected.origin) ||
+          item.severity !== expected.severity || item.message !== expected.message ||
+          item.messageProjected !== expected.messageProjected
+        )) {
+          return "The event-log analysis session changed while paging.";
+        }
+      }
+      if (expected === undefined) {
+        if (item.origin.kind === "event") observed.seenEvents += 1;
+        else observed.seenLogs += 1;
+      }
       previous = item.timestampMs;
+    }
+    if (observed.counts && (
+      observed.seenEvents > observed.counts.eventItems || observed.seenLogs > observed.counts.logItems
+    )) {
+      return "The event-log analysis session changed while paging.";
     }
     return null;
   };
@@ -210,41 +348,94 @@ export async function loadCorrelationWindow(
   const result = (
     stoppedBy: WindowStopReason | null,
     error: string | null,
-  ): LoadedCorrelationWindow => ({
-    ...base,
-    items,
-    windowItems,
-    omittedItems: windowItems - items.length,
-    complete: stoppedBy === null && error === null && items.length === windowItems,
-    stoppedBy,
-    error,
-    retainedBytes,
-    calls,
-  });
+  ): LoadedCorrelationWindow => {
+    if (prior && error === null && (stoppedBy === "callLimit" || stoppedBy === "budget")) {
+      // The prefix and prior probe share absolute offsets. Append only the contiguous unread suffix.
+      const overlap = first.offset + items.length - prior.offset;
+      if (overlap >= 0 && overlap < prior.items.length) {
+        items.push(...prior.items.slice(overlap));
+        if (items.length === windowItems) stoppedBy = null;
+      }
+    }
+    const complete = stoppedBy === null && error === null && items.length === windowItems;
+    if (complete && probes) probes.complete = { offset: first.offset, startMs, endMs, items };
+    return {
+      ...base,
+      items,
+      windowItems,
+      omittedItems: windowItems - items.length,
+      complete,
+      stoppedBy,
+      error,
+      retainedBytes,
+      calls,
+    };
+  };
 
   while (remaining > 0) {
     if (offset === null) {
       return result("error", "The event-log analysis lost track of where the window continues.");
     }
-    if (retainedBytes > byteBudget) return result("budget", null);
+    if (input.widening ? byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT : retainedBytes > byteBudget) {
+      return result("budget", null);
+    }
     if (calls >= maxCalls) return result("callLimit", null);
+    // Prefer a page that can finish the window. Otherwise reserve the last read for
+    // the center if a full page would leave too few slots for the context list.
+    const slotsFromCenter = items.length + limit - first.windowItemsBeforeCenter;
+    const last = items[items.length - 1];
+    const lastReply = calls + 1 === maxCalls || byteBudget - retainedBytes < 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    if (
+      input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0] &&
+      lastReply && last && last.timestampMs < centerMs &&
+      remaining > limit &&
+      (slotsFromCenter <= 0 || (
+        limit >= DETAIL_CONTEXT_ROW_CAP && slotsFromCenter < DETAIL_CONTEXT_ROW_CAP &&
+        // Narrowing excludes the last timestamp. Preserve a short tie when paging can reach the center.
+        items[items.length - DETAIL_CONTEXT_ROW_CAP]?.timestampMs === last.timestampMs
+      ))
+    ) {
+      const narrower = await readCorrelationWindow({
+        ...input,
+        halfWidthMs: centerMs - last.timestampMs - 1,
+        maxCalls: maxCalls - calls,
+        byteBudget: byteBudget - retainedBytes,
+      }, probes, {
+        nextOffset: offset,
+        endOffset: first.offset + windowItems,
+      });
+      calls += narrower.calls;
+      retainedBytes += narrower.retainedBytes;
+      if (narrower.requestFailed) return result("error", narrower.error);
+      if (narrower.windowItems === null || input.widening.hasEnough(narrower)) {
+        return { ...narrower, calls, retainedBytes };
+      }
+      // The probe starts strictly after the prefix. Keep both sets of rows and
+      // the original total when the probe alone cannot fill the context list.
+      items.push(...narrower.items);
+      if (items.length === windowItems) return result(null, null);
+      const stop = narrower.stoppedBy ?? (
+        byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT ? "budget" : "callLimit"
+      );
+      return { ...result(stop, narrower.error), hasUnreadGap: true };
+    }
     const at = offset;
     const clip = Math.min(limit, remaining);
-    calls += 1;
     let page: EventLogAnalysisTimelinePage;
     try {
-      page = await withRetry(
-        () => deps.queryTimelinePage(status.sessionId, at, clip),
-        isCancelled,
-        deps.sleep,
-      );
+      page = await request(() => deps.queryTimelinePage(status.sessionId, at, clip));
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
+      if (error instanceof InvalidCommandResponseError) return dropped(messageOf(error), calls);
       return result("error", messageOf(error));
     }
     const problem = replyProblem(page, status, at);
     if (problem !== null) return dropped(problem, calls);
-    if (page.totalItems !== first.totalItems) {
+    observed.counts ??= { eventItems: page.eventItems, logItems: page.logItems };
+    if (
+      page.totalItems !== first.totalItems || page.eventItems + page.logItems !== first.totalItems ||
+      page.eventItems !== observed.counts.eventItems || page.logItems !== observed.counts.logItems
+    ) {
       return dropped("The event-log analysis session changed while paging.", calls);
     }
     if (page.items.length > clip) {

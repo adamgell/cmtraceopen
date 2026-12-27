@@ -591,7 +591,15 @@ fn event_observation_keeps_distinct_undated_competitors() {
     for timeline in [build(&[], &rows), split] {
         assert_eq!(timeline.unplaced.len(), 2);
         assert_eq!(timeline.items.len(), 1);
-        let wire = serde_json::to_string(&timeline).unwrap();
+        let mut serialized = serde_json::to_value(&timeline).unwrap();
+        let mut previews = Vec::new();
+        for row in serialized["unplaced"].as_array_mut().unwrap() {
+            let message = row.as_object_mut().unwrap().remove("message").unwrap();
+            previews.push(message.as_str().unwrap().to_owned());
+        }
+        previews.sort_unstable();
+        assert_eq!(previews, ["first record", "second record"]);
+        let wire = serialized.to_string();
         assert!(!wire.contains("first record"));
         assert!(!wire.contains("second record"));
         assert!(!wire.contains("observationDigest"));

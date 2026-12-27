@@ -149,7 +149,7 @@ class FakeSession {
       items: slice,
       unplacedPreview: Array.from({ length: this.options.unplacedCount ?? 0 }, (_, i) => ({
         origin: itemAt(10_000 + i).origin,
-        reason: "missingTimestamp" as const,
+        message: "", reason: "missingTimestamp" as const,
       })),
       edgesPreview: offset === 0 ? this.edges.slice(0, this.previewEdges) : [],
       coverageGapsPreview: offset === 0 ? gaps.slice(0, 100) : [],
@@ -604,7 +604,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       needItems: true,
       initialPage: {
         ...session.page(),
-        unplacedPreview: [{ origin: partial.origin, reason: "missingTimestamp" }],
+        unplacedPreview: [{ origin: partial.origin, message: null, reason: "missingTimestamp" }],
       },
       deps: {
         ...session.deps(),
@@ -1314,7 +1314,7 @@ describe("a session that changes", () => {
       needItems: true,
       initialPage: {
         ...two.page(),
-        unplacedPreview: [{ origin: freshOrigin, reason: "missingTimestamp" }],
+        unplacedPreview: [{ origin: freshOrigin, reason: "missingTimestamp", message: itemAt(20_000).message }],
       },
     });
     rerender({ ...replacement, initialPage: one.page() });

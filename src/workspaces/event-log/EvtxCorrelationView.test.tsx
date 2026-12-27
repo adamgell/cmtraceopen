@@ -45,6 +45,7 @@ import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS, scopeFailureText } from "./EvtxCorrelationView";
 import viewSource from "./EvtxCorrelationView.tsx?raw";
+import dockSource from "./EvtxCorrelationDock.tsx?raw";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { originLookup } from "./evtx-correlation-origin-index";
 import { openCorrelationView, openUnplacedList, useEvtxCorrelationStore } from "./evtx-correlation-store";
@@ -1473,6 +1474,7 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
       origin: { kind: "log", file, component: "CcmExec", line: 4, source: file, machine: null, bundle: null, recordId: 4 },
     };
     return makeData({
+      inputRecords: useEvtxStore.getState().records,
       items: [eventItem(1, T0, "error", "first failed"), log],
       edges: [synthetic("l", rid(1), timelineOriginId(log.origin))],
     });
@@ -1485,6 +1487,45 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
     show(chainWithLog());
     fireEvent.click(logMarker());
     expect(useEvtxStore.getState().selectedRecordId).toBe(archiveRow(4).id);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
+  function showArchiveRows(...rows: EvtxRecord[]) {
+    const event = recordFor(1);
+    seedStore([event, ...rows]);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    show(chainWithLog());
+    expect(logMarker()).toBeInTheDocument();
+    return event;
+  }
+
+  it("does not open Details for an identical replacement with the cited grid ID", () => {
+    const cited = archiveRow(4);
+    const event = showArchiveRows(cited);
+    act(() => useEvtxStore.setState({ records: [event, { ...cited }] }));
+    fireEvent.click(logMarker());
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+  });
+
+  it("keeps an originally ambiguous log marker unselected when only one match remains", () => {
+    const survivor = archiveRow(4);
+    const event = showArchiveRows(survivor, archiveRow(4, { id: 999 }));
+    act(() => useEvtxStore.setState({ records: [event, survivor] }));
+    fireEvent.click(logMarker());
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+  });
+
+  it("opens Details at the new grid ID when the cited archive object is renumbered", () => {
+    const cited = archiveRow(4);
+    const event = showArchiveRows(cited);
+    act(() => {
+      cited.id = 999;
+      useEvtxStore.setState({ records: [event, cited] });
+    });
+    fireEvent.click(logMarker());
+    expect(useEvtxStore.getState().selectedRecordId).toBe(999);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
   });
 
@@ -1514,7 +1555,8 @@ describe("selecting a log entry's record from the plot (F3, an archive text row 
   });
 
   it("shares the dock's resolver rather than keeping a matcher of its own", () => {
-    expect(viewSource).toMatch(/resolveMarkerClick\(item\.origin, useEvtxStore\.getState\(\)\.records\)/);
+    expect(viewSource).toContain("resolveSessionMarkerClick(item.origin, data.inputRecords, useEvtxStore.getState().records)");
+    expect(dockSource).toContain("resolveSessionMarkerClick(item.origin, submitted, useEvtxStore.getState().records)");
     expect(viewSource).not.toMatch(/logOriginNamesRecord/);
   });
 
@@ -2025,7 +2067,7 @@ describe.each(getAllThemes().map((theme) => [theme.id, theme] as const))(
 /** Log lines with no timestamp, as the engine lists them. */
 function unplacedLog(n: number): UnplacedItem {
   return {
-    reason: "missingTimestamp",
+    message: "", reason: "missingTimestamp",
     origin: {
       kind: "log",
       file: "C:\\Logs\\IntuneManagementExtension.log",
