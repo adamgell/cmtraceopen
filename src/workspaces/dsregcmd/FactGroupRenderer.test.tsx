@@ -1,7 +1,7 @@
 import { tokens } from "@fluentui/react-components";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, assert, expect, it } from "vitest";
 import { contrastRatio, readableOn } from "../../lib/color-contrast";
 import { getAllThemes, getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
@@ -11,6 +11,12 @@ import { FactsSection } from "./FactGroupRenderer";
 import type { DsregcmdDiagnosticInsight } from "./types";
 
 afterEach(cleanup);
+
+function getFactRow(label: string) {
+  const row = screen.getByText(label).parentElement;
+  assert.isNotNull(row, `Expected a Facts row for ${label}`);
+  return row;
+}
 
 function Fixture({ diagnostics }: { diagnostics: DsregcmdDiagnosticInsight[] }) {
   const result = analysisResult();
@@ -40,7 +46,7 @@ it("keeps reported server text visible even when it matches the missing-value la
       setShowNotReported={() => {}}
     />,
   );
-  const row = screen.getByText("Server Message").parentElement!;
+  const row = getFactRow("Server Message");
   expect(within(row).getByText("Not reported")).toBeVisible();
   expect(within(row).getByText("Not reported")).not.toHaveAccessibleDescription();
 });
@@ -59,7 +65,7 @@ it.each([
       setShowNotReported={() => {}}
     />,
   );
-  const row = within(screen.getByText(label).parentElement!);
+  const row = within(getFactRow(label));
   expect(row.getByText(value)).toBeVisible();
   if (cue) {
     expect(row.getByRole("img", { name: cue })).toBeVisible();
@@ -77,7 +83,7 @@ it("keeps the Facts heading at 16px and the caption one pixel below the log font
 });
 
 function missingValue(label: string) {
-  return within(screen.getByText(label).parentElement!).getByText("Not reported");
+  return within(getFactRow(label)).getByText("Not reported");
 }
 
 it.each(getAllThemes())("keeps uncited missing values readable in $id", ({ id, fluentTheme }) => {

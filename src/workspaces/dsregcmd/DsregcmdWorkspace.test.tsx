@@ -3,7 +3,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { tokens } from "@fluentui/react-components";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
 import { useDsregcmdStore } from "./dsregcmd-store";
@@ -95,6 +95,12 @@ function seedReady(
   useDsregcmdStore
     .getState()
     .setResults("AzureAdJoined : YES", result, sourceContext());
+}
+
+function withinFacts(container: HTMLElement) {
+  const section = container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]');
+  assert.isNotNull(section, "Expected the dsregcmd Facts section");
+  return within(section);
 }
 
 afterEach(() => {
@@ -291,7 +297,7 @@ describe("DsregcmdWorkspace fixtures", () => {
   it("DSREG-004 keeps all fact groups in reference order alongside timeline and flows", () => {
     seedReady();
     const { container } = render(<DsregcmdWorkspace />);
-    const facts = within(container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]')!);
+    const facts = withinFacts(container);
     expect(facts.getByRole("heading", { level: 2, name: "Facts" })).toBeVisible();
     expect(facts.getByText("raw dsregcmd values, grouped · reference only")).toBeVisible();
     expect(facts.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
@@ -325,12 +331,15 @@ describe("DsregcmdWorkspace fixtures", () => {
         );
         useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext("file"));
         const { container } = render(<DsregcmdWorkspace />);
-        const facts = within(container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]')!);
+        const facts = withinFacts(container);
         expect(facts.queryByText("Tenant Id")).not.toBeInTheDocument();
         expect(facts.queryByText("Device Id")).not.toBeInTheDocument();
         fireEvent.click(facts.getByRole("button", { name: "Show not reported fields" }));
-        const missing = (label: string) =>
-          within(facts.getByText(label).parentElement!).getByText("Not reported");
+        const missing = (label: string) => {
+          const row = facts.getByText(label).parentElement;
+          assert.isNotNull(row, `Expected a Facts row for ${label}`);
+          return within(row).getByText("Not reported");
+        };
         const { fluentTheme, severityPalette: { warning } } = getThemeById(themeId);
         for (const label of ["Tenant Id", "Device Id"]) {
           const value = missing(label);
@@ -368,7 +377,11 @@ describe("DsregcmdWorkspace fixtures", () => {
     useDsregcmdStore.getState().setResults("first capture", missing, sourceContext());
     render(<DsregcmdWorkspace />);
 
-    const osGroup = () => within(screen.getByText("Operating System").parentElement!.parentElement!);
+    const osGroup = () => {
+      const group = screen.getByRole("heading", { name: "Operating System" }).closest("section");
+      assert.isNotNull(group, "Expected the Operating System group section");
+      return within(group);
+    };
     expect(osGroup().queryByText("UBR")).not.toBeInTheDocument();
     expect(osGroup().getByText(/All fields in this group were not reported/)).toBeInTheDocument();
     expect(osGroup().getByText("5 not reported fields hidden.")).toBeInTheDocument();
