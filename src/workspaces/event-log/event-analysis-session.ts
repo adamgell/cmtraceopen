@@ -383,6 +383,11 @@ function analysisRecordInput(record: EvtxRecord): {
   return { input, serializedBytes: inputBytes };
 }
 
+/** Use the same row envelope and transport ID as the actual session append. */
+export function isAnalysisRecordProjected(record: EvtxRecord): boolean {
+  return analysisRecordInput(record).input.originalSerializedBytes !== null;
+}
+
 function analysisEntryInput(displayEntry: LogEntry): {
   input: EventLogAnalysisLogEntryInput;
   serializedBytes: number;
