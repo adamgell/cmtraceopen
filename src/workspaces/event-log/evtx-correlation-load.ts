@@ -174,6 +174,11 @@ function pageMatchesStatus(
   return page.sessionId === status.sessionId && page.revision === status.revision;
 }
 
+/** Each load spends a local allowance. The hook saves its balance only with accepted data. */
+interface RetentionBudget {
+  remaining: number;
+}
+
 const MAX_GAP_SOURCE_CONTINUATIONS = 64;
 
 export async function loadGapSources(
@@ -182,6 +187,7 @@ export async function loadGapSources(
   deps: Required<CorrelationLoadDeps>,
   isCancelled: () => boolean,
   settleMs: number,
+  budget: RetentionBudget = { remaining: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT },
 ): Promise<EventLogAnalysisCoverageGapSources | "failed" | "rejected" | null> {
   if (isCancelled()) throw new CorrelationLoadCancelled();
   const totalSources = knownTotal(first.totalSources);
@@ -201,7 +207,7 @@ export async function loadGapSources(
   if (!appendSources(first.sources)) return null;
   const encoder = new TextEncoder();
   let bytes = encoder.encode(JSON.stringify(sources)).length;
-  if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+  if (bytes > budget.remaining) return null;
   await deps.sleep(settleMs);
   if (isCancelled()) throw new CorrelationLoadCancelled();
   for (let i = 0; sources.length < totalSources; i += 1) {
@@ -225,13 +231,15 @@ export async function loadGapSources(
         !Array.isArray(page.sources) || page.sources.length === 0 ||
         page.sources.length > totalSources - offset) return "rejected";
     bytes += encoder.encode(JSON.stringify(page.sources)).length;
-    if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+    if (bytes > budget.remaining) return null;
     if (!appendSources(page.sources)) return "rejected";
   }
+  budget.remaining -= bytes;
   return { sources, totalSources };
 }
 
 export interface LoadEdgesInput {
+  budget?: RetentionBudget;
   /** Null while no session is published. */
   status: EventLogAnalysisSessionStatus | null;
   /** The reply for offset 0: its `edgesPreview` and its own `totalEdges` travel together. */
@@ -273,8 +281,10 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     error,
   });
   const budgetError = "The correlation edges exceeded the timeline byte budget.";
-  let retainedBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
-  if (retainedBytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return result(budgetError);
+  const budget = input.budget ?? { remaining: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT };
+  const previewBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
+  if (previewBytes > budget.remaining) return result(budgetError);
+  budget.remaining -= previewBytes;
   edges.push(...initialPage.edgesPreview);
   if (total === null) return result(null);
 
@@ -296,10 +306,8 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     if (page.totalEdges !== total) {
       return result("The event-log analysis returned an inconsistent edge count.");
     }
-    if (retainedBytes + page.serializedBytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) {
-      return result(budgetError);
-    }
-    retainedBytes += page.serializedBytes;
+    if (page.serializedBytes > budget.remaining) return result(budgetError);
+    budget.remaining -= page.serializedBytes;
     edges.push(...page.edges);
     if (page.nextOffset === null) break;
     if (page.nextOffset <= offset) {
