@@ -317,6 +317,8 @@ describe("the chain of the selected event", () => {
 });
 
 describe("selectedRecordRowId", () => {
+  const select = (record: Parameters<typeof selectedRecordRowId>[0], snapshot: Parameters<typeof selectedRecordRowId>[1]) =>
+    selectedRecordRowId(record, { ...snapshot, inputRecords: record === null ? [] : [record] });
   const data = pair();
   const only = (id: number) => {
     const record = recordFor(id);
@@ -324,12 +326,20 @@ describe("selectedRecordRowId", () => {
   };
 
   it("is the row of the one entry that names the record", () => {
-    expect(selectedRecordRowId(only(1), data)).toBe(data.model!.chains[0]!.id);
-    expect(selectedRecordRowId(only(2), data)).toBe(data.model!.chains[0]!.id);
+    expect(select(only(1), data)).toBe(data.model!.chains[0]!.id);
+    expect(select(only(2), data)).toBe(data.model!.chains[0]!.id);
+  });
+
+  it.each([1, 99])("withholds a rail selection for an unverified slot %i", (inputOrdinal) => {
+    const record = only(1);
+    const item = eventItem(1, T0);
+    Object.assign(item.origin, { inputOrdinal });
+    const snapshot = pair({ items: [item, eventItem(2, T0 + 6_000)] });
+    expect(selectedRecordRowId(record, { ...snapshot, inputRecords: [record, only(2)] })).toBeNull();
   });
 
   it("selects no row when the unplaced preview leaves the origin lookup incomplete", () => {
-    expect(selectedRecordRowId(only(1), { ...data, origins: null })).toBeNull();
+    expect(select(only(1), { ...data, origins: null })).toBeNull();
   });
 
   it("is the STRONGEST row the entry is in", () => {
@@ -337,14 +347,14 @@ describe("selectedRecordRowId", () => {
     const edges = [synthetic("e1", rid(1), rid(2)), ...fixtureEdges("group3", 1)];
     const both = makeData({ items: itemsFor(edges), edges });
     expect(both.model!.rowsByMember.get(rid(2))!.map((row) => row.strength)).toEqual(["exact", "ambiguous"]);
-    expect(selectedRecordRowId(recordFor(2), both)).toBe(both.model!.rowsByMember.get(rid(2))![0]!.id);
-    expect(selectedRecordRowId(recordFor(3), both)).toBe(both.model!.rowsByMember.get(rid(3))![0]!.id);
+    expect(select(recordFor(2), both)).toBe(both.model!.rowsByMember.get(rid(2))![0]!.id);
+    expect(select(recordFor(3), both)).toBe(both.model!.rowsByMember.get(rid(3))![0]!.id);
     expect(both.model!.rowsByMember.get(rid(3))![0]!.strength).toBe("ambiguous");
   });
 
   it("is null for a record no row holds, and for no record", () => {
-    expect(selectedRecordRowId(only(9), data)).toBeNull();
-    expect(selectedRecordRowId(null, data)).toBeNull();
+    expect(select(only(9), data)).toBeNull();
+    expect(select(null, data)).toBeNull();
   });
 
   it("is null when several entries name the record: none is picked among them", () => {
@@ -354,7 +364,7 @@ describe("selectedRecordRowId", () => {
       eventItem(2, T0 + 1_000),
     ];
     const both = makeData({ items: twice, edges: fixtureEdges("exactPair") });
-    expect(selectedRecordRowId(only(1), both)).toBeNull();
+    expect(select(only(1), both)).toBeNull();
   });
 
   it("does not select a placed twin when an unplaced origin also names the record", () => {
@@ -370,7 +380,27 @@ describe("selectedRecordRowId", () => {
     const origins = new Map(snapshot.origins);
     origins.set(timelineOriginId(twin), twin);
     const loaded = { ...snapshot, origins };
-    expect(selectedRecordRowId({ ...only(1), timestampEpoch: null }, loaded)).toBeNull();
+    expect(select({ ...only(1), timestampEpoch: null }, loaded)).toBeNull();
+  });
+
+  it("selects no chain for either archive input sharing a single log origin", () => {
+    const line = logItem(9, T0);
+    if (line.origin.kind !== "log") throw new Error("expected a log origin");
+    const snapshot = makeData({
+      items: [eventItem(1, T0), line],
+      edges: [synthetic("e1", rid(1), timelineOriginId(line.origin))],
+    });
+    const cited = {
+      ...recordFor(9), originKind: "log" as const, sourceLabel: line.origin.file,
+      channel: line.origin.file, provider: "", computer: "", timestampEpoch: T0, message: line.message,
+    };
+    const twin = { ...cited, id: 905 };
+    const peer = recordFor(1);
+    expect(selectedRecordRowId(cited, { ...snapshot, inputRecords: [peer, cited] })).toBe(snapshot.model!.chains[0]!.id);
+    const inputRecords = [peer, cited, twin];
+    for (const record of [cited, twin]) {
+      expect.soft(selectedRecordRowId(record, { ...snapshot, inputRecords })).toBeNull();
+    }
   });
 
   it.each([0, 1])("selects a timed archive record only with a complete preview (%i unplaced)", (total) => {
@@ -383,10 +413,10 @@ describe("selectedRecordRowId", () => {
       updating: true,
     });
     const record = { ...recordFor(9), originKind: "log" as const, sourceLabel: line.origin.file, provider: "", computer: "", timestampEpoch: T0 };
-    expect(selectedRecordRowId(record, snapshot)).toBe(
+    expect(select(record, snapshot)).toBe(
       total === 0 ? snapshot.model!.chains[0]!.id : null,
     );
-    expect(selectedRecordRowId({ ...record, timestampEpoch: null }, snapshot)).toBeNull();
+    expect(select({ ...record, timestampEpoch: null }, snapshot)).toBeNull();
   });
 
   it("does not select a proven unplaced member for a timed replacement", () => {
@@ -398,13 +428,13 @@ describe("selectedRecordRowId", () => {
     const origins = new Map(snapshot.origins);
     origins.set(timelineOriginId(origin), origin);
     const loaded = { ...snapshot, origins };
-    expect(selectedRecordRowId({ ...only(1), timestampEpoch: null }, loaded)).toBe(loaded.model!.chains[0]!.id);
-    expect(selectedRecordRowId(only(1), loaded)).toBeNull();
+    expect(select({ ...only(1), timestampEpoch: null }, loaded)).toBe(loaded.model!.chains[0]!.id);
+    expect(select(only(1), loaded)).toBeNull();
   });
   it("is null before the entries are read, even if some entries are at hand, and with no model", () => {
-    expect(selectedRecordRowId(only(1), pair({ hasItems: false, stage: "edgesOnly" }))).toBeNull();
-    expect(selectedRecordRowId(only(1), { ...pair(), hasItems: false })).toBeNull();
-    expect(selectedRecordRowId(only(1), UNAVAILABLE_CORRELATION)).toBeNull();
+    expect(select(only(1), pair({ hasItems: false, stage: "edgesOnly" }))).toBeNull();
+    expect(select(only(1), { ...pair(), hasItems: false })).toBeNull();
+    expect(select(only(1), UNAVAILABLE_CORRELATION)).toBeNull();
   });
 });
 

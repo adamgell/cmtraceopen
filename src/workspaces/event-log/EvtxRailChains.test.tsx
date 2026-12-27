@@ -608,6 +608,24 @@ describe.each(["Show in table", "Open in correlation view", "Review unplaced lin
 describe("Show in table", () => {
   const filter = (name = /^Show in table: /) => screen.getByRole("button", { name });
 
+  it.each([false, true])("binds rail selection and filtering to the original input slot (twin selected: %s)", (selectTwin) => {
+    const cited = { ...recordFor(1), timestampEpoch: T0 };
+    const twin = { ...cited, id: 99 };
+    const peer = recordFor(2);
+    seedStore([twin, cited, peer]);
+    useEvtxStore.setState({ selectedRecordId: selectTwin ? twin.id : cited.id });
+    const first = eventItem(1, T0);
+    const second = eventItem(2, peer.timestampEpoch);
+    Object.assign(first.origin, { inputOrdinal: 0 });
+    Object.assign(second.origin, { inputOrdinal: 1 });
+    show({ ...pair({ items: [first, second] }), inputRecords: [cited, peer] });
+    expect.soft(card().getAttribute("aria-current")).toBe(selectTwin ? null : "true");
+    fireEvent.click(filter());
+    const scope = useEvtxStore.getState().recordScope;
+    expect(scope?.records).toEqual(new Set([cited, peer]));
+    expect(scope?.counts).toEqual({ ambiguous: 0, notLoaded: 0, noUsableIdentity: 0, bounded: false });
+  });
+
   it("applies the chain's record scope through the shared action, switches to Table and focuses its tab", () => {
     seedStore([recordFor(1), recordFor(2), recordFor(3)]);
     const tab = armTab("table");
@@ -623,7 +641,8 @@ describe("Show in table", () => {
   });
 
   it("applies the same scope the Correlation view's Filter table to chain applies", () => {
-    seedStore([recordFor(1), recordFor(2)]);
+    const records = [recordFor(1), recordFor(2)];
+    seedStore(records);
     const data = pair();
     const view = render(
       <EvtxCorrelationProvider value={data}>
@@ -633,7 +652,7 @@ describe("Show in table", () => {
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
     const fromView = useEvtxStore.getState().recordScope!;
     view.unmount();
-    seedStore([recordFor(1), recordFor(2)]);
+    seedStore(records);
     show(data);
     fireEvent.click(filter());
     const fromRail = useEvtxStore.getState().recordScope!;
@@ -672,7 +691,7 @@ describe("Show in table", () => {
     show(makeData({ items: [], edges: fixtureEdges("exactPair"), hasItems: true }));
     fireEvent.click(filter());
     const text = screen.getByRole("alert").textContent ?? "";
-    expect(text).toContain("could not be matched to a record because their timeline items were not read");
+    expect(text).toContain("could not be matched to a record.");
     expect(text).not.toMatch(/no loaded events?|not loaded/i);
   });
 
@@ -850,6 +869,31 @@ describe("the chain of the selected event", () => {
     }));
     expect(card()).toHaveAttribute("aria-current", "true");
     expect(card().getAttribute("aria-label")).toMatch(/, contains the selected entry$/);
+  });
+
+  it.each(["slot", "session", "selection"] as const)("drops a proven selection when the %s changes during refresh", (change) => {
+    const cited = { ...recordFor(1), timestampEpoch: T0 };
+    const twin = { ...cited, id: 99 };
+    seedStore([twin, cited, recordFor(2)]);
+    useEvtxStore.setState({ selectedRecordId: cited.id });
+    const scene = (inputOrdinal: number) => {
+      const item = eventItem(1, T0);
+      Object.assign(item.origin, { inputOrdinal });
+      return pair({ items: [item, eventItem(2, T0 + 6_000)] });
+    };
+    const current = scene(1);
+    const { update } = show(current);
+    expect(card()).toHaveAttribute("aria-current", "true");
+    const pending = { ...current, updating: true, inputRecords: [] };
+    update(pending);
+    expect(card()).toHaveAttribute("aria-current", "true");
+    if (change === "slot") update({ ...scene(0), updating: true, inputRecords: [] });
+    if (change === "session") update({ ...pending, builtFor: "other:1" });
+    if (change === "selection") {
+      act(() => useEvtxStore.setState({ selectedRecordId: twin.id }));
+      act(() => vi.advanceTimersByTime(200));
+    }
+    expect(card()).not.toHaveAttribute("aria-current");
   });
 
   it("rechecks the selected entry when only its placement changes during a rebuild", () => {

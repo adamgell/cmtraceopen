@@ -398,6 +398,7 @@ fn bounded_identity_releases_the_oversized_allocation() {
 #[test]
 fn tied_native_previews_keep_the_same_navigation_endpoints() {
     use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::TimelineOrigin;
 
     let first = activity_event();
     let mut other = first.clone();
@@ -406,10 +407,37 @@ fn tied_native_previews_keep_the_same_navigation_endpoints() {
     let interleaved = build(&[], &[first.clone(), other.clone(), first.clone()]);
     let reversed = build(&[], &[other, first.clone(), first]);
     assert_eq!(grouped.edges.len(), 1);
-    for permuted in [interleaved, reversed] {
+    for (permuted, positions) in [(interleaved, [0, 2, 1]), (reversed, [1, 2, 0])] {
         assert_eq!(grouped.edges, permuted.edges);
-        assert_eq!(grouped.items, permuted.items);
+        let mut expected = grouped.items.clone();
+        for item in &mut expected {
+            let TimelineOrigin::Event { input_ordinal, .. } = &mut item.origin else {
+                panic!("expected an event");
+            };
+            *input_ordinal = Some(positions[input_ordinal.unwrap()]);
+        }
+        assert_eq!(expected, permuted.items);
     }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn restored_timeline_requires_input_record_count_but_accepts_zero() {
+    use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::UnifiedTimeline;
+
+    let zero = serde_json::to_value(build(&[], &[])).unwrap();
+    assert_eq!(zero["inputRecordCount"], 0);
+    let restored: UnifiedTimeline = serde_json::from_value(zero).unwrap();
+    assert_eq!(restored.input_record_count, 0);
+
+    let mut incomplete = serde_json::to_value(build(&[], &[activity_event()])).unwrap();
+    let fields = incomplete.as_object_mut().unwrap();
+    assert_eq!(
+        fields.remove("inputRecordCount"),
+        Some(serde_json::json!(1))
+    );
+    assert!(serde_json::from_value::<UnifiedTimeline>(incomplete).is_err());
 }
 
 #[cfg(feature = "event-log")]

@@ -547,6 +547,8 @@ export interface ChainPlotInput {
    * relation: they get no connector, no chain and no count).
    */
   nearby?: readonly TimelineItem[];
+  /** Window key for time-only entries that share one engine ID. */
+  nearbyId?: (item: TimelineItem) => string;
   /**
    * Distinct exact and candidate partners per origin id (`linkPartnerCounts`), so a context entry
    * that is linked elsewhere is called "In another chain" and never "Not linked". Optional: without
@@ -669,9 +671,10 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
   if (window === null) return empty;
 
   // A context entry that belongs to the chain is a member, never a "Not linked" marker.
+  const nearbyId = input.nearbyId ?? ((item: TimelineItem) => timelineOriginId(item.origin));
   const context = [...(input.nearby ?? [])]
-    .filter((item) => !memberIds.has(timelineOriginId(item.origin)))
-    .sort((a, b) => a.timestampMs - b.timestampMs || compareStrings(timelineOriginId(a.origin), timelineOriginId(b.origin)));
+    .filter((item) => !memberIds.has(nearbyId(item)))
+    .sort((a, b) => a.timestampMs - b.timestampMs || compareStrings(nearbyId(a), nearbyId(b)));
   const drawnMembers = placed.slice(0, markerCap).map((entry, sequenceIndex) => ({ ...entry, sequenceIndex }));
   if (input.selectedMemberId != null && drawnMembers.length > 0 && placed.length > drawnMembers.length) {
     const sequenceIndex = placed.findIndex((entry) => entry.id === input.selectedMemberId);
@@ -720,7 +723,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
 
   const members = drawnMembers.map(({ id, item, sequenceIndex }) => marker(id, item, "member", sequenceIndex));
   const nearby = drawnContext.map((item) =>
-    marker(timelineOriginId(item.origin), item, "nearby", null),
+    marker(nearbyId(item), item, "nearby", null),
   );
   const drawnIds = new Set(members.map((m) => m.id));
 

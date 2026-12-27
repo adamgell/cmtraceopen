@@ -67,7 +67,7 @@ describe("filterTableToChain", () => {
   it("applies a chain scope with the chain's title, records, references and counts", () => {
     seedStore([recordFor(1), recordFor(2), recordFor(3)]);
     const { chain, origins, model } = pair();
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: model.edgeInputComplete });
+    const result = filterTableToChain({ chain, origins, inputRecords: useEvtxStore.getState().records, edgeInputComplete: model.edgeInputComplete });
     expect(result).toEqual({ applied: true });
     const scope = useEvtxStore.getState().recordScope;
     expect(scope?.kind).toBe("chain");
@@ -87,7 +87,7 @@ describe("filterTableToChain", () => {
     const { chain, origins } = pair({
       items: [eventItem(1, first.timestampEpoch), eventItem(2, survivor.timestampEpoch), duplicate],
     });
-    expect(filterTableToChain({ chain, origins, edgeInputComplete: true })).toEqual({ applied: true });
+    expect(filterTableToChain({ chain, origins, inputRecords: useEvtxStore.getState().records, edgeInputComplete: true })).toEqual({ applied: true });
     const applied = useEvtxStore.getState().recordScope!;
     expect(applied.records).toEqual(new Set([first, survivor, other]));
     expect(applied.counts).toMatchObject({ ambiguous: 1, notLoaded: 0 });
@@ -103,7 +103,7 @@ describe("filterTableToChain", () => {
     seedStore([recordFor(1), recordFor(2)]);
     const tab = arm("table");
     const { chain, origins } = pair();
-    filterTableToChain({ chain, origins, edgeInputComplete: true });
+    filterTableToChain({ chain, origins, inputRecords: useEvtxStore.getState().records, edgeInputComplete: true });
     expect(useEvtxLayoutStore.getState().activeView).toBe("table");
     expect(tab).toHaveFocus();
   });
@@ -111,7 +111,7 @@ describe("filterTableToChain", () => {
   it("marks the scope bounded when the edges were not all loaded", () => {
     seedStore([recordFor(1), recordFor(2)]);
     const { chain, origins } = pair({ totalEdges: 40 });
-    filterTableToChain({ chain, origins, edgeInputComplete: false });
+    filterTableToChain({ chain, origins, inputRecords: useEvtxStore.getState().records, edgeInputComplete: false });
     expect(useEvtxStore.getState().recordScope?.counts.bounded).toBe(true);
   });
 
@@ -119,7 +119,7 @@ describe("filterTableToChain", () => {
     seedStore([]);
     const tab = arm("table");
     const { chain, origins } = pair();
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: true });
+    const result = filterTableToChain({ chain, origins, inputRecords: useEvtxStore.getState().records, edgeInputComplete: true });
     expect(result.applied).toBe(false);
     expect(result.applied === false && result.text).toContain("2 events of this chain are not loaded.");
     expect(useEvtxStore.getState().recordScope).toBeNull();
@@ -131,7 +131,7 @@ describe("filterTableToChain", () => {
     seedStore([recordFor(1), recordFor(2)]);
     useEvtxStore.setState({ isLoading: true });
     const { chain, origins } = pair();
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: true });
+    const result = filterTableToChain({ chain, origins, inputRecords: useEvtxStore.getState().records, edgeInputComplete: true });
     expect(result.applied === false && result.text).toContain("events are still loading");
     expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
   });
@@ -139,9 +139,9 @@ describe("filterTableToChain", () => {
   it("does not say 'no loaded events' when entries could not be looked for", () => {
     seedStore([recordFor(1), recordFor(2)]);
     const { chain, origins } = pair({ items: [] });
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: true });
+    const result = filterTableToChain({ chain, origins, inputRecords: useEvtxStore.getState().records, edgeInputComplete: true });
     const text = result.applied === false ? result.text : "";
-    expect(text).toContain("2 entries of this chain could not be matched to a record because their timeline items were not read.");
+    expect(text).toContain("2 entries of this chain could not be matched to a record.");
     expect(text).not.toMatch(/no loaded events?|not loaded/i);
   });
 
@@ -149,16 +149,16 @@ describe("filterTableToChain", () => {
     seedStore([]);
     const { chain, origins } = pair();
     seedStore([recordFor(1), recordFor(2)]);
-    expect(filterTableToChain({ chain, origins, edgeInputComplete: true })).toEqual({ applied: true });
+    expect(filterTableToChain({ chain, origins, inputRecords: useEvtxStore.getState().records, edgeInputComplete: true })).toEqual({ applied: true });
   });
 });
 
 describe("loadedEvidenceIndex", () => {
   it("indexes the records the store holds now", () => {
     seedStore([recordFor(1)]);
-    const first = loadedEvidenceIndex();
+    const first = loadedEvidenceIndex(useEvtxStore.getState().records);
     seedStore([recordFor(1), recordFor(2)]);
-    expect(loadedEvidenceIndex()).not.toBe(first);
+    expect(loadedEvidenceIndex(useEvtxStore.getState().records)).not.toBe(first);
   });
 });
 

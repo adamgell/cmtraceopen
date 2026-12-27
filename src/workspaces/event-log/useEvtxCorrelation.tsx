@@ -71,6 +71,7 @@ import {
   type CorrelationGaps,
 } from "./evtx-correlation-gaps";
 import {
+  eventWitnesses,
   itemsByOriginId,
   linkPartnerCounts,
   originLookup,
@@ -196,10 +197,15 @@ interface UnplacedListData {
    * fractional, not a number). Never 0 for "not known": a count nobody gave is not an empty list.
    */
   total: number | null;
+  /** The preview is cut, but the session accounts for every Windows event. */
+  omittedOriginsAreLogs?: true;
+  eventWitnesses?: ReadonlyMap<string, string | null>;
 }
 
 /** The counts-only model of the newest session, for a consumer that needs no items. */
 export interface CorrelationCounts {
+  /** Session slots for these counts, which may be newer than the full model. */
+  inputRecords?: readonly EvtxRecord[];
   /** Built from edges alone: correct counts and row count, no titles, spans or positions. */
   model: CorrelationChainModel;
   builtFor: string;
@@ -426,11 +432,15 @@ function useCurrentSessionInputs(
   if ((submitted?.key ?? null) !== key) {
     setSubmitted(key === null ? null : { key, records });
   }
-  const inputRecords = submitted?.key === key && data.builtFor === key ? submitted.records : NO_INPUT_RECORDS;
-  return useMemo(
-    () => inputRecords === NO_INPUT_RECORDS ? data : { ...data, inputRecords },
-    [data, inputRecords],
-  );
+  return useMemo(() => {
+    if (submitted === null || submitted.key !== key || submitted.records === NO_INPUT_RECORDS) return data;
+    // Current counts can arrive while the previous full model remains visible.
+    const inputRecords = data.builtFor === key ? submitted.records : NO_INPUT_RECORDS;
+    const counts = data.counts !== null && data.counts.builtFor === key
+      ? { ...data.counts, inputRecords: submitted.records }
+      : data.counts;
+    return { ...data, inputRecords, counts };
+  }, [data, key, submitted]);
 }
 
 export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorrelationData {
@@ -516,6 +526,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     const unplacedList: UnplacedListData = {
       items: preview,
       total: pageTotal === 0 && (status.totalUnplaced > 0 || preview.length > 0) ? null : pageTotal,
+      ...(omittedOriginsAreLogs(status, page, scope) ? {
+        omittedOriginsAreLogs: true as const,
+        eventWitnesses: eventWitnesses(page.items, preview),
+      } : {}),
     };
     const unplacedListComplete =
       unplacedList.total !== null &&
@@ -691,7 +705,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           model: full,
           hasItems: true,
           itemsById,
-          origins: unplacedListComplete || (linked.complete && omittedOriginsAreLogs(status, initialPage, scope))
+          origins: unplacedListComplete || (linked.complete && unplacedList.omittedOriginsAreLogs)
             ? origins
             : null,
           edges: edgeState(loadedEdges),

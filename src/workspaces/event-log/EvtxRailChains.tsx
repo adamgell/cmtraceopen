@@ -43,6 +43,7 @@ import { correlationSizes } from "./evtx-correlation-sizes";
 import { findRecordById } from "./evtx-insights-data";
 import {
   buildRailChains,
+  selectedRecordOrigin,
   selectedRecordRowId,
   type RailCardRow,
   type RailChainsReady,
@@ -118,21 +119,31 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const unreadSources = useUnreadSources();
   const selectedRecord = useEvtxStore((s) => findRecordById(s.records, s.selectedRecordId));
-  // The hook releases the submitted rows during a refresh. Keep only weak membership for this session.
-  const [submitted, setSubmitted] = useState<{ key: string; members: WeakSet<EvtxRecord> } | null>(null);
-  if (!data.updating && (submitted?.key ?? null) !== data.builtFor) {
-    setSubmitted(data.builtFor === null ? null : { key: data.builtFor, members: new WeakSet(data.inputRecords) });
-  }
   const throttled = useThrottledValue(selectedRecord, DERIVATION_THROTTLE_MS);
-  const record = throttled !== null && throttled === selectedRecord &&
-    submitted !== null && submitted.key === data.builtFor && submitted.members.has(throttled)
-    ? throttled : null;
+  const record = throttled === selectedRecord ? throttled : null;
+  const current = useMemo(
+    () => data.updating ? null : selectedRecordOrigin(record, data.origins, data.inputRecords),
+    [record, data.updating, data.origins, data.inputRecords],
+  );
+  // During refresh the hook releases the input array. Remember only the last verified selection.
+  const [submitted, setSubmitted] = useState<{
+    key: string;
+    selected: WeakMap<EvtxRecord, NonNullable<typeof current>>;
+  } | null>(null);
+  const previous = record !== null && submitted !== null && submitted.key === data.builtFor
+    ? submitted.selected.get(record) ?? null : null;
+  const verified = data.updating ? previous : current;
   const selectedRowId = useMemo(
-    () => selectedRecordRowId(record, data),
+    () => selectedRecordRowId(record, data, verified),
     // The displayed snapshot includes placed and unplaced origins.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [record, data.model, data.hasItems, data.origins, data.itemsById, data.unplaced],
+    [record, verified, data.model, data.hasItems, data.origins, data.itemsById, data.unplaced],
   );
+  if (record === null || verified === null || selectedRowId === null || data.builtFor === null) {
+    if (submitted !== null) setSubmitted(null);
+  } else if (previous?.id !== verified.id || previous.ordinal !== verified.ordinal) {
+    setSubmitted({ key: data.builtFor, selected: new WeakMap([[record, verified]]) });
+  }
   const model = useMemo(
     () => buildRailChains({ data, timeZoneMode, unreadSources, selectedRowId, nearby }),
     [data, timeZoneMode, unreadSources, selectedRowId, nearby],
@@ -144,10 +155,11 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   const [nearbyOpen, setNearbyOpen] = useState(false);
 
   const showInTable = (row: RailCardRow) => {
-    if (data.model === null) return;
+    if (data.updating || data.model === null) return;
     const result = filterTableToChain({
       chain: row.chain,
       origins: data.origins,
+      inputRecords: data.inputRecords,
       edgeInputComplete: data.model.edgeInputComplete,
     });
     setFailure(result.applied ? null : { id: row.chain.id, text: result.text });
