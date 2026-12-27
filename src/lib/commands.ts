@@ -2318,7 +2318,7 @@ export interface EventLogAnalysisEdgePage {
   serializedBytes: number;
 }
 
-const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
+export const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
 const EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT = 5_000;
 const EVENT_LOG_ANALYSIS_GAP_SOURCE_BYTE_LIMIT = 512 * 1024;
 
