@@ -458,15 +458,15 @@ async function readCorrelationWindow(
     if (page.items.length === 0) {
       return result("error", "The event-log analysis returned a page that makes no progress.");
     }
+    const pageEnd = at + page.items.length;
+    if (pageEnd > page.totalItems || page.nextOffset !== (pageEnd < page.totalItems ? pageEnd : null)) {
+      return dropped("The event-log analysis returned a page that makes no progress.", calls);
+    }
     const outside = itemProblem(page.items, at);
     if (outside !== null) return dropped(outside, calls);
     if (at === offset) items.push(...page.items);
     retainedBytes += page.serializedBytes;
-    const after = first.offset + windowItems - at - page.items.length;
-    if (after > 0 && page.nextOffset !== at + page.items.length) {
-      const error = "The event-log analysis returned a page that makes no progress.";
-      return at === offset ? result("error", error) : dropped(error, calls);
-    }
+    const after = first.offset + windowItems - pageEnd;
     if (at !== offset) {
       // The page started before the center. Only passing it or reaching the window end closes the tie.
       centerComplete = after === 0 || page.items.some((item) => item.timestampMs > centerMs);

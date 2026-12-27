@@ -844,6 +844,21 @@ describe("a reply for a session that is not the one asked about", () => {
     expect(loaded.stoppedBy).toBe("error");
   };
 
+  it.each([
+    ["premature null before the timeline ends", 30, null],
+    ["spurious next offset at the timeline end", 29, 30],
+  ] as const)("drops the entire window without retrying a final page with a %s", async (_, count, nextOffset) => {
+    // The 29 in-window rows occupy absolute offsets 1 through 29.
+    const engine = new FakeEngine({ timestamps: [CENTER - 28_001, ...everySecond(count)], replyCap: 15 });
+    engine.tamperPage.set(0, (reply) => ({ ...reply, nextOffset }));
+    const loaded = await engine.load({ halfWidthMs: 28_000 });
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls).toEqual([{ offset: 16, limit: 14 }]);
+    expect(engine.sleeps).toEqual([]);
+    dropped(loaded);
+    expect(loaded).toMatchObject({ calls: 2, retainedBytes: 0 });
+  });
+
   it("drops a prefix that proves the nearest 12 when the continuation is malformed", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(14), replyCap: 13 });
     engine.tamperPage.set(0, new InvalidCommandResponseError("invalid continuation"));
