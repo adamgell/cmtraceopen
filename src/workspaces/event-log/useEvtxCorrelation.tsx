@@ -296,6 +296,8 @@ const EMPTY_RUN: RunState = {
 /** What a session has already given, so toggling `needItems` does not reload the edges. */
 interface SessionCache {
   page: EventLogAnalysisTimelinePage;
+  /** Cancelled loads can retain pages until their outstanding reply settles. */
+  load?: Promise<void>;
   edges?: LoadedEdges & { remainingBytes: number };
   counts?: ModelState & { sourceBytes: number };
   items?: LoadedLinkedItems;
@@ -415,7 +417,6 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
       });
-    const gaps = readCorrelationGaps(status, initialPage);
     // From this run's own page and status, so the evidence belongs to the model it is stored with.
     const unplacedListComplete =
       initialPage.unplacedPreview.length === initialPage.totalUnplaced &&
@@ -455,8 +456,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: null,
     }));
 
-    void (async () => {
+    const previousLoad = cache.load;
+    cache.load = (async () => {
       try {
+        if (previousLoad) await previousLoad;
+        if (cancelled()) return;
+        const gaps = readCorrelationGaps(status, initialPage);
         let edges = cache.edges;
         if (edges === undefined) {
           // The first reply's preview is enough when it holds every edge that same reply counts.

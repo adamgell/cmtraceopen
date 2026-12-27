@@ -687,6 +687,42 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.itemsById.size).toBe(4);
   });
 
+  it("waits for an interrupted origin lookup before rereading pages for the same revision", async () => {
+    const session = new FakeSession({ itemCount: 5, pairs: [[1, 2], [3, 4]] });
+    const deps = session.deps();
+    const originPage = requireFixture(deps.queryOriginItems);
+    const lastPage = gate();
+    const props = session.props({
+      needItems: true, initialPage: session.page(0, 1),
+      deps: {
+        ...deps,
+        queryOriginItems: async (...args) => {
+          const page = await originPage(...args);
+          if (page.offset < 2) {
+            return { ...page, items: page.items.slice(0, 1), nextOffset: page.offset + 1,
+              omittedBy: "rows" as const, serializedBytes: 100 };
+          }
+          await lastPage.promise;
+          return page;
+        },
+      },
+    });
+    const { result, rerender } = renderHook((p: UseEvtxCorrelationOptions) => useEvtxCorrelation(p), {
+      initialProps: props,
+    });
+    await waitFor(() => expect(session.originCalls).toHaveLength(3));
+    expect(result.current.nextScan?.progress?.retainedItems).toBe(2);
+    rerender({ ...props, needItems: false });
+    expect(result.current.stage).toBe("edgesOnly");
+    await act(async () => { rerender(props); });
+    expect.soft(session.originCalls.map(({ offset }) => offset)).toEqual([0, 1, 2]);
+    expect(result.current.counts?.model.counts.exact).toBe(2);
+
+    act(() => lastPage.open());
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.itemsById.size).toBe(4);
+  });
+
   it("runs the failed step again on retry and then completes", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]] });
     session.failOriginReplies.remaining = 3;
