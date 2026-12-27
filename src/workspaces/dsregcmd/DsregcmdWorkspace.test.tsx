@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
 import { useDsregcmdStore } from "./dsregcmd-store";
+import { useDsregcmdDerived } from "./use-dsregcmd-derived";
+import { buildDiagnostic } from "./dsregcmd-test-builders";
 import { analysisResult, sourceContext } from "./dsregcmd-test-fixtures";
 import { contrastRatio, readableOn } from "../../lib/color-contrast";
 import { getThemeById } from "../../lib/themes";
@@ -247,23 +249,150 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(stalePrtContent.getByText("Suggested fixes")).toBeInTheDocument();
   });
 
-  it("DSREG-004 shows fact groups including Policy Evidence, timeline, and flows", () => {
-    seedReady();
-    render(<DsregcmdWorkspace />);
+  it.each(["capture", "file"] as const)(
+    "keeps the complete ordered Facts list for a %s",
+    (kind) => {
+      if (kind === "capture") {
+        seedReady();
+      } else {
+        useDsregcmdStore.getState().setResults(
+          "AzureAdJoined : YES",
+          analysisResult(false),
+          sourceContext("file"),
+        );
+      }
 
-    expect(screen.getByText("Facts by Group")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Show not reported fields" }),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Policy Evidence")).toBeInTheDocument();
-    expect(screen.getByText("Join State")).toBeInTheDocument();
-    expect(screen.getByText("Operating System")).toBeInTheDocument();
-    expect(screen.getByText("Proxy Configuration")).toBeInTheDocument();
-    expect(screen.getByText("Enrollment Status")).toBeInTheDocument();
-    expect(screen.getByText("SCP Configuration")).toBeInTheDocument();
-    expect(screen.getByText("Endpoint Connectivity")).toBeInTheDocument();
+      const { factGroups } = renderHook(() => useDsregcmdDerived()).result.current;
+      const bundleGroups = kind === "capture" ? [
+        ["os-version", "Operating System"],
+        ["proxy-config", "Proxy Configuration"],
+        ["enrollment-status", "Enrollment Status"],
+        ["enterprise-mgmt-tasks", "Enterprise Management Tasks"],
+        ["endpoint-connectivity", "Endpoint Connectivity"],
+        ["scp-config", "SCP Configuration"],
+      ] : [];
+      expect(factGroups.map(({ id, title }) => [id, title])).toEqual([
+        ["join-state", "Join posture"],
+        ["sso-prt", "PRT & session"],
+        ["tenant-device", "Device authentication"],
+        ["management", "Management"],
+        ["policy-evidence", "NGC / WHfB"],
+        ["phase-evidence", "Capture"],
+        ["diagnostics", "Diagnostics and Errors"],
+        ["prejoin-registration", "Pre-Join and Registration"],
+        ["ngc-readiness", "Windows Hello and NGC"],
+        ["service-endpoints", "Service Endpoints"],
+        ...bundleGroups,
+        ["source-details", "Source Details"],
+      ]);
+    },
+  );
+
+  it("DSREG-004 keeps all fact groups in reference order alongside timeline and flows", () => {
+    seedReady();
+    const { container } = render(<DsregcmdWorkspace />);
+    const facts = within(container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]')!);
+    expect(facts.getByRole("heading", { level: 2, name: "Facts" })).toBeVisible();
+    expect(facts.getByText("raw dsregcmd values, grouped · reference only")).toBeVisible();
+    expect(facts.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
+      "Join posture", "PRT & session", "Device authentication", "Management", "NGC / WHfB",
+      "Capture", "Diagnostics and Errors", "Pre-Join and Registration", "Windows Hello and NGC",
+      "Service Endpoints", "Operating System", "Proxy Configuration", "Enrollment Status",
+      "Enterprise Management Tasks", "Endpoint Connectivity", "SCP Configuration", "Source Details",
+    ]);
+    expect(facts.getByRole("button", { name: "Show not reported fields" })).toBeVisible();
+    expect(facts.getByText("Operating System")).toBeInTheDocument();
+    expect(facts.getByText("Proxy Configuration")).toBeInTheDocument();
+    expect(facts.getByText("Enrollment Status")).toBeInTheDocument();
+    expect(facts.getByText("SCP Configuration")).toBeInTheDocument();
+    expect(facts.getByText("Endpoint Connectivity")).toBeInTheDocument();
     expect(screen.getByText("Timeline")).toBeInTheDocument();
     expect(screen.getByText("Flows")).toBeInTheDocument();
+  });
+
+  it.each(["high-contrast", "solarized-dark"] as const)(
+    "highlights only cited missing identifiers in Facts under %s",
+    (themeId) => {
+      const previousTheme = useUiStore.getState().themeId;
+      useUiStore.setState({ themeId });
+      try {
+        const result = analysisResult(false);
+        result.facts.tenantDetails.tenantId = null;
+        result.facts.deviceDetails.deviceId = null;
+        result.diagnostics.push(
+          buildDiagnostic({ id: "missing-tenant", severity: "Error", evidence: ["TenantId: (missing)"] }),
+          buildDiagnostic({ id: "missing-deviceid", severity: "Error", evidence: ["DeviceId: (missing)"] }),
+        );
+        useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext("file"));
+        const { container } = render(<DsregcmdWorkspace />);
+        const facts = within(container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]')!);
+        expect(facts.queryByText("Tenant Id")).not.toBeInTheDocument();
+        expect(facts.queryByText("Device Id")).not.toBeInTheDocument();
+        fireEvent.click(facts.getByRole("button", { name: "Show not reported fields" }));
+        const missing = (label: string) =>
+          within(facts.getByText(label).parentElement!).getByText("Not reported");
+        const { fluentTheme, severityPalette: { warning } } = getThemeById(themeId);
+        for (const label of ["Tenant Id", "Device Id"]) {
+          const value = missing(label);
+          expect(value).toBeVisible();
+          expect(value).toHaveAccessibleDescription("Cited as evidence (Error)");
+          expect(value).toHaveStyle({ color: warning.text, backgroundColor: warning.background });
+        }
+        const thumbprint = missing("Thumbprint");
+        expect(thumbprint).not.toHaveAccessibleDescription();
+        const card = fluentTheme.colorNeutralCardBackground;
+        const fill = card === "transparent" ? fluentTheme.colorNeutralBackground1 : card;
+        const preferred = fluentTheme.colorNeutralForeground3;
+        const foreground = readableOn(fill, preferred, 4.5);
+        expect(contrastRatio(foreground, fill)).toBeGreaterThanOrEqual(4.5);
+        if (foreground === preferred) {
+          expect(thumbprint.style.color).toBe(tokens.colorNeutralForeground3);
+        } else {
+          expect(thumbprint).toHaveStyle({ color: foreground });
+        }
+      } finally {
+        act(() => useUiStore.setState({ themeId: previousTheme }));
+      }
+    },
+  );
+
+  it("filters missing OS facts across source changes while keeping reported zero and false visible", () => {
+    const missing = analysisResult();
+    missing.osVersion = {
+      productName: null,
+      displayVersion: null,
+      currentBuild: null,
+      ubr: null,
+      editionId: null,
+    };
+    useDsregcmdStore.getState().setResults("first capture", missing, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const osGroup = () => within(screen.getByText("Operating System").parentElement!.parentElement!);
+    expect(osGroup().queryByText("UBR")).not.toBeInTheDocument();
+    expect(osGroup().getByText(/All fields in this group were not reported/)).toBeInTheDocument();
+    expect(osGroup().getByText("5 not reported fields hidden.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show not reported fields" }));
+    expect(osGroup().getByText("UBR")).toBeInTheDocument();
+    expect(osGroup().getAllByText(/^Not reported$/i)).toHaveLength(5);
+    expect(osGroup().queryByText(/fields hidden/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide not reported fields" }));
+    expect(osGroup().queryByText("UBR")).not.toBeInTheDocument();
+
+    const reported = analysisResult();
+    reported.osVersion = { ...missing.osVersion, ubr: 0 };
+    act(() => {
+      useDsregcmdStore.getState().setResults("second capture", reported, sourceContext("file"));
+    });
+
+    expect(osGroup().getByText("UBR")).toBeInTheDocument();
+    expect(osGroup().getByText("0")).toBeInTheDocument();
+    expect(osGroup().getByText("4 not reported fields hidden.")).toBeInTheDocument();
+    expect(osGroup().queryByText(/All fields in this group/)).not.toBeInTheDocument();
+    expect(osGroup().queryByText("Product Name")).not.toBeInTheDocument();
+    expect(screen.getByText("Proxy Enabled").parentElement).toHaveTextContent("No");
   });
 
   it("DSREG-005 shows the Event Logs surface with channel and severity filters", () => {
