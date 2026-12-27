@@ -24,6 +24,9 @@
  */
 import {
   InvalidCommandResponseError,
+  type EventLogAnalysisGapSourcePage,
+  queryEventLogAnalysisGapSources,
+  type EventLogAnalysisCoverageGapSources,
   originPageMatchesRequest,
   queryEventLogAnalysisEdges,
   EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE,
@@ -47,6 +50,7 @@ import {
 export const CORRELATION_EDGE_PAGE_SIZE = 1_000;
 
 export interface CorrelationLoadDeps {
+  queryGapSources?: typeof queryEventLogAnalysisGapSources;
   queryOriginItems: typeof queryEventLogAnalysisTimelineOrigins;
   queryEdgePage: (
     sessionId: string,
@@ -57,6 +61,7 @@ export interface CorrelationLoadDeps {
 }
 
 export const DEFAULT_CORRELATION_LOAD_DEPS: Required<CorrelationLoadDeps> = {
+  queryGapSources: queryEventLogAnalysisGapSources,
   queryOriginItems: queryEventLogAnalysisTimelineOrigins,
   queryEdgePage: queryEventLogAnalysisEdges,
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -146,6 +151,63 @@ function pageMatchesStatus(
   page: Pick<EventLogAnalysisTimelinePage, "sessionId" | "revision">,
 ): boolean {
   return page.sessionId === status.sessionId && page.revision === status.revision;
+}
+
+const MAX_GAP_SOURCE_CONTINUATIONS = 64;
+
+export async function loadGapSources(
+  status: EventLogAnalysisSessionStatus,
+  first: EventLogAnalysisCoverageGapSources,
+  deps: Required<CorrelationLoadDeps>,
+  isCancelled: () => boolean,
+  settleMs: number,
+): Promise<EventLogAnalysisCoverageGapSources | "failed" | "rejected" | null> {
+  if (isCancelled()) throw new CorrelationLoadCancelled();
+  const totalSources = knownTotal(first.totalSources);
+  if (totalSources === null || !Array.isArray(first.sources) ||
+      first.sources.length === 0 || first.sources.length > totalSources) return null;
+  const sources: EventLogAnalysisCoverageGapSources["sources"] = [];
+  const names = new Set<string>();
+  const appendSources = (rows: typeof sources): boolean => {
+    for (const row of rows) {
+      const source = row?.source;
+      if (typeof source !== "string" || !source || names.has(source)) return false;
+      names.add(source);
+      sources.push({ source });
+    }
+    return true;
+  };
+  if (!appendSources(first.sources)) return null;
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(sources)).length;
+  if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+  await deps.sleep(settleMs);
+  if (isCancelled()) throw new CorrelationLoadCancelled();
+  for (let i = 0; sources.length < totalSources; i += 1) {
+    if (i >= MAX_GAP_SOURCE_CONTINUATIONS) return null;
+    const offset = sources.length;
+    let page: EventLogAnalysisGapSourcePage | null;
+    try {
+      page = await withRetry(
+        () => deps.queryGapSources(status.sessionId, status.revision, offset).catch((error: unknown) => {
+          if (error instanceof InvalidCommandResponseError) return null;
+          throw error;
+        }),
+        isCancelled,
+        deps.sleep,
+      );
+    } catch (error) {
+      if (error instanceof CorrelationLoadCancelled) throw error;
+      return "failed";
+    }
+    if (!page || replyProblem(page, status, offset) || page.totalSources !== totalSources ||
+        !Array.isArray(page.sources) || page.sources.length === 0 ||
+        page.sources.length > totalSources - offset) return "rejected";
+    bytes += encoder.encode(JSON.stringify(page.sources)).length;
+    if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+    if (!appendSources(page.sources)) return "rejected";
+  }
+  return { sources, totalSources };
 }
 
 export interface LoadEdgesInput {
