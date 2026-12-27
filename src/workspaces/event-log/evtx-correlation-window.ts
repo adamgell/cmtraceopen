@@ -271,7 +271,7 @@ async function readCorrelationWindow(
       return dropped("The event-log analysis session changed while paging.", calls);
     }
   }
-  const prior = probes?.complete;
+  let prior = probes?.complete;
   if (prior && (
     startMs > prior.startMs || endMs < prior.endMs ||
     first.offset > prior.offset ||
@@ -292,11 +292,16 @@ async function readCorrelationWindow(
   const observed: ProbeState = probes ?? { seenEvents: 0, seenLogs: 0 };
   const items: TimelineItem[] = [];
   let retainedBytes = 0;
+  // A speculative last reply can leave enough bytes to fill the gap before it.
+  let pending: { offset: number; items: TimelineItem[] } | undefined;
+  let centerComplete = false;
   // Items must lie in the window and never go back in time. Returns why not, or null.
   const itemProblem = (read: readonly TimelineItem[], at = first.offset): string | null => {
     let previous = items.length > 0 ? (items[items.length - 1] as TimelineItem).timestampMs : startMs;
+    const next = pending?.items[0];
     for (const [index, item] of read.entries()) {
-      if (item.timestampMs < startMs || item.timestampMs > endMs || item.timestampMs < previous) {
+      if (item.timestampMs < startMs || item.timestampMs > endMs || item.timestampMs < previous ||
+        (next && item.timestampMs > next.timestampMs)) {
         return "The event-log analysis returned an entry outside the window or out of order.";
       }
       if ((item.timestampMs < centerMs) !== (at + index < centerOffset)) {
@@ -342,7 +347,9 @@ async function readCorrelationWindow(
     stoppedBy: WindowStopReason | null,
     error: string | null,
   ): LoadedCorrelationWindow => {
-    if (prior && error === null && (stoppedBy === "callLimit" || stoppedBy === "budget")) {
+    if (pending) {
+      items.push(...pending.items);
+    } else if (prior && error === null && (stoppedBy === "callLimit" || stoppedBy === "budget")) {
       // The prefix and prior probe share absolute offsets. Append only the contiguous unread suffix.
       const overlap = first.offset + items.length - prior.offset;
       if (overlap >= 0 && overlap < prior.items.length) {
@@ -357,6 +364,8 @@ async function readCorrelationWindow(
       items,
       windowItems,
       omittedItems: windowItems - items.length,
+      ...(pending?.items.length ? { hasUnreadGap: true as const } : {}),
+      ...(!complete && centerComplete ? { centerComplete: true as const } : {}),
       complete,
       stoppedBy,
       error,
@@ -369,6 +378,14 @@ async function readCorrelationWindow(
     if (offset === null) {
       return result("error", "The event-log analysis lost track of where the window continues.");
     }
+    if (pending && offset === pending.offset) {
+      // These rows were already validated and charged when the reply arrived.
+      items.push(...pending.items);
+      offset += pending.items.length;
+      remaining -= pending.items.length;
+      pending = undefined;
+      if (remaining === 0) break;
+    }
     if (byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
       return result("budget", null);
     }
@@ -378,7 +395,7 @@ async function readCorrelationWindow(
     const slotsFromCenter = items.length + limit - first.windowItemsBeforeCenter;
     const last = items[items.length - 1];
     const lastReply = calls + 1 === maxCalls || byteBudget - retainedBytes < 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
-    const narrowest = input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0]
+    const narrowest = !pending && !prior && input.widening && halfWidthMs === input.widening.narrowHalfWidthsMs[0]
       ? input.widening : undefined;
     if (
       narrowest && lastReply && last && last.timestampMs < centerMs &&
@@ -404,21 +421,20 @@ async function readCorrelationWindow(
       if (narrower.windowItems === null || narrowest.hasEnough(narrower)) {
         return { ...narrower, calls, retainedBytes };
       }
-      // The probe starts strictly after the prefix. Keep both sets of rows and
-      // the original total when the probe alone cannot fill the context list.
+      if (narrower.complete && probes?.complete) {
+        prior = probes.complete;
+        pending = prior;
+        continue;
+      }
       items.push(...narrower.items);
-      if (items.length === windowItems) return result(null, null);
-      const stop = narrower.stoppedBy ?? (
-        byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT ? "budget" : "callLimit"
-      );
-      return { ...result(stop, narrower.error), hasUnreadGap: true };
+      return { ...result(narrower.stoppedBy, narrower.error), hasUnreadGap: true };
     }
     // One slot can reach the selected entry but cannot establish the end of its tie.
     // Keep preceding neighbors in the same page when the prefix has too few at its last timestamp.
-    const at = narrowest && !prior && lastReply && remaining > limit && slotsFromCenter === 1
+    const at: number = narrowest && lastReply && remaining > limit && slotsFromCenter === 1
       ? Math.max(offset, centerOffset - DETAIL_CONTEXT_ROW_CAP)
       : offset;
-    const clip = Math.min(limit, first.offset + windowItems - at);
+    const clip = Math.min(limit, (pending?.offset ?? first.offset + windowItems) - at);
     let page: EventLogAnalysisTimelinePage;
     try {
       page = await request(() => deps.queryTimelinePage(status.sessionId, at, clip));
@@ -444,30 +460,31 @@ async function readCorrelationWindow(
     }
     const outside = itemProblem(page.items, at);
     if (outside !== null) return dropped(outside, calls);
-    items.push(...page.items);
+    if (at === offset) items.push(...page.items);
     retainedBytes += page.serializedBytes;
-    remaining = first.offset + windowItems - at - page.items.length;
-    if (remaining > 0 && page.nextOffset !== at + page.items.length) {
+    const after = first.offset + windowItems - at - page.items.length;
+    if (after > 0 && page.nextOffset !== at + page.items.length) {
       const error = "The event-log analysis returned a page that makes no progress.";
       return at === offset ? result("error", error) : dropped(error, calls);
     }
     if (at !== offset) {
-      const stop = byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT ? "budget" : "callLimit";
-      const partial = result(stop, null);
       // The page started before the center. Only passing it or reaching the window end closes the tie.
-      if (remaining === 0 || page.items.some((item) => item.timestampMs > centerMs)) {
-        partial.centerComplete = true;
+      centerComplete = after === 0 || page.items.some((item) => item.timestampMs > centerMs);
+      if (centerComplete) {
         const centered = page.items.filter((item) => item.timestampMs === centerMs);
         if (centered.length >= DETAIL_CONTEXT_ROW_CAP) {
-          const point = {
-            ...partial, halfWidthMs: 0, startMs: centerMs, endMs: centerMs,
+          const point: LoadedCorrelationWindow = {
+            ...base, halfWidthMs: 0, startMs: centerMs, endMs: centerMs,
             items: centered, windowItems: centered.length, omittedItems: 0, complete: true, stoppedBy: null,
+            centerComplete: true, error: null, calls, retainedBytes,
           };
           if (narrowest?.hasEnough(point)) return point;
         }
       }
-      return { ...partial, hasUnreadGap: true };
+      pending = { offset: at, items: page.items };
+      continue;
     }
+    remaining = after;
     offset = page.nextOffset;
   }
   return result(null, null);

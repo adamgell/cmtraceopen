@@ -2435,14 +2435,21 @@ function decodeEventLogAnalysisTimelinePage(
     !Array.isArray(page.edgesPreview) ||
     !Array.isArray(page.coverageGapsPreview)
   ) {
-    throw new Error("Invalid event-log analysis response: page.previews");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: page.previews");
   }
-  const timeline = assertUnifiedTimelineShape({
-    items: page.items,
-    unplaced: page.unplacedPreview,
-    edges: page.edgesPreview,
-    coverageGaps: page.coverageGapsPreview,
-  });
+  let timeline: ReturnType<typeof assertUnifiedTimelineShape>;
+  try {
+    timeline = assertUnifiedTimelineShape({
+      items: page.items,
+      unplaced: page.unplacedPreview,
+      edges: page.edgesPreview,
+      coverageGaps: page.coverageGapsPreview,
+    });
+  } catch (error) {
+    throw new InvalidCommandResponseError(
+      error instanceof Error ? error.message : "Invalid event-log analysis response: page.timeline",
+    );
+  }
   const offset = analysisCount(page.offset, "page.offset");
   const totalItems = analysisCount(page.totalItems, "page.totalItems");
   const nextOffset =
@@ -2457,7 +2464,7 @@ function decodeEventLogAnalysisTimelinePage(
     (consumedOffset < totalItems && nextOffset !== consumedOffset) ||
     (consumedOffset >= totalItems && nextOffset !== null)
   ) {
-    throw new Error("Invalid event-log analysis response: page.nextOffset");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: page.nextOffset");
   }
   return {
     sessionId,

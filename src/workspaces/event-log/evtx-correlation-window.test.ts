@@ -231,6 +231,44 @@ describe("what it asks for", () => {
     }
   });
 
+  it.each(["nextOffset", "previews", "item"] as const)("drops the prefix without retrying a malformed Tauri continuation (%s)", async (field) => {
+    const startMs = CENTER - 5_000;
+    const endMs = CENTER + 5_000;
+    const engine = new FakeEngine({
+      timestamps: [startMs - 1, startMs, CENTER, endMs, endMs + 1],
+      replyCap: 1,
+    });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const page = engine.page(3, 1);
+    const invalid = {
+      nextOffset: { nextOffset: null },
+      previews: { edgesPreview: null },
+      item: { items: page.items.map((item) => ({ ...item, origin: null })) },
+    }[field];
+    const ipc = vi.mocked(invoke).mockReset()
+      .mockResolvedValueOnce(engine.window(startMs, endMs, 1_000))
+      .mockResolvedValueOnce(engine.page(2, 2))
+      .mockResolvedValueOnce({ ...page, ...invalid })
+      .mockResolvedValueOnce(page);
+    try {
+      const loaded = await loadCorrelationWindow({
+        status: STATUS, centerMs: CENTER, halfWidthMs: 5_000, isCancelled: () => false,
+      });
+      expect(ipc.mock.calls).toEqual([
+        ["evtx_query_analysis_timeline_window", { sessionId: SESSION, startMs, endMs, limit: 1_000 }],
+        ["evtx_query_analysis_timeline", { sessionId: SESSION, offset: 2, limit: 2 }],
+        ["evtx_query_analysis_timeline", { sessionId: SESSION, offset: 3, limit: 1 }],
+      ]);
+      expect(loaded).toMatchObject({
+        items: [], windowItems: null, omittedItems: null, complete: false,
+        calls: 3, retainedBytes: 0, stoppedBy: "error",
+      });
+      expect(loaded.error).toMatch(/invalid/i);
+    } finally {
+      ipc.mockReset();
+    }
+  });
+
   it("charges early retries to the six widening attempts across windows and pages", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(5, -6), replyCap: 1 });
     engine.tamperWindow.set(0, new Error("transient window"));
@@ -491,6 +529,32 @@ describe("what it asks for", () => {
     expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000, 120_000, 300_000]);
     expect(engine.pageCalls).toEqual([{ offset: 100, limit: 400 }]);
     expect(window).toMatchObject({ halfWidthMs: 300_000, complete: false, stoppedBy: "budget", omittedItems: 300 });
+  });
+
+  it.each([
+    { read: "center probe", limit: 1, timestamps: [CENTER - 1, CENTER - 1, CENTER] },
+    {
+      read: "skip-ahead page", limit: 14,
+      // One slot reaches the center at offset 27. Starting at 15 skips offset 14.
+      timestamps: [...Array.from({ length: 27 }, (_, i) => CENTER - 27 + i), CENTER, CENTER],
+    },
+  ])("finishes widening when a small $read leaves room for more pages", async ({ limit, timestamps }) => {
+    const engine = new FakeEngine({ timestamps });
+    const byteBudget = 12 * 1024 * 1024;
+    const loaded = await engine.load({
+      limit, byteBudget, maxCalls: 6,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    const calls = engine.windowCalls.length + engine.pageCalls.length;
+    expect(calls).toBeLessThanOrEqual(6);
+    expect(loaded.retainedBytes).toBeLessThanOrEqual(byteBudget);
+    expect(loaded).toMatchObject({
+      halfWidthMs: 75_000, windowItems: timestamps.length, omittedItems: 0,
+      complete: true, stoppedBy: null, error: null, calls, retainedBytes: calls * engine.bytesPerReply,
+    });
+    expect(loaded.hasUnreadGap).toBeUndefined();
+    expect(loaded.items).toEqual(engine.items);
+    expect(new Set(loaded.items.map(idOf)).size).toBe(timestamps.length);
   });
 
   it("reaches all 12 center rows on the last affordable page while attempts remain", async () => {
