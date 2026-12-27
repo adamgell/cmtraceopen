@@ -369,8 +369,6 @@ function projectFallbackFields(record: EvtxRecord, projected: EvtxRecord): boole
   };
   let rest = record.message;
   let clipped: string | undefined;
-  let omitted = false;
-  const parts: string[] = [];
   const fields: EvtxRecord["eventData"] = [];
   for (const field of record.eventData.slice(0, 5)) {
     const { name, value } = field;
@@ -396,25 +394,19 @@ function projectFallbackFields(record: EvtxRecord, projected: EvtxRecord): boole
       return false;
     }
     rest = rest.slice(preview.length);
-    if (value.length <= EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT &&
-        utf8Encoder.encode(value).byteLength <= EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT) {
-      fields.push(field);
-      parts.push(`${name}: ${preview}`);
-    } else {
-      // An omitted structured result could contradict a retained status.
-      if (name !== "Message" || omitted) return omitFallback(value);
-      omitted = true;
+    // Any omitted field, including Message, could contradict a retained status.
+    if (value.length > EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT ||
+        utf8Encoder.encode(value).byteLength > EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT) {
+      return omitFallback(value);
     }
+    fields.push(field);
     if (!rest) break;
     if (!rest.startsWith("; ")) return false;
     rest = rest.slice(2);
   }
   if (!clipped || rest) return false;
-  if (fields.length + Number(omitted) !== record.eventData.length || fields.length === 0) {
-    return omitFallback(clipped);
-  }
+  if (fields.length !== record.eventData.length) return omitFallback(clipped);
   projected.eventData = fields;
-  if (omitted) projected.message = [...parts, "[redacted]"].join("; ");
   return false;
 }
 

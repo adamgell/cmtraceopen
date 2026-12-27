@@ -294,17 +294,36 @@ describe("buildEventLogAnalysisSession", () => {
     expect(sent.record).toMatchObject({
       eventRecordId: 1234, eventRecordIdText: "1234", timestampEpoch: null, rawXml: "",
     });
-    expect(sent.record.message).toContain("ErrorCode: 0x80070005");
-    const retained = sent.record.eventData.find(field => field.name === "Message");
-    if (retained?.value !== value) {
-      expect(sent.record.message).not.toContain("jane.doe");
-    }
+    expect(sent).toMatchObject({
+      messageOmitted: true,
+      record: { eventData: [], rawXml: "" },
+    });
+    expect(sent.record.message).toMatch(/^Message omitted by the analysis transport limit …\[truncated:[0-9a-f]{16}\]$/);
+    expect(JSON.stringify(sent)).not.toContain("jane.doe");
+    expect(record.message).toContain("ErrorCode: 0x80070005");
     expect(record.message).toBe(message);
     expect(record.eventData[1].value).toBe(value);
   });
 
-  async function projectOversizedFallback(prefix: EvtxRecord["eventData"], summary: string) {
-    const value = `${"x".repeat(68)} jane.doe@example.invalid ${"x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT / 2)}`;
+  it("preserves contradictory completion evidence in an oversized fallback or withholds diagnosis", async () => {
+    const signal = "Enrollment completed.";
+    const sent = await projectOversizedFallback(
+      [{ name: "Status", value: "Failure" }], "Status: Failure", `${signal} `,
+    );
+    const retained = sent.record.eventData.find(field => field.name === "Message");
+    if (!sent.record.message.includes(signal) && !retained?.value.includes(signal)) {
+      expect(sent.messageOmitted).toBe(true);
+      expect(sent.record.eventData).toEqual([]);
+      expect(sent.record.message).toMatch(/^Message omitted by the analysis transport limit …\[truncated:[0-9a-f]{16}\]$/);
+    }
+  });
+
+  async function projectOversizedFallback(
+    prefix: EvtxRecord["eventData"],
+    summary: string,
+    lead = `${"x".repeat(68)} jane.doe@example.invalid `,
+  ) {
+    const value = `${lead}${"x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT / 2)}`;
     const eventData = [...prefix.map(field => ({ ...field })), { name: "Message", value }];
     const message = `${summary}; Message: ${value.slice(0, 77)}...`;
     const fields = eventData.map(field => `<Data Name='${field.name}'>${field.value}</Data>`).join("");
