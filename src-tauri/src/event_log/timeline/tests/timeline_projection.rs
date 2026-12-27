@@ -47,6 +47,29 @@ fn provider_missing_survives_an_absent_event_id() {
 }
 
 #[test]
+fn event_origin_distinguishes_missing_provider_from_literal_unknown() {
+    use super::super::super::rendered::parse_xml_to_record;
+    use cmtraceopen_parser::eventmap::MapRegistry;
+
+    for (provider, missing) in [("<Provider Name='Unknown'/>", false), ("", true)] {
+        let xml = format!(
+            "<Event><System>{provider}<EventID>76</EventID><Channel>System</Channel></System></Event>"
+        );
+        let record = parse_xml_to_record(&xml, "System", &MapRegistry::new(), None).unwrap();
+        let wire = serde_json::to_value(origin_of(&record, 0)).unwrap();
+        assert_eq!(wire["provider"], "Unknown");
+        assert_eq!(wire["eventId"], 76);
+        assert_eq!(wire["recordId"], 0);
+        assert!(wire["machine"].is_null());
+        assert_eq!(
+            wire["providerMissing"].as_bool().unwrap_or(false),
+            missing,
+            "{xml}"
+        );
+    }
+}
+
+#[test]
 fn event_id_missing_survives_record_serialization() {
     use super::super::super::rendered::parse_xml_to_record;
     use cmtraceopen_parser::eventmap::MapRegistry;
@@ -97,6 +120,20 @@ fn tabular_exports_distinguish_missing_event_id_from_zero() {
             .collect::<Vec<_>>()
     });
     assert_eq!(ids, [["", "0", "326"]; 3]);
+}
+
+#[test]
+fn restored_copy_keys_distinguish_missing_provider() {
+    let restore = |row: &EvtxRecord| -> TimelineOrigin {
+        let wire = serde_json::to_value(origin_of(row, 0)).unwrap();
+        serde_json::from_value(wire).unwrap()
+    };
+    let mut row = record(1_000, "same", EvtxLevel::Information);
+    let known = restore(&row);
+    row.provider_missing = true;
+    let missing = restore(&row);
+    assert_eq!(origin_id(&known), origin_id(&missing));
+    assert!(event_copy_key(&known).unwrap() != event_copy_key(&missing).unwrap());
 }
 
 #[test]
@@ -359,4 +396,41 @@ fn missing_record_identity_distinguishes_unknown_time_from_epoch_zero() {
     assert_eq!(timeline.unplaced.len(), 1);
     assert_eq!(origin_id(&timeline.unplaced[0].origin), retained);
     assert_ne!(origin_id(&timeline.items[0].origin), retained);
+}
+
+#[test]
+fn restored_timeline_requires_input_record_count_before_append() {
+    let first = record(1_000, "same event", EvtxLevel::Information);
+    let next = record(2_000, "same event", EvtxLevel::Information);
+    for rows in [&[][..], std::slice::from_ref(&first)] {
+        let mut wire = serde_json::to_value(build(&[], rows)).unwrap();
+        assert_eq!(wire["inputRecordCount"], rows.len());
+        let mut restored: UnifiedTimeline = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(restored.input_record_count, rows.len());
+        append(&mut restored, &[], std::slice::from_ref(&next));
+        let TimelineOrigin::Event { input_ordinal, .. } = &restored.items.last().unwrap().origin
+        else {
+            panic!("expected appended event");
+        };
+        assert_eq!(*input_ordinal, Some(rows.len()));
+        if !rows.is_empty() {
+            wire.as_object_mut().unwrap().remove("inputRecordCount");
+            assert!(serde_json::from_value::<UnifiedTimeline>(wire).is_err());
+        }
+    }
+}
+
+#[test]
+fn restored_builder_returns_the_same_index_as_the_event_origin() {
+    let mut builder = super::TimelineBuilder {
+        input_record_count: 2,
+        ..Default::default()
+    };
+    let event = super::record(1_000, "same event", super::EvtxLevel::Information);
+    let index = builder.push_analysis_record(&event, false);
+    let super::TimelineOrigin::Event { input_ordinal, .. } = builder.events[0].origin() else {
+        panic!("expected an event origin");
+    };
+    assert_eq!(*input_ordinal, Some(2));
+    assert_eq!(Some(index), *input_ordinal);
 }
