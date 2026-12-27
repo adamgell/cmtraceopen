@@ -291,7 +291,10 @@ export function EvtxTimeline({
   const lastScrolledRowKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (selectedRowIndex === undefined || selectedRowKey === undefined) {
-      lastScrolledRowKeyRef.current = null;
+      // Keep the focused header in view when the same selected child reappears.
+      if (lastScrolledRowKeyRef.current !== selectedRowKey) {
+        lastScrolledRowKeyRef.current = null;
+      }
       return;
     }
     // Table stays mounted in other views. Defer the scroll until its viewport is visible.
