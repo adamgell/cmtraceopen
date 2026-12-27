@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::RwLock;
 
 use app_lib::event_log::export::ExportFormat;
-use app_lib::event_log::models::{EvtxLevel, EvtxRecord};
+use app_lib::event_log::models::{canonical_event_record_id_text, EvtxLevel, EvtxRecord};
 use app_lib::event_log::parser::{
     build_source_manifest, parse_evtx_manifest_batches, EventLogSource, EventLogSourceManifest,
     SourceCoverage, MAX_SOURCE_MANIFEST_ENTRIES,
@@ -1070,10 +1070,7 @@ fn record_values(
         ("time", displayed_timestamp(record)),
         (
             "recordId",
-            record
-                .event_record_id_text
-                .clone()
-                .unwrap_or_else(|| record.event_record_id.to_string()),
+            canonical_event_record_id_text(record).unwrap_or_default(),
         ),
         ("eventId", record.event_id.to_string()),
         ("level", format!("{:?}", record.level)),
@@ -1647,6 +1644,7 @@ mod tests {
             id: 1,
             event_record_id: 1,
             event_record_id_text: Some("1".into()),
+            file_header_record_id_text: None,
             timestamp: String::new(),
             timestamp_epoch: None,
             provider: "Provider".into(),
@@ -1784,6 +1782,7 @@ mod tests {
             id: id as u64,
             event_record_id: id as u64,
             event_record_id_text: Some(id.to_string()),
+            file_header_record_id_text: None,
             timestamp: String::new(),
             timestamp_epoch: Some(id as i64),
             provider: "Provider".into(),
@@ -2258,6 +2257,34 @@ mod tests {
         assert!(!String::from_utf8(stdout)
             .expect("UTF-8")
             .contains("insertion-only-secret"));
+    }
+
+    #[test]
+    fn visible_record_id_matches_log_zero_and_explicit_event_zero_only() {
+        use app_lib::event_log::models::EvtxOriginKind::{Event, Log};
+
+        for (origin, text, expected) in [(Event, None, 0), (Event, Some("0"), 1), (Log, None, 1)] {
+            let mut record = make_record();
+            record.origin_kind = origin;
+            record.event_record_id = 0;
+            record.event_record_id_text = text.map(str::to_owned);
+            let cli = Cli::from_manifest_json(
+                &serde_json::json!({
+                    "records": [record],
+                    "filter": {
+                        "visibleColumns": ["recordId"],
+                        "quickFilter": {
+                            "mode": "oneString", "query": "0",
+                            "scope": "visibleColumns", "action": "show"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("record ID manifest");
+            let selected = filtered_records(cli.records, &cli.filter).expect("filter");
+            assert_eq!(selected.len(), expected, "{origin:?} {text:?}");
+        }
     }
 
     #[test]
