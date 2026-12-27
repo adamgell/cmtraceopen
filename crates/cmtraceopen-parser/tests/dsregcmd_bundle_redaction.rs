@@ -712,6 +712,56 @@ fn typed_event_and_scp_members_keep_their_formats() {
 }
 
 #[test]
+fn quoted_ids_round_trip_wrapped_and_inline() {
+    use cmtraceopen_parser::dsregcmd::analyze_text;
+
+    let at = "2026-03-10T10:30:00Z".parse().unwrap();
+    let ids = |text: &str| {
+        let facts = analyze_text(text, at).unwrap().facts;
+        (
+            facts.tenant_details.tenant_id,
+            facts.device_details.device_id,
+        )
+    };
+    let tenant = "8f9b2b41-1c0d-4f3a-9a1b-7d2e5c6f8a90";
+    let device = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
+    for q in ['\'', '"'] {
+        let status = format!(
+            "AzureAdJoined : YES\r\nTenantId : {q}{tenant}{q}\r\nDeviceId : {q}{device}{q}\r\n"
+        );
+        let wrap = |s: &str| s.replace("Id : ", "Id :\r\n  ");
+        let inline = project_one_artifact(STATUS, &status);
+        assert!(inline.contains(&format!("TenantId : {q}[tenant:")));
+        assert!(inline.contains(&format!("DeviceId : {q}[device:")));
+        assert_eq!(inline.matches(&format!("]{q}\r\n")).count(), 2);
+        let expected = ids(&inline);
+        assert!(expected.0.is_some() && expected.1.is_some());
+        let wrapped = project_one_artifact(STATUS, &wrap(&status));
+        let lower = wrapped.to_ascii_lowercase();
+        assert!(!lower.contains(tenant) && !lower.contains(device));
+        assert_eq!(wrapped, wrap(&inline));
+        assert_eq!(ids(&wrapped), expected);
+    }
+}
+
+#[test]
+fn incomplete_or_mismatched_quoted_masks_are_not_wrapped_ids() {
+    use cmtraceopen_parser::dsregcmd::analyze_text;
+
+    let at = "2026-03-10T10:30:00Z".parse().unwrap();
+    for row in [
+        "'[tenant:0123456789abcdef]\"",
+        "\"[tenant:0123456789abcdef]",
+        "'[tenant:0123456789abcdef]tail'",
+        "'[tenant:01234567]'",
+    ] {
+        let status = format!("AzureAdJoined : YES\nTenantId :\n  {row}\n");
+        let facts = analyze_text(&status, at).unwrap().facts;
+        assert!(facts.tenant_details.tenant_id.is_none());
+    }
+}
+
+#[test]
 fn status_keeps_wrapped_messages_together_for_redaction() {
     let status = concat!(
         "AzureAdJoined : YES\r\n",

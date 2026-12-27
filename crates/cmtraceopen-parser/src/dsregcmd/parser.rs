@@ -151,8 +151,14 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
     if id && !single_id_token(row) {
         return None;
     }
-    // The colon in a complete mask belongs to the wrapped identity.
-    if row.starts_with('[') && row.ends_with(']') && is_redaction_token(row) {
+    // Only GUID masks retain quotes. Exclude padding before id_token trims it.
+    let mask = if id && row.starts_with(['\'', '"']) && !row.contains(char::is_whitespace) {
+        id_token(row)
+    } else {
+        row
+    };
+    // Check both brackets because is_redaction_token trims arbitrary quotes.
+    if mask.starts_with('[') && mask.ends_with(']') && is_redaction_token(mask) {
         return Some(start..start + line.len());
     }
     let braced_id = id && row.ends_with('}');
