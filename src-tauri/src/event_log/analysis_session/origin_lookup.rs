@@ -5,10 +5,10 @@ use serde::Serialize;
 
 use super::{
     converge_serialized_bytes, serialized_array_bytes, serialized_len,
-    MAX_ANALYSIS_TIMELINE_PAGE_BYTES, MAX_ANALYSIS_TIMELINE_PAGE_ITEMS,
-    MAX_SERIALIZED_TIMELINE_ITEM_BYTES,
+    MAX_ANALYSIS_TIMELINE_PAGE_BYTES, MAX_SERIALIZED_TIMELINE_ITEM_BYTES,
 };
 
+const MAX_ANALYSIS_ORIGIN_LOOKUP_ITEMS: usize = 10_000;
 const MAX_ORIGIN_ID_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -70,9 +70,9 @@ impl OriginIndex {
         offset: u32,
         occurrence_offset: u32,
     ) -> Result<EventLogAnalysisTimelineOriginPage, String> {
-        if origin_ids.len() > MAX_ANALYSIS_TIMELINE_PAGE_ITEMS {
+        if origin_ids.len() > MAX_ANALYSIS_ORIGIN_LOOKUP_ITEMS {
             return Err(format!(
-                "timeline origin lookup accepts at most {MAX_ANALYSIS_TIMELINE_PAGE_ITEMS} IDs"
+                "timeline origin lookup accepts at most {MAX_ANALYSIS_ORIGIN_LOOKUP_ITEMS} IDs"
             ));
         }
         if origin_ids
@@ -149,7 +149,7 @@ impl OriginIndex {
                 .chain(rows.is_empty().then_some(None));
             for (position, item) in candidates.enumerate() {
                 let omitted_by = if page.items.len() + page.not_found_ids.len()
-                    == MAX_ANALYSIS_TIMELINE_PAGE_ITEMS
+                    == MAX_ANALYSIS_ORIGIN_LOOKUP_ITEMS
                 {
                     OriginLookupOmission::Rows
                 } else {
@@ -216,7 +216,7 @@ mod tests {
     }
 
     fn assert_bounded(page: &EventLogAnalysisTimelineOriginPage) {
-        assert!(page.items.len() + page.not_found_ids.len() <= MAX_ANALYSIS_TIMELINE_PAGE_ITEMS);
+        assert!(page.items.len() + page.not_found_ids.len() <= MAX_ANALYSIS_ORIGIN_LOOKUP_ITEMS);
         let wire_bytes = serialized_len(page).unwrap();
         assert_eq!(page.serialized_bytes, wire_bytes as u64);
         assert!(wire_bytes <= MAX_ANALYSIS_TIMELINE_PAGE_BYTES);
@@ -248,8 +248,11 @@ mod tests {
 
     #[test]
     fn origin_lookup_row_cap_resumes_duplicate_groups_before_reporting_misses() {
-        let template = engine_items().swap_remove(0);
-        let timeline = (0..1_002)
+        let template = engine_items()
+            .into_iter()
+            .min_by_key(|item| serialized_len(item).unwrap())
+            .unwrap();
+        let timeline = (0..10_002)
             .map(|offset| {
                 let mut item = template.clone();
                 item.timestamp_ms += offset;
@@ -261,19 +264,24 @@ mod tests {
         let index = OriginIndex::new(&timeline);
         let first = index.page(&timeline, "session", 7, &ids, 0, 0).unwrap();
         assert_bounded(&first);
-        assert_eq!(first.items, timeline[..1_000]);
+        assert_eq!(first.items.len(), 10_000);
+        assert!(first.items == timeline[..10_000]);
         assert!(first.not_found_ids.is_empty());
         assert_eq!(
             (first.next_offset, first.next_occurrence_offset),
-            (Some(0), 1_000)
+            (Some(0), 10_000)
         );
         assert_eq!(first.omitted_by, Some(OriginLookupOmission::Rows));
-        let next = index.page(&timeline, "session", 7, &ids, 0, 1_000).unwrap();
+        let next = index
+            .page(&timeline, "session", 7, &ids, 0, 10_000)
+            .unwrap();
         assert_bounded(&next);
-        assert_eq!(next.items, timeline[1_000..]);
+        assert_eq!(next.items, timeline[10_000..]);
         assert_eq!(next.not_found_ids, ["absent"]);
         assert_eq!(next.next_offset, None);
-        assert!(index.page(&timeline, "session", 7, &ids, 0, 1_002).is_err());
+        assert!(index
+            .page(&timeline, "session", 7, &ids, 0, 10_002)
+            .is_err());
     }
 
     #[test]
@@ -326,12 +334,14 @@ mod tests {
     #[test]
     fn origin_lookup_rejects_oversized_requests() {
         let index = OriginIndex::default();
-        let too_many = vec!["absent".to_owned(); MAX_ANALYSIS_TIMELINE_PAGE_ITEMS + 1];
+        let too_many = vec!["absent".to_owned(); MAX_ANALYSIS_ORIGIN_LOOKUP_ITEMS + 1];
         assert!(index
             .page(&[], "session", 7, &too_many, 0, 0)
             .unwrap_err()
             .contains("at most"));
-        let escaped = vec!["\u{1}".repeat(MAX_ORIGIN_ID_BYTES); MAX_ANALYSIS_TIMELINE_PAGE_ITEMS];
+        // Each control character occupies six bytes in JSON.
+        let count = MAX_ANALYSIS_TIMELINE_PAGE_BYTES / (6 * MAX_ORIGIN_ID_BYTES) + 1;
+        let escaped = vec!["\u{1}".repeat(MAX_ORIGIN_ID_BYTES); count];
         assert!(index
             .page(&[], "session", 7, &escaped, 0, 0)
             .unwrap_err()
@@ -363,7 +373,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut replies = 0;
         let mut reply_sizes = Vec::new();
-        for (batch, origins) in ids.chunks(MAX_ANALYSIS_TIMELINE_PAGE_ITEMS).enumerate() {
+        for (batch, origins) in ids.chunks(MAX_ANALYSIS_ORIGIN_LOOKUP_ITEMS).enumerate() {
             let page = index
                 .page(
                     &timeline,
@@ -381,14 +391,14 @@ mod tests {
             for (row, item) in page.items.iter().enumerate() {
                 assert_eq!(
                     item,
-                    &timeline[(batch * MAX_ANALYSIS_TIMELINE_PAGE_ITEMS + row) * 4]
+                    &timeline[(batch * MAX_ANALYSIS_ORIGIN_LOOKUP_ITEMS + row) * 4]
                 );
             }
             replies += 1;
             reply_sizes.push(page.serialized_bytes);
         }
         assert_eq!(ids.len(), 25_000);
-        assert_eq!(replies, 25);
+        assert_eq!(replies, 3);
         let total = reply_sizes.iter().sum::<u64>();
         assert!(total < 24 * 1024 * 1024);
         println!(
