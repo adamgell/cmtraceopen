@@ -2991,6 +2991,46 @@ describe("event-log analysis window and edge IPC boundary", () => {
       items: [item], notFoundIds: [], serializedBytes: 2_048,
     };
 
+    it("decodes 10,000 mixed origin results and resumes the final duplicate group", async () => {
+      const misses = Array.from({ length: 9_999 }, (_, i) => `absent-${i}`);
+      const ids = [...misses, id];
+      const first = {
+        ...reply, notFoundIds: misses, nextOffset: 9_999, nextOccurrenceOffset: 1,
+        omittedBy: "rows", serializedBytes: 8 * 1024 * 1024,
+      };
+      const last = { ...reply, offset: 9_999, occurrenceOffset: 1, items: [eventItem(101, 11)] };
+      vi.mocked(invoke).mockResolvedValueOnce(first).mockResolvedValueOnce(last);
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, ids, 0, 0,
+      )).resolves.toMatchObject(first);
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, ids, first.nextOffset, first.nextOccurrenceOffset,
+      )).resolves.toMatchObject(last);
+    });
+
+    it("rejects 10,001 combined origin results even for two requested IDs", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce({
+        ...reply, items: Array(10_000).fill(item), notFoundIds: ["absent"],
+      });
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [id, "absent"], 0, 0,
+      )).rejects.toThrow("originPage results");
+    });
+
+    it("rejects an origin request over 10,000 IDs even when all IDs repeat", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(reply);
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, Array(10_001).fill(id), 0, 0,
+      )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects an origin reply over 8 MiB", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, serializedBytes: 8 * 1024 * 1024 + 1 });
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [id], 0, 0,
+      )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
     it("rejects a one-hit continuation beyond the native u32 occurrence range", async () => {
       vi.mocked(invoke).mockResolvedValueOnce({
         ...reply, occurrenceOffset: 0xffff_ffff, nextOffset: 0,
