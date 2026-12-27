@@ -358,6 +358,23 @@ describe("what it asks for", () => {
     });
   });
 
+  it.each([
+    { boundary: "adjacent", timestamps: [CENTER - 2, CENTER - 1, CENTER, CENTER + 1], next: 1, gap: undefined },
+    { boundary: "skipped tie", timestamps: [CENTER - 2, CENTER - 2, CENTER - 1, CENTER, CENTER + 1], next: 2, gap: true },
+  ])("reports a gap only when a partial centered probe skips a row ($boundary)", async ({ timestamps, next, gap }) => {
+    const engine = new FakeEngine({ timestamps });
+    const loaded = await engine.load({
+      limit: 1, maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(loaded.items).toEqual([engine.items[0], engine.items[next]]);
+    expect(loaded).toMatchObject({
+      halfWidthMs: 5_000, windowItems: timestamps.length, omittedItems: timestamps.length - 2, complete: false,
+      calls: 2, retainedBytes: 2_000, stoppedBy: "callLimit", error: null,
+    });
+    expect(loaded.hasUnreadGap).toBe(gap);
+  });
+
   it("retains the prefix and original counts when the final centered probe is empty", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 6_000, CENTER - 1, CENTER - 1, CENTER + 2] });
     const loaded = await engine.load({

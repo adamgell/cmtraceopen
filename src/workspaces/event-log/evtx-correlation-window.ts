@@ -195,11 +195,13 @@ interface ProbeState {
   complete?: { offset: number; startMs: number; endMs: number; items: TimelineItem[] };
 }
 
+type WindowRead = LoadedCorrelationWindow & { requestFailed?: true; gapBeforeProbe?: true };
+
 async function readCorrelationWindow(
   input: LoadCorrelationWindowInput,
   probes?: ProbeState,
   outer?: { nextOffset: number; endOffset: number },
-): Promise<LoadedCorrelationWindow & { requestFailed?: true }> {
+): Promise<WindowRead> {
   const { status, centerMs, halfWidthMs, isCancelled } = input;
   const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...input.deps };
   const limit = input.limit ?? CORRELATION_WINDOW_LIMIT;
@@ -346,7 +348,7 @@ async function readCorrelationWindow(
   const result = (
     stoppedBy: WindowStopReason | null,
     error: string | null,
-  ): LoadedCorrelationWindow => {
+  ): WindowRead => {
     if (pending) {
       items.push(...pending.items);
     } else if (prior && error === null && (stoppedBy === "callLimit" || stoppedBy === "budget")) {
@@ -364,6 +366,7 @@ async function readCorrelationWindow(
       items,
       windowItems,
       omittedItems: windowItems - items.length,
+      ...(outer && first.offset > outer.nextOffset && items.length > 0 ? { gapBeforeProbe: true as const } : {}),
       ...(pending?.items.length ? { hasUnreadGap: true as const } : {}),
       ...(!complete && centerComplete ? { centerComplete: true as const } : {}),
       complete,
@@ -406,7 +409,7 @@ async function readCorrelationWindow(
         items[items.length - DETAIL_CONTEXT_ROW_CAP]?.timestampMs === last.timestampMs
       ))
     ) {
-      const narrower = await readCorrelationWindow({
+      const { gapBeforeProbe, ...narrower } = await readCorrelationWindow({
         ...input,
         halfWidthMs: centerMs - last.timestampMs - 1,
         maxCalls: maxCalls - calls,
@@ -427,7 +430,8 @@ async function readCorrelationWindow(
         continue;
       }
       items.push(...narrower.items);
-      return { ...result(narrower.stoppedBy, narrower.error), hasUnreadGap: true };
+      const merged = result(narrower.stoppedBy, narrower.error);
+      return gapBeforeProbe || narrower.hasUnreadGap ? { ...merged, hasUnreadGap: true } : merged;
     }
     // One slot can reach the selected entry but cannot establish the end of its tie.
     // Keep preceding neighbors in the same page when the prefix has too few at its last timestamp.
