@@ -160,6 +160,7 @@ const useStyles = makeStyles({
 
 /** Why a click on a log entry's marker selected nothing (an archive text row is selected, so these are the rest). */
 const LOG_ENTRY_NO_SELECTION: Record<Extract<ReturnType<typeof resolveSessionMarkerClick>, { kind: "nothing" }>["selectability"], string> = {
+  unresolvedInput: "The original log record could not be verified, so no record is selected.",
   log: "This is a line of a log file with no record in the grid, so no record is selected.",
   notLoaded: "No loaded log record matches this entry, so no record is selected.",
   ambiguous: "More than one loaded log record matches this entry, so none is selected.",

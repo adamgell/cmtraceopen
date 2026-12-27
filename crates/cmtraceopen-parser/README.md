@@ -174,6 +174,8 @@ For ordinary `TimelineOrigin::Event` literals, set `compacted_identities: Defaul
 
 In `TimelineOrigin::Event` literals, set `input_ordinal` to `Some(index)` for the event’s zero-based position in the submitted records before sorting, or `None` when unknown. JSON omits `inputOrdinal` when unknown. This position is independent of `stable_id`. Set `UnifiedTimeline.input_record_count` to the total number of records submitted across all appends. Count archived text rows in the records and exclude separately supplied log entries. Timeline JSON requires `inputRecordCount` even when the count is zero so the next append starts at the correct position.
 
+Pass the original `input_record_count` as the third argument to `unified_timeline::merge(placed, unplaced, input_record_count)`. Use zero for standalone items. The merge clears event positions outside the submitted range.
+
 `EventEvidenceRef` struct literals must now set `input_record_index: Option<u32>`. Use `Some(index)` for the record’s zero-based position in the submitted records before sorting, or `None` when no unique position is known. For an `EventDiagnosisAccumulator`, replace `accumulator.push_with_record_id_text(entry, event_data, raw_xml, record_id_text)` with `accumulator.push_with_record_identity(entry, event_data, raw_xml, record_id_text, None)`. Pass `Some(index)` as the final argument when the position is known.
 
 These source API changes require the parser version to advance to `0.4.0`. Crate publication remains a separate step.

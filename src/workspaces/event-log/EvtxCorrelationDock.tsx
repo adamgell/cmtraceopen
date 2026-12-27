@@ -225,7 +225,7 @@ export default function EvtxCorrelationDock({
   const markerName = useCallback(
     (marker: PlotMarker) => {
       if (ready === null) return marker.entry;
-      const available = logInputs !== undefined && ready.facts.get(marker.id)?.selectability === "unresolvedInput";
+      const available = marker.kind === "log" && logInputs !== undefined && ready.facts.get(marker.id)?.selectability === "unresolvedInput";
       return dockMarkerName(ready, marker, timeZoneMode, clickResults.get(marker.id) ?? (available ? "logLine" : undefined));
     },
     [ready, timeZoneMode, clickResults, logInputs],

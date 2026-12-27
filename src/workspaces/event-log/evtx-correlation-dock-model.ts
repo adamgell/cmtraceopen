@@ -70,6 +70,7 @@ import {
 } from "./evtx-correlation-copy";
 import { UNKNOWN_CORRELATION_GAPS } from "./evtx-correlation-gaps";
 import {
+  eventOriginAgrees,
   eventWitnesses,
   isUnmatchableEvent,
   itemsByOriginId,
@@ -702,11 +703,15 @@ export function buildDockModel(input: DockModelInput): DockModel {
   const facts = new Map<string, MarkerFacts>();
   for (const marker of [...plot.members, ...plot.nearby]) {
     const isSelected = marker.id === originId;
-    const resolution: MarkerSelectability = isSelected
-      ? "selected"
-      : marker.kind === "log"
-        ? pairedCounts?.inputRecords === undefined ? "unresolvedInput" : "logLine"
-        : "event";
+    const origin = drawableById.get(marker.id)?.origin;
+    let resolution: MarkerSelectability = "event";
+    if (isSelected) resolution = "selected";
+    else if (marker.kind === "log") {
+      resolution = pairedCounts?.inputRecords === undefined ? "unresolvedInput" : "logLine";
+    } else if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
+      const submitted = pairedCounts?.inputRecords?.[origin.inputOrdinal];
+      if (submitted === undefined || !eventOriginAgrees(origin, submitted)) resolution = "unresolvedInput";
+    }
     facts.set(marker.id, {
       role: isSelected ? "selected" : marker.role === "member" ? "member" : "nearby",
       reason: marker.role === "nearby" ? reasonFor(marker) : null,
@@ -826,7 +831,7 @@ export function selectabilityPhrase(selectability: MarkerSelectability, kind: Pl
     case "event":
       return "activate to select this event";
     case "unresolvedInput":
-      return "the original log record cannot be verified, so activating it selects nothing";
+      return `the original ${kind} record cannot be verified, so activating it selects nothing`;
     case "logLine":
       return "activate to select this log line's record when exactly one is loaded";
     case "log":
@@ -845,7 +850,7 @@ export function selectabilityPhrase(selectability: MarkerSelectability, kind: Pl
 /** What activating a marker found: the one record to select, or why there is none. */
 type MarkerClick =
   | { kind: "select"; recordId: number }
-  | { kind: "nothing"; selectability: Exclude<MarkerSelectability, "event" | "logLine" | "selected" | "unresolvedInput"> };
+  | { kind: "nothing"; selectability: Exclude<MarkerSelectability, "event" | "logLine" | "selected"> };
 
 /** Keep the unique archive object so a later grid renumbering cannot change its identity. */
 function resolveLogMarkerRecord(
@@ -894,6 +899,9 @@ export function resolveMarkerClick(
     return { kind: "select", recordId: match.record.id };
   }
   const resolution = resolveOriginRecords(origin, buildOriginIndex(records, inputRecords));
+  if (origin.inputOrdinal !== undefined && resolution.kind === "unresolvedInput") {
+    return { kind: "nothing", selectability: "unresolvedInput" };
+  }
   if (resolution.kind === "noUsableIdentity") return { kind: "nothing", selectability: "noIdentity" };
   if (resolution.kind === "matches" && resolution.records.length === 1) {
     return { kind: "select", recordId: (resolution.records[0] as EvtxRecord).id };
@@ -910,7 +918,7 @@ export function resolveSessionMarkerClick(
   inputRecords: readonly EvtxRecord[] | undefined,
   records: readonly EvtxRecord[],
 ): MarkerClick {
-  if (origin.kind === "log" && inputRecords === undefined) return { kind: "nothing", selectability: "notLoaded" };
+  if (origin.kind === "log" && inputRecords === undefined) return { kind: "nothing", selectability: "unresolvedInput" };
   return resolveMarkerClick(origin, records, undefined, false, inputRecords);
 }
 

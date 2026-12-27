@@ -770,6 +770,7 @@ describe("a click on a marker (A1 ruling 6)", () => {
     fireEvent.click(markerFor(9));
     expect(useEvtxStore.getState().selectedRecordId).toBe(present ? target.id : center.id);
     if (present) await waitFor(() => expect(markerFor(9)).toHaveAccessibleName(/the selected event$/));
+    else expect(markerFor(9)).toHaveAccessibleName(/no loaded record matches, so activating it selects nothing$/);
   });
 
   it("selects the record when exactly one loaded record matches, and the dock recenters on it", async () => {
@@ -826,11 +827,17 @@ describe("a click on a marker (A1 ruling 6)", () => {
     seedRecords(inputRecords, center.id);
     const { data, rerender, queryWindow } = renderDock({ items, data: { edges: [], counts: null } });
     await ready();
-    fireEvent.click(markerFor(9));
-    expect(useEvtxStore.getState().selectedRecordId).toBe(center.id);
-    expect(markerFor(9)).toHaveAccessibleName(/no loaded record matches/);
-
     const counts = { ...makeData({ items, edges: [] }).counts!, inputRecords };
+    const unresolved = /the original event record cannot be verified, so activating it selects nothing$/;
+    for (const snapshot of [null, { ...counts, inputRecords: [target, center] }]) {
+      rerender({ data: { ...data, counts: snapshot } });
+      expect.soft(markerFor(9)).toHaveAccessibleName(unresolved);
+      fireEvent.click(markerFor(9));
+      expect.soft(markerFor(9)).toHaveAccessibleName(unresolved);
+      expect(useEvtxStore.getState().selectedRecordId).toBe(center.id);
+      expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    }
+
     rerender({ data: { ...data, counts } });
     expect(queryWindow).toHaveBeenCalledTimes(1);
     expect(useEvtxStore.getState().records).toBe(inputRecords);
