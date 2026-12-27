@@ -546,8 +546,34 @@ describe("lane geometry at a measured width", () => {
     };
   }
 
-  it.each([756, 70])("keeps the stroke outside the first caption on a %i px track", (width) => {
-    const plot = width === 756 ? devicePair(625) : exactPlot({ window: { startMs: T0 + 2_000, endMs: T0 + 3_000 } });
+  it("exposes the dashed branch between Application and System beside the longer exact route", () => {
+    const items = [eventItem(1, T0, "info", "Application"), eventItem(2, T0 + 3_000), eventItem(3, T0 + 6_000)];
+    const chain = chainOf([synthetic("e1", rid(1), rid(2), "candidate"), synthetic("e2", rid(1), rid(3))], items);
+    const plot = buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW });
+    drawAt(plot, 810);
+    const candidate = stroke(plot, "candidate", 810);
+    const exact = stroke(plot, "exact", 810);
+    const middle = (centre(rid(1), 810).x + centre(rid(2), 810).x) / 2;
+    // Sample a full 5 px dash and 4 px gap away from the endpoint glyphs.
+    for (let x = middle - 4; x <= middle + 5; x++) {
+      const i = candidate.findIndex((point) => point.x >= x);
+      const a = requireFixture(candidate[i - 1]);
+      const b = requireFixture(candidate[i]);
+      const y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+      expect(clearance(exact, { x, y })).toBeGreaterThan((CONNECTOR_STYLES.candidate.width + CONNECTOR_STYLES.exact.width) / 2);
+    }
+  });
+
+  it.each([
+    [756, () => devicePair(625)],
+    [70, () => exactPlot({ window: { startMs: T0 + 2_000, endMs: T0 + 3_000 } })],
+    [400, () => {
+      const items = [eventItem(1, T0, "info", "Application"), eventItem(2, T0 + 300)];
+      const chain = chainOf(fixtureEdges("exactPair"), items);
+      return buildChainPlot({ chain, itemsById: mapOf(items), ...VIEW });
+    }],
+  ] as const)("keeps the stroke outside the first caption on a %i px track", (width, makePlot) => {
+    const plot = makePlot();
     drawAt(plot, width);
     const path = stroke(plot, "exact", width);
     const first = requireFixture(plot.members[0]);

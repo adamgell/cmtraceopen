@@ -140,10 +140,12 @@ function MarkerGlyph({ marker, visuals }: { marker: PlotMarker; visuals: EvtxVis
   );
 }
 
+type CaptionBox = ReturnType<typeof labelBox> & { gutter: number };
+
 interface MarkerCentre {
   x: number;
   y: number;
-  box: ReturnType<typeof labelBox>;
+  box: CaptionBox;
   captionBottom: number;
 }
 
@@ -219,7 +221,9 @@ function layoutLanes(plot: ChainPlot, width: number, rowHeight: number, labelSiz
     }).map(({ marker, slot, index }) => {
       // The final row determines both the caption and the route around it.
       const { top, row, bottom } = slot;
-      const box = labelBox(marker, row, index, height > rowHeight ? width : 0, labelSize);
+      const stackedWidth = height > rowHeight || plot.lanes.length > 1 ? width : 0;
+      const bounds = labelBox(marker, row, index, stackedWidth, labelSize);
+      const box = { ...bounds, gutter: Math.min(CORRELATION_MARKER_HIT_PX / 2, stackedWidth * bounds.width / 2) };
       centres.set(marker.id, {
         x: marker.placement.x, y: trackHeight + top + CORRELATION_MARKER_HIT_PX / 2,
         box, captionBottom: trackHeight + bottom - 8,
@@ -262,18 +266,16 @@ function MarkerLabel({
   marker,
   top,
   box,
-  stackedWidth,
   sizes,
   color,
 }: {
   marker: PlotMarker;
   top: number;
-  box: ReturnType<typeof labelBox>;
-  stackedWidth: number;
+  box: CaptionBox;
   sizes: CorrelationSizes;
   color: string;
 }) {
-  const gutter = Math.min(12, stackedWidth * box.width / 2);
+  const { gutter } = box;
   const pinned = marker.placement.pinned;
   const text = pinned !== null ? (marker.pinLabel ?? marker.entry) : marker.entry;
   return (
@@ -331,8 +333,8 @@ function connectorDetour(
     if (t > 0 && t < 1 && Math.hypot(x - t * dx, y - t * dy) < pad) return true;
     if (p.y === lower.y) return false;
     const { box } = p;
-    const left = box.left * width + (box.rightAligned ? 0 : pad);
-    const right = (box.left + box.width) * width - (box.rightAligned ? pad : 0);
+    const left = box.left * width + (box.rightAligned ? 0 : box.gutter);
+    const right = (box.left + box.width) * width - (box.rightAligned ? box.gutter : 0);
     const from = at(p.y + pad);
     const to = at(p.captionBottom);
     return Math.max(from, to) > left - 2 && Math.min(from, to) < right + 2;
@@ -342,8 +344,8 @@ function connectorDetour(
   // Descend through the upper caption's gutter. Sweep outwards past intervening
   // rows, leaving a separate track for dashed links on the same side.
   const rightward = upper.box.rightAligned;
-  let via = (upper.box.left + (rightward ? upper.box.width : 0)) * width;
   const extra = strength === "candidate" ? 4 : 0;
+  let via = (upper.box.left + (rightward ? upper.box.width : 0)) * width + (rightward ? extra : -extra);
   const spans = obstacles.filter((p) => p.y > upper.y && p.y < lower.y).map(({ x, box }) => ({
     left: Math.min(x * width - pad, box.left * width - 2),
     right: Math.max(x * width + pad, (box.left + box.width) * width + 2),
@@ -351,8 +353,11 @@ function connectorDetour(
   for (const span of spans.sort((u, v) => rightward ? u.left - v.left : v.right - u.right)) {
     if (via >= span.left && via <= span.right) via = rightward ? span.right + extra : span.left - extra;
   }
-  const start = a.y + Math.sign(dy) * pad;
-  const end = b.y - Math.sign(dy) * pad;
+  // Split the horizontal runs within the 8 px gap above the lower row.
+  const upperTurn = upper.y + pad;
+  const lowerTurn = lower.y - pad - extra;
+  const start = dy > 0 ? upperTurn : lowerTurn;
+  const end = dy > 0 ? lowerTurn : upperTurn;
   return `${x1},${a.y} ${x1},${start} ${via},${start} ${via},${end} ${x2},${end} ${x2},${b.y}`;
 }
 
@@ -667,7 +672,6 @@ export function EvtxCorrelationLanes({
                           marker={marker}
                           top={top}
                           box={box}
-                          stackedWidth={height > rowHeight ? axisWidth : 0}
                           sizes={sizes}
                           color={cardSecondary}
                         />
