@@ -187,6 +187,24 @@ describe("when the section reads its window", () => {
     expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
   });
 
+  it("withholds selection when the final centered probe leaves a tied entry unread", async () => {
+    const earlier = Array.from({ length: 6_000 }, (_, i) => eventItem(15_999 - i, t - 1));
+    const selected = eventItem(20, t);
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, selected, eventItem(21, t)]);
+    const readWindow = queryWindow.getMockImplementation()!;
+    queryWindow.mockImplementation((sessionId, startMs, endMs, limit) =>
+      readWindow(sessionId, startMs, endMs, startMs === t ? 1 : limit),
+    );
+    render(tree({ deps }));
+
+    const context = within(section());
+    await waitFor(() => expect(context.getAllByRole("listitem")).toHaveLength(12));
+    expect(context.getAllByRole("listitem")[11]).toHaveTextContent(selected.message);
+    expect(section().querySelector('[aria-current="true"]')).toBeNull();
+    expect(queryWindow).toHaveBeenLastCalledWith(STATUS.sessionId, t, t, 1_000);
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
+  });
+
   it("discloses a failed wider first reply without overstating the retained interval", async () => {
     const items = Array.from({ length: 5 }, (_, i) => eventItem(20 + i, t + i * 1_000));
     const { deps, queryWindow, queryTimelinePage } = makeBurstDeps(items);

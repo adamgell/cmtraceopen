@@ -449,9 +449,9 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
   }
   let candidateId = candidates === 1 ? [...naming][0] : undefined;
   if (candidateId !== undefined && record.originKind !== "log") {
-    // The loader returns a time-ordered prefix. Ending at center can leave tied entries unread.
+    // Ending at center can leave tied entries unread unless a complete probe covered them.
     const last = window.items[window.items.length - 1];
-    const centerRead = window.complete || (last !== undefined && last.timestampMs > center);
+    const centerRead = window.complete || window.centerComplete || (last !== undefined && last.timestampMs > center);
     if (!centerRead) candidateId = undefined;
   }
   const items = [...byId.values()];

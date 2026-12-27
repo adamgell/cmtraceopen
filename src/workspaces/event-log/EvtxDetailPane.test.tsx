@@ -764,7 +764,7 @@ describe("EvtxDetailPane rail extras", () => {
     const wait = (ms: number) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
 
     it("is mounted lazily, between the Same ID card and the finding callout", async () => {
-      render(<EvtxDetailPane visibleRecords={records} findings={[finding]} />);
+      render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} findings={[finding]} />);
       const sameId = screen.getByRole("group", { name: "Same ID" });
       const callout = screen.getByRole("button", { name: /Part of finding/ });
       // Its module is fetched when the Details sub-tab first shows it (the source check below), so
