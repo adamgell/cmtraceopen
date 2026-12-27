@@ -11,7 +11,7 @@
  * mockup's density without style overrides beyond their public props); the PR
  * description records the decision. Evidence, with `@fluentui/react-charts` 9.3.27:
  * - `HeatMapChart`: it interpolates a continuous d3 color scale between its
- *   range stops instead of drawing six fixed D11 steps. There are no cell gap,
+ *   range stops instead of drawing the fixed theme steps. There are no cell gap,
  *   radius, cell size or empty-cell props, and the chart draws its own axes.
  *   Spec 8.10 needs 2 px gaps, radius 2, 18 px cells and a defined empty cell.
  * - `VerticalStackedBarChart` was built and captured through public props
@@ -29,7 +29,7 @@
  * - Figures 1 and 2 are token-styled rows, as the spec recommends.
  */
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { Button, Tooltip, tokens } from "@fluentui/react-components";
+import { Button, Tooltip, makeStyles, tokens } from "@fluentui/react-components";
 import { Dismiss12Regular } from "@fluentui/react-icons";
 import {
   LOG_UI_FONT_FAMILY,
@@ -87,10 +87,8 @@ export interface EvtxChartsComparisonProps {
 }
 
 /**
- * An empty heat-map cell: no fill, a dashed accessible outline. Fills alone
- * cannot separate "no events" from the faintest step (the 15 percent mix is
- * only 1.2 to 1.5:1 from the surface), so the outline carries the difference
- * and the shape differs too: filled cells have no border at all.
+ * A dashed outline distinguishes zero events from the faintest positive
+ * count even when that fill is close to the chart surface.
  */
 export const HEAT_EMPTY_CELL: CSSProperties = {
   background: "transparent",
@@ -104,17 +102,17 @@ const numeric: CSSProperties = {
   fontVariantNumeric: "tabular-nums",
 };
 
-const visuallyHidden: CSSProperties = {
+const visuallyHidden = {
   position: "absolute",
-  width: 1,
-  height: 1,
-  margin: -1,
+  width: "1px",
+  height: "1px",
+  margin: "-1px",
   padding: 0,
   overflow: "hidden",
   clip: "rect(0 0 0 0)",
   whiteSpace: "nowrap",
   border: 0,
-};
+} as const;
 
 const ellipsis: CSSProperties = {
   overflow: "hidden",
@@ -547,6 +545,25 @@ const hourCaption = (mode: EvtxTimeZoneMode) =>
   mode === "utc" ? "hour of day, UTC" : "hour of day, local time";
 
 const HEAT_LABEL_WIDTH = 120;
+const FORCED_COLORS = "@media (forced-colors: active)";
+
+// Forced colors can map every fill to Canvas. Show the exact counts in the
+// existing table, with horizontal scrolling for all 24 hours at any width.
+const useHeatStyles = makeStyles({
+  visual: { display: "flex", [FORCED_COLORS]: { display: "none" } },
+  counts: {
+    ...visuallyHidden,
+    [FORCED_COLORS]: {
+      position: "static",
+      clip: "auto",
+      width: "auto",
+      minWidth: 0,
+      height: "auto",
+      margin: 0,
+      overflow: "auto",
+    },
+  },
+});
 
 function HeatMapFigure({
   data,
@@ -561,6 +578,7 @@ function HeatMapFigure({
 }) {
   const f = metrics.fontSize;
   const small = Math.max(10, f - 3);
+  const styles = useHeatStyles();
   const qualifier = [hourCaption(timeZoneMode), unplacedNote(data.unplacedEventCount)]
     .filter(Boolean)
     .join(" · ");
@@ -571,7 +589,7 @@ function HeatMapFigure({
       qualifier={qualifier}
       metrics={metrics}
     >
-      <div aria-hidden="true" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+      <div aria-hidden="true" className={styles.visual} style={{ flexDirection: "column", gap: 2 }}>
         {data.heatMap.rows.map((row) => (
           <div key={row.channel} style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span style={{ ...ellipsis, flex: `0 0 ${HEAT_LABEL_WIDTH}px`, width: HEAT_LABEL_WIDTH, fontSize: f - 2, color: tokens.colorNeutralForeground2 }}>
@@ -598,7 +616,7 @@ function HeatMapFigure({
         ))}
         <HourAxis metrics={metrics} leading={HEAT_LABEL_WIDTH} />
       </div>
-      <div aria-hidden="true" style={{ display: "flex", alignItems: "center", gap: 4, fontSize: small, color: tokens.colorNeutralForeground3 }}>
+      <div aria-hidden="true" className={styles.visual} style={{ alignItems: "center", gap: 4, fontSize: small, color: tokens.colorNeutralForeground3 }}>
         <span>None</span>
         <span style={{ width: 14, height: 10, borderRadius: 2, boxSizing: "border-box", ...HEAT_EMPTY_CELL }} />
         <span style={{ marginLeft: 6 }}>Fewer</span>
@@ -609,8 +627,8 @@ function HeatMapFigure({
       </div>
       <OmittedChannelsNote data={data} metrics={metrics} />
       <TextLogLinesNote data={data} metrics={metrics} />
-      <div style={visuallyHidden}>
-        <table>
+      <div className={styles.counts}>
+        <table style={{ ...numeric, width: "100%" }}>
           <caption>
             {data.omittedChannels.channels > 0
               ? `Events per hour of day by channel. ${omittedChannelsText(data)}.`

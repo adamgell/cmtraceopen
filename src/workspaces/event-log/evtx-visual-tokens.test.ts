@@ -539,7 +539,7 @@ const INVENTORY_EXEMPTIONS: readonly {
     reason: "the spec draws them at 55% opacity on purpose",
   },
   {
-    what: "heat-map steps (15 to 90% mixes of mergeColors[0])",
+    what: "sequential heat-map fills against the chart surface",
     section: "8.10, D11",
     reason: "a sequential ramp of data fills; the faint steps are intentional",
   },
@@ -1615,16 +1615,15 @@ describe("evtx visual tokens", () => {
     });
   });
 
-  it("builds six heat-map steps from merge color 0 (Q-3 interim)", () => {
-    const palette = getAllThemes()[0].severityPalette;
-    const { heatSteps } = buildEvtxVisualTokens(getAllThemes()[0]);
-
-    expect(heatSteps).toEqual(
-      [15, 30, 45, 60, 75, 90].map(
-        (percent) =>
-          `color-mix(in srgb, ${palette.mergeColors[0]} ${percent}%, ${tokens.colorNeutralBackground1})`,
-      ),
-    );
+  it.each(themes)("uses the seven cool sequential fills in the %s theme", (_id, theme) => {
+    const { heatSteps } = buildEvtxVisualTokens(theme);
+    expect(heatSteps).toHaveLength(7);
+    expect(heatSteps).toEqual(theme.severityPalette.sequential);
+    for (const fill of heatSteps) {
+      const { hue } = hueSaturation(fill);
+      expect(hue, fill).toBeGreaterThanOrEqual(175);
+      expect(hue, fill).toBeLessThanOrEqual(290);
+    }
   });
 
   it("contains no color literals outside comments", () => {

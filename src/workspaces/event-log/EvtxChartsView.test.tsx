@@ -1,10 +1,9 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { tokens } from "@fluentui/react-components";
 import { describe, expect, it, vi } from "vitest";
-import { contrastRatio, parseHex } from "../../lib/color-contrast";
+import { contrastRatio } from "../../lib/color-contrast";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getAllThemes } from "../../lib/themes";
-import type { CMTraceTheme } from "../../lib/themes/types";
 import type { EvtxChartRecord } from "./evtx-chart-data";
 import type { EvtxLevel, EvtxRecord } from "./types";
 import {
@@ -58,7 +57,7 @@ const records: EvtxChartRecord[] = [
 
 function filledCellStep(cell: HTMLElement): number {
   const value = cell.dataset.cell;
-  if (!value || !/^step-[0-5]$/.test(value)) throw new Error(`Expected a filled heat cell, got ${value}`);
+  if (!value || !/^step-[0-6]$/.test(value)) throw new Error(`Expected a filled heat cell, got ${value}`);
   return Number(value.slice(5));
 }
 
@@ -588,20 +587,47 @@ describe("EvtxChartsView", () => {
   });
 });
 
-/** Resolves one `color-mix(in srgb, <hex> P%, var(--token))` heat step to a hex. */
-function resolveHeatStep(step: string, theme: CMTraceTheme): string {
-  const match = /^color-mix\(in srgb, (#[0-9a-fA-F]{3,6}) (\d+)%, (var\([^)]*\))\)$/.exec(step);
-  if (!match) throw new Error(`Unexpected heat step ${step}`);
-  const fg = parseHex(match[1]);
-  const bg = parseHex(resolveToken(match[3], theme));
-  const p = Number(match[2]) / 100;
-  return (
-    "#" +
-    fg
-      .map((c, i) => Math.round(c * p + bg[i] * (1 - p)).toString(16).padStart(2, "0"))
-      .join("")
-  );
-}
+it("reveals the scrollable hourly count table in forced colors", () => {
+  const many = Array.from({ length: 1234 }, () => records[0]);
+  render(<EvtxChartsView {...props({ records: many })} />);
+  const table = screen.getByRole("table", { name: "Events per hour of day by channel" });
+  const wrapper = requireElement(table.parentElement, "the heat table wrapper");
+  expect(getComputedStyle(wrapper).clip).toContain("rect");
+
+  // jsdom does not activate forced colors. Apply the wrapper's matching media rules.
+  const active = document.createElement("style");
+  const selectors = Array.from(wrapper.classList, (name) => `.${name}`);
+  for (const sheet of Array.from(document.styleSheets)) {
+    for (const rule of Array.from(sheet.cssRules)) {
+      if (!(rule instanceof CSSMediaRule) || !rule.media.mediaText.includes("forced-colors: active")) continue;
+      for (const inner of Array.from(rule.cssRules)) {
+        if (inner instanceof CSSStyleRule && selectors.includes(inner.selectorText)) {
+          active.textContent += inner.cssText;
+        }
+      }
+    }
+  }
+  document.head.append(active);
+  try {
+    const style = getComputedStyle(wrapper);
+    expect(style.clip).not.toContain("rect");
+    expect(style.width).not.toBe("1px");
+    expect(style.height).not.toBe("1px");
+    expect(style.overflowX || style.overflow).toMatch(/^(auto|scroll)$/);
+    expect(table).toBeVisible();
+    const hours = within(table).getAllByRole("columnheader").slice(1);
+    expect(hours.map((cell) => cell.textContent)).toEqual(
+      Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, "0")}:00`),
+    );
+    const row = within(table).getByRole("row", { name: /^System/ });
+    const cells = within(row).getAllByRole("cell");
+    expect(cells).toHaveLength(24);
+    expect(cells[0].textContent).toBe("0");
+    expect(cells[2].textContent).toBe("1234");
+  } finally {
+    active.remove();
+  }
+});
 
 describe("heat map empty cell (Adam's acceptance criterion, all themes)", () => {
   it("covers all seven themes", () => {
@@ -617,7 +643,8 @@ describe("heat map empty cell (Adam's acceptance criterion, all themes)", () => 
     "%s: the empty-cell outline is distinguishable from the faintest step and from the surface",
     (_id, theme) => {
       const visual = buildEvtxVisualTokens(theme);
-      const faintest = resolveHeatStep(visual.heatSteps[0], theme);
+      expect(visual.heatSteps).toHaveLength(7);
+      const faintest = visual.heatSteps[0];
       const surface = resolveToken(tokens.colorNeutralBackground1, theme);
       const outline = resolveToken(tokens.colorNeutralStrokeAccessible, theme);
 
@@ -640,7 +667,7 @@ describe("heat map empty cell (Adam's acceptance criterion, all themes)", () => 
       const step = filledCellStep(filled);
       expect(css(visual.heatSteps[step])).not.toBe("");
       expect(filled.style.background).toBe(css(visual.heatSteps[step]));
-      expect(visual.heatSteps).toHaveLength(6);
+      expect(step).toBe(6);
     },
   );
 });
