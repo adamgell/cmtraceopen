@@ -4,8 +4,6 @@
  * `summarizeRecords` takes its level counts from `countByLevel` in `evtx-filter.ts`, the count the
  * filter row's toggles show, so the rail and the filter row cannot disagree about one.
  */
-import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
 import {
   countByLevel,
   countScopeReferences,
@@ -147,15 +145,21 @@ export function neighborRecordId(
   return ordered[index + step]?.id ?? null;
 }
 
-/** True when `value` is a real EventRecordID text: present and not the parser's zero placeholder. */
+/**
+ * True when `value` is present and is not the parser's single "0" placeholder. This is a DISPLAY
+ * test. Any other text, "000" included, is shown as written. `recordForEvidence` separately
+ * validates the submitted position and event coordinates for navigation.
+ */
 function hasRecordIdText(value: string | null | undefined): value is string {
   return typeof value === "string" && value.length > 0 && value !== "0";
 }
 
 /**
- * How an evidence reference names its record, following the engine's `stable_id` order: a
- * non-zero `recordIdText`, then `fallbackIdentity`, then a non-zero `recordId`. A record the
- * provider never numbered says so; it is never printed as "record 0".
+ * How an evidence reference NAMES its record for display, following the engine's `stable_id`
+ * order: a `recordIdText` that is present and not the single "0" placeholder (shown as written,
+ * so "000" reads "record 000"), then `fallbackIdentity`, then a non-zero `recordId`. A record the
+ * provider never numbered says so and is never printed as "record 0". The label alone cannot
+ * establish which submitted row a finding cites.
  */
 export function eventRecordIdentity(evidence: DiagnosisEventEvidence): string {
   if (hasRecordIdText(evidence.recordIdText)) return `record ${evidence.recordIdText}`;
@@ -194,122 +198,60 @@ export function eventEvidenceLabel(
   return parts.join(" · ");
 }
 
-/** The redaction token the engine writes: `[kind:16 hex digits]`, as in `[host:0123456789abcdef]`. */
-const REDACTION_TOKEN = /\[[a-z]+:[0-9a-f]{16}\]/g;
-
-/** The suffix `boundUtf8WithDigest` writes on a value it bounded. */
-const TRUNCATED_SUFFIX = /\u2026\[truncated:([0-9a-f]{16})\]$/;
-
-/** Anchor both ends and consume each interior literal at its first possible position.
- * Each token needs at least one character. Taking the earliest match leaves the
- * most room for later tokens and avoids backtracking on repeated literals.
- */
-function matchesWithTokens(evidence: string, raw: string): boolean {
-  const parts = evidence.split(REDACTION_TOKEN);
-  if (parts.length === 1) return evidence === raw;
-  const first = parts[0];
-  const last = parts[parts.length - 1];
-  if (!raw.startsWith(first) || !raw.endsWith(last)) return false;
-  const end = raw.length - last.length;
-  let cursor = first.length;
-  for (let i = 1; i < parts.length - 1; i++) {
-    if (cursor >= end) return false;
-    const at = raw.indexOf(parts[i], cursor + 1);
-    if (at < 0) return false;
-    cursor = at + parts[i].length;
-  }
-  return cursor < end;
-}
+/** `MAX_SAFE_EVENT_RECORD_ID` (event_log/models.rs): 2^53 - 1, the largest id a JavaScript number holds. */
+const ENGINE_MAX_SAFE_EVENT_RECORD_ID = Number.MAX_SAFE_INTEGER;
+const U64_MAX = BigInt("18446744073709551615");
 
 /**
- * Whether an evidence value from the redacted display projection names the record's raw value.
- * The engine redacts identifiers partially: a profile segment or a machine name inside a longer
- * string becomes a `[kind:hex16]` token (`C:\Users\[user:...]\Downloads\System.evtx`,
- * `Remote: [host:...]`). A value with tokens is compared with each token as a non-empty wildcard
- * and the rest literal; a value without tokens must be equal.
- *
- * An identity field over the transport's byte limit reaches the engine digest-bounded: a prefix
- * plus `\u2026[truncated:hex16]`. When the EVIDENCE carries that suffix, the record's value is
- * bounded the same way; its digest must equal the evidence's, and the prefixes are compared with
- * the same token rule. Evidence without the suffix is never matched against a long value as if it
- * were bounded.
+ * Whether the engine refuses this identity (`diagnosis_record_identity`, event_log/commands.rs):
+ * text that is empty or not all ASCII digits (padding counts, so " 7" is refused), text outside
+ * u64, text that differs from a numeric id the transport could carry exactly, or a numeric id past
+ * 2^53 - 1 with no text. `sentId` is the number the transport sends.
  */
-export function redactedValueMatches(evidenceValue: string, recordValue: string, foldAscii = false): boolean {
-  const truncated = TRUNCATED_SUFFIX.exec(evidenceValue);
-  if (!truncated) return matchesWithTokens(evidenceValue, recordValue);
-  const bounded = boundUtf8WithDigest(recordValue, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, foldAscii);
-  const boundedSuffix = TRUNCATED_SUFFIX.exec(bounded);
-  if (!boundedSuffix || boundedSuffix[1] !== truncated[1]) return false;
-  return matchesWithTokens(
-    evidenceValue.slice(0, truncated.index),
-    bounded.slice(0, boundedSuffix.index),
-  );
+function isMalformedEngineIdentity(text: string | null, sentId: number): boolean {
+  if (text === null) return sentId > ENGINE_MAX_SAFE_EVENT_RECORD_ID;
+  if (!/^[0-9]+$/.test(text)) return true;
+  const parsed = BigInt(text);
+  if (parsed > U64_MAX) return true;
+  return sentId <= ENGINE_MAX_SAFE_EVENT_RECORD_ID && parsed !== BigInt(sentId);
 }
 
-/** The record's identity text in the engine's order, or null when the provider never numbered it. */
-function recordIdentityText(record: EvtxRecord): string | null {
-  if (hasRecordIdText(record.eventRecordIdText)) return record.eventRecordIdText;
-  return record.eventRecordId !== 0 ? String(record.eventRecordId) : null;
-}
-
-/**
- * Whether event evidence names `record`. Matched on the fields that survive redaction: event ID,
- * provider, channel, and the record identity in the engine's `stable_id` order (non-zero
- * `recordIdText`, then `fallbackIdentity`, then non-zero `recordId`). A `fallbackIdentity` is a hash
- * the record cannot reproduce, so evidence identified only that way never matches. Machine, source,
- * provider and channel are compared with `redactedValueMatches`, so partial redaction still matches.
- */
-export function evidenceMatchesRecord(
+/** Only the original submitted array gives a native position meaning. Display fields are labels. */
+function recordForEvidence(
   value: DiagnosisEventEvidence,
-  record: EvtxRecord,
-): boolean {
-  if (!isWindowsEvent(record) || record.eventIdMissing || value.eventId !== record.eventId) return false;
-  // Record identity first: it is a string compare, so a live tail does not build patterns for every
-  // record that merely shares the event ID.
-  const own = recordIdentityText(record);
-  if (own === null) return false;
-  if (hasRecordIdText(value.recordIdText)) {
-    if (value.recordIdText !== own) return false;
-  } else if (value.fallbackIdentity) {
-    return false;
-  } else if (value.recordId === 0 || String(value.recordId) !== own) {
-    return false;
+  submitted: readonly EvtxRecord[],
+): EvtxRecord | null {
+  const index = value.inputRecordIndex;
+  if (index === null || !Number.isSafeInteger(index) || index < 0 || index >= submitted.length) return null;
+  const record = submitted[index];
+  if (!record || !isWindowsEvent(record) || record.eventIdMissing || record.eventId !== value.eventId) return null;
+
+  const numeric = record.eventRecordId;
+  const text = record.eventRecordIdText ?? null;
+  if (!Number.isInteger(numeric) || numeric < 0 || isMalformedEngineIdentity(text, numeric)) return null;
+  // The native adapter preserves supplied decimal text, including leading zeroes. Unsafe
+  // numeric IDs travel as a stand-in on input, so compare the reply to the exact text.
+  const exact = text ?? String(numeric);
+  if ((value.recordIdText ?? String(value.recordId)) !== exact || value.recordId !== Number(exact)) return null;
+  const fallback = value.fallbackIdentity;
+  if (value.recordId === 0) {
+    // Only unnumbered events carry a native hash. Masking can alter it in the display reply.
+    if (numeric !== 0 || typeof fallback !== "string" || !/^[0-9a-f]{64}$/.test(fallback)) return null;
+  } else if (fallback !== undefined && fallback !== null) {
+    return null;
   }
-  // projectRecordForAnalysis folds ASCII for these three digests, but not for the source.
-  if (!redactedValueMatches(value.provider, record.provider, true)) return false;
-  if (value.channel && !redactedValueMatches(value.channel, record.channel, true)) return false;
-  if (value.machine && !redactedValueMatches(value.machine, record.computer, true)) return false;
-  if (value.source === "Remote: [redacted]") {
-    // Mirror diagnosis.rs redacted_remote_source_label only for this source field.
-    if (!record.sourceLabel.startsWith("Remote: ")) return false;
-    const machine = record.sourceLabel.slice("Remote: ".length);
-    return machine.length > 0 && !/^\p{White_Space}|\p{White_Space}$|[\/\\\p{Cc}]/u.test(machine);
-  }
-  return !value.source || redactedValueMatches(value.source, record.sourceLabel);
+  return record;
 }
 
-/**
- * The first finding (in the order given) whose event evidence names `record`, and only when that
- * evidence names exactly one of the `loaded` records. Several candidates (two archives from
- * different machines sharing channel, provider, ID and record ID) or none means no match: the UI
- * never guesses which record a finding means.
- */
+/** A detached row or a newly assigned grid ID cannot inherit a finding from this session. */
 export function findingForRecord(
   findings: readonly DiagnosisFinding[],
   record: EvtxRecord,
-  loaded: readonly EvtxRecord[],
+  submitted: readonly EvtxRecord[],
 ): DiagnosisFinding | null {
-  for (const finding of findings) {
-    for (const evidence of finding.evidence) {
-      if (evidence.kind !== "event" || !evidenceMatchesRecord(evidence.value, record)) continue;
-      let candidates = 0;
-      for (const other of loaded) {
-        if (evidenceMatchesRecord(evidence.value, other) && ++candidates > 1) break;
-      }
-      if (candidates === 1) return finding;
-    }
-  }
-  return null;
+  return findings.find((finding) => finding.evidence.some((ref) =>
+    ref.kind === "event" && recordForEvidence(ref.value, submitted) === record,
+  )) ?? null;
 }
 
 /**
@@ -328,104 +270,39 @@ export function summaryIsBounded(summary: DiagnosisSummary): boolean {
   );
 }
 
-/** Loaded records by the identity an evidence reference names: event ID and record identity. */
-export type EvidenceIndex = ReadonlyMap<string, readonly EvtxRecord[]>;
-
-const identityKey = (eventId: number, identity: string) => `${eventId}\u0000${identity}`;
-
-/**
- * Indexes `records` once, so resolving a finding costs a lookup per reference and not a pass over
- * every loaded record. A record the provider never numbered has no identity and is not indexed.
- */
-export function buildEvidenceIndex(records: readonly EvtxRecord[]): EvidenceIndex {
-  const index = new Map<string, EvtxRecord[]>();
-  for (const record of records) {
-    if (record.eventIdMissing) continue;
-    const identity = recordIdentityText(record);
-    if (identity === null) continue;
-    const key = identityKey(record.eventId, identity);
-    const bucket = index.get(key);
-    if (bucket) bucket.push(record);
-    else index.set(key, [record]);
-  }
-  return index;
-}
-
-/** The identity an evidence reference names, in the engine's `stable_id` order, or null when it has none a record can match. */
-function evidenceIdentityText(value: DiagnosisEventEvidence): string | null {
-  if (hasRecordIdText(value.recordIdText)) return value.recordIdText;
-  if (value.fallbackIdentity) return null;
-  return value.recordId === 0 ? null : String(value.recordId);
-}
-
 export interface FindingScope {
-  /** The distinct loaded records the finding's event evidence names, in the order it names them. */
   records: EvtxRecord[];
-  /**
-   * For each distinct cited reference with a usable identity, the loaded records it names (none,
-   * one, or several). `counts` is computed from this, and a scope keeps it so it can be pruned.
-   */
+  /** One singleton per resolved citation. Pruning can later leave an empty reference. */
   references: EvtxRecord[][];
-  /** Why the scope is not necessarily everything the finding cites. */
   counts: EvtxRecordScopeCounts;
 }
 
-/**
- * Two references are the same when everything the matcher reads from them is the same: citing one
- * event twice is one reference, while the same record ID from two sources is two.
- */
-function referenceKey(value: DiagnosisEventEvidence, identity: string | null): string {
-  return JSON.stringify([
-    value.eventId,
-    identity,
-    identity === null ? value.fallbackIdentity || null : null,
-    value.provider,
-    value.channel ?? null,
-    value.machine ?? null,
-    value.source ?? null,
-  ]);
-}
-
-/**
- * The loaded records a finding's event evidence names, and what could not be resolved.
- *
- * Every reference is resolved with `evidenceMatchesRecord`, the one matcher (redaction tokens and
- * digest-bounded values included). A reference that names more than one loaded record adds all of
- * them and is counted as ambiguous: the UI does not guess which one the engine meant, and it does
- * not drop any. References are counted once each however many times the finding cites them. Evidence
- * that is not an event (text-log lines, Intune, SCCM) is not a grid record and is not counted.
- * `engineBounded` is `summaryIsBounded` for the summary the finding came from.
- */
 export function scopeForFinding(
   finding: DiagnosisFinding,
-  index: EvidenceIndex,
+  submitted: readonly EvtxRecord[],
   engineBounded: boolean,
 ): FindingScope {
   const records = new Set<EvtxRecord>();
-  const references: EvtxRecord[][] = [];
-  const seen = new Set<string>();
-  let noUsableIdentity = 0;
-  for (const evidence of finding.evidence) {
-    if (evidence.kind !== "event") continue;
-    const identity = evidenceIdentityText(evidence.value);
-    const key = referenceKey(evidence.value, identity);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (identity === null) {
-      noUsableIdentity += 1;
-      continue;
-    }
-    const matches = (index.get(identityKey(evidence.value.eventId, identity)) ?? []).filter(
-      (record) => evidenceMatchesRecord(evidence.value, record),
-    );
-    references.push(matches);
-    for (const record of matches) records.add(record);
+  const unresolvedPositions = new Set<number>();
+  let withoutPosition = 0;
+  for (const ref of finding.evidence) {
+    if (ref.kind !== "event") continue;
+    const record = recordForEvidence(ref.value, submitted);
+    if (record) records.add(record);
+    else if (ref.value.inputRecordIndex === null) withoutPosition += 1;
+    else unresolvedPositions.add(ref.value.inputRecordIndex);
   }
+  // Identical display labels cannot prove that two null positions cite the same event.
+  const unattributed = withoutPosition + unresolvedPositions.size;
+  const references = Array.from(records, (record) => [record]);
   const bounded = engineBounded || finding.evidenceOmitted > 0;
   return {
     records: [...records],
     references,
-    counts: countScopeReferences(references, noUsableIdentity, bounded),
+    counts: {
+      ...countScopeReferences(references, 0, bounded),
+      ...(unattributed > 0 ? { unattributed } : {}),
+    },
   };
 }
 
@@ -442,6 +319,12 @@ export function describeScopeCounts(counts: EvtxRecordScopeCounts): string[] {
   if (counts.noUsableIdentity > 0) {
     sentences.push(
       `${events(counts.noUsableIdentity)} cannot be matched to a loaded event: no usable record identity.`,
+    );
+  }
+  if (counts.unattributed) {
+    const n = counts.unattributed;
+    sentences.push(
+      `${formatCount(n)} cited ${n === 1 ? "reference" : "references"} could not be attributed to a single event. No event was selected for ${n === 1 ? "that reference" : "those references"}.`,
     );
   }
   if (counts.ambiguous > 0) {

@@ -2273,6 +2273,38 @@ describe("event-log analysis diagnosis IPC boundary", () => {
       });
     },
   );
+  it.each([null, 0, 101, 0xffff_ffff])("accepts a native diagnosis position of %s", async (inputRecordIndex) => {
+    const value = { source: "Application.evtx", provider: "Provider", eventId: 75, recordId: 42, inputRecordIndex };
+    const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+    vi.mocked(invoke).mockResolvedValueOnce(summary);
+    await expect(diagnoseEventLogAnalysisSession("analysis-session")).resolves.toBe(summary);
+  });
+
+  it.each([undefined, -1, 0.5, "0", 0x1_0000_0000, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects missing or malformed native diagnosis position %s",
+    async (inputRecordIndex) => {
+      const value = {
+        source: "Application.evtx", provider: "Provider", eventId: 75, recordId: 42,
+        ...(inputRecordIndex === undefined ? {} : { inputRecordIndex }),
+      };
+      const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+      vi.mocked(invoke).mockResolvedValueOnce(summary);
+      await expect(diagnoseEventLogAnalysisSession("analysis-session")).rejects.toThrow(
+        "Command 'evtx_diagnose_analysis_session' returned an invalid response.",
+      );
+    },
+  );
+
+  it.each([
+    { recordId: 42, fallbackIdentity: "abcdef0123456789".repeat(4) },
+    { recordId: 0, fallbackIdentity: "[host:7294d77db181ded2]" + "abcdef0123456789".repeat(3) },
+  ])("retains display evidence when a fallback cannot support navigation %j", async (identity) => {
+    const value = { source: "Application.evtx", provider: "Provider", eventId: 75, inputRecordIndex: 0, ...identity };
+    const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+    vi.mocked(invoke).mockResolvedValueOnce(summary);
+    await expect(diagnoseEventLogAnalysisSession("analysis-session")).resolves.toBe(summary);
+  });
+
   it("rejects unsafe numeric event identity that conflicts with recordIdText", async () => {
     const summary = makeValidDiagnosisSummary();
     summary.evidence = [
@@ -2283,6 +2315,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "0",
           fallbackIdentity: "fallback",
@@ -2308,6 +2341,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "42",
           fallbackIdentity: "fallback",
@@ -2334,6 +2368,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "9007199254740993",
           fallbackIdentity: null,
@@ -2357,6 +2392,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740994"),
           recordIdText: "9007199254740993",
           fallbackIdentity: null,
@@ -2453,6 +2489,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
                 source: "Application.evtx",
                 provider: "Provider",
                 eventId: 75,
+                inputRecordIndex: 0,
               },
             },
           ],
