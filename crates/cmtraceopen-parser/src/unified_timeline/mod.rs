@@ -147,6 +147,9 @@ pub enum TimelineOrigin {
         /// `EvtxRecord.id` is a mutable UI index and must not be used here: live appends can
         /// reorder records and renumber it.
         stable_id: String,
+        /// Zero-based position in the input records, independent of display order and identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_ordinal: Option<usize>,
         source: String,
         /// Compaction removed the separator that identified a relative Windows path.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -526,6 +529,8 @@ pub struct TimelineProjection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedTimeline {
+    /// Next record ordinal, including archived text rows but excluding separate log entries.
+    pub input_record_count: usize,
     /// Items in chronological order.
     pub items: Vec<TimelineItem>,
     /// Items with no honest position, in input order.
@@ -2304,7 +2309,7 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
             }
         }
     }
-    *timeline = merge(placed, unplaced);
+    *timeline = merge(placed, unplaced, timeline.input_record_count);
 }
 fn key_part(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -2603,13 +2608,29 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
 
 /// Merges already-converted items into one chronological timeline.
 ///
+/// Pass the submitted record count, including archived text rows, or zero for standalone
+/// items. Event ordinals outside the submitted range are discarded before a later append
+/// can reuse those positions.
+///
 /// Equal timestamps use deterministic source and row identity ordering, so channel completion
 /// order and append history cannot change the order of the merged entries.
 pub fn merge(
     placed: impl IntoIterator<Item = TimelineItem>,
     unplaced: impl IntoIterator<Item = UnplacedItem>,
+    input_record_count: usize,
 ) -> UnifiedTimeline {
-    let mut items: Vec<TimelineItem> = placed.into_iter().collect();
+    let check_ordinal = |origin: &mut TimelineOrigin| {
+        if let TimelineOrigin::Event { input_ordinal, .. } = origin {
+            *input_ordinal = input_ordinal.filter(|&index| index < input_record_count);
+        }
+    };
+    let mut items: Vec<TimelineItem> = placed
+        .into_iter()
+        .map(|mut item| {
+            check_ordinal(&mut item.origin);
+            item
+        })
+        .collect();
     // Sort the borrowed, potentially very large message first, then stably sort by the compact
     // primary key. This is exactly equivalent to `(timestamp, origin, message, severity)` ordering
     // without caching a second owned copy of every message.
@@ -2627,12 +2648,14 @@ pub fn merge(
     let mut unplaced: Vec<UnplacedItem> = unplaced
         .into_iter()
         .map(|mut item| {
+            check_ordinal(&mut item.origin);
             item.retain_message_preview(&mut remaining_message_bytes);
             item
         })
         .collect();
     unplaced.sort_by(|left, right| origin_sort_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
+        input_record_count,
         items,
         unplaced,
         edges: Vec::new(),
@@ -2681,7 +2704,7 @@ mod tests {
         let converted = entries
             .iter()
             .map(|entry| *from_log_entry(entry).unwrap_err());
-        let merged = merge(Vec::new(), converted);
+        let merged = merge(Vec::new(), converted, 0);
         assert_eq!(merged.unplaced.len(), entries.len());
         assert_eq!(
             merged
@@ -2739,6 +2762,7 @@ mod tests {
                 record_id_text: Some("1".to_string()),
                 compacted_identities: CompactedIdentities::default(),
                 observation_digest: None,
+                input_ordinal: None,
                 duplicate_of: None,
             },
         }
@@ -2780,6 +2804,7 @@ mod tests {
                 .filter_map(|entry| from_log_entry(entry).ok())
                 .chain([event(2_000, "MDM enroll failed", TimelineSeverity::Error)]),
             [],
+            0,
         );
 
         let messages: Vec<&str> = timeline.items.iter().map(|i| i.message.as_str()).collect();
@@ -2839,6 +2864,7 @@ mod tests {
                 event(5_000, "second supplied", TimelineSeverity::Critical),
             ],
             [],
+            0,
         );
         let messages: Vec<&str> = timeline.items.iter().map(|i| i.message.as_str()).collect();
         assert_eq!(
@@ -2855,6 +2881,7 @@ mod tests {
                 event(-10, "before", TimelineSeverity::Info),
             ],
             [],
+            0,
         );
         assert_eq!(timeline.items[0].message, "before");
     }
@@ -2867,6 +2894,7 @@ mod tests {
                 event(1_000, "a", TimelineSeverity::Info),
             ],
             [],
+            0,
         );
         assert_eq!(timeline.span_ms(), Some((1_000, 3_000)));
     }
@@ -2953,6 +2981,7 @@ mod tests {
             record_id_text: Some("42".into()),
             compacted_identities: CompactedIdentities::default(),
             observation_digest: None,
+            input_ordinal: None,
             duplicate_of: None,
         };
         let json = serde_json::to_value(&origin).expect("serializes");
@@ -2972,7 +3001,7 @@ mod tests {
 
     #[test]
     fn appending_records_reconciles_into_the_same_deterministic_order() {
-        let mut timeline = merge([event(3_000, "last", TimelineSeverity::Info)], []);
+        let mut timeline = merge([event(3_000, "last", TimelineSeverity::Info)], [], 0);
         append(
             &mut timeline,
             &[log_entry(Some(1_000), "first", Severity::Info)],
@@ -2994,8 +3023,8 @@ mod tests {
             .pop()
             .expect("log item");
         let event_item = event(5_000, "event", TimelineSeverity::Info);
-        let one = merge([log.clone(), event_item.clone()], []);
-        let two = merge([event_item, log], []);
+        let one = merge([log.clone(), event_item.clone()], [], 0);
+        let two = merge([event_item, log], [], 0);
         let messages_one: Vec<_> = one.items.iter().map(|item| item.message.as_str()).collect();
         let messages_two: Vec<_> = two.items.iter().map(|item| item.message.as_str()).collect();
         assert_eq!(messages_one, messages_two);
@@ -3004,7 +3033,7 @@ mod tests {
 
     #[test]
     fn append_keeps_missing_timestamps_visible_and_counts_them() {
-        let mut timeline = merge([event(1_000, "placed", TimelineSeverity::Info)], []);
+        let mut timeline = merge([event(1_000, "placed", TimelineSeverity::Info)], [], 0);
         append(
             &mut timeline,
             &[log_entry(None, "unplaced", Severity::Info)],

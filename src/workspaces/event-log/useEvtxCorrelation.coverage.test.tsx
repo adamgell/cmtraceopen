@@ -3,9 +3,9 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvalidCommandResponseError } from "../../lib/commands";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
-import { linkCountsByRecord, recordLinkStatus, scopeForChain } from "./evtx-correlation-origin-index";
-import { eventItem, fixtureEdges, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
-import { buildEvidenceIndex } from "./evtx-insights-data";
+import { buildOriginIndex, linkCountsByRecord, recordLinkStatus, scopeForChain } from "./evtx-correlation-origin-index";
+import { eventItem, fixtureEdges, recordFor, rid, synthetic, T0 } from "./evtx-correlation-test-fixtures";
+import { buildDockModel } from "./evtx-correlation-dock-model";
 import { useEvtxCorrelation } from "./useEvtxCorrelation";
 
 const SESSION_ID = "00000000-0000-4000-8000-0000000008a1";
@@ -60,7 +60,7 @@ async function linkStatuses(
   const { linkPartners, origins, edges, scan, gaps } = result.current;
   expect(edges.complete).toBe(true);
   expect(scan.state).toBe("complete");
-  const index = linkCountsByRecord(linkPartners, origins, buildEvidenceIndex(records), {
+  const index = linkCountsByRecord(linkPartners, origins, buildOriginIndex(records), {
     records,
     edgeInputComplete: edges.complete,
     scanComplete: scan.state === "complete",
@@ -208,14 +208,14 @@ describe("structural correlation coverage", () => {
     expect(scan.state).toBe(needItems ? "complete" : "idle");
     const omitted = { ...recordFor(needItems ? 1 : 2), id: 3, provider: "Other" };
     const records = [recordFor(1), recordFor(2), omitted];
-    const index = linkCountsByRecord(linkPartners, origins, buildEvidenceIndex(records), {
+    const index = linkCountsByRecord(linkPartners, origins, buildOriginIndex(records), {
       records, edgeInputComplete: edges.complete, scanComplete: scan.state === "complete", gaps,
     });
     expect(records.map((record) => recordLinkStatus(index, record).kind)).toEqual(["unknown", "unknown", "unknown"]);
     expect(linkPartners.get(rid(1))).toBe(1);
     if (needItems) expect(result.current.itemsById.has(rid(1))).toBe(true);
     const scope = scopeForChain(
-      { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] }, origins, buildEvidenceIndex(records),
+      { memberIds: [rid(1)], unresolvedMemberIds: [rid(2)] }, origins, buildOriginIndex(records),
       { edgeInputComplete: edges.complete },
     );
     expect(scope.records).toEqual([]);
@@ -304,6 +304,96 @@ describe("structural correlation coverage", () => {
     const statuses = await linkStatuses(input, scope);
     expect(statuses.slice(0, 257)).toEqual(Array(257).fill("unknown"));
     expect(statuses[257]).toBe(quiet);
+  });
+
+  it.each([
+    [2, 101, true],
+    [3, 100, false],
+    [2, 100, false],
+  ] as const)("keeps the exact dock edge only for proven omitted archive logs (events=%i, logs=%i)", async (visibleCount, visibleTextCount, proven) => {
+    const { props, records } = session(2, 0, {
+      totalEdges: 1, edgesPreview: fixtureEdges("exactPair"), totalUnplaced: 101,
+      unplacedPreview: cutLogPreview(2).props.initialPage.unplacedPreview,
+      coverageGapSources: { sources: [], totalSources: 0 },
+    });
+    const status = { ...props.status, totalEdges: 1, totalUnplaced: 101 };
+    const scope = { visibleCount, loadedCount: visibleCount, textLogCount: 0, visibleTextCount };
+    const { result } = renderHook(() => useEvtxCorrelation({ ...props, status, scope, inputRecords: records }));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const counts = requireFixture(result.current.counts);
+    expect(counts.unplacedListComplete).toBe(false);
+    expect(counts.unplacedList.items).toHaveLength(100);
+    expect(counts.unplacedList.total).toBe(101);
+    expect(result.current.origins !== null).toBe(proven);
+    expect(counts.linkPartners.get(rid(1))).toBe(1);
+    const record = requireFixture(records[0]);
+    const centerMs = record.timestampEpoch;
+    const dock = buildDockModel({
+      record, counts, unreadSources: false,
+      window: {
+        sessionKey: counts.builtFor, centerMs, halfWidthMs: 75_000,
+        startMs: centerMs - 75_000, endMs: centerMs + 75_000, items: props.initialPage.items,
+        windowItems: 2, omittedItems: 0, complete: true, stoppedBy: null, error: null,
+        retainedBytes: 1_000, calls: 1,
+      },
+    });
+    expect(dock).toMatchObject({ kind: "ready", paired: true,
+      row: proven ? { strength: "exact", memberCount: 2, read: 2 } : null });
+  });
+
+  it.each([1, 2, 4])("preserves proven dock links with omitted logs and %i timed events", async (timed) => {
+    const logs = cutLogPreview(2).props.initialPage.unplacedPreview;
+    const untimed = timed === 1;
+    const edgesPreview = fixtureEdges("exactPair");
+    if (timed === 4) edgesPreview.push(synthetic("other-pair", rid(3), rid(4)));
+    const totals = { totalEdges: edgesPreview.length, totalUnplaced: 101 };
+    const { props, records } = session(timed, 0, {
+      ...totals, edgesPreview, coverageGapSources: { sources: [], totalSources: 0 },
+      unplacedPreview: untimed ? [
+        { origin: eventItem(2, T0).origin, message: recordFor(2).message, reason: "missingTimestamp" },
+        ...logs.slice(0, 99),
+      ] : logs,
+    });
+    const inputRecords = untimed ? [...records, { ...recordFor(2), timestampEpoch: null }] : records;
+    const scope = { visibleCount: inputRecords.length, loadedCount: inputRecords.length,
+      textLogCount: 0, visibleTextCount: untimed ? 100 : 101 };
+    const status = { ...props.status, ...totals };
+    const { result } = renderHook(() => useEvtxCorrelation({ ...props, status, scope, inputRecords }));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const counts = requireFixture(result.current.counts);
+    expect(counts.unplacedListComplete).toBe(false);
+    expect(counts.unplacedList.items).toHaveLength(100);
+    expect(counts.unplacedList).toMatchObject({ total: 101, omittedOriginsAreLogs: true });
+    const record = requireFixture(records[0]);
+    const centerMs = record.timestampEpoch;
+    const halfWidthMs = timed === 2 ? 500 : 75_000;
+    const items = props.initialPage.items.filter(({ timestampMs }) => Math.abs(timestampMs - centerMs) <= halfWidthMs);
+    expect(items).toHaveLength(timed === 2 ? 1 : timed);
+    const dock = buildDockModel({ record, counts, unreadSources: false, window: {
+      sessionKey: counts.builtFor, centerMs, halfWidthMs,
+      startMs: centerMs - halfWidthMs, endMs: centerMs + halfWidthMs, items,
+      windowItems: items.length, omittedItems: 0, complete: true, stoppedBy: null, error: null,
+      retainedBytes: 1_000, calls: 1,
+    } });
+    expect(dock).toMatchObject({ kind: "ready", paired: true,
+      row: { strength: "exact", memberCount: 2, read: timed === 4 ? 2 : 1, notShown: timed === 4 ? 0 : 1 } });
+    if (timed === 2) {
+      expect(dock).toMatchObject({ row: { outsideWindow: 1 } });
+      const partner = requireFixture(props.initialPage.items[1]);
+      if (partner.origin.kind !== "event") throw new Error("expected event");
+      const conflicting = { ...partner, origin: { ...partner.origin, provider: "Other" } };
+      const disputed = buildDockModel({ record, counts, unreadSources: false, window: {
+        sessionKey: counts.builtFor, centerMs, halfWidthMs: 2_000,
+        startMs: centerMs - 2_000, endMs: centerMs + 2_000, items: [...items, conflicting],
+        windowItems: 2, omittedItems: 0, complete: true, stoppedBy: null, error: null,
+        retainedBytes: 1_000, calls: 1,
+      } });
+      expect(disputed).toMatchObject({ kind: "ready", paired: true,
+        selected: { status: "found", originId: rid(1) }, row: null, open: { disabled: "unverified" } });
+    }
+    if (timed === 4) expect(dock).toMatchObject({ nearby: [
+      { id: rid(3), reason: "inAnotherChain" }, { id: rid(4), reason: "inAnotherChain" },
+    ] });
   });
 
   it("marks only the 257 members of an oversized exact ActivityId group unknown", async () => {

@@ -131,7 +131,11 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
           halfWidthMs,
           isCancelled: cancelled,
           deps,
-          widening: wideningRef.current,
+          widening: wideningRef.current && {
+            narrowHalfWidthsMs: wideningRef.current.narrowHalfWidthsMs,
+            // The matching session's records may arrive during a window read.
+            hasEnough: (result) => wideningRef.current?.hasEnough(result) ?? false,
+          },
         });
         if (cancelled()) return;
         const completed = { window: result, requestedWidthMs: halfWidthMs, selection };

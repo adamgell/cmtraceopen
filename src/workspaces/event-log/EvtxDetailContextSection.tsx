@@ -62,7 +62,7 @@ export default function EvtxDetailContextSection({
     widening: {
       narrowHalfWidthsMs: DETAIL_CONTEXT_NARROW_HALF_WIDTHS_MS,
       selection: record,
-      hasEnough: (result) => detailContextHasEnough(record, result),
+      hasEnough: (result) => detailContextHasEnough(record, result, correlation.counts),
     },
     active: insightsShown && railOnDetails,
     selectionSettleMs,

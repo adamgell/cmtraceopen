@@ -29,7 +29,6 @@
  *   shown as 0.
  */
 import {
-  buildEvidenceIndex,
   engineTimelineRecordIdentity,
   isWindowsEvent,
   recordDetailsLabel,
@@ -47,6 +46,7 @@ import {
   LINKS_LOADING_TEXT,
   NOT_IN_TIMELINE_NOTE,
   NOT_READ_NOTE,
+  UNRESOLVED_INPUT_NOTE,
   STRENGTH_LABELS,
   UNREAD_SOURCES_NOTE,
   coverageGapNotice,
@@ -70,11 +70,14 @@ import {
 } from "./evtx-correlation-copy";
 import { UNKNOWN_CORRELATION_GAPS } from "./evtx-correlation-gaps";
 import {
+  eventOriginAgrees,
+  eventWitnesses,
   isUnmatchableEvent,
   itemsByOriginId,
   linkPartnerCounts,
   logOriginNamesRecord,
   originLookup,
+  buildOriginIndex,
   originsNaming,
   resolveOriginRecords,
 } from "./evtx-correlation-origin-index";
@@ -108,7 +111,7 @@ const DOCK_NEARBY_LINE_CAP = 4;
 /** The part of the counts-only model the dock reads: one session's rows, partners, gaps and scope. */
 export type DockCounts = Pick<
   CorrelationCounts,
-  "model" | "builtFor" | "linkPartners" | "gaps" | "scope" | "unplacedList" | "unplacedListComplete" | "updating"
+  "model" | "builtFor" | "inputRecords" | "linkPartners" | "gaps" | "scope" | "unplacedList" | "unplacedListComplete" | "updating"
 >;
 
 export interface DockModelInput {
@@ -174,6 +177,7 @@ export type DockSelected =
   | { status: "found"; originId: string }
   | { status: "ambiguous"; candidates: number }
   | { status: "unmatchable" }
+  | { status: "unresolvedInput" }
   | { status: "notInTimeline" }
   | { status: "notRead" };
 
@@ -183,6 +187,7 @@ export type MarkerSelectability =
   | "event"
   /** Before a click: a log entry, selected if exactly one loaded archive text row matches. */
   | "logLine"
+  | "unresolvedInput"
   /** After a click: a line of a log file that has no record in the grid (a Log Viewer file). */
   | "log"
   | "selected"
@@ -236,6 +241,7 @@ export interface DockReady {
   moreNearbyText: string | null;
   plot: ChainPlot;
   facts: ReadonlyMap<string, MarkerFacts>;
+  markerItems: ReadonlyMap<string, TimelineItem>;
   /** One line each, in the order they are shown. */
   notices: string[];
   /** Set when no other source has an entry in a window that was read whole. */
@@ -262,12 +268,23 @@ export function dockSelectionLabel(record: EvtxRecord): string {
   return line === null ? "log entry" : `log line ${line}`;
 }
 
-/** IDs shared across timed and untimed event identities. A partial preview cannot rule out collisions. */
-export function unverifiedLinks(items: readonly TimelineItem[], counts: DockCounts | null): ReadonlySet<string> | null {
-  const ids = new Set<string>();
+/** A cut preview can exclude hidden event collisions only when all omitted origins are logs. */
+export function unverifiedLinks(
+  items: readonly TimelineItem[], counts: DockCounts | null, sharedLogIds: ReadonlySet<string>,
+): ReadonlySet<string> | null {
+  const ids = new Set(sharedLogIds);
   if (counts === null) return ids;
   const { items: unplaced, total } = counts.unplacedList;
-  if (!counts.unplacedListComplete || total !== unplaced.length) return null;
+  if (!counts.unplacedListComplete || total !== unplaced.length) {
+    if (!counts.unplacedList.omittedOriginsAreLogs || total === null || total <= unplaced.length) return null;
+    const witnesses = counts.unplacedList.eventWitnesses;
+    if (witnesses === undefined) return null;
+    for (const [id, key] of eventWitnesses(items, [])) {
+      const previous = witnesses.get(id);
+      if (key === null || (previous !== undefined && previous !== key)) ids.add(id);
+    }
+    return ids;
+  }
   if (unplaced.length === 0) return ids;
   const timed = originLookup(items, []);
   for (const [id, origins] of originLookup(items, unplaced)) {
@@ -285,6 +302,7 @@ function openDisabledReason(selected: DockSelected, paired: boolean): OpenDisabl
   switch (selected.status) {
     case "unmatchable":
     case "notRead":
+    case "unresolvedInput":
     case "ambiguous":
     case "notInTimeline":
       return selected.status;
@@ -336,16 +354,18 @@ export interface WindowRead {
   pairedCounts: DockCounts | null;
   /** The pair is an earlier session's, shown while a newer one is read. */
   updating: boolean;
-  /** One representative per origin, preferring a matching occurrence at the selected instant. */
+  /** Window keys distinguish strict log joins sharing one engine ID. */
+  idOf: (item: TimelineItem) => string;
+  sharedLogIds: ReadonlySet<string>;
   byId: Map<string, TimelineItem>;
   /** Distinct representatives in the order their origin ids first appeared. */
   items: TimelineItem[];
-  /** The origin ids of the entries that name the record. */
+  /** Window keys of the entries that name the record. */
   naming: ReadonlySet<string>;
   /** IDs with distinct record joins. No single representative can stand for them. */
   conflicts: ReadonlySet<string>;
   selected: DockSelected;
-  /** The selected event's origin id, when found. */
+  /** Selected window key. The engine ID remains on selected. */
   originId: string | null;
   /** Whether an entry's link to the event can be said: the event is found, or is known to be absent. */
   identified: boolean;
@@ -383,22 +403,29 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
   const paired = counts !== null && counts.builtFor === window.sessionKey;
   const pairedCounts = paired ? counts : null;
   const updating = pairedCounts !== null && pairedCounts.updating;
-  const byId = itemsByOriginId(window.items);
-  const unmatchable = isUnmatchableEvent(record);
-  const naming = unmatchable ? new Set<string>() : originsNaming(record, window.items);
+  let byId = itemsByOriginId(window.items);
+  const sharedLogIds = new Set<string>();
+  if (byId.size < window.items.length) {
+    for (const { origin } of window.items) {
+      if (origin.kind !== "log") continue;
+      const id = timelineOriginId(origin);
+      const other = byId.get(id)?.origin;
+      if (other?.kind === "log" && (other.component !== origin.component ||
+        other.machine !== origin.machine || other.bundle !== origin.bundle)) sharedLogIds.add(id);
+    }
+  }
+  const idOf = ({ origin }: TimelineItem) => {
+    const id = timelineOriginId(origin);
+    return origin.kind === "log" && sharedLogIds.has(id)
+      ? JSON.stringify([id, origin.component, origin.machine, origin.bundle])
+      : id;
+  };
+  if (sharedLogIds.size > 0) byId = itemsByOriginId(window.items, idOf);
+  const { naming, unresolvedInput, centered } = originsNaming(record, window.items, pairedCounts?.inputRecords);
   // Distinct matching origins remain ambiguous even when only one matches the instant.
   if (naming.size === 1) {
-    const id = [...naming][0]!;
-    let candidate = byId.get(id);
-    if (byId.size < window.items.length) {
-      const centered = window.items.filter((item) =>
-        item.timestampMs === center && timelineOriginId(item.origin) === id &&
-        originsNaming(record, [item]).has(id),
-      );
-      candidate = itemsByOriginId(centered).get(id);
-    }
-    if (candidate?.timestampMs === center) byId.set(id, candidate);
-    else naming.clear();
+    if (centered === undefined) naming.clear();
+    else byId.set(idOf(centered), centered);
   }
   const conflicts = new Set<string>();
   let candidates = naming.size;
@@ -417,24 +444,31 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
     if (!centerRead) candidateId = undefined;
   }
   const items = [...byId.values()];
-  const selected: DockSelected = unmatchable
-    ? { status: "unmatchable" }
-    : candidateId !== undefined
-      ? { status: "found", originId: candidateId }
-      : candidates > 1
-        ? { status: "ambiguous", candidates }
-        : window.complete
-          ? { status: "notInTimeline" }
-          : { status: "notRead" };
-  const usable =
-    selected.status === "unmatchable"
-      ? []
-      : selected.status === "ambiguous" || conflicts.size > 0
-        ? items.filter(({ origin }) => {
-            const id = timelineOriginId(origin);
-            return !conflicts.has(id) && (selected.status !== "ambiguous" || !naming.has(id));
-          })
-        : items;
+  const selected: DockSelected = unresolvedInput
+    ? { status: "unresolvedInput" }
+    : candidates === 0 && isUnmatchableEvent(record)
+      ? { status: "unmatchable" }
+      : candidateId !== undefined
+        ? { status: "found", originId: candidateId }
+        : candidates > 1
+          ? { status: "ambiguous", candidates }
+          : window.complete
+            ? { status: "notInTimeline" }
+            : { status: "notRead" };
+  // Selection reports the engine ID. Withholding and nearest-entry checks use the window key.
+  if (centered !== undefined && sharedLogIds.has(timelineOriginId(centered.origin))) {
+    naming.clear();
+    naming.add(idOf(centered));
+  }
+  const withholdCandidates = selected.status === "ambiguous" || selected.status === "unresolvedInput";
+  const usable = selected.status === "unmatchable"
+    ? []
+    : withholdCandidates || conflicts.size > 0
+      ? items.filter((item) => {
+          const id = idOf(item);
+          return !conflicts.has(id) && (!withholdCandidates || !naming.has(id));
+        })
+      : items;
   const scopeNarrowed =
     pairedCounts === null ||
     pairedCounts.scope?.archivedTextScoped === true ||
@@ -449,11 +483,13 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
     pairedCounts,
     updating,
     byId,
+    idOf,
+    sharedLogIds,
     items,
     naming,
     conflicts,
     selected,
-    originId: selected.status === "found" ? selected.originId : null,
+    originId: selected.status === "found" && centered !== undefined ? idOf(centered) : null,
     // An entry's link to the selected event can be said only when the event is identified.
     identified: selected.status === "found" || selected.status === "notInTimeline",
     usable,
@@ -485,6 +521,8 @@ export function buildDockModel(input: DockModelInput): DockModel {
     identified,
     conflicts,
     usable: drawItems,
+    idOf,
+    sharedLogIds,
     scopeNarrowed,
     unplacedTotal,
   } = windowRead;
@@ -492,9 +530,15 @@ export function buildDockModel(input: DockModelInput): DockModel {
   // ---- its rows, from the uncapped index of the SAME session ----
   const rowsByMember = pairedCounts === null ? null : pairedCounts.model.rowsByMember;
   const candidateRows = rowsByMember !== null && originId !== null ? (rowsByMember.get(originId) ?? []) : [];
-  const unverified = unverifiedLinks(window.items, pairedCounts);
-  const suppressLabels = unverified === null || unverified.size > 0;
-  const uncertainId = (id: string) => unverified === null || unverified.has(id);
+  const unverified = unverifiedLinks(window.items, pairedCounts, sharedLogIds);
+  const cutLogPreview = pairedCounts?.unplacedList.omittedOriginsAreLogs === true;
+  const suppressLabels = cutLogPreview || unverified === null || unverified.size > 0;
+  // The first page can verify an off-window member without giving it a position in this window.
+  const uncertainId = (id: string) => {
+    if (unverified === null || unverified.has(id)) return true;
+    if (!cutLogPreview || byId.has(id)) return false;
+    return typeof pairedCounts.unplacedList.eventWitnesses?.get(id) !== "string";
+  };
   const rows = suppressLabels
     ? candidateRows.filter((candidate) =>
         !candidate.memberIds.some(uncertainId) && !candidate.unresolvedMemberIds.some(uncertainId),
@@ -540,7 +584,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
       .slice(0, DOCK_MAX_LANES),
   );
   const drawable = drawItems.filter((item) => chosenLanes.has(laneKeyOf(item.origin)));
-  const drawableById = itemsByOriginId(drawable);
+  const drawableById = itemsByOriginId(drawable, idOf);
   const omittedSources = laneInfos.length - chosenLanes.size;
   const omittedSourceEntries = drawItems.length - drawable.length;
 
@@ -552,10 +596,24 @@ export function buildDockModel(input: DockModelInput): DockModel {
 
   // ---- context: everything else in the window, nearest the selected event first ----
   const context = drawable
-    .filter((item) => !readMembers.has(timelineOriginId(item.origin)))
-    .sort(compareByDistance<TimelineItem>(window.centerMs, (item) => timelineOriginId(item.origin)));
+    .filter((item) => !readMembers.has(idOf(item)))
+    .sort(compareByDistance<TimelineItem>(window.centerMs, idOf));
   const drawnContext = context.slice(0, DOCK_NEARBY_MARKER_CAP);
-  const allContextCount = drawItems.filter((item) => !readMembers.has(timelineOriginId(item.origin))).length;
+  const allContextCount = drawItems.filter((item) => !readMembers.has(idOf(item))).length;
+
+  // Nearby labels need only a positive witness. Check the drawn entries' indexed rows.
+  const verifiedNearby = new Map<string, number>();
+  if (cutLogPreview && rowsByMember !== null) {
+    for (const item of drawnContext) {
+      const id = idOf(item);
+      if (uncertainId(id)) continue;
+      const linked = rowsByMember.get(id)?.some((candidate) => candidate.edges.some(({ left, right, strength }) =>
+        right !== null && left !== right && isLinking(strength) &&
+        ((left === id && !uncertainId(right)) || (right === id && !uncertainId(left))),
+      ));
+      if (linked) verifiedNearby.set(id, 1);
+    }
+  }
 
   const plot = buildChainPlot({
     chain: part,
@@ -570,13 +628,16 @@ export function buildDockModel(input: DockModelInput): DockModel {
     gaps: pairedCounts === null ? UNKNOWN_CORRELATION_GAPS : pairedCounts.gaps,
     window: { startMs: window.startMs, endMs: window.endMs },
     nearby: drawnContext,
+    nearbyId: idOf,
     linkPartners: pairedCounts === null || unverified === null
       ? undefined
-      : unverified.size === 0
-        ? pairedCounts.linkPartners
-        : linkPartnerCounts(pairedCounts.model.linkedPairs.filter(
-            ({ left, right }) => !unverified.has(left) && !unverified.has(right),
-          )),
+      : cutLogPreview
+        ? verifiedNearby
+        : unverified.size === 0
+          ? pairedCounts.linkPartners
+          : linkPartnerCounts(pairedCounts.model.linkedPairs.filter(
+              ({ left, right }) => !unverified.has(left) && !unverified.has(right),
+            )),
     selectionIdentified: identified && !withheld,
     selectedMemberId: originId,
   });
@@ -642,11 +703,15 @@ export function buildDockModel(input: DockModelInput): DockModel {
   const facts = new Map<string, MarkerFacts>();
   for (const marker of [...plot.members, ...plot.nearby]) {
     const isSelected = marker.id === originId;
-    const resolution: MarkerSelectability = isSelected
-      ? "selected"
-      : marker.kind === "log"
-        ? "logLine"
-        : "event";
+    const origin = drawableById.get(marker.id)?.origin;
+    let resolution: MarkerSelectability = "event";
+    if (isSelected) resolution = "selected";
+    else if (marker.kind === "log") {
+      resolution = pairedCounts?.inputRecords === undefined ? "unresolvedInput" : "logLine";
+    } else if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
+      const submitted = pairedCounts?.inputRecords?.[origin.inputOrdinal];
+      if (submitted === undefined || !eventOriginAgrees(origin, submitted)) resolution = "unresolvedInput";
+    }
     facts.set(marker.id, {
       role: isSelected ? "selected" : marker.role === "member" ? "member" : "nearby",
       reason: marker.role === "nearby" ? reasonFor(marker) : null,
@@ -682,6 +747,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
   if (input.unreadSources) push(UNREAD_SOURCES_NOTE);
   if (selected.status === "notInTimeline") push(NOT_IN_TIMELINE_NOTE);
   if (selected.status === "notRead") push(NOT_READ_NOTE);
+  if (selected.status === "unresolvedInput") push(UNRESOLVED_INPUT_NOTE);
   if (selected.status === "ambiguous") push(ambiguousEventNote(selected.candidates));
   if (selected.status === "unmatchable") push(unmatchableNote(windowItems, window.halfWidthMs));
   if (dockRow !== null) {
@@ -747,6 +813,7 @@ export function buildDockModel(input: DockModelInput): DockModel {
     moreNearbyText: moreText(moreNearby, window.complete),
     plot,
     facts,
+    markerItems: drawableById,
     notices,
     empty,
     open,
@@ -763,6 +830,8 @@ export function selectabilityPhrase(selectability: MarkerSelectability, kind: Pl
   switch (selectability) {
     case "event":
       return "activate to select this event";
+    case "unresolvedInput":
+      return `the original ${kind} record cannot be verified, so activating it selects nothing`;
     case "logLine":
       return "activate to select this log line's record when exactly one is loaded";
     case "log":
@@ -818,14 +887,21 @@ export function resolveMarkerClick(
   records: readonly EvtxRecord[],
   citedRecord?: EvtxRecord,
   untimedOnly = false,
+  inputRecords?: readonly EvtxRecord[],
 ): MarkerClick {
   if (origin.kind === "log") {
+    const cited = inputRecords === undefined ? undefined : resolveLogMarkerRecord(origin, inputRecords, untimedOnly);
+    if (cited?.kind === "nothing") return cited;
     const match = resolveLogMarkerRecord(origin, records, untimedOnly);
     if (match.kind === "nothing") return match;
+    if (cited !== undefined && match.record !== cited.record) return { kind: "nothing", selectability: "notLoaded" };
     if (citedRecord !== undefined && match.record !== citedRecord) return { kind: "nothing", selectability: "notLoaded" };
     return { kind: "select", recordId: match.record.id };
   }
-  const resolution = resolveOriginRecords(origin, buildEvidenceIndex(records));
+  const resolution = resolveOriginRecords(origin, buildOriginIndex(records, inputRecords));
+  if (origin.inputOrdinal !== undefined && resolution.kind === "unresolvedInput") {
+    return { kind: "nothing", selectability: "unresolvedInput" };
+  }
   if (resolution.kind === "noUsableIdentity") return { kind: "nothing", selectability: "noIdentity" };
   if (resolution.kind === "matches" && resolution.records.length === 1) {
     return { kind: "select", recordId: (resolution.records[0] as EvtxRecord).id };
@@ -842,10 +918,8 @@ export function resolveSessionMarkerClick(
   inputRecords: readonly EvtxRecord[] | undefined,
   records: readonly EvtxRecord[],
 ): MarkerClick {
-  if (origin.kind === "event") return resolveMarkerClick(origin, records);
-  if (inputRecords === undefined) return { kind: "nothing", selectability: "notLoaded" };
-  const cited = resolveLogMarkerRecord(origin, inputRecords);
-  return cited.kind === "match" ? resolveMarkerClick(origin, records, cited.record) : cited;
+  if (origin.kind === "log" && inputRecords === undefined) return { kind: "nothing", selectability: "unresolvedInput" };
+  return resolveMarkerClick(origin, records, undefined, false, inputRecords);
 }
 
 /**

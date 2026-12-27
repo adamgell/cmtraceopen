@@ -17,6 +17,7 @@ import { identityReference, sourceReference, timelineReference } from "./evtx-en
 import { bundleOfSource } from "./evtx-collector-bundle";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import {
+  buildOriginIndex as indexOf,
   isUnmatchableEvent,
   itemsByOriginId,
   logOriginNamesRecord,
@@ -128,7 +129,9 @@ function itemOf(origin: TimelineOrigin, timestampMs = 1_000): TimelineItem {
   return { timestampMs, severity: "info", message: "m", origin };
 }
 
-const indexOf = (records: EvtxRecord[]) => buildEvidenceIndex(records);
+function unplacedOf(origin: TimelineOrigin, message: string) {
+  return { origin, reason: "missingTimestamp" as const, message };
+}
 
 /** The engine reported no coverage gap and the preview shows all of them (none). */
 const CLEAR_GAPS = classifyCoverageGaps([], 0);
@@ -269,12 +272,70 @@ describe("resolveOriginRecords: the strict field join", () => {
     expect(soleRecordForOrigin(originOf(b), index)).toBe(b);
   });
 
+  it("retains the input position through placed and unplaced decoding", () => {
+    const origin = originOf(record(42), { inputOrdinal: 0 });
+    const timeline = assertUnifiedTimelineShape({
+      items: [itemOf(origin)],
+      unplaced: [unplacedOf({ ...origin, inputOrdinal: 2 }, "m")],
+      edges: [], coverageGaps: [],
+    });
+    expect(timeline.items[0]?.origin).toMatchObject({ inputOrdinal: 0 });
+    expect(timeline.unplaced[0]?.origin).toMatchObject({ inputOrdinal: 2 });
+  });
+
+  it.each([-1, 0.5, 2 ** 53, "0", null])("rejects invalid input position %s", (inputOrdinal) => {
+    const origin = { ...originOf(record(42)), inputOrdinal };
+    expect(() => assertUnifiedTimelineShape({
+      items: [{ ...itemOf(originOf(record(42))), origin }],
+      unplaced: [], edges: [], coverageGaps: [],
+    })).toThrow(/inputOrdinal/);
+  });
+
   it("reports identical duplicates, such as the same archive loaded twice, as one ambiguous reference with every candidate", () => {
     const first = record(42);
     const twin = record(42);
     const resolution = resolveOriginRecords(originOf(first), indexOf([first, twin]));
     expect(resolution).toEqual({ kind: "matches", records: [first, twin] });
     expect(soleRecordForOrigin(originOf(first), indexOf([first, twin]))).toBeNull();
+  });
+
+  it("addresses an exact archive copy across reordering, renumbering and removal", () => {
+    const first = record(42, { sourceLabel: "same.zip::System.evtx" });
+    const twin = { ...first };
+    const text = { ...first, originKind: "log" as const };
+    const inputs = [first, text, twin];
+    first.id = 8;
+    twin.id = 3;
+    const index = indexOf([twin, text, first], inputs);
+    const origin = originOf(first, { inputOrdinal: 0 });
+    expect(soleRecordForOrigin(origin, index)).toBe(first);
+    expect(soleRecordForOrigin({ ...origin, inputOrdinal: 2 }, index)).toBe(twin);
+    expect(soleRecordForOrigin({ ...origin, inputOrdinal: 1 }, index)).toBeNull();
+    expect(soleRecordForOrigin({ ...origin, inputOrdinal: 3 }, index)).toBeNull();
+    expect(resolveOriginRecords(origin, indexOf([twin], inputs))).toEqual({ kind: "matches", records: [] });
+    expect(resolveOriginRecords(origin, indexOf([twin]))).toEqual({ kind: "unresolvedInput" });
+    expect(soleRecordForOrigin(origin, indexOf([twin, text], [text]))).toBeNull();
+    const unrelated = record(43, { sourceLabel: first.sourceLabel });
+    expect(soleRecordForOrigin(origin, indexOf([twin, unrelated], [unrelated]))).toBeNull();
+    const foreign = { ...first, sourceLabel: "other.zip::System.evtx" };
+    expect(soleRecordForOrigin(origin, indexOf([first, foreign], [foreign]))).toBeNull();
+  });
+
+  it("distinguishes a missing event ID from zero when verifying an input slot", () => {
+    for (const eventIdMissing of [true, false]) {
+      const row = record(42, { eventId: 0, eventIdMissing });
+      const origin = originOf(row, { inputOrdinal: 0, eventIdMissing });
+      const index = indexOf([row], [row]);
+      expect(soleRecordForOrigin(origin, index)).toBe(row);
+      expect.soft(resolveOriginRecords({ ...origin, eventIdMissing: !eventIdMissing }, index))
+        .toEqual({ kind: "unresolvedInput" });
+    }
+  });
+
+  it("uses an exact slot even when a provider omitted the record number", () => {
+    const row = record(0, { eventRecordIdText: null });
+    const origin = originOf(row, { inputOrdinal: 0 });
+    expect(soleRecordForOrigin(origin, indexOf([row], [row]))).toBe(row);
   });
 
   it("is not a record for a text-log origin", () => {
@@ -803,6 +864,55 @@ describe("linkCountsByRecord", () => {
     gaps,
   });
 
+  it.each([true, false])("does not reassign an ordinal-free session origin after removal (twin in input: %s)", (inInput) => {
+    const removed = record(42, { sourceLabel: "same.zip::System.evtx", timestampEpoch: null });
+    const twin = { ...removed, id: 2 };
+    const log = { ...removed, id: 3, originKind: "log" as const };
+    const other = record(43, { channel: "Application" });
+    const inputs = inInput ? [other, log, removed, twin] : [other, log, removed];
+    const loaded = [twin, log, other];
+    const index = indexOf(loaded, inputs);
+    const origin = originOf(removed);
+    const id = timelineOriginId(origin);
+    const origins = originLookup([], [unplacedOf(origin, removed.message)]);
+
+    expect(soleRecordForOrigin(originOf(other, { inputOrdinal: 0 }), index)).toBe(other);
+    expect(soleRecordForOrigin(originOf(other), index)).toBe(other);
+    expect(soleRecordForOrigin(origin, indexOf(loaded))).toBe(twin);
+    expect.soft(soleRecordForOrigin(origin, index)).toBeNull();
+    const scope = scopeForChain(
+      { memberIds: [id], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+    );
+    expect.soft(scope.records).toEqual([]);
+    const result = linkCountsByRecord(new Map([[id, 1]]), origins, index, complete(loaded));
+    expect.soft(result.counts.has(twin)).toBe(false);
+    expect.soft(recordLinkStatus(result, twin)).toEqual({ kind: "unknown" });
+    expect(recordLinkStatus(result, other)).toEqual({ kind: "none" });
+  });
+
+  it("checks a field match against the session before considering new copies", () => {
+    const first = record(42);
+    const twin = { ...first, id: 2 };
+    expect(soleRecordForOrigin(originOf(first), indexOf([first, twin], [first]))).toBe(first);
+    expect(soleRecordForOrigin(originOf(first), indexOf([first], []))).toBeNull();
+  });
+
+  it("counts links and scopes only the addressed archive copy", () => {
+    const first = record(42, { sourceLabel: "same.zip::System.evtx" });
+    const twin = { ...first, id: 2 };
+    const loaded = [twin, first];
+    const index = indexOf(loaded, [first, twin]);
+    const origins = new Map([["copy", originOf(twin, { inputOrdinal: 1 })]]);
+    const result = linkCountsByRecord(new Map([["copy", 2]]), origins, index, complete(loaded));
+    expect(result.counts.get(twin)).toBe(2);
+    expect(result.counts.has(first)).toBe(false);
+    const scope = scopeForChain(
+      { memberIds: ["copy"], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+    );
+    expect(scope.records).toHaveLength(1);
+    expect(scope.records[0]).toBe(twin);
+  });
+
   it("gives each record the partners of the one origin it names, held by object", () => {
     const a = fixturePair(1);
     const b = fixturePair(2);
@@ -1018,6 +1128,88 @@ describe("linkCountsByRecord", () => {
     expect(recordLinkStatus(result, quiet.source)).toEqual({ kind: "none" });
   });
 
+  it("keeps identical joins at different input slots ambiguous regardless of placement", () => {
+    const a = fixturePair(1);
+    const first = originOf(a.source, { stableId: rid(1), inputOrdinal: 0 });
+    const second = { ...first, inputOrdinal: 1 };
+    const loaded = [a.source, { ...a.source, id: 2 }];
+    const index = indexOf(loaded, loaded);
+    const unplaced = unplacedOf(second, a.source.message);
+    for (const origins of [
+      originLookup([itemOf(first), itemOf(second)], []),
+      originLookup([itemOf(first)], [unplaced]),
+      originLookup([], [{ ...unplaced, origin: first }, unplaced]),
+    ]) {
+      const scope = scopeForChain(
+        { memberIds: [rid(1)], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+      );
+      expect.soft(scope.counts.ambiguous).toBe(1);
+      expect.soft(new Set(scope.records)).toEqual(new Set(loaded));
+      const result = linkCountsByRecord(new Map([[rid(1), 1]]), origins, index, complete(loaded));
+      for (const row of loaded) expect.soft(recordLinkStatus(result, row)).toEqual({ kind: "unknown" });
+    }
+  });
+
+  it("does not assign a shared origin to the remaining twin after one input slot is removed", () => {
+    const { source: first } = fixturePair(1);
+    const twin = { ...first, id: 2 };
+    const loaded = [twin];
+    const index = indexOf(loaded, [first, twin]);
+    const removed = originOf(first, { stableId: rid(1), inputOrdinal: 0 });
+    const present = { ...removed, inputOrdinal: 1 };
+    const chain = { memberIds: [rid(1)], unresolvedMemberIds: [] };
+    const solo = scopeForChain(chain, originLookup([itemOf(removed)], []), index, { edgeInputComplete: true });
+    expect(solo.counts.notLoaded).toBe(1);
+    for (const [placed, unplaced] of [[removed, present], [present, removed]] as const) {
+      const origins = originLookup([itemOf(placed)], [unplacedOf(unplaced, first.message)]);
+      const scope = scopeForChain(chain, origins, index, { edgeInputComplete: true });
+      expect.soft(scope.references).toEqual([]);
+      expect.soft(scope.counts.unresolved).toBe(1);
+      const result = linkCountsByRecord(new Map([[rid(1), 1]]), origins, index, complete(loaded));
+      expect.soft(recordLinkStatus(result, twin)).toEqual({ kind: "unknown" });
+    }
+  });
+
+  it("keeps a placed join unresolved when an identical unplaced join contradicts its input slot", () => {
+    const a = fixturePair(1);
+    const placed = originOf(a.source, { stableId: rid(1), inputOrdinal: 0 });
+    const loaded = [a.source, fixturePair(2).source];
+    const index = indexOf(loaded, loaded);
+    const origins = originLookup([itemOf(placed)], [
+      unplacedOf({ ...placed, inputOrdinal: 1 }, a.source.message),
+    ]);
+    const scope = scopeForChain(
+      { memberIds: [rid(1)], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+    );
+    expect.soft(scope.records).toEqual([]);
+    expect.soft(scope.counts.unresolved).toBe(1);
+    const result = linkCountsByRecord(new Map([[rid(1), 1]]), origins, index, complete(loaded));
+    for (const row of loaded) expect.soft(recordLinkStatus(result, row)).toEqual({ kind: "unknown" });
+  });
+
+  it("does not reduce conflicting unplaced input slots to a single verified member", () => {
+    const a = fixturePair(1);
+    const first = record(2, { eventId: 102, timestampEpoch: null });
+    const second = { ...first, id: 3, provider: "Other" };
+    const loaded = [a.source, first, second];
+    const index = indexOf(loaded, loaded);
+    for (const candidates of [[first, second], [second, first]]) {
+      const origins = originLookup([a.item], candidates.map((row) =>
+        unplacedOf(originOf(row, { stableId: rid(2), inputOrdinal: 1 }), row.message),
+      ));
+      const scope = scopeForChain(
+        { memberIds: [rid(2)], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+      );
+      expect.soft(scope.records).toEqual([]);
+      expect.soft(scope.counts.unresolved).toBe(1);
+      const result = linkCountsByRecord(
+        linkPartnerCounts([{ left: rid(1), right: rid(2) }]), origins, index, complete(loaded),
+      );
+      expect.soft(recordLinkStatus(result, first)).toEqual({ kind: "unknown" });
+      expect.soft(recordLinkStatus(result, second)).toEqual({ kind: "unknown" });
+    }
+  });
+
   it.each([{ provider: "Other" }, { eventId: 999 }, { eventIdMissing: true }])("keeps every unplaced candidate sharing an origin ID (%o)", (difference) => {
     const a = fixturePair(1);
     const first = record(2, { eventId: 0, timestampEpoch: null });
@@ -1123,6 +1315,57 @@ describe("linkCountsByRecord", () => {
       return { linked, partner, uncorrelated, quiet, loaded, origins, partners, items };
     }
     const gapOn = (id: string, reason = FAN_OUT) => ({ source: id, reason });
+
+    it.each(["link", "gap"])("limits uncertainty to the claimed lane and the conflicting slot for a %s", (kind) => {
+      const slot = record(42);
+      const claimed = record(42, { id: 2, channel: "Application" });
+      const sibling = record(43);
+      const other = record(44, { channel: "Security" });
+      const loaded = [claimed, sibling, slot, other];
+      const index = indexOf(loaded, [slot, claimed, sibling, other]);
+      const conflict = originOf(claimed, { inputOrdinal: 0 });
+      const origins = new Map([
+        ["conflict", conflict],
+        ["verified", originOf(slot, { inputOrdinal: 0 })],
+      ]);
+      const partners = new Map<string, number>();
+      if (kind === "link") partners.set("conflict", 2);
+      const gaps = kind === "gap" ? classifyCoverageGaps([gapOn("conflict")], 1) : CLEAR_GAPS;
+      const counts = () => linkCountsByRecord(partners, origins, index, complete(loaded, gaps));
+
+      expect(resolveOriginRecords(conflict, index)).toEqual({ kind: "unresolvedInput" });
+      const result = counts();
+      expect(result.counts.size).toBe(0);
+      expect(recordLinkStatus(result, claimed)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(result, sibling)).toEqual({ kind: "none" });
+      expect(recordLinkStatus(result, other)).toEqual({ kind: "none" });
+      expect(recordLinkStatus(result, slot)).toEqual({ kind: "unknown" });
+
+      partners.set("verified", 1);
+      expect(recordLinkStatus(counts(), slot)).toEqual({ kind: "linked", count: 1, atLeast: true });
+    });
+
+    it.each(["link", "gap"])("keeps an invalid input slot unknown for a %s", (kind) => {
+      const row = record(42);
+      const twin = { ...row, id: 2 };
+      const loaded = [row, twin];
+      const origins = new Map([
+        ["ok", originOf(row, { inputOrdinal: 0 })],
+        ["invalid", originOf(twin, { inputOrdinal: 2 })],
+      ]);
+      const partners = new Map([["ok", 1]]);
+      if (kind === "link") partners.set("invalid", 2);
+      const gaps = kind === "gap" ? classifyCoverageGaps([gapOn("invalid")], 1) : CLEAR_GAPS;
+      const index = indexOf(loaded, loaded);
+      const counts = linkCountsByRecord(partners, origins, index, complete(loaded, gaps));
+      expect(recordLinkStatus(counts, twin)).toEqual({ kind: "unknown" });
+      expect(recordLinkStatus(counts, row)).toEqual({ kind: "linked", count: 1, atLeast: true });
+      const scope = scopeForChain(
+        { memberIds: ["invalid"], unresolvedMemberIds: [] }, origins, index, { edgeInputComplete: true },
+      );
+      expect(scope.counts.unresolved).toBe(1);
+      expect(scope.counts.notLoaded).toBe(0);
+    });
 
     it.each([{ provider: "Other" }, { eventIdMissing: true }])(
       "keeps a distinct unplaced candidate of a placed gap origin (%o)",
@@ -2313,9 +2556,9 @@ describe("originsNaming: the origins of a list of entries that name one record (
   it("names an event record by the origin whose fields are the record's own, and no other", () => {
     const [one, two] = [record(1), record(2)];
     const items = [itemOf(originOf(one)), itemOf(originOf(two))];
-    expect(originsNaming(one, items)).toEqual(new Set([idOf(originOf(one))]));
-    expect(originsNaming(two, items)).toEqual(new Set([idOf(originOf(two))]));
-    expect(originsNaming(record(3), items)).toEqual(new Set());
+    expect(originsNaming(one, items).naming).toEqual(new Set([idOf(originOf(one))]));
+    expect(originsNaming(two, items).naming).toEqual(new Set([idOf(originOf(two))]));
+    expect(originsNaming(record(3), items).naming).toEqual(new Set());
   });
 
   it("does not name a selected row from conflicting untimed origins with the same stable ID", () => {
@@ -2327,7 +2570,7 @@ describe("originsNaming: the origins of a list of entries that name one record (
         origin, reason: "missingTimestamp" as const, message: selected.message,
       })));
       expect(lookup.size).toBe(1);
-      expect(originsNaming(selected, lookup.values())).toEqual(new Set());
+      expect(originsNaming(selected, lookup.values()).naming).toEqual(new Set());
     }
   });
 
@@ -2337,29 +2580,29 @@ describe("originsNaming: the origins of a list of entries that name one record (
       itemOf(originOf(one, { stableId: "copy-a" })),
       itemOf(originOf(one, { stableId: "copy-b" })),
     ];
-    expect(originsNaming(one, items)).toEqual(new Set(["copy-a", "copy-b"].map((stableId) => idOf(originOf(one, { stableId })))));
-    expect(originsNaming(one, items).size).toBe(2);
+    expect(originsNaming(one, items).naming).toEqual(new Set(["copy-a", "copy-b"].map((stableId) => idOf(originOf(one, { stableId })))));
+    expect(originsNaming(one, items).naming.size).toBe(2);
   });
 
   it("never reads a stable id: an origin with the record's number but another field does not name it", () => {
     const one = record(1);
-    expect(originsNaming(one, [itemOf(originOf(one, { channel: "Security" }))])).toEqual(new Set());
-    expect(originsNaming(one, [itemOf(originOf(one, { recordId: 2, recordIdText: "2" }))])).toEqual(new Set());
+    expect(originsNaming(one, [itemOf(originOf(one, { channel: "Security" }))]).naming).toEqual(new Set());
+    expect(originsNaming(one, [itemOf(originOf(one, { recordId: 2, recordIdText: "2" }))]).naming).toEqual(new Set());
   });
 
   it("names an archive text row by the strict log matcher, and an event origin never names it", () => {
     const row = logRecord(7);
     const items = [itemOf(logOrigin(7)), itemOf(logOrigin(8)), itemOf(originOf(record(7)))];
-    expect(originsNaming(row, items)).toEqual(new Set([idOf(logOrigin(7))]));
-    expect(originsNaming(row, [itemOf(logOrigin(7, { file: "C:\\Logs\\Other.log" }))])).toEqual(new Set());
+    expect(originsNaming(row, items).naming).toEqual(new Set([idOf(logOrigin(7))]));
+    expect(originsNaming(row, [itemOf(logOrigin(7, { file: "C:\\Logs\\Other.log" }))]).naming).toEqual(new Set());
   });
 
   it("never lets a log origin name an event record", () => {
-    expect(originsNaming(record(7), [itemOf(logOrigin(7))])).toEqual(new Set());
+    expect(originsNaming(record(7), [itemOf(logOrigin(7))]).naming).toEqual(new Set());
   });
 
   it("names nothing from no entries", () => {
-    expect(originsNaming(record(1), [])).toEqual(new Set());
+    expect(originsNaming(record(1), []).naming).toEqual(new Set());
   });
 
   it("is the one definition: the dock model imports it and holds no copy", () => {

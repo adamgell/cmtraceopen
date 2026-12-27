@@ -398,6 +398,7 @@ fn bounded_identity_releases_the_oversized_allocation() {
 #[test]
 fn tied_native_previews_keep_the_same_navigation_endpoints() {
     use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::TimelineOrigin;
 
     let first = activity_event();
     let mut other = first.clone();
@@ -406,10 +407,96 @@ fn tied_native_previews_keep_the_same_navigation_endpoints() {
     let interleaved = build(&[], &[first.clone(), other.clone(), first.clone()]);
     let reversed = build(&[], &[other, first.clone(), first]);
     assert_eq!(grouped.edges.len(), 1);
-    for permuted in [interleaved, reversed] {
+    for (permuted, positions) in [(interleaved, [0, 2, 1]), (reversed, [1, 2, 0])] {
         assert_eq!(grouped.edges, permuted.edges);
-        assert_eq!(grouped.items, permuted.items);
+        let mut expected = grouped.items.clone();
+        for item in &mut expected {
+            let TimelineOrigin::Event { input_ordinal, .. } = &mut item.origin else {
+                panic!("expected an event");
+            };
+            *input_ordinal = Some(positions[input_ordinal.unwrap()]);
+        }
+        assert_eq!(expected, permuted.items);
     }
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn standalone_timeline_events_have_no_input_ordinal_before_or_after_append() {
+    use app_lib::event_log::timeline::{append, from_event};
+    use cmtraceopen_parser::unified_timeline::{merge, TimelineOrigin};
+
+    let ordinal = |origin: &TimelineOrigin| match origin {
+        TimelineOrigin::Event { input_ordinal, .. } => *input_ordinal,
+        _ => panic!("expected an event origin"),
+    };
+    let placed = from_event(&activity_event()).unwrap();
+    let mut untimed = activity_event();
+    untimed.event_record_id = 1235;
+    untimed.timestamp_epoch = None;
+    let unplaced = *from_event(&untimed).unwrap_err();
+    assert_eq!(ordinal(&placed.origin), None);
+    assert_eq!(ordinal(&unplaced.origin), None);
+
+    let mut timeline = merge([placed], [unplaced], 0);
+    let mut submitted = activity_event();
+    submitted.event_record_id = 1236;
+    submitted.timestamp_epoch = Some(2_000);
+    append(&mut timeline, &[], &[submitted]);
+    assert_eq!(timeline.input_record_count, 1);
+    assert_eq!(ordinal(&timeline.items[0].origin), None);
+    assert_eq!(ordinal(&timeline.unplaced[0].origin), None);
+    assert_eq!(ordinal(&timeline.items[1].origin), Some(0));
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn remerged_timeline_preserves_trailing_archive_slots_across_appends() {
+    use app_lib::event_log::models::EvtxOriginKind;
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::{self, merge, TimelineOrigin};
+
+    let mut archive = activity_event();
+    archive.origin_kind = EvtxOriginKind::Log;
+    let built = build(&[], &[activity_event(), archive]);
+    let mut timeline = merge(built.items, built.unplaced, built.input_record_count);
+    unified_timeline::append(&mut timeline, &[]);
+    assert_eq!(timeline.input_record_count, 2);
+
+    let mut next = activity_event();
+    next.event_record_id = 1235;
+    next.timestamp_epoch = Some(2_000);
+    append(&mut timeline, &[], &[next]);
+    let ordinals: Vec<_> = timeline
+        .items
+        .iter()
+        .filter_map(|item| match &item.origin {
+            TimelineOrigin::Event { input_ordinal, .. } => *input_ordinal,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ordinals, [0, 2]);
+    assert_eq!(timeline.input_record_count, 3);
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn restored_timeline_requires_input_record_count_but_accepts_zero() {
+    use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::UnifiedTimeline;
+
+    let zero = serde_json::to_value(build(&[], &[])).unwrap();
+    assert_eq!(zero["inputRecordCount"], 0);
+    let restored: UnifiedTimeline = serde_json::from_value(zero).unwrap();
+    assert_eq!(restored.input_record_count, 0);
+
+    let mut incomplete = serde_json::to_value(build(&[], &[activity_event()])).unwrap();
+    let fields = incomplete.as_object_mut().unwrap();
+    assert_eq!(
+        fields.remove("inputRecordCount"),
+        Some(serde_json::json!(1))
+    );
+    assert!(serde_json::from_value::<UnifiedTimeline>(incomplete).is_err());
 }
 
 #[cfg(feature = "event-log")]

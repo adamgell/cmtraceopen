@@ -28,6 +28,7 @@ import { timelineTextMatches } from "./evtx-insights-data";
 import { showArchiveRecord } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import type { CorrelationSizes } from "./evtx-correlation-sizes";
+import type { EvtxRecord } from "./types";
 import {
   OPEN_IN_LOG_VIEWER_LABEL,
   WAIT_FOR_UPDATE_REASON,
@@ -48,6 +49,7 @@ import { useRailTextColors } from "./evtx-rail-text";
 interface EvtxUnplacedListProps {
   /** The engine's unplaced list and its count, from the model on show. Null is no run: nothing to show. */
   list: UnplacedListInput | null;
+  inputRecords: readonly EvtxRecord[];
   /** The correlation data is being rebuilt, so this list belongs to an earlier session. */
   updating: boolean;
   sizes: CorrelationSizes;
@@ -72,7 +74,7 @@ function archiveSourceMatcher({ records, archiveMembers }: Pick<ReturnType<typeo
     return false;
   };
 }
-export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEscape }: EvtxUnplacedListProps) {
+export function EvtxUnplacedList({ list, inputRecords, updating, sizes, onReply, onFail, onEscape }: EvtxUnplacedListProps) {
   const { cardSecondary } = useRailTextColors();
   const view = useMemo(() => describeUnplaced(list), [list]);
   const copyRequest = useRef(0);
@@ -212,7 +214,7 @@ export function EvtxUnplacedList({ list, updating, sizes, onReply, onFail, onEsc
                   label={`${row.label}, ${row.position}`}
                   updating={updating}
                   fontSize={sizes.lane}
-                  navigation={{ records, show: showArchiveRecord, untimedOnly: true }}
+                  navigation={{ records, inputRecords, show: showArchiveRecord, untimedOnly: true }}
                 />
               )}
               {!isArchiveLog && availability !== null && (

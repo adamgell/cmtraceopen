@@ -63,10 +63,11 @@ import {
 } from "./evtx-correlation-copy";
 import { chainCountForGaps, linkingChainCount, type CorrelationChain } from "./evtx-correlation-chains";
 import {
+  buildOriginIndex,
   resolveOriginRecords,
 } from "./evtx-correlation-origin-index";
 import { resolveSessionMarkerClick } from "./evtx-correlation-dock-model";
-import { filterTableToChain, loadedEvidenceIndex } from "./evtx-correlation-actions";
+import { filterTableToChain } from "./evtx-correlation-actions";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import {
   lossStillTrue,
@@ -159,6 +160,7 @@ const useStyles = makeStyles({
 
 /** Why a click on a log entry's marker selected nothing (an archive text row is selected, so these are the rest). */
 const LOG_ENTRY_NO_SELECTION: Record<Extract<ReturnType<typeof resolveSessionMarkerClick>, { kind: "nothing" }>["selectability"], string> = {
+  unresolvedInput: "The original log record could not be verified, so no record is selected.",
   log: "This is a line of a log file with no record in the grid, so no record is selected.",
   notLoaded: "No loaded log record matches this entry, so no record is selected.",
   ambiguous: "More than one loaded log record matches this entry, so none is selected.",
@@ -874,10 +876,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         reply("This entry cannot be matched to a unique origin, so no record is selected.");
         return;
       }
-      const resolution = resolveOriginRecords(origin, loadedEvidenceIndex());
+      const resolution = resolveOriginRecords(origin, buildOriginIndex(useEvtxStore.getState().records, data.inputRecords));
       if (resolution.kind === "notEvent") return; // a log entry was handled above
       if (resolution.kind === "noUsableIdentity") {
         reply("This entry has no usable record identity, so no record is selected.");
+      } else if (resolution.kind === "unresolvedInput") {
+        reply("The original input record could not be verified, so no record is selected.");
       } else if (resolution.records.length === 1) {
         setActionMessage(null);
         selectRecordAndShowDetails((resolution.records[0] as { id: number }).id);
@@ -891,9 +895,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   );
 
   const filterToChain = () => {
-    if (chain === null || model === null || !hasItems) return;
+    if (data.updating || chain === null || model === null || !hasItems) return;
     // The button that was pressed unmounts with this view, so focus goes to the Table tab first.
-    const result = filterTableToChain({ chain, origins, edgeInputComplete: model.edgeInputComplete });
+    const result = filterTableToChain({ chain, origins, inputRecords: data.inputRecords, edgeInputComplete: model.edgeInputComplete });
     if (!result.applied) {
       fail(result.text);
       return;
@@ -1156,6 +1160,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           <>
             <EvtxUnplacedList
               list={data.unplacedList}
+              inputRecords={data.inputRecords}
               updating={data.updating}
               sizes={sizes}
               onReply={reply}
