@@ -395,10 +395,8 @@ export function describeScopeCounts(
   }
   const unresolved = counts.unresolved ?? 0;
   if (unresolved > 0) {
-    // No absence is claimed: the record these name was never looked for, so it may well be loaded.
-    sentences.push(
-      `${entries(unresolved)} could not be matched to a record because ${unresolved === 1 ? "its timeline item was" : "their timeline items were"} not read.`,
-    );
+    // An unread item and an unverifiable submitted position both count as unresolved.
+    sentences.push(`${entries(unresolved)} could not be matched to a record.`);
   }
   if (counts.unattributed) {
     const n = counts.unattributed;
