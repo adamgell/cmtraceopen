@@ -905,6 +905,31 @@ fn public_update_export_protects_raw_timestamp_text_beside_valid_utc() {
 }
 
 #[test]
+fn restricted_named_error_codes_are_indistinguishable() {
+    use cmtraceopen_parser::intune::device::windows::updates::{UpdateOutcome, NAMED_ERROR_CODE};
+
+    let (mut snapshot, _, _) = analyze("scan-failure");
+    let codes = ["0x80070005", "4294967295"];
+    let [first, second] = codes.map(|code| {
+        let scan = &mut snapshot.update_chain.unkeyed_observations[0];
+        scan.context.sensitivity = IntuneSensitivity::Restricted;
+        scan.named_data = vec![IntuneNamedValue {
+            name: NAMED_ERROR_CODE.into(),
+            value: code.into(),
+        }];
+        let exported = redacted_export_projection(&snapshot).unwrap();
+        assert_eq!(exported.update_chain.state, UpdateChainState::ScanFailed);
+        let scan = &exported.update_chain.unkeyed_observations[0];
+        assert_eq!(scan.outcome, UpdateOutcome::Failed);
+        serde_json::to_string(&exported).unwrap()
+    });
+    assert!(first == second, "Restricted error codes changed the export");
+    for code in codes {
+        assert!(!first.contains(code));
+    }
+}
+
+#[test]
 fn public_update_export_bounds_named_windows_error_codes() {
     use cmtraceopen_parser::intune::device::windows::updates::NAMED_ERROR_CODE;
 
@@ -936,6 +961,31 @@ fn public_update_export_bounds_named_windows_error_codes() {
         values,
         [raw[0], raw[1], raw[2], REDACTED, REDACTED, REDACTED, REDACTED]
     );
+}
+
+#[test]
+fn restricted_policy_and_device_named_data_are_omitted() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_REVISION;
+
+    let (mut snapshot, _, _) = analyze("policy-applied-update-installed-no-observed-restart");
+    let policy = &mut snapshot.policy_chain.observations[0];
+    policy.context.sensitivity = IntuneSensitivity::Restricted;
+    snapshot.device.context = Some(policy.context.clone());
+    let [short, long] = ["1", "4294967295"].map(|revision| {
+        let named = vec![IntuneNamedValue {
+            name: NAMED_UPDATE_REVISION.into(),
+            value: revision.into(),
+        }];
+        snapshot.policy_chain.observations[0].named_data = named.clone();
+        snapshot.device.named_data = named;
+        let exported = redacted_export_projection(&snapshot).unwrap();
+        assert_eq!(exported.policy_chain.state, snapshot.policy_chain.state);
+        assert_eq!(exported.update_chain.state, snapshot.update_chain.state);
+        assert!(exported.policy_chain.observations[0].named_data.is_empty());
+        assert!(exported.device.named_data.is_empty());
+        serde_json::to_string(&exported).unwrap()
+    });
+    assert!(short == long, "Restricted revisions changed the export");
 }
 
 #[test]

@@ -72,7 +72,7 @@ pub fn redacted_export_projection(
         // An error token that did not read as a code is text from the capture,
         // wherever it sits -- policy findings cite these too.
         mask_unreadable_error(&mut observation.error);
-        observation.named_data = redact_named(&observation.named_data);
+        observation.named_data = redact_named(&observation.named_data, Some(&observation.context));
     }
 
     for conflict in &mut projected.policy_chain.conflicts {
@@ -96,7 +96,7 @@ pub fn redacted_export_projection(
         }
         scrub_text_option(&mut observation.title);
         mask_unreadable_error(&mut observation.error);
-        observation.named_data = redact_named(&observation.named_data);
+        observation.named_data = redact_named(&observation.named_data, Some(&observation.context));
     }
 
     for transaction in &mut projected.update_chain.transactions {
@@ -516,7 +516,7 @@ fn redact_device(device: &UpdateDeviceFacts) -> UpdateDeviceFacts {
         mask_present(&mut redacted.windows_build);
     }
     mask_unknown_source(&mut redacted.expected_update_source);
-    redacted.named_data = redact_named(&device.named_data);
+    redacted.named_data = redact_named(&device.named_data, device.context.as_ref());
     redacted
 }
 
@@ -644,7 +644,13 @@ fn is_known_named_value_name(name: &str) -> bool {
     .any(|known| name.eq_ignore_ascii_case(known))
 }
 
-fn redact_named(values: &[IntuneNamedValue]) -> Vec<IntuneNamedValue> {
+fn redact_named(
+    values: &[IntuneNamedValue],
+    context: Option<&IntuneObservationContext>,
+) -> Vec<IntuneNamedValue> {
+    if context.is_some_and(|ctx| ctx.sensitivity == IntuneSensitivity::Restricted) {
+        return Vec::new();
+    }
     values
         .iter()
         .map(|entry| IntuneNamedValue {
@@ -764,7 +770,7 @@ mod tests {
                 value: "1".to_owned(),
             }];
             assert_eq!(
-                redact_named(&values)[0].name,
+                redact_named(&values, None)[0].name,
                 REDACTED,
                 "{name} is not a field name"
             );
@@ -775,7 +781,7 @@ mod tests {
                 value: "1".to_owned(),
             }];
             assert_eq!(
-                redact_named(&values)[0].name,
+                redact_named(&values, None)[0].name,
                 name,
                 "{name} is a field the capture carries"
             );
