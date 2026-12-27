@@ -393,7 +393,7 @@ describe("buildFilterChips, the transient criteria", () => {
     ]);
   });
 
-  it("says in a Chain chip's tooltip that entries whose items were not read could not be matched, and that no absence is claimed", () => {
+  it("reports unmatched chain entries in the chip tooltip without claiming a cause or absence", () => {
     const chip = buildFilterChips(
       input({ recordScope: scopeOf(2, "Enrollment 7a", "chain", { ...NO_GAPS, unresolved: 3 }) }),
     )[0];
@@ -401,9 +401,9 @@ describe("buildFilterChips, the transient criteria", () => {
     expect(chip.title?.split("\n")).toEqual([
       "Chain: Enrollment 7a",
       "2 events in this scope.",
-      "3 entries of this chain could not be matched to a record because their timeline items were not read.",
+      "3 entries of this chain could not be matched to a record.",
     ]);
-    expect(chip.title).not.toMatch(/not loaded/);
+    expect(chip.title).not.toMatch(/not loaded|not read/);
   });
 
   it("words a Chain chip's tooltip for a chain and a Finding chip's for a finding, whatever the counts", () => {

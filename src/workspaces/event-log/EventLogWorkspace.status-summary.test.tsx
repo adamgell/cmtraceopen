@@ -15,9 +15,9 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   closeEventLogAnalysisSession: vi.fn().mockResolvedValue(undefined),
   queryEventLogAnalysisTimeline: vi.fn(),
 }));
-vi.mock("./event-analysis-session", () => ({
+vi.mock("./event-analysis-session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./event-analysis-session")>()),
   buildEventLogAnalysisSession: vi.fn(() => new Promise(() => undefined)),
-  EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
 // jsdom has no layout, so the real virtualizer would render no rows. The grid's own row count
 // (its aria-label) does not depend on it, which is all these tests read.
@@ -418,7 +418,24 @@ describe("EventLogWorkspace status summary", () => {
         totalCoverageGaps: 0,
         finalized: true,
       },
-      initialPage: {},
+      initialPage: {
+        sessionId,
+        revision,
+        totalItems: 0,
+        eventItems: 0,
+        logItems: 0,
+        totalUnplaced: 0,
+        totalEdges: 0,
+        totalCoverageGaps: 0,
+        offset: 0,
+        nextOffset: null,
+        serializedBytes: 0,
+        items: [],
+        unplacedPreview: [],
+        edgesPreview: [],
+        coverageGapsPreview: [],
+        coverageGapSources: { sources: [], totalSources: 0 },
+      },
       diagnosis: {
         findings: [],
         evidence: [],
