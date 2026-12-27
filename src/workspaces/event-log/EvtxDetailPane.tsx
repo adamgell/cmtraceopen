@@ -42,6 +42,7 @@ import {
   neighborRecordId,
   recordDetailsLabel,
 } from "./evtx-insights-data";
+import { columnValue } from "./evtx-columns";
 import { hasUsableTimestamp } from "./evtx-filter";
 import { formatEventTime } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
@@ -279,7 +280,7 @@ export function EvtxDetailPane({
     { term: "Provider", value: record.provider },
     {
       term: "Record ID",
-      value: String(record.eventRecordIdText ?? record.eventRecordId),
+      value: columnValue(record, "recordId") || "Unavailable",
       numeric: true,
     },
     ...(processText ? [{ term: "Process", value: processText, numeric: true }] : []),
