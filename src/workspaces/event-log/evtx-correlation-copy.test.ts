@@ -1403,9 +1403,9 @@ describe("the dock's words (spec 8.12, #842)", () => {
     it("gives the absence claim its own words and the unread case its own, never the same", () => {
       expect(NOT_IN_TIMELINE_NOTE).toMatch(/not among the entries this timeline was built from/);
       expect(NOT_READ_NOTE).toBe(
-        "The read of this window stopped before this event was found, so whether it is among the entries, and what it is linked to, are not known.",
+        "Only part of this window was read. The timeline cannot confirm a match for the selected event or show its links.",
       );
-      expect(NOT_READ_NOTE).not.toMatch(/not among|filters/);
+      expect(NOT_READ_NOTE).not.toMatch(/not among|filters|stopped before|did not reach|missing/i);
     });
 
     it("counts ambiguous entries without claiming every provider matches the selected record", () => {
@@ -1432,6 +1432,7 @@ describe("the dock's words (spec 8.12, #842)", () => {
     it("gives each reason its own visible words", () => {
       const reasons = (["loading", "notInTimeline", "notRead", "unmatchable", "notInChain", "unverified", "ambiguous"] as const).map((r) => openDisabledText(r));
       expect(new Set(reasons).size).toBe(7);
+      expect(openDisabledText("notRead")).toBe("The partial read cannot confirm a match for this event.");
       expect(openDisabledText("notInChain")).toBe("Not in a loaded chain.");
     });
   });

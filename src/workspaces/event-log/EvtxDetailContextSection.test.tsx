@@ -187,6 +187,24 @@ describe("when the section reads its window", () => {
     expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
   });
 
+  it("withholds selection when the final centered probe leaves a tied entry unread", async () => {
+    const earlier = Array.from({ length: 6_000 }, (_, i) => eventItem(15_999 - i, t - 1));
+    const selected = eventItem(20, t);
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, selected, eventItem(21, t)]);
+    const readWindow = queryWindow.getMockImplementation()!;
+    queryWindow.mockImplementation((sessionId, startMs, endMs, limit) =>
+      readWindow(sessionId, startMs, endMs, startMs === t ? 1 : limit),
+    );
+    render(tree({ deps }));
+
+    const context = within(section());
+    await waitFor(() => expect(context.getAllByRole("listitem")).toHaveLength(12));
+    expect(context.getAllByRole("listitem")[11]).toHaveTextContent(selected.message);
+    expect(section().querySelector('[aria-current="true"]')).toBeNull();
+    expect(queryWindow).toHaveBeenLastCalledWith(STATUS.sessionId, t, t, 1_000);
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
+  });
+
   it("discloses a failed wider first reply without overstating the retained interval", async () => {
     const items = Array.from({ length: 5 }, (_, i) => eventItem(20 + i, t + i * 1_000));
     const { deps, queryWindow, queryTimelinePage } = makeBurstDeps(items);
@@ -243,8 +261,45 @@ describe("when the section reads its window", () => {
     );
   });
 
-  it("finds the nearest 12 when an earlier burst exhausts the first five-second probe", async () => {
-    const burst = Array.from({ length: 6_000 }, (_, i) => eventItem(100 + i, t - 4_000));
+  it("shows the nearest 12 across a wider prefix and the adjacent selected event", async () => {
+    const earlier = Array.from({ length: 5_000 }, (_, i) => eventItem(100 + i, t - 11_000 + i));
+    const selected = eventItem(20, t);
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...earlier, selected]);
+    render(tree({ deps }));
+    const context = within(section());
+    await waitFor(() => expect(context.getAllByRole("listitem")).toHaveLength(12));
+    const rows = context.getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual(
+      [...earlier.slice(-11), selected].map((item) => item.message),
+    );
+    expect(rows[11]).toHaveAttribute("aria-current", "true");
+    expect(section()).toHaveTextContent(`12 nearest of ${(5_001).toLocaleString()} entries within ±30 s`);
+    expect(section()).not.toHaveTextContent(/entries read|call limit/i);
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
+  });
+
+  it.each([1, 10])("continues through the closest tie when only %i of its rows were read", async (visible) => {
+    const burst = Array.from({ length: 5_000 - visible }, (_, i) => eventItem(100 + i, t - 4_000));
+    const tied = Array.from({ length: 990 + visible }, (_, i) => eventItem(10_000 + 989 + visible - i, t - 1));
+    const selected = eventItem(20, t);
+    const later = Array.from({ length: 11 }, (_, i) => eventItem(20_000 + i, t + 2));
+    const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...burst, ...tied, selected, ...later]);
+    render(tree({ deps }));
+    const context = within(section());
+    await waitFor(() => expect(context.getAllByRole("listitem")).toHaveLength(12));
+    const rows = context.getAllByRole("listitem");
+    expect(rows.map((row) => row.querySelector('[data-evtx-ctx="message"]')?.textContent)).toEqual([
+      ...Array.from({ length: 11 }, (_, i) => `message ${10_000 + i}`),
+      selected.message,
+    ]);
+    expect(rows[11]).toHaveAttribute("aria-current", "true");
+    expect(section()).toHaveTextContent("12 nearest entries within ±5 s");
+    expect(queryWindow).toHaveBeenCalledTimes(1);
+    expect(queryTimelinePage.mock.calls.map(([, offset]) => offset)).toEqual([1_000, 2_000, 3_000, 4_000, 5_000]);
+  });
+
+  it.each([6_000, 5_999, 5_990])("finds the nearest 12 after %i tied events four seconds earlier", async (count) => {
+    const burst = Array.from({ length: count }, (_, i) => eventItem(100 + i, t - 4_000));
     const nearest = Array.from({ length: 12 }, (_, i) => eventItem(20 + i, t + i));
     const { deps, queryWindow, queryTimelinePage } = makeBurstDeps([...burst, ...nearest]);
     render(tree({ deps }));
@@ -255,7 +310,9 @@ describe("when the section reads its window", () => {
     );
     expect(rows[0]).toHaveAttribute("aria-current", "true");
     expect(section()).not.toHaveTextContent("entries read");
-    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBeLessThanOrEqual(6);
+    expect(queryWindow.mock.calls.length + queryTimelinePage.mock.calls.length).toBe(6);
+    expect(queryWindow).toHaveBeenLastCalledWith(STATUS.sessionId, t - 3_999, t + 3_999, 1_000);
+    expect(queryWindow.mock.invocationCallOrder[1]).toBeGreaterThan(queryTimelinePage.mock.invocationCallOrder[3]!);
   });
 
   it.each([

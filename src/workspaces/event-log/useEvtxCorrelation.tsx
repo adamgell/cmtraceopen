@@ -79,6 +79,7 @@ import {
 import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
+import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem, type UnplacedItem } from "./unified-timeline";
 
 /** Wait before any IPC, so a session that is replaced inside it costs nothing. */
@@ -228,6 +229,8 @@ export interface CorrelationCounts {
 }
 
 export interface EvtxCorrelationData {
+  /** Original record slots when the displayed model belongs to the current session. */
+  inputRecords: readonly EvtxRecord[];
   /** How far the NEWEST session has got. The fields below describe `model`, which may be older. */
   stage: CorrelationStage;
   /** The `sessionId:revision` `model` was built for, or null. */
@@ -306,11 +309,13 @@ const NO_EDGES: CorrelationEdgeState = {
   complete: false,
   error: null,
 };
+const NO_INPUT_RECORDS: readonly EvtxRecord[] = [];
 const NO_ITEMS: ReadonlyMap<string, TimelineItem> = new Map();
 const NO_ORIGINS: OriginLookup = new Map();
 const NO_PARTNERS: ReadonlyMap<string, number> = new Map();
 
 export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
+  inputRecords: NO_INPUT_RECORDS,
   stage: "unavailable",
   builtFor: null,
   model: null,
@@ -384,6 +389,8 @@ interface SessionCache {
 }
 
 export interface UseEvtxCorrelationOptions {
+  /** Original grid objects for this session, in submitted order. */
+  inputRecords?: readonly EvtxRecord[];
   /** The published session, or null while none is. */
   status: EventLogAnalysisSessionStatus | null;
   /**
@@ -409,6 +416,23 @@ export interface UseEvtxCorrelationOptions {
   deps?: Partial<CorrelationLoadDeps>;
 }
 
+/** Keep the first submitted objects for this key outside the cached models and scan callbacks. */
+function useCurrentSessionInputs(
+  data: EvtxCorrelationData,
+  key: string | null,
+  records: readonly EvtxRecord[] = NO_INPUT_RECORDS,
+): EvtxCorrelationData {
+  const [submitted, setSubmitted] = useState<{ key: string; records: readonly EvtxRecord[] } | null>(null);
+  if ((submitted?.key ?? null) !== key) {
+    setSubmitted(key === null ? null : { key, records });
+  }
+  const inputRecords = submitted?.key === key && data.builtFor === key ? submitted.records : NO_INPUT_RECORDS;
+  return useMemo(
+    () => inputRecords === NO_INPUT_RECORDS ? data : { ...data, inputRecords },
+    [data, inputRecords],
+  );
+}
+
 export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorrelationData {
   const { status, initialPage, pending, needItems, scope } = options;
   const settleMs = options.settleMs ?? CORRELATION_SETTLE_MS;
@@ -424,6 +448,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   const sessionId = status?.sessionId ?? null;
   const revision = status?.revision ?? null;
   const key = sessionKeyOf(status);
+  const validPage = status !== null && initialPage !== null && initialPage.offset === 0 &&
+    initialPage.sessionId === status.sessionId && initialPage.revision === status.revision;
 
   useEffect(() => {
     const generation = (generationRef.current += 1);
@@ -433,13 +459,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       generationRef.current += 1;
     };
 
-    if (
-      status === null ||
-      initialPage === null ||
-      initialPage.offset !== 0 ||
-      initialPage.sessionId !== status.sessionId ||
-      initialPage.revision !== status.revision
-    ) {
+    if (!validPage) {
       // A gap while the session is rebuilt keeps the last models; the end of data clears them.
       cacheRef.current = null;
       setRun((previous) =>
@@ -736,7 +756,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   }
 
   const buildFailure = options.buildFailure;
-  return useMemo<EvtxCorrelationData>(() => {
+  const data = useMemo<EvtxCorrelationData>(() => {
     if (key === null && buildFailure) {
       return { ...UNAVAILABLE_CORRELATION, stage: "pending", ...buildFailure };
     }
@@ -752,6 +772,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     return {
       stage,
       builtFor: primary?.builtFor ?? null,
+      inputRecords: NO_INPUT_RECORDS,
       model: primary?.model ?? null,
       hasItems: primary?.hasItems ?? false,
       itemsById: primary?.itemsById ?? NO_ITEMS,
@@ -783,6 +804,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       retry,
     };
   }, [run, key, needItems, retry, pending, buildFailure]);
+  return useCurrentSessionInputs(data, validPage ? key : null, options.inputRecords);
 }
 
 const EvtxCorrelationContext = createContext<EvtxCorrelationData>(UNAVAILABLE_CORRELATION);

@@ -1,5 +1,6 @@
 import {
   lazy,
+  startTransition,
   useCallback,
   useMemo,
   useReducer,
@@ -281,6 +282,13 @@ interface EventLogAnalysisPump {
   publishedSessionId: string | null;
 }
 
+function closePublishedSession(pump: EventLogAnalysisPump): void {
+  const sessionId = pump.publishedSessionId;
+  if (sessionId === null) return;
+  pump.publishedSessionId = null;
+  void closeEventLogAnalysisSession(sessionId).catch(() => undefined);
+}
+
 /** A control the operator types into or picks from: Escape there belongs to the control. */
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -518,17 +526,15 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosis, setDiagnosis] = useState<{
-    summary: DiagnosisSummary;
-    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord>;
-    coverageInput: readonly string[];
-  } | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [analysisAttempt, retryAnalysis] = useReducer((attempt: number) => attempt + 1, 0);
   const diagnosisError = analysisError === null ? null : `Operational diagnosis could not be built: ${analysisError}`;
   const timelineError = analysisError === null ? null : `Unified timeline could not be built: ${analysisError}`;
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
+    diagnosis: DiagnosisSummary;
+    archiveEvidenceRecords: ReadonlyMap<number, EvtxRecord>;
+    coverageInput: readonly string[];
     status: EventLogAnalysisSessionStatus;
     page: EventLogAnalysisTimelinePage;
     scope: ScopeDisclosureInput;
@@ -557,13 +563,16 @@ export function EventLogWorkspace() {
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
   const [groupedRecords, setGroupedRecords] = useState<readonly EvtxRecord[]>([]);
-  const groupedAnalysis = activeView === "grouped" && !isLoading && !logStoreLoading && analysis &&
-    analysis.snapshot.records === analysisRecords &&
-    analysis.snapshot.entries === analysisEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
-    ? analysis : null;
+  const sameInputs = analysis !== null && !isLoading && !logStoreLoading &&
+    analysis.snapshot.records === analysisRecords && analysis.snapshot.entries === analysisEntries &&
+    analysis.snapshot.coverageGaps === diagnosisCoverageGaps &&
+    analysis.snapshot.textLogsScoped === textLogsScoped &&
+    analysis.snapshot.textLogsTimeClipped === textLogsTimeClipped;
+  const groupedAnalysis = activeView === "grouped" && sameInputs ? analysis : null;
+  const currentAnalysis = sameInputs && !timelinePending ? analysis : null;
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
-    ids: ReadonlySet<number>;
+    rows: readonly EvtxRecord[];
   }>();
   const linkRecords = groupedAnalysis?.snapshot.records;
   const linkStatus = groupedAnalysis?.status;
@@ -573,14 +582,20 @@ export function EventLogWorkspace() {
     let cancelled = false;
     void groupedLinkedRecordIds(linkRecords, linkStatus, linkPage, () => cancelled)
       .then((ids) => {
-        if (!cancelled && ids) setLinks({ status: linkStatus, ids });
+        if (!cancelled && ids) {
+          setLinks({ status: linkStatus, rows: linkRecords.filter((row) => ids.has(row.id)) });
+        }
       })
       .catch(() => {
         // A failed continuation leaves the link index unknown. Never publish a prefix.
       });
     return () => { cancelled = true; };
   }, [linkRecords, linkStatus, linkPage, links?.status]);
-  const linkedRecordIds = links?.status === linkStatus ? links?.ids : undefined;
+  // A hidden earlier event can renumber grid IDs without changing the analyzed rows.
+  const linkedRecordIds = useMemo(
+    () => links && links.status === linkStatus ? new Set(links.rows.map((row) => row.id)) : undefined,
+    [links, linkStatus, records],
+  );
   const panels = useEvtxLayoutStore((s) => s.panels);
   // The entries are read only for a surface that lists them: the layout store's one rule.
   const correlationEntriesNeeded = useEvtxLayoutStore(correlationItemsNeeded);
@@ -642,12 +657,7 @@ export function EventLogWorkspace() {
       pump.pending = null;
       if (pump.timer !== null) window.clearTimeout(pump.timer);
       pump.timer = null;
-      if (pump.publishedSessionId !== null) {
-        void closeEventLogAnalysisSession(pump.publishedSessionId).catch(
-          () => undefined,
-        );
-        pump.publishedSessionId = null;
-      }
+      closePublishedSession(pump);
     };
   }, []);
 
@@ -658,21 +668,11 @@ export function EventLogWorkspace() {
     pump.pending = null;
     if (pump.timer !== null) window.clearTimeout(pump.timer);
     pump.timer = null;
-    if (pump.publishedSessionId !== null) {
-      void closeEventLogAnalysisSession(pump.publishedSessionId).catch(
-        () => undefined,
-      );
-      pump.publishedSessionId = null;
-    }
-
-    setDiagnosis(null);
-    setAnalysisError(null);
+    closePublishedSession(pump);
     setAnalysis(null);
     setLinks(undefined);
-    // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
-    // ones through evtx-status-summary once it has built the chain model; until the new session
-    // is named below, the store holds none.
     useEvtxCorrelationStatusStore.getState().setAnalysis(null);
+    setAnalysisError(null);
 
     if (isLoading || logStoreLoading) {
       setTimelinePending(true);
@@ -722,11 +722,13 @@ export function EventLogWorkspace() {
       // The grid can reassign IDs while the async builder sends chunks. Freeze the archive IDs
       // for transport and keep their original objects so findings can check current membership.
       const archiveEvidenceRecords = new Map<number, EvtxRecord>();
-      const analysisInputRecords = snapshot.records.map((record) => {
-        if (record.originKind !== "log") return record;
-        archiveEvidenceRecords.set(record.id, record);
-        return { ...record };
-      });
+      const analysisInputRecords = snapshot.records.some((record) => record.originKind === "log")
+        ? snapshot.records.map((record) => {
+            if (record.originKind !== "log") return record;
+            archiveEvidenceRecords.set(record.id, record);
+            return { ...record };
+          })
+        : snapshot.records;
       void buildEventLogAnalysisSession({
         records: analysisInputRecords,
         entries: snapshot.entries,
@@ -767,6 +769,9 @@ export function EventLogWorkspace() {
           }) === "events";
           setAnalysis({
             snapshot,
+            diagnosis: result.diagnosis,
+            archiveEvidenceRecords,
+            coverageInput: coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
             status: result.status,
             page: result.initialPage,
             scope: {
@@ -778,13 +783,6 @@ export function EventLogWorkspace() {
               ...(snapshot.textLogsScoped ? { textLogsScoped: true } : {}),
               ...(snapshot.textLogsTimeClipped ? { textLogsTimeClipped: true } : {}),
             },
-          });
-          setDiagnosis({
-            summary: result.diagnosis,
-            archiveEvidenceRecords,
-            coverageInput: coverageInputKeys(
-              projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals,
-            ),
           });
           setTimelinePending(false);
         })
@@ -799,7 +797,6 @@ export function EventLogWorkspace() {
           const message =
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
-          setDiagnosis(null);
           setAnalysisError(message);
         })
         .finally(() => {
@@ -835,6 +832,7 @@ export function EventLogWorkspace() {
     },
   }, [analysisError]);
   const correlation = useEvtxCorrelation({
+    inputRecords: analysis?.snapshot.records,
     status: analysisStatus,
     initialPage: initialTimelinePage,
     pending: timelinePending,
@@ -925,6 +923,13 @@ export function EventLogWorkspace() {
   }, [activeView, channels, records, archiveMembers]);
   const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
   const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
+  const [showCharts, setShowCharts] = useState(false);
+  useEffect(() => {
+    // Commit the status before the cold import can suspend. Later visits can render immediately.
+    if (activeView === "charts" && readState === "events" && !showCharts) {
+      startTransition(() => setShowCharts(true));
+    }
+  }, [activeView, readState, showCharts]);
   const chartsViewChains = useMemo(() => {
     if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
         analysisStatus === null || initialTimelinePage === null ||
@@ -950,6 +955,8 @@ export function EventLogWorkspace() {
             ? "Event counts are unknown. The read was incomplete. View partial results in Table."
             : "Event counts are unknown. No Windows event data is available."}
     </div>
+  ) : !showCharts ? (
+    <RegionPlaceholder title="Loading view" loading />
   ) : (
     <EvtxChartsView
       key={loadGeneration}
@@ -1185,7 +1192,7 @@ export function EventLogWorkspace() {
                 <div data-evtx-dock-scroll="" style={{ height: dockCollapsed ? "auto" : "100%", overflow: "auto" }}>
                   {panels.dock && (
                     <Suspense fallback={null}>
-                      <EvtxCorrelationDock />
+                      <EvtxCorrelationDock inputRecords={analysis?.snapshot.records} />
                     </Suspense>
                   )}
                 </div>
@@ -1231,14 +1238,14 @@ export function EventLogWorkspace() {
               {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
               <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
                 <EvtxInsightsRail
-                  summary={diagnosis?.summary ?? null}
-                  records={analysisRecords}
-                  archiveEvidenceRecords={diagnosis?.archiveEvidenceRecords}
+                  summary={currentAnalysis?.diagnosis ?? null}
+                  records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
+                  archiveEvidenceRecords={currentAnalysis?.archiveEvidenceRecords}
                   navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
-                  pending={timelinePending}
+                  pending={timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis)}
                   error={diagnosisError}
-                  scope={analysisScope}
-                  summaryCoverageInput={diagnosis?.coverageInput ?? null}
+                  scope={currentAnalysis?.scope ?? null}
+                  summaryCoverageInput={currentAnalysis?.coverageInput ?? null}
                 />
               </div>
             </aside>

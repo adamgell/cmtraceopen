@@ -710,6 +710,33 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.model?.chains.every((chain) => chain.title !== null)).toBe(true);
   });
 
+  it("withholds stale input records while a previous full model remains visible after new counts arrive", async () => {
+    const one = new FakeSession({ itemCount: 2, pairs: [[0, 1]] });
+    const two = new FakeSession({ id: "00000000-0000-4000-8000-0000000008a2", itemCount: 2, pairs: [[0, 1]] });
+    const first = one.props({ needItems: true, inputRecords: [recordFor(1), recordFor(2)] });
+    const next = two.props({ needItems: false, inputRecords: [recordFor(1), recordFor(2)] });
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: first,
+    });
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const full = result.current.model;
+    expect(result.current.inputRecords).toBe(first.inputRecords);
+
+    rerender({ ...first, needItems: false });
+    rerender(next);
+    await waitFor(() => expect(result.current.counts?.builtFor).toBe(`${two.id}:1`));
+    expect(result.current).toMatchObject({ stage: "edgesOnly", builtFor: `${one.id}:1`, updating: true });
+    expect(result.current.model).toBe(full);
+    expect.soft(result.current.inputRecords).toHaveLength(0);
+
+    rerender({ ...next, needItems: true });
+    await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:1`));
+    expect(result.current.updating).toBe(false);
+    expect(result.current.inputRecords).toBe(next.inputRecords);
+    rerender({ ...next, needItems: true, inputRecords: [recordFor(1), recordFor(2)] });
+    expect(result.current.inputRecords).toBe(next.inputRecords);
+  });
+
   it("keeps the previous FULL model, marked updating, while a new revision's scan runs, and offers the newest counts apart (G6)", async () => {
     const one = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1 });
     const two = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200], [7, 1_300], [9, 1_400]], revision: 2 });

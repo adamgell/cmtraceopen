@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -178,11 +179,105 @@ describe("DsregcmdWorkspace fixtures", () => {
 
     fireEvent.click(screen.getByRole("link", { name: /Event logs/ }));
 
-    expect(screen.getByText("Channel:")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("All");
     expect(screen.getByText("Severity:")).toBeInTheDocument();
     expect(screen.getByText("1 of 1 entries")).toBeInTheDocument();
     expect(screen.getAllByText("AAD Operational").length).toBeGreaterThan(0);
     expect(screen.getByText("PRT refresh failed")).toBeInTheDocument();
+  });
+
+  it.each([true, false])("restores focus on Back with sidebar visible=%s", (sidebarVisible) => {
+    seedReady();
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(
+      <>
+        {sidebarVisible && <DsregcmdSidebar />}
+        <DsregcmdWorkspace />
+      </>,
+    );
+
+    const back = screen.getByRole("button", { name: "Back to analysis" });
+    back.focus();
+    expect(back).toHaveFocus();
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    try {
+      fireEvent.click(back, { detail: 0 });
+
+      const target = sidebarVisible
+        ? screen.getByRole("link", { name: /Event logs/ })
+        : screen.getByRole("region", { name: /DSRegCmd analysis/i });
+      expect(target).toHaveFocus();
+      expect(target).toBeVisible();
+      const call = focus.mock.contexts.lastIndexOf(target);
+      expect(call).toBeGreaterThanOrEqual(0);
+      expect(focus.mock.calls[call][0]?.preventScroll ?? false).toBe(!sidebarVisible);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it("exposes filtered positions and set size on the measured event list items", () => {
+    const result = analysisResult();
+    const events = result.eventLogAnalysis;
+    if (!events?.liveQuery) {
+      throw new Error("Expected the dsregcmd fixture to include a live event log query");
+    }
+    events.entries.push({ ...events.entries[0], id: 1, severity: "Warning", message: "PRT refresh delayed" });
+    events.totalEntryCount = 2;
+    events.warningEntryCount = 1;
+    events.channelSummaries[0].entryCount = 2;
+    events.channelSummaries[0].warningCount = 1;
+    events.liveQuery.channels[0].entryCount = 2;
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext());
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(<DsregcmdWorkspace />);
+
+    const list = screen.getByRole("list", { name: "Event log entries" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    rows.forEach((row, index) => {
+      expect(row).toHaveAttribute("data-index", String(index));
+      expect(row).toHaveAttribute("aria-posinset", String(index + 1));
+      expect(row).toHaveAttribute("aria-setsize", "2");
+      expect(within(row).getByRole("button", { name: /AAD Operational.*1098.*PRT refresh/i })).toBeVisible();
+    });
+
+    const severity = screen.getByRole("combobox", { name: "Severity:" });
+    fireEvent.change(severity, { target: { value: "Warning" } });
+    const remaining = within(list).getByRole("listitem");
+    expect(remaining).toHaveTextContent("PRT refresh delayed");
+    expect(remaining).toHaveAttribute("data-index", "0");
+    expect(remaining).toHaveAttribute("aria-posinset", "1");
+    expect(remaining).toHaveAttribute("aria-setsize", "1");
+  });
+
+  it("opens and closes a named event disclosure from the keyboard", () => {
+    seedReady();
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(<DsregcmdWorkspace />);
+
+    const toggle = screen.getByRole("button", { name: /AAD Operational.*1098.*PRT refresh failed/i });
+    expect(toggle).toBeInstanceOf(HTMLButtonElement);
+    expect(toggle.tabIndex).toBe(0);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Microsoft-Windows-AAD")).toBeNull();
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+
+    // JSDOM needs the native button's keyboard activation click supplied explicitly.
+    expect(fireEvent.keyDown(toggle, { key: "Enter" })).toBe(true);
+    fireEvent.click(toggle, { detail: 0 });
+    fireEvent.keyUp(toggle, { key: "Enter" });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Microsoft-Windows-AAD")).toBeVisible();
+    expect(toggle).toHaveFocus();
+
+    expect(fireEvent.keyDown(toggle, { key: " " })).toBe(true);
+    expect(fireEvent.keyUp(toggle, { key: " " })).toBe(true);
+    fireEvent.click(toggle, { detail: 0 });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Microsoft-Windows-AAD")).toBeNull();
+    expect(toggle).toHaveFocus();
   });
 
   it("renders no Analysis | Event Logs tab strip", () => {
@@ -250,17 +345,140 @@ describe("DsregcmdWorkspace export boundary", () => {
     useDsregcmdStore
       .getState()
       .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
-    vi.mocked(invoke).mockResolvedValue(PROJECTED_STATUS);
+    vi.mocked(invoke).mockResolvedValueOnce(PROJECTED_STATUS);
     render(<DsregcmdWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
 
-    await waitFor(() => expect(writeText).toHaveBeenCalled());
-    const calls = vi.mocked(writeText).mock.calls;
-    const copied = calls[calls.length - 1]?.[0] ?? "";
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = vi.mocked(writeText).mock.calls[0][0];
     expect(copied).not.toContain(CLEARTEXT_STATUS_UPN);
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
+    expect(copied).toBe(PROJECTED_STATUS);
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
       input: CLEARTEXT_STATUS,
     });
+  });
+
+  const identifier = "case865@example.invalid";
+  const filename = `${identifier}.txt`;
+  const path = `C:\\temp\\${filename}`;
+
+  beforeEach(() => {
+    vi.mocked(writeText).mockClear();
+    vi.mocked(invoke).mockClear();
+  });
+
+  function seedFileAnalysis() {
+    useDsregcmdStore.getState().setResults(
+      ` User Identity : ${identifier}`,
+      analysisResult(false),
+      {
+        ...sourceContext("file"),
+        source: { kind: "file", path },
+        requestedPath: path,
+        resolvedPath: path,
+        evidenceFilePath: path,
+        displayLabel: filename,
+      },
+    );
+  }
+
+  it("DSREG-008 keeps the source filename on the source card and out of summaries", async () => {
+    seedFileAnalysis();
+    render(
+      <>
+        <DsregcmdSidebar />
+        <DsregcmdWorkspace />
+      </>,
+    );
+
+    const source = within(screen.getByRole("navigation", { name: "Source and sections" }));
+    expect(source.getByText(filename)).toBeVisible();
+    const exportSection = document.getElementById("dsregcmd-section-export");
+    if (!exportSection) throw new Error("Expected the dsregcmd Export section");
+    fireEvent.click(within(exportSection).getByRole("button", { name: "Copy summary" }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = vi.mocked(writeText).mock.calls[0][0];
+    expect(copied).toMatch(/^Source: file\n/);
+    expect(copied).toContain("Join type:");
+    expect(copied).not.toContain(identifier);
+    expect(screen.queryByText(`Source: ${filename}`, { exact: false })).not.toBeInTheDocument();
+    for (const summary of screen.queryAllByText(/^Source: .*Join type:/)) {
+      expect(summary.textContent).toBe(copied);
+    }
+  });
+
+  it.each([
+    { kind: "summary", defaultPath: "dsregcmd-summary.txt" },
+    { kind: "JSON", defaultPath: "dsregcmd-analysis.json" },
+  ])("DSREG-009 cancels Save $kind when the analysis changes", async ({ kind, defaultPath }) => {
+    seedFileAnalysis();
+    let finishSave!: (destination: string) => void;
+    vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => {
+      finishSave = resolve;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: `Save ${kind}...` }));
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath }));
+    act(() => seedReady());
+    await act(async () => {
+      finishSave(`C:\\temp\\${defaultPath}`);
+    });
+
+    const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
+    expect(writes).toHaveLength(0);
+  });
+
+  it.each([
+    { switched: true, expected: "hides" },
+    { switched: false, expected: "shows" },
+  ])("DSREG-010 $expected a save dialog error when switched=$switched", async ({ switched }) => {
+    seedFileAnalysis();
+    const message = "Could not open the save dialog for case865@example.invalid.";
+    let rejectSave!: (error: Error) => void;
+    vi.mocked(save).mockClear().mockReturnValueOnce(new Promise<string>((_, reject) => {
+      rejectSave = reject;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save summary..." }));
+    expect(save).toHaveBeenCalledTimes(1);
+    if (switched) act(() => seedReady());
+    await act(async () => {
+      rejectSave(new Error(message));
+    });
+
+    const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
+    expect(writes).toHaveLength(0);
+    if (switched) {
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText(message)).toBeInTheDocument();
+    }
+  });
+
+  it("DSREG-011 discards a pending status copy when the source changes", async () => {
+    useDsregcmdStore
+      .getState()
+      .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
+    let finishProjection!: (text: string) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<string>((resolve) => {
+      finishProjection = resolve;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
+      input: CLEARTEXT_STATUS,
+    });
+    act(() => seedFileAnalysis());
+    await act(async () => {
+      finishProjection(PROJECTED_STATUS);
+    });
+
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByText(/dsregcmd status text to the clipboard/i)).not.toBeInTheDocument();
   });
 });

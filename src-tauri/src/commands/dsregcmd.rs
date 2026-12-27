@@ -460,6 +460,8 @@ struct RegistryExportSpec {
     file_name: &'static str,
 }
 
+const ENROLLMENTS_EXPORT_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Enrollments";
+
 #[cfg(target_os = "windows")]
 const LIVE_CAPTURE_REGISTRY_EXPORTS: &[RegistryExportSpec] = &[
     RegistryExportSpec {
@@ -507,7 +509,7 @@ const LIVE_CAPTURE_REGISTRY_EXPORTS: &[RegistryExportSpec] = &[
         file_name: "proxy-internet-settings.reg",
     },
     RegistryExportSpec {
-        key_path: r"HKLM\SOFTWARE\Microsoft\Enrollments",
+        key_path: ENROLLMENTS_EXPORT_KEY,
         file_name: "enrollments.reg",
     },
 ];
@@ -854,6 +856,16 @@ fn settle_registry_export(
     outcome: std::io::Result<std::process::Output>,
 ) -> std::io::Result<bool> {
     match outcome {
+        // Only Enrollments treats an empty root as negative evidence. An
+        // exit code alone cannot establish coverage when the exporter also
+        // emitted diagnostics. Do not log the potentially identifying text.
+        Ok(output)
+            if key_path == ENROLLMENTS_EXPORT_KEY
+                && output.status.success()
+                && !output.stderr.iter().all(u8::is_ascii_whitespace) =>
+        {
+            log::warn!("event=dsregcmd_enrollments_export_incomplete reason=stderr");
+        }
         Ok(output) if output.status.success() => {
             log::info!(
                 "event=dsregcmd_registry_export_complete key={} file={}",
@@ -904,7 +916,15 @@ $env:PSModulePath = "$PSHOME\Modules"
 # A wildcard TaskPath with no match can throw. Filter a completed enumeration
 # so a provider error still fails the query and zero matches serialize as [].
 $paths = @(ScheduledTasks\Get-ScheduledTask |
-    Microsoft.PowerShell.Core\Where-Object { $_.TaskPath -like '\Microsoft\Windows\EnterpriseMgmt\*' } |
+    Microsoft.PowerShell.Core\Where-Object {
+        # Validate before filtering. Dropping a malformed row could turn a
+        # failed enumeration into false evidence of an empty task scope.
+        $path = $_.TaskPath
+        if ($path -isnot [string] -or $path -notmatch '\A\\(?:[^\\/\p{Cc}]+\\)*\z') {
+            throw 'Invalid scheduled task path'
+        }
+        $path -like '\Microsoft\Windows\EnterpriseMgmt\*'
+    } |
     Microsoft.PowerShell.Utility\Select-Object -ExpandProperty TaskPath -Unique)
 Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $paths -Compress
 "#;
@@ -1434,6 +1454,7 @@ extern "system" {
 #[cfg(test)]
 mod tests {
     mod dsregcmd_lab;
+    mod enrollment_export;
 
     #[cfg(windows)]
     #[test]
@@ -1985,30 +2006,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn task_query_distinguishes_empty_scope_from_provider_failure_without_reading_live_tasks() {
-        let exe = super::resolve_system32_binary(r"WindowsPowerShell\v1.0\powershell.exe").unwrap();
-        let query = super::ENTERPRISE_MGMT_QUERY
-            .replace(r"ScheduledTasks\Get-ScheduledTask", "Read-FixtureTasks");
-        assert!(!query.to_ascii_lowercase().contains("get-scheduledtask"));
-        let run = |body: &str| {
-            let script = format!("function Read-FixtureTasks {{ param($TaskPath) if ($TaskPath) {{ throw 'no match' }} {body} }}\n{query}");
-            super::classify_enterprise_mgmt_tasks(
-                crate::process_util::hidden_command(&exe)
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                    .output(),
-            )
-        };
-        let empty = run(r"[pscustomobject]@{TaskPath='\Microsoft\Windows\Other\'}")
-            .expect("completed provider enumeration must allow zero matching tasks");
-        assert!(empty.enterprise_mgmt_guids.is_empty());
-        assert!(run("throw 'unavailable'").is_none());
-        let observed = run(r"[pscustomobject]@{TaskPath='\Microsoft\Windows\EnterpriseMgmt\AAAAAAAA-1111-2222-3333-BBBBBBBBBBBB\'}").unwrap();
-        assert_eq!(
-            observed.enterprise_mgmt_guids,
-            ["aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"]
-        );
-    }
+    mod enterprise_mgmt;
 
     #[test]
     fn an_observed_empty_enterprise_mgmt_folder_is_collected() {
@@ -2126,8 +2124,7 @@ mod tests {
         Ok(std::process::Output {
             status: exit_status(code),
             stdout: Vec::new(),
-            stderr: b"ERROR: The system was unable to find the specified registry key or value."
-                .to_vec(),
+            stderr: Vec::new(),
         })
     }
 
