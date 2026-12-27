@@ -452,6 +452,18 @@ fn read_bundle_text_artifacts(
                 relative_path = expected.to_owned();
             }
         }
+        // Check whole filenames first. A sibling written earlier can establish
+        // the directory spelling on a case-insensitive destination.
+        let parent = relative_path.rmatch_indices('/').find_map(|(end, _)| {
+            let actual = &relative_path[..=end];
+            known_paths
+                .iter()
+                .filter_map(|known| known.get(..=end))
+                .find(|&prefix| prefix != actual && prefix.eq_ignore_ascii_case(actual))
+        });
+        if let Some(parent) = parent {
+            relative_path.replace_range(..parent.len(), parent);
+        }
         let text = read_bundle_artifact_text(&path)?;
 
         artifacts.push(crate::dsregcmd::DsregcmdBundleArtifact {

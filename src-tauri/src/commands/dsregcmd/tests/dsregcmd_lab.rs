@@ -753,7 +753,7 @@ fn check_transfer(bundle: &tempfile::TempDir, verify: impl FnOnce(&str)) {
     }
 }
 
-fn check_portable_evidence_name(relative: &str) {
+fn portable_evidence_fixture() -> tempfile::TempDir {
     let bundle = super::build_shareable_export_fixture();
     fs::write(
         bundle
@@ -766,6 +766,37 @@ fn check_portable_evidence_name(relative: &str) {
 "#,
     )
     .unwrap();
+    bundle
+}
+
+#[test]
+fn synthetic_transfer_sibling_cannot_override_registry_directory_spelling() {
+    let bundle = portable_evidence_fixture();
+    let proxy = "evidence/registry/proxy-internet-settings.reg";
+    let dir = bundle.path().join("evidence/registry");
+    fs::write(dir.join("00-notes.txt"), "notes").unwrap();
+    let control = tempfile::tempdir().unwrap();
+    let out = export_fixture(&bundle, &control).expect("canonical registry exports");
+    let expected = capture_files(std::path::Path::new(&out.bundle_path));
+    assert!(expected.contains_key(proxy));
+
+    // Force the directory entry to change case even on case-insensitive disks.
+    let staging = dir.with_file_name("staging");
+    fs::rename(&dir, &staging).unwrap();
+    fs::rename(staging, dir.with_file_name("REGISTRY")).unwrap();
+    assert!(capture_files(bundle.path()).contains_key("evidence/REGISTRY/00-notes.txt"));
+    check_transfer(&bundle, |root| {
+        let actual = capture_files(std::path::Path::new(root));
+        assert!(actual.contains_key(proxy), "missing exact path {proxy}");
+        assert_eq!(actual[proxy], expected[proxy]);
+        assert!(actual
+            .keys()
+            .any(|p| p.eq_ignore_ascii_case("evidence/registry/00-notes.txt")));
+    });
+}
+
+fn check_portable_evidence_name(relative: &str) {
+    let bundle = portable_evidence_fixture();
     let control = tempfile::tempdir().unwrap();
     let out = export_fixture(&bundle, &control).expect("canonical evidence exports");
     let expected = capture_files(std::path::Path::new(&out.bundle_path));
