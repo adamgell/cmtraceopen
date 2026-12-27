@@ -647,7 +647,7 @@ describe("chainCopyText", () => {
 
   it("keeps keys and marker messages from adding headings or sequence numbers", () => {
     const three = [...items, eventItem(3, T0 + 7_000, "info", "third")].map((item) => ({
-      ...item, message: item.message.replace("\n", "\r  4. \u2028Exact: \u2029"),
+      ...item, message: item.message.replaceAll("\n", "\r  4. \u2028Exact: \u2029"),
     }));
     const chain = chainFor("group3", three);
     chain.keys = chain.keys.map((key) => ({ ...key, value: `${key.value}\nWhy these are linked\n` }));
