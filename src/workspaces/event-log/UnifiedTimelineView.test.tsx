@@ -500,6 +500,22 @@ describe("UnifiedTimelineView", () => {
         .toBe(`Message: ${value}; ErrorCode: 0x80070005`);
     });
 
+    it.each(["component", "machine"] as const)("verifies the native archived log %s digest", (field) => {
+      const prefix = "x".repeat(256);
+      const message = "m".repeat(9 * 1024);
+      const entry = logSnapshot({ kind: "record", ordinal: 1 }).initialPage.unplacedPreview[0];
+      if (entry.origin.kind !== "log") throw new Error("Expected the log fixture");
+      const props = source({ ...entry, message: `${message.slice(0, 8189)}…`, messageProjected: false,
+        origin: { ...entry.origin, [field]: boundUtf8WithDigest(prefix + "A", 256, field === "machine") } });
+      const inputs = (value: string) => [record, { ...archive, message,
+        provider: field === "component" ? value : "", computer: field === "machine" ? value : "" }];
+      const { rerender } = render(<UnifiedTimelineView {...props} inputRecords={inputs(prefix + "B")} />);
+      expect(screen.queryByRole("button", action)).toBeNull();
+      rerender(<UnifiedTimelineView {...props} inputRecords={inputs(prefix + "A")} />);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(message);
+    });
+
     it("verifies a compacted component against the standalone input entry", () => {
       const component = "x".repeat(300);
       const entry = logSnapshot({ kind: "entry", ordinal: 0 }).initialPage.unplacedPreview[0];

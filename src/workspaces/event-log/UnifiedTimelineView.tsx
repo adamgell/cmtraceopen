@@ -4,7 +4,7 @@ import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session
 import type { LogEntry } from "../../types/log";
 import type { EvtxRecord } from "./types";
 import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
-import { provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
+import { normalizedProvenance, provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
 import { Button, tokens } from "@fluentui/react-components";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
@@ -85,6 +85,13 @@ interface MessageInput {
   entries: readonly LogEntry[] | undefined;
 }
 
+function archivedComponentMatches(component: string | null, provider: string): boolean {
+  if (provenanceAgrees(component, provider)) return true;
+  // Native log components preserve case when compacted after normalization.
+  const normalized = normalizedProvenance(provider);
+  return normalized !== null && component === boundUtf8WithDigest(normalized, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+}
+
 function localMessage({ row, records, entries }: MessageInput): (() => string) | null {
   const { origin, logInput } = row;
   const original = (message: string) => message !== row.message ? () => message : null;
@@ -100,7 +107,7 @@ function localMessage({ row, records, entries }: MessageInput): (() => string) |
     if (record?.originKind !== "log" || record.timestampEpoch !== null ||
         record.eventRecordId !== origin.recordId || origin.line !== Math.min(record.eventRecordId, 0xffff_ffff) ||
         !timelineTextMatches(origin.file, record.sourceLabel) || !timelineTextMatches(origin.source, record.sourceLabel) ||
-        !provenanceAgrees(origin.machine, record.computer) || !provenanceAgrees(origin.component, record.provider)) return null;
+        !provenanceAgrees(origin.machine, record.computer) || !archivedComponentMatches(origin.component, record.provider)) return null;
     return original(record.message);
   }
   if (logInput.kind !== "entry") return null;

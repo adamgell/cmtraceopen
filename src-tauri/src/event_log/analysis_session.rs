@@ -444,7 +444,8 @@ impl EventLogAnalysisSession {
                 .as_mut()
                 .expect("active builder checked above")
                 .push_analysis_log_entry(&entry, message_omitted);
-            if message_omitted {
+            // Projection can discard result codes even when the message survives.
+            if message_omitted || original_serialized_bytes.is_some() {
                 continue;
             }
             if self.admitted_text_entries >= MAX_DIAGNOSIS_TEXT_ENTRIES {

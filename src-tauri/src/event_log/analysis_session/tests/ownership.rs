@@ -193,6 +193,63 @@ fn unplaced_log_inputs_keep_separate_ordinals_across_chunks() {
 }
 
 #[test]
+fn projected_log_prose_stays_visible_without_diagnosing_omitted_result_code() {
+    use cmtraceopen_parser::models::log_entry::Severity;
+
+    let control = LogEntry {
+        id: 8,
+        line_number: 8,
+        timestamp: Some(2_000),
+        file_path: "C:/logs/example.log".into(),
+        message: "Service stopped.".into(),
+        severity: Severity::Warning,
+        result_code: Some("ERROR_ACCESS_DENIED".into()),
+        ..LogEntry::default()
+    };
+    // An oversized operation name forced projection, which also dropped the result code.
+    let projected = LogEntry {
+        id: 7,
+        line_number: 7,
+        timestamp: Some(1_000),
+        result_code: None,
+        ..control.clone()
+    };
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    session
+        .append_inputs(
+            Vec::new(),
+            vec![
+                EventLogAnalysisLogEntryInput {
+                    entry: projected,
+                    original_serialized_bytes: Some(12 * 1024 * 1024),
+                    message_omitted: false,
+                },
+                EventLogAnalysisLogEntryInput::complete(control),
+            ],
+        )
+        .unwrap();
+    assert_eq!(session.finalize().unwrap().total_items, 2);
+    let page = session.page(0, 2).unwrap();
+    assert_eq!(page.items[0].timestamp_ms, 1_000);
+    assert_eq!(page.items[0].retained_message(), Some("Service stopped."));
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert!(summary.coverage_gaps.iter().any(|gap| {
+        gap.source == DIAGNOSIS_INPUT_PROJECTION_SOURCE && gap.state == CoverageState::Capped
+    }));
+    let findings: Vec<_> = summary
+        .findings
+        .iter()
+        .filter(|finding| finding.class != FindingClass::CoverageGap)
+        .collect();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].class, FindingClass::ConfirmedFailure);
+    assert!(matches!(
+        findings[0].evidence.as_slice(),
+        [EvidenceRef::TextLog(log)] if log.entry_id == 8 && log.line_number == 8
+    ));
+}
+
+#[test]
 fn projected_mdm_prose_stays_visible_without_diagnosing_omitted_status() {
     let mut projected = mdm_success_record(17);
     projected.message = "Enrollment failed.".into();
