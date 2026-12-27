@@ -7,7 +7,8 @@ import {
 } from "react";
 import { Button, Textarea, tokens } from "@fluentui/react-components";
 import { ArrowLeft16Regular } from "@fluentui/react-icons";
-import { LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
+import { getLogListMetrics, LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
+import { useUiStore } from "../../stores/ui-store";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
@@ -38,6 +39,7 @@ import {
 import { IssueCard } from "./DiagnosticInsightsCard";
 import { FactsSection } from "./FactGroupRenderer";
 import { DsregcmdVerdict } from "./DsregcmdVerdict";
+import { sortDiagnostics } from "./dsregcmd-verdict";
 import {
   SectionFrame,
   EmptyWorkspace,
@@ -70,7 +72,11 @@ export function DsregcmdWorkspace() {
   const analysisScrollTopRef = useRef(0);
   const restoreFocusOnBackRef = useRef(false);
 
-  const diagnostics = result?.diagnostics ?? [];
+  const fontSize = useUiStore((s) => getLogListMetrics(s.logListFontSize).fontSize);
+  const findings = useMemo(
+    () => sortDiagnostics(result?.diagnostics ?? []),
+    [result?.diagnostics],
+  );
   const {
     errorCount,
     warningCount,
@@ -451,12 +457,15 @@ export function DsregcmdWorkspace() {
           />
         </div>
 
-        <div id={dsregcmdSectionDomId("findings")} data-dsregcmd-section="findings">
-        <SectionFrame
-          title="Issues Overview"
-          caption="Ordered diagnostic findings with evidence, recommended checks, and suggested fixes."
-        >
-          {diagnostics.length === 0 ? (
+        <section id={dsregcmdSectionDomId("findings")} data-dsregcmd-section="findings">
+          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Findings</h2>
+          <div style={{
+            marginBottom: 12, color: tokens.colorNeutralForeground3, fontSize: fontSize - 1,
+            fontFamily: tokens.fontFamilyNumeric, fontVariantNumeric: "tabular-nums",
+          }}>
+            {findings.length} · ranked by severity
+          </div>
+          {findings.length === 0 ? (
             <div style={{ fontSize: "13px", color: tokens.colorNeutralForeground2 }}>
               No diagnostics were produced for this dsregcmd capture.
             </div>
@@ -468,18 +477,17 @@ export function DsregcmdWorkspace() {
                 gap: "12px",
               }}
             >
-              {diagnostics.map((issue) => (
+              {findings.map((issue) => (
                 <IssueCard key={issue.id} issue={issue} />
               ))}
             </div>
           )}
-        </SectionFrame>
-        </div>
+        </section>
 
         <div id={dsregcmdSectionDomId("facts")} data-dsregcmd-section="facts">
           <FactsSection
             groups={factGroups}
-            diagnostics={diagnostics}
+            diagnostics={result.diagnostics}
             showNotReported={showNotReported}
             setShowNotReported={setShowNotReported}
           />

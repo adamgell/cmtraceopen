@@ -213,7 +213,31 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
   });
 
-  it("DSREG-003 shows the verdict and the issues overview", () => {
+  it("#863 ranks Findings by severity and preserves engine order within ties", () => {
+    seedReady(false);
+    const store = useDsregcmdStore.getState();
+    const result = structuredClone(store.result);
+    assert.isNotNull(result, "Expected the seeded analysis");
+    const [stale, domain, hybrid, events, enrollment] = result.diagnostics;
+    result.facts.tenantDetails.tenantId = null;
+    const error = buildDiagnostic({ id: "missing-tenant", severity: "Error", evidence: ["TenantId: (missing)"] });
+    const engineOrder = [domain, enrollment, hybrid, stale, events, error];
+    result.diagnostics = [...engineOrder];
+    store.setResults(store.rawInput, result, store.sourceContext);
+    render(<DsregcmdWorkspace />);
+
+    const banner = screen.getByRole("region", { name: "Verdict" });
+    expect(banner).toHaveTextContent(`Top issue: ${error.title}`);
+    expect(banner).toHaveTextContent("1 error · 2 warnings · 3 info");
+    const cards = screen.getAllByRole("article");
+    const ranked = [error, enrollment, stale, domain, hybrid, events];
+    expect(cards).toHaveLength(ranked.length);
+    ranked.forEach((issue, index) => expect(cards[index]).toHaveTextContent(issue.title));
+    expect(result.diagnostics).toEqual(engineOrder);
+    expect(screen.getByText("6 · ranked by severity")).toBeVisible();
+  });
+
+  it("DSREG-003 shows the verdict and Findings", () => {
     seedReady();
     render(<DsregcmdWorkspace />);
 
@@ -240,7 +264,8 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
     expect(screen.queryByText("Health Summary")).toBeNull();
     expect(screen.queryByText("MDM Signals")).toBeNull();
-    expect(screen.getByText("Issues Overview")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Findings" })).toBeVisible();
+    expect(screen.getByText("4 · ranked by severity")).toBeVisible();
     expect(screen.getByText("How to read the verdict")).toBeVisible();
     expect(screen.queryByText("What the health cards mean")).not.toBeInTheDocument();
     const stalePrtCard = screen.getAllByRole("article").find(
