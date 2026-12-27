@@ -1,5 +1,6 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { useDsregcmdStore } from "../../workspaces/dsregcmd/dsregcmd-store";
+import { buildDiagnostic } from "../../workspaces/dsregcmd/dsregcmd-test-builders";
 import {
   analysisResult,
   sourceContext,
@@ -53,7 +54,7 @@ describe("StatusBar dsregcmd", () => {
       "dsregcmd · dsregcmd.txt · Hybrid Entra ID Joined · MDM URLs present",
     );
     const right = screen.getByTestId("status-bar-right");
-    const counts = "0 errors | 1 warnings | 2 info";
+    const counts = "0 errors | 1 warning | 2 info";
     expect(right.textContent).toBe(counts);
     expect(right).toHaveAttribute("title", counts);
     const spans = Array.from(right.querySelectorAll("span"));
@@ -62,6 +63,22 @@ describe("StatusBar dsregcmd", () => {
       expect(span.style.fontFamily).toBe(tokens.fontFamilyNumeric);
       expect(span.style.fontVariantNumeric).toBe("tabular-nums");
     }
+  });
+
+  it.each([
+    { severities: ["Error"], counts: "1 error | 0 warnings | 0 info" },
+    { severities: ["Error", "Error", "Warning", "Warning"], counts: "2 errors | 2 warnings | 0 info" },
+  ] as const)("shows $counts in the status bar and tooltip", ({ severities, counts }) => {
+    const result = analysisResult(false);
+    result.diagnostics = severities.map((severity, index) =>
+      buildDiagnostic({ id: `finding-${index}`, severity }),
+    );
+    useDsregcmdStore.getState().setResults("sample", result, sourceContext("file"));
+    render(<StatusBar />);
+
+    const right = screen.getByTestId("status-bar-right");
+    expect(right.textContent).toBe(counts);
+    expect(right).toHaveAttribute("title", counts);
   });
 
   it("drops the previous verdict and counts during capture, failure and clear", () => {
