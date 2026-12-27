@@ -1647,6 +1647,65 @@ fn item12_whole_row_inline_thumbprint_in_category() {
 }
 
 #[test]
+fn item12_process_message_certificate_value_masks_the_row() {
+    let thumbprint = "AABBCCDDEEFF00112233445566778899";
+    let row = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    // The process separator consumes one space. Further spaces belong to the message.
+    for (process, padding) in [
+        ("thumbprint", ""),
+        ("thumbprint", "  "),
+        ("fingerprint", " "),
+        ("certHash", ""),
+        ("cert_hash", "  "),
+        ("cert-hash", " "),
+    ] {
+        let message = format!("{padding}{thumbprint}");
+        let replacement = format!("{prefix}{process}: {message}");
+        let export = SUPPORTED_BASELINE.replacen(row, &replacement, 1);
+        let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+        let first = record_at(&capture, 0);
+        assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+        assert_eq!(first.source.process.as_deref(), Some(process));
+        assert!(first.source.library.is_none());
+        assert!(first.source.subsystem.is_none());
+        assert!(first.source.category.is_none());
+        assert!(message_of(first) == message, "unexpected process boundary");
+        assert_first_row_masked(&capture, thumbprint);
+    }
+}
+
+#[test]
+fn item12_process_message_ordinary_thumbprint_keeps_attribution() {
+    let thumbprint = "AABBCCDDEEFF00112233445566778899";
+    let message = format!("thumbprint: {thumbprint}");
+    let export = SUPPORTED_BASELINE.replacen("Beginning device enrollment flow", &message, 1);
+    let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+    let before = record_at(&capture, 0);
+    assert_eq!(before.source.process.as_deref(), Some("CompanyPortal"));
+    assert!(message_of(before) == message);
+
+    let projected = redacted_export_projection(&capture);
+    let after = record_at(&projected, 0);
+    assert_eq!(after.source, before.source);
+    assert_eq!(after.semantic, before.semantic);
+    assert_eq!(after.reference, before.reference);
+    assert_eq!(after.timestamp, before.timestamp);
+    assert_eq!(projected.totals, capture.totals);
+    assert!(message_of(after) == REDACTED_CERTIFICATE);
+    assert!(
+        after.raw_text
+            == before
+                .raw_text
+                .replace(message.as_str(), REDACTED_CERTIFICATE)
+    );
+    assert!(!serde_json::to_string(&projected)
+        .unwrap()
+        .contains(thumbprint));
+    assert!(redacted_export_projection(&projected) == projected);
+}
+
+#[test]
 fn item12_whole_row_malformed_password_with_private_continuation() {
     let mut lines = MULTILINE_PAYLOAD.lines();
     let header = lines.next().unwrap();

@@ -125,10 +125,13 @@ fn secret_in_metadata(record: &PortalConsoleRecord, explicit_subsystem: bool) ->
     };
     let source = &record.source;
     if has_sensitive_label(prefix)
-        || source
-            .process
-            .as_deref()
-            .is_some_and(|process| has_sensitive_label(&format!("{process}:")))
+        || source.process.as_deref().is_some_and(|process| {
+            let key = format!("{process}:");
+            has_sensitive_label(&key)
+                || (source.library.is_none()
+                    && (explicit_subsystem || source.subsystem.is_none())
+                    && split_thumbprint(&key, message))
+        })
         || source.library.as_deref().is_some_and(has_sensitive_label)
     {
         return true;
@@ -375,14 +378,32 @@ fn certificate_block_pattern() -> &'static Regex {
     })
 }
 
+const THUMBPRINT_LABEL: &str = r"\b(?:thumbprint|fingerprint|cert[_-]?hash)";
+const THUMBPRINT_VALUE: &str = r#"["']?[0-9a-f]{2}(?::?[0-9a-f]{2}){15,}"#;
+
 fn certificate_thumbprint_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(&format!(
-            r#"(?i)\b(?:thumbprint|fingerprint|cert[_-]?hash){LABEL_SEPARATOR}["']?[0-9a-f]{{2}}(?::?[0-9a-f]{{2}}){{15,}}"#
+            "(?i){THUMBPRINT_LABEL}{LABEL_SEPARATOR}{THUMBPRINT_VALUE}"
         ))
         .expect("certificate thumbprint pattern must compile")
     })
+}
+
+fn split_thumbprint(key: &str, message: &str) -> bool {
+    static KEY: OnceLock<Regex> = OnceLock::new();
+    static VALUE: OnceLock<Regex> = OnceLock::new();
+    let key_pattern = KEY.get_or_init(|| {
+        Regex::new(&format!(r"(?i){THUMBPRINT_LABEL}{LABEL_SEPARATOR}\z"))
+            .expect("thumbprint key pattern must compile")
+    });
+    let value_pattern = VALUE.get_or_init(|| {
+        Regex::new(&format!(r"(?i)\A\s*{THUMBPRINT_VALUE}"))
+            .expect("thumbprint value pattern must compile")
+    });
+    // Only a value at the split boundary belongs to the process label.
+    key_pattern.is_match(key) && value_pattern.is_match(message)
 }
 
 /// Dotted-quad IPv4, each octet bounded to 0-255 so a dotted version string such as
