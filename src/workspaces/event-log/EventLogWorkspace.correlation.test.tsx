@@ -708,12 +708,12 @@ describe("the Correlation view in the workspace", () => {
     Object.assign(result.initialPage.items[1]!.origin, { inputOrdinal: 0 });
     mocks.buildAnalysis.mockResolvedValueOnce(result);
     await openView();
-    await screen.findByRole("figure");
+    const plot = await findLanePlot();
     const input = mocks.buildAnalysis.mock.calls[0]![0] as { records: unknown[] };
     expect(input.records).toEqual([second, first]);
     const button = screen.getByRole("button", { name: "Filter table to chain" });
     await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled", "true"));
-    fireEvent.click(document.querySelector(`[data-marker="${rid(1)}"]`)!);
+    fireEvent.click(plot.querySelector(`[data-marker="${rid(1)}"]`)!);
     expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
     fireEvent.click(button);
     const scope = useEvtxStore.getState().recordScope;
