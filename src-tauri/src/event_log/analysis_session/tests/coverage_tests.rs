@@ -1,0 +1,327 @@
+use super::*;
+
+fn assert_record_index(reference: &EvidenceRef, expected: Option<usize>) {
+    let wire = serde_json::to_value(reference).unwrap();
+    assert_eq!(wire["kind"], "event");
+    assert_eq!(
+        wire["value"].get("inputRecordIndex"),
+        Some(&serde_json::json!(expected))
+    );
+}
+
+#[test]
+fn diagnosis_input_record_index_counts_records_across_appends_and_skips() {
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    let mut malformed = mdm_success_record(2);
+    malformed.event_record_id_text = Some("not-decimal".into());
+    let mut archive = record(3, 3, "Enrollment failed with error 0x80070005");
+    archive.origin_kind = EvtxOriginKind::Log;
+    let mut oversized = mdm_success_record(4);
+    oversized.raw_xml = "x".repeat(400_000);
+    let ordinary = record(5, 5, "ordinary informational event");
+    session
+        .append(
+            vec![
+                mdm_success_record(42),
+                malformed,
+                archive,
+                oversized,
+                ordinary,
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+    session
+        .append(
+            Vec::new(),
+            vec![LogEntry {
+                line_number: 7,
+                message: "ordinary projected log entry".into(),
+                timestamp: Some(1_000),
+                file_path: "C:/logs/example.log".into(),
+                ..LogEntry::default()
+            }],
+        )
+        .unwrap();
+    let mut projected = mdm_success_record(8);
+    projected.event_data.clear();
+    session
+        .append_inputs(
+            vec![EventLogAnalysisRecordInput {
+                record: projected,
+                original_serialized_bytes: Some(12 * 1024 * 1024),
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+    session
+        .append(vec![mdm_success_record(9)], Vec::new())
+        .unwrap();
+    session.finalize().unwrap();
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert_eq!(summary.events.len(), 3);
+    for (event, index) in summary.events.iter().zip([0, 5, 6]) {
+        assert_record_index(&event.evidence[0], Some(index));
+    }
+    let finding = &summary.events[1].findings[0];
+    assert_record_index(&finding.evidence[0], Some(5));
+    assert_record_index(&finding.coverage_gaps[0].evidence[0], Some(5));
+    let gap = summary
+        .coverage_gaps
+        .iter()
+        .find(|gap| !gap.evidence.is_empty())
+        .unwrap();
+    assert_record_index(&gap.evidence[0], Some(5));
+    let text = summary
+        .evidence
+        .iter()
+        .find(|item| matches!(item, EvidenceRef::TextLog(_)))
+        .unwrap();
+    assert!(serde_json::to_value(text).unwrap()["value"]
+        .get("inputRecordIndex")
+        .is_none());
+}
+
+#[test]
+fn diagnosis_input_record_index_is_null_only_on_coalesced_citations() {
+    let mut incomplete = mdm_success_record(42);
+    incomplete.event_data.clear();
+    let mut distinct = mdm_success_record(42);
+    distinct.activity_id = Some("{first-activity}".into());
+    let session = finalized_session(vec![incomplete.clone(), distinct, incomplete]);
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert_eq!(summary.events.len(), 3);
+    for (index, event) in summary.events.iter().enumerate() {
+        assert_record_index(&event.evidence[0], Some(index));
+    }
+    let findings: Vec<_> = summary
+        .findings
+        .iter()
+        .filter(|f| !f.evidence.is_empty())
+        .collect();
+    assert_eq!(findings.len(), 2);
+    for (finding, index) in findings.iter().zip([0, 2]) {
+        assert_record_index(&finding.evidence[0], Some(index));
+        assert_record_index(&finding.coverage_gaps[0].evidence[0], Some(index));
+    }
+    let gaps: Vec<_> = summary
+        .coverage_gaps
+        .iter()
+        .filter(|g| !g.evidence.is_empty())
+        .collect();
+    assert_eq!(gaps.len(), 1);
+    assert_record_index(&gaps[0].evidence[0], None);
+    assert_eq!(summary.evidence.len(), 2);
+    for reference in &summary.evidence {
+        let EvidenceRef::Event(event) = reference else {
+            panic!("expected event evidence")
+        };
+        assert_record_index(reference, event.activity_id.is_some().then_some(1));
+    }
+}
+
+#[test]
+fn diagnosis_omitted_numeric_machine_preserves_projection_counts() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+    let mut session = EventLogAnalysisSession::with_diagnosis_limit("test-session".into(), 2);
+    let mut records: Vec<_> = (1..=4).map(mdm_success_record).collect();
+    records[2].computer = "2".into();
+    session.append(records, Vec::new()).unwrap();
+    session.finalize().unwrap();
+    let snapshot = session.diagnosis_snapshot().unwrap();
+    let expected = snapshot.event_projection.coverage_findings[0]
+        .summary
+        .clone();
+    assert!(expected.starts_with("2 of 4 diagnostic-family event records ("));
+    assert!(expected.contains("were omitted after retaining 2 records ("));
+    let summary = snapshot.summarize(vec![supplied_gap("2", "record unavailable")]);
+    assert_eq!(summary.events.len(), 2);
+    let supplied = summary
+        .coverage_gaps
+        .iter()
+        .find(|gap| gap.input_indices == [0])
+        .unwrap();
+    assert_eq!(supplied.source, redact_field_value("host", "2"));
+    let gap = summary
+        .coverage_gaps
+        .iter()
+        .find(|gap| gap.source == "event-diagnosis-projection")
+        .unwrap();
+    assert_eq!(gap.state, CoverageState::Capped);
+    assert_eq!(gap.detail, expected);
+    let finding = summary
+        .findings
+        .iter()
+        .find(|finding| {
+            finding
+                .coverage_gaps
+                .iter()
+                .any(|nested| nested.id == gap.id)
+        })
+        .unwrap();
+    assert_eq!(finding.summary, expected);
+    assert_eq!(finding.coverage_gaps[0].detail, expected);
+}
+
+#[test]
+fn diagnosis_byte_cap_preserves_omitted_peer_masking() {
+    let mut first = mdm_success_record(1);
+    first.provider.push_str(" server");
+    let mut peer = mdm_success_record(2);
+    peer.computer = "server".into();
+
+    let full = finalized_session(vec![first.clone(), peer.clone()]);
+    let limit = full.diagnosis_events.stats().retained_event_bytes - 1;
+    let expected = full.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert_eq!(expected.events.len(), 2);
+    assert!(!serde_json::to_string(&expected).unwrap().contains("server"));
+
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    session.diagnosis_events = EventDiagnosisAccumulator::new(2, limit);
+    session.append(vec![first], Vec::new()).unwrap();
+    session.append(vec![peer], Vec::new()).unwrap();
+    session.finalize().unwrap();
+    let stats = session.diagnosis_events.stats();
+    assert_eq!(stats.omitted_relevant_event_count, 1);
+    assert!(stats.retained_event_bytes <= limit);
+    assert_eq!(
+        stats.retained_event_bytes + stats.omitted_relevant_event_bytes,
+        limit + 1
+    );
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert_eq!(summary.evidence.len(), 1);
+    assert_eq!(summary.overview.evidence_count, 1);
+    assert!(summary.coverage_gaps.iter().any(|gap| {
+        gap.source == "event-diagnosis-projection" && gap.state == CoverageState::Capped
+    }));
+    assert!(!serde_json::to_string(&summary).unwrap().contains("server"));
+    assert_eq!(summary.events, expected.events[..1]);
+}
+
+#[test]
+fn diagnosis_omitted_masks_preserve_remote_route_and_machine() {
+    let mut first = mdm_success_record(1);
+    first.provider.push_str(" Remote: LAB-ALIAS LAB-REAL");
+    let mut peer = mdm_success_record(2);
+    peer.source_label = "Remote: LAB-ALIAS".into();
+    peer.computer = "LAB-REAL".into();
+    let mut session = EventLogAnalysisSession::with_diagnosis_limit("test-session".into(), 1);
+    session.append(vec![first, peer], Vec::new()).unwrap();
+    session.finalize().unwrap();
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert_eq!(summary.events.len(), 1);
+    assert_eq!(summary.evidence.len(), 1);
+    let wire = serde_json::to_string(&summary).unwrap();
+    assert!(!wire.contains("LAB-ALIAS"));
+    assert!(!wire.contains("LAB-REAL"));
+    assert!(wire.contains("Remote: [redacted]"));
+}
+
+#[test]
+fn diagnosis_omitted_masks_count_unique_bytes_and_return_only_safe_coverage_on_overflow() {
+    for (suffix, overflow) in [("A", false), ("B", true)] {
+        let mut session = EventLogAnalysisSession::with_diagnosis_limit("test-session".into(), 1);
+        let mut first = mdm_success_record(2);
+        let mut second = mdm_success_record(3);
+        let prefix = format!("Remote: LAB-ALIAS{}", "x".repeat(128 * 1024));
+        first.source_label = format!("{prefix}A");
+        second.source_label = format!("{prefix}{suffix}");
+        session
+            .append(vec![mdm_success_record(1), first], Vec::new())
+            .unwrap();
+        session.append(vec![second], Vec::new()).unwrap();
+        session.append(correlated_records(3), Vec::new()).unwrap();
+        session.finalize().unwrap();
+        assert_eq!(
+            session
+                .diagnosis_events
+                .stats()
+                .omitted_relevant_event_count,
+            2
+        );
+        let summary = session
+            .diagnosis_snapshot()
+            .unwrap()
+            .summarize(vec![supplied_gap("LAB-ALIAS", "record unavailable")]);
+        if overflow {
+            assert_eq!(summary.overview.outcome, "insufficientEvidence");
+            assert_eq!(summary.overview.actionable_finding_count, 0);
+            assert_eq!(summary.findings.len(), 1);
+            assert_eq!(summary.findings[0].class, FindingClass::CoverageGap);
+            assert!(summary.findings[0].evidence.is_empty());
+            assert_eq!(summary.findings[0].coverage_gaps, summary.coverage_gaps);
+            assert_eq!(summary.coverage_gaps.len(), 1);
+            let gap = &summary.coverage_gaps[0];
+            assert_eq!(gap.state, CoverageState::Capped);
+            assert_eq!(gap.source, "diagnosis-redaction");
+            assert_eq!(
+                gap.detail,
+                "Diagnosis withheld because omitted events exceeded the redaction budget."
+            );
+            assert!(gap.evidence.is_empty() && gap.input_indices.is_empty());
+            assert!(summary.evidence.is_empty());
+            assert!(summary.events.is_empty());
+            assert!(summary.correlations.is_empty());
+            let wire = serde_json::to_string(&summary).unwrap();
+            for private in [
+                "LAB-ALIAS",
+                "TESTHOST",
+                "record unavailable",
+                "inputRecordIndex",
+            ] {
+                assert!(!wire.contains(private));
+            }
+        } else {
+            assert_eq!(summary.events.len(), 1);
+            assert!(!summary.correlations.is_empty());
+            assert!(summary
+                .coverage_gaps
+                .iter()
+                .any(|gap| gap.input_indices == [0]));
+        }
+        assert_eq!(session.page(0, 6).unwrap().items.len(), 6);
+    }
+}
+
+#[test]
+fn diagnosis_input_record_index_survives_a_masked_preview_collision() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+    let limit = MAX_DIAGNOSIS_RESPONSE_ROWS;
+    let mut records: Vec<_> = (1..=limit as u64).map(mdm_success_record).collect();
+    let mut failure = records[0].clone();
+    failure.id = limit as u64 + 1;
+    failure.message = "Enrollment failed with error 0x80070005".into();
+    failure.event_data.clear();
+    failure.provider = format!("{} server", "y".repeat(4_200));
+    records[0].provider = failure
+        .provider
+        .replace("server", &redact_field_value("host", "server"));
+    let mut peer = mdm_success_record(limit as u64 + 2);
+    peer.computer = "server".into();
+    records.extend([failure, peer]);
+    let session = finalized_session(records);
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert_eq!(summary.events.len(), limit);
+    assert!(summary.events[0].findings.is_empty());
+    let finding = summary
+        .findings
+        .iter()
+        .find(|f| f.class == FindingClass::ConfirmedFailure)
+        .unwrap();
+    let visible = &summary.events[0].evidence[0];
+    let cited = &finding.evidence[0];
+    let display = |reference: &EvidenceRef| {
+        let mut wire = serde_json::to_value(reference).unwrap();
+        wire["value"]
+            .as_object_mut()
+            .unwrap()
+            .remove("inputRecordIndex");
+        wire
+    };
+    assert_eq!(display(visible), display(cited));
+    assert!(!serde_json::to_string(&summary).unwrap().contains("server"));
+    assert_record_index(visible, Some(0));
+    assert_record_index(cited, Some(limit));
+}

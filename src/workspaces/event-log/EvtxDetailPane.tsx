@@ -88,6 +88,9 @@ interface EvtxDetailPaneProps {
   navigationRecords?: readonly EvtxRecord[];
   /** Actionable findings in display order, for the finding callout. */
   findings?: readonly DiagnosisFinding[];
+  onRequestFindingFocus?: (finding: DiagnosisFinding) => void;
+  /** Original record order for the diagnosis, independent of navigation and chart rows. */
+  submittedRecords?: readonly EvtxRecord[];
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
@@ -111,6 +114,8 @@ export function EvtxDetailPane({
   visibleRecords = NO_RECORDS,
   navigationRecords = visibleRecords,
   findings = NO_FINDINGS,
+  onRequestFindingFocus,
+  submittedRecords = NO_RECORDS,
 }: EvtxDetailPaneProps) {
   const markersByFile = useMarkerStore((s) => s.markersByFile);
   const records = useEvtxStore((s) => s.records);
@@ -174,8 +179,8 @@ export function EvtxDetailPane({
     [record, visibleRecords],
   );
   const finding = useMemo(
-    () => (record ? findingForRecord(findings, record, records) : null),
-    [record, findings, records],
+    () => (record ? findingForRecord(findings, record, submittedRecords) : null),
+    [record, findings, submittedRecords],
   );
   /**
    * The text an operator is reading here: the message and the event data, which
@@ -716,16 +721,8 @@ export function EvtxDetailPane({
               <button
                 type="button"
                 onClick={() => {
+                  onRequestFindingFocus?.(finding);
                   setRailTab("insights");
-                  // The Insights panel stays mounted, so its card exists; focus it once the tab is
-                  // visible.
-                  requestAnimationFrame(() => {
-                    const card = Array.from(
-                      document.querySelectorAll<HTMLElement>("[data-finding-id]"),
-                    ).find((element) => element.dataset.findingId === finding.findingId);
-                    card?.scrollIntoView?.({ block: "nearest" });
-                    card?.focus();
-                  });
                 }}
                 style={{
                   display: "flex",

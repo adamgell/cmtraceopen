@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use cmtraceopen_parser::diagnosis::{
     diagnosis_display_text_prefix, CorrelationEdge, CoverageGap, CoverageState, DiagnosisFinding,
     DiagnosisSummary, EventDiagnosis, EventDiagnosisAccumulator, EventDiagnosisProjection,
-    EvidenceRef, FindingClass,
+    EvidenceRef, FindingClass, OmittedEventMasks,
 };
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
@@ -311,7 +311,8 @@ impl EventLogAnalysisSession {
                     continue;
                 }
             }
-            self.builder
+            let input_record_index = self
+                .builder
                 .as_mut()
                 .expect("active builder checked above")
                 .push_analysis_record(&record, original_serialized_bytes.is_some());
@@ -329,11 +330,12 @@ impl EventLogAnalysisSession {
                     }
                     match diagnosis_event_input(record, &identity) {
                         Ok(input) => {
-                            self.diagnosis_events.push_with_record_id_text(
+                            self.diagnosis_events.push_with_record_identity(
                                 input.entry,
                                 &input.event_data,
                                 &input.raw_xml,
                                 input.record_id_text.as_deref(),
+                                u32::try_from(input_record_index).ok(),
                             );
                         }
                         Err(_) => {
@@ -912,9 +914,9 @@ impl DiagnosisSnapshot {
                 ),
             ));
         }
-        let mut summary = self
+        let (mut summary, omitted_masks) = self
             .event_projection
-            .into_summary(findings, self.timeline_edges);
+            .into_summary_with_masks(findings, self.timeline_edges);
         // Reserve space for typed totals and refusals ahead of ordinary gaps.
         // Keep actionable findings ahead of duplicate coverage details under pressure.
         let priority = |gap: &CoverageGap| {
@@ -940,7 +942,7 @@ impl DiagnosisSnapshot {
                 }
             });
         }
-        bound_diagnosis_response(summary, &exact_details)
+        bound_diagnosis_response(summary, &exact_details, omitted_masks)
     }
 }
 
@@ -1352,6 +1354,7 @@ fn pop_largest_detail_row(summary: &mut DiagnosisSummary) -> Option<usize> {
 fn bound_diagnosis_response(
     summary: DiagnosisSummary,
     exact_details: &HashMap<String, String>,
+    omitted_masks: OmittedEventMasks,
 ) -> DiagnosisSummary {
     let actionable_finding_count = summary
         .findings
@@ -1397,15 +1400,18 @@ fn bound_diagnosis_response(
         })
         .collect::<Vec<_>>();
     let mut display_stats = DiagnosisDisplayProjectionStats::default();
-    let mut summary =
-        cmtraceopen_parser::diagnosis::redacted_display_projection_with(summary, |summary| {
+    let mut summary = cmtraceopen_parser::diagnosis::redacted_display_projection_with_masks(
+        summary,
+        omitted_masks,
+        |summary| {
             summary.findings.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             summary.evidence.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             summary.coverage_gaps.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             truncate_diagnosis_detail_rows(summary, &mut display_stats);
-        });
+        },
+    );
     for (index, detail) in tail_details {
         summary.coverage_gaps[index].detail = detail;
     }
@@ -1804,6 +1810,7 @@ pub fn evtx_close_analysis_session(
 
 #[cfg(test)]
 mod tests {
+    mod coverage_tests;
     mod ownership;
 
     use super::*;
@@ -3177,7 +3184,8 @@ mod tests {
         summary.events[0].findings[0].recommended_checks =
             (0..10).map(|index| format!("check {index}")).collect();
 
-        let bounded = bound_diagnosis_response(summary, &HashMap::new());
+        let bounded =
+            bound_diagnosis_response(summary, &HashMap::new(), OmittedEventMasks::default());
 
         assert_eq!(
             bounded.events[0].findings[0].recommended_checks.len(),
@@ -3207,6 +3215,7 @@ mod tests {
             machine: machine.map(str::to_owned),
             channel: Some(record.channel),
             activity_id: None,
+            input_record_index: None,
         })
     }
 
@@ -3259,6 +3268,7 @@ mod tests {
                 ..DiagnosisSummary::default()
             },
             &HashMap::new(),
+            OmittedEventMasks::default(),
         );
         let retained = &bounded.findings[1];
         assert_eq!(retained.evidence.len(), MAX_DIAGNOSIS_NESTED_ROWS);
@@ -3327,6 +3337,7 @@ mod tests {
                 ..DiagnosisSummary::default()
             },
             &HashMap::new(),
+            OmittedEventMasks::default(),
         );
 
         assert_eq!(bounded.findings.len(), 2);
@@ -3358,6 +3369,7 @@ mod tests {
                 ..DiagnosisSummary::default()
             },
             &HashMap::new(),
+            OmittedEventMasks::default(),
         );
 
         assert_eq!(bounded.findings.len(), MAX_DIAGNOSIS_RESPONSE_ROWS);
@@ -3517,6 +3529,7 @@ mod tests {
                     machine: Some("18".into()),
                     channel: Some("Application".into()),
                     activity_id: None,
+                    input_record_index: None,
                 },
             )],
             findings: Vec::new(),
