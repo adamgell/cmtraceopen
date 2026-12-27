@@ -43,7 +43,6 @@ import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useRailTextColors } from "./evtx-rail-text";
 import {
-  buildEvidenceIndex,
   correlationBreakdown,
   describeScopeCounts,
   eventEvidenceLabel,
@@ -52,7 +51,6 @@ import {
   scopeForFinding,
   summarizeRecords,
   summaryIsBounded,
-  type EvidenceIndex,
   type FindingScope,
   type LevelMixEntry,
   type TopEventId,
@@ -102,11 +100,10 @@ const CLASS_LABELS: Record<DiagnosisFindingClass, string> = {
 
 interface EventDiagnosisPanelProps {
   summary: DiagnosisSummary | null;
-  /**
-   * The records the summary was built from (the visible set). Feeds the level mix and the top
-   * event IDs; without it those two cards are left out.
-   */
+  /** Original ordered input of the displayed diagnosis. */
   records?: readonly EvtxRecord[];
+  /** The rail can publish chart rows independently while the first diagnosis builds. */
+  chartRecords?: readonly EvtxRecord[];
   /** The diagnosis is being rebuilt; `summary` is then the previous build, shown as such. */
   updating?: boolean;
   /** Why the last build failed, when it did. */
@@ -148,12 +145,12 @@ interface GroupedCoverageGap {
 }
 
 /** Actionable means every class except `coverageGap`, matching `actionableFindingCount`. */
-export function actionableFindings(findings: DiagnosisFinding[]): DiagnosisFinding[] {
+function actionableFindings(findings: DiagnosisFinding[]): DiagnosisFinding[] {
   return findings.filter((finding) => finding.class !== "coverageGap");
 }
 
 /** Severity first, then confidence, most significant first. Stable for equal pairs. */
-export function sortFindings(findings: DiagnosisFinding[]): DiagnosisFinding[] {
+function sortFindings(findings: DiagnosisFinding[]): DiagnosisFinding[] {
   return [...findings].sort(
     (a, b) =>
       SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] ||
@@ -185,6 +182,11 @@ function capSection<T>(
     items: visibleItems,
     omitted: Math.max(authoritativeCount - visibleItems.length, 0),
   };
+}
+
+export function displayedFindings(summary: DiagnosisSummary) {
+  const count = summary.overview.actionableFindingCount;
+  return capSection(count === 0 ? [] : sortFindings(actionableFindings(summary.findings)), count);
 }
 
 function capCoverageSection(
@@ -485,7 +487,7 @@ function ScopeLink({
           as="button"
           type="button"
           disabled={stale}
-          onClick={() => onFilter(finding, scope)}
+          onClick={stale ? undefined : () => onFilter(finding, scope)}
           style={{ justifySelf: "start", fontSize: `${sizes.small}px`, fontWeight: 600 }}
         >
           Filter to {formatCount(count)} {count === 1 ? "event" : "events"}{" "}
@@ -1038,6 +1040,7 @@ function Disclosure({
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   summary,
   records,
+  chartRecords = records,
   updating = false,
   error = null,
   scopeCount,
@@ -1085,24 +1088,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
     fontSize: `${sizes.f}px`,
   } as const;
   const recordSummary = useMemo(
-    () => (records && records.length > 0 ? summarizeRecords(records) : null),
-    [records],
-  );
-
-  // Indexed once per set of records, and only when a card can filter and some finding cites an
-  // event: resolving a finding is then a lookup per reference and not a pass over every loaded
-  // record, and a live tail that changes the records builds nothing while no card has a link.
-  const citesEvents = useMemo(
-    () =>
-      summary !== null &&
-      actionableFindings(summary.findings).some((candidate) =>
-        candidate.evidence.some((evidence) => evidence.kind === "event"),
-      ),
-    [summary],
-  );
-  const evidenceIndex = useMemo<EvidenceIndex | null>(
-    () => (onFilterToFinding && records && citesEvents ? buildEvidenceIndex(records) : null),
-    [onFilterToFinding, records, citesEvents],
+    () => (chartRecords && chartRecords.length > 0 ? summarizeRecords(chartRecords) : null),
+    [chartRecords],
   );
   const engineBounded = useMemo(() => (summary ? summaryIsBounded(summary) : false), [summary]);
 
@@ -1157,8 +1144,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
     );
   }
 
-  const actionable = sortFindings(actionableFindings(summary.findings));
-  const findings = capSection(actionable, summary.overview.actionableFindingCount);
+  const findings = displayedFindings(summary);
   const includeOrigin = evidenceSpansSources(findings.items);
   const correlations = summary.correlations.slice(0, DETAIL_RENDER_CAP);
   const events = capSection(
@@ -1176,7 +1162,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
       <OverviewBlock
         overview={summary.overview}
         scopeCount={scopeCount !== undefined ? scopeCount : recordSummary?.total || null}
-        scopeTextCount={scopeTextCount ?? (records?.length ?? 0) - (recordSummary?.total ?? 0)}
+        scopeTextCount={scopeTextCount ?? (chartRecords?.length ?? 0) - (recordSummary?.total ?? 0)}
         scopeLogCount={scopeLogCount}
         loadedCount={loadedCount}
         updating={updating}
@@ -1196,17 +1182,15 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
         </div>
       ) : (
         <>
-          {findings.items.map((finding) => (
+          {findings.items.map((finding, index) => (
             <FindingCard
-              key={finding.findingId}
+              key={`${finding.findingId}:${index}`}
               finding={finding}
               includeOrigin={includeOrigin}
-              stale={updating}
+              stale={staleRecords}
               sizes={sizes}
               visuals={visuals}
-              scope={
-                evidenceIndex ? scopeForFinding(finding, evidenceIndex, engineBounded) : null
-              }
+              scope={onFilterToFinding && records ? scopeForFinding(finding, records, engineBounded) : null}
               onFilter={onFilterToFinding}
             />
           ))}
