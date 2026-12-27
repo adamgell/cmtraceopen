@@ -421,16 +421,16 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     chainClear && !originHasGap(originId) ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL;
   const markerCap = input.markerCap ?? CORRELATION_MARKER_CAP;
   const connectorCap = input.connectorCap ?? CORRELATION_CONNECTOR_CAP;
-  const placed = chain.memberIds.flatMap((id) => {
-    const item = itemsById.get(id);
-    return item === undefined ? [] : [{ id, item }];
-  });
+  const placed = placedMembers(chain, itemsById);
   const membersWithoutItem =
     chain.unresolvedMemberIds.length + (chain.memberIds.length - placed.length);
   const window =
     input.window !== undefined
       ? input.window
-      : defaultLaneWindow(chain.startMs, chain.endMs);
+      : defaultLaneWindow(
+          placed[0]?.item.timestampMs ?? null,
+          placed[placed.length - 1]?.item.timestampMs ?? null,
+        );
   const memberIds = new Set(placed.map((entry) => entry.id));
 
   const empty: ChainPlot = {
@@ -682,15 +682,21 @@ export interface ChainSequence {
   itemlessIds: string[];
 }
 
+function placedMembers(chain: CorrelationChain, itemsById: ReadonlyMap<string, TimelineItem>) {
+  const placed = chain.memberIds.flatMap((id) => {
+    const item = itemsById.get(id);
+    return item === undefined ? [] : [{ id, item }];
+  });
+  // A duplicate origin can resolve to a different time in this lookup. Keep chain order on ties.
+  return placed.sort((a, b) => a.item.timestampMs - b.item.timestampMs);
+}
+
 /** The chain's members in time order, with offsets from the first. */
 export function chainSequence(
   chain: CorrelationChain,
   itemsById: ReadonlyMap<string, TimelineItem>,
 ): ChainSequence {
-  const placed = chain.memberIds.flatMap((id) => {
-    const item = itemsById.get(id);
-    return item === undefined ? [] : [{ id, item }];
-  });
+  const placed = placedMembers(chain, itemsById);
   const lanes = new Map(
     describeLanes(placed.map((entry) => entry.item.origin)).map((lane) => [lane.key, lane]),
   );
