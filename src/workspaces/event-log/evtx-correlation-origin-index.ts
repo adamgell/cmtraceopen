@@ -344,7 +344,7 @@ export function resolveOriginRecords(
 }
 
 /** Field agreement can rule a candidate out. Only the session slot can confirm an ordinal. */
-function eventOriginAgrees(origin: EventOrigin, record: EvtxRecord): boolean {
+export function eventOriginAgrees(origin: EventOrigin, record: EvtxRecord): boolean {
   return isWindowsEvent(record) && engineTimelineRecordIdentity(record) === originIdentityText(origin) &&
     fieldsAgree(origin, record);
 }

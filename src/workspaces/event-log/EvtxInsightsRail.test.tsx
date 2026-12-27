@@ -2,20 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
-const indexBuilds = vi.hoisted(() => ({ count: 0 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
-// The real index builder, counted: how often the rail asks the panel to index the records.
-vi.mock("./evtx-insights-data", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./evtx-insights-data")>();
-  return {
-    ...actual,
-    buildEvidenceIndex: (...args: Parameters<typeof actual.buildEvidenceIndex>) => {
-      indexBuilds.count += 1;
-      return actual.buildEvidenceIndex(...args);
-    },
-  };
-});
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
 }));
@@ -548,6 +536,7 @@ describe("EvtxInsightsRail", () => {
                   provider: RECORD.provider,
                   eventId: RECORD.eventId,
                   recordId: RECORD.eventRecordId,
+                  inputRecordIndex: 0,
                   channel: RECORD.channel,
                   machine: "[host:0123456789abcdef]",
                 },
@@ -675,13 +664,14 @@ describe("EvtxInsightsRail", () => {
     it("debounces the record-derived cards by 75 ms", () => {
       vi.useFakeTimers();
       try {
-        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
+        const { rerender } = render(<EvtxInsightsRail summary={null} records={[RECORD]} pending />);
         const level = () => screen.getByRole("region", { name: "Level mix" });
         expect(level()).toHaveTextContent("Error 1");
 
         rerender(
           <EvtxInsightsRail
-            summary={SUMMARY}
+            summary={null}
+            pending
             records={[RECORD, { ...RECORD, id: 2, level: "Warning" }]}
           />,
         );
@@ -700,14 +690,14 @@ describe("EvtxInsightsRail", () => {
       try {
         const make = (count: number) =>
           Array.from({ length: count }, (_, index) => ({ ...RECORD, id: index + 1 }));
-        const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={make(1)} />);
+        const { rerender } = render(<EvtxInsightsRail summary={null} records={make(1)} pending />);
         const level = () => screen.getByRole("region", { name: "Level mix" });
         expect(level()).toHaveTextContent("Error 1");
 
         // A new batch every 20 ms for 300 ms: a trailing debounce would never publish.
         for (let step = 1; step <= 15; step += 1) {
           act(() => {
-            rerender(<EvtxInsightsRail summary={SUMMARY} records={make(1 + step)} />);
+            rerender(<EvtxInsightsRail summary={null} records={make(1 + step)} pending />);
             vi.advanceTimersByTime(20);
           });
         }
@@ -748,7 +738,7 @@ describe("EvtxInsightsRail filter actions", () => {
   }));
   const eventRef = (recordId: number) => ({
     kind: "event" as const,
-    value: { source: "sample.evtx", provider: "Example Provider", eventId: 1000, recordId },
+    value: { source: "sample.evtx", provider: "Example Provider", eventId: 1000, recordId, inputRecordIndex: recordId - 1 },
   });
   const citing = (title: string, ...recordIds: number[]): DiagnosisSummary => ({
     ...SUMMARY,
@@ -774,6 +764,101 @@ describe("EvtxInsightsRail filter actions", () => {
   afterEach(cleanup);
 
   describe("Filter to {n} events", () => {
+    const citation = (inputRecordIndex: number | null): DiagnosisSummary => ({
+      ...SUMMARY,
+      findings: [{
+        ...SUMMARY.findings[0],
+        evidence: [{ kind: "event", value: { ...eventRef(1).value, inputRecordIndex } }],
+      }],
+    });
+
+    it("focuses the card citing the selected twin when two findings share an ID", async () => {
+      const first = { ...loaded[0], activityId: "activity-1" };
+      const second = { ...first, id: 2, activityId: "activity-2", message: SUMMARY.findings[0].summary };
+      const records = [first, second];
+      const summary = {
+        ...SUMMARY,
+        findings: [citation(0).findings[0], citation(1).findings[0]],
+        overview: { ...SUMMARY.overview, findingCount: 2, actionableFindingCount: 2 },
+      };
+      useEvtxStore.setState({ records });
+      render(<EvtxInsightsRail summary={summary} records={records} />);
+      act(() => selectRecordAndShowDetails(second.id));
+      fireEvent.click(screen.getByRole("button", { name: /Part of finding/ }));
+      const cards = screen.getAllByRole("article", { name: SUMMARY.findings[0].title });
+      expect(cards).toHaveLength(2);
+      await waitFor(() => expect(cards[1]).toHaveFocus());
+      fireEvent.click(within(cards[1]).getByRole("button", { name: /Filter to 1 event/ }));
+      expect([...useEvtxStore.getState().recordScope!.records]).toEqual([second]);
+    });
+
+    it("does not move focus into a replacement diagnosis that reuses the finding ID", async () => {
+      const { rerender } = render(<EvtxInsightsRail summary={citation(0)} records={loaded} />);
+      act(() => selectRecordAndShowDetails(loaded[0].id));
+      fireEvent.click(screen.getByRole("button", { name: /Part of finding/ }));
+      rerender(<EvtxInsightsRail summary={citation(0)} records={loaded} />);
+      const insights = tab("Insights 1");
+      insights.focus();
+      await act(async () => {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      });
+      expect(insights).toHaveFocus();
+    });
+
+    it("links only the submitted event past a hidden and a skipped display twin", () => {
+      const cited = loaded[0];
+      const hidden = { ...cited, id: 5 };
+      const skipped = { ...cited, id: 6 };
+      useEvtxStore.setState({ records: [hidden, skipped, cited] });
+      render(<EvtxInsightsRail summary={citation(1)} records={[skipped, cited]} navigationRecords={[cited]} />);
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 1 event/ }));
+      const scope = useEvtxStore.getState().recordScope;
+      expect(scope?.records.size).toBe(1);
+      expect(scope?.records.has(cited)).toBe(true);
+      act(() => selectRecordAndShowDetails(cited.id));
+      expect(screen.getByRole("button", { name: /Part of finding/ })).toBeInTheDocument();
+      for (const twin of [hidden, skipped]) {
+        act(() => useEvtxStore.setState({ selectedRecordId: twin.id }));
+        expect(screen.queryByRole("button", { name: /Part of finding/ })).toBeNull();
+      }
+    });
+
+    it("withholds both links when a unique display match has no submitted index", () => {
+      render(<EvtxInsightsRail summary={citation(null)} records={loaded} />);
+      expect(screen.queryByRole("button", { name: /Filter to/ })).toBeNull();
+      act(() => selectRecordAndShowDetails(loaded[0].id));
+      expect(screen.queryByRole("button", { name: /Part of finding/ })).toBeNull();
+    });
+
+    it("keeps both finding actions after canceling a source picker with unchanged inputs", () => {
+      render(<EvtxInsightsRail summary={citation(0)} records={loaded} />);
+      act(() => { useEvtxStore.getState().beginSourceOpen().finish(); });
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 1 event/ }));
+      expect(useEvtxStore.getState().recordScope?.records.has(loaded[0])).toBe(true);
+      act(() => selectRecordAndShowDetails(loaded[0].id));
+      expect(screen.getByRole("button", { name: /Part of finding/ })).toBeInTheDocument();
+    });
+
+    it("keeps the old citation disabled after a reorder even before pending is published", () => {
+      vi.useFakeTimers();
+      try {
+        const summary = citation(0);
+        const { rerender } = render(<EvtxInsightsRail summary={summary} records={loaded} />);
+        const link = () => screen.getByRole("button", { name: /Filter to 1 event/ });
+        expect(link()).not.toHaveAttribute("aria-disabled");
+        const reordered = [...loaded].reverse();
+        rerender(<EvtxInsightsRail summary={summary} records={reordered} />);
+        expect(link()).toHaveAttribute("aria-disabled", "true");
+        act(() => void vi.advanceTimersByTime(75));
+        fireEvent.click(link());
+        expect(useEvtxStore.getState().recordScope).toBeNull();
+        act(() => selectRecordAndShowDetails(loaded[0].id));
+        expect(screen.queryByRole("button", { name: /Part of finding/ })).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("scopes the view to the events the finding names, keeps its title, and shows the Table", () => {
       useEvtxLayoutStore.getState().setActiveView("grouped");
       render(<EvtxInsightsRail summary={citing("Enrollment failed", 1, 3)} records={loaded} />);
@@ -823,14 +908,14 @@ describe("EvtxInsightsRail filter actions", () => {
     });
 
     it("keeps what each cited event named, so a later change to the records is counted by event", async () => {
-      // A cites one event in System; B cites one that two events in Application both match.
+      // The two Application rows share coordinates. Only the second is cited.
       const a = { ...RECORD, id: 1, eventRecordId: 11, channel: "System", sourceLabel: "System.evtx" };
       const b1 = { ...RECORD, id: 2, eventRecordId: 12, sourceLabel: "x1.evtx" };
       const b2 = { ...RECORD, id: 3, eventRecordId: 12, sourceLabel: "x2.evtx" };
       const both = [a, b1, b2];
-      const ref = (recordId: number) => ({
+      const ref = (row: EvtxRecord, inputRecordIndex: number | null) => ({
         kind: "event" as const,
-        value: { provider: "Example Provider", eventId: 1000, recordId, source: undefined as unknown as string },
+        value: { provider: row.provider, eventId: row.eventId, recordId: row.eventRecordId, source: row.sourceLabel, inputRecordIndex },
       });
       useEvtxStore.setState({
         records: both,
@@ -846,22 +931,22 @@ describe("EvtxInsightsRail filter actions", () => {
       );
       const summary: DiagnosisSummary = {
         ...SUMMARY,
-        findings: [{ ...SUMMARY.findings[0], evidence: [ref(11), ref(12)] }],
+        findings: [{ ...SUMMARY.findings[0], evidence: [ref(a, 0), ref(b2, 2), ref(b1, null)] }],
       };
       render(<EvtxInsightsRail summary={summary} records={both} />);
 
-      fireEvent.click(screen.getByRole("button", { name: /Filter to 3 events/ }));
+      fireEvent.click(screen.getByRole("button", { name: /Filter to 2 events/ }));
       const scope = useEvtxStore.getState().recordScope;
-      expect(scope?.references).toEqual([[a], [b1, b2]]);
-      expect(scope?.counts).toMatchObject({ notLoaded: 0, ambiguous: 1 });
+      expect(scope?.references).toEqual([[a], [b2]]);
+      expect(scope?.counts).toMatchObject({ notLoaded: 0, ambiguous: 0, unattributed: 1 });
 
       await act(async () => {
         await useEvtxStore.getState().clearChannel("Application", true);
       });
       const after = useEvtxStore.getState().recordScope;
       expect([...(after?.records ?? [])]).toEqual([a]);
-      // One cited event is gone, not two records; and it no longer matches several.
-      expect(after?.counts).toMatchObject({ notLoaded: 1, ambiguous: 0 });
+      expect(after?.references).toEqual([[a], []]);
+      expect(after?.counts).toMatchObject({ notLoaded: 1, ambiguous: 0, unattributed: 1 });
     });
 
     it("replaces a scope that was already set", () => {
@@ -880,37 +965,20 @@ describe("EvtxInsightsRail filter actions", () => {
     });
   });
 
-  describe("cost", () => {
-    beforeEach(() => {
-      indexBuilds.count = 0;
-    });
-
-    it("indexes the records once for a diagnosis that cites events, not once per rail render", () => {
-      render(<EvtxInsightsRail summary={citing("Enrollment failed", 1, 2)} records={loaded} />);
-      expect(indexBuilds.count).toBe(1);
-
-      // The rail re-renders on a selection, a quick filter and a scope; none of them is new evidence.
-      act(() => useEvtxStore.setState({ selectedRecordId: 2 }));
-      act(() => useEvtxStore.setState({ selectedRecordId: 3 }));
-      act(() => {
-        useEvtxStore.getState().setQuickFilter({ ...DEFAULT_QUICK_FILTER, query: "x" });
-      });
-      fireEvent.click(screen.getByRole("button", { name: /Filter to 2 events/ }));
-      expect(indexBuilds.count).toBe(1);
-    });
-
-    it("indexes again when the records change, after the rail's 75 ms throttle", async () => {
-      const summary = citing("Enrollment failed", 1);
-      const { rerender } = render(<EvtxInsightsRail summary={summary} records={loaded} />);
-      rerender(<EvtxInsightsRail summary={summary} records={[...loaded]} />);
-      await waitFor(() => expect(indexBuilds.count).toBe(2));
-    });
-
-    it("builds no index for a diagnosis whose findings cite no event", () => {
-      render(<EvtxInsightsRail summary={SUMMARY} records={loaded} />);
-      act(() => useEvtxStore.setState({ selectedRecordId: 2 }));
-      expect(indexBuilds.count).toBe(0);
-    });
+  it("waits for a fresh summary after the submitted array changes", async () => {
+    const summary = citing("Enrollment failed", 1);
+    const replacement = [...loaded];
+    const { rerender } = render(<EvtxInsightsRail summary={summary} records={loaded} />);
+    const link = () => screen.getByRole("button", { name: /Filter to 1 event/ });
+    expect(link()).not.toHaveAttribute("aria-disabled", "true");
+    rerender(<EvtxInsightsRail summary={summary} records={replacement} />);
+    expect(link()).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(link());
+    expect(useEvtxStore.getState().recordScope).toBeNull();
+    rerender(<EvtxInsightsRail summary={{ ...summary }} records={replacement} />);
+    await waitFor(() => expect(link()).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(link());
+    expect(useEvtxStore.getState().recordScope?.references).toEqual([[loaded[0]]]);
   });
 
   describe("Top event IDs", () => {

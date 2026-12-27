@@ -343,6 +343,8 @@ export interface DiagnosisTextLogEvidence {
 }
 
 export interface DiagnosisEventEvidence {
+  /** Zero-based position in the session's submitted records, or null when attribution is uncertain. */
+  inputRecordIndex: number | null;
   source: string;
   provider: string;
   eventId: number;

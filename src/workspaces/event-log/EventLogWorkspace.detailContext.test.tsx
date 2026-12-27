@@ -47,6 +47,7 @@ vi.mock("./EventDiagnosisPanel", async (importOriginal) => ({
 }));
 
 import { EventLogWorkspace } from "./EventLogWorkspace";
+import { LINKS_LOADING_TEXT } from "./evtx-correlation-copy";
 import { DETAIL_CONTEXT_TITLE } from "./evtx-detail-context-model";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
@@ -173,6 +174,54 @@ describe("the Context section in the real rail", () => {
     expect(mocks.queryWindow.mock.calls).toEqual(contextQueries(CENTER));
     // The selected record is the highlighted row, and the exact pair of the session's edges is marked.
     expect(within(section).getAllByRole("listitem").filter((item) => item.getAttribute("aria-current") === "true")).toHaveLength(1);
+  });
+
+  it.each([false, true])("qualifies an empty window when a record scope hides an archive row (hidden: %s)", async (hidden) => {
+    const event = recordFor(2);
+    const channel = "bundle.zip::logs/app.log";
+    const archived = { ...recordFor(3), channel, sourceLabel: channel, originKind: "log" as const };
+    const channels = hidden ? ["System", channel] : ["System"];
+    useEvtxStore.setState({
+      records: hidden ? [event, archived] : [event],
+      selectedChannels: new Set(channels),
+      loadedChannels: new Set(channels),
+    });
+    if (hidden) {
+      expect(useEvtxStore.getState().setRecordScope({
+        kind: "finding",
+        title: "A finding",
+        records: new Set([event]),
+        counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+      })).toBe(true);
+    }
+    const items = ITEMS.slice(1, 2);
+    const result = analysisResult("session-1");
+    const totals = { totalItems: 1, eventItems: 1, totalEdges: 0 };
+    mocks.buildAnalysis.mockResolvedValue({
+      ...result,
+      status: { ...result.status, ...totals },
+      initialPage: { ...result.initialPage, ...totals, items, edgesPreview: [] },
+    });
+    mocks.queryWindow.mockImplementation(async (sessionId: string, startMs: number, endMs: number) =>
+      windowReplyFor(sessionId, 1, startMs, endMs, items),
+    );
+
+    render(<EventLogWorkspace />);
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledWith(
+      expect.objectContaining({ records: [event], entries: [] }),
+    ));
+    act(() => selectRecordAndShowDetails(event.id));
+    const section = await screen.findByRole("group", { name: DETAIL_CONTEXT_TITLE });
+    await waitFor(() => {
+      expect(section).toHaveTextContent(/No other (?:visible )?entries within ±5 min\./);
+      expect(section).not.toHaveTextContent(LINKS_LOADING_TEXT);
+    }, { timeout: 3_000 });
+    if (hidden) {
+      expect(section).not.toHaveTextContent("No other entries within ±5 min.");
+      expect(section).toHaveTextContent("No other visible entries within ±5 min.");
+    } else {
+      expect(section).toHaveTextContent("No other entries within ±5 min.");
+    }
   });
 
   it("reads nothing while the Insights panel is hidden, though the rail is on Details", async () => {

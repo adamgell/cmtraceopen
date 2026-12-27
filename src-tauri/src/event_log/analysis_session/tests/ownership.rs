@@ -19,7 +19,7 @@ fn evidence_omissions_belong_to_each_finding_and_its_event_copy() {
         .collect();
     summary.findings = findings.clone();
     summary.events[0].findings = findings.clone();
-    let bounded = bound_diagnosis_response(summary, &HashMap::new());
+    let bounded = bound_diagnosis_response(summary, &HashMap::new(), OmittedEventMasks::default());
     let gap = bounded
         .coverage_gaps
         .iter()
@@ -222,6 +222,13 @@ fn zero_record_warning_counts_its_source_only_once() {
     assert_eq!(summary.evidence, summary.events[0].evidence);
 }
 
+fn assert_and_clear_record_index(reference: &mut EvidenceRef, expected: Option<u32>) {
+    let EvidenceRef::Event(event) = reference else {
+        panic!("expected event evidence");
+    };
+    assert_eq!(event.input_record_index.take(), expected);
+}
+
 #[test]
 fn zero_record_copies_keep_one_explicit_citation_in_either_order() {
     let mut explicit = mdm_success_record(0);
@@ -232,7 +239,7 @@ fn zero_record_copies_keep_one_explicit_citation_in_either_order() {
         (vec![explicit.clone(), absent.clone()], 0),
         (vec![absent, explicit], 1),
     ] {
-        let summary = finalized_session(records)
+        let mut summary = finalized_session(records)
             .diagnosis_snapshot()
             .unwrap()
             .event_projection
@@ -240,6 +247,11 @@ fn zero_record_copies_keep_one_explicit_citation_in_either_order() {
         assert_eq!(summary.events.len(), 2);
         assert_eq!(summary.evidence.len(), 1);
         assert_eq!(summary.overview.evidence_count, 1);
+        assert_and_clear_record_index(&mut summary.evidence[0], None);
+        for (index, event) in (0..).zip(&mut summary.events) {
+            assert_eq!(event.evidence.len(), 1);
+            assert_and_clear_record_index(&mut event.evidence[0], Some(index));
+        }
         assert_eq!(summary.evidence, summary.events[exact].evidence);
     }
 }
@@ -263,8 +275,8 @@ fn reused_record_number_keeps_both_activity_references_across_chunks() {
     reversed.append(vec![first], Vec::new()).unwrap();
     reversed.finalize().unwrap();
 
-    let [forward_refs, reversed_refs] = [forward, reversed].map(|session| {
-        let summary = session
+    let [forward_refs, reversed_refs] = [(forward, 2), (reversed, 0)].map(|(session, unique)| {
+        let mut summary = session
             .diagnosis_snapshot()
             .unwrap()
             .event_projection
@@ -272,8 +284,12 @@ fn reused_record_number_keeps_both_activity_references_across_chunks() {
         assert_eq!(summary.events.len(), 3);
         assert_eq!(summary.evidence.len(), 2);
         assert_eq!(summary.overview.evidence_count, 2);
+        assert_and_clear_record_index(&mut summary.evidence[0], None);
+        assert_and_clear_record_index(&mut summary.evidence[1], Some(unique));
         assert_ne!(summary.evidence[0], summary.evidence[1]);
-        for event in &summary.events {
+        for (index, event) in (0..).zip(&mut summary.events) {
+            assert_eq!(event.evidence.len(), 1);
+            assert_and_clear_record_index(&mut event.evidence[0], Some(index));
             assert!(summary.evidence.contains(&event.evidence[0]));
         }
         summary.evidence

@@ -29,6 +29,7 @@ import { tokens } from "@fluentui/react-components";
 import { useUiStore } from "../../stores/ui-store";
 import EvtxCorrelationDock from "./EvtxCorrelationDock";
 import { EvtxAnalysisSessionProvider } from "./evtx-analysis-session";
+import { sessionKeyOf } from "./evtx-correlation-load";
 import dockSource from "./EvtxCorrelationDock.tsx?raw";
 import dockWindowSource from "./useEvtxCorrelationWindow.ts?raw";
 import {
@@ -125,9 +126,15 @@ function renderDock(
   const queryWindow =
     options.queryWindow ??
     vi.fn<QueryWindow>(async (_session, startMs, endMs) => windowReply(items, startMs, endMs));
-  let data = makeData({ items, edges: sceneEdges(), ...options.data });
-  if (data.counts !== null && items.some((item) => item.origin.kind === "log")) {
-    data = { ...data, counts: { ...data.counts, inputRecords: useEvtxStore.getState().records } };
+  let inputRecords = useEvtxStore.getState().records;
+  let data = makeData({
+    inputRecords,
+    items,
+    edges: sceneEdges(),
+    ...options.data,
+  });
+  if (options.data?.counts === undefined && data.counts !== null && items.some((item) => item.origin.kind === "log")) {
+    data = { ...data, counts: { ...data.counts, inputRecords } };
   }
   let status = options.status === undefined ? STATUS : options.status;
   let unreadSources = options.unreadSources ?? false;
@@ -135,6 +142,7 @@ function renderDock(
     <EvtxAnalysisSessionProvider value={status}>
       <EvtxCorrelationProvider value={data}>
         <EvtxCorrelationDock
+          inputRecords={inputRecords}
           windowDeps={{ queryWindow, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }}
           selectionSettleMs={options.settle ?? 0}
           sessionSettleMs={options.sessionSettle ?? options.settle ?? 0}
@@ -151,7 +159,10 @@ function renderDock(
     queryWindow,
     rerender: (next = {}) => {
       if (next.data !== undefined) data = next.data;
-      if (next.status !== undefined) status = next.status;
+      if (next.status !== undefined) {
+        if (sessionKeyOf(next.status) !== sessionKeyOf(status)) inputRecords = useEvtxStore.getState().records;
+        status = next.status;
+      }
       if (next.unreadSources !== undefined) {
         unreadSources = next.unreadSources;
         act(() => setUnreadSources(unreadSources));
@@ -759,6 +770,7 @@ describe("a click on a marker (A1 ruling 6)", () => {
     fireEvent.click(markerFor(9));
     expect(useEvtxStore.getState().selectedRecordId).toBe(present ? target.id : center.id);
     if (present) await waitFor(() => expect(markerFor(9)).toHaveAccessibleName(/the selected event$/));
+    else expect(markerFor(9)).toHaveAccessibleName(/no loaded record matches, so activating it selects nothing$/);
   });
 
   it("selects the record when exactly one loaded record matches, and the dock recenters on it", async () => {
@@ -815,11 +827,17 @@ describe("a click on a marker (A1 ruling 6)", () => {
     seedRecords(inputRecords, center.id);
     const { data, rerender, queryWindow } = renderDock({ items, data: { edges: [], counts: null } });
     await ready();
-    fireEvent.click(markerFor(9));
-    expect(useEvtxStore.getState().selectedRecordId).toBe(center.id);
-    expect(markerFor(9)).toHaveAccessibleName(/no loaded record matches/);
-
     const counts = { ...makeData({ items, edges: [] }).counts!, inputRecords };
+    const unresolved = /the original event record cannot be verified, so activating it selects nothing$/;
+    for (const snapshot of [null, { ...counts, inputRecords: [target, center] }]) {
+      rerender({ data: { ...data, counts: snapshot } });
+      expect.soft(markerFor(9)).toHaveAccessibleName(unresolved);
+      fireEvent.click(markerFor(9));
+      expect.soft(markerFor(9)).toHaveAccessibleName(unresolved);
+      expect(useEvtxStore.getState().selectedRecordId).toBe(center.id);
+      expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    }
+
     rerender({ data: { ...data, counts } });
     expect(queryWindow).toHaveBeenCalledTimes(1);
     expect(useEvtxStore.getState().records).toBe(inputRecords);
@@ -930,15 +948,28 @@ describe("a click on the marker of a log entry (F0)", () => {
     expect(logMarker().getAttribute("aria-label")).not.toMatch(/not an event record/);
   });
 
-  it("selects the archive row when exactly one loaded row matches, shows Details, and recenters on it", async () => {
+  it.each([true, false])("selects the original archive row, shows Details, and recenters (counts ready %s)", async (countsReady) => {
     seedRecords([...allRecords(), archiveRow(4)], 1);
-    const { queryWindow } = renderDock({ items: [...scene(), logItem(4)] });
+    const { queryWindow } = renderDock({ items: [...scene(), logItem(4)], data: countsReady ? {} : { counts: null } });
     await ready();
     fireEvent.click(logMarker());
     expect(useEvtxStore.getState().selectedRecordId).toBe(archiveRow(4).id);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
     await waitFor(() => expect(queryWindow).toHaveBeenCalledTimes(2));
     expect(queryWindow.mock.calls[1]![1]).toBe(T + 2_000 - 75_000);
+  });
+
+  it.each([true, false])("rejects an identical replacement archive row after render (counts ready %s)", async (countsReady) => {
+    const events = allRecords();
+    const original = archiveRow(4);
+    seedRecords([...events, original], 1);
+    renderDock({ items: [...scene(), logItem(4)], data: countsReady ? {} : { counts: null } });
+    await ready();
+    expect(logMarker()).toBeInTheDocument();
+    act(() => useEvtxStore.setState({ records: [...events, { ...original }] }));
+    fireEvent.click(logMarker());
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBe(1);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
   });
 
   it.each([true, false])("refuses an archive input replacement when counts are unpaired (missing: %s)", async (missing) => {
@@ -955,6 +986,7 @@ describe("a click on the marker of a log entry (F0)", () => {
     expect(logMarker()).toHaveAccessibleName(/original log record cannot be verified/);
     fireEvent.click(logMarker());
     expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
   });
 
   it("selects nothing when two identical archive rows match, and says so", async () => {

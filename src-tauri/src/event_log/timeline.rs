@@ -456,7 +456,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
     Ok(writer.0.finalize().into())
 }
 
-fn origin_of(record: &EvtxRecord, input_ordinal: usize) -> TimelineOrigin {
+fn origin_of(record: &EvtxRecord, input_ordinal: Option<usize>) -> TimelineOrigin {
     if record.origin_kind == EvtxOriginKind::Log {
         return TimelineOrigin::Log {
             file: record.source_label.clone(),
@@ -480,7 +480,7 @@ fn origin_of(record: &EvtxRecord, input_ordinal: usize) -> TimelineOrigin {
     };
     TimelineOrigin::Event {
         stable_id: stable_event_id_with_occurrence(record, 0),
-        input_ordinal: Some(input_ordinal),
+        input_ordinal,
         source: record.source_label.clone(),
         hidden_windows_case: false,
         machine: machine_of(&record.computer),
@@ -513,9 +513,9 @@ fn parsed_timestamp_epoch(record: &EvtxRecord) -> Option<i64> {
     crate::parser::windows_event_millis(record.timestamp.trim())
 }
 
-/// Converts one event, or reports why it has no position.
+/// Converts a standalone event without assigning a submitted record position.
 pub fn from_event(record: &EvtxRecord) -> Result<TimelineItem, Box<UnplacedItem>> {
-    from_event_with_origin(record, origin_of(record, 0))
+    from_event_with_origin(record, origin_of(record, None))
 }
 
 fn from_event_with_timestamp(
@@ -1056,8 +1056,10 @@ impl TimelineBuilder {
         self.push_analysis_record(record, false);
     }
 
-    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
-        let mut origin = origin_of(record, self.input_record_count);
+    /// Returns the zero-based position in the submitted records, before timeline sorting.
+    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) -> usize {
+        let input_record_index = self.input_record_count;
+        let mut origin = origin_of(record, Some(input_record_index));
         self.input_record_count += 1;
         if projected && !is_transport_projected(&origin) {
             if let TimelineOrigin::Event {
@@ -1102,6 +1104,7 @@ impl TimelineBuilder {
             sort_severity,
             item,
         });
+        input_record_index
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
@@ -1215,13 +1218,12 @@ impl TimelineBuilder {
             }
         }
 
-        let mut timeline = merge(placed, unplaced);
+        let mut timeline = merge(placed, unplaced, self.input_record_count);
         refresh_correlations_with_limit(
             &mut timeline,
             MAX_TIMELINE_CORRELATION_ORIGINS,
             &prior_gaps,
         );
-        timeline.input_record_count = self.input_record_count;
         timeline.projection = cmtraceopen_parser::unified_timeline::TimelineProjection {
             compacted_items: self.bounded_projection_item_count,
             projected_messages: self.projected_message_count,
@@ -1428,7 +1430,7 @@ mod tests {
             source.origin_kind = EvtxOriginKind::Log;
             source.provider = provider.to_string();
 
-            match origin_of(&source, 0) {
+            match origin_of(&source, None) {
                 TimelineOrigin::Log { component, .. } => {
                     assert_eq!(component.as_deref(), expected, "provider={provider:?}");
                 }
@@ -1785,7 +1787,7 @@ mod tests {
     #[test]
     fn four_hundred_thousand_provider_only_origins_skip_correlation_neutrally() {
         let event = record(1_000, "ordinary", EvtxLevel::Information);
-        let origin = origin_of(&event, 0);
+        let origin = origin_of(&event, None);
 
         let projection = select_correlation_origins(
             (0..400_000).map(|_| &origin),
@@ -2458,7 +2460,7 @@ mod tests {
             source.channel = case["channel"].as_str().unwrap().to_string();
             source.provider = case["provider"].as_str().unwrap().to_string();
             source.computer = case["computer"].as_str().unwrap().to_string();
-            let mut origin = origin_of(&source, 0);
+            let mut origin = origin_of(&source, None);
             compact_timeline_origin(&mut origin);
             let expected = &case["origin"];
             let text = |field: &str| expected[field].as_str().map(str::to_string);

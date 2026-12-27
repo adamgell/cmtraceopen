@@ -367,6 +367,22 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     });
   });
 
+  it("retires a diagnosis on the first render with an identical replacement row", async () => {
+    const first = analysisResult("first");
+    mocks.buildAnalysis.mockResolvedValueOnce(first);
+    seed([RECORD]);
+    render(<EventLogWorkspace />);
+    const rail = () => mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0];
+    await waitFor(() => expect(rail()?.summary).toBe(first.diagnosis));
+    expect(rail().records).toBe(mocks.buildAnalysis.mock.calls[0][0].records);
+    mocks.rail.mockClear();
+    const twin = { ...RECORD };
+    act(() => useEvtxStore.setState({ records: [twin] }));
+    expect(mocks.rail.mock.calls[0]?.[0]).toMatchObject({ summary: null, pending: true });
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+    expect(mocks.buildAnalysis.mock.calls[1][0].records[0]).toBe(twin);
+  });
+
   it("pairs diagnosis with the archive IDs sent before live grid IDs change", async () => {
     const archive: EvtxRecord = {
       ...RECORD, id: 42, originKind: "log", sourceLabel: "sample.zip::Client.log",
@@ -678,6 +694,40 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       expect(mocks.buildAnalysis).toHaveBeenCalledWith(
         expect.objectContaining({ records: [events[1], events[2]] }),
       );
+    });
+
+    it("keeps the open-log warning when a finding hides an event and an archive row", async () => {
+      const { EvtxInsightsRail } = await vi.importActual<typeof import("./EvtxInsightsRail")>("./EvtxInsightsRail");
+      mocks.rail.mockImplementation((props) => <EvtxInsightsRail {...props} />);
+      const event = timed(1);
+      const channel = "sample.zip::Client.log";
+      seed([event, timed(2), { ...timed(3), originKind: "log", eventId: 0, channel, sourceLabel: channel }]);
+      useEvtxStore.setState({
+        selectedChannels: new Set(["Application", channel]),
+        loadedChannels: new Set(["Application", channel]),
+      });
+      const entries = [textLog(LOG_A, 1), textLog(LOG_B, 2)];
+      useLogStore.setState({ entries, sourceOpenMode: "merged" });
+      expect(useEvtxStore.getState().setRecordScope(scopeOf(event))).toBe(true);
+      const result = analysisResult();
+      const totals = { logItems: entries.length, totalItems: 1 + entries.length };
+      mocks.buildAnalysis.mockResolvedValue({
+        status: { ...result.status, ...totals },
+        initialPage: { ...result.initialPage, ...totals },
+        diagnosis: {
+          findings: [], evidence: [], coverageGaps: [], correlations: [], events: [],
+          overview: {
+            outcome: "noFindings", headline: "No findings", findingCount: 0, actionableFindingCount: 0,
+            coverageGapCount: 0, evidenceCount: 0, correlationCount: 0, errorTokenEventCount: 0,
+          },
+        },
+      });
+
+      render(<EventLogWorkspace />);
+      const panel = () => screen.getByLabelText("Operational diagnosis");
+      await waitFor(() => expect(panel()).toHaveTextContent("Scoped to 1 visible event, 2 open log entries"));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(expect.objectContaining({ records: [event], entries }));
+      expect(panel()).toHaveTextContent("Text logs are not scoped.");
     });
 
     it("builds the first session from only the scoped events", async () => {

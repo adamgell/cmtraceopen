@@ -59,6 +59,7 @@ function scene() {
   ];
   const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000, numberOf(id) % 2 === 0 ? "error" : "warning"));
   return makeData({
+    inputRecords: useEvtxStore.getState().records,
     items,
     edges,
     totalEdges: edges.length + 5,
@@ -81,7 +82,7 @@ function renderIn(themeId: string, fontSize = 13) {
   const records = [recordFor(1), recordFor(2)];
   useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false, timeZoneMode: "utc" });
   const view = render(
-    <EvtxCorrelationProvider value={{ ...scene(), inputRecords: records }}>
+    <EvtxCorrelationProvider value={scene()}>
       <EvtxRailChains nearby={[eventItem(60, T0 + 3_000)]} />
     </EvtxCorrelationProvider>,
   );

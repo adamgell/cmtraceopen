@@ -1,11 +1,11 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "66d01a0639fc8395bd8141b9e4cf3f12911c201f",
+    "engineCommit": "f710ab7f7f7c55213dd1dd36ea43357aaa984b78",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
     "inputSha256": "ef41f4a3711dac517ee6dea8ff61086282d35a1d8a4f0bb0aa0a3832e2be30f9",
-    "engineSourceSha256": "017b8e3f2ae659d68d4590866d72834aa9fa3f26484e550f19e1fbc8f1c7f4a9"
+    "engineSourceSha256": "40e0cc2c479389c7ad015248e0cb19773e0bc9398009aaffdd89cbbcb131d050"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
   "appendChunkRecordCounts": [
@@ -123,7 +123,8 @@
               "recordId": 89131,
               "recordIdText": "89131",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 0
             }
           }
         ],
@@ -170,7 +171,8 @@
           "recordId": 89131,
           "recordIdText": "89131",
           "machine": "[host:610d3f569955ca35]",
-          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+          "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "inputRecordIndex": 0
         }
       }
     ],
@@ -199,7 +201,8 @@
               "recordId": 89131,
               "recordIdText": "89131",
               "machine": "[host:610d3f569955ca35]",
-              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+              "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "inputRecordIndex": 0
             }
           }
         ],
@@ -222,7 +225,8 @@
                   "recordId": 89131,
                   "recordIdText": "89131",
                   "machine": "[host:610d3f569955ca35]",
-                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin"
+                  "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "inputRecordIndex": 0
                 }
               }
             ],

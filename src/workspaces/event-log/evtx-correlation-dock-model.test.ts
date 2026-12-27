@@ -410,6 +410,32 @@ describe("which entry is the selected event: the statuses (#842, review A1)", ()
       expect(model.open).toEqual({ disabled: "notInTimeline" });
     });
 
+    it.each([-1_000, 0])("withholds a matching chain when the read ends %i ms from center", (offset) => {
+      const selected = recordFor(2);
+      const center = selected.timestampEpoch;
+      const items = [eventItem(1, center - 6_000), eventItem(2, center + offset)];
+      const model = ready({ ...pairScene().input, record: selected, window: stopsEarly(selected, items) });
+      expect.soft(model.selected).toEqual({ status: "notRead" });
+      expect.soft(model.open).toEqual({ disabled: "notRead" });
+      expect.soft(model.row).toBeNull();
+      expect.soft(model.facts.get(rid(2))?.role).not.toBe("selected");
+      expect.soft(model.steps).toEqual([]);
+      expect.soft(model.plot.members).toEqual([]);
+      expect.soft(model.plot.connectors).toEqual([]);
+      expect(model.notices).toContain(NOT_READ_NOTE);
+    });
+
+    it("opens the unique correctly timed pair when the whole window ends at center", () => {
+      const selected = recordFor(2);
+      const center = selected.timestampEpoch;
+      const items = [eventItem(1, center - 6_000), eventItem(2, center)];
+      const model = ready({ ...pairScene().input, record: selected, window: windowAround(selected, items) });
+      expect(model.selected).toEqual({ status: "found", originId: rid(2) });
+      expect(model.row).not.toBeNull();
+      expect(model.open).toEqual({ rowId: model.row?.id });
+      expect(model.plot.connectors).toHaveLength(1);
+    });
+
     it("finds the event when the read that stopped did reach it", () => {
       const items = [eventItem(1, t), eventItem(2, t + 6_000)];
       const model = ready({ record, window: stopsEarly(record, items), counts: counts(fixtureEdges("exactPair")), unreadSources: false });
@@ -1026,8 +1052,8 @@ describe("a window that was not read whole makes no definite claim about the res
     windowAround(record, items, { complete: false, windowItems: 900, omittedItems: 900 - items.length, stoppedBy: "budget" });
 
   it("says a member of the row that was not read is not among the entries read, never 'outside this window'", () => {
-    // The read stopped just after the event; its exact partner, 20 s later, is inside the window and unread.
-    const model = ready({ record, window: cut([eventItem(1, t)]), counts: counts(fixtureEdges("exactPair")), unreadSources: false });
+    // An unrelated entry closes the center tie. The exact partner is still unread.
+    const model = ready({ record, window: cut([eventItem(1, t), eventItem(3, t + 1)]), counts: counts(fixtureEdges("exactPair")), unreadSources: false });
     expect(model.row).toMatchObject({ memberCount: 2, read: 1, notShown: 1, outsideWindow: null });
     expect(model.notices).toContain(notReadNote(1, 2));
     expect(model.notices).not.toContain(outsideWindowNote(1, 2));
@@ -1054,7 +1080,7 @@ describe("a window that was not read whole makes no definite claim about the res
   it("words the counts of what the lists leave out as lower bounds, and as exact ones for a window read whole", () => {
     const members = [1, 2, 3, 4, 5, 6];
     const edges = members.slice(1).map((n) => synthetic(`e${n}`, rid(1), rid(n)));
-    const items = members.map((n) => eventItem(n, t - (n - 1) * 1_000));
+    const items = members.map((n) => eventItem(n, t + (n - 1) * 1_000));
     const context = [20, 21, 22, 23, 24, 25].map((n, i) => eventItem(n, t + 10_000 + i * 1_000));
     const whole = ready({ record, window: windowAround(record, [...items, ...context]), counts: counts(edges), unreadSources: false });
     expect(whole.complete).toBe(true);

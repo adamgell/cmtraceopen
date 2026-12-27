@@ -24,6 +24,7 @@ import {
   loadCorrelationWindow,
   type CorrelationWindowDeps,
 } from "./evtx-correlation-window";
+import { logItem } from "./evtx-detail-context-test-helpers";
 import { EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT } from "./evtx-timeline-paging";
 import type { TimelineItem } from "./unified-timeline";
 
@@ -293,17 +294,47 @@ describe("what it asks for", () => {
     }
   });
 
-  it("keeps a complete centered probe when a wider prefix stops short of the center with fewer rows", async () => {
+  it("joins 5,000 preceding rows to the center without a seventh read", async () => {
+    const engine = new FakeEngine({
+      timestamps: [...Array.from({ length: 5_000 }, (_, i) => CENTER - 11_000 + i), CENTER],
+    });
+    const window = await engine.load({
+      halfWidthMs: 30_000,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: (w) => w.items.length >= 12 },
+    });
+    expect(engine.windowCalls.length + engine.pageCalls.length).toBe(6);
+    expect(window.items).toHaveLength(5_001);
+    expect(window.items.map(idOf)).toEqual(engine.items.map(idOf));
+    expect(window).toMatchObject({
+      halfWidthMs: 30_000, windowItems: 5_001, omittedItems: 0, complete: true,
+      calls: 6, retainedBytes: 6_000, stoppedBy: null, error: null,
+    });
+  });
+
+  it("counts only the unread tail after joining an adjacent centered probe", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 10_000], replyCap: 1 });
+    const window = await engine.load({
+      maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(window.items).toEqual(engine.items.slice(0, 2));
+    expect(window).toMatchObject({
+      halfWidthMs: 75_000, complete: false, windowItems: 3, omittedItems: 1,
+      stoppedBy: "callLimit", calls: 2, retainedBytes: 2_000, error: null,
+    });
+  });
+
+  it("joins a wider prefix ending immediately before the complete centered probe", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 1_000], replyCap: 1 });
     const window = await engine.load({
       maxCalls: 3,
       widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
     });
     expect(engine.windowCalls).toHaveLength(2);
-    expect(window.items).toEqual(engine.items.slice(1));
+    expect(window.items).toEqual(engine.items);
     expect(window).toMatchObject({
-      halfWidthMs: 5_000, complete: true, windowItems: 2, omittedItems: 0,
-      stoppedBy: "callLimit", calls: 3, retainedBytes: 3_000,
+      halfWidthMs: 75_000, complete: true, windowItems: 3, omittedItems: 0,
+      stoppedBy: null, calls: 3, retainedBytes: 3_000, error: null,
     });
   });
 
@@ -333,10 +364,10 @@ describe("what it asks for", () => {
       widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
     });
     expect(engine.windowCalls).toHaveLength(2);
-    expect(window.items).toEqual(engine.items.slice(1));
+    expect(window.items).toEqual(engine.items);
     expect(window).toMatchObject({
-      halfWidthMs: 5_000, complete: true, windowItems: 2, omittedItems: 0,
-      stoppedBy: "callLimit", calls: 2, retainedBytes: 2_000,
+      halfWidthMs: 75_000, complete: true, windowItems: 3, omittedItems: 0,
+      stoppedBy: null, calls: 2, retainedBytes: 2_000, error: null,
     });
   });
 
@@ -596,6 +627,18 @@ describe("a reply for a session that is not the one asked about", () => {
     expect(loaded.stoppedBy).toBe("error");
   };
 
+  it("drops a prefix that proves the nearest 12 when the continuation is malformed", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(14), replyCap: 13 });
+    engine.tamperPage.set(0, new InvalidCommandResponseError("invalid continuation"));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [30_000], hasEnough: (w) => w.items.length >= 12 },
+    });
+    expect(engine.pageCalls).toEqual([{ offset: 13, limit: 1 }]);
+    expect(engine.sleeps).toEqual([]);
+    dropped(loaded);
+    expect(loaded).toMatchObject({ calls: 2, error: "invalid continuation" });
+  });
+
   it("drops a final probe whose absolute center offset changes at the same revision and total", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 6_000, CENTER - 1, CENTER - 1, CENTER, CENTER + 2] });
     // Offset 4 still fits the outer interval but disagrees with its center offset of 3.
@@ -606,6 +649,77 @@ describe("a reply for a session that is not the one asked about", () => {
     });
     expect(engine.windowCalls).toHaveLength(2);
     expect(engine.pageCalls).toHaveLength(0);
+    expect(loaded.calls).toBe(2);
+    dropped(loaded);
+  });
+
+  const tied = itemAt(1, CENTER);
+  it.each([
+    ["window", 14, itemAt(1, CENTER + 6_000)],
+    ["continuation", 1, itemAt(999, CENTER)],
+    ["window with a changed provider", 14, { ...tied, origin: { ...tied.origin, provider: "Q" } }],
+    ["continuation with a changed event ID", 1, { ...tied, origin: { ...tied.origin, eventId: 101 } }],
+  ] as const)("drops a conflicting center tie in the wider %s", async (_, limit, replacement) => {
+    const engine = new FakeEngine({ timestamps: [CENTER, CENTER, ...everySecond(12, -7)] });
+    engine.tamperWindow.set(1, ({ startMs, endMs }) => {
+      engine.items[1] = replacement;
+      return engine.window(startMs, endMs, limit);
+    });
+    const loaded = await engine.load({
+      halfWidthMs: 30_000,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000]);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual(limit === 1 ? [1] : []);
+    dropped(loaded);
+    expect(loaded.error).toMatch(/session changed/i);
+  });
+
+  it.each([
+    ["fills the endpoint of an empty probe", CENTER + 6_000, CENTER + 5_000],
+    ["excludes the last known row", CENTER + 5_000, CENTER + 31_000],
+  ] as const)("drops a wider interval that %s", async (_, original, changed) => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 10_000, original] });
+    engine.tamperWindow.set(1, ({ startMs, endMs }) => {
+      engine.items[1] = itemAt(1, changed);
+      return engine.window(startMs, endMs, 2);
+    });
+    const loaded = await engine.load({
+      halfWidthMs: 30_000,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(engine.pageCalls).toHaveLength(0);
+    dropped(loaded);
+    expect(loaded.error).toMatch(/session changed/i);
+  });
+
+  it.each([
+    ["within one window", 1, 1],
+    ["across widening", 6_000, 2],
+  ] as const)("drops contradictory event and log counts %s", async (_, delta, changedPage) => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 1, CENTER, CENTER + delta], replyCap: 1 });
+    if (changedPage === 2) {
+      engine.tamperPage.set(1, (reply) => ({ ...reply, eventItems: 2, logItems: 1 }));
+    }
+    engine.tamperPage.set(changedPage, (reply) => ({
+      ...reply, eventItems: 2, logItems: 1, items: [logItem(7, CENTER + delta)],
+    }));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: (window) => window.items.length === 3 },
+    });
+    dropped(loaded);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual(delta === 1 ? [1, 2] : [1, 1]);
+    expect(loaded.calls).toBe(delta === 1 ? 3 : 4);
+  });
+
+  it("drops a first continuation reporting fewer events than the window prefix", async () => {
+    const engine = new FakeEngine({ timestamps: [CENTER - 1, CENTER, CENTER + 1], replyCap: 2 });
+    engine.tamperPage.set(0, (reply) => ({
+      ...reply, eventItems: 1, logItems: 2, items: [logItem(7, CENTER + 1)],
+    }));
+    const loaded = await engine.load();
+    expect(engine.pageCalls).toEqual([{ offset: 2, limit: 1 }]);
     expect(loaded.calls).toBe(2);
     dropped(loaded);
   });
@@ -684,6 +798,50 @@ describe("a reply for a session that is not the one asked about", () => {
     engine.tamperWindow.set(0, ({ startMs, endMs }) => engine.window(startMs, endMs, 3));
     dropped(await engine.load({ limit: 2 }));
     expect(engine.pageCalls).toEqual([]);
+  });
+
+  it.each([
+    [1, -1], // The first at-or-after slot is too early.
+    [0, 0],  // A center tie is not strictly before center.
+    [0, 1],  // The last before-center slot is too late.
+  ] as const)("drops a sorted continuation contradicting the center count (slot %i, delta %i)", async (slot, delta) => {
+    const engine = new FakeEngine({
+      timestamps: [-90_000, -30_000, -10_000, -2, 2, 10_000, 30_000, 90_000].map((d) => CENTER + d),
+      replyCap: 2,
+    });
+    engine.tamperPage.set(0, (reply) => ({
+      ...reply,
+      items: reply.items.map((item, i) => i === slot ? { ...item, timestampMs: CENTER + delta } : item),
+    }));
+    const loaded = await engine.load();
+    dropped(loaded);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([3]);
+    expect(engine.sleeps).toEqual([]);
+  });
+
+  it("accepts a center tie split across continuation pages at a nonzero window offset", async () => {
+    const engine = new FakeEngine({
+      timestamps: [-90_000, -30_000, -10_000, -2, 0, 0, 30_000, 90_000].map((d) => CENTER + d),
+      replyCap: 2,
+    });
+    const loaded = await engine.load();
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([3, 5]);
+    expect(loaded.items).toEqual(engine.items.slice(1, 7));
+    expect(loaded).toMatchObject({ complete: true, windowItems: 6, omittedItems: 0, calls: 3, error: null });
+  });
+
+  it("drops both probes if widening moves the absolute center offset", async () => {
+    const engine = new FakeEngine({
+      timestamps: [CENTER - 6_000, CENTER - 5_999, CENTER, CENTER + 6_000],
+      replyCap: 1,
+    });
+    engine.tamperWindow.set(1, (reply) => ({ ...reply, windowItemsBeforeCenter: 3 }));
+    const loaded = await engine.load({
+      maxCalls: 2,
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    dropped(loaded);
+    expect(loaded.calls).toBe(2);
   });
 
   it("drops a continuation whose session total contradicts the initial window", async () => {

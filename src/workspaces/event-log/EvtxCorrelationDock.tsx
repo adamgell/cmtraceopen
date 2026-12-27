@@ -11,8 +11,8 @@
  * Rules the component itself keeps:
  * - It has no live region (R7). Recentering is the operator's own action and the Details tab already
  *   announces a selection; a failed read is an alert, and nothing else speaks.
- * - Activating a marker selects its record only when exactly one loaded record matches
- *   (`resolveMarkerClick`); otherwise it does nothing, and the marker's accessible name then says why.
+ * - `resolveSessionMarkerClick` requires one loaded match and checks archive rows against the
+ *   submitted object. The marker's accessible name explains a failed selection.
  * - Open in Correlation view opens the row through `openChainInCorrelationView`, which counts as an open
  *   (the view drops a loss it held), and moves focus to the Correlation tab, like Phase 10's
  *   "Filter table to chain" moves it to the Table tab. It is aria-disabled, with its reason visible
@@ -53,13 +53,14 @@ import {
   dockCenterMs,
   dockMarkerName,
   dockSelectionLabel,
-  resolveMarkerClick,
+  resolveSessionMarkerClick,
   type DockCounts,
   type DockModel,
   type DockReady,
   type MarkerSelectability,
 } from "./evtx-correlation-dock-model";
 import { analysisSessionState, useEvtxAnalysisSession, type EvtxAnalysisSession } from "./evtx-analysis-session";
+import { sessionKeyOf } from "./evtx-correlation-load";
 import { openChainInCorrelationView } from "./evtx-correlation-actions";
 
 import { visibleCorrelationWindow, type CorrelationWindowDeps, type LoadedCorrelationWindow } from "./evtx-correlation-window";
@@ -74,12 +75,15 @@ import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { formatClock } from "./evtx-time";
 import type { PlotMarker } from "./evtx-correlation-view-model";
+import type { EvtxRecord } from "./types";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { useEvtxCorrelationData, type EvtxCorrelationData } from "./useEvtxCorrelation";
 import { useEvtxCorrelationWindow } from "./useEvtxCorrelationWindow";
 import { useUnreadSources } from "./useUnreadSources";
 
 interface EvtxCorrelationDockProps {
+  /** Original grid objects submitted for the published analysis session. */
+  inputRecords?: readonly EvtxRecord[];
   /** Test seams: the window reader's IO and its two settle times. */
   windowDeps?: Partial<CorrelationWindowDeps>;
   selectionSettleMs?: number;
@@ -96,6 +100,7 @@ const NO_CLICKS: ReadonlyMap<string, MarkerSelectability> = new Map();
 const EMPTY_CLICKS: ClickResults = { window: null, inputRecords: undefined, byId: NO_CLICKS };
 
 export default function EvtxCorrelationDock({
+  inputRecords: sessionRecords,
   windowDeps,
   selectionSettleMs,
   sessionSettleMs,
@@ -108,7 +113,7 @@ export default function EvtxCorrelationDock({
   const visuals = useEvtxVisualTokens();
   const railText = useRailTextColors();
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
-  // The selected record's object, not the records: the dock does no derived work over the array.
+  // Only the selected object drives the window and its model.
   const record = useEvtxStore((s) => findRecordById(s.records, s.selectedRecordId));
   const halfWidthMs = useEvtxLayoutStore((s) => s.dockWindowMs);
   const collapsed = useEvtxLayoutStore((s) => s.dockCollapsed);
@@ -182,19 +187,27 @@ export default function EvtxCorrelationDock({
   useLayoutEffect(() => useEvtxStore.subscribe((state, previous) => {
     if (state.records !== previous.records) setClicks(EMPTY_CLICKS);
   }), []);
-  const inputRecords = ready?.paired ? dockCounts?.inputRecords : undefined;
+  const current = ready !== null && !ready.updating && ready.sessionKey === sessionKeyOf(status);
+  const inputRecords = current && ready.paired ? dockCounts?.inputRecords : undefined;
+  const pendingLogs = current && counts === null && window?.items.some((item) => item.origin.kind === "log")
+    ? sessionRecords : undefined;
+  const live = useEvtxStore((s) => pendingLogs === undefined ? undefined : s.records);
+  const logInputs = useMemo(() => {
+    if (pendingLogs === undefined || live === undefined) return inputRecords;
+    if (pendingLogs === live) return pendingLogs;
+    const loaded = new Set(live);
+    return pendingLogs.every((row) => row.originKind !== "log" || loaded.has(row)) ? pendingLogs : undefined;
+  }, [inputRecords, pendingLogs, live]);
   const clickResults = clicks.window === window && clicks.inputRecords === inputRecords ? clicks.byId : NO_CLICKS;
   const windowItems = ready?.markerItems;
   const activateMarker = useCallback(
     (marker: PlotMarker) => {
       const item = windowItems?.get(marker.id);
       if (item === undefined || ready === null) return;
-      const selectability = ready.facts.get(marker.id)?.selectability;
-      if (selectability === "selected" || (item.origin.kind === "log" && selectability !== "logLine")) return;
-      const click = resolveMarkerClick(
-        item.origin, useEvtxStore.getState().records, undefined, false,
-        inputRecords,
-      );
+      if (!current || ready.facts.get(marker.id)?.selectability === "selected") return;
+      const submitted = item.origin.kind === "log" ? logInputs : inputRecords;
+      if (item.origin.kind === "log" && submitted === undefined) return;
+      const click = resolveSessionMarkerClick(item.origin, submitted, useEvtxStore.getState().records);
       if (click.kind === "select") {
         selectRecordAndShowDetails(click.recordId);
         return;
@@ -207,12 +220,15 @@ export default function EvtxCorrelationDock({
         ).set(marker.id, click.selectability),
       }));
     },
-    [windowItems, ready, window, inputRecords],
+    [windowItems, ready, window, current, inputRecords, logInputs],
   );
   const markerName = useCallback(
-    (marker: PlotMarker) =>
-      ready === null ? marker.entry : dockMarkerName(ready, marker, timeZoneMode, clickResults.get(marker.id)),
-    [ready, timeZoneMode, clickResults],
+    (marker: PlotMarker) => {
+      if (ready === null) return marker.entry;
+      const available = marker.kind === "log" && logInputs !== undefined && ready.facts.get(marker.id)?.selectability === "unresolvedInput";
+      return dockMarkerName(ready, marker, timeZoneMode, clickResults.get(marker.id) ?? (available ? "logLine" : undefined));
+    },
+    [ready, timeZoneMode, clickResults, logInputs],
   );
 
   const controlsRef = useRef<HTMLDivElement>(null);

@@ -51,7 +51,7 @@ import {
   whyStatement,
 } from "./evtx-correlation-copy";
 import { dockCenterMs } from "./evtx-correlation-dock-model";
-import { originsNaming } from "./evtx-correlation-origin-index";
+import { eventOriginAgrees, logOriginNamesRecord, originsNaming } from "./evtx-correlation-origin-index";
 import {
   chainSequence,
   chainTitle,
@@ -204,6 +204,22 @@ interface RailChainsInput {
   nearby: readonly TimelineItem[];
 }
 
+/** Only a unique join against the submitted records can establish this selection. */
+export function selectedRecordOrigin(
+  record: EvtxRecord | null,
+  origins: EvtxCorrelationData["origins"],
+  inputRecords: readonly EvtxRecord[],
+) {
+  if (record === null || origins === null) return null;
+  const { naming, unresolvedInput } = originsNaming(record, origins.values(), inputRecords);
+  if (unresolvedInput || naming.size !== 1) return null;
+  const [id] = naming;
+  if (id === undefined) return null;
+  const origin = origins.get(id);
+  if (origin === undefined || Array.isArray(origin)) return null;
+  return { id, ordinal: origin.kind === "event" ? origin.inputOrdinal : undefined };
+}
+
 /**
  * The row of the selected event's chain: the strongest row of the ONE entry that names the record.
  * Several entries naming it (an identical entry read twice) pick none among them, and neither does a
@@ -213,12 +229,15 @@ interface RailChainsInput {
 export function selectedRecordRowId(
   record: EvtxRecord | null,
   data: Pick<EvtxCorrelationData, "model" | "hasItems" | "origins" | "itemsById" | "unplaced" | "inputRecords">,
+  verified = selectedRecordOrigin(record, data.origins, data.inputRecords),
 ): string | null {
-  if (record === null || data.model === null || !data.hasItems || data.origins === null) return null;
-  const { naming, unresolvedInput } = originsNaming(record, data.origins.values(), data.inputRecords);
-  if (unresolvedInput || naming.size !== 1) return null;
-  const [id] = naming;
-  if (id === undefined) return null;
+  if (record === null || verified === null || data.model === null || !data.hasItems || data.origins === null) return null;
+  const { id, ordinal } = verified;
+  const origin = data.origins.get(id);
+  if (origin === undefined || Array.isArray(origin)) return null;
+  if (origin.kind === "event") {
+    if (origin.inputOrdinal !== ordinal || !eventOriginAgrees(origin, record)) return null;
+  } else if (!logOriginNamesRecord(origin, record)) return null;
   const item = data.itemsById.get(id);
   if (record.timestampEpoch === null) {
     if (item !== undefined || !isProvenUnplaced(id, data.unplaced)) return null;

@@ -18,7 +18,15 @@
  *   when exactly one entry names the record.
  * - A tab left and come back to starts closed and at the top: nothing here is kept across a switch.
  */
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type HTMLAttributes,
+  type RefObject,
+} from "react";
 import { Button, Link, tokens } from "@fluentui/react-components";
 import { ArrowRight12Regular } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -35,6 +43,7 @@ import { correlationSizes } from "./evtx-correlation-sizes";
 import { findRecordById } from "./evtx-insights-data";
 import {
   buildRailChains,
+  selectedRecordOrigin,
   selectedRecordRowId,
   type RailCardRow,
   type RailChainsReady,
@@ -44,6 +53,7 @@ import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledValue } from "./evtx-throttle";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import type { EvtxRecord } from "./types";
 import type { TimelineItem } from "./unified-timeline";
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { useUnreadSources } from "./useUnreadSources";
@@ -59,6 +69,36 @@ const NO_NEARBY: readonly TimelineItem[] = [];
  */
 const NOT_PLACED_SURFACE = tokens.colorNeutralBackground3;
 const NOT_PLACED_TEXT = tokens.colorNeutralForeground2;
+
+interface ChainsPanelProps extends HTMLAttributes<HTMLDivElement> {
+  panelRef: RefObject<HTMLDivElement | null>;
+}
+
+class ChainsPanel extends Component<ChainsPanelProps, object, Element | null> {
+  getSnapshotBeforeUpdate(): Element | null {
+    // Capture ownership before removal can fire a blur indistinguishable from a voluntary one.
+    const panel = this.props.panelRef.current;
+    if (!panel || !panel.ownerDocument.hasFocus()) return null;
+    const active = panel.ownerDocument.activeElement;
+    return panel.contains(active) ? active : null;
+  }
+
+  componentDidUpdate(
+    _previousProps: ChainsPanelProps,
+    _previousState: object,
+    previousFocus: Element | null = null,
+  ): void {
+    const panel = this.props.panelRef.current;
+    if (!panel?.isConnected || !previousFocus || previousFocus.isConnected) return;
+    const { activeElement, body } = panel.ownerDocument;
+    if (activeElement === null || activeElement === body) panel.focus({ preventScroll: true });
+  }
+
+  render() {
+    const { panelRef, ...props } = this.props;
+    return <div ref={panelRef} data-testid="rail-chains" {...props} />;
+  }
+}
 
 interface EvtxRailChainsProps {
   /**
@@ -79,13 +119,31 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const unreadSources = useUnreadSources();
   const selectedRecord = useEvtxStore((s) => findRecordById(s.records, s.selectedRecordId));
-  const record = useThrottledValue(selectedRecord, DERIVATION_THROTTLE_MS);
+  const throttled = useThrottledValue(selectedRecord, DERIVATION_THROTTLE_MS);
+  const record = throttled === selectedRecord ? throttled : null;
+  const current = useMemo(
+    () => data.updating ? null : selectedRecordOrigin(record, data.origins, data.inputRecords),
+    [record, data.updating, data.origins, data.inputRecords],
+  );
+  // During refresh the hook releases the input array. Remember only the last verified selection.
+  const [submitted, setSubmitted] = useState<{
+    key: string;
+    selected: WeakMap<EvtxRecord, NonNullable<typeof current>>;
+  } | null>(null);
+  const previous = record !== null && submitted !== null && submitted.key === data.builtFor
+    ? submitted.selected.get(record) ?? null : null;
+  const verified = data.updating ? previous : current;
   const selectedRowId = useMemo(
-    () => selectedRecordRowId(record, data),
+    () => selectedRecordRowId(record, data, verified),
     // The displayed snapshot includes placed and unplaced origins.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [record, data.model, data.hasItems, data.origins, data.inputRecords, data.itemsById, data.unplaced],
+    [record, verified, data.model, data.hasItems, data.origins, data.itemsById, data.unplaced],
   );
+  if (record === null || verified === null || selectedRowId === null || data.builtFor === null) {
+    if (submitted !== null) setSubmitted(null);
+  } else if (previous?.id !== verified.id || previous.ordinal !== verified.ordinal) {
+    setSubmitted({ key: data.builtFor, selected: new WeakMap([[record, verified]]) });
+  }
   const model = useMemo(
     () => buildRailChains({ data, timeZoneMode, unreadSources, selectedRowId, nearby }),
     [data, timeZoneMode, unreadSources, selectedRowId, nearby],
@@ -119,7 +177,7 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   } as const;
 
   const panelRef = useRef<HTMLDivElement>(null);
-  const panelProps = { role: "group", "aria-label": "Chains", tabIndex: -1, style: shell } as const;
+  const panelProps = { panelRef, role: "group", "aria-label": "Chains", tabIndex: -1, style: shell } as const;
   const retryButton = (
     <div>
       <Button
@@ -138,7 +196,7 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
 
   if (model.kind !== "ready") {
     return (
-      <div ref={panelRef} data-testid="rail-chains" {...panelProps}>
+      <ChainsPanel {...panelProps}>
         {model.kind === "failed" ? (
           <div role="alert" style={{ ...text, color: railText.primary }}>
             {model.text}
@@ -147,13 +205,13 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
           <div style={{ ...text, color: railText.primary }}>{model.text}</div>
         )}
         {model.kind === "failed" && retryButton}
-      </div>
+      </ChainsPanel>
     );
   }
 
   const reading = model.readingText !== null;
   return (
-    <div ref={panelRef} data-testid="rail-chains" {...panelProps} aria-busy={model.updating || reading || undefined}>
+    <ChainsPanel {...panelProps} aria-busy={model.updating || reading || undefined}>
       <Status model={model} text={text} color={railText.secondary} />
       {model.error !== null && (
         <div role="alert" style={{ ...text, color: railText.primary }}>
@@ -282,7 +340,7 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
           </Link>
         </section>
       )}
-    </div>
+    </ChainsPanel>
   );
 }
 

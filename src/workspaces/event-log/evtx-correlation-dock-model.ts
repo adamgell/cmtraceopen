@@ -70,6 +70,7 @@ import {
 } from "./evtx-correlation-copy";
 import { UNKNOWN_CORRELATION_GAPS } from "./evtx-correlation-gaps";
 import {
+  eventOriginAgrees,
   eventWitnesses,
   isUnmatchableEvent,
   itemsByOriginId,
@@ -166,11 +167,11 @@ interface DockRow {
  * - `unmatchable`: an event record with no usable record identity, which the join can never name.
  *   Decided from the record alone, before any entry is looked at. No entry is drawn as context,
  *   since any of them could be the event itself (an origin input ordinal, #957, is the way out);
- * - `found`: exactly one entry names the record;
+ * - `found`: one origin names the record. A Windows event must be placed at center, with every
+ *   entry at that millisecond read.
  * - `ambiguous`: several do. They are left out of the context and counted;
  * - `notInTimeline`: none does, in a window that was read WHOLE, for a record the join could match;
- * - `notRead`: none does in what was read, and the read stopped early: the event may be in the part
- *   that was not read, so nothing is said about whether it is in the timeline.
+ * - `notRead`: a partial read could not establish the selected entry or finish its timestamp tie.
  */
 export type DockSelected =
   | { status: "found"; originId: string }
@@ -435,13 +436,20 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
       if (naming.size === 1 && naming.has(id)) candidates = origins.length;
     }
   }
+  let candidateId = candidates === 1 ? [...naming][0] : undefined;
+  if (candidateId !== undefined && record.originKind !== "log") {
+    // Ending at center can leave tied entries unread unless a complete probe covered them.
+    const last = window.items[window.items.length - 1];
+    const centerRead = window.complete || window.centerComplete || (last !== undefined && last.timestampMs > center);
+    if (!centerRead) candidateId = undefined;
+  }
   const items = [...byId.values()];
   const selected: DockSelected = unresolvedInput
     ? { status: "unresolvedInput" }
     : candidates === 0 && isUnmatchableEvent(record)
       ? { status: "unmatchable" }
-      : candidates === 1
-        ? { status: "found", originId: [...naming][0] as string }
+      : candidateId !== undefined
+        ? { status: "found", originId: candidateId }
         : candidates > 1
           ? { status: "ambiguous", candidates }
           : window.complete
@@ -463,6 +471,7 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
       : items;
   const scopeNarrowed =
     pairedCounts === null ||
+    pairedCounts.scope?.archivedTextScoped === true ||
     pairedCounts.scope?.textLogsScoped === true ||
     scopeDisclosure(pairedCounts.scope) !== null;
   return {
@@ -694,11 +703,15 @@ export function buildDockModel(input: DockModelInput): DockModel {
   const facts = new Map<string, MarkerFacts>();
   for (const marker of [...plot.members, ...plot.nearby]) {
     const isSelected = marker.id === originId;
-    const resolution: MarkerSelectability = isSelected
-      ? "selected"
-      : marker.kind === "log"
-        ? pairedCounts?.inputRecords === undefined ? "unresolvedInput" : "logLine"
-        : "event";
+    const origin = drawableById.get(marker.id)?.origin;
+    let resolution: MarkerSelectability = "event";
+    if (isSelected) resolution = "selected";
+    else if (marker.kind === "log") {
+      resolution = pairedCounts?.inputRecords === undefined ? "unresolvedInput" : "logLine";
+    } else if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
+      const submitted = pairedCounts?.inputRecords?.[origin.inputOrdinal];
+      if (submitted === undefined || !eventOriginAgrees(origin, submitted)) resolution = "unresolvedInput";
+    }
     facts.set(marker.id, {
       role: isSelected ? "selected" : marker.role === "member" ? "member" : "nearby",
       reason: marker.role === "nearby" ? reasonFor(marker) : null,
@@ -818,7 +831,7 @@ export function selectabilityPhrase(selectability: MarkerSelectability, kind: Pl
     case "event":
       return "activate to select this event";
     case "unresolvedInput":
-      return "the original log record cannot be verified, so activating it selects nothing";
+      return `the original ${kind} record cannot be verified, so activating it selects nothing`;
     case "logLine":
       return "activate to select this log line's record when exactly one is loaded";
     case "log":
@@ -837,7 +850,23 @@ export function selectabilityPhrase(selectability: MarkerSelectability, kind: Pl
 /** What activating a marker found: the one record to select, or why there is none. */
 type MarkerClick =
   | { kind: "select"; recordId: number }
-  | { kind: "nothing"; selectability: Exclude<MarkerSelectability, "event" | "logLine" | "selected" | "unresolvedInput"> };
+  | { kind: "nothing"; selectability: Exclude<MarkerSelectability, "event" | "logLine" | "selected"> };
+
+/** Keep the unique archive object so a later grid renumbering cannot change its identity. */
+function resolveLogMarkerRecord(
+  origin: Extract<TimelineOrigin, { kind: "log" }>,
+  records: readonly EvtxRecord[],
+  untimedOnly = false,
+): { kind: "match"; record: EvtxRecord } | Extract<MarkerClick, { kind: "nothing" }> {
+  const rows = records.filter((record) => record.originKind === "log");
+  const named = rows.filter((row) => (!untimedOnly || row.timestampEpoch === null) && logOriginNamesRecord(origin, row));
+  if (named.length === 1) return { kind: "match", record: named[0]! };
+  if (named.length > 1) return { kind: "nothing", selectability: "ambiguous" };
+  return {
+    kind: "nothing",
+    selectability: rows.some((row) => timelineTextMatches(origin.file, row.sourceLabel)) ? "notLoaded" : "log",
+  };
+}
 
 /**
  * What a click on a marker does, decided from the loaded records (`records`, scanned when the click
@@ -861,26 +890,18 @@ export function resolveMarkerClick(
   inputRecords?: readonly EvtxRecord[],
 ): MarkerClick {
   if (origin.kind === "log") {
-    const rows = records.filter((record) => record.originKind === "log");
-    const namesRow = (row: EvtxRecord) => (!untimedOnly || row.timestampEpoch === null) && logOriginNamesRecord(origin, row);
-    const named = rows.filter(namesRow);
-    if (named.length === 1) {
-      const match = named[0]!;
-      if (inputRecords !== undefined) {
-        const cited = inputRecords.filter(namesRow);
-        if (cited.length > 1) return { kind: "nothing", selectability: "ambiguous" };
-        if (cited[0] !== match) return { kind: "nothing", selectability: "notLoaded" };
-      }
-      if (citedRecord !== undefined && match !== citedRecord) return { kind: "nothing", selectability: "notLoaded" };
-      return { kind: "select", recordId: match.id };
-    }
-    if (named.length > 1) return { kind: "nothing", selectability: "ambiguous" };
-    return {
-      kind: "nothing",
-      selectability: rows.some((row) => timelineTextMatches(origin.file, row.sourceLabel)) ? "notLoaded" : "log",
-    };
+    const cited = inputRecords === undefined ? undefined : resolveLogMarkerRecord(origin, inputRecords, untimedOnly);
+    if (cited?.kind === "nothing") return cited;
+    const match = resolveLogMarkerRecord(origin, records, untimedOnly);
+    if (match.kind === "nothing") return match;
+    if (cited !== undefined && match.record !== cited.record) return { kind: "nothing", selectability: "notLoaded" };
+    if (citedRecord !== undefined && match.record !== citedRecord) return { kind: "nothing", selectability: "notLoaded" };
+    return { kind: "select", recordId: match.record.id };
   }
   const resolution = resolveOriginRecords(origin, buildOriginIndex(records, inputRecords));
+  if (origin.inputOrdinal !== undefined && resolution.kind === "unresolvedInput") {
+    return { kind: "nothing", selectability: "unresolvedInput" };
+  }
   if (resolution.kind === "noUsableIdentity") return { kind: "nothing", selectability: "noIdentity" };
   if (resolution.kind === "matches" && resolution.records.length === 1) {
     return { kind: "select", recordId: (resolution.records[0] as EvtxRecord).id };
@@ -889,6 +910,16 @@ export function resolveMarkerClick(
     kind: "nothing",
     selectability: resolution.kind === "matches" && resolution.records.length > 1 ? "ambiguous" : "notLoaded",
   };
+}
+
+/** Archive markers must still resolve to the object submitted for this session. */
+export function resolveSessionMarkerClick(
+  origin: TimelineOrigin,
+  inputRecords: readonly EvtxRecord[] | undefined,
+  records: readonly EvtxRecord[],
+): MarkerClick {
+  if (origin.kind === "log" && inputRecords === undefined) return { kind: "nothing", selectability: "unresolvedInput" };
+  return resolveMarkerClick(origin, records, undefined, false, inputRecords);
 }
 
 /**

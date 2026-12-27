@@ -422,6 +422,85 @@ fn tied_native_previews_keep_the_same_navigation_endpoints() {
 
 #[cfg(feature = "event-log")]
 #[test]
+fn standalone_timeline_events_have_no_input_ordinal_before_or_after_append() {
+    use app_lib::event_log::timeline::{append, from_event};
+    use cmtraceopen_parser::unified_timeline::{merge, TimelineOrigin};
+
+    let ordinal = |origin: &TimelineOrigin| match origin {
+        TimelineOrigin::Event { input_ordinal, .. } => *input_ordinal,
+        _ => panic!("expected an event origin"),
+    };
+    let placed = from_event(&activity_event()).unwrap();
+    let mut untimed = activity_event();
+    untimed.event_record_id = 1235;
+    untimed.timestamp_epoch = None;
+    let unplaced = *from_event(&untimed).unwrap_err();
+    assert_eq!(ordinal(&placed.origin), None);
+    assert_eq!(ordinal(&unplaced.origin), None);
+
+    let mut timeline = merge([placed], [unplaced], 0);
+    let mut submitted = activity_event();
+    submitted.event_record_id = 1236;
+    submitted.timestamp_epoch = Some(2_000);
+    append(&mut timeline, &[], &[submitted]);
+    assert_eq!(timeline.input_record_count, 1);
+    assert_eq!(ordinal(&timeline.items[0].origin), None);
+    assert_eq!(ordinal(&timeline.unplaced[0].origin), None);
+    assert_eq!(ordinal(&timeline.items[1].origin), Some(0));
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn remerged_timeline_preserves_trailing_archive_slots_across_appends() {
+    use app_lib::event_log::models::EvtxOriginKind;
+    use app_lib::event_log::timeline::{append, build};
+    use cmtraceopen_parser::unified_timeline::{self, merge, TimelineOrigin};
+
+    let mut archive = activity_event();
+    archive.origin_kind = EvtxOriginKind::Log;
+    let built = build(&[], &[activity_event(), archive]);
+    let mut timeline = merge(built.items, built.unplaced, built.input_record_count);
+    unified_timeline::append(&mut timeline, &[]);
+    assert_eq!(timeline.input_record_count, 2);
+
+    let mut next = activity_event();
+    next.event_record_id = 1235;
+    next.timestamp_epoch = Some(2_000);
+    append(&mut timeline, &[], &[next]);
+    let ordinals: Vec<_> = timeline
+        .items
+        .iter()
+        .filter_map(|item| match &item.origin {
+            TimelineOrigin::Event { input_ordinal, .. } => *input_ordinal,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ordinals, [0, 2]);
+    assert_eq!(timeline.input_record_count, 3);
+}
+
+#[cfg(feature = "event-log")]
+#[test]
+fn restored_timeline_requires_input_record_count_but_accepts_zero() {
+    use app_lib::event_log::timeline::build;
+    use cmtraceopen_parser::unified_timeline::UnifiedTimeline;
+
+    let zero = serde_json::to_value(build(&[], &[])).unwrap();
+    assert_eq!(zero["inputRecordCount"], 0);
+    let restored: UnifiedTimeline = serde_json::from_value(zero).unwrap();
+    assert_eq!(restored.input_record_count, 0);
+
+    let mut incomplete = serde_json::to_value(build(&[], &[activity_event()])).unwrap();
+    let fields = incomplete.as_object_mut().unwrap();
+    assert_eq!(
+        fields.remove("inputRecordCount"),
+        Some(serde_json::json!(1))
+    );
+    assert!(serde_json::from_value::<UnifiedTimeline>(incomplete).is_err());
+}
+
+#[cfg(feature = "event-log")]
+#[test]
 fn duplicate_event_rows_do_not_corroborate_themselves() {
     use app_lib::event_log::timeline::{append, build};
     use cmtraceopen_parser::unified_timeline::{origin_id, TimelineCorrelationKeyKind};

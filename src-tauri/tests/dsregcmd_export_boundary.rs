@@ -103,6 +103,10 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         ),
         (Some(r#"{"enterpriseMgmtGuids":[]}"#), None),
         (
+            Some(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true,"error":"Access denied"}"#),
+            None,
+        ),
+        (
             Some(r#"{"enterpriseMgmtGuids":[],"querySucceeded":false}"#),
             None,
         ),
@@ -329,6 +333,10 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAaA\u{FF0D}1111-2222-3333-bBbBbBbBbBbB",
+        "aAaA\u{200b}aAaA-1111-2222-3333-bBbBbBbBbBbB",
+        "aAaAaAaA-11G11-2222-3333-bBbBbBbBbBbB",
+        "aAaA\u{200b}aAaA111122223333bBbBbBbBbBbB",
+        "aAaAaAaA11G1122223333bBbBbBbBbBbB",
     ] {
         std::fs::write(&export, format!("{root}\r\n[{ENROLLMENTS}\\{child}]\r\n")).unwrap();
         let malformed = analyze(r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#);
@@ -341,6 +349,16 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
             .any(|d| d.id == "enrollment-missing-on-joined"));
     }
 
+    let damaged = entry.replace(
+        "{11111111-2222-3333-4444-555555555555}",
+        "1111\u{200b}1111-2222-3333-4444-555555555555",
+    );
+    std::fs::write(&export, format!("{root}\r\n{damaged}")).unwrap();
+    let unknown = analyze(matching_tasks);
+    assert_eq!(unknown.derived.mdm_enrolled, None);
+    assert_eq!(unknown.derived.confirmed_enrollment_count, None);
+    assert!(unknown.enrollment_evidence.is_none());
+
     std::fs::write(export, format!("{root}\r\n{entry}")).unwrap();
     let matched = analyze(matching_tasks);
     assert_eq!(matched.derived.mdm_enrolled, Some(true));
@@ -348,6 +366,8 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
     for artifact in [
         r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"querySucceeded":false}"#,
         r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"querySucceeded":null}"#,
+        r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"error":"Access denied"}"#,
+        r#"{"enterpriseMgmtGuids":["{11111111-2222-3333-4444-555555555555}"],"query_succeeded":false}"#,
     ] {
         let failed = analyze(artifact);
         assert!(failed.scheduled_task_evidence.is_none(), "{artifact}");
@@ -430,11 +450,62 @@ fn joined_enrollment_header_cannot_reassign_child_state() {
 
 #[test]
 fn joined_enrollment_header_after_metadata_cannot_establish_absence() {
-    for opener in ["[", " \t[", ""] {
+    for metadata in [
+        r"Status[Backup]",
+        r"Status[HKEY_LOCAL_MACHINE]",
+        r"Status[HKEY-LOCAL_MACHINE]",
+        r"DeviceEnrollmentStatusBackupData",
+        r"Status[Backup][HKEY_LOCAL_MACHINE]",
+        r"TouchKey_Backup\Settings",
+    ] {
+        let body = format!(r"[{ENROLLMENTS}\{metadata}]");
+        assert_eq!(enrollment_export(&body).unwrap().enrollment_count, 0);
+    }
+    for boundary in ["][", "] \t[", "]", "[", " \t[ ", " \t", ""] {
         assert_damaged_enrollment_header_is_unknown(
-            &format!(r"[{ENROLLMENTS}\Status]{opener}"),
+            &format!(r"[{ENROLLMENTS}\Status{boundary}"),
             r#"{"enterpriseMgmtGuids":[],"querySucceeded":true}"#,
         );
+    }
+}
+
+#[test]
+fn joined_enrollment_header_with_damaged_hive_prefix_cannot_establish_absence() {
+    let suffix = ENROLLMENTS.strip_prefix("HKEY_LOCAL_MACHINE").unwrap();
+    let metadata = format!(r"[{ENROLLMENTS}\Status[Backup]{suffix}]");
+    assert_eq!(enrollment_export(&metadata).unwrap().enrollment_count, 0);
+
+    let missing = format!(r"[{ENROLLMENTS}\Status][{suffix}\{DEVICE_ID}]");
+    assert_eq!(enrollment_export(&missing), None, "{missing}");
+
+    for hive in [
+        "HKEYLOCAL_MACHINE",
+        "KEY_LOCAL_MACHINE",
+        "HKY_LOCAL_MACHINE",
+    ] {
+        let metadata = format!(r"[{ENROLLMENTS}\Status[Backup][{hive}]\Settings]");
+        assert_eq!(enrollment_export(&metadata).unwrap().enrollment_count, 0);
+
+        let root = ENROLLMENTS.replacen("HKEY_LOCAL_MACHINE", hive, 1);
+        for boundary in ["][", "] \t[", "[", "]"] {
+            let body = format!(r"[{ENROLLMENTS}\Status{boundary}{root}\{DEVICE_ID}]");
+            assert_eq!(enrollment_export(&body), None, "{body}");
+        }
+    }
+}
+
+#[test]
+fn joined_enrollment_header_with_truncated_hive_cannot_establish_absence() {
+    let entry = format!(r"{ENROLLMENTS}\{DEVICE_ID}");
+    for damaged in [
+        entry.replacen("MACHINE", "MACHIN", 1),
+        entry.replacen("HKEY_", "HKEY-", 1),
+        entry.replacen("LOCAL_MACHINE", "", 1),
+        "HKEY_".to_owned(),
+        "HKEY_LOCAL_MACHINE".to_owned(),
+    ] {
+        let body = format!(r"[{ENROLLMENTS}\Status][{damaged}]");
+        assert_eq!(enrollment_export(&body), None, "{body}");
     }
 }
 
@@ -486,6 +557,13 @@ fn enrollment_export_rejects_malformed_guid_headers_without_losing_empty_root() 
         "aAaAaAaG-1111-2222-3333-bBbBbBbBbBbB".to_string(),
         "aAaAaAa\u{FF27}-1111-2222-3333-bBbBbBbBbBbB".to_string(),
         DEVICE_ID.replacen('-', "\u{FF0D}", 1),
+        DEVICE_ID.replacen("4a1f", "4a\u{200b}1f", 1),
+        DEVICE_ID.replacen("9b3d", "9bG3d", 1),
+        DEVICE_ID
+            .replace('-', "")
+            .replacen("4a1f", "4a\u{200b}1f", 1),
+        DEVICE_ID.replace('-', "").replacen("9b3d", "9bG3d", 1),
+        DEVICE_ID.replace('-', "").replacen("9b3d", "9bGd", 1),
         "{1234}".to_string(),
     ] {
         let key = format!(r"[{ENROLLMENTS}\{child}]");
