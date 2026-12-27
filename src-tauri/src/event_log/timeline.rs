@@ -11,9 +11,10 @@ use cmtraceopen_parser::unified_timeline::{
     bundle_from_source, correlate_origins_with_prior_gaps, event_copy_key, event_copy_priority,
     event_origin_base_id, event_record_fields, event_record_reuse_gap, from_log_entry,
     has_reused_event_record_numbers, is_transport_projected, merge_projected, origin_sort_cmp,
-    retained_omissions, timeline_rows, TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem,
-    TimelineOmission, TimelineOrigin, TimelineSeverity, UnifiedTimeline, UnplacedItem,
-    MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID, TRANSPORT_PROJECTED_EVENT,
+    retained_omissions, timeline_rows, LogInput, TimelineCorrelationEdge, TimelineCoverageGap,
+    TimelineItem, TimelineOmission, TimelineOrigin, TimelineSeverity, UnifiedTimeline,
+    UnplacedItem, MAX_TIMELINE_CORRELATION_ORIGINS, REUSED_EVENT_RECORD_ID,
+    TRANSPORT_PROJECTED_EVENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -990,6 +991,7 @@ impl PendingEvent {
 /// identities as a one-shot build regardless of chunk boundaries.
 pub(crate) struct TimelineBuilder {
     input_record_count: usize,
+    input_entry_count: usize,
     log_placed: Vec<TimelineItem>,
     log_unplaced: Vec<UnplacedItem>,
     events: Vec<PendingEvent>,
@@ -1008,6 +1010,7 @@ impl Default for TimelineBuilder {
     fn default() -> Self {
         Self {
             input_record_count: 0,
+            input_entry_count: 0,
             log_placed: Vec::new(),
             log_unplaced: Vec::new(),
             events: Vec::new(),
@@ -1092,6 +1095,8 @@ impl TimelineBuilder {
     }
 
     pub(crate) fn push_analysis_log_entry(&mut self, entry: &LogEntry, message_omitted: bool) {
+        let ordinal = self.input_entry_count;
+        self.input_entry_count += 1;
         match from_log_entry(entry) {
             Ok(mut item) => {
                 if compact_timeline_item(&mut item) {
@@ -1102,6 +1107,7 @@ impl TimelineBuilder {
                 self.log_placed.push(item);
             }
             Err(mut item) => {
+                item.log_input = Some(LogInput::Entry { ordinal });
                 if compact_unplaced_item(&mut item) {
                     self.bounded_projection_item_count += 1;
                 }
@@ -1155,6 +1161,11 @@ impl TimelineBuilder {
                 PendingEventItem::Placed(item)
             }
             Err(mut item) => {
+                if record.origin_kind == EvtxOriginKind::Log {
+                    item.log_input = Some(LogInput::Record {
+                        ordinal: input_record_index,
+                    });
+                }
                 let item_was_compacted = compact_unplaced_item(&mut item);
                 if origin_was_compacted || item_was_compacted {
                     self.bounded_projection_item_count += 1;
@@ -1297,13 +1308,17 @@ impl TimelineBuilder {
             }
         }
 
-        let mut timeline = merge_projected(placed, unplaced);
+        let mut timeline = merge_projected(
+            placed,
+            unplaced,
+            self.input_record_count,
+            self.input_entry_count,
+        );
         refresh_correlations_with_limit(
             &mut timeline,
             MAX_TIMELINE_CORRELATION_ORIGINS,
             &prior_gaps,
         );
-        timeline.input_record_count = self.input_record_count;
         timeline.projection = cmtraceopen_parser::unified_timeline::TimelineProjection {
             compacted_items: self.bounded_projection_item_count,
             projected_messages: self.projected_message_count,
@@ -1373,9 +1388,7 @@ pub fn build(entries: &[LogEntry], records: &[EvtxRecord]) -> UnifiedTimeline {
 
 /// Appends new log and event records while preserving existing placed and unplaced items.
 ///
-/// Start with [`build`] and preserve `input_record_count` across appends. The parser's
-/// [`cmtraceopen_parser::unified_timeline::merge`] cannot distinguish archived text records
-/// from separate log entries.
+/// Preserve both input counts from [`build`] when filtering or merging a selection.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[EvtxRecord]) {
     let prior_counts = timeline.projection;
     let retained: usize = timeline
@@ -1393,6 +1406,7 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
         .sum();
     let mut builder = TimelineBuilder {
         input_record_count: timeline.input_record_count,
+        input_entry_count: timeline.input_entry_count,
         retained_message_preview_bytes: retained.min(MAX_TIMELINE_MESSAGE_PREVIEW_BYTES),
         bounded_projection_item_count: prior_counts.compacted_items,
         projected_message_count: prior_counts.projected_messages,

@@ -365,14 +365,9 @@ impl EventLogAnalysisSession {
                     message_omitted,
                 );
 
-            // The timeline owns the transport notice. It supplies no diagnostic evidence.
+            // Omitted prose could contradict even a surviving structured status.
             if message_omitted {
-                if record.origin_kind == EvtxOriginKind::Log
-                    || (record.event_data.is_empty() && record.raw_xml.is_empty())
-                {
-                    continue;
-                }
-                record.message.clear();
+                continue;
             }
             match record.origin_kind {
                 EvtxOriginKind::Event => {
@@ -384,6 +379,10 @@ impl EventLogAnalysisSession {
                             *self.diagnosis_input_gap_counts.entry(detail).or_default() += 1;
                             continue;
                         }
+                    }
+                    // Projection can discard a status that contradicts the retained message.
+                    if original_serialized_bytes.is_some() {
+                        continue;
                     }
                     match diagnosis_event_input(record, &identity) {
                         Ok(input) => {

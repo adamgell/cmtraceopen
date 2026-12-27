@@ -135,6 +135,160 @@ fn omitted_mdm_message_does_not_claim_the_source_lacked_status() {
 }
 
 #[test]
+fn unplaced_log_inputs_keep_separate_ordinals_across_chunks() {
+    let file = "C:/logs/example.log";
+    let mut archive = record(7, 0, "archive text");
+    archive.origin_kind = EvtxOriginKind::Log;
+    archive.source_label = file.into();
+    archive.provider.clear();
+    archive.computer.clear();
+    archive.timestamp.clear();
+    archive.timestamp_epoch = None;
+    let mut event = record(82, 0, "unplaced");
+    event.timestamp.clear();
+    event.timestamp_epoch = None;
+    let line = |id: u32, timestamp| LogEntry {
+        id: u64::from(id),
+        line_number: id,
+        file_path: file.into(),
+        source_file: None,
+        component: None,
+        timestamp,
+        message: "ordinary projected log entry".into(),
+        ..LogEntry::default()
+    };
+    let mut session = EventLogAnalysisSession::new("ordinal-test".into());
+    session
+        .append(
+            vec![record(42, 300, "same observation")],
+            vec![line(1, Some(200))],
+        )
+        .unwrap();
+    session
+        .append(
+            vec![archive, event],
+            vec![line(2, Some(100)), line(7, None)],
+        )
+        .unwrap();
+    session.finalize().unwrap();
+    let page = serde_json::to_value(session.page(0, 10).unwrap()).unwrap();
+    let rows = page["unplacedPreview"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let find = |message: &str| rows.iter().find(|row| row["message"] == message).unwrap();
+    let archive = find("archive text");
+    let entry = find("ordinary projected log entry");
+    assert_eq!(archive["origin"], entry["origin"]);
+    assert_eq!(archive["origin"]["kind"], "log");
+    assert_eq!(
+        archive["logInput"],
+        serde_json::json!({"kind": "record", "ordinal": 1})
+    );
+    assert_eq!(
+        entry["logInput"],
+        serde_json::json!({"kind": "entry", "ordinal": 2})
+    );
+    let event = find("unplaced");
+    assert_eq!(event["origin"]["inputOrdinal"], 2);
+    assert!(event["logInput"].is_null());
+}
+
+#[test]
+fn projected_mdm_prose_stays_visible_without_diagnosing_omitted_status() {
+    let mut projected = mdm_success_record(17);
+    projected.message = "Enrollment failed.".into();
+    let mut control = mdm_success_record(18);
+    control.message.clone_from(&projected.message);
+    // Oversized XML forced projection, which also discarded Status=Success.
+    let original_bytes = serde_json::to_vec(&projected).unwrap().len()
+        + MAX_ANALYSIS_APPEND_BYTES
+        + "<Event></Event>".len();
+    projected.event_data.clear();
+    projected.raw_xml.clear();
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    session
+        .append_inputs(
+            vec![
+                EventLogAnalysisRecordInput {
+                    record: projected,
+                    original_serialized_bytes: Some(original_bytes as u64),
+                    message_omitted: false,
+                },
+                EventLogAnalysisRecordInput::complete(control),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(session.finalize().unwrap().total_items, 2);
+    let page = session.page(0, 2).unwrap();
+    assert_eq!(page.items[0].retained_message(), Some("Enrollment failed."));
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert!(summary.coverage_gaps.iter().any(|gap| {
+        gap.source == DIAGNOSIS_INPUT_PROJECTION_SOURCE && gap.state == CoverageState::Capped
+    }));
+    assert!(summary
+        .coverage_gaps
+        .iter()
+        .all(|gap| gap.state != CoverageState::Absent));
+    for finding in summary
+        .findings
+        .iter()
+        .chain(summary.events.iter().flat_map(|event| &event.findings))
+    {
+        assert_ne!(finding.class, FindingClass::ConfirmedFailure);
+        assert!(finding
+            .coverage_gaps
+            .iter()
+            .all(|gap| gap.state != CoverageState::Absent));
+    }
+    assert_eq!(summary.events.len(), 1);
+    assert!(matches!(
+        summary.events[0].evidence.as_slice(),
+        [EvidenceRef::Event(event)] if event.record_id == 18 && event.input_record_index == Some(1)
+    ));
+    assert_eq!(
+        summary.events[0].findings[0].class,
+        FindingClass::ContradictoryEvidence
+    );
+}
+
+#[test]
+fn omitted_mdm_message_excludes_surviving_status_from_diagnosis() {
+    let mut omitted = mdm_success_record(17);
+    omitted.timestamp.clear();
+    omitted.timestamp_epoch = None;
+    omitted.message =
+        "Message omitted by the analysis transport limit …[truncated:027f87c77529574b]".into();
+    assert_eq!(omitted.event_data[0].value, "Success");
+    let mut session = EventLogAnalysisSession::new("test-session".into());
+    session
+        .append_inputs(
+            vec![
+                EventLogAnalysisRecordInput {
+                    record: omitted,
+                    original_serialized_bytes: Some(12 * 1024 * 1024),
+                    message_omitted: true,
+                },
+                EventLogAnalysisRecordInput::complete(mdm_success_record(18)),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+    session.finalize().unwrap();
+    let page = serde_json::to_value(session.page(0, 1).unwrap()).unwrap();
+    assert_eq!(page["unplacedPreview"][0]["messageProjected"], true);
+    assert_eq!(page["unplacedPreview"][0]["origin"]["inputOrdinal"], 0);
+    let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+    assert!(summary.coverage_gaps.iter().any(|gap| {
+        gap.source == DIAGNOSIS_INPUT_PROJECTION_SOURCE && gap.state == CoverageState::Capped
+    }));
+    assert_eq!(summary.events.len(), 1);
+    assert!(matches!(
+        summary.events[0].evidence.as_slice(),
+        [EvidenceRef::Event(event)] if event.record_id == 18 && event.input_record_index == Some(1)
+    ));
+}
+
+#[test]
 fn unplaced_preview_bounds_both_messages_without_losing_navigation() {
     let lead = "Enrollment failed for ";
     let upn = "jane.doe@long-identity.fixture.redaction-boundary.example.invalid";

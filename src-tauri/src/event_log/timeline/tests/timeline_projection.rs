@@ -704,6 +704,103 @@ fn parser_preview_overflow_preserves_submitted_record_ordinals() {
 }
 
 #[test]
+fn remerge_preserves_entry_ordinals_before_append() {
+    use cmtraceopen_parser::unified_timeline as parser;
+
+    for filtered in [false, true] {
+        let mut prior = parser::from_log_entries(&[entry(None, "A"), entry(Some(1_000), "T")]);
+        if filtered {
+            prior.items.clear();
+        }
+        let mut timeline = parser::merge(
+            prior.items,
+            prior.unplaced,
+            prior.input_record_count,
+            prior.input_entry_count,
+        );
+        let before = timeline.input_entry_count;
+        parser::append(&mut timeline, &[entry(None, "B")]);
+        let inputs = ["A", "B"].map(|message| {
+            timeline
+                .unplaced
+                .iter()
+                .find(|row| row.message == message)
+                .unwrap()
+                .log_input
+        });
+        assert_eq!(
+            (before, timeline.input_entry_count, inputs),
+            (
+                2,
+                3,
+                [0, 2].map(|ordinal| Some(LogInput::Entry { ordinal }))
+            ),
+            "filtered={filtered}"
+        );
+    }
+}
+
+#[test]
+fn filtered_restore_preserves_entry_ordinals_for_both_append_paths() {
+    let actual = [false, true].map(|native| {
+        let event = record(1_000, "event", EvtxLevel::Information);
+        let mut timeline = build(&[entry(None, "A")], &[event]);
+        let mut restore_and_append = |logs: &[LogEntry]| {
+            assert_eq!(timeline.items.len(), 1);
+            timeline.items.clear();
+            let wire = serde_json::to_value(&timeline).unwrap();
+            timeline = serde_json::from_value(wire).unwrap();
+            if native {
+                append(&mut timeline, logs, &[]);
+            } else {
+                cmtraceopen_parser::unified_timeline::append(&mut timeline, logs);
+            }
+        };
+        restore_and_append(&[entry(None, "B"), entry(Some(2_000), "placed")]);
+        restore_and_append(&[entry(None, "C")]);
+        ["A", "B", "C"].map(|message| {
+            timeline
+                .unplaced
+                .iter()
+                .find(|row| row.message == message)
+                .unwrap()
+                .log_input
+        })
+    });
+    let expected = [0, 1, 3].map(|ordinal| Some(LogInput::Entry { ordinal }));
+    assert_eq!(actual, [expected; 2]);
+}
+
+#[test]
+fn restored_log_inputs_continue_after_parser_and_native_appends() {
+    let mut archive = record(None, "archive text", EvtxLevel::Information);
+    archive.origin_kind = EvtxOriginKind::Log;
+    let event = record(1_000, "same event", EvtxLevel::Information);
+    let mut timeline = build(&[entry(Some(1_500), "log")], &[event, archive]);
+    cmtraceopen_parser::unified_timeline::append(&mut timeline, &[entry(None, "Z")]);
+    let wire = serde_json::to_value(timeline).unwrap();
+    let mut restored: UnifiedTimeline = serde_json::from_value(wire).unwrap();
+    append(&mut restored, &[entry(None, "zz")], &[]);
+    let rows = serde_json::to_value(restored.unplaced).unwrap();
+    for (message, kind, ordinal) in [
+        ("archive text", "record", 1),
+        ("Z", "entry", 1),
+        ("zz", "entry", 2),
+    ] {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["message"] == message)
+            .unwrap();
+        assert_eq!(
+            row["logInput"],
+            serde_json::json!({"kind": kind, "ordinal": ordinal})
+        );
+    }
+}
+
+#[test]
 fn restored_timeline_requires_input_record_count_before_append() {
     let first = record(1_000, "same event", EvtxLevel::Information);
     let next = record(2_000, "same event", EvtxLevel::Information);
