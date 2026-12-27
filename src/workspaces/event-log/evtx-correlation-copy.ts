@@ -329,10 +329,10 @@ export function chainCopyText(input: ChainCopyInput): string {
     input.scope?.strengthNote ?? null,
     input.scope?.textLogNote ?? null,
     edgeInputNotice(input.edgeInput),
-    coverageGapNotice(input.gaps) ??
-      ([...chain.memberIds, ...chain.unresolvedMemberIds].some((id) => input.gaps.originIds.has(id))
-        ? "A coverage gap affects an entry in this chain, so some links may be missing."
-        : null),
+    coverageGapNotice(input.gaps),
+    [...chain.memberIds, ...chain.unresolvedMemberIds].some((id) => input.gaps.originIds.has(id))
+      ? "A coverage gap affects an entry in this chain, so some links may be missing."
+      : null,
     // The warning belongs in the copy. Native error details can include local paths.
     scanNotice({ ...input.scan, error: null }),
     unresolvedNotice(chain, input.unplaced),

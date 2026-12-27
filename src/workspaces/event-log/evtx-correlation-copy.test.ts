@@ -473,6 +473,33 @@ describe("chainCopyText", () => {
     expect(text).not.toMatch(/limited correlation|more coverage gaps|no link|not linked/i);
   });
 
+  it.each([
+    {
+      kind: "a global identity gap",
+      gaps: classifyCoverageGaps([{ source: rid(2) }, { source: "event-record-identity" }], 2),
+      notice: "The engine limited correlation",
+    },
+    {
+      kind: "a truncated preview",
+      gaps: classifyCoverageGaps([{ source: rid(2) }], 2),
+      notice: "More coverage gaps may exist than are listed",
+    },
+    {
+      kind: "a failed source load",
+      gaps: { ...classifyCoverageGaps([{ source: rid(2) }], 2), sourceLoadFailed: true },
+      notice: "Could not load all coverage gap sources after repeated attempts",
+    },
+  ])("keeps the member warning alongside the session warning for $kind", ({ gaps, notice }) => {
+    const chain = chainFor("exactPair", items);
+    const lines = chainCopyText(copyInput(chain, items, { gaps })).split("\n");
+    expect(lines).toContain(
+      `${notice}, so some entries may not have been correlated and chains may be incomplete.`,
+    );
+    expect(lines).toContain(
+      "A coverage gap affects an entry in this chain, so some links may be missing.",
+    );
+  });
+
   it("omits a coverage warning for a gap on a loaded entry outside the selected pair", () => {
     const loaded = [...items, eventItem(3, T0 + 7_000)];
     const chain = chainFor("exactPair", loaded);
