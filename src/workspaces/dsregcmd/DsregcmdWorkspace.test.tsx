@@ -294,6 +294,16 @@ describe("DsregcmdWorkspace fixtures", () => {
     },
   );
 
+  it("keeps the device authentication flow neutral when status is unreported", () => {
+    const result = analysisResult(false);
+    result.facts.deviceDetails.deviceAuthStatus = null;
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext("file"));
+    const { container } = render(<DsregcmdWorkspace />);
+    const flows = container.querySelector<HTMLElement>('[data-dsregcmd-section="flows"]');
+    assert.isNotNull(flows);
+    expect(within(flows).getByText("Device authentication").style.color).toBe(tokens.colorNeutralForeground1);
+  });
+
   it("DSREG-004 keeps all fact groups in reference order alongside timeline and flows", () => {
     seedReady();
     const { container } = render(<DsregcmdWorkspace />);

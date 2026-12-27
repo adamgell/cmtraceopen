@@ -802,19 +802,13 @@ export function buildTimelineItems(
     {
       id: "cert-valid-from",
       label: "Certificate valid from",
-      value:
-        formatLocalDateTime(result.derived.certificateValidFrom) ??
-        result.derived.certificateValidFrom ??
-        facts.deviceDetails.deviceCertificateValidity,
+      value: formatDateTimeValue(result.derived.certificateValidFrom),
       tone: "neutral" as const,
     },
     {
       id: "cert-valid-to",
       label: "Certificate valid to",
-      value:
-        formatLocalDateTime(result.derived.certificateValidTo) ??
-        result.derived.certificateValidTo ??
-        facts.deviceDetails.deviceCertificateValidity,
+      value: formatDateTimeValue(result.derived.certificateValidTo),
       tone: result.derived.certificateExpiringSoon
         ? ("warn" as const)
         : ("neutral" as const),
@@ -822,13 +816,13 @@ export function buildTimelineItems(
     {
       id: "previous-prt",
       label: "Previous PRT attempt",
-      value: formatValue(formatDateTimeValue(facts.diagnostics.previousPrtAttempt)),
+      value: formatDateTimeValue(facts.diagnostics.previousPrtAttempt),
       tone: "neutral" as const,
     },
     {
       id: "prt-update",
       label: "Azure AD PRT update",
-      value: formatValue(formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime)),
+      value: formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime),
       tone: result.derived.stalePrt === null
         ? ("neutral" as const)
         : result.derived.stalePrt
@@ -838,7 +832,7 @@ export function buildTimelineItems(
     {
       id: "client-time",
       label: "Client reference time",
-      value: formatValue(formatDateTimeValue(facts.diagnostics.clientTime)),
+      value: formatDateTimeValue(facts.diagnostics.clientTime),
       tone: "neutral" as const,
     },
   ].filter((item) => item.value);

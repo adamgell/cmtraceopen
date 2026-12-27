@@ -608,10 +608,11 @@ export function DsregcmdWorkspace() {
                 `device auth status is ${formatValue(result.facts.deviceDetails.deviceAuthStatus)} and TPM protected is ${formatBool(result.facts.deviceDetails.tpmProtected)}.`,
               )}
               tone={
-                result.facts.deviceDetails.deviceAuthStatus?.toUpperCase() ===
-                "SUCCESS"
-                  ? "good"
-                  : "bad"
+                !result.facts.deviceDetails.deviceAuthStatus
+                  ? "neutral"
+                  : result.facts.deviceDetails.deviceAuthStatus.toUpperCase() === "SUCCESS"
+                    ? "good"
+                    : "bad"
               }
             />
             <FlowBox
