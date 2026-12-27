@@ -564,6 +564,47 @@ describe("what it says about what it did not cover", () => {
   });
 });
 
+describe.each(["Show in table", "Open in correlation view", "Review unplaced lines"] as const)("focus when a refresh removes %s", (action) => {
+  it.each(["owned", "activated", "blur", "background"] as const)("respects focus ownership (%s)", (mode) => {
+    seedStore([recordFor(1), recordFor(2), recordFor(3)]);
+    const destination = armTab(action === "Show in table" ? "table" : "correlation");
+    const line: UnplacedItem = { reason: "missingTimestamp", origin: logItem(9, 0).origin, message: "log line 9" };
+    const data = pair({ unplacedList: { items: [line], total: 1 } });
+    const { update } = show(data);
+    const panel = screen.getByRole("group", { name: "Chains" });
+    const button = within(panel).getByRole("button", { name: new RegExp(`^${action}`) });
+    button.focus();
+    expect(button).toHaveFocus();
+    if (mode === "activated") {
+      fireEvent.click(button);
+      expect(destination).toHaveFocus();
+    }
+
+    update({
+      ...data, stage: "pending", updating: true, inputRecords: [],
+      counts: data.counts && { ...data.counts, updating: true },
+    });
+    expect(panel).toHaveAttribute("aria-busy", "true");
+    expect(button).toBeInTheDocument();
+    expect(mode === "activated" ? destination : button).toHaveFocus();
+    if (mode === "blur") button.blur();
+    const active = vi.spyOn(document, "hasFocus").mockReturnValue(mode !== "background");
+    try {
+      update(action === "Review unplaced lines"
+        ? pair({ builtFor: "session:2" })
+        : makeData({ builtFor: "session:2", items: [], edges: [], unplacedList: data.unplacedList }));
+      expect(button).not.toBeInTheDocument();
+      expect(panel).toBeInTheDocument();
+      expect(panel).not.toHaveAttribute("aria-busy");
+      if (mode === "owned") expect(panel).toHaveFocus();
+      else if (mode === "activated") expect(destination).toHaveFocus();
+      else expect(document.activeElement).toBe(document.body);
+    } finally {
+      active.mockRestore();
+    }
+  });
+});
+
 describe("Show in table", () => {
   const filter = (name = /^Show in table: /) => screen.getByRole("button", { name });
 

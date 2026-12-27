@@ -18,7 +18,15 @@
  *   when exactly one entry names the record.
  * - A tab left and come back to starts closed and at the top: nothing here is kept across a switch.
  */
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type HTMLAttributes,
+  type RefObject,
+} from "react";
 import { Button, Link, tokens } from "@fluentui/react-components";
 import { ArrowRight12Regular } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -60,6 +68,36 @@ const NO_NEARBY: readonly TimelineItem[] = [];
  */
 const NOT_PLACED_SURFACE = tokens.colorNeutralBackground3;
 const NOT_PLACED_TEXT = tokens.colorNeutralForeground2;
+
+interface ChainsPanelProps extends HTMLAttributes<HTMLDivElement> {
+  panelRef: RefObject<HTMLDivElement | null>;
+}
+
+class ChainsPanel extends Component<ChainsPanelProps, object, Element | null> {
+  getSnapshotBeforeUpdate(): Element | null {
+    // Capture ownership before removal can fire a blur indistinguishable from a voluntary one.
+    const panel = this.props.panelRef.current;
+    if (!panel || !panel.ownerDocument.hasFocus()) return null;
+    const active = panel.ownerDocument.activeElement;
+    return panel.contains(active) ? active : null;
+  }
+
+  componentDidUpdate(
+    _previousProps: ChainsPanelProps,
+    _previousState: object,
+    previousFocus: Element | null = null,
+  ): void {
+    const panel = this.props.panelRef.current;
+    if (!panel?.isConnected || !previousFocus || previousFocus.isConnected) return;
+    const { activeElement, body } = panel.ownerDocument;
+    if (activeElement === null || activeElement === body) panel.focus({ preventScroll: true });
+  }
+
+  render() {
+    const { panelRef, ...props } = this.props;
+    return <div ref={panelRef} data-testid="rail-chains" {...props} />;
+  }
+}
 
 interface EvtxRailChainsProps {
   /**
@@ -127,20 +165,10 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
   } as const;
 
   const panelRef = useRef<HTMLDivElement>(null);
-  const retryRef = useRef<HTMLButtonElement>(null);
-  // React clears the ref before an automatic refresh removes the focused button.
-  const bindRetry = useCallback((button: HTMLButtonElement | null) => {
-    const previous = retryRef.current;
-    if (!button && previous && previous.ownerDocument.activeElement === previous && previous.ownerDocument.hasFocus()) {
-      panelRef.current?.focus({ preventScroll: true });
-    }
-    retryRef.current = button;
-  }, []);
-  const panelProps = { role: "group", "aria-label": "Chains", tabIndex: -1, style: shell } as const;
+  const panelProps = { panelRef, role: "group", "aria-label": "Chains", tabIndex: -1, style: shell } as const;
   const retryButton = (
     <div>
       <Button
-        ref={bindRetry}
         size="small"
         appearance="secondary"
         onClick={(event) => {
@@ -156,7 +184,7 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
 
   if (model.kind !== "ready") {
     return (
-      <div ref={panelRef} data-testid="rail-chains" {...panelProps}>
+      <ChainsPanel {...panelProps}>
         {model.kind === "failed" ? (
           <div role="alert" style={{ ...text, color: railText.primary }}>
             {model.text}
@@ -165,13 +193,13 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
           <div style={{ ...text, color: railText.primary }}>{model.text}</div>
         )}
         {model.kind === "failed" && retryButton}
-      </div>
+      </ChainsPanel>
     );
   }
 
   const reading = model.readingText !== null;
   return (
-    <div ref={panelRef} data-testid="rail-chains" {...panelProps} aria-busy={model.updating || reading || undefined}>
+    <ChainsPanel {...panelProps} aria-busy={model.updating || reading || undefined}>
       <Status model={model} text={text} color={railText.secondary} />
       {model.error !== null && (
         <div role="alert" style={{ ...text, color: railText.primary }}>
@@ -300,7 +328,7 @@ export default function EvtxRailChains({ nearby = NO_NEARBY }: EvtxRailChainsPro
           </Link>
         </section>
       )}
-    </div>
+    </ChainsPanel>
   );
 }
 
