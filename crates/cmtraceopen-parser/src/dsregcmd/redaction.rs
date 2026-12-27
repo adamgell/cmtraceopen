@@ -197,7 +197,7 @@ impl IdentityLiterals {
             return;
         };
         let short = short.trim();
-        if short.len() < MIN_UNBOUNDED_LITERAL_BYTES {
+        if short.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
             return;
         }
         // Bind a short host name to the full name's existing token.
@@ -709,11 +709,12 @@ fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
                 (range, token)
             })
             .collect();
-        // A domain such as JOINED must not rewrite the AzureAdJoined field name.
-        spans.extend(super::parser::status_label_ranges(prepared).map(|range| {
-            let label = prepared[range.clone()].to_owned();
-            (range, label)
-        }));
+        spans.extend(
+            super::parser::status_structure_ranges(prepared).map(|range| {
+                let text = prepared[range.clone()].to_owned();
+                (range, text)
+            }),
+        );
         spans.sort_unstable_by_key(|(range, _)| range.start);
         spans
     })
@@ -897,6 +898,71 @@ fn normalize_artifact_separators(relative_path: &str) -> String {
 
 const EVENTS_ARTIFACT: &str = "evidence/event-logs/dsregcmd-events.json";
 
+/// Check decoded keys in each object before Value can discard earlier evidence.
+/// Leave scalar decoding, including number representation, to serde_json.
+fn decode_json_artifact(text: &str) -> serde_json::Result<serde_json::Value> {
+    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    struct UniqueKeys;
+
+    impl<'de> Deserialize<'de> for UniqueKeys {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(Self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for UniqueKeys {
+        type Value = Self;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("JSON with unique object keys")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+            let mut keys = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !keys.insert(key) {
+                    return Err(serde::de::Error::custom("duplicate JSON key"));
+                }
+                map.next_value::<Self>()?;
+            }
+            Ok(self)
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
+            while seq.next_element::<Self>()?.is_some() {}
+            Ok(self)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self, E> {
+            Ok(self)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+            Ok(self)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+            Ok(self)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+            Ok(self)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+            Ok(self)
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+            Ok(self)
+        }
+    }
+
+    serde_json::from_str::<UniqueKeys>(text)?;
+    serde_json::from_str(text)
+}
+
 /// Project a JSON artifact by projecting its **decoded** string values.
 ///
 /// Parsing is what takes the encoding out of the boundary question. In the
@@ -921,18 +987,23 @@ fn project_json_artifact(
     relative_path: &str,
     mut value: serde_json::Value,
 ) -> Result<String, String> {
-    let path = normalize_artifact_separators(relative_path);
-    let scope = if path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {
-        JsonScope::Events
-    } else if path.eq_ignore_ascii_case("evidence/connectivity/scp-query.json") {
-        JsonScope::Scp
-    } else {
-        JsonScope::Other
-    };
+    use serde::Deserialize;
+
+    let scope = JsonScope::artifact(relative_path);
     if matches!(scope, JsonScope::Events | JsonScope::Scp) && !value.is_object() {
         return Err("Cannot export typed JSON evidence without a root object".into());
     }
+    // Duplicate keys have already been rejected by decode_json_artifact. A
+    // successful reparse alone can hide a lost GUID when another one survives.
+    let read_tasks = |value: &serde_json::Value| DsregcmdScheduledTaskEvidence::deserialize(value);
+    let tasks = matches!(scope, JsonScope::Tasks)
+        .then(|| read_tasks(&value))
+        .transpose()
+        .map_err(|_| "Cannot export invalid scheduled task evidence")?;
     project_json_value(projection, &mut value, scope)?;
+    if tasks.is_some_and(|before| read_tasks(&value).ok() != Some(before)) {
+        return Err("Cannot export bundle without losing scheduled task evidence".into());
+    }
 
     serde_json::to_string(&value).map_err(|error| {
         format!(
@@ -947,12 +1018,109 @@ enum JsonScope {
     Entries,
     Entry,
     EventMessage,
+    ChannelSummaries,
+    ChannelSummary,
+    CorrelationLinks,
+    CorrelationLink,
+    LiveQuery,
+    LiveChannels,
+    LiveChannel,
+    TimestampBounds,
+    Tasks,
     Scp,
     ScpKeywords,
     ScpKeyword,
     Tenant,
     Host,
+    Restricted,
     Other,
+}
+
+impl JsonScope {
+    fn artifact(relative_path: &str) -> Self {
+        let path = normalize_artifact_separators(relative_path);
+        if path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {
+            Self::Events
+        } else if path.eq_ignore_ascii_case("evidence/scheduled-tasks/enterprise-mgmt-tasks.json") {
+            Self::Tasks
+        } else if path.eq_ignore_ascii_case("evidence/connectivity/scp-query.json") {
+            Self::Scp
+        } else {
+            Self::Other
+        }
+    }
+
+    fn item(self) -> Self {
+        match self {
+            Self::Entries => Self::Entry,
+            Self::ChannelSummaries => Self::ChannelSummary,
+            Self::CorrelationLinks => Self::CorrelationLink,
+            Self::LiveChannels => Self::LiveChannel,
+            Self::ScpKeywords => Self::ScpKeyword,
+            _ => Self::Other,
+        }
+    }
+
+    fn event_matches(self, value: &serde_json::Value) -> Option<super::extended::EventMatches> {
+        use crate::intune::apps::windows::ime::models::EventLogSeverity;
+        use serde::Deserialize;
+
+        if !matches!(self, Self::Entry) {
+            return None;
+        }
+        let channel = value.get("channelDisplay")?.as_str()?;
+        let message = value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let severity = value
+            .get("severity")
+            .and_then(|v| EventLogSeverity::deserialize(v).ok());
+        Some(super::extended::event_matches(channel, message, severity))
+    }
+
+    fn is_event_tag(self, key: &str, value: &serde_json::Value) -> bool {
+        use crate::intune::apps::windows::ime::models::{
+            EventLogAnalysisSource, EventLogChannel, EventLogCorrelationKind,
+            EventLogLiveQueryStatus, EventLogSeverity,
+        };
+        use serde::Deserialize;
+
+        // Only known unit variants are schema tokens. Other(String) and
+        // extensions still need recursive masking, including their keys.
+        if !value.is_string() {
+            return false;
+        }
+        match (self, key) {
+            (Self::Events, "sourceKind") => EventLogAnalysisSource::deserialize(value).is_ok(),
+            (Self::Entry, "severity") => EventLogSeverity::deserialize(value).is_ok(),
+            (Self::Entry | Self::ChannelSummary | Self::LiveChannel, "channel") => {
+                EventLogChannel::deserialize(value).is_ok()
+            }
+            (Self::CorrelationLink, "correlationKind") => {
+                EventLogCorrelationKind::deserialize(value).is_ok()
+            }
+            (Self::LiveChannel, "status") => EventLogLiveQueryStatus::deserialize(value).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn member(self, key: &str) -> Self {
+        match (self, key) {
+            (Self::Events, "entries") => Self::Entries,
+            (Self::Events, "channelSummaries") => Self::ChannelSummaries,
+            (Self::Events, "correlationLinks") => Self::CorrelationLinks,
+            (Self::Events, "liveQuery") => Self::LiveQuery,
+            (Self::LiveQuery, "channels") => Self::LiveChannels,
+            (Self::Events | Self::ChannelSummary, "timestampBounds") => Self::TimestampBounds,
+            (Self::Entry, "message") => Self::EventMessage,
+            (Self::Scp, "tenantDomain" | "azureadId") => Self::Tenant,
+            (Self::Scp, "keywords") => Self::ScpKeywords,
+            (Self::Entry, "computer") | (Self::Scp, "domainController") => Self::Host,
+            _ if crate::diagnosis::may_label_sensitive_event_field(key.trim()) => Self::Restricted,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Project decoded values and verify names before serializing the JSON tree.
@@ -973,12 +1141,25 @@ fn project_json_value(
     if matches!(scope, JsonScope::Entry) && !value.is_object() {
         return Err("Cannot export event log entries without named fields".into());
     }
+    // Serde also accepts positional structs, where enum fields have no names.
+    if matches!(
+        scope,
+        JsonScope::ChannelSummary
+            | JsonScope::CorrelationLink
+            | JsonScope::LiveQuery
+            | JsonScope::LiveChannel
+            | JsonScope::TimestampBounds
+    ) && value.is_array()
+    {
+        return Err("Cannot export positional event log records".into());
+    }
     if matches!(scope, JsonScope::ScpKeywords) && !value.is_array() {
         return Err("SCP keywords must be an array for export".into());
     }
     if matches!(scope, JsonScope::ScpKeyword) && !value.is_string() {
         return Err("Cannot export a non-string SCP keyword".into());
     }
+    let before = scope.event_matches(value);
     match value {
         serde_json::Value::String(text) => {
             *text = match scope {
@@ -990,11 +1171,7 @@ fn project_json_value(
             };
         }
         serde_json::Value::Array(items) => {
-            let child = match scope {
-                JsonScope::Entries => JsonScope::Entry,
-                JsonScope::ScpKeywords => JsonScope::ScpKeyword,
-                _ => JsonScope::Other,
-            };
+            let child = scope.item();
             for item in items {
                 project_json_value(projection, item, child)?;
             }
@@ -1002,26 +1179,21 @@ fn project_json_value(
         serde_json::Value::Object(members) => {
             for (key, member) in members {
                 projection.check_export_name(key)?;
-                let child = match (scope, key.as_str()) {
-                    (JsonScope::Events, "entries") => JsonScope::Entries,
-                    (JsonScope::Entry, "message") => JsonScope::EventMessage,
-                    (JsonScope::Scp, "tenantDomain" | "azureadId") => JsonScope::Tenant,
-                    (JsonScope::Scp, "keywords") => JsonScope::ScpKeywords,
-                    (JsonScope::Entry, "computer") | (JsonScope::Scp, "domainController") => {
-                        JsonScope::Host
-                    }
-                    _ if !member.is_null()
-                        && crate::diagnosis::may_label_sensitive_event_field(key.trim()) =>
-                    {
-                        *member = serde_json::Value::String("restricted".into());
-                        continue;
-                    }
-                    _ => JsonScope::Other,
-                };
+                if scope.is_event_tag(key, member) {
+                    continue;
+                }
+                let child = scope.member(key);
+                if matches!(child, JsonScope::Restricted) && !member.is_null() {
+                    *member = serde_json::Value::String("restricted".into());
+                    continue;
+                }
                 project_json_value(projection, member, child)?;
             }
         }
         serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {}
+    }
+    if scope.event_matches(value) != before {
+        return Err("Cannot export bundle without preserving event diagnostic evidence".into());
     }
     Ok(())
 }
@@ -1494,24 +1666,37 @@ fn capture_literals(capture_output: &str) -> IdentityLiterals {
     literals
 }
 
-/// Only GUIDs under sensitive labels enter the bundle's literal table.
-fn collect_json_guids(value: &serde_json::Value, literals: &mut IdentityLiterals) {
+/// Typed artifacts can carry identities missing from the assembled evidence.
+fn collect_json_identities<'a>(
+    value: &'a serde_json::Value,
+    scope: JsonScope,
+    literals: &mut IdentityLiterals,
+    restricted: &mut Vec<&'a str>,
+) {
+    use super::extended::enrollment_guid_key;
+
     match value {
+        serde_json::Value::String(text) => match scope {
+            JsonScope::Host => literals.push_identifier(text, KIND_HOST),
+            JsonScope::Tenant => literals.push_identifier(text, KIND_TENANT),
+            JsonScope::ScpKeyword => {
+                if let Some((_, tenant)) = scp_tenant_keyword(text) {
+                    literals.push_identifier(tenant, KIND_TENANT);
+                }
+            }
+            JsonScope::Restricted if enrollment_guid_key(text.trim()).is_some() => {
+                restricted.push(text);
+            }
+            _ => {}
+        },
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_json_guids(item, literals);
+                collect_json_identities(item, scope.item(), literals, restricted);
             }
         }
         serde_json::Value::Object(members) => {
             for (key, member) in members {
-                if let Some(text) = member.as_str().filter(|text| {
-                    super::extended::enrollment_guid_key(text.trim()).is_some()
-                        && crate::diagnosis::may_label_sensitive_event_field(key.trim())
-                }) {
-                    literals.push_identifier(text, "sensitive");
-                } else {
-                    collect_json_guids(member, literals);
-                }
+                collect_json_identities(member, scope.member(key), literals, restricted);
             }
         }
         _ => {}
@@ -1549,26 +1734,20 @@ fn bundle_projection(
         }
     }
     let mut decoded = Vec::with_capacity(artifacts.len());
+    let mut json_order = Vec::new();
     let mut joininfo_structure = Vec::new();
     for artifact in artifacts {
         let path = &artifact.relative_path;
         if is_json_artifact(path) {
-            // Validate before Value collapses duplicate task evidence fields.
-            if normalize_artifact_separators(path)
-                .eq_ignore_ascii_case("evidence/scheduled-tasks/enterprise-mgmt-tasks.json")
-            {
-                serde_json::from_str::<DsregcmdScheduledTaskEvidence>(&artifact.text)
-                    .map_err(|_| "Cannot export invalid scheduled task evidence")?;
-            }
-            let value =
-                serde_json::from_str(&std::mem::take(&mut artifact.text)).map_err(|_| {
-                    if path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {
-                        "Cannot export malformed dsregcmd-events.json"
-                    } else {
-                        "Cannot export malformed JSON artifact"
-                    }
-                })?;
-            collect_json_guids(&value, &mut literals);
+            let text = std::mem::take(&mut artifact.text);
+            let value = decode_json_artifact(&text).map_err(|_| {
+                if path.eq_ignore_ascii_case(EVENTS_ARTIFACT) {
+                    "Cannot export malformed dsregcmd-events.json"
+                } else {
+                    "Cannot export malformed JSON artifact"
+                }
+            })?;
+            json_order.push((JsonScope::artifact(path), decoded.len()));
             decoded.push(Some(value));
         } else {
             decoded.push(None);
@@ -1579,6 +1758,21 @@ fn bundle_projection(
                 collect_joininfo_keys(&artifact.text, &mut literals, &mut joininfo_structure)?;
             }
         }
+    }
+    // The first classification owns the token. Follow assembled evidence order without moving artifacts.
+    json_order.sort_by_key(|(scope, _)| match scope {
+        JsonScope::Scp => 0,
+        JsonScope::Events => 1,
+        _ => 2,
+    });
+    let mut restricted = Vec::new();
+    for (scope, index) in json_order {
+        if let Some(value) = &decoded[index] {
+            collect_json_identities(value, scope, &mut literals, &mut restricted);
+        }
+    }
+    for text in restricted {
+        literals.push_identifier(text, "sensitive");
     }
     // The registry and task readers require GUIDs. A file cannot carry the
     // separate masked matches available to the in-memory analysis.

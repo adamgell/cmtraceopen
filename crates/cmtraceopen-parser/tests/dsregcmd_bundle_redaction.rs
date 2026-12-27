@@ -52,6 +52,62 @@ fn bundle_projection_retains_distinct_artifact_paths() {
 }
 
 #[test]
+fn shared_json_identity_masks_are_independent_of_artifact_order() {
+    use serde_json::{json, Value};
+
+    let notes = "evidence/review/notes.json";
+    let events = "evidence/event-logs/dsregcmd-events.json";
+    let scp = "evidence/connectivity/scp-query.json";
+    let tenant = "99999999-8888-4777-8666-555555555555";
+    let app = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
+    let domain = "contoso.example";
+    let artifact = |path: &str, value: Value| DsregcmdBundleArtifact {
+        relative_path: path.into(),
+        text: value.to_string(),
+    };
+    let mut source = vec![
+        artifact(
+            notes,
+            json!({"notes": [{"TenantId": tenant, "appId": app}]}),
+        ),
+        artifact(events, json!({"entries": [{"id": 1, "computer": domain}]})),
+        artifact(
+            scp,
+            json!({"scpFound": true, "azureadId": tenant, "tenantDomain": domain}),
+        ),
+    ];
+    let project = |artifacts| {
+        let published = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            artifacts,
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        let mut by_path = std::collections::BTreeMap::new();
+        for artifact in published {
+            let value: Value = serde_json::from_str(&artifact.text).unwrap();
+            let text = value.to_string().to_ascii_lowercase();
+            assert!(!text.contains(tenant));
+            assert!(!text.contains(domain));
+            by_path.insert(artifact.relative_path, value);
+        }
+        assert_eq!(by_path[notes]["notes"][0]["TenantId"], "restricted");
+        assert_eq!(by_path[notes]["notes"][0]["appId"], app);
+        let id_mask = by_path[scp]["azureadId"].as_str().unwrap();
+        let domain_mask = by_path[scp]["tenantDomain"].as_str().unwrap();
+        assert!(!id_mask.is_empty() && !domain_mask.is_empty());
+        assert_ne!(id_mask, domain_mask);
+        assert_eq!(by_path[events]["entries"][0]["computer"], domain_mask);
+        by_path
+    };
+
+    let forward = project(source.clone());
+    source.reverse();
+    assert_eq!(forward, project(source));
+}
+
+#[test]
 fn short_domain_in_export_paths() {
     let export = |domain: &str, path: &str| {
         redacted_bundle_artifacts(
@@ -277,6 +333,184 @@ fn project_one_artifact(path: &str, text: &str) -> String {
     .text
 }
 
+fn collision_events(alias: &str) -> serde_json::Value {
+    serde_json::json!({
+        "sourceKind": "Live",
+        "entries": [{
+            "id": 1, "channel": "AadOperational", "channelDisplay": "AAD Operational",
+            "provider": "Microsoft-Windows-AAD", "eventId": 1103, "severity": "Error",
+            "timestamp": "2026-08-26T09:15:00Z", "sourceFile": "AAD.evtx",
+            "computer": format!("{alias}.corp.contoso.com"),
+            "message": format!("registration failed on {alias}")
+        }],
+        "channelSummaries": [{
+            "channel": "AadOperational", "channelDisplay": "AAD Operational",
+            "entryCount": 1, "errorCount": 1, "warningCount": 0, "sourceFile": "AAD.evtx"
+        }],
+        "correlationLinks": [{
+            "eventLogEntryId": 1, "linkedDiagnosticId": "entra-sync-pending",
+            "correlationKind": "ErrorCodeMatch"
+        }],
+        "parsedFileCount": 1, "totalEntryCount": 1,
+        "errorEntryCount": 1, "warningEntryCount": 0,
+        "liveQuery": {
+            "attemptedChannelCount": 1, "successfulChannelCount": 1,
+            "channelsWithResultsCount": 1, "failedChannelCount": 0, "perChannelEntryLimit": 1,
+            "channels": [{
+                "channel": "AadOperational", "channelDisplay": "AAD Operational",
+                "channelPath": "Microsoft-Windows-AAD/Operational", "sourceFile": "AAD.evtx",
+                "status": "Success", "entryCount": 1
+            }]
+        }
+    })
+}
+
+fn check_event_collision(
+    events: serde_json::Value,
+    check: impl Fn(&cmtraceopen_parser::dsregcmd::DsregcmdAnalysisResult),
+) {
+    use cmtraceopen_parser::dsregcmd::{analyze_text_with_evidence, DsregcmdBundleEvidence};
+    use cmtraceopen_parser::intune::apps::windows::ime::models::EventLogAnalysis;
+
+    let at = "2026-03-10T10:30:00Z".parse().unwrap();
+    let status = "AzureAdJoined : NO\nDomainJoined : TRUE\n";
+    let analyze = |capture: &str, events| {
+        let evidence = DsregcmdBundleEvidence {
+            event_log_analysis: Some(events),
+            ..Default::default()
+        };
+        check(&analyze_text_with_evidence(capture, evidence, at).unwrap());
+    };
+    let source = events.to_string();
+    let computer = events["entries"][0]["computer"].as_str().unwrap();
+    analyze(
+        status,
+        serde_json::from_str(&source).expect("valid event fixture"),
+    );
+    let artifacts = vec![
+        DsregcmdBundleArtifact {
+            relative_path: STATUS.into(),
+            text: status.into(),
+        },
+        DsregcmdBundleArtifact {
+            relative_path: "evidence/event-logs/dsregcmd-events.json".into(),
+            text: source,
+        },
+    ];
+    match redacted_bundle_artifacts(status, Default::default(), artifacts, at) {
+        Err(error) => assert!(!error.contains(computer)),
+        Ok(published) => {
+            let reopened: EventLogAnalysis =
+                serde_json::from_str(&published[1].text).expect("event evidence must reopen");
+            let mask = reopened.entries[0].computer.as_deref().unwrap();
+            assert!(mask.starts_with("[host:"));
+            analyze(&published[0].text, reopened);
+        }
+    }
+}
+
+#[test]
+fn bundle_projection_collision_preserves_domain_joined_or_refuses() {
+    check_event_collision(collision_events("TRUE"), |result| {
+        assert_eq!(result.facts.join_state.domain_joined, Some(true));
+    });
+}
+
+#[test]
+fn bundle_projection_collision_preserves_positional_channel_or_refuses() {
+    use cmtraceopen_parser::intune::apps::windows::ime::models::EventLogLiveQueryStatus;
+
+    let mut events = collision_events("EMPTY");
+    events["liveQuery"]["channels"][0] = serde_json::json!([
+        "SystemLog",
+        "System",
+        "System",
+        "System.evtx",
+        "Empty",
+        0,
+        null
+    ]);
+    check_event_collision(events, |result| {
+        let events = result.event_log_analysis.as_ref().unwrap();
+        let query = events.live_query.as_ref().unwrap();
+        assert_eq!(query.channels[0].status, EventLogLiveQueryStatus::Empty);
+    });
+}
+
+#[test]
+fn bundle_projection_collision_preserves_time_skew_diagnostic_or_refuses() {
+    let mut events = collision_events("TIME");
+    let entry = &mut events["entries"][0];
+    entry["channel"] = "TimeServiceOperational".into();
+    entry["channelDisplay"] = "Time Service".into();
+    entry["message"] = "time skew".into();
+    check_event_collision(events, |result| {
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "event-log-time-skew"));
+    });
+}
+
+#[test]
+fn bundle_projection_collision_keeps_event_enums_readable() {
+    use cmtraceopen_parser::intune::apps::windows::ime::models::EventLogAnalysis;
+    use serde_json::{json, Value};
+
+    for alias in [
+        "LIVE",
+        "ERROR",
+        "AADOPERATIONAL",
+        "ERRORCODEMATCH",
+        "SUCCESS",
+    ] {
+        let mut events = collision_events(alias);
+        let source = events.to_string();
+        serde_json::from_str::<EventLogAnalysis>(&source).expect("valid event fixture");
+        let projected = project_one_artifact("evidence/event-logs/dsregcmd-events.json", &source);
+        let reopened: EventLogAnalysis =
+            serde_json::from_str(&projected).expect("projected event evidence must reopen");
+        let mask = reopened.entries[0].computer.as_deref().unwrap();
+        assert!(mask.starts_with("[host:"));
+        events["entries"][0]["computer"] = json!(mask);
+        events["entries"][0]["message"] = json!(format!("registration failed on {mask}"));
+        assert_eq!(serde_json::from_str::<Value>(&projected).unwrap(), events);
+    }
+}
+
+#[test]
+fn bundle_projection_collision_rejects_loss_of_unassembled_task_guids() {
+    use serde_json::json;
+
+    let tenant = "99999999-8888-4777-8666-555555555555";
+    let other = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
+    let export = |guids: &[&str]| {
+        let tasks = json!({"enterpriseMgmtGuids": guids, "querySucceeded": true});
+        let scp = json!({"scpFound": true, "azureadId": tenant});
+        redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            vec![
+                DsregcmdBundleArtifact {
+                    relative_path: "evidence/scheduled-tasks/enterprise-mgmt-tasks.json".into(),
+                    text: tasks.to_string(),
+                },
+                DsregcmdBundleArtifact {
+                    relative_path: "evidence/connectivity/scp-query.json".into(),
+                    text: scp.to_string(),
+                },
+            ],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+    };
+
+    assert!(export(&[other]).unwrap()[0].text.contains(other));
+    for guids in [vec![tenant], vec![tenant, other]] {
+        let error = export(&guids).expect_err("masking any task GUID must block export");
+        assert!(!error.contains(tenant));
+    }
+}
+
 #[test]
 fn scheduled_task_projection_rejects_duplicate_query_outcomes() {
     let path = "evidence/scheduled-tasks/enterprise-mgmt-tasks.json";
@@ -329,6 +563,48 @@ fn non_string_accounts_are_indistinguishable_in_review_notes() {
     let published: serde_json::Value = serde_json::from_str(&text).unwrap();
     let safe = json!({"Account Name": "restricted", "id": 1, "codes": [401]});
     assert_eq!(published, json!({"notes": [safe, safe]}));
+}
+
+#[test]
+fn scp_domain_masks_bare_note_without_parallel_evidence() {
+    let domain = "tenant.example.test";
+    let scp = serde_json::json!({"scpFound": true, "tenantDomain": domain});
+    let source = vec![
+        DsregcmdBundleArtifact {
+            relative_path: "evidence/notes.txt".into(),
+            text: format!("{domain} unrelated.example.test"),
+        },
+        DsregcmdBundleArtifact {
+            relative_path: "evidence/connectivity/scp-query.json".into(),
+            text: scp.to_string(),
+        },
+    ];
+    let published = redacted_bundle_artifacts(
+        "AzureAdJoined : YES\n",
+        Default::default(),
+        source.clone(),
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    )
+    .expect("valid SCP evidence should project");
+
+    assert_eq!(source[0].text, "tenant.example.test unrelated.example.test");
+    assert_eq!(source[1].text, scp.to_string());
+    let projected = |path: &str| published.iter().find(|a| a.relative_path == path).unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&projected(&source[1].relative_path).text).unwrap();
+    assert_eq!(value["scpFound"], true);
+    let masked = value["tenantDomain"].as_str().unwrap();
+    assert!(!masked.is_empty() && !masked.eq_ignore_ascii_case(domain));
+    assert!(projected(&source[0].relative_path)
+        .text
+        .contains("unrelated.example.test"));
+    for artifact in &published {
+        assert!(
+            !artifact.text.to_ascii_lowercase().contains(domain),
+            "SCP tenant domain leaked in {}",
+            artifact.relative_path
+        );
+    }
 }
 
 #[test]
@@ -396,6 +672,44 @@ fn status_masks_both_parts_of_a_short_wrapped_user_identity() {
 }
 
 #[test]
+fn duplicate_typed_json_identities_block_export_even_when_last_is_null() {
+    let mut accepted = Vec::new();
+    for (path, source, identity) in [
+        (
+            "evidence/event-logs/dsregcmd-events.json",
+            r#"{"entries":[{"id":1,"computer":"HELPDESK-LAPTOP01","computer":null}]}"#,
+            "HELPDESK-LAPTOP01",
+        ),
+        (
+            "evidence/connectivity/scp-query.json",
+            r#"{"scpFound":true,"tenantDomain":"tenant.example.test","tenantDomain":null}"#,
+            "tenant.example.test",
+        ),
+    ] {
+        let result = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            vec![
+                DsregcmdBundleArtifact {
+                    relative_path: "evidence/notes.txt".into(),
+                    text: identity.into(),
+                },
+                DsregcmdBundleArtifact {
+                    relative_path: path.into(),
+                    text: source.into(),
+                },
+            ],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        );
+        match result {
+            Ok(_) => accepted.push(path),
+            Err(error) => assert!(!error.contains(identity)),
+        }
+    }
+    assert!(accepted.is_empty(), "accepted {accepted:?}");
+}
+
+#[test]
 fn malformed_typed_json_identities_block_export_but_nulls_survive() {
     use serde_json::json;
 
@@ -457,6 +771,119 @@ fn malformed_typed_json_identities_block_export_but_nulls_survive() {
         }
     }
     assert!(accepted.is_empty(), "export accepted {accepted:?}");
+}
+
+#[test]
+fn short_event_computer_aliases_are_masked_only_at_boundaries() {
+    for short in ["ACME", "ALPHA"] {
+        let computer = format!("{short}.corp.contoso.com");
+        let events = serde_json::json!({"entries": [{"id": 1, "computer": computer}]});
+        let published = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            vec![
+                DsregcmdBundleArtifact {
+                    relative_path: "evidence/notes.txt".into(),
+                    text: format!("MY{short} {short} {short}1"),
+                },
+                DsregcmdBundleArtifact {
+                    relative_path: "evidence/event-logs/dsregcmd-events.json".into(),
+                    text: events.to_string(),
+                },
+            ],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        let events: serde_json::Value = serde_json::from_str(&published[1].text).unwrap();
+        let mask = events["entries"][0]["computer"].as_str().unwrap();
+        assert!(!mask.trim().is_empty() && !mask.to_ascii_uppercase().contains(short));
+        assert_eq!(published[0].text, format!("MY{short} {mask} {short}1"));
+    }
+}
+
+#[test]
+fn event_computer_mask_is_stable_across_bundle_exports() {
+    let computer = "HELPDESK-LAPTOP01.corp.contoso.com";
+    let events = serde_json::json!({"entries": [{"id": 1, "computer": computer}]});
+    let source = vec![
+        DsregcmdBundleArtifact {
+            relative_path: "evidence/notes.txt".into(),
+            text: format!("{computer} HELPDESK-LAPTOP01 unrelated.example.test"),
+        },
+        DsregcmdBundleArtifact {
+            relative_path: "evidence/event-logs/dsregcmd-events.json".into(),
+            text: events.to_string(),
+        },
+    ];
+    let export = |at: &str| {
+        let published = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            source.clone(),
+            at.parse().unwrap(),
+        )
+        .unwrap();
+        let events: serde_json::Value = serde_json::from_str(&published[1].text).unwrap();
+        let mask = events["entries"][0]["computer"].as_str().unwrap();
+        assert!(!mask.trim().is_empty());
+        for artifact in &published {
+            assert!(!artifact
+                .text
+                .to_ascii_lowercase()
+                .contains("helpdesk-laptop01"));
+        }
+        assert_eq!(
+            published[0].text,
+            format!("{mask} {mask} unrelated.example.test")
+        );
+        mask.to_owned()
+    };
+    assert_eq!(
+        export("2026-03-10T10:30:00Z"),
+        export("2026-08-26T09:15:00Z")
+    );
+}
+
+#[test]
+fn duplicate_json_keys_block_export_only_within_the_same_object() {
+    let events = "evidence/event-logs/dsregcmd-events.json";
+    let valid = r#"{"entries":[{"id":1},{"id":2}]}"#;
+    let projected = project_one_artifact(events, valid);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&projected).unwrap(),
+        serde_json::json!({"entries": [{"id": 1}, {"id": 2}]})
+    );
+
+    let tenant = "99999999-8888-4777-8666-555555555555";
+    let capture =
+        format!("AzureAdJoined : YES\r\nServer Message : discovery failed for {tenant}\r\n");
+    let notes = format!(r#"{{"notes":[[{{"TenantId":"{tenant}","TenantId":null}}]]}}"#);
+    let mut accepted = Vec::new();
+    for (path, source) in [
+        ("evidence/review/notes.json", notes.as_str()),
+        (events, r#"{"entries":[{"id":1,"\u0069d":2}]}"#),
+    ] {
+        let result = redacted_bundle_artifacts(
+            &capture,
+            Default::default(),
+            vec![
+                DsregcmdBundleArtifact {
+                    relative_path: STATUS.into(),
+                    text: capture.clone(),
+                },
+                DsregcmdBundleArtifact {
+                    relative_path: path.into(),
+                    text: source.into(),
+                },
+            ],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        );
+        match result {
+            Ok(_) => accepted.push(path),
+            Err(error) => assert!(!error.contains(tenant)),
+        }
+    }
+    assert!(accepted.is_empty(), "accepted {accepted:?}");
 }
 
 #[test]

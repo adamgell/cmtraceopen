@@ -439,6 +439,27 @@ fn synthetic_bundle_report_includes_critical_events() {
 }
 
 #[test]
+fn synthetic_shareable_write_error_keeps_private_paths_out() {
+    let parent = tempfile::tempdir().unwrap();
+    let destination = parent.path().join("private-destination-645");
+    let artifact = crate::dsregcmd::DsregcmdBundleArtifact {
+        relative_path: "private-artifact-645.txt".into(),
+        text: String::new(),
+    };
+    fs::create_dir_all(destination.join(&artifact.relative_path)).unwrap();
+
+    let error = super::super::write_shareable_bundle(&destination, &[artifact])
+        .expect_err("a directory occupies the projected artifact path");
+    assert!(matches!(&error, crate::error::AppError::Internal(_)));
+    let display = error.to_string();
+    let payload = tauri::ipc::InvokeError::from(error).0;
+    for message in [display, payload.to_string()] {
+        assert!(!message.contains("private-destination-645"));
+        assert!(!message.contains("private-artifact-645.txt"));
+    }
+}
+
+#[test]
 fn synthetic_capture_configuration_requires_two_nonempty_paths_or_both_unset() {
     assert!(matches!(capture_paths(None, None), Ok(None)));
     assert!(capture_paths(Some("status".into()), None).is_err());

@@ -262,11 +262,7 @@ fn export_dsregcmd_shareable_bundle_blocking(
         }
     };
 
-    log::info!(
-        "event=dsregcmd_shareable_export_complete bundle_path={} artifact_count={}",
-        shareable_root.display(),
-        artifact_count
-    );
+    log::info!("event=dsregcmd_shareable_export_complete artifact_count={artifact_count}");
 
     Ok(DsregcmdShareableBundle {
         bundle_path: destination_root
@@ -477,12 +473,8 @@ fn create_shareable_bundle_folder(
     );
     let bundle_path = destination_root.join(&folder_name);
 
-    fs::create_dir(&bundle_path).map_err(|error| {
-        crate::error::AppError::Internal(format!(
-            "Failed to create the shareable bundle folder '{}': {}",
-            bundle_path.display(),
-            error
-        ))
+    fs::create_dir(&bundle_path).map_err(|_| {
+        crate::error::AppError::Internal("Failed to create the shareable bundle folder.".into())
     })?;
 
     Ok(folder_name)
@@ -511,28 +503,21 @@ fn write_shareable_bundle(
                 .components()
                 .any(|component| !matches!(component, std::path::Component::Normal(_)))
         {
-            return Err(crate::error::AppError::Internal(format!(
-                "Refusing to write the projected artifact '{}': it is not a bundle-relative path.",
-                artifact.relative_path
-            )));
+            return Err(crate::error::AppError::Internal(
+                "A projected artifact path must be relative to the bundle.".into(),
+            ));
         }
 
         let output_path = destination.join(relative);
         if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                crate::error::AppError::Internal(format!(
-                    "Failed to create the projected evidence folder '{}': {}",
-                    parent.display(),
-                    error
-                ))
+            fs::create_dir_all(parent).map_err(|_| {
+                crate::error::AppError::Internal(
+                    "Failed to create the projected evidence folder.".into(),
+                )
             })?;
         }
-        fs::write(&output_path, &artifact.text).map_err(|error| {
-            crate::error::AppError::Internal(format!(
-                "Failed to write the projected artifact '{}': {}",
-                output_path.display(),
-                error
-            ))
+        fs::write(&output_path, &artifact.text).map_err(|_| {
+            crate::error::AppError::Internal("Failed to write a projected artifact.".into())
         })?;
         written += 1;
     }

@@ -189,12 +189,12 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
     Some(start..start + line.len())
 }
 
-/// Only recognized status labels are structural. Arbitrary text before a
-/// delimiter must still pass through literal masking.
-pub(super) fn status_label_ranges(
+/// Preserve known field labels and the boolean values read by the parser.
+/// Other text, including unrecognized values, still needs literal masking.
+pub(super) fn status_structure_ranges(
     input: &str,
 ) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    field_line_re().captures_iter(input).filter_map(|fields| {
+    let labels = field_line_re().captures_iter(input).filter_map(|fields| {
         let label = fields.get(1)?;
         let name = label.as_str();
         if !name
@@ -204,7 +204,12 @@ pub(super) fn status_label_ranges(
             return None;
         }
         apply_field(&mut DsregcmdFacts::default(), &normalize_key(name), "").then(|| label.range())
-    })
+    });
+    let booleans = status_fields(input, FieldUse::Facts).filter_map(move |(key, range)| {
+        boolean_field(&mut DsregcmdFacts::default(), &key)?;
+        parse_bool(&input[range.clone()]).map(|_| range)
+    });
+    labels.chain(booleans)
 }
 
 /// A credential payload is never promoted to a diagnostic. Identity-shaped
