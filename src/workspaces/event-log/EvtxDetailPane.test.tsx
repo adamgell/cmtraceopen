@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { tokens } from "@fluentui/react-components";
 import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
@@ -304,6 +304,13 @@ describe("EvtxDetailPane rail layout", () => {
     expect(screen.getByText("88456")).toBeInTheDocument();
     expect(screen.getByText("PID 4321 \u00b7 TID 99")).toBeInTheDocument();
     expect(screen.getByText("S-1-5-21-1000")).toBeInTheDocument();
+  });
+
+  it("reports an absent XML ID as unavailable", () => {
+    useEvtxStore.setState({ records: [{ ...FULL, eventRecordId: 0, eventRecordIdText: null }] });
+    render(<EvtxDetailPane />);
+    const term = screen.getByText("Record ID");
+    expect(term.nextElementSibling).toHaveTextContent("Unavailable");
   });
 
   it("previews six EventData fields and reveals the rest on request", () => {
@@ -666,6 +673,7 @@ describe("EvtxDetailPane rail extras", () => {
           provider: "Example Provider",
           eventId: 100,
           recordId: 501,
+          inputRecordIndex: 1,
           channel: "Application",
           machine: "[host:0123456789abcdef]",
         },
@@ -676,33 +684,37 @@ describe("EvtxDetailPane rail extras", () => {
   };
 
   it("shows the finding callout only for a record that is event evidence of a finding", () => {
-    const { rerender } = render(<EvtxDetailPane visibleRecords={records} findings={[finding]} />);
+    const { rerender } = render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} findings={[finding]} />);
     expect(screen.getByRole("button", { name: /Part of finding: Enrollment failed/ })).toBeInTheDocument();
 
     act(() => useEvtxStore.setState({ selectedRecordId: 2 }));
-    rerender(<EvtxDetailPane visibleRecords={records} findings={[finding]} />);
+    rerender(<EvtxDetailPane visibleRecords={records} submittedRecords={records} findings={[finding]} />);
     expect(screen.queryByRole("button", { name: /Part of finding/ })).toBeNull();
   });
 
-  it("shows no callout when two loaded records from different machines match the evidence", () => {
+  it("shows a callout only for the submitted row when two machines share coordinates", () => {
     const twin = rec(1, { id: 9, computer: "OTHER-PC", sourceLabel: "C:\\Users\\other.user\\Downloads\\Application.evtx", eventRecordId: 501 });
     const both = [...records, twin];
     useEvtxStore.setState({ records: both, selectedRecordId: 1 });
-    render(<EvtxDetailPane visibleRecords={both} findings={[finding]} />);
+    const { rerender } = render(<EvtxDetailPane visibleRecords={both} findings={[finding]} />);
+    expect(screen.queryByRole("button", { name: /Part of finding/ })).toBeNull();
+    rerender(<EvtxDetailPane visibleRecords={both} submittedRecords={records} findings={[finding]} />);
+    expect(screen.getByRole("button", { name: /Part of finding/ })).toBeInTheDocument();
+    act(() => useEvtxStore.setState({ selectedRecordId: twin.id }));
     expect(screen.queryByRole("button", { name: /Part of finding/ })).toBeNull();
   });
 
-  it("switches to Insights and focuses the finding's card when the callout is activated", async () => {
+  it("requests focus for the exact finding and switches to Insights", () => {
+    const requestFocus = vi.fn();
     render(
-      <>
-        <article data-finding-id="f-9" tabIndex={-1} aria-label="card" />
-        <EvtxDetailPane visibleRecords={records} findings={[finding]} />
-      </>,
+      <EvtxDetailPane visibleRecords={records} submittedRecords={records} findings={[finding]}
+        onRequestFindingFocus={requestFocus} />,
     );
     fireEvent.click(screen.getByRole("button", { name: /Part of finding/ }));
 
     expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
-    await waitFor(() => expect(screen.getByLabelText("card")).toHaveFocus());
+    expect(requestFocus).toHaveBeenCalledTimes(1);
+    expect(requestFocus.mock.calls[0][0]).toBe(finding);
   });
 
   it("links the Details and XML sub-tabs to their panel", () => {

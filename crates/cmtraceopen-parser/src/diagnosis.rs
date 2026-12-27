@@ -50,6 +50,8 @@ pub enum EvidenceRef {
     Event(EventEvidenceRef),
 }
 
+type SummaryEvidence<'a> = BTreeMap<(String, Option<&'a str>), (&'a EvidenceRef, Option<u32>)>;
+
 impl EvidenceRef {
     /// Wraps an Intune-native evidence reference.
     pub fn from_intune(value: IntuneEvidenceRef) -> Self {
@@ -92,6 +94,7 @@ impl EvidenceRef {
             machine: None,
             channel: None,
             activity_id: None,
+            input_record_index: None,
         })
     }
 
@@ -110,12 +113,18 @@ impl EvidenceRef {
     }
 
     // Reused event numbers can lead to different citations at one navigation target.
-    fn insert_summary<'a>(&'a self, evidence: &mut BTreeMap<(String, Option<&'a str>), &'a Self>) {
-        let activity = match self {
-            Self::Event(event) => event.activity_id.as_deref(),
-            _ => None,
+    fn insert_summary<'a>(&'a self, evidence: &mut SummaryEvidence<'a>) {
+        let (activity, index) = match self {
+            Self::Event(event) => (event.activity_id.as_deref(), event.input_record_index),
+            _ => (None, None),
         };
-        let slot = evidence.entry((self.stable_id(), activity)).or_insert(self);
+        let (slot, unique_index) = evidence
+            .entry((self.stable_id(), activity))
+            .or_insert((self, index));
+        // Findings revisit event citations. Once ambiguous, the aggregate stays unlinked.
+        if *unique_index != index {
+            *unique_index = None;
+        }
         // Prefer an explicit decimal spelling over None, independent of arrival order.
         match (*slot, self) {
             (Self::Event(old), Self::Event(new)) if old.record_id_text > new.record_id_text => {}
@@ -183,6 +192,8 @@ pub struct EventEvidenceRef {
     pub channel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_id: Option<String>,
+    /// Zero-based position in this session's input records. Null without a unique position.
+    pub input_record_index: Option<u32>,
 }
 
 impl EventEvidenceRef {
@@ -1057,17 +1068,45 @@ pub struct EventDiagnosisProjection {
     pub events: Vec<EventDiagnosis>,
     pub coverage_findings: Vec<DiagnosisFinding>,
     pub stats: EventDiagnosisProjectionStats,
+    omitted_masks: Option<OmittedEventMasks>,
 }
 
 impl EventDiagnosisProjection {
-    /// Merges this projection with findings and correlations produced by other sources.
+    /// Merges all sources and redacts the display using retained and omitted events.
     pub fn into_summary(
+        self,
+        other_findings: Vec<DiagnosisFinding>,
+        correlations: Vec<CorrelationEdge>,
+    ) -> DiagnosisSummary {
+        let (summary, masks) = self.into_summary_with_masks(other_findings, correlations);
+        redacted_display_projection_with_masks(summary, masks, |_| {})
+    }
+
+    /// For callers that must order the raw summary before limiting display rows.
+    /// Pass both values to [`redacted_display_projection_with_masks`] before publishing.
+    pub fn into_summary_with_masks(
         self,
         mut other_findings: Vec<DiagnosisFinding>,
         correlations: Vec<CorrelationEdge>,
-    ) -> DiagnosisSummary {
+    ) -> (DiagnosisSummary, OmittedEventMasks) {
+        let Some(masks) = self.omitted_masks else {
+            let mut finding = finding_for_coverage(
+                "diagnosis-redaction",
+                CoverageState::Capped,
+                "Diagnosis withheld because omitted events exceeded the redaction budget.".into(),
+            );
+            finding.recommended_checks =
+                vec!["Run diagnosis on a smaller selection of records.".into()];
+            return (
+                summarize_cross_source(Vec::new(), vec![finding], Vec::new()),
+                OmittedEventMasks::default(),
+            );
+        };
         other_findings.extend(self.coverage_findings);
-        summarize_cross_source(self.events, other_findings, correlations)
+        (
+            summarize_cross_source(self.events, other_findings, correlations),
+            masks,
+        )
     }
 }
 
@@ -1084,6 +1123,52 @@ pub struct EventDiagnosisAccumulator {
     retained_event_byte_limit: usize,
     events: Vec<EventDiagnosis>,
     stats: EventDiagnosisProjectionStats,
+    omitted_masks: Option<OmittedEventMasks>,
+}
+
+/// Display-only replacements from relevant events outside the detail budget.
+/// This context never becomes evidence or part of a serialized summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OmittedEventMasks {
+    values: BTreeMap<String, String>,
+    bytes: usize,
+    generated_gap: Option<(String, String)>,
+}
+
+impl OmittedEventMasks {
+    fn include(&mut self, reference: &EvidenceRef) -> bool {
+        const MAX_KEYS: usize = 4_096;
+        const MAX_BYTES: usize = 256 * 1024;
+
+        // A single event contributes at most a remote route, a machine and its bare value.
+        let mut incoming = BTreeMap::new();
+        collect_machines_from_evidence(reference, &mut incoming);
+        for (name, replacement) in incoming {
+            if name == replacement {
+                continue;
+            }
+            if let Some(old) = self.values.get(&name) {
+                // A validated remote route always takes precedence over a host token.
+                if old == &replacement
+                    || redacted_remote_source_label(&name).as_ref() != Some(&replacement)
+                {
+                    continue;
+                }
+                self.bytes -= name.len() + old.len();
+            } else if self.values.len() >= MAX_KEYS {
+                return false;
+            }
+            self.bytes = self
+                .bytes
+                .saturating_add(name.len())
+                .saturating_add(replacement.len());
+            if self.bytes > MAX_BYTES {
+                return false;
+            }
+            self.values.insert(name, replacement);
+        }
+        true
+    }
 }
 
 impl EventDiagnosisAccumulator {
@@ -1093,6 +1178,7 @@ impl EventDiagnosisAccumulator {
             retained_event_byte_limit,
             events: Vec::new(),
             stats: EventDiagnosisProjectionStats::default(),
+            omitted_masks: Some(OmittedEventMasks::default()),
         }
     }
 
@@ -1103,19 +1189,17 @@ impl EventDiagnosisAccumulator {
         event_data: &[String],
         raw_xml: &str,
     ) -> EventDiagnosisDisposition {
-        self.push_with_record_id_text(entry, event_data, raw_xml, None)
+        self.push_with_record_identity(entry, event_data, raw_xml, None, None)
     }
 
-    /// Classifies and adapts one event while preserving its exact decimal record identity.
-    ///
-    /// Native IPC callers use this when the JavaScript-safe numeric identity was accompanied by
-    /// the authoritative decimal text from the provider.
-    pub fn push_with_record_id_text(
+    /// Preserves the provider's decimal record identity and the caller's input position.
+    pub fn push_with_record_identity(
         &mut self,
         entry: EventLogEntry,
         event_data: &[String],
         raw_xml: &str,
         record_id_text: Option<&str>,
+        input_record_index: Option<u32>,
     ) -> EventDiagnosisDisposition {
         self.stats.inspected_event_count += 1;
         let family = event_family(&entry);
@@ -1125,8 +1209,14 @@ impl EventDiagnosisAccumulator {
         }
 
         self.stats.relevant_event_count += 1;
-        let diagnosis =
-            adapt_event_entry_for_family(entry, event_data, raw_xml, family, record_id_text);
+        let diagnosis = adapt_event_entry_for_family(
+            entry,
+            event_data,
+            raw_xml,
+            family,
+            record_id_text,
+            input_record_index,
+        );
         let serialized_bytes = serde_json::to_vec(&diagnosis)
             .expect("event diagnosis serialization is infallible")
             .len();
@@ -1142,6 +1232,15 @@ impl EventDiagnosisAccumulator {
                 .stats
                 .omitted_relevant_event_bytes
                 .saturating_add(serialized_bytes);
+            if self.omitted_masks.as_mut().is_some_and(|masks| {
+                !diagnosis
+                    .evidence
+                    .iter()
+                    .all(|reference| masks.include(reference))
+            }) {
+                // Never publish a partial set of replacements, even after later appends.
+                self.omitted_masks = None;
+            }
             return EventDiagnosisDisposition::OmittedRelevant;
         }
         self.events.push(diagnosis);
@@ -1158,10 +1257,10 @@ impl EventDiagnosisAccumulator {
     }
 
     /// Completes the projection and groups all relevant overflow into one explicit coverage gap.
-    pub fn finish(self) -> EventDiagnosisProjection {
+    pub fn finish(mut self) -> EventDiagnosisProjection {
         let mut coverage_findings = Vec::new();
         if self.stats.omitted_relevant_event_count > 0 {
-            coverage_findings.push(finding_for_coverage(
+            let finding = finding_for_coverage(
                 "event-diagnosis-projection",
                 CoverageState::Capped,
                 format!(
@@ -1174,12 +1273,18 @@ impl EventDiagnosisAccumulator {
                     self.relevant_event_limit,
                     self.retained_event_byte_limit,
                 ),
-            ));
+            );
+            if let Some(masks) = &mut self.omitted_masks {
+                let gap = &finding.coverage_gaps[0];
+                masks.generated_gap = Some((gap.id.clone(), gap.detail.clone()));
+            }
+            coverage_findings.push(finding);
         }
         EventDiagnosisProjection {
             events: self.events,
             coverage_findings,
             stats: self.stats,
+            omitted_masks: self.omitted_masks,
         }
     }
 }
@@ -2669,7 +2774,7 @@ pub fn adapt_event_entry_with_data_and_raw_xml(
     raw_xml: &str,
 ) -> EventDiagnosis {
     let family = event_family(&entry);
-    adapt_event_entry_for_family(entry, event_data, raw_xml, family, None)
+    adapt_event_entry_for_family(entry, event_data, raw_xml, family, None, None)
 }
 
 fn adapt_event_entry_for_family(
@@ -2678,6 +2783,7 @@ fn adapt_event_entry_for_family(
     raw_xml: &str,
     family: EventFamily,
     record_id_text: Option<&str>,
+    input_record_index: Option<u32>,
 ) -> EventDiagnosis {
     let evidence = EvidenceRef::Event(EventEvidenceRef {
         source: entry.source_file.clone(),
@@ -2692,6 +2798,7 @@ fn adapt_event_entry_for_family(
         machine: entry.computer.clone(),
         channel: Some(entry.channel_display.clone()),
         activity_id: entry.correlation_activity_id.clone(),
+        input_record_index,
     });
     let evidence_id = evidence.stable_id();
     static EMPTY_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
@@ -3386,6 +3493,7 @@ pub struct DiagnosisSummary {
 struct MachineReplacements<'a> {
     by_value: &'a BTreeMap<String, String>,
     ordered: Vec<(&'a str, &'a str)>,
+    generated_gap: Option<(String, String)>,
 }
 
 impl<'a> MachineReplacements<'a> {
@@ -3398,7 +3506,11 @@ impl<'a> MachineReplacements<'a> {
         ordered.sort_unstable_by(|(left, _), (right, _)| {
             right.len().cmp(&left.len()).then_with(|| left.cmp(right))
         });
-        Self { by_value, ordered }
+        Self {
+            by_value,
+            ordered,
+            generated_gap: None,
+        }
     }
 }
 
@@ -3763,11 +3875,18 @@ fn redact_coverage_gap(gap: &mut CoverageGap, machines: &MachineReplacements<'_>
             .source
             .strip_prefix(REDACTED_REMOTE_HOST)
             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'));
-        gap.detail = if remote {
-            redact_identifier_fields(&gap.detail, machines, None, remote_refusal_code_range)
-        } else {
-            redact_identifier(&gap.detail, machines)
-        };
+        // A numeric computer name can coincide with a generated omission count.
+        let generated = machines
+            .generated_gap
+            .as_ref()
+            .is_some_and(|(id, detail)| id == &gap.id && detail == &gap.detail);
+        if !generated {
+            gap.detail = if remote {
+                redact_identifier_fields(&gap.detail, machines, None, remote_refusal_code_range)
+            } else {
+                redact_identifier(&gap.detail, machines)
+            };
+        }
         gap.id = redact_coverage_id(&gap.id, machines);
         gap.source = redact_identifier(&gap.source, machines);
     }
@@ -3884,7 +4003,16 @@ pub fn redacted_display_projection(summary: DiagnosisSummary) -> DiagnosisSummar
 /// Collects structured machine replacements from the original summary before
 /// `retain_rows` removes rows, then redacts the retained rows.
 pub fn redacted_display_projection_with(
+    summary: DiagnosisSummary,
+    retain_rows: impl FnOnce(&mut DiagnosisSummary),
+) -> DiagnosisSummary {
+    redacted_display_projection_with_masks(summary, OmittedEventMasks::default(), retain_rows)
+}
+
+/// Includes masks from the accumulator before applying the response preview limit.
+pub fn redacted_display_projection_with_masks(
     mut summary: DiagnosisSummary,
+    omitted_masks: OmittedEventMasks,
     retain_rows: impl FnOnce(&mut DiagnosisSummary),
 ) -> DiagnosisSummary {
     let mut machine_values = BTreeMap::new();
@@ -3905,8 +4033,16 @@ pub fn redacted_display_projection_with(
             collect_machines_from_finding(finding, &mut machine_values);
         }
     }
+    for (name, replacement) in omitted_masks.values {
+        if redacted_remote_source_label(&name).as_ref() == Some(&replacement) {
+            machine_values.insert(name, replacement);
+        } else {
+            machine_values.entry(name).or_insert(replacement);
+        }
+    }
     retain_rows(&mut summary);
-    let machines = MachineReplacements::new(&machine_values);
+    let mut machines = MachineReplacements::new(&machine_values);
+    machines.generated_gap = omitted_masks.generated_gap;
 
     for finding in &mut summary.findings {
         redact_finding(finding, &machines);
@@ -3995,7 +4131,16 @@ pub fn summarize_cross_source(
             coverage_gaps.push(gap.clone());
         }
     }
-    let evidence: Vec<_> = evidence.into_values().cloned().collect();
+    let evidence: Vec<_> = evidence
+        .into_values()
+        .map(|(reference, index)| {
+            let mut reference = reference.clone();
+            if let EvidenceRef::Event(event) = &mut reference {
+                event.input_record_index = index;
+            }
+            reference
+        })
+        .collect();
     // A colon in a source or detail can give distinct gaps the same formatted ID.
     let compare_gaps = |left: &CoverageGap, right: &CoverageGap| {
         (&left.id, &left.source, left.state, &left.detail).cmp(&(
@@ -4011,6 +4156,14 @@ pub fn summarize_cross_source(
             return false;
         }
         kept.input_indices.append(&mut later.input_indices);
+        for (position, reference) in kept.evidence.iter_mut().enumerate() {
+            if later.evidence.get(position) == Some(&*reference) {
+                continue;
+            }
+            if let EvidenceRef::Event(event) = reference {
+                event.input_record_index = None;
+            }
+        }
         true
     });
     for gap in &mut coverage_gaps {
@@ -4266,6 +4419,7 @@ mod tests {
             machine: Some("ComputerName=DESKTOP-JANE".into()),
             channel: Some("DeviceManagement-Enterprise-Diagnostics-Provider/Admin".into()),
             activity_id: None,
+            input_record_index: None,
         });
         let finding = super::DiagnosisFinding {
             finding_id: format!("event:{source}:failure"),
@@ -4317,6 +4471,7 @@ mod tests {
             machine: Some(machine.into()),
             channel: Some("DeviceManagement-Enterprise-Diagnostics-Provider/Admin".into()),
             activity_id: None,
+            input_record_index: None,
         })
     }
 

@@ -1,7 +1,8 @@
+import { getBaseName } from "../lib/file-paths";
 import { sameFirewallControl } from "../stores/firewall-state";
 import { useEffect, useRef } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getTailSourceOpenMode, useLogStore } from "../stores/log-store";
+import { getTailSourceOpenMode, useLogStore, withoutWatchStartFailure } from "../stores/log-store";
 import {
   allocateTailWatchEpoch,
   startTail, stopTail, pauseTail, resumeTail, type TailWatchControl, type TailWatchStart,
@@ -27,7 +28,7 @@ interface SourceWatch {
 function launchSourceWatch(
   path: string,
   start: TailWatchStart,
-  onFailure: (error: unknown) => void = err => console.error("Failed to start tail:", err),
+  onFailure: () => void,
   onStarted?: () => void,
 ) {
   const control = "ordinaryWatchEpoch" in start ? start.ordinaryWatchEpoch : start.firewallControl;
@@ -71,6 +72,50 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
   const stopWatch = (path: string, control: TailWatchControl) => {
     stopTail(path, control).catch(err => console.error("Failed to stop tail:", err));
   };
+
+  const failedNames: string[] = [];
+  let failedCount = 0;
+
+  function failureReport(state: ReturnType<typeof useLogStore.getState>, paths: Iterable<string>, listenerFailed = false) {
+    for (const path of paths) {
+      failedCount++;
+      if (failedNames.length < 3) failedNames.push(getBaseName(path).slice(0, 120));
+    }
+    const more = failedCount > 3 ? ` and ${failedCount - 3} more` : "";
+    const { sourceStatus: original } = withoutWatchStartFailure(state);
+    const logs = failedCount === 1 ? "the log" : "the affected logs";
+    const recovery = listenerFailed
+      ? `Restart CMTrace Open, then reopen ${logs}.`
+      : `Reopen ${logs} to resume.`;
+    const message = `Live updates did not start for ${failedNames.join(", ")}${more}. ${recovery}`;
+    const issued = { ...original, detail: original.detail ? `${original.detail} ${message}` : message };
+    return { watchStartNotice: { message }, watchStartStatus: { original, issued }, sourceStatus: issued };
+  }
+
+  function startFailed(path: string, control: TailWatchControl) {
+    useLogStore.setState(state => {
+      if (disposed || state.aggregateTailGeneration !== generation) return state;
+      const mode = getTailSourceOpenMode(state);
+      const displayed = mode === "aggregate-folder"
+        ? state.aggregateFiles.some(file => file.filePath === path)
+        : mode === "single-file" && state.openFilePath === path;
+      if (!displayed) return state;
+
+      let { ordinaryWatchEpochs, firewallSources } = state;
+      if (typeof control === "number") {
+        if (ordinaryWatchEpochs.get(path) !== control) return state;
+        const remaining = new Map(ordinaryWatchEpochs);
+        remaining.delete(path);
+        ordinaryWatchEpochs = remaining;
+      } else {
+        const owner = firewallSources[path];
+        if (!owner?.active || !sameFirewallControl(owner, control)) return state;
+        firewallSources = { ...firewallSources, [path]: { ...owner, active: false } };
+      }
+
+      return { ordinaryWatchEpochs, firewallSources, ...failureReport(state, [path]) };
+    });
+  }
 
   const retries = new Set<ReturnType<typeof setTimeout>>();
   const mergedTails = useLogStore.getState().mergedTabState?.sourceTails;
@@ -127,10 +172,21 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
   }
 
   if ((ordinarySources.size > 0 || firewallSourceIds.size > 0) && isCurrent()) {
+    const previous = useLogStore.getState().watchStartStatus;
+
     // Native IDs survive WebView reloads. Each source in this view shares
     // an epoch and is still addressed by its own path.
-    Promise.all([allocateTailWatchEpoch(), listener]).then(([epoch]) => {
+    // Reopening retries allocation but reuses the listener. Its failure takes precedence.
+    const allocation = allocateTailWatchEpoch().catch((error: unknown) => ({ error }));
+    Promise.all([allocation, listener]).then(([epoch]) => {
+      if (typeof epoch !== "number") return initializationFailed(epoch.error, false);
       if (!isCurrent()) return;
+      // Retire only the previous batch's report before any new start can fail.
+      if (previous) {
+        useLogStore.setState(state => state.watchStartStatus === previous && getTailSourceOpenMode(state) !== "merged"
+          ? withoutWatchStartFailure(state) : state);
+        if (!isCurrent()) return;
+      }
       ordinaryWatches = new Map(Array.from(ordinarySources.keys(), path => [path, epoch]));
       if (ordinaryWatches.size > 0) useLogStore.getState().beginOrdinaryWatches(ordinaryWatches);
       for (const [path, ordinaryTailSeed] of ordinarySources) {
@@ -139,7 +195,7 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
           if (mergedTails && getTailSourceOpenMode(useLogStore.getState()) === "merged") {
             startMerged(path, ordinaryTailSeed, epoch);
           } else {
-            launchSourceWatch(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed });
+            launchSourceWatch(path, { ordinaryWatchEpoch: epoch, ordinaryTailSeed }, () => startFailed(path, epoch));
           }
         }
       }
@@ -150,22 +206,44 @@ function startSourceWatches(watches: SourceWatch[], generation: number, listener
         const control = state.beginFirewallWatch(path, epoch);
         if (control === undefined) continue;
         firewallWatches.set(path, control);
-        if (isCurrent()) launchSourceWatch(path, { firewallControl: control });
+        if (isCurrent()) launchSourceWatch(path, { firewallControl: control }, () => startFailed(path, control));
       }
-    }, err => {
+    }, err => initializationFailed(err, true));
+
+    function initializationFailed(err: unknown, listenerFailed: boolean) {
       if (!isCurrent()) return;
       console.error("Failed to initialize tail watcher:", err);
-      if (!mergedTails || ordinarySources.size === 0) return;
       useLogStore.setState(state => {
+        if (disposed || state.aggregateTailGeneration !== generation) return state;
+        const mode = getTailSourceOpenMode(state);
+        if (mode !== "merged") {
+          // Neither prerequisite assigned a control. A newer watch may already own a path.
+          const unavailable = new Set<string>();
+          const collect = (path: string, seed?: string) => {
+            const owner = state.firewallSources[path];
+            if (state.ordinaryWatchEpochs.has(path)) return;
+            if (seed !== undefined) {
+              if (ordinarySources.get(path) === seed) unavailable.add(path);
+            } else if (owner && !owner.active && !owner.displaced && firewallSourceIds.get(path) === owner.sessionId) {
+              unavailable.add(path);
+            }
+          };
+          if (mode === "aggregate-folder") {
+            for (const file of state.aggregateFiles) collect(file.filePath, file.ordinaryTailSeed);
+          } else if (mode === "single-file" && state.openFilePath) {
+            collect(state.openFilePath, state.ordinaryTailSeed);
+          }
+          return unavailable.size ? failureReport(state, unavailable, listenerFailed) : state;
+        }
         const merged = state.mergedTabState;
-        if (getTailSourceOpenMode(state) !== "merged" || merged?.sourceTails !== mergedTails) return state;
+        if (!mergedTails || ordinarySources.size === 0 || merged?.sourceTails !== mergedTails) return state;
         const unavailableTails = new Set(merged.unavailableTails);
         for (const path of ordinarySources.keys()) {
           if (!state.ordinaryWatchEpochs.has(path)) unavailableTails.add(path);
         }
         return { mergedTabState: { ...merged, unavailableTails } };
       });
-    });
+    }
   }
 
   return () => {

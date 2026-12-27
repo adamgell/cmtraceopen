@@ -172,6 +172,10 @@ Native preview counters stay out of JSON. Rust writes `messageProjected` as `tru
 
 For ordinary `TimelineOrigin::Event` literals, set `compacted_identities: Default::default()`, `observation_digest: None`, and `duplicate_of: None`. Bind all three fields in exhaustive patterns or use `..`. The native digest stays out of JSON. Rust writes `compactedIdentities` only when it contains flags identifying shortened values. A confirmed copy carries the first row’s stable ID in `duplicateOf`. Correlation counts each observation once even when a selection contains only a copy. After JSON restoration, appending events with the same source and record number leaves the earlier observations available as possible competitors because their digests are unavailable.
 
+`EventEvidenceRef` struct literals must now set `input_record_index: Option<u32>`. Use `Some(index)` for the record’s zero-based position in the submitted records before sorting, or `None` when no unique position is known. For an `EventDiagnosisAccumulator`, replace `accumulator.push_with_record_id_text(entry, event_data, raw_xml, record_id_text)` with `accumulator.push_with_record_identity(entry, event_data, raw_xml, record_id_text, None)`. Pass `Some(index)` as the final argument when the position is known.
+
+Use `accumulator.finish().into_summary(findings, correlations)` for a redacted display. The projection keeps computer and remote route masks from events omitted by the record or byte limit. If those masks exceed their budget, the summary contains only a `diagnosis-redaction` coverage gap and its finding. Callers that must sort raw rows before trimming a preview can use `finish().into_summary_with_masks(findings, correlations)` and pass both returned values to `redacted_display_projection_with_masks` before publishing. The mask context stays out of serialized summaries.
+
 These source API changes require the parser version to advance to `0.4.0`. Crate publication remains a separate step.
 
 ## License

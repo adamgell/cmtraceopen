@@ -1,8 +1,10 @@
 export interface EvtxRecord {
   id: number;
   eventRecordId: number;
-  /** Lossless decimal EventRecordID emitted alongside the legacy numeric field. */
+  /** Exact System/EventRecordID. Missing XML uses numeric zero with no text. */
   eventRecordIdText?: string | null;
+  /** Physical EVTX header number, independent of the event's XML identity. */
+  fileHeaderRecordIdText?: string;
   timestamp: string;
   /** Null when the source cannot establish an absolute instant. Zero is a valid instant. */
   timestampEpoch: number | null;
@@ -339,6 +341,8 @@ export interface DiagnosisTextLogEvidence {
 }
 
 export interface DiagnosisEventEvidence {
+  /** Zero-based position in the session's submitted records, or null when attribution is uncertain. */
+  inputRecordIndex: number | null;
   source: string;
   provider: string;
   eventId: number;

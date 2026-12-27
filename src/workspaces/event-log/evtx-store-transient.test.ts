@@ -418,6 +418,52 @@ describe("a scope's counts are of references", () => {
     expect(held()?.counts).toEqual({ notLoaded: 1, noUsableIdentity: 2, ambiguous: 0, bounded: true });
   });
 
+  it("keeps withheld citations separate when a loaded record leaves the scope", async () => {
+    useEvtxStore.getState().setRecordScope(
+      refScope([[loaded[3]], [loaded[0]]], { unattributed: 1 }),
+    );
+    await clearApplication();
+    expect(held()?.counts).toMatchObject({ notLoaded: 1, unattributed: 1, ambiguous: 0 });
+  });
+
+  it("keeps the unresolved count through a prune, as its own class and not as not loaded", async () => {
+    useEvtxStore.getState().setRecordScope(
+      refScope([[loaded[3]], [loaded[0]]], { unresolved: 4 }),
+    );
+    expect(held()?.counts.unresolved).toBe(4);
+    await useEvtxStore.getState().clearChannel("Application", true);
+    expect(held()?.counts).toEqual({
+      notLoaded: 1,
+      noUsableIdentity: 0,
+      ambiguous: 0,
+      bounded: false,
+      unresolved: 4,
+    });
+  });
+
+  it("keeps the unresolved count for a scope with no references too", async () => {
+    useEvtxStore
+      .getState()
+      .setRecordScope(scopeOf([loaded[0], loaded[3]], { counts: { ...NO_COUNTS, unresolved: 2 } }));
+    await useEvtxStore.getState().clearChannel("Application", true);
+    expect(held()?.counts).toMatchObject({ notLoaded: 1, unresolved: 2 });
+  });
+
+  it("keeps a chain origin ambiguous at its original index when pruning leaves one candidate", async () => {
+    useEvtxStore.getState().setRecordScope({
+      ...refScope([[loaded[0]], [loaded[1], loaded[3]]], { ambiguous: 1, unresolved: 4 }),
+      kind: "chain",
+      title: "Chain",
+      conflictingOrigins: new Set([1]),
+    });
+
+    await clearApplication();
+
+    expect(held()?.references).toEqual([[], [loaded[3]]]);
+    expect(held()?.conflictingOrigins).toEqual(new Set([1]));
+    expect(held()?.counts).toEqual({ ...NO_COUNTS, notLoaded: 1, ambiguous: 1, unresolved: 4 });
+  });
+
   it("falls back to one reference per record for a scope that has none", async () => {
     useEvtxStore.getState().setRecordScope(scopeOf([loaded[0], loaded[1], loaded[3]]));
     await clearApplication();

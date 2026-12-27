@@ -42,7 +42,10 @@ import {
   EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
   createEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
+  queryEventLogAnalysisTimelineOrigins,
   queryEventLogAnalysisTimelineWindow,
+  InvalidCommandResponseError,
+  queryEventLogAnalysisGapSources,
   queryEventLogAnalysisEdges,
   finalizeEventLogExportSession,
 } from "./commands";
@@ -1678,6 +1681,8 @@ describe("event-log manifest commands", () => {
     ["absent", {}],
     ["null", { eventRecordIdText: null }],
     ["string", { eventRecordIdText: "42" }],
+    ["independent file header", { eventRecordIdText: "42", fileHeaderRecordIdText: "18446744073709551615" }],
+    ["missing XML ID", { eventRecordId: 0, fileHeaderRecordIdText: "7" }],
   ] as const)(
     "accepts %s eventRecordIdText values",
     async (_label, identity) => {
@@ -1695,6 +1700,56 @@ describe("event-log manifest commands", () => {
       ).resolves.toEqual(result);
     },
   );
+
+  it.each([
+    ["unsafe row ID", { id: Number.MAX_SAFE_INTEGER + 1 }],
+    ["event ID above u32", { eventId: 0x1_0000_0000 }],
+    ["unsafe record ID without exact text", { eventRecordId: Number.MAX_SAFE_INTEGER + 1 }],
+    ["noncanonical record ID text", { eventRecordIdText: "0042" }],
+    ["mismatched record ID text", { eventRecordIdText: "43" }],
+    ["header substituted for missing XML ID", { fileHeaderRecordIdText: "42" }],
+    ["numeric file header", { eventRecordIdText: "42", fileHeaderRecordIdText: 7 }],
+    ["noncanonical file header", { eventRecordIdText: "42", fileHeaderRecordIdText: "007" }],
+    ["file header above u64", { eventRecordIdText: "42", fileHeaderRecordIdText: "18446744073709551616" }],
+    ["record ID above u64", {
+      eventRecordId: Number("18446744073709551616"),
+      eventRecordIdText: "18446744073709551616",
+    }],
+  ] as const)("rejects invalid parse event identity (%s)", async (_label, identity) => {
+    invokeMock.mockResolvedValueOnce({
+      records: [{ ...validEventRecord, ...identity }],
+      channels: [{ name: "Application", eventCount: 1, sourceType: "live" }],
+      totalRecords: 1,
+      parseErrors: 0,
+      errorMessages: [],
+    });
+
+    await expect(parseEventLogManifest({ entries: [], coverage: [] })).rejects.toThrow(
+      "Command 'evtx_parse_manifest' returned an invalid response.",
+    );
+  });
+
+  it("preserves distinct exact u64 parse event identities with the same numeric projection", async () => {
+    const records = ["18446744073709551614", "18446744073709551615"].map(
+      (eventRecordIdText, index) => ({
+        ...validEventRecord,
+        id: index + 1,
+        eventRecordId: Number(eventRecordIdText),
+        eventRecordIdText,
+      }),
+    );
+    expect(new Set(records.map(({ eventRecordId }) => eventRecordId)).size).toBe(1);
+    const result = {
+      records,
+      channels: [{ name: "Application", eventCount: 2, sourceType: "live" }],
+      totalRecords: 2,
+      parseErrors: 0,
+      errorMessages: [],
+    };
+    invokeMock.mockResolvedValueOnce(result);
+
+    await expect(parseEventLogManifest({ entries: [], coverage: [] })).resolves.toEqual(result);
+  });
 
   it.each([[42], [true], [[]], [{ value: "42" }]])(
     "rejects malformed eventRecordIdText type %s",
@@ -2289,6 +2344,38 @@ describe("event-log analysis diagnosis IPC boundary", () => {
       });
     },
   );
+  it.each([null, 0, 101, 0xffff_ffff])("accepts a native diagnosis position of %s", async (inputRecordIndex) => {
+    const value = { source: "Application.evtx", provider: "Provider", eventId: 75, recordId: 42, inputRecordIndex };
+    const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+    vi.mocked(invoke).mockResolvedValueOnce(summary);
+    await expect(diagnoseEventLogAnalysisSession("analysis-session")).resolves.toBe(summary);
+  });
+
+  it.each([undefined, -1, 0.5, "0", 0x1_0000_0000, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects missing or malformed native diagnosis position %s",
+    async (inputRecordIndex) => {
+      const value = {
+        source: "Application.evtx", provider: "Provider", eventId: 75, recordId: 42,
+        ...(inputRecordIndex === undefined ? {} : { inputRecordIndex }),
+      };
+      const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+      vi.mocked(invoke).mockResolvedValueOnce(summary);
+      await expect(diagnoseEventLogAnalysisSession("analysis-session")).rejects.toThrow(
+        "Command 'evtx_diagnose_analysis_session' returned an invalid response.",
+      );
+    },
+  );
+
+  it.each([
+    { recordId: 42, fallbackIdentity: "abcdef0123456789".repeat(4) },
+    { recordId: 0, fallbackIdentity: "[host:7294d77db181ded2]" + "abcdef0123456789".repeat(3) },
+  ])("retains display evidence when a fallback cannot support navigation %j", async (identity) => {
+    const value = { source: "Application.evtx", provider: "Provider", eventId: 75, inputRecordIndex: 0, ...identity };
+    const summary = withDiagnosisFindingChange(makeValidDiagnosisSummary(), { evidence: [{ kind: "event", value }] });
+    vi.mocked(invoke).mockResolvedValueOnce(summary);
+    await expect(diagnoseEventLogAnalysisSession("analysis-session")).resolves.toBe(summary);
+  });
+
   it("rejects unsafe numeric event identity that conflicts with recordIdText", async () => {
     const summary = makeValidDiagnosisSummary();
     summary.evidence = [
@@ -2299,6 +2386,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "0",
           fallbackIdentity: "fallback",
@@ -2324,6 +2412,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "42",
           fallbackIdentity: "fallback",
@@ -2350,6 +2439,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740992"),
           recordIdText: "9007199254740993",
           fallbackIdentity: null,
@@ -2373,6 +2463,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
           source: "Application.evtx",
           provider: "Provider",
           eventId: 75,
+          inputRecordIndex: 0,
           recordId: Number("9007199254740994"),
           recordIdText: "9007199254740993",
           fallbackIdentity: null,
@@ -2469,6 +2560,7 @@ describe("event-log analysis diagnosis IPC boundary", () => {
                 source: "Application.evtx",
                 provider: "Provider",
                 eventId: 75,
+                inputRecordIndex: 0,
               },
             },
           ],
@@ -2730,7 +2822,130 @@ describe("event-log analysis timeline IPC boundary", () => {
     unplacedPreview: [],
     edgesPreview: [],
     coverageGapsPreview: [],
+    coverageGapSources: null,
   };
+
+  const nearLimitSource = () => "é".repeat(256 * 1024 - 16);
+
+  async function firstPageSources(
+    totalCoverageGaps: number,
+    sources: { source: string }[],
+    totalSources: number,
+    coverageGapsPreview: { source: string; reason: string }[] = [],
+  ) {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page, offset: 0, nextOffset: 1, serializedBytes: 600_000,
+      totalCoverageGaps, coverageGapsPreview, coverageGapSources: { sources, totalSources },
+    });
+    const decoded = await queryEventLogAnalysisTimeline(page.sessionId, 0, 100);
+    expect(decoded.items).toEqual(page.items);
+    return decoded.coverageGapSources;
+  }
+
+  it("discards a distinct source total above the gap count", async () => {
+    expect(await firstPageSources(1, [{ source: "event-1" }], 2)).toBeNull();
+  });
+
+  it("discards a zero source total when gaps exist", async () => {
+    expect(await firstPageSources(1, [], 0)).toBeNull();
+  });
+
+  it("allows multiple gaps for one distinct source", async () => {
+    const sources = [{ source: "event-1" }];
+    const gaps = ["first", "second"].map(reason => ({ source: "event-1", reason }));
+    expect(await firstPageSources(2, sources, 1, gaps)).toEqual({ sources, totalSources: 1 });
+  });
+
+  it("bounds the first-page source array by serialized UTF-8 bytes", async () => {
+    const source = nearLimitSource();
+    const retained = await firstPageSources(1, [{ source }], 1);
+    expect(retained?.sources[0]?.source.length).toBe(source.length);
+    const oversized = await firstPageSources(1, [{ source: source + "é".repeat(16) }], 1);
+    expect(oversized === null).toBe(true);
+  });
+
+  describe("gap source continuation IPC", () => {
+    const request = { sessionId: page.sessionId, revision: page.revision, offset: 2 };
+    const reply = { ...request, totalSources: 4, sources: [{ source: "event-257" }] };
+    const query = () => queryEventLogAnalysisGapSources(page.sessionId, page.revision, 2);
+
+    it("includes the continuation envelope in the UTF-8 byte limit", async () => {
+      const sources = [{ source: nearLimitSource() }];
+      const oversized = { ...reply, sources };
+      const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+      expect(bytes(sources)).toBeLessThan(512 * 1024);
+      expect(bytes(oversized)).toBeGreaterThan(512 * 1024);
+      vi.mocked(invoke).mockResolvedValueOnce(oversized);
+      await expect(query().then(() => undefined)).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects a null continuation as an invalid command response", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(null);
+      await expect(query()).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("sends the session revision and source offset and decodes a short page", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(reply);
+      await expect(query()).resolves.toEqual(reply);
+      expect(invoke).toHaveBeenCalledWith("evtx_query_analysis_gap_sources", request);
+    });
+
+    it.each([
+      { sessionId: "" },
+      { revision: -1 },
+      { offset: 1.5 },
+      { sessionId: "another-session" },
+      { revision: request.revision + 1 },
+      { offset: request.offset - 1 },
+      { totalSources: Number.MAX_SAFE_INTEGER + 1 },
+      { totalSources: 2 },
+      { sources: [] },
+      { sources: [{ source: "" }] },
+      { sources: [{ source: "event-257" }, { source: "event-257" }] },
+    ])("rejects an invalid continuation (%j)", async (override) => {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, ...override });
+      const pending = query();
+      await expect(pending).rejects.toBeInstanceOf(InvalidCommandResponseError);
+      await expect(pending).rejects.toThrow("Invalid event-log analysis response: gapSourcePage");
+    });
+  });
+
+  it("decodes the first timeline page's structural gap sources", async () => {
+    const coverageGapSources = {
+      sources: [{ source: "correlation" }, { source: "event-257" }],
+      totalSources: 257,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page,
+      offset: 0,
+      nextOffset: 1,
+      totalCoverageGaps: 257,
+      coverageGapSources,
+    });
+
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 100)).resolves.toMatchObject({
+      coverageGapSources,
+    });
+  });
+
+  it.each([
+    undefined,
+    { sources: [{ source: "" }], totalSources: 1 },
+    { sources: [{ source: "event-257" }, { source: "event-257" }], totalSources: 2 },
+    { sources: [], totalSources: -1 },
+  ])("keeps the timeline usable when structural gap sources are missing or invalid (%j)", async (coverageGapSources) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page,
+      offset: 0,
+      nextOffset: 1,
+      coverageGapSources,
+    });
+
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 100)).resolves.toMatchObject({
+      items: page.items,
+      coverageGapSources: null,
+    });
+  });
 
   it("accepts a variable-size page with an exact next offset", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(page);
@@ -2781,6 +2996,187 @@ describe("event-log analysis window and edge IPC boundary", () => {
       recordId,
     },
   });
+  describe("origin replies for the submitted ID list", () => {
+    const item = eventItem(100, 11);
+    const id = item.origin.stableId;
+    const other = eventItem(200, 12);
+    const otherId = other.origin.stableId;
+    const reply = {
+      sessionId: "analysis-session", revision: 4, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+      items: [item], notFoundIds: [], serializedBytes: 2_048,
+    };
+
+    it("rejects a one-hit continuation beyond the native u32 occurrence range", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce({
+        ...reply, occurrenceOffset: 0xffff_ffff, nextOffset: 0,
+        nextOccurrenceOffset: 0x1_0000_0000, omittedBy: "bytes",
+      });
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [id], 0, 0xffff_ffff,
+      )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects a hit matching only a later mutation of the caller's ID list", async () => {
+      const ids = [id];
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, items: [other] });
+      const pending = queryEventLogAnalysisTimelineOrigins(reply.sessionId, reply.revision, ids, 0, 0);
+      ids[0] = otherId;
+      await expect(pending).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects an empty terminal reply while one distinct ID remains", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, offset: 1, items: [] });
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [otherId, id, otherId, id], 1, 0,
+      )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("keeps both hits for the remaining ID and skips repetitions of the processed prefix", async () => {
+      const matches = { ...reply, offset: 1, items: [item, eventItem(101, 11)] };
+      vi.mocked(invoke).mockResolvedValueOnce(matches);
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [otherId, id, otherId, id], 1, 0,
+      )).resolves.toMatchObject(matches);
+    });
+  });
+
+  it("sends the revision and cursor and keeps explicit missing origin IDs", async () => {
+    const item = eventItem(100, 11);
+    const reply = {
+      sessionId: "analysis-session",
+      revision: 4,
+      offset: 0,
+      occurrenceOffset: 0,
+      nextOffset: null,
+      nextOccurrenceOffset: 0,
+      omittedBy: null,
+      items: [item],
+      notFoundIds: ["absent"],
+      serializedBytes: 2_048,
+    };
+    const originIds = [item.origin.stableId, "absent"];
+    vi.mocked(invoke).mockResolvedValueOnce(reply);
+    await expect(
+      queryEventLogAnalysisTimelineOrigins("analysis-session", 4, originIds, 0, 0),
+    ).resolves.toMatchObject(reply);
+    expect(invoke).toHaveBeenCalledWith("evtx_query_analysis_timeline_origins", {
+      sessionId: "analysis-session",
+      revision: 4,
+      originIds,
+      offset: 0,
+      occurrenceOffset: 0,
+    });
+  });
+
+  it.each([
+    ["results", { notFoundIds: [""] }],
+    ["continuation", { nextOccurrenceOffset: 1 }],
+  ] as const)("classifies invalid origin %s as a malformed reply", async (part, override) => {
+    const item = eventItem(100, 11);
+    vi.mocked(invoke).mockResolvedValueOnce({
+      sessionId: "analysis-session", revision: 4, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+      items: [item], notFoundIds: [], serializedBytes: 2_048, ...override,
+    });
+    const pending = queryEventLogAnalysisTimelineOrigins("analysis-session", 4, [item.origin.stableId], 0, 0);
+    await expect(pending).rejects.toThrow(`Invalid event-log analysis response: originPage ${part}`);
+    await expect(pending).rejects.toBeInstanceOf(InvalidCommandResponseError);
+  });
+
+  it.each(["item", "byte count"])("does not treat a malformed origin %s as a transport error", async (part) => {
+    const item = eventItem(100, 11);
+    vi.mocked(invoke).mockResolvedValueOnce({
+      sessionId: "analysis-session", revision: 4, offset: 0, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null, notFoundIds: [],
+      items: part === "item" ? [{ ...item, severity: "invalid" }] : [item],
+      serializedBytes: part === "byte count" ? 0 : 2_048,
+    });
+    await expect(queryEventLogAnalysisTimelineOrigins("analysis-session", 4, [item.origin.stableId], 0, 0))
+      .rejects.toBeInstanceOf(InvalidCommandResponseError);
+  });
+
+  it.each([
+    { sessionId: "another-session" },
+    { revision: 5 },
+    { offset: 0, notFoundIds: ["absent"] },
+    { occurrenceOffset: 1 },
+  ])("rejects an origin reply for a different request (%j)", async (override) => {
+    const item = eventItem(100, 11);
+    vi.mocked(invoke).mockResolvedValueOnce({
+      sessionId: "analysis-session", revision: 4, offset: 1, occurrenceOffset: 0,
+      nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+      items: [item], notFoundIds: [], serializedBytes: 2_048, ...override,
+    });
+    await expect(queryEventLogAnalysisTimelineOrigins(
+      "analysis-session", 4, ["absent", item.origin.stableId], 1, 0,
+    )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+  });
+
+  describe("origin lookup request coverage", () => {
+    const first = eventItem(100, 11);
+    const repeat = eventItem(101, 11);
+    const last = eventItem(200, 12);
+    const id = first.origin.stableId;
+    const ids = ["prior", id, id, "absent", "prior", last.origin.stableId, id];
+    const complete = { items: [first, last], notFoundIds: ["absent"] };
+    const capped = { nextOffset: 5, omittedBy: "bytes" };
+
+    function query(reply: object, offset = 1, occurrenceOffset = 0) {
+      vi.mocked(invoke).mockResolvedValueOnce({
+        sessionId: "analysis-session", revision: 4, offset, occurrenceOffset,
+        nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
+        items: [], notFoundIds: [], serializedBytes: 2_048, ...reply,
+      });
+      return queryEventLogAnalysisTimelineOrigins("analysis-session", 4, ids, offset, occurrenceOffset);
+    }
+
+    it.each([
+      ["stalled cursor", { ...capped, nextOffset: 1 }],
+      ["backwards cursor", { ...capped, nextOffset: 0 }],
+      ["cursor past the final ID", { ...complete, ...capped, nextOffset: ids.length }],
+      ["cursor on a repeated ID", { ...capped, items: [first], nextOffset: 2 }],
+      ["wrong partial occurrence count", { ...complete, ...capped, nextOccurrenceOffset: 2 }],
+      ["row beyond the cursor", { ...complete, ...capped }],
+      ["skipped ID before the cursor", { ...capped, items: [first] }],
+      ["unaccounted terminal ID", { ...complete, items: [first] }],
+      ["unrelated row", { ...complete, items: [first, last, eventItem(300, 13)] }],
+      ["unrelated miss", { ...complete, notFoundIds: ["absent", "other"] }],
+      ["already consumed miss", { ...complete, notFoundIds: ["absent", "prior"] }],
+      ["found and missing ID", { ...complete, notFoundIds: ["absent", id] }],
+      ["duplicate miss", { ...complete, notFoundIds: ["absent", "absent"] }],
+    ] as const)("rejects a reply with a %s", async (_name, reply) => {
+      await expect(query(reply)).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects a miss or a nonadvancing occurrence for a resumed ID", async () => {
+      await expect(query({ items: [last], notFoundIds: [id, "absent"] }, 1, 2))
+        .rejects.toBeInstanceOf(InvalidCommandResponseError);
+      await expect(query({ ...capped, nextOffset: 1, nextOccurrenceOffset: 2 }, 1, 2))
+        .rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("skips duplicate IDs from this page and the consumed prefix", async () => {
+      const reply = { ...capped, items: [first], notFoundIds: ["absent"] };
+      await expect(query(reply)).resolves.toMatchObject(reply);
+      await expect(query({ items: [last] }, 5)).resolves.toMatchObject({ items: [last] });
+    });
+
+    it("counts occurrences only for the ID being continued", async () => {
+      const resumed = { ...capped, items: [first, repeat], nextOffset: 1, nextOccurrenceOffset: 4 };
+      await expect(query(resumed, 1, 2)).resolves.toMatchObject(resumed);
+      const later = { ...complete, ...capped, nextOccurrenceOffset: 1 };
+      await expect(query(later, 1, 2)).resolves.toMatchObject(later);
+    });
+
+    it("counts a miss as progress and accepts an exhausted suffix", async () => {
+      const misses = { ...capped, notFoundIds: ["absent"] };
+      await expect(query(misses, 3)).resolves.toMatchObject(misses);
+      await expect(query({}, 6)).resolves.toMatchObject({ items: [], notFoundIds: [], nextOffset: null });
+      await expect(query({}, ids.length)).resolves.toMatchObject({ nextOffset: null });
+    });
+  });
+
   const windowReply = {
     sessionId: "analysis-session",
     revision: 4,
@@ -2790,6 +3186,7 @@ describe("event-log analysis window and edge IPC boundary", () => {
     nextOffset: 12,
     totalItems: 50,
     windowItems: 5,
+    windowItemsBeforeCenter: 1,
     omittedItems: 3,
     items: [eventItem(100, 11), eventItem(300, 12)],
     serializedBytes: 2_048,
@@ -2839,6 +3236,7 @@ describe("event-log analysis window and edge IPC boundary", () => {
       ...windowReply,
       items: [],
       windowItems: 0,
+      windowItemsBeforeCenter: 0,
       omittedItems: 0,
       nextOffset: null,
     });
@@ -2858,6 +3256,42 @@ describe("event-log analysis window and edge IPC boundary", () => {
   });
 
   it.each([
+    ["includes omitted rows before the midpoint", 100, 150, 4],
+    ["excludes rows tied at the midpoint", 200, 200, 0],
+  ] as const)("preserves the window count that %s", async (_label, first, second, windowItemsBeforeCenter) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...windowReply,
+      items: [eventItem(first, 11), eventItem(second, 12)],
+      windowItemsBeforeCenter,
+    });
+
+    await expect(
+      queryEventLogAnalysisTimelineWindow("analysis-session", 100, 300, 2),
+    ).resolves.toMatchObject({ windowItemsBeforeCenter });
+  });
+
+  it.each([
+    ["midpoint count", { windowItemsBeforeCenter: 0 }],
+    ["items array", { items: null }],
+    ["item", { items: [{ ...eventItem(100, 11), severity: "invalid" }, eventItem(300, 12)] }],
+  ] as const)("does not treat a malformed window %s as a transport error", async (_part, patch) => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...windowReply, ...patch });
+
+    await expect(
+      queryEventLogAnalysisTimelineWindow("analysis-session", 100, 300, 500),
+    ).rejects.toBeInstanceOf(InvalidCommandResponseError);
+  });
+
+  it.each([
+    ["a missing midpoint count", { windowItemsBeforeCenter: undefined }],
+    ["a fractional midpoint count", { windowItemsBeforeCenter: 1.5 }],
+    ["a midpoint count larger than the window", { windowItemsBeforeCenter: 6 }],
+    ["a midpoint count below the returned prefix count", { windowItemsBeforeCenter: 0 }],
+    ["more pre-center rows than the prefix and omitted rows allow", { windowItemsBeforeCenter: 5 }],
+    ["an omitted pre-center row after a midpoint tie", {
+      items: [eventItem(100, 11), eventItem(200, 12)],
+      windowItemsBeforeCenter: 2,
+    }],
     ["an item outside the closed window", { items: [eventItem(301, 12)] }],
     ["a left-out count that does not add up", { omittedItems: 2 }],
     ["a continuation that skips rows", { nextOffset: 13 }],
@@ -2913,6 +3347,40 @@ describe("event-log analysis window and edge IPC boundary", () => {
     await expect(
       queryEventLogAnalysisTimelineWindow("analysis-session", 100, 300, 500),
     ).rejects.toThrow("serializedBytes");
+  });
+
+  it("accepts an empty edge page clamped to the end", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...edgeReply,
+      offset: 6,
+      nextOffset: null,
+      edges: [],
+    });
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 9, 2),
+    ).resolves.toMatchObject({ offset: 6, totalEdges: 6, nextOffset: null, edges: [] });
+  });
+
+  it("rejects an edge page that starts before the requested offset", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(edgeReply);
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 4, 2),
+    ).rejects.toThrow("Invalid event-log analysis response: edgePage.offset");
+  });
+
+  it("rejects a terminal edge page that skips the requested offset", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...edgeReply,
+      offset: 4,
+      nextOffset: null,
+      edges: [edge("edge-4"), edge("edge-5")],
+    });
+
+    await expect(
+      queryEventLogAnalysisEdges("analysis-session", 2, 2),
+    ).rejects.toThrow("Invalid event-log analysis response: edgePage.offset");
   });
 
   it("invokes the edge command and accepts an exact next offset", async () => {
@@ -2996,6 +3464,7 @@ describe("event-log session id rules shared with the backend", () => {
       nextOffset: null,
       totalItems: 0,
       windowItems: 0,
+      windowItemsBeforeCenter: 0,
       omittedItems: 0,
       items: [],
       serializedBytes: 100,

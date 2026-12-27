@@ -12,8 +12,8 @@ import {
   type DisplayPhaseAssessment,
   type FactGroup,
   type FactRow,
+  type RawFactRow,
   enrollmentGuidKey,
-  formatBool,
   formatCertificateValidityRange,
   formatConfidenceLabel,
   formatDateTimeValue,
@@ -31,6 +31,7 @@ import {
   toneForDomainJoined,
   toneForEnterpriseJoined,
   toneForEnterprisePrt,
+  toneForJoinType,
   toneForMdmVisibility,
   toneForNgcReadiness,
   toneForWorkplaceJoined,
@@ -54,20 +55,21 @@ export function buildNgcRows(
     result.policyEvidence.postLogonEnabled,
   );
 
-  const ngcRows = withNotReportedMetadata([
+  const ngcRows: RawFactRow[] = [
     {
       label: "NGC Set",
-      value: formatBool(facts.userState.ngcSet),
+      evidenceKey: "NgcSet",
+      value: facts.userState.ngcSet,
       tone: facts.userState.ngcSet ? "good" : "neutral",
     },
     {
       label: "Device Joined for NGC",
-      value: formatBool(facts.userState.isDeviceJoined),
+      value: facts.userState.isDeviceJoined,
       tone: facts.userState.isDeviceJoined ? "good" : "neutral",
     },
     {
       label: "User Azure AD",
-      value: formatBool(facts.userState.isUserAzureAd),
+      value: facts.userState.isUserAzureAd,
       tone: facts.userState.isUserAzureAd ? "good" : "neutral",
     },
     {
@@ -88,20 +90,22 @@ export function buildNgcRows(
     },
     {
       label: "Device Eligible",
-      value: formatBool(facts.userState.deviceEligible),
+      value: facts.userState.deviceEligible,
       tone: facts.userState.deviceEligible ? "good" : "neutral",
     },
     {
       label: "Session Is Not Remote",
-      value: formatBool(facts.userState.sessionIsNotRemote),
+      evidenceKey: "SessionIsNotRemote",
+      value: facts.userState.sessionIsNotRemote,
       tone: facts.userState.sessionIsNotRemote ? "good" : "neutral",
     },
     {
       label: "PreReq Result",
-      value: formatValue(facts.registration.preReqResult),
+      evidenceKey: "PreReqResult",
+      value: facts.registration.preReqResult,
       tone: toneForNgcReadiness(result),
     },
-  ]);
+  ];
 
   if (
     facts.registration.certEnrollment &&
@@ -109,7 +113,7 @@ export function buildNgcRows(
   ) {
     ngcRows.push({
       label: "Cert Enrollment",
-      value: formatValue(facts.registration.certEnrollment),
+      value: facts.registration.certEnrollment,
       tone: "neutral",
     });
   }
@@ -117,7 +121,7 @@ export function buildNgcRows(
   if (facts.ssoState.adfsRefreshToken != null) {
     ngcRows.push({
       label: "ADFS Refresh Token",
-      value: formatBool(facts.ssoState.adfsRefreshToken),
+      value: facts.ssoState.adfsRefreshToken,
       tone: facts.ssoState.adfsRefreshToken ? "good" : "neutral",
     });
   }
@@ -125,7 +129,7 @@ export function buildNgcRows(
   if (facts.ssoState.adfsRaIsReady != null) {
     ngcRows.push({
       label: "ADFS RA Ready",
-      value: formatBool(facts.ssoState.adfsRaIsReady),
+      value: facts.ssoState.adfsRaIsReady,
       tone: facts.ssoState.adfsRaIsReady ? "good" : "neutral",
     });
   }
@@ -133,7 +137,8 @@ export function buildNgcRows(
   if (facts.registration.logonCertTemplateReady) {
     ngcRows.push({
       label: "Logon Cert Template",
-      value: formatValue(facts.registration.logonCertTemplateReady),
+      evidenceKey: "LogonCertTemplateReady",
+      value: facts.registration.logonCertTemplateReady,
       tone: facts.registration.logonCertTemplateReady.includes("StateReady")
         ? "good"
         : "neutral",
@@ -143,22 +148,26 @@ export function buildNgcRows(
   if (facts.postJoinDiagnostics.keySignTest != null) {
     ngcRows.push({
       label: "Key Sign Test",
-      value: formatValue(facts.postJoinDiagnostics.keySignTest),
-      tone: facts.postJoinDiagnostics.keySignTest.toLowerCase().includes("pass")
-        ? "good"
-        : "warn",
+      evidenceKey: "KeySignTest",
+      value: facts.postJoinDiagnostics.keySignTest,
+      tone: facts.postJoinDiagnostics.keySignTest === ""
+        ? "neutral"
+        : facts.postJoinDiagnostics.keySignTest.toLowerCase().includes("pass")
+          ? "good"
+          : "warn",
     });
   }
 
   if (facts.postJoinDiagnostics.aadRecoveryEnabled != null) {
     ngcRows.push({
       label: "AAD Recovery Enabled",
-      value: formatBool(facts.postJoinDiagnostics.aadRecoveryEnabled),
+      evidenceKey: "AadRecoveryEnabled",
+      value: facts.postJoinDiagnostics.aadRecoveryEnabled,
       tone: facts.postJoinDiagnostics.aadRecoveryEnabled ? "warn" : "good",
     });
   }
 
-  return ngcRows;
+  return withNotReportedMetadata(ngcRows);
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +182,7 @@ export function buildPhaseEvidenceGroup(
   const { facts } = result;
   return {
     id: "phase-evidence",
-    title: "Phase and Confidence",
+    title: "Capture",
     caption:
       "Derived stage and evidence used to explain where the current problem appears to sit.",
     rows: withNotReportedMetadata([
@@ -199,35 +208,42 @@ export function buildPhaseEvidenceGroup(
       },
       {
         label: "Error Phase",
-        value: formatValue(facts.registration.errorPhase),
+        value: facts.registration.errorPhase,
       },
       {
         label: "Client Error",
-        value: formatValue(facts.registration.clientErrorCode),
+        evidenceKey: "Client ErrorCode",
+        value: facts.registration.clientErrorCode,
       },
       {
         label: "DRS Discovery",
-        value: formatValue(facts.preJoinTests.drsDiscoveryTest),
+        evidenceKey: "DRS Discovery Test",
+        value: facts.preJoinTests.drsDiscoveryTest,
       },
       {
         label: "Token Acquisition",
-        value: formatValue(facts.preJoinTests.tokenAcquisitionTest),
+        evidenceKey: "Token Acquisition Test",
+        value: facts.preJoinTests.tokenAcquisitionTest,
       },
       {
         label: "Attempt Status",
-        value: formatValue(facts.diagnostics.attemptStatus),
+        evidenceKey: "Attempt Status",
+        value: facts.diagnostics.attemptStatus,
       },
       {
         label: "HTTP Status",
-        value: formatValue(facts.diagnostics.httpStatus),
+        evidenceKey: "HTTP Status",
+        value: facts.diagnostics.httpStatus,
       },
       {
         label: "Endpoint URI",
-        value: formatValue(facts.diagnostics.endpointUri),
+        evidenceKey: "Endpoint URI",
+        value: facts.diagnostics.endpointUri,
       },
       {
         label: "User Context",
-        value: formatValue(facts.diagnostics.userContext),
+        evidenceKey: "User Context",
+        value: facts.diagnostics.userContext,
       },
     ]),
   };
@@ -243,37 +259,42 @@ export function buildJoinStateGroup(
   const { facts, derived } = result;
   return {
     id: "join-state",
-    title: "Join State",
+    title: "Join posture",
     caption: "Identity, join posture, and major derived signals.",
     rows: withNotReportedMetadata([
       {
         label: "Join Type",
-        value: formatValue(derived.joinTypeLabel),
-        tone: "good",
+        evidenceKey: "JoinType",
+        value: derived.joinTypeLabel,
+        tone: toneForJoinType(derived.joinType),
       },
       {
         label: "Azure AD Joined",
-        value: formatBool(facts.joinState.azureAdJoined),
+        evidenceKey: "AzureAdJoined",
+        value: facts.joinState.azureAdJoined,
         tone: toneForBool(facts.joinState.azureAdJoined),
       },
       {
         label: "Domain Joined",
-        value: formatBool(facts.joinState.domainJoined),
+        evidenceKey: "DomainJoined",
+        value: facts.joinState.domainJoined,
         tone: toneForDomainJoined(facts.joinState.domainJoined),
       },
       {
         label: "Workplace Joined",
-        value: formatBool(facts.joinState.workplaceJoined),
+        evidenceKey: "WorkplaceJoined",
+        value: facts.joinState.workplaceJoined,
         tone: toneForWorkplaceJoined(facts.joinState.workplaceJoined),
       },
       {
         label: "Enterprise Joined",
-        value: formatBool(facts.joinState.enterpriseJoined),
+        value: facts.joinState.enterpriseJoined,
         tone: toneForEnterpriseJoined(facts.joinState.enterpriseJoined),
       },
       {
         label: "Device Auth Status",
-        value: formatValue(facts.deviceDetails.deviceAuthStatus),
+        evidenceKey: "DeviceAuthStatus",
+        value: facts.deviceDetails.deviceAuthStatus,
         tone:
           facts.deviceDetails.deviceAuthStatus?.toUpperCase() === "SUCCESS"
             ? "good"
@@ -295,36 +316,40 @@ export function buildTenantDeviceGroup(
   const { facts, derived } = result;
   return {
     id: "tenant-device",
-    title: "Tenant and Device",
+    title: "Device authentication",
     caption: "Core identifiers and certificate-related device details.",
     rows: withNotReportedMetadata([
       {
         label: "Tenant Id",
-        value: formatValue(facts.tenantDetails.tenantId),
+        evidenceKey: "TenantId",
+        value: facts.tenantDetails.tenantId,
       },
       {
         label: "Tenant Name",
-        value: formatValue(facts.tenantDetails.tenantName),
+        value: facts.tenantDetails.tenantName,
       },
       {
         label: "Domain Name",
-        value: formatValue(facts.tenantDetails.domainName),
+        value: facts.tenantDetails.domainName,
       },
       {
         label: "Device Id",
-        value: formatValue(facts.deviceDetails.deviceId),
+        evidenceKey: "DeviceId",
+        value: facts.deviceDetails.deviceId,
       },
       {
         label: "Thumbprint",
-        value: formatValue(facts.deviceDetails.thumbprint),
+        value: facts.deviceDetails.thumbprint,
       },
       {
         label: "TPM Protected",
-        value: formatBool(facts.deviceDetails.tpmProtected),
+        evidenceKey: "TpmProtected",
+        value: facts.deviceDetails.tpmProtected,
         tone: toneForBool(facts.deviceDetails.tpmProtected),
       },
       {
         label: "Certificate Validity",
+        evidenceKey: "DeviceCertificateValidity",
         value: formatCertificateValidityRange(
           facts.deviceDetails.deviceCertificateValidity,
           derived.certificateValidFrom,
@@ -346,7 +371,7 @@ export function buildManagementGroup(
   const { facts, derived } = result;
   return {
     id: "management",
-    title: "Management and MDM",
+    title: "Management",
     caption:
       "Management visibility and tenant-advertised endpoints. Missing values can be out of scope, unconfigured, or simply absent from this capture.",
     rows: withNotReportedMetadata([
@@ -357,25 +382,27 @@ export function buildManagementGroup(
       },
       {
         label: "MDM URL",
-        value: formatValue(facts.managementDetails.mdmUrl),
+        evidenceKey: "MdmUrl",
+        value: facts.managementDetails.mdmUrl,
         tone: derived.missingMdm ? "neutral" : "neutral",
       },
       {
         label: "Compliance URL",
-        value: formatValue(facts.managementDetails.mdmComplianceUrl),
+        evidenceKey: "MdmComplianceUrl",
+        value: facts.managementDetails.mdmComplianceUrl,
         tone: derived.missingComplianceUrl ? "neutral" : "neutral",
       },
       {
         label: "Settings URL",
-        value: formatValue(facts.managementDetails.settingsUrl),
+        value: facts.managementDetails.settingsUrl,
       },
       {
         label: "DM Service URL",
-        value: formatValue(facts.managementDetails.deviceManagementSrvUrl),
+        value: facts.managementDetails.deviceManagementSrvUrl,
       },
       {
         label: "DM Service ID",
-        value: formatValue(facts.managementDetails.deviceManagementSrvId),
+        value: facts.managementDetails.deviceManagementSrvId,
       },
     ]),
   };
@@ -385,44 +412,45 @@ export function buildManagementGroup(
 // SSO and PRT
 // ---------------------------------------------------------------------------
 
-export function buildSsoGroup(
-  result: DsregcmdAnalysisResult,
-  displayedPrtAgeHours: number | null,
-): FactGroup {
+export function buildSsoGroup(result: DsregcmdAnalysisResult): FactGroup {
   const { facts, derived } = result;
   return {
     id: "sso-prt",
-    title: "SSO and PRT",
+    title: "PRT & session",
     caption: "Token presence, freshness, and user session indicators.",
     rows: withNotReportedMetadata([
       {
         label: "Azure AD PRT",
-        value: formatBool(facts.ssoState.azureAdPrt),
+        evidenceKey: "AzureAdPrt",
+        value: facts.ssoState.azureAdPrt,
         tone: toneForBool(facts.ssoState.azureAdPrt),
       },
       {
         label: "PRT Update Time",
+        evidenceKey: "AzureAdPrtUpdateTime",
         value: formatDateTimeValue(facts.ssoState.azureAdPrtUpdateTime),
         tone: derived.stalePrt ? "warn" : "neutral",
       },
       {
         label: "PRT Age Hours",
-        value: formatHourDuration(displayedPrtAgeHours),
+        value: formatHourDuration(derived.prtAgeHours),
         tone: derived.stalePrt ? "warn" : "neutral",
       },
       {
         label: "Enterprise PRT",
-        value: formatBool(facts.ssoState.enterprisePrt),
+        value: facts.ssoState.enterprisePrt,
         tone: toneForEnterprisePrt(facts.ssoState.enterprisePrt),
       },
       {
         label: "WAM Default Set",
-        value: formatBool(facts.userState.wamDefaultSet),
+        evidenceKey: "WamDefaultSet",
+        value: facts.userState.wamDefaultSet,
         tone: toneForBool(facts.userState.wamDefaultSet),
       },
       {
         label: "User Context",
-        value: formatValue(facts.diagnostics.userContext),
+        evidenceKey: "User Context",
+        value: facts.diagnostics.userContext,
         tone: derived.remoteSessionSystem ? "warn" : "neutral",
       },
     ]),
@@ -444,39 +472,46 @@ export function buildDiagnosticsGroup(
     rows: withNotReportedMetadata([
       {
         label: "Attempt Status",
-        value: formatValue(facts.diagnostics.attemptStatus),
+        evidenceKey: "Attempt Status",
+        value: facts.diagnostics.attemptStatus,
       },
       {
         label: "HTTP Error",
-        value: formatValue(facts.diagnostics.httpError),
+        evidenceKey: "HTTP Error",
+        value: facts.diagnostics.httpError,
       },
       {
         label: "HTTP Status",
-        value: formatValue(facts.diagnostics.httpStatus),
+        evidenceKey: "HTTP Status",
+        value: facts.diagnostics.httpStatus,
       },
       {
         label: "Endpoint URI",
-        value: formatValue(facts.diagnostics.endpointUri),
+        evidenceKey: "Endpoint URI",
+        value: facts.diagnostics.endpointUri,
       },
       {
         label: "Correlation ID",
-        value: formatValue(facts.diagnostics.correlationId),
+        value: facts.diagnostics.correlationId,
       },
       {
         label: "Request ID",
-        value: formatValue(facts.diagnostics.requestId),
+        value: facts.diagnostics.requestId,
       },
       {
         label: "Client Error",
-        value: formatValue(facts.registration.clientErrorCode),
+        evidenceKey: "Client ErrorCode",
+        value: facts.registration.clientErrorCode,
       },
       {
         label: "Server Error",
-        value: formatValue(facts.registration.serverErrorCode),
+        evidenceKey: "Server ErrorCode",
+        value: facts.registration.serverErrorCode,
       },
       {
         label: "Server Message",
-        value: formatValue(facts.registration.serverMessage),
+        evidenceKey: "Server Message",
+        value: facts.registration.serverMessage,
       },
     ]),
   };
@@ -497,35 +532,42 @@ export function buildPreJoinGroup(
     rows: withNotReportedMetadata([
       {
         label: "AD Connectivity",
-        value: formatValue(facts.preJoinTests.adConnectivityTest),
+        evidenceKey: "AD Connectivity Test",
+        value: facts.preJoinTests.adConnectivityTest,
       },
       {
         label: "AD Configuration",
-        value: formatValue(facts.preJoinTests.adConfigurationTest),
+        evidenceKey: "AD Configuration Test",
+        value: facts.preJoinTests.adConfigurationTest,
       },
       {
         label: "DRS Discovery",
-        value: formatValue(facts.preJoinTests.drsDiscoveryTest),
+        evidenceKey: "DRS Discovery Test",
+        value: facts.preJoinTests.drsDiscoveryTest,
       },
       {
         label: "DRS Connectivity",
-        value: formatValue(facts.preJoinTests.drsConnectivityTest),
+        evidenceKey: "DRS Connectivity Test",
+        value: facts.preJoinTests.drsConnectivityTest,
       },
       {
         label: "Token Acquisition",
-        value: formatValue(facts.preJoinTests.tokenAcquisitionTest),
+        evidenceKey: "Token Acquisition Test",
+        value: facts.preJoinTests.tokenAcquisitionTest,
       },
       {
         label: "Fallback to Sync-Join",
-        value: formatValue(facts.preJoinTests.fallbackToSyncJoin),
+        evidenceKey: "Fallback to Sync-Join",
+        value: facts.preJoinTests.fallbackToSyncJoin,
       },
       {
         label: "Error Phase",
-        value: formatValue(facts.registration.errorPhase),
+        value: facts.registration.errorPhase,
       },
       {
         label: "Logon Cert Template",
-        value: formatValue(facts.registration.logonCertTemplateReady),
+        evidenceKey: "LogonCertTemplateReady",
+        value: facts.registration.logonCertTemplateReady,
       },
     ]),
   };
@@ -540,7 +582,7 @@ export function buildPolicyEvidenceGroup(
 ): FactGroup {
   return {
     id: "policy-evidence",
-    title: "Policy Evidence",
+    title: "NGC / WHfB",
     caption:
       "Registry-backed WHfB policy state used only when dsregcmd leaves policy fields unreported.",
     rows: withNotReportedMetadata([
@@ -587,6 +629,7 @@ export function buildPolicyEvidenceGroup(
       },
       {
         label: "Use Cloud Trust",
+        evidenceKey: "UseCloudTrustForOnPremAuth",
         value: formatPolicyEvidenceValue(
           result.policyEvidence.useCloudTrustForOnPremAuth,
         ),
@@ -621,27 +664,27 @@ export function buildServiceEndpointsGroup(
     rows: withNotReportedMetadata([
       {
         label: "Join Server URL",
-        value: formatValue(facts.serviceEndpoints.joinSrvUrl),
+        value: facts.serviceEndpoints.joinSrvUrl,
       },
       {
         label: "Join Server ID",
-        value: formatValue(facts.serviceEndpoints.joinSrvId),
+        value: facts.serviceEndpoints.joinSrvId,
       },
       {
         label: "Key Server URL",
-        value: formatValue(facts.serviceEndpoints.keySrvUrl),
+        value: facts.serviceEndpoints.keySrvUrl,
       },
       {
         label: "Auth Code URL",
-        value: formatValue(facts.serviceEndpoints.authCodeUrl),
+        value: facts.serviceEndpoints.authCodeUrl,
       },
       {
         label: "Access Token URL",
-        value: formatValue(facts.serviceEndpoints.accessTokenUrl),
+        value: facts.serviceEndpoints.accessTokenUrl,
       },
       {
         label: "WebAuthn Service URL",
-        value: formatValue(facts.serviceEndpoints.webAuthnSrvUrl),
+        value: facts.serviceEndpoints.webAuthnSrvUrl,
       },
     ]),
   };
@@ -665,26 +708,24 @@ export function buildOsVersionGroup(
       rows: withNotReportedMetadata([
         {
           label: "Product Name",
-          value: formatValue(result.osVersion.productName),
+          value: result.osVersion.productName,
         },
         {
           label: "Display Version",
-          value: formatValue(result.osVersion.displayVersion),
+          value: result.osVersion.displayVersion,
         },
         {
           label: "Current Build",
-          value: formatValue(result.osVersion.currentBuild),
+          evidenceKey: "CurrentBuild",
+          value: result.osVersion.currentBuild,
         },
         {
           label: "UBR",
-          value:
-            result.osVersion.ubr != null
-              ? String(result.osVersion.ubr)
-              : "Not reported",
+          value: result.osVersion.ubr,
         },
         {
           label: "Edition",
-          value: formatValue(result.osVersion.editionId),
+          value: result.osVersion.editionId,
         },
       ]),
     },
@@ -709,22 +750,25 @@ export function buildProxyConfigGroup(
       rows: withNotReportedMetadata([
         {
           label: "Proxy Enabled",
-          value: formatBool(result.proxyEvidence.proxyEnabled ?? null),
+          evidenceKey: "ProxyEnabled",
+          value: result.proxyEvidence.proxyEnabled,
           tone: result.proxyEvidence.proxyEnabled === true
             ? ("warn" as const)
             : ("neutral" as const),
         },
         {
           label: "Proxy Server",
-          value: formatValue(result.proxyEvidence.proxyServer),
+          evidenceKey: "ProxyServer",
+          value: result.proxyEvidence.proxyServer,
         },
         {
           label: "Proxy Override",
-          value: formatValue(result.proxyEvidence.proxyOverride),
+          value: result.proxyEvidence.proxyOverride,
         },
         {
           label: "Auto Config URL",
-          value: formatValue(result.proxyEvidence.autoConfigUrl),
+          evidenceKey: "AutoConfigURL",
+          value: result.proxyEvidence.autoConfigUrl,
         },
         {
           label: "WPAD Detected",
@@ -766,7 +810,7 @@ export function buildEnrollmentStatusGroup(
         },
         {
           label: "Confirmed enrollments in this capture",
-          value: formatValue(confirmedCount),
+          value: confirmedCount,
           tone: (confirmedCount ?? 0) > 1 ? ("warn" as const) : ("neutral" as const),
         },
         ...(() => {
@@ -848,7 +892,7 @@ export function buildEnterpriseMgmtTasksGroup(
           return {
             label: guid,
             value: matchingEnrollment
-              ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${matchingEnrollment.enrollmentState}`
+              ? `Registry match — ${matchingEnrollment.upn ?? "(no UPN)"} — state=${formatValue(matchingEnrollment.enrollmentState)}`
               : unmatchedValue,
             tone: "neutral" as const,
           };
@@ -919,7 +963,11 @@ export function buildScpConfigGroup(
   if (!result.activeEvidence?.scpQuery) {
     return [];
   }
-  const { facts } = result;
+  const { scpFound, error } = result.activeEvidence.scpQuery;
+  const domainJoined = result.facts.joinState.domainJoined === true;
+  // The parser diagnoses a keywordless SCP even when the query includes an error.
+  const hasResult = scpFound || error == null ||
+    (domainJoined && result.diagnostics.some((item) => item.id === "scp-not-found"));
   return [
     {
       id: "scp-config",
@@ -928,24 +976,20 @@ export function buildScpConfigGroup(
       rows: withNotReportedMetadata([
         {
           label: "SCP Found",
-          value: result.activeEvidence.scpQuery.scpFound ? "Yes" : "No",
-          tone: result.activeEvidence.scpQuery.scpFound
-            ? ("good" as const)
-            : facts.joinState.domainJoined === true
-              ? ("bad" as const)
-              : ("neutral" as const),
+          value: hasResult ? scpFound : null,
+          tone: scpFound ? "good" : hasResult && domainJoined ? "bad" : "neutral",
         },
         {
           label: "Tenant Domain",
-          value: formatValue(result.activeEvidence.scpQuery.tenantDomain),
+          value: result.activeEvidence.scpQuery.tenantDomain,
         },
         {
           label: "Azure AD ID",
-          value: formatValue(result.activeEvidence.scpQuery.azureadId),
+          value: result.activeEvidence.scpQuery.azureadId,
         },
         {
           label: "Domain Controller",
-          value: formatValue(result.activeEvidence.scpQuery.domainController),
+          value: result.activeEvidence.scpQuery.domainController,
         },
         ...(result.activeEvidence.scpQuery.error
           ? [
@@ -977,11 +1021,11 @@ export function buildSourceDetailsGroup(
       { label: "Source", value: sourceContext.displayLabel },
       {
         label: "Resolved Path",
-        value: formatValue(sourceContext.resolvedPath),
+        value: sourceContext.resolvedPath,
       },
       {
         label: "Evidence File",
-        value: formatValue(sourceContext.evidenceFilePath),
+        value: sourceContext.evidenceFilePath,
       },
       { label: "Lines", value: String(sourceContext.rawLineCount) },
       { label: "Characters", value: String(sourceContext.rawCharCount) },

@@ -94,6 +94,7 @@ function analysisResult(sessionId = "session-1", eventItems = 1) {
       unplacedPreview: [],
       edgesPreview: [],
       coverageGapsPreview: [],
+      coverageGapSources: { sources: [], totalSources: 0 },
     },
     diagnosis: {},
   };
@@ -336,6 +337,22 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       coverageGaps: [],
       cancelled: expect.any(Function),
     });
+  });
+
+  it("retires a diagnosis on the first render with an identical replacement row", async () => {
+    const first = analysisResult("first");
+    mocks.buildAnalysis.mockResolvedValueOnce(first);
+    seed([RECORD]);
+    render(<EventLogWorkspace />);
+    const rail = () => mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0];
+    await waitFor(() => expect(rail()?.summary).toBe(first.diagnosis));
+    expect(rail().records).toBe(mocks.buildAnalysis.mock.calls[0][0].records);
+    mocks.rail.mockClear();
+    const twin = { ...RECORD };
+    act(() => useEvtxStore.setState({ records: [twin] }));
+    expect(mocks.rail.mock.calls[0]?.[0]).toMatchObject({ summary: null, pending: true });
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+    expect(mocks.buildAnalysis.mock.calls[1][0].records[0]).toBe(twin);
   });
 
   it("sends only filtered records to timeline and diagnosis analysis", async () => {

@@ -173,6 +173,23 @@ where
     }
 }
 
+fn deserialize_file_header_record_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    if text.len() > 20
+        || !text
+            .parse::<u64>()
+            .is_ok_and(|value| value.to_string() == text)
+    {
+        return Err(serde::de::Error::custom(
+            "fileHeaderRecordIdText must be canonical decimal u64 text",
+        ));
+    }
+    Ok(Some(text))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvtxRecord {
@@ -182,6 +199,13 @@ pub struct EvtxRecord {
     /// Lossless decimal EventRecordID for IPC consumers that cannot represent all u64 values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_record_id_text: Option<String>,
+    /// Physical EVTX header number, independent of System/EventRecordID on forwarded events.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_file_header_record_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub file_header_record_id_text: Option<String>,
     pub timestamp: String,
     /// Absolute milliseconds when known. A real Unix epoch timestamp is Some(0).
     pub timestamp_epoch: Option<i64>,
@@ -267,7 +291,8 @@ pub struct EvtxRecord {
 
 pub(crate) const MAX_SAFE_EVENT_RECORD_ID: u64 = 9_007_199_254_740_991;
 
-pub(crate) fn canonical_event_record_id_text(record: &EvtxRecord) -> String {
+/// A numeric zero identifies a log line but needs explicit XML text for an event.
+pub fn canonical_event_record_id_text(record: &EvtxRecord) -> Option<String> {
     record
         .event_record_id_text
         .as_deref()
@@ -281,7 +306,10 @@ pub(crate) fn canonical_event_record_id_text(record: &EvtxRecord) -> String {
                 || value.parse::<u64>().ok() == Some(record.event_record_id)
         })
         .map(str::to_owned)
-        .unwrap_or_else(|| record.event_record_id.to_string())
+        .or_else(|| {
+            (record.origin_kind == EvtxOriginKind::Log || record.event_record_id != 0)
+                .then(|| record.event_record_id.to_string())
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

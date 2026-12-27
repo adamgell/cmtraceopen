@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -22,12 +21,9 @@ import { redactDsregcmdStatusText, writeTextOutputFile } from "../../lib/command
 import {
   formatBool,
   formatConfidenceLabel,
-  formatHourDuration,
   formatPhaseLabel,
   formatValue,
   getMdmVisibilityLabel,
-  getNgcCaption,
-  getNgcReadinessValue,
   getSummaryText,
   getPolicyDisplayValue,
   buildTimelineItems,
@@ -40,9 +36,9 @@ import {
   toneForPrtState,
 } from "./dsregcmd-formatters";
 import { IssueCard } from "./DiagnosticInsightsCard";
-import { FactsTable } from "./FactGroupRenderer";
+import { FactsSection } from "./FactGroupRenderer";
+import { DsregcmdVerdict } from "./DsregcmdVerdict";
 import {
-  StatCard,
   SectionFrame,
   EmptyWorkspace,
   FlowBox,
@@ -50,6 +46,7 @@ import {
 
 export function DsregcmdWorkspace() {
   const result = useDsregcmdStore((s) => s.result);
+  const resultRevision = useDsregcmdStore((s) => s.resultRevision);
   const rawInput = useDsregcmdStore((s) => s.rawInput);
   const sourceContext = useDsregcmdStore((s) => s.sourceContext);
   const analysisState = useDsregcmdStore((s) => s.analysisState);
@@ -64,15 +61,19 @@ export function DsregcmdWorkspace() {
   const activeTab = useDsregcmdStore((s) => s.activeTab);
   const setActiveTab = useDsregcmdStore((s) => s.setActiveTab);
   const setActiveSection = useDsregcmdStore((s) => s.setActiveSection);
+  const navigateToSection = useDsregcmdStore((s) => s.navigateToSection);
   const pendingScrollSection = useDsregcmdStore((s) => s.pendingScrollSection);
   const clearPendingScroll = useDsregcmdStore((s) => s.clearPendingScroll);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   // Where the analysis view was scrolled, kept across the unmount that happens
   // while the event-log view shows so "Back to analysis" can return there.
   const analysisScrollTopRef = useRef(0);
+  const restoreFocusOnBackRef = useRef(false);
 
   const diagnostics = result?.diagnostics ?? [];
   const {
+    errorCount,
+    warningCount,
     displayPhase,
     displayConfidence,
     factGroups,
@@ -83,12 +84,12 @@ export function DsregcmdWorkspace() {
       result && displayPhase && displayConfidence
         ? getSummaryText(
             result,
-            sourceContext.displayLabel,
+            sourceContext.source?.kind ?? "Unknown",
             displayPhase,
             displayConfidence,
           )
         : "",
-    [displayConfidence, displayPhase, result, sourceContext.displayLabel],
+    [displayConfidence, displayPhase, result, sourceContext.source?.kind],
   );
   const timelineItems = useMemo(
     () => (result ? buildTimelineItems(result.facts, result) : []),
@@ -194,6 +195,17 @@ export function DsregcmdWorkspace() {
     if (container && analysisScrollTopRef.current > 0) {
       container.scrollTop = analysisScrollTopRef.current;
     }
+    if (restoreFocusOnBackRef.current) {
+      restoreFocusOnBackRef.current = false;
+      const eventLogsLink = document.querySelector<HTMLAnchorElement>(
+        `a[href="#${dsregcmdSectionDomId("event-logs")}"]`,
+      );
+      if (eventLogsLink) {
+        eventLogsLink.focus();
+      } else {
+        container?.focus({ preventScroll: true });
+      }
+    }
   }, [hasResult, showEventLogs]);
 
   // A nav click may arrive while the event-log view is showing, when the target
@@ -208,13 +220,22 @@ export function DsregcmdWorkspace() {
     clearPendingScroll();
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
-  const setExportSuccess = useCallback((message: string) => {
-    setExportStatus({ tone: "success", message });
-  }, []);
+  useLayoutEffect(() => {
+    setExportStatus(null);
+  }, [result, resultRevision]);
 
-  const setExportError = useCallback((message: string) => {
-    setExportStatus({ tone: "error", message });
-  }, []);
+  const isCurrentAnalysis = () => {
+    const current = useDsregcmdStore.getState();
+    return current.result === result && current.resultRevision === resultRevision;
+  };
+
+  const setExportSuccess = (message: string) => {
+    if (isCurrentAnalysis()) setExportStatus({ tone: "success", message });
+  };
+
+  const setExportError = (message: string) => {
+    if (isCurrentAnalysis()) setExportStatus({ tone: "error", message });
+  };
 
   const handleCopyJson = async () => {
     if (!result) {
@@ -263,7 +284,9 @@ export function DsregcmdWorkspace() {
       // workspace holds unprojected. The projection is asked for rather than
       // applied here: masking at this call site is the per-lane hygiene rule
       // issue #556 rejects.
-      await writeText(await redactDsregcmdStatusText(rawInput));
+      const redacted = await redactDsregcmdStatusText(rawInput);
+      if (!isCurrentAnalysis()) return;
+      await writeText(redacted);
       setExportSuccess("Copied dsregcmd status text to the clipboard.");
     } catch (error) {
       console.error("[dsregcmd] failed to copy raw status", { error });
@@ -292,12 +315,11 @@ export function DsregcmdWorkspace() {
             : [{ name: "Text", extensions: ["txt"] }],
       });
 
-      if (!destination) {
+      if (!destination || !isCurrentAnalysis()) {
         return;
       }
 
-      const contents =
-        kind === "json" ? JSON.stringify(result, null, 2) : summaryText;
+      const contents = kind === "json" ? JSON.stringify(result, null, 2) : summaryText;
       await writeTextOutputFile(destination, contents);
       setExportSuccess(
         `Saved ${kind === "json" ? "JSON export" : "summary export"} to ${destination}.`,
@@ -345,10 +367,6 @@ export function DsregcmdWorkspace() {
     );
   }
 
-  const issueSpotlight =
-    diagnostics.find((item) => item.severity === "Error") ??
-    diagnostics[0] ??
-    null;
   const stage = displayPhase ?? {
     phase: result.derived.dominantPhase,
     label: formatPhaseLabel(result.derived.dominantPhase),
@@ -385,7 +403,10 @@ export function DsregcmdWorkspace() {
               appearance="subtle"
               size="small"
               icon={<ArrowLeft16Regular />}
-              onClick={() => setActiveTab("analysis")}
+              onClick={() => {
+                restoreFocusOnBackRef.current = true;
+                setActiveTab("analysis");
+              }}
             >
               Back to analysis
             </Button>
@@ -396,6 +417,9 @@ export function DsregcmdWorkspace() {
       <div
         key="analysis"
         ref={scrollContainerRef}
+        role="region"
+        aria-label="DSRegCmd analysis"
+        tabIndex={-1}
         style={{
           flex: 1,
           overflow: "auto",
@@ -410,193 +434,21 @@ export function DsregcmdWorkspace() {
           data-dsregcmd-section="overview"
           style={{ display: "flex", flexDirection: "column", gap: "16px", flexShrink: 0 }}
         >
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-            gap: "12px",
-            flexShrink: 0,
-          }}
-        >
-          <StatCard
-            title="Join Type"
-            value={result.derived.joinTypeLabel}
-            caption="Derived from AzureAdJoined and DomainJoined fields."
-            tone={toneForJoinType(result.derived.joinType)}
-          />
-          <StatCard
-            title="Current Stage"
-            value={stage.label}
-            caption={stage.summary}
-            tone={stage.tone}
-          />
-          <StatCard
-            title="Capture Confidence"
-            value={formatConfidenceLabel(confidence.confidence)}
-            caption={confidence.reason}
-            tone={toneForCaptureConfidence(confidence.confidence)}
-          />
-          <StatCard
-            title="PRT State"
-            value={formatBool(result.derived.azureAdPrtPresent)}
-            caption={
-              result.derived.stalePrt
-                ? qualifyByCaptureConfidence(
-                    confidence.confidence,
-                    `PRT looks stale by ${formatHourDuration(result.derived.prtAgeHours)}.`,
-                  )
-                : qualifyByCaptureConfidence(
-                    confidence.confidence,
-                    "Primary Refresh Token presence was derived from SSO state.",
-                  )
-            }
-            tone={toneForPrtState(
-              result.derived.azureAdPrtPresent,
-              result.derived.stalePrt,
-            )}
-          />
-          <StatCard
-            title="MDM Signals"
-            value={getMdmVisibilityLabel(result.derived)}
-            caption={qualifyByCaptureConfidence(
-              confidence.confidence,
-              "visible tenant management metadata can be out of scope, not configured, or simply absent from this capture.",
-            )}
-            tone={toneForMdmVisibility(result)}
-          />
-          <StatCard
-            title="NGC"
-            value={getNgcReadinessValue(result)}
-            caption={qualifyByCaptureConfidence(
-              confidence.confidence,
-              getNgcCaption(result),
-            )}
-            tone={toneForNgcReadiness(result)}
-          />
-          <StatCard
-            title="Certificate"
-            value={
-              result.derived.certificateDaysRemaining == null
-                ? "Unknown"
-                : `${result.derived.certificateDaysRemaining} days`
-            }
-            caption="Remaining device certificate lifetime, when the validity range was parsed."
-            tone={result.derived.certificateExpiringSoon ? "warn" : "neutral"}
-          />
-        </div>
-
-        <SectionFrame
-          title="Health Summary"
-          caption="Fast first-pass readout of the current dsregcmd capture."
-        >
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "minmax(260px, 1.2fr) minmax(220px, 0.8fr)",
-              gap: "16px",
+          <DsregcmdVerdict
+            result={result}
+            stage={stage}
+            confidence={confidence}
+            errorCount={errorCount}
+            warningCount={warningCount}
+            onCopySummary={handleCopySummary}
+            onCopyJson={handleCopyJson}
+            onCopyStatus={handleCopyStatus}
+            onSaveExport={handleSaveExport}
+            onShowRawInput={() => {
+              setShowRawInput(true);
+              navigateToSection("export");
             }}
-          >
-            <div>
-              <div
-                style={{
-                  fontSize: "13px",
-                  lineHeight: 1.6,
-                  color: tokens.colorNeutralForeground2,
-                  whiteSpace: "pre-wrap",
-                }}
-              >
-                {summaryText}
-              </div>
-              {issueSpotlight && (
-                <div
-                  style={{
-                    marginTop: "12px",
-                    padding: "10px",
-                    border: `1px solid ${tokens.colorNeutralStroke2}`,
-                    backgroundColor: tokens.colorNeutralBackground2,
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: "12px",
-                      fontWeight: 700,
-                      color: tokens.colorNeutralForeground1,
-                    }}
-                  >
-                    Issue spotlight
-                  </div>
-                  <div
-                    style={{
-                      marginTop: "6px",
-                      fontSize: "13px",
-                      fontWeight: 600,
-                      color: tokens.colorNeutralForeground1,
-                    }}
-                  >
-                    {issueSpotlight.title}
-                  </div>
-                  <div
-                    style={{
-                      marginTop: "4px",
-                      fontSize: "12px",
-                      color: tokens.colorNeutralForeground3,
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    {issueSpotlight.summary}{" "}
-                    {confidence.confidence === "high"
-                      ? ""
-                      : `Interpret this in the context of ${formatConfidenceLabel(confidence.confidence).toLowerCase()} capture confidence.`}
-                  </div>
-                </div>
-              )}
-            </div>
-            <div
-              style={{
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                backgroundColor: tokens.colorNeutralCardBackground,
-                padding: "12px",
-              }}
-            >
-              <div
-                style={{ fontSize: "12px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
-              >
-                Quick interpretation
-              </div>
-              <ul
-                style={{
-                  marginTop: "8px",
-                  paddingLeft: "20px",
-                  color: tokens.colorNeutralForeground2,
-                  lineHeight: 1.6,
-                }}
-              >
-                <li>{stage.summary}</li>
-                <li>{`Capture confidence is ${formatConfidenceLabel(confidence.confidence).toLowerCase()}: ${confidence.reason}`}</li>
-                <li>
-                  {result.policyEvidence.artifactPaths.length > 0
-                    ? "Registry-backed WHfB policy evidence is available for this bundle."
-                    : "No sibling registry policy evidence was available for this capture."}
-                </li>
-                <li>
-                  {result.derived.hasNetworkError
-                    ? `Network marker detected: ${result.derived.networkErrorCode}.`
-                    : "No explicit network marker was detected in the capture."}
-                </li>
-                <li>
-                  {result.derived.remoteSessionSystem
-                    ? "Capture looks like SYSTEM in a remote session, so user token fields may be misleading."
-                    : "Capture does not look like a SYSTEM remote-session snapshot."}
-                </li>
-                <li>
-                  {result.derived.certificateExpiringSoon
-                    ? "Device certificate is nearing expiry and deserves follow-up."
-                    : "Certificate expiry was not flagged as near-term."}
-                </li>
-              </ul>
-            </div>
-          </div>
-        </SectionFrame>
+          />
         </div>
 
         <div id={dsregcmdSectionDomId("findings")} data-dsregcmd-section="findings">
@@ -625,42 +477,12 @@ export function DsregcmdWorkspace() {
         </div>
 
         <div id={dsregcmdSectionDomId("facts")} data-dsregcmd-section="facts">
-        <SectionFrame
-          title="Facts by Group"
-          caption="Backend-extracted facts organized for quick review rather than raw line order."
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "flex-end",
-              marginBottom: "12px",
-            }}
-          >
-            <Button
-              appearance={showNotReported ? "primary" : "secondary"}
-              onClick={() => setShowNotReported(!showNotReported)}
-            >
-              {showNotReported
-                ? "Hide not reported fields"
-                : "Show not reported fields"}
-            </Button>
-          </div>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))",
-              gap: "12px",
-            }}
-          >
-            {factGroups.map((group) => (
-              <FactsTable
-                key={group.id}
-                group={group}
-                showNotReported={showNotReported}
-              />
-            ))}
-          </div>
-        </SectionFrame>
+          <FactsSection
+            groups={factGroups}
+            diagnostics={diagnostics}
+            showNotReported={showNotReported}
+            setShowNotReported={setShowNotReported}
+          />
         </div>
 
         <div id={dsregcmdSectionDomId("timeline")} data-dsregcmd-section="timeline">
@@ -815,7 +637,7 @@ export function DsregcmdWorkspace() {
               title="NGC readiness"
               detail={qualifyByCaptureConfidence(
                 confidence.confidence,
-                `NGC is ${formatBool(result.facts.userState.ngcSet)}, policy enabled is ${getPolicyDisplayValue(result.facts.userState.policyEnabled, result.policyEvidence.policyEnabled)}, PreReq Result is ${formatValue(result.facts.registration.preReqResult)}, and device eligible is ${formatBool(result.facts.userState.deviceEligible)}.`,
+                `NGC is ${formatBool(result.facts.userState.ngcSet)}, policy enabled is ${formatValue(getPolicyDisplayValue(result.facts.userState.policyEnabled, result.policyEvidence.policyEnabled))}, PreReq Result is ${formatValue(result.facts.registration.preReqResult)}, and device eligible is ${formatBool(result.facts.userState.deviceEligible)}.`,
               )}
               tone={toneForNgcReadiness(result)}
             />
@@ -849,7 +671,7 @@ export function DsregcmdWorkspace() {
               <div
                 style={{ fontSize: "12px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
               >
-                What the health cards mean
+                How to read the verdict
               </div>
               <div
                 style={{
@@ -859,10 +681,9 @@ export function DsregcmdWorkspace() {
                   color: tokens.colorNeutralForeground2,
                 }}
               >
-                Cards summarize join posture, token state, MDM visibility,
-                certificate lifetime, and issue counts. They are not a
-                replacement for the raw dsregcmd output, but they do make triage
-                faster.
+                The status chips summarize join state, device authentication,
+                sign-in, management, and certificate health. Empty MDM URLs
+                alone cannot tell you whether the device is enrolled.
               </div>
             </div>
             <div
@@ -918,7 +739,7 @@ export function DsregcmdWorkspace() {
           </div>
         </SectionFrame>
 
-        <div id={dsregcmdSectionDomId("export")} data-dsregcmd-section="export">
+        <div id={dsregcmdSectionDomId("export")} data-dsregcmd-section="export" role="region" aria-label="Export">
         <SectionFrame
           title="Export"
           caption="No-dependency export controls for handing off or attaching analysis output."
@@ -961,17 +782,6 @@ export function DsregcmdWorkspace() {
               {showRawInput ? "Hide raw input" : "Show raw input"}
             </Button>
           </div>
-          {exportStatus && (
-            <div
-              style={{
-                marginTop: "10px",
-                fontSize: "12px",
-                color: exportStatus.tone === "error" ? tokens.colorPaletteRedForeground1 : tokens.colorPaletteGreenForeground1,
-              }}
-            >
-              {exportStatus.message}
-            </div>
-          )}
           {showRawInput && (
             <Textarea
               readOnly
@@ -993,6 +803,22 @@ export function DsregcmdWorkspace() {
         </div>
       </div>
       )}
+      <div role="status" aria-live="polite" style={{ flexShrink: 0 }}>
+        {!showEventLogs && exportStatus && (
+          <div
+            style={{
+              borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
+              backgroundColor: tokens.colorNeutralBackground1,
+              padding: "6px 16px",
+              fontSize: tokens.fontSizeBase200,
+              overflowWrap: "anywhere",
+              color: exportStatus.tone === "error" ? tokens.colorPaletteRedForeground1 : tokens.colorPaletteGreenForeground1,
+            }}
+          >
+            {exportStatus.message}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
