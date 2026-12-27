@@ -12,11 +12,10 @@
  * - `loadLinkedItems` looks up the placed timeline items the edges name, with explicit misses.
  *
  * Rules, all enforced here:
- * - A total that is missing or not a non-negative safe integer is UNKNOWN (`null`). It is never
- *   turned into 0, and `modelEdgeTotal` gives the chain model a non-finite number for it, which the
- *   model reads as an incomplete input.
- * - Each total comes from the reply it arrived with. A reply for another session or revision, or
- *   for another offset, stops the load and is reported; it is never merged.
+ * - The first timeline page supplies the edge total. A missing or invalid count is UNKNOWN
+ *   (`null`), which `modelEdgeTotal` passes to the chain model as a non-finite number.
+ * - Each continuation must match the session, revision, requested offset and original edge total.
+ *   A mismatch stops the load with an error and preserves the verified edges.
  * - Cancellation is checked before every call and after every reply.
  * - A failed page is retried as the unified timeline retries (`EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT` more tries,
  *   100 ms doubling), then the load stops with what it has and says it is incomplete.
@@ -161,9 +160,8 @@ export interface LoadEdgesInput {
 export interface LoadedEdges {
   edges: TimelineCorrelationEdge[];
   /**
-   * The `totalEdges` of the reply the newest edges came from, or null when no reply gave a trusted
-   * one (no session, no first page, or a total that is not a count). Pass it through
-   * `modelEdgeTotal`.
+   * The first timeline page's edge count, or null when the page is unavailable, belongs to
+   * another session or revision, or has an invalid count. Pass it through `modelEdgeTotal`.
    */
   totalEdges: number | null;
   /** Every edge the session holds was loaded. False when unknown, short or failed. */
@@ -184,7 +182,7 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
   }
   const deps = { ...DEFAULT_CORRELATION_LOAD_DEPS, ...input.deps };
   const edges: TimelineCorrelationEdge[] = [];
-  let total = knownTotal(initialPage.totalEdges);
+  const total = knownTotal(initialPage.totalEdges);
   const result = (error: string | null): LoadedEdges => ({
     edges,
     totalEdges: total,
@@ -195,10 +193,10 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
   let retainedBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
   if (retainedBytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return result(budgetError);
   edges.push(...initialPage.edgesPreview);
-  if (total === null || edges.length >= total) return result(null);
+  if (total === null) return result(null);
 
   let offset = edges.length;
-  while (total === null || edges.length < total) {
+  while (edges.length < total) {
     let page: EventLogAnalysisEdgePage;
     try {
       page = await withRetry(
@@ -212,12 +210,14 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     }
     const problem = replyProblem(page, status, offset);
     if (problem !== null) return result(problem);
+    if (page.totalEdges !== total) {
+      return result("The event-log analysis returned an inconsistent edge count.");
+    }
     if (retainedBytes + page.serializedBytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) {
       return result(budgetError);
     }
     retainedBytes += page.serializedBytes;
     edges.push(...page.edges);
-    total = knownTotal(page.totalEdges);
     if (page.nextOffset === null) break;
     if (page.nextOffset <= offset) {
       return result("The event-log analysis returned a page that makes no progress.");

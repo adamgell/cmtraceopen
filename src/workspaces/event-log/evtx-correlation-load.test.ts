@@ -370,60 +370,58 @@ describe("loadAnalysisEdges", () => {
     expect(loaded.complete).toBe(true);
   });
 
-  describe("takes each total from the reply it arrived with (#839 comment 1)", () => {
-    const load = async (total: number) => {
-      const session = new FakeSession({ itemCount: 10, edgeCount: 50, previewEdges: 10 });
-      session.failEdges.set(0, (page) => ({ ...page, totalEdges: total }));
-      const loaded = await loadAnalysisEdges({
-        status: session.status(),
+  describe("keeps the first timeline reply's edge total throughout paging", () => {
+    const load = (session: FakeSession, status = session.status()) =>
+      loadAnalysisEdges({
+        status,
         initialPage: session.page(0, 1000),
         isCancelled: never,
         deps: session.deps(),
       });
-      return { loaded, session };
-    };
-    const modelOf = (loaded: { edges: TimelineCorrelationEdge[]; totalEdges: number | null }) =>
-      buildCorrelationChains({
+
+    const expectVerifiedPrefix = async (session: FakeSession, kept: number) => {
+      const loaded = await load(session);
+      expect(loaded).toMatchObject({ complete: false, totalEdges: 4, error: expect.any(String) });
+      expect(loaded.edges).toEqual(session.edges.slice(0, kept));
+      const model = buildCorrelationChains({
         items: [],
         timelineEdges: loaded.edges,
         totalTimelineEdges: modelEdgeTotal(loaded.totalEdges),
         findings: [],
       });
-
-    it("replaces the preview's total with a different finite one from a later reply", async () => {
-      const { loaded } = await load(52);
-      expect(loaded.edges).toHaveLength(50);
-      // 52 is the reply's own count, not the preview's 50: two edges are still missing.
-      expect(loaded.totalEdges).toBe(52);
-      expect(loaded.complete).toBe(false);
-      const model = modelOf(loaded);
       expect(model.edgeInputComplete).toBe(false);
-      expect(model.unloadedEdgeCount).toBe(2);
+      expect(model.unloadedEdgeCount).toBe(4 - kept);
+    };
+
+    it("stays incomplete when a terminal page shrinks the total to its own end offset", async () => {
+      const session = new FakeSession({ itemCount: 8, edgeCount: 4, previewEdges: 1 });
+      session.failEdges.set(0, (page) => ({
+        ...page, edges: page.edges.slice(0, 1), nextOffset: 2,
+      }));
+      session.failEdges.set(1, (page) => ({
+        ...page, edges: page.edges.slice(0, 1), totalEdges: 3, nextOffset: null,
+      }));
+      await expectVerifiedPrefix(session, 2);
+      expect(session.edgeCalls.map(({ offset }) => offset)).toEqual([1, 2]);
     });
 
-    it("takes a total below what was loaded as it is, and is not complete", async () => {
-      const { loaded } = await load(45);
-      expect(loaded.totalEdges).toBe(45);
-      expect(loaded.complete).toBe(false);
-      expect(modelOf(loaded).edgeInputComplete).toBe(false);
-    });
-
-    it.each([Number.NaN, Infinity, -1, 3.5])(
-      "does not keep the preview's total over a reply whose total is %s: it is unknown",
-      async (total) => {
-        const { loaded } = await load(total);
-        expect(loaded.edges).toHaveLength(50);
-        expect(loaded.totalEdges).toBeNull();
-        expect(loaded.complete).toBe(false);
-        const model = modelOf(loaded);
-        expect(model.edgeInputComplete).toBe(false);
-        expect(model.unloadedEdgeCount).toBe(0);
+    it.each([5, Number.NaN, Infinity, -1, 3.5, Number.MAX_SAFE_INTEGER + 1])(
+      "keeps only the preview when the first continuation reports a growing or invalid total of %s",
+      async (totalEdges) => {
+        const session = new FakeSession({ itemCount: 8, edgeCount: 4, previewEdges: 1 });
+        session.failEdges.set(0, (page) => ({
+          ...page, edges: page.edges.slice(0, 1), totalEdges, nextOffset: 2,
+        }));
+        await expectVerifiedPrefix(session, 1);
+        expect(session.edgeCalls.map(({ offset }) => offset)).toEqual([1]);
       },
     );
 
-    it("is complete when the reply's total equals what was loaded", async () => {
-      const { loaded } = await load(50);
-      expect(loaded).toMatchObject({ totalEdges: 50, complete: true });
+    it("completes when the pages agree even if the session header counts only the preview", async () => {
+      const session = new FakeSession({ itemCount: 8, edgeCount: 4, previewEdges: 1 });
+      const loaded = await load(session, { ...session.status(), totalEdges: 1 });
+      expect(loaded).toEqual({ edges: session.edges, totalEdges: 4, complete: true, error: null });
+      expect(session.edgeCalls.map(({ offset }) => offset)).toEqual([1]);
     });
   });
 
