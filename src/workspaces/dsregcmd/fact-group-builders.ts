@@ -385,10 +385,7 @@ export function buildManagementGroup(
 // SSO and PRT
 // ---------------------------------------------------------------------------
 
-export function buildSsoGroup(
-  result: DsregcmdAnalysisResult,
-  displayedPrtAgeHours: number | null,
-): FactGroup {
+export function buildSsoGroup(result: DsregcmdAnalysisResult): FactGroup {
   const { facts, derived } = result;
   return {
     id: "sso-prt",
@@ -407,7 +404,7 @@ export function buildSsoGroup(
       },
       {
         label: "PRT Age Hours",
-        value: formatHourDuration(displayedPrtAgeHours),
+        value: formatHourDuration(derived.prtAgeHours),
         tone: derived.stalePrt ? "warn" : "neutral",
       },
       {
