@@ -30,8 +30,8 @@ export const TOP_EVENT_ID_LIMIT = 9;
 /** Channel rows shown in figures 1 and 3. The rest are counted, not drawn. */
 export const CHANNEL_ROW_LIMIT = 12;
 export const HOURS_PER_DAY = 24;
-/** Matches `heatSteps.length` in the visual tokens (six fixed steps, D11). */
-const HEAT_STEP_COUNT = 6;
+/** One bucket per sequential fill, excluding empty cells. */
+const HEAT_STEP_COUNT = 7;
 const QUALIFIER_QUERY_LIMIT = 32;
 /** Off-order channels spread over this many color indexes after the ordered ones. */
 const OFF_ORDER_SPAN = 6;
@@ -273,19 +273,11 @@ export function hourOfDay(
   return Number.isNaN(hour) ? null : hour;
 }
 
-/**
- * The heat step for a cell: -1 for an empty cell, otherwise 0 (faintest) to
- * `stepCount - 1`, scaling the cell against the largest cell. Any non-empty
- * cell gets at least the faintest step.
- */
-export function heatStepIndex(
-  count: number,
-  maxCount: number,
-  stepCount = HEAT_STEP_COUNT,
-): number {
+/** Empty cells use -1. Positive counts scale from the faintest fill to the maximum. */
+export function heatStepIndex(count: number, maxCount: number): number {
   if (count <= 0 || maxCount <= 0) return -1;
-  const step = Math.ceil((count / maxCount) * stepCount) - 1;
-  return Math.min(stepCount - 1, Math.max(0, step));
+  const step = Math.ceil((count / maxCount) * HEAT_STEP_COUNT) - 1;
+  return Math.min(HEAT_STEP_COUNT - 1, Math.max(0, step));
 }
 
 /**

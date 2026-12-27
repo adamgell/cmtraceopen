@@ -11,7 +11,7 @@
  * mockup's density without style overrides beyond their public props); the PR
  * description records the decision. Evidence, with `@fluentui/react-charts` 9.3.27:
  * - `HeatMapChart`: it interpolates a continuous d3 color scale between its
- *   range stops instead of drawing six fixed D11 steps. There are no cell gap,
+ *   range stops instead of drawing the fixed theme steps. There are no cell gap,
  *   radius, cell size or empty-cell props, and the chart draws its own axes.
  *   Spec 8.10 needs 2 px gaps, radius 2, 18 px cells and a defined empty cell.
  * - `VerticalStackedBarChart` was built and captured through public props
@@ -29,7 +29,7 @@
  * - Figures 1 and 2 are token-styled rows, as the spec recommends.
  */
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { Button, Tooltip, tokens } from "@fluentui/react-components";
+import { Button, Tooltip, makeStyles, tokens } from "@fluentui/react-components";
 import { Dismiss12Regular } from "@fluentui/react-icons";
 import {
   LOG_UI_FONT_FAMILY,
@@ -87,10 +87,8 @@ export interface EvtxChartsComparisonProps {
 }
 
 /**
- * An empty heat-map cell: no fill, a dashed accessible outline. Fills alone
- * cannot separate "no events" from the faintest step (the 15 percent mix is
- * only 1.2 to 1.5:1 from the surface), so the outline carries the difference
- * and the shape differs too: filled cells have no border at all.
+ * A dashed outline distinguishes zero events from the faintest positive
+ * count even when that fill is close to the chart surface.
  */
 export const HEAT_EMPTY_CELL: CSSProperties = {
   background: "transparent",
@@ -104,17 +102,17 @@ const numeric: CSSProperties = {
   fontVariantNumeric: "tabular-nums",
 };
 
-const visuallyHidden: CSSProperties = {
+const visuallyHidden = {
   position: "absolute",
-  width: 1,
-  height: 1,
-  margin: -1,
+  width: "1px",
+  height: "1px",
+  margin: "-1px",
   padding: 0,
   overflow: "hidden",
   clip: "rect(0 0 0 0)",
   whiteSpace: "nowrap",
   border: 0,
-};
+} as const;
 
 const ellipsis: CSSProperties = {
   overflow: "hidden",
@@ -156,7 +154,7 @@ function Figure({
           {title}
         </span>
         {qualifier ? (
-          <span style={{ fontSize: Math.max(10, f - 3), color: tokens.colorNeutralForeground3 }}>
+          <span style={{ fontSize: Math.max(10, f - 3), color: tokens.colorNeutralForeground2 }}>
             {qualifier}
           </span>
         ) : null}
@@ -364,7 +362,7 @@ function OmittedChannelsNote({
 }) {
   if (data.omittedChannels.channels === 0) return null;
   return (
-    <div style={{ fontSize: Math.max(10, metrics.fontSize - 3), color: tokens.colorNeutralForeground3 }}>
+    <div style={{ fontSize: Math.max(10, metrics.fontSize - 3), color: tokens.colorNeutralForeground2 }}>
       {omittedChannelsText(data)}
     </div>
   );
@@ -381,7 +379,7 @@ function TextLogLinesNote({
   const n = data.textLogLineCount;
   if (n === 0) return null;
   return (
-    <div style={{ fontSize: Math.max(10, metrics.fontSize - 3), color: tokens.colorNeutralForeground3 }}>
+    <div style={{ fontSize: Math.max(10, metrics.fontSize - 3), color: tokens.colorNeutralForeground2 }}>
       {`${n.toLocaleString()} text-log ${n === 1 ? "line" : "lines"} not shown; text logs have no channel`}
     </div>
   );
@@ -522,7 +520,7 @@ function HourAxis({
   suffix?: string;
 }) {
   return (
-    <div aria-hidden="true" style={{ display: "flex", gap: 8, fontSize: Math.max(9, metrics.fontSize - 4), color: tokens.colorNeutralForeground3 }}>
+    <div aria-hidden="true" style={{ display: "flex", gap: 8, fontSize: Math.max(9, metrics.fontSize - 4), color: tokens.colorNeutralForeground2 }}>
       {leading > 0 ? <span style={{ flex: `0 0 ${leading}px` }} /> : null}
       <div style={{ ...numeric, flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: `repeat(${HOURS_PER_DAY}, minmax(0, 1fr))`, gap: 2 }}>
         {Array.from({ length: HOURS_PER_DAY }, (_, hour) => (
@@ -547,6 +545,41 @@ const hourCaption = (mode: EvtxTimeZoneMode) =>
   mode === "utc" ? "hour of day, UTC" : "hour of day, local time";
 
 const HEAT_LABEL_WIDTH = 120;
+const heatCellTitle = (channel: string, hour: number, count: number) =>
+  `${channel} · ${hh(hour)}:00 · ${count} events`;
+const heatChannelLabel: CSSProperties = {
+  ...ellipsis,
+  display: "block",
+  width: "40cqi",
+  maxWidth: HEAT_LABEL_WIDTH,
+};
+const FORCED_COLORS = "@media (forced-colors: active)";
+
+// Forced colors can map every fill to Canvas. Show the exact counts in the
+// existing table, with horizontal scrolling for all 24 hours at any width.
+const useHeatStyles = makeStyles({
+  visual: { display: "flex", [FORCED_COLORS]: { display: "none" } },
+  channel: {
+    position: "sticky",
+    left: 0,
+    zIndex: 1,
+    backgroundColor: "Canvas",
+    textAlign: "left",
+  },
+  counts: {
+    ...visuallyHidden,
+    [FORCED_COLORS]: {
+      containerType: "inline-size",
+      position: "static",
+      clip: "auto",
+      width: "auto",
+      minWidth: 0,
+      height: "auto",
+      margin: 0,
+      overflow: "auto",
+    },
+  },
+});
 
 function HeatMapFigure({
   data,
@@ -561,6 +594,7 @@ function HeatMapFigure({
 }) {
   const f = metrics.fontSize;
   const small = Math.max(10, f - 3);
+  const styles = useHeatStyles();
   const qualifier = [hourCaption(timeZoneMode), unplacedNote(data.unplacedEventCount)]
     .filter(Boolean)
     .join(" · ");
@@ -571,7 +605,7 @@ function HeatMapFigure({
       qualifier={qualifier}
       metrics={metrics}
     >
-      <div aria-hidden="true" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+      <div aria-hidden="true" className={styles.visual} style={{ flexDirection: "column", gap: 2 }}>
         {data.heatMap.rows.map((row) => (
           <div key={row.channel} style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span style={{ ...ellipsis, flex: `0 0 ${HEAT_LABEL_WIDTH}px`, width: HEAT_LABEL_WIDTH, fontSize: f - 2, color: tokens.colorNeutralForeground2 }}>
@@ -582,7 +616,7 @@ function HeatMapFigure({
                 <span
                   key={hour}
                   data-cell={count === 0 ? "empty" : `step-${row.steps[hour]}`}
-                  title={`${row.channel} · ${hh(hour)}:00 · ${count} events`}
+                  title={heatCellTitle(row.channel, hour, count)}
                   style={{
                     height: 18,
                     borderRadius: 2,
@@ -598,7 +632,7 @@ function HeatMapFigure({
         ))}
         <HourAxis metrics={metrics} leading={HEAT_LABEL_WIDTH} />
       </div>
-      <div aria-hidden="true" style={{ display: "flex", alignItems: "center", gap: 4, fontSize: small, color: tokens.colorNeutralForeground3 }}>
+      <div aria-hidden="true" className={styles.visual} style={{ alignItems: "center", gap: 4, fontSize: small, color: tokens.colorNeutralForeground2 }}>
         <span>None</span>
         <span style={{ width: 14, height: 10, borderRadius: 2, boxSizing: "border-box", ...HEAT_EMPTY_CELL }} />
         <span style={{ marginLeft: 6 }}>Fewer</span>
@@ -609,8 +643,8 @@ function HeatMapFigure({
       </div>
       <OmittedChannelsNote data={data} metrics={metrics} />
       <TextLogLinesNote data={data} metrics={metrics} />
-      <div style={visuallyHidden}>
-        <table>
+      <div className={styles.counts}>
+        <table style={{ width: "100%", fontSize: f, fontFamily: LOG_UI_FONT_FAMILY }}>
           <caption>
             {data.omittedChannels.channels > 0
               ? `Events per hour of day by channel. ${omittedChannelsText(data)}.`
@@ -618,7 +652,9 @@ function HeatMapFigure({
           </caption>
           <thead>
             <tr>
-              <th scope="col">Channel</th>
+              <th scope="col" className={styles.channel}>
+                <span style={heatChannelLabel} title="Channel">Channel</span>
+              </th>
               {Array.from({ length: HOURS_PER_DAY }, (_, hour) => (
                 <th key={hour} scope="col">{`${hh(hour)}:00`}</th>
               ))}
@@ -627,9 +663,11 @@ function HeatMapFigure({
           <tbody>
             {data.heatMap.rows.map((row) => (
               <tr key={row.channel}>
-                <th scope="row">{row.channel}</th>
+                <th scope="row" className={styles.channel}>
+                  <span style={heatChannelLabel} title={row.channel}>{row.channel}</span>
+                </th>
                 {row.counts.map((count, hour) => (
-                  <td key={hour}>{count}</td>
+                  <td key={hour} style={numeric} title={heatCellTitle(row.channel, hour, count)}>{count}</td>
                 ))}
               </tr>
             ))}
