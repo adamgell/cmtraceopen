@@ -625,6 +625,22 @@ describe("loadLinkedItems", () => {
       ...input,
     });
 
+  it("reports 200,000 misses in request order from an empty exhaustive page without IPC", async () => {
+    const session = new FakeSession({ itemCount: 0, edgeCount: 0 });
+    const wanted = Array.from({ length: 200_000 }, (_, i) => `absent-${i}`);
+    const { items, notFoundIds, pendingIds, ...result } = await fromSession(session, wanted);
+    expect(session.originCalls.length).toBe(0);
+    expect(session.edgeCalls.length).toBe(0);
+    expect(result).toMatchObject({
+      complete: true, stoppedBy: null, error: null, checkedIds: wanted.length, totalIds: wanted.length,
+    });
+    expect(result.retainedBytes).toBeLessThanOrEqual(24 * 1024 * 1024);
+    expect(items.length).toBe(0);
+    expect(pendingIds.length).toBe(0);
+    expect(notFoundIds.length).toBe(wanted.length);
+    expect(wanted.findIndex((id, i) => notFoundIds[i] !== id)).toBe(-1);
+  });
+
   it("uses an exhaustive first page and reports missing IDs without another call", async () => {
     const session = new FakeSession({ itemCount: 50, edgeCount: 0 });
     const loaded = await fromSession(session, ["item-3", "absent", "item-7"]);

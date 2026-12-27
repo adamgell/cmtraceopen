@@ -303,7 +303,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   const byteBudget = input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT;
   const absorb = (rows: TimelineItem[], missing: string[], bytes: number, checked: number) => {
     items.push(...rows);
-    notFoundIds.push(...missing);
+    for (const id of missing) notFoundIds.push(id);
     retainedBytes += bytes;
     checkedIds = checked;
     input.onProgress?.({ checkedIds, totalIds: ids.length, retainedItems: items.length });
