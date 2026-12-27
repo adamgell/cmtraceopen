@@ -387,11 +387,6 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         cache.items = undefined;
         cache.itemsFor = undefined;
         cache.detail = undefined;
-        setRun((previous) => ({
-          ...previous,
-          detail: previous.detail?.builtFor === key ? null : previous.detail,
-          counts: previous.counts?.builtFor === key ? null : previous.counts,
-        }));
       }
       const gaps = cache.counts?.gaps;
       const retrySources = gaps && !gaps.global && (gaps.sourceLoadFailed || gaps.sourcePageRejected);
@@ -462,9 +457,14 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       try {
         if (previousLoad) await previousLoad;
         if (cancelled()) return;
-        const gaps = readCorrelationGaps(status, initialPage);
         let edges = cache.edges;
         if (edges === undefined) {
+          // A replacement page or short-edge retry spends this revision's budget again.
+          setRun((previous) => ({
+            ...previous,
+            detail: previous.detail?.builtFor === sessionKey ? null : previous.detail,
+            counts: previous.counts?.builtFor === sessionKey ? null : previous.counts,
+          }));
           // The first reply's preview is enough when it holds every edge that same reply counts.
           const total = knownTotal(initialPage.totalEdges);
           if (total === null || initialPage.edgesPreview.length < total) {
@@ -478,6 +478,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           cache.edges = edges;
         }
         const loadedEdges = edges;
+        const gaps = readCorrelationGaps(status, initialPage);
 
         const first = initialPage.coverageGapSources;
         let counts = cache.counts;

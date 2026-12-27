@@ -3,7 +3,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InvalidCommandResponseError } from "../../lib/commands";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
-import { eventItem, fixtureEdges, recordFor, rid, T0 } from "./evtx-correlation-test-fixtures";
+import { eventItem, fixtureEdges, recordFor, rid, synthetic, T0 } from "./evtx-correlation-test-fixtures";
 import { linkCountsByRecord, recordLinkStatus } from "./evtx-origin-links";
 import { buildOriginIndex } from "./evtx-origin-record";
 import { scopeForChain } from "./evtx-origin-scope";
@@ -77,6 +77,81 @@ async function linkStatuses(
 }
 
 afterEach(cleanup);
+
+describe("reloading a completed scan for the same revision", () => {
+  it.each(["pending gap", "fresh page"])("releases the previous 16 MiB of detail before another lookup after a %s", async (change) => {
+    const { props } = session(2, 0, {
+      items: [sessionItem(1, 0)], nextOffset: 1, totalEdges: 1,
+      edgesPreview: [synthetic("pair", rid(1), rid(2))],
+    });
+    let release!: () => void;
+    const suspended = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    const input: Parameters<typeof useEvtxCorrelation>[0] = {
+      ...props, status: { ...props.status, totalEdges: 1 },
+      deps: {
+        ...props.deps,
+        queryOriginItems: async (sessionId, revision, _ids, offset = 0, occurrenceOffset = 0) => {
+          if (++calls === 3) await suspended;
+          return {
+            sessionId, revision, offset, occurrenceOffset, items: [sessionItem(offset + 1, offset)],
+            nextOffset: offset === 0 ? 1 : null, nextOccurrenceOffset: 0,
+            omittedBy: offset === 0 ? "bytes" : null, notFoundIds: [], serializedBytes: 8 * 1024 * 1024,
+          };
+        },
+      },
+    };
+    const { result, rerender } = renderHook((p: typeof input) => useEvtxCorrelation(p), { initialProps: input });
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.itemsById.size).toBe(2);
+    expect(calls).toBe(2);
+    if (change === "pending gap") {
+      rerender({ ...input, initialPage: null, pending: true });
+      expect(result.current.updating).toBe(true);
+      expect(result.current.itemsById.size).toBe(2);
+      rerender(input);
+    } else {
+      rerender({ ...input, initialPage: { ...props.initialPage } });
+    }
+    await waitFor(() => expect(calls).toBe(3));
+    expect.soft(result.current.hasItems).toBe(false);
+    expect.soft(result.current.itemsById.size).toBe(0);
+    expect.soft(result.current.model).toBe(result.current.counts?.model);
+    act(() => release());
+    await waitFor(() => expect(calls).toBe(4));
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.itemsById.size).toBe(2);
+  });
+
+  it("retires the failed 10-edge detail when refreshed counts recover all 50 edges", async () => {
+    const edges = Array.from({ length: 50 }, (_, i) => synthetic(String(i), rid(2 * i + 1), rid(2 * i + 2)));
+    const { props } = session(100, 0, { totalEdges: 50, edgesPreview: edges.slice(0, 10) });
+    let available = false;
+    const input: Parameters<typeof useEvtxCorrelation>[0] = {
+      ...props, status: { ...props.status, totalEdges: 50 },
+      deps: {
+        ...props.deps,
+        queryEdgePage: async (sessionId, offset) => {
+          if (!available) throw new Error("edges down");
+          return { sessionId, revision: 2, offset, totalEdges: 50, edges: edges.slice(offset),
+            nextOffset: null, serializedBytes: 4_000 };
+        },
+      },
+    };
+    const { result, rerender } = renderHook((p: typeof input) => useEvtxCorrelation(p), { initialProps: input });
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.edges).toMatchObject({ loaded: 10, complete: false, error: "edges down" });
+    available = true;
+    rerender({ ...input, needItems: false, initialPage: { ...props.initialPage } });
+    await waitFor(() => expect(result.current.counts?.edges.loaded).toBe(50));
+    expect(result.current).toMatchObject({
+      stage: "edgesOnly", hasItems: false, updating: false,
+      edges: { loaded: 50, complete: true, error: null }, scan: { state: "idle" },
+    });
+    expect(result.current.model).toBe(result.current.counts?.model);
+    expect(result.current.itemsById.size).toBe(0);
+  });
+});
 
 describe("paged correlation gap sources", () => {
   function truncated(totalSources: number) {
