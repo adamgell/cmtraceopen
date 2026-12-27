@@ -690,6 +690,183 @@ describe("a folder", () => {
     expect(correlated().map((source) => source.path)).toEqual(files);
   });
 
+  it.each([
+    "Firewall", "header-only Firewall", "ordinary", "single-dot Firewall",
+  ])("does not report a stopped Firewall watch when a folder rereads its Windows alias (%s)", async (kind) => {
+    vi.doMock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+    const { useEvtxStore } = await import("./evtx-store");
+    const previousChannels = useEvtxStore.getState().selectedChannels;
+    try {
+      useEvtxStore.getState().setSelectedChannels(new Set(["System"]));
+      const watched = files[0];
+      const alias = watched.replace(/\\/g, "/").replace(
+        "bundle", kind === "single-dot Firewall" ? "BUNDLE/." : "BUNDLE",
+      );
+      const rows = kind === "header-only Firewall" ? 0 : 3;
+      const replacement = kind === "ordinary"
+        ? { ordinaryTailSeed: alias }
+        : { firewallSessionId: "fresh-firewall" };
+      commands.openLogSourceFile.mockResolvedValueOnce({
+        ...parsed(watched), firewallSessionId: "existing-firewall",
+      });
+      dialog.open.mockResolvedValueOnce([watched]).mockResolvedValueOnce(folder);
+      expect((await addLogSource("file")).status).toBe("added");
+      const control = useLogStore.getState().beginFirewallWatch(watched, 1);
+      expect(control).toBeDefined();
+      commands.listLogSourceFolder.mockResolvedValueOnce(listing([files[1], alias]));
+      commands.parseFilesBatch.mockResolvedValueOnce([
+        parsed(files[1]), { ...parsed(alias, rows), ...replacement },
+      ]);
+
+      const outcome = await addLogSource("folder");
+
+      expect(commands.stopTail.mock.calls).toEqual([[watched, control]]);
+      expect(correlated().map(({ path, entries }) => [path, entries]))
+        .toEqual(rows ? [[alias, rows], [files[1], 2]] : [[files[1], 2]]);
+      const log = useLogStore.getState();
+      expect(log.aggregateFiles.find((file) => file.filePath === alias)).toMatchObject(replacement);
+      if (kind === "ordinary") {
+        expect(log.firewallSources[alias]).toBeUndefined();
+        log.beginOrdinaryWatches(new Map([[alias, 2]]));
+        expect(useLogStore.getState().ordinaryWatchEpochs.get(alias)).toBe(2);
+      } else {
+        expect(log.beginFirewallWatch(alias, 2)).toEqual({
+          sourceSessionId: "fresh-firewall", watchEpoch: 2,
+        });
+        expect(useLogStore.getState().firewallSources[alias]?.active).toBe(true);
+      }
+      expect(useEvtxStore.getState().selectedChannels).toEqual(new Set(["System"]));
+      expect(outcome).toEqual({ status: "added", notice: rows ? null : "one.log holds no entries." });
+    } finally {
+      useEvtxStore.getState().setSelectedChannels(previousChannels);
+      vi.doUnmock("@tauri-apps/api/event");
+    }
+  });
+
+  it.each([
+    ["windows", "folder Firewall", "cancelled"],
+    ["windows", "folder ordinary", "cancelled"],
+    ["windows", "folder inactive", "notAdded"],
+    ["windows", "single Firewall", "cancelled"],
+    ["windows", "single ordinary", "cancelled"],
+    ["linux", "single Firewall", "notAdded"],
+  ] as const)("interrupted folder warning on %s after a newer %s read", async (platform, kind, expected) => {
+    const { loadPathAsLogSource } = await import("../../lib/log-source");
+    useUiStore.setState({ currentPlatform: platform });
+    const root = platform === "windows" ? folder : "/logs/bundle";
+    const watched = platform === "windows" ? files[0] : `${root}/one.log`;
+    const winnerFolder = root.replace("bundle", "BUNDLE");
+    const alias = watched.replace(root, winnerFolder);
+    const single = kind.startsWith("single");
+    const ordinary = kind.endsWith("ordinary");
+    const other = files[1].replace(folder, winnerFolder);
+    const replacement = ordinary
+      ? { ...parsed(alias, 0), ordinaryTailSeed: alias }
+      : { ...parsed(alias, 0), firewallSessionId: "fresh-firewall" };
+    commands.openLogSourceFile.mockResolvedValueOnce({
+      ...parsed(watched), firewallSessionId: "existing-firewall",
+    });
+    dialog.open.mockResolvedValueOnce([watched]).mockResolvedValueOnce(root);
+    expect((await addLogSource("file")).status).toBe("added");
+    const original = useLogStore.getState().beginFirewallWatch(watched, 1);
+    expect(original).toBeDefined();
+    const started = deferred<void>();
+    const pending = deferred<ParseResult[]>();
+    const first = listing([watched]);
+    first.entries[0].name = "one.log";
+    commands.listLogSourceFolder.mockResolvedValueOnce({
+      ...first, source: { kind: "folder", path: root },
+    });
+    commands.parseFilesBatch.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+
+    const older = addLogSource("folder");
+    await started.promise;
+    expect(commands.stopTail).toHaveBeenCalledWith(watched, original);
+    if (single) {
+      commands.openLogSourceFile.mockResolvedValueOnce(replacement);
+      await loadPathAsLogSource(alias, { fallbackToFolder: false });
+      expect(useLogStore.getState()).toMatchObject({ sourceOpenMode: "single-file", openFilePath: alias });
+    } else {
+      commands.listLogSourceFolder.mockResolvedValueOnce({
+        ...listing([alias, other, `${winnerFolder}\\three.log`]), source: { kind: "folder", path: winnerFolder },
+      });
+      commands.parseFilesBatch.mockResolvedValueOnce([replacement, parsed(other)]);
+      await loadPathAsLogSource(winnerFolder, { preferFolder: true });
+      expect(useLogStore.getState().aggregateFiles.map((file) => file.filePath)).toEqual([alias, other]);
+    }
+    if (ordinary) {
+      useLogStore.getState().beginOrdinaryWatches(new Map([[alias, 2]]));
+    } else if (kind !== "folder inactive") {
+      expect(useLogStore.getState().beginFirewallWatch(alias, 2)).toEqual({
+        sourceSessionId: "fresh-firewall", watchEpoch: 2,
+      });
+    }
+    pending.resolve([]);
+    const outcome = await older;
+
+    expect(correlated(platform).map(({ path, entries }) => [path, entries])).toEqual(single ? [] : [[other, 2]]);
+    const live = useLogStore.getState();
+    expect(live.firewallSources[watched]).toMatchObject({ sessionId: "existing-firewall", active: false });
+    if (ordinary) {
+      expect(live.ordinaryWatchEpochs.get(alias)).toBe(2);
+    } else {
+      expect(live.firewallSources[alias]).toMatchObject({
+        sessionId: "fresh-firewall", active: kind !== "folder inactive",
+      });
+    }
+    expect(outcome).toEqual(expected === "cancelled" ? { status: "cancelled" } : {
+      status: "notAdded",
+      message: "Not added: the read was interrupted. Live updates stopped for one.log. Reopen the log to resume.",
+    });
+  });
+
+  it("reports a stopped existing Firewall watch when a mixed folder add skips its reread", async () => {
+    vi.doMock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+    const { useEvtxStore } = await import("./evtx-store");
+    const previousChannels = useEvtxStore.getState().selectedChannels;
+    try {
+      useEvtxStore.getState().setSelectedChannels(new Set(["System"]));
+      const watched = files[0];
+      const alias = watched.replace(/\\/g, "/").replace("bundle", "BUNDLE");
+      const third = `${folder}\\three.log`;
+      commands.openLogSourceFile.mockResolvedValueOnce({
+        ...parsed(watched),
+        firewallSessionId: "existing-firewall",
+      });
+      dialog.open.mockResolvedValueOnce([watched]).mockResolvedValueOnce(folder);
+      expect((await addLogSource("file")).status).toBe("added");
+      const control = useLogStore.getState().beginFirewallWatch(watched, 1);
+      expect(control).toBeDefined();
+      commands.listLogSourceFolder.mockResolvedValueOnce(listing([files[1], alias, third]));
+      commands.parseFilesBatch.mockResolvedValueOnce([parsed(files[1]), parsed(third, 1)]);
+
+      const outcome = await addLogSource("folder");
+
+      expect(commands.stopTail.mock.calls).toEqual([[watched, control]]);
+      expect(commands.stopTail.mock.invocationCallOrder[0])
+        .toBeLessThan(commands.parseFilesBatch.mock.invocationCallOrder[0]);
+      expect(useLogStore.getState().firewallSources[watched]).toMatchObject({
+        sessionId: "existing-firewall",
+        active: false,
+      });
+      expect(useLogStore.getState().entries.map((row) => row.filePath))
+        .toEqual([files[1], files[1], third]);
+      expect(correlated().map(({ path, entries }) => [path, entries]))
+        .toEqual([[third, 1], [files[1], 2]]);
+      expect(useEvtxStore.getState().selectedChannels).toEqual(new Set(["System"]));
+      expect(outcome).toEqual({
+        status: "added",
+        notice: "Not read: one.log. Live updates stopped for one.log. Reopen the log to resume.",
+      });
+    } finally {
+      useEvtxStore.getState().setSelectedChannels(previousChannels);
+      vi.doUnmock("@tauri-apps/api/event");
+    }
+  });
+
   it("names the files of the folder that could not be read", async () => {
     commands.listLogSourceFolder.mockResolvedValue(listing(files));
     commands.parseFilesBatch.mockResolvedValue([parsed(files[0])]);
