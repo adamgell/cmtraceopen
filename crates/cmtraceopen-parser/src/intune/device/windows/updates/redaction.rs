@@ -69,9 +69,11 @@ pub fn redacted_export_projection(
         // kind of tenant-bearing value this projection promises not to carry.
         mask_present(&mut observation.policy_id);
         mask_unknown_source(&mut observation.source);
-        // An error token that did not read as a code is text from the capture,
-        // wherever it sits -- policy findings cite these too.
-        mask_unreadable_error(&mut observation.error);
+        if observation.context.sensitivity == IntuneSensitivity::Restricted {
+            observation.error = None;
+        } else {
+            mask_unreadable_error(&mut observation.error);
+        }
         observation.named_data = redact_named(&observation.named_data, Some(&observation.context));
     }
 
@@ -95,7 +97,11 @@ pub fn redacted_export_projection(
             mask_present(&mut observation.activity_id);
         }
         scrub_text_option(&mut observation.title);
-        mask_unreadable_error(&mut observation.error);
+        if observation.context.sensitivity == IntuneSensitivity::Restricted {
+            observation.error = None;
+        } else {
+            mask_unreadable_error(&mut observation.error);
+        }
         observation.named_data = redact_named(&observation.named_data, Some(&observation.context));
     }
 

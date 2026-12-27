@@ -904,20 +904,49 @@ fn public_update_export_protects_raw_timestamp_text_beside_valid_utc() {
     );
 }
 
+fn export_restricted_error(scenario: &str, event_id: u32, code: &str) -> UpdateSnapshot {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_ERROR_CODE;
+
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let event = bundle
+        .events
+        .iter_mut()
+        .find(|e| e.event_id == event_id)
+        .unwrap();
+    event.context.sensitivity = IntuneSensitivity::Restricted;
+    event
+        .named_data
+        .iter_mut()
+        .find(|field| field.name.eq_ignore_ascii_case(NAMED_ERROR_CODE))
+        .unwrap()
+        .value = code.into();
+    redacted_export_projection(&analyze_fixture(&bundle)).unwrap()
+}
+
+#[test]
+fn restricted_named_error_codes_on_keyed_installs_are_indistinguishable() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let [first, second] = ["0x8024402C", "4294967295"].map(|code| {
+        let exported = export_restricted_error(scenario, 20, code);
+        assert_eq!(exported.update_chain.state, UpdateChainState::InstallFailed);
+        let transaction = &exported.update_chain.transactions[0];
+        assert_eq!(transaction.state, UpdateTransactionState::InstallFailed);
+        serde_json::to_string(&exported).unwrap()
+    });
+    assert!(
+        first == second,
+        "Restricted install errors changed the export"
+    );
+}
+
 #[test]
 fn restricted_named_error_codes_are_indistinguishable() {
-    use cmtraceopen_parser::intune::device::windows::updates::{UpdateOutcome, NAMED_ERROR_CODE};
+    use cmtraceopen_parser::intune::device::windows::updates::UpdateOutcome;
 
-    let (mut snapshot, _, _) = analyze("scan-failure");
     let codes = ["0x80070005", "4294967295"];
     let [first, second] = codes.map(|code| {
-        let scan = &mut snapshot.update_chain.unkeyed_observations[0];
-        scan.context.sensitivity = IntuneSensitivity::Restricted;
-        scan.named_data = vec![IntuneNamedValue {
-            name: NAMED_ERROR_CODE.into(),
-            value: code.into(),
-        }];
-        let exported = redacted_export_projection(&snapshot).unwrap();
+        let exported = export_restricted_error("scan-failure", 25, code);
         assert_eq!(exported.update_chain.state, UpdateChainState::ScanFailed);
         let scan = &exported.update_chain.unkeyed_observations[0];
         assert_eq!(scan.outcome, UpdateOutcome::Failed);
@@ -5595,6 +5624,43 @@ fn policy_export_protects_a_private_uri_in_the_conflict_and_finding_id() {
         assert!(!serde_json::to_string(&exported)
             .unwrap()
             .contains(private));
+    }
+}
+
+#[test]
+fn restricted_policy_delivery_error_codes_are_indistinguishable() {
+    let scenario = "csp-policy-delivery-failure";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    assert_eq!(bundle.events[0].event_id, 404);
+    bundle.events[0].context.sensitivity = IntuneSensitivity::Restricted;
+    let codes = ["0x82B00003", "0x80070005"];
+    let [first, second] = codes.map(|code| {
+        bundle.events[0]
+            .named_data
+            .iter_mut()
+            .find(|field| field.name == "HexInt1")
+            .unwrap()
+            .value = code.into();
+        let exported = redacted_export_projection(&analyze_fixture(&bundle)).unwrap();
+        assert_eq!(
+            exported.policy_chain.state,
+            PolicyChainState::DeliveryFailed
+        );
+        let failure = &exported.policy_chain.observations[0];
+        assert_eq!(failure.signal, PolicySignal::DeliveryFailed);
+        assert!(exported.findings.iter().any(|finding| {
+            finding.finding_id == format!("{POLICY_FINDING_PREFIX}/delivery-failed")
+                && finding.evidence.contains(&failure.context.evidence_ref)
+        }));
+        serde_json::to_string(&exported).unwrap()
+    });
+    assert!(
+        first == second,
+        "Restricted policy codes changed the export"
+    );
+    for code in codes {
+        assert!(!first.contains(code));
     }
 }
 

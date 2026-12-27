@@ -266,6 +266,10 @@ fn push_policy_delivery_failed(snapshot: &UpdateSnapshot, findings: &mut Vec<Int
         .observations
         .iter()
         .find(|observation| observation.signal == PolicySignal::DeliveryFailed)
+        .filter(|observation| {
+            observation.context.sensitivity
+                != crate::intune::evidence::IntuneSensitivity::Restricted
+        })
         .and_then(|observation| observation.error.clone());
     findings.push(finding(
         format!("{POLICY_FINDING_PREFIX}/delivery-failed"),

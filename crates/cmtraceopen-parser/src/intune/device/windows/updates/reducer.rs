@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::intune::common::RecordedInstant;
 use crate::intune::evidence::{
     IntuneAccessState, IntuneArtifactCoverage, IntuneArtifactStatus, IntuneEvidenceRef,
-    IntuneFindingConfidence, IntuneObservationContext, IntuneParseState, IntuneTimestampKind,
+    IntuneFindingConfidence, IntuneObservationContext, IntuneParseState, IntuneSensitivity,
+    IntuneTimestampKind,
 };
 
 use super::models::*;
@@ -1227,7 +1228,14 @@ fn terminal_error(
             return None;
         }
         let instant = context_instant(&observation.context)?;
-        Some((instant, observation.error.as_ref()))
+        // Transactions retain the failure but lose its sensitivity context.
+        // Keep its instant so an older code cannot stand in for it.
+        let error = if observation.context.sensitivity == IntuneSensitivity::Restricted {
+            None
+        } else {
+            observation.error.as_ref()
+        };
+        Some((instant, error))
     });
     let (latest, error) = failures.next()?;
     let error = error?;
