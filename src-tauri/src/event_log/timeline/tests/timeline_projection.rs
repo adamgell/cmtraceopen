@@ -176,6 +176,110 @@ fn missing_event_id_and_zero_are_distinct_observations() {
 }
 
 #[test]
+fn analysis_ipc_accepts_only_canonical_file_header_text_when_present() {
+    use crate::event_log::analysis_session::EventLogAnalysisRecordInput;
+    use serde_json::json;
+
+    let mut wire = json!({
+        "record": record(1_000, "same", EvtxLevel::Information),
+        "originalSerializedBytes": null,
+    });
+    let decode = serde_json::from_value::<EventLogAnalysisRecordInput>;
+    assert!(decode(wire.clone())
+        .unwrap()
+        .record
+        .file_header_record_id_text
+        .is_none());
+    for valid in ["0", "18446744073709551615"] {
+        wire["record"]["fileHeaderRecordIdText"] = json!(valid);
+        let input = decode(wire.clone()).unwrap();
+        assert_eq!(
+            input.record.file_header_record_id_text.as_deref(),
+            Some(valid)
+        );
+    }
+    for invalid in [
+        json!(null),
+        json!(7),
+        json!(""),
+        json!("007"),
+        json!("+7"),
+        json!("-1"),
+        json!(" 7"),
+        json!("7x"),
+        json!("18446744073709551616"),
+        json!("9".repeat(1024)),
+    ] {
+        wire["record"]["fileHeaderRecordIdText"] = invalid.clone();
+        assert!(decode(wire.clone()).is_err(), "accepted {invalid}");
+    }
+}
+
+#[test]
+fn file_headers_distinguish_observations_without_xml_record_ids() {
+    let copies = |left: &EvtxRecord, right: &EvtxRecord| {
+        use crate::event_log::analysis_session::EventLogAnalysisRecordInput;
+
+        let records = [left, right].map(|source| {
+            let wire = serde_json::json!({
+                "record": source,
+                "originalSerializedBytes": null,
+            });
+            let input: EventLogAnalysisRecordInput = serde_json::from_value(wire).unwrap();
+            assert_eq!(input.record.event_record_id, source.event_record_id);
+            assert_eq!(
+                input.record.event_record_id_text,
+                source.event_record_id_text
+            );
+            input.record
+        });
+        let timeline = build(&[], &records);
+        assert_eq!(timeline.items.len(), 2);
+        timeline
+            .items
+            .iter()
+            .filter(|item| match &item.origin {
+                TimelineOrigin::Event {
+                    observation_digest: Some(_),
+                    duplicate_of,
+                    ..
+                } => duplicate_of.is_some(),
+                _ => panic!("expected a native event observation"),
+            })
+            .count()
+    };
+    let mut first = record(1_000, "same", EvtxLevel::Information);
+    first.source_label = "Forwarded.evtx".into();
+    first.event_record_id = 0;
+    first.file_header_record_id_text = Some("7".into());
+    let mut second = first.clone();
+    second.file_header_record_id_text = Some("8".into());
+    assert_eq!(copies(&first, &first), 1);
+    assert_eq!(copies(&first, &second), 0, "distinct file positions");
+
+    let mut zero = first.clone();
+    zero.event_record_id_text = Some("0".into());
+    assert_eq!(copies(&first, &zero), 0, "missing versus explicit zero");
+    for row in [&mut first, &mut second] {
+        row.event_record_id = 100;
+        row.event_record_id_text = Some("100".into());
+    }
+    assert_eq!(copies(&first, &second), 1, "matching XML record IDs");
+
+    let mut log = record(1_000, "same", EvtxLevel::Information);
+    log.origin_kind = EvtxOriginKind::Log;
+    log.event_record_id = 0;
+    assert!(matches!(
+        origin_of(&log, 0),
+        TimelineOrigin::Log {
+            line: 0,
+            record_id: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn numbered_event_duplicates_preserve_insertion_slots() {
     let mut first = record(1_000, "first record", EvtxLevel::Information);
     let leading = Some(vec![String::new(), "value".into()]);

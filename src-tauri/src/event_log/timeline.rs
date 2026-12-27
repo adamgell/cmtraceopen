@@ -380,6 +380,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         mapped: _,
         event_record_id: _,
         event_record_id_text: _,
+        file_header_record_id_text: _,
         timestamp,
         timestamp_epoch,
         provider,
@@ -411,9 +412,22 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         user_sid,
         keywords,
     } = record;
-    let number = usable_record_id_text(record)
-        .map(|value| value.trim_start_matches('0').to_owned())
-        .unwrap_or_else(|| record.event_record_id.to_string());
+    let number = if let Some(value) = usable_record_id_text(record) {
+        value.trim_start_matches('0').to_owned()
+    } else if record.event_record_id != 0 {
+        record.event_record_id.to_string()
+    } else {
+        // Only the private observation digest uses the file position for unnumbered events.
+        let state = if record_id_text(record).is_some() {
+            "zero"
+        } else {
+            "missing"
+        };
+        match &record.file_header_record_id_text {
+            Some(header) => format!("{state}|file-header:{header}"),
+            None => state.to_owned(),
+        }
+    };
     let fields = (
         (
             number,
@@ -1362,6 +1376,7 @@ mod tests {
             // Distinct from event_id below, so a test cannot pass while reading the wrong one.
             event_record_id: 1234,
             event_record_id_text: None,
+            file_header_record_id_text: None,
             timestamp: String::new(),
             timestamp_epoch: timestamp_epoch.into(),
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"

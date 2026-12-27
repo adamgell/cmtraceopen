@@ -116,7 +116,8 @@ impl ComparisonProjection {
             level: record.level,
             timestamp: has(Field::Timestamp).then_some(record.timestamp.as_str()),
             event_record_id_text: has(Field::RecordId)
-                .then(|| canonical_event_record_id_text(record)),
+                .then(|| canonical_event_record_id_text(record))
+                .flatten(),
             computer: has(Field::Computer).then_some(record.computer.as_str()),
             task: record.task.filter(|_| has(Field::Task)),
             opcode: record.opcode.filter(|_| has(Field::Opcode)),

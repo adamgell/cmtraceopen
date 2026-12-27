@@ -166,6 +166,7 @@ pub fn record_from_parts(
         id: 0, // assigned by commands.rs after sorting
         event_record_id,
         event_record_id_text: system.event_record_id.map(|value| value.to_string()),
+        file_header_record_id_text: None,
         timestamp,
         timestamp_epoch,
         provider,
