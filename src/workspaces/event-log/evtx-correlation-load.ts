@@ -104,14 +104,16 @@ export function edgeEndpointIds(
   return ids;
 }
 
-function messageOf(error: unknown): string {
+export function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function withRetry<T>(
+/** The caller can cap remaining attempts, including the initial call. */
+export async function withRetry<T>(
   call: () => Promise<T>,
   isCancelled: () => boolean,
   sleep: (ms: number) => Promise<void>,
+  maxAttempts = EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1,
 ): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
     if (isCancelled()) throw new CorrelationLoadCancelled();
@@ -122,7 +124,11 @@ async function withRetry<T>(
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
       if (isCancelled()) throw new CorrelationLoadCancelled();
-      if (error instanceof InvalidCommandResponseError || attempt >= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT) {
+      if (
+        error instanceof InvalidCommandResponseError ||
+        attempt >= EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT ||
+        attempt + 1 >= maxAttempts
+      ) {
         throw error;
       }
       await sleep(100 * 2 ** attempt);
@@ -130,15 +136,29 @@ async function withRetry<T>(
   }
 }
 
+export function sessionKeyOf(
+  status: Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision"> | null,
+): string | null {
+  return status === null ? null : `${status.sessionId}:${status.revision}`;
+}
+
+export function sessionProblem(
+  reply: { sessionId: string; revision: number },
+  status: Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision">,
+): string | null {
+  return reply.sessionId !== status.sessionId || reply.revision !== status.revision
+    ? "The event-log analysis session changed while paging."
+    : null;
+}
+
 /** Why a reply cannot be used for this session, or null when it can. */
-function replyProblem(
+export function replyProblem(
   reply: { sessionId: string; revision: number; offset: number },
   status: Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision">,
   offset: number,
 ): string | null {
-  if (reply.sessionId !== status.sessionId || reply.revision !== status.revision) {
-    return "The event-log analysis session changed while paging.";
-  }
+  const session = sessionProblem(reply, status);
+  if (session !== null) return session;
   if (reply.offset !== offset) {
     return "The event-log analysis returned the wrong page.";
   }
