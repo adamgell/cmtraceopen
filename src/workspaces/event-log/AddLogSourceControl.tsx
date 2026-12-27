@@ -15,6 +15,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, Menu, MenuItem, MenuList, MenuPopover, MenuTrigger } from "@fluentui/react-components";
+import { useLogStore } from "../../stores/log-store";
 import { addLogSource, type AddLogSourceKind } from "./add-log-source";
 import { describeCorrelatedState } from "./evtx-channel-stats";
 
@@ -52,6 +53,9 @@ export function AddLogSourceControl({
 
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<Report | null>(null);
+  const watchNotice = useLogStore((state) => state.watchStartNotice);
+  const showWatch = watchNotice !== null;
+  const hasReport = report !== null || showWatch;
   const linkRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
 
@@ -127,15 +131,21 @@ export function AddLogSourceControl({
       <div role="alert" aria-atomic="false" style={regionStyle(report?.kind === "failure")}>
         {report?.kind === "failure" && <span>{report.message}</span>}
       </div>
-      <div role="status" aria-atomic="false" style={regionStyle(report?.kind === "notice")}>
+      <div role="status" aria-atomic="false" style={regionStyle(report?.kind === "notice" || showWatch)}>
         {report?.kind === "notice" && <><span>{report.message}</span>{" "}</>}
-        {report !== null && <span>{describeCorrelatedState(shownCount)}</span>}
+        {showWatch && <><span>{watchNotice.message}</span>{" "}</>}
+        {hasReport && <span>{describeCorrelatedState(shownCount)}</span>}
       </div>
-      {report !== null && (
+      {hasReport && (
         <Link
           as="button"
           onClick={() => {
             setReport(null);
+            if (watchNotice) {
+              useLogStore.setState((state) =>
+                state.watchStartNotice === watchNotice ? { watchStartNotice: null } : state,
+              );
+            }
             linkRef.current?.focus();
           }}
           style={{ fontSize: `${captionFontSize}px` }}
