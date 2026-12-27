@@ -26,8 +26,7 @@ function run(label: string, action: () => Promise<void>) {
   });
 }
 
-export function DsregcmdToolbarAction() {
-  const logListFontSize = useUiStore((s) => s.logListFontSize);
+function useSourceActions() {
   const {
     commandState,
     openSourceFileDialog,
@@ -42,6 +41,34 @@ export function DsregcmdToolbarAction() {
   const paste = () => run("paste", pasteDsregcmdSource);
   const openFile = () => run("open file", openSourceFileDialog);
   const openFolder = () => run("open folder", openSourceFolderDialog);
+
+  return { isBusy, capture, paste, openFile, openFolder };
+}
+
+export function DsregcmdEmptySourceActions() {
+  const { isBusy, capture, paste, openFile, openFolder } = useSourceActions();
+
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 16 }}>
+      <Button appearance="primary" icon={<Camera16Regular />} disabled={isBusy} onClick={capture}>
+        Capture now
+      </Button>
+      <Button icon={<ClipboardPaste16Regular />} disabled={isBusy} onClick={paste}>
+        Paste
+      </Button>
+      <Button icon={<DocumentText16Regular />} disabled={isBusy} onClick={openFile}>
+        Open file
+      </Button>
+      <Button icon={<FolderOpen16Regular />} disabled={isBusy} onClick={openFolder}>
+        Open folder
+      </Button>
+    </div>
+  );
+}
+
+export function DsregcmdToolbarAction() {
+  const logListFontSize = useUiStore((s) => s.logListFontSize);
+  const { isBusy, capture, paste, openFile, openFolder } = useSourceActions();
 
   const linkFontSize = Math.max(
     10,
