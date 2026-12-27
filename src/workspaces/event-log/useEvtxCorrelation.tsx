@@ -296,8 +296,6 @@ const EMPTY_RUN: RunState = {
 /** What a session has already given, so toggling `needItems` does not reload the edges. */
 interface SessionCache {
   page: EventLogAnalysisTimelinePage;
-  /** Cancelled loads can retain pages until their outstanding reply settles. */
-  load?: Promise<void>;
   edges?: LoadedEdges & { remainingBytes: number };
   counts?: ModelState & { sourceBytes: number };
   items?: LoadedLinkedItems;
@@ -348,6 +346,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   const [retryNonce, setRetryNonce] = useState(0);
   const generationRef = useRef(0);
   const cacheRef = useRef<SessionCache | null>(null);
+  // Outstanding replies can retain pages across a gap or a replacement first page.
+  const loadsRef = useRef(new Map<string, Promise<void>>());
   const retryRef = useRef(false);
 
   const sessionId = status?.sessionId ?? null;
@@ -456,8 +456,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: null,
     }));
 
-    const previousLoad = cache.load;
-    cache.load = (async () => {
+    const loads = loadsRef.current;
+    const previousLoad = loads.get(sessionKey);
+    const load = (async () => {
       try {
         if (previousLoad) await previousLoad;
         if (cancelled()) return;
@@ -640,6 +641,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         });
       }
     })();
+    loads.set(sessionKey, load);
+    const release = () => {
+      if (loads.get(sessionKey) === load) loads.delete(sessionKey);
+    };
+    void load.then(release, release);
 
     return stop;
     // `status` and `initialPage` are read through their identifiers: a new object for the same

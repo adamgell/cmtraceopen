@@ -687,7 +687,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.itemsById.size).toBe(4);
   });
 
-  it("waits for an interrupted origin lookup before rereading pages for the same revision", async () => {
+  it.each(["toggle", "pending gap", "fresh page"])("waits for an interrupted lookup in the same revision after a %s", async (change) => {
     const session = new FakeSession({ itemCount: 5, pairs: [[1, 2], [3, 4]] });
     const deps = session.deps();
     const originPage = requireFixture(deps.queryOriginItems);
@@ -712,15 +712,26 @@ describe("items (the Correlation view and the Chains tab)", () => {
     });
     await waitFor(() => expect(session.originCalls).toHaveLength(3));
     expect(result.current.nextScan?.progress?.retainedItems).toBe(2);
-    rerender({ ...props, needItems: false });
-    expect(result.current.stage).toBe("edgesOnly");
-    await act(async () => { rerender(props); });
+    let resume = props;
+    if (change === "toggle") {
+      rerender({ ...props, needItems: false });
+      expect(result.current.stage).toBe("edgesOnly");
+    } else if (change === "pending gap") {
+      rerender({ ...props, initialPage: null, pending: true });
+      expect(result.current.stage).toBe("pending");
+    } else {
+      const initialPage = { ...session.page(0, 1), edgesPreview: session.edges.slice(0, 1) };
+      resume = { ...props, initialPage };
+    }
+    await act(async () => { rerender(resume); });
+    expect.soft(session.edgeCalls).toHaveLength(0);
     expect.soft(session.originCalls.map(({ offset }) => offset)).toEqual([0, 1, 2]);
     expect(result.current.counts?.model.counts.exact).toBe(2);
 
     act(() => lastPage.open());
     await waitFor(() => expect(result.current.scan.state).toBe("complete"));
     expect(result.current.itemsById.size).toBe(4);
+    expect(session.edgeCalls).toHaveLength(change === "fresh page" ? 1 : 0);
   });
 
   it("runs the failed step again on retry and then completes", async () => {
