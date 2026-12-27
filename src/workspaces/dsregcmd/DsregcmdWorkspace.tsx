@@ -36,7 +36,7 @@ import {
   toneForPrtState,
 } from "./dsregcmd-formatters";
 import { IssueCard } from "./DiagnosticInsightsCard";
-import { FactsTable } from "./FactGroupRenderer";
+import { FactsSection } from "./FactGroupRenderer";
 import { DsregcmdVerdict } from "./DsregcmdVerdict";
 import {
   SectionFrame,
@@ -477,42 +477,12 @@ export function DsregcmdWorkspace() {
         </div>
 
         <div id={dsregcmdSectionDomId("facts")} data-dsregcmd-section="facts">
-        <SectionFrame
-          title="Facts by Group"
-          caption="Backend-extracted facts organized for quick review rather than raw line order."
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "flex-end",
-              marginBottom: "12px",
-            }}
-          >
-            <Button
-              appearance={showNotReported ? "primary" : "secondary"}
-              onClick={() => setShowNotReported(!showNotReported)}
-            >
-              {showNotReported
-                ? "Hide not reported fields"
-                : "Show not reported fields"}
-            </Button>
-          </div>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))",
-              gap: "12px",
-            }}
-          >
-            {factGroups.map((group) => (
-              <FactsTable
-                key={group.id}
-                group={group}
-                showNotReported={showNotReported}
-              />
-            ))}
-          </div>
-        </SectionFrame>
+          <FactsSection
+            groups={factGroups}
+            diagnostics={diagnostics}
+            showNotReported={showNotReported}
+            setShowNotReported={setShowNotReported}
+          />
         </div>
 
         <div id={dsregcmdSectionDomId("timeline")} data-dsregcmd-section="timeline">
@@ -667,7 +637,7 @@ export function DsregcmdWorkspace() {
               title="NGC readiness"
               detail={qualifyByCaptureConfidence(
                 confidence.confidence,
-                `NGC is ${formatBool(result.facts.userState.ngcSet)}, policy enabled is ${getPolicyDisplayValue(result.facts.userState.policyEnabled, result.policyEvidence.policyEnabled)}, PreReq Result is ${formatValue(result.facts.registration.preReqResult)}, and device eligible is ${formatBool(result.facts.userState.deviceEligible)}.`,
+                `NGC is ${formatBool(result.facts.userState.ngcSet)}, policy enabled is ${formatValue(getPolicyDisplayValue(result.facts.userState.policyEnabled, result.policyEvidence.policyEnabled))}, PreReq Result is ${formatValue(result.facts.registration.preReqResult)}, and device eligible is ${formatBool(result.facts.userState.deviceEligible)}.`,
               )}
               tone={toneForNgcReadiness(result)}
             />
