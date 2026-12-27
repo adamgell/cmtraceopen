@@ -69,6 +69,8 @@ export interface ScopeDisclosureInput {
   visibleCount: number | null;
   /** Archived text rows in the record grid, separate from open log entries. */
   visibleTextCount?: number;
+  /** The session omits one or more loaded archive text rows. */
+  archivedTextScoped?: true;
   /** Events loaded. */
   loadedCount: number;
   /** Text-log entries in the session. */

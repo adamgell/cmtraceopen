@@ -475,6 +475,7 @@ export function readWindowFacts(input: DockModelInput): WindowFacts {
         : items;
   const scopeNarrowed =
     pairedCounts === null ||
+    pairedCounts.scope?.archivedTextScoped === true ||
     pairedCounts.scope?.textLogsScoped === true ||
     scopeDisclosure(pairedCounts.scope) !== null;
   return {

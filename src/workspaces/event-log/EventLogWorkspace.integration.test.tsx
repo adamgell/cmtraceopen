@@ -679,6 +679,40 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       );
     });
 
+    it("keeps the open-log warning when a finding hides an event and an archive row", async () => {
+      const { EvtxInsightsRail } = await vi.importActual<typeof import("./EvtxInsightsRail")>("./EvtxInsightsRail");
+      mocks.rail.mockImplementation((props) => <EvtxInsightsRail {...props} />);
+      const event = timed(1);
+      const channel = "sample.zip::Client.log";
+      seed([event, timed(2), { ...timed(3), originKind: "log", eventId: 0, channel, sourceLabel: channel }]);
+      useEvtxStore.setState({
+        selectedChannels: new Set(["Application", channel]),
+        loadedChannels: new Set(["Application", channel]),
+      });
+      const entries = [textLog(LOG_A, 1), textLog(LOG_B, 2)];
+      useLogStore.setState({ entries, sourceOpenMode: "merged" });
+      expect(useEvtxStore.getState().setRecordScope(scopeOf(event))).toBe(true);
+      const result = analysisResult();
+      const totals = { logItems: entries.length, totalItems: 1 + entries.length };
+      mocks.buildAnalysis.mockResolvedValue({
+        status: { ...result.status, ...totals },
+        initialPage: { ...result.initialPage, ...totals },
+        diagnosis: {
+          findings: [], evidence: [], coverageGaps: [], correlations: [], events: [],
+          overview: {
+            outcome: "noFindings", headline: "No findings", findingCount: 0, actionableFindingCount: 0,
+            coverageGapCount: 0, evidenceCount: 0, correlationCount: 0, errorTokenEventCount: 0,
+          },
+        },
+      });
+
+      render(<EventLogWorkspace />);
+      const panel = () => screen.getByLabelText("Operational diagnosis");
+      await waitFor(() => expect(panel()).toHaveTextContent("Scoped to 1 visible event, 2 open log entries"));
+      expect(mocks.buildAnalysis).toHaveBeenLastCalledWith(expect.objectContaining({ records: [event], entries }));
+      expect(panel()).toHaveTextContent("Text logs are not scoped.");
+    });
+
     it("builds the first session from only the scoped events", async () => {
       const events = [1, 2, 3, 4].map(timed);
       seed(events);
