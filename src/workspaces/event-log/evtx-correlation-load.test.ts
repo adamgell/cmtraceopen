@@ -15,12 +15,14 @@ import type {
   EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { classifyCoverageGaps, gapsClearCompleteness } from "./evtx-correlation-gaps";
 import {
   CORRELATION_EDGE_PAGE_SIZE,
   CorrelationLoadCancelled,
   edgeEndpointIds,
   knownTotal,
   loadAnalysisEdges,
+  loadGapSources,
   loadLinkedItems,
   modelEdgeTotal,
   type CorrelationLoadDeps,
@@ -206,6 +208,92 @@ describe("edgeEndpointIds", () => {
     ]);
     // The third relation has no second endpoint, so only "e" is named.
     expect([...ids].sort()).toEqual(["a", "b", "c", "d", "e"]);
+  });
+});
+
+describe("loadGapSources", () => {
+  const session = new FakeSession({ itemCount: 101, edgeCount: 0, revision: 7 });
+  const status = { ...session.status(), totalCoverageGaps: 104 };
+  const origins = session.items.map(({ origin }) => ({ source: timelineOriginId(origin) }));
+  const first = { sources: origins.slice(0, 100), totalSources: 103 };
+  const next = {
+    sessionId: SESSION, revision: 7, offset: 100, totalSources: 103,
+    sources: [{ source: "timeline-item-projection" }],
+  };
+  const candidate = requireFixture(origins[100]);
+  const last = { ...next, offset: 101, sources: [candidate, { source: "correlation" }] };
+
+  function load(queryGapSources: Required<CorrelationLoadDeps>["queryGapSources"], prefix = first) {
+    return loadGapSources(status, prefix, { ...session.deps(), queryGapSources }, never, 0);
+  }
+
+  it("does not sleep or query when already cancelled", async () => {
+    const sleep = vi.fn(session.sleep);
+    const queryGapSources = vi.fn();
+    const deps = { ...session.deps(), sleep, queryGapSources };
+    await expect(loadGapSources(status, first, deps, () => true, 25))
+      .rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(queryGapSources).not.toHaveBeenCalled();
+  });
+
+  it("rejects a complete source list when cancelled during the settle delay", async () => {
+    const complete = { ...first, sources: [...first.sources, ...next.sources, ...last.sources] };
+    const sleep = vi.fn(session.sleep);
+    const queryGapSources = vi.fn();
+    const deps = { ...session.deps(), sleep, queryGapSources };
+    const isCancelled = () => sleep.mock.calls.length > 0;
+    await expect(loadGapSources(status, complete, deps, isCancelled, 25))
+      .rejects.toBeInstanceOf(CorrelationLoadCancelled);
+    expect(sleep.mock.calls).toEqual([[25]]);
+    expect(queryGapSources).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { source: "correlation", global: true },
+    { source: "timeline-message-projection", global: false },
+  ])("resolves the final candidate and $source after a 100-source prefix", async ({ source, global }) => {
+    const prefix = [...first.sources, ...next.sources];
+    const partial = classifyCoverageGaps(prefix, first.totalSources);
+    expect(partial).toMatchObject({ global: false, previewCut: true });
+    expect(gapsClearCompleteness(partial)).toBe(true);
+
+    const finalPage = { ...last, sources: [candidate, { source }] };
+    const query = vi.fn().mockResolvedValueOnce(next).mockResolvedValueOnce(finalPage);
+    const loaded = await load(query);
+    expect(query.mock.calls).toEqual([[SESSION, 7, 100], [SESSION, 7, 101]]);
+    expect(loaded).toEqual({ sources: [...prefix, ...finalPage.sources], totalSources: 103 });
+    if (!loaded || typeof loaded === "string") throw new Error("Expected complete source evidence");
+    const gaps = classifyCoverageGaps(loaded.sources, loaded.totalSources);
+    expect(gaps).toEqual({
+      global, previewCut: false, originIds: new Set(origins.map((row) => row.source)),
+    });
+    expect(gapsClearCompleteness(gaps)).toBe(global);
+  });
+
+  it.each([
+    { problem: "wrong session", change: { sessionId: "00000000-0000-4000-8000-000000000960" } },
+    { problem: "wrong revision", change: { revision: 8 } },
+    { problem: "wrong offset", change: { offset: 100 } },
+    { problem: "changed total", change: { totalSources: 104 } },
+    { problem: "repeated prefix source", change: { sources: [candidate, requireFixture(origins[0])] } },
+    { problem: "repeated continuation source", change: { sources: [candidate, ...next.sources] } },
+  ])("rejects the final page with a $problem", async ({ change }) => {
+    const query = vi.fn().mockResolvedValueOnce(next).mockResolvedValueOnce({ ...last, ...change });
+    expect(await load(query)).toBe("rejected");
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { problem: "duplicate name", change: { sources: [requireFixture(origins[1]), ...first.sources.slice(1)] } },
+    { problem: "empty name", change: { sources: [{ source: "" }, ...first.sources.slice(1)] } },
+    { problem: "total below the prefix length", change: { totalSources: 99 } },
+    { problem: "unknown total", change: { totalSources: Number.NaN } },
+    { problem: "fractional total", change: { totalSources: 102.5 } },
+  ])("keeps coverage unknown without paging a first prefix with a $problem", async ({ change }) => {
+    const query = vi.fn().mockResolvedValueOnce(next).mockResolvedValueOnce(last);
+    expect(await load(query, { ...first, ...change })).toBeNull();
+    expect(query).not.toHaveBeenCalled();
   });
 });
 
