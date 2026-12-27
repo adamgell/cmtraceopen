@@ -2284,6 +2284,8 @@ export interface EventLogAnalysisTimelineWindow {
   totalItems: number;
   /** Every item inside the closed window, returned or not. */
   windowItems: number;
+  /** All in-window items strictly before the midpoint, including omitted items. */
+  windowItemsBeforeCenter: number;
   omittedItems: number;
   items: TimelineItem[];
   serializedBytes: number;
@@ -2481,7 +2483,7 @@ function decodeEventLogAnalysisTimelinePage(
 
 function analysisInteger(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2499,19 +2501,28 @@ function decodeEventLogAnalysisTimelineWindow(
   const window = analysisRecord(value, "window");
   const sessionId = analysisSessionId(window.sessionId, "window.sessionId");
   if (!Array.isArray(window.items)) {
-    throw new Error("Invalid event-log analysis response: window.items");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: window.items");
   }
-  const items = assertUnifiedTimelineShape({
-    items: window.items,
-    unplaced: [],
-    edges: [],
-    coverageGaps: [],
-  }).items;
+  let items: EventLogAnalysisTimelineWindow["items"];
+  try {
+    items = assertUnifiedTimelineShape({
+      items: window.items,
+      unplaced: [],
+      edges: [],
+      coverageGaps: [],
+    }).items;
+  } catch {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: window.items");
+  }
   const startMs = analysisInteger(window.startMs, "window.startMs");
   const endMs = analysisInteger(window.endMs, "window.endMs");
   const offset = analysisCount(window.offset, "window.offset");
   const totalItems = analysisCount(window.totalItems, "window.totalItems");
   const windowItems = analysisCount(window.windowItems, "window.windowItems");
+  const windowItemsBeforeCenter = analysisCount(
+    window.windowItemsBeforeCenter,
+    "window.windowItemsBeforeCenter",
+  );
   const omittedItems = analysisCount(
     window.omittedItems,
     "window.omittedItems",
@@ -2525,14 +2536,19 @@ function decodeEventLogAnalysisTimelineWindow(
     startMs > endMs ||
     offset + windowItems > totalItems ||
     items.length + omittedItems !== windowItems ||
+    windowItemsBeforeCenter > windowItems ||
     items.some(
-      (item) => item.timestampMs < startMs || item.timestampMs > endMs,
+      (item, index) =>
+        item.timestampMs < startMs ||
+        item.timestampMs > endMs ||
+        (item.timestampMs - startMs < endMs - item.timestampMs) !==
+          (index < windowItemsBeforeCenter),
     ) ||
     (omittedItems > 0 && nextOffset !== consumedOffset) ||
     (omittedItems === 0 && nextOffset !== null) ||
     (windowItems > 0 && items.length === 0)
   ) {
-    throw new Error("Invalid event-log analysis response: window.nextOffset");
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: window.nextOffset");
   }
   return {
     sessionId,
@@ -2543,6 +2559,7 @@ function decodeEventLogAnalysisTimelineWindow(
     nextOffset,
     totalItems,
     windowItems,
+    windowItemsBeforeCenter,
     omittedItems,
     items,
     serializedBytes: analysisPageSerializedBytes(window.serializedBytes),
