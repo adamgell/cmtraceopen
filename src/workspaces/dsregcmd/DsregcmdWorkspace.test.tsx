@@ -14,13 +14,18 @@ import { contrastRatio, readableOn } from "../../lib/color-contrast";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 
+const commandState = vi.hoisted(() => ({ canRefresh: false, canOpenSources: true }));
+const sourceActions = vi.hoisted(() => ({
+  openSourceFileDialog: vi.fn().mockResolvedValue(undefined),
+  openSourceFolderDialog: vi.fn().mockResolvedValue(undefined),
+  pasteDsregcmdSource: vi.fn().mockResolvedValue(undefined),
+  captureDsregcmdSource: vi.fn().mockResolvedValue(undefined),
+}));
+
 vi.mock("../../hooks/use-app-actions", () => ({
   useAppActions: () => ({
-    openSourceFileDialog: vi.fn(),
-    openSourceFolderDialog: vi.fn(),
-    pasteDsregcmdSource: vi.fn(),
-    captureDsregcmdSource: vi.fn(),
-    commandState: { canRefresh: false },
+    ...sourceActions,
+    commandState,
     refreshActiveSource: vi.fn(),
   }),
 }));
@@ -572,13 +577,42 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.queryByRole("button", { name: NO_HEADER_BUTTONS })).toBeNull();
   });
 
-  it("renders no workspace header row in the empty state", () => {
-    useDsregcmdStore.getState().clear();
+  const emptyActions = [
+    { name: "Capture now", action: sourceActions.captureDsregcmdSource },
+    { name: "Paste", action: sourceActions.pasteDsregcmdSource },
+    { name: "Open file", action: sourceActions.openSourceFileDialog },
+    { name: "Open folder", action: sourceActions.openSourceFolderDialog },
+  ];
+
+  it.each(emptyActions)("empty-state $name runs only its source action", ({ name, action }) => {
     render(<DsregcmdWorkspace />);
 
     expect(screen.queryByText("dsregcmd Workspace")).toBeNull();
-    expect(screen.queryByRole("button", { name: NO_HEADER_BUTTONS })).toBeNull();
-    expect(screen.getByText("No dsregcmd source loaded")).toBeInTheDocument();
+    expect(screen.getByText("No dsregcmd source loaded")).toBeVisible();
+    const button = screen.getByRole("button", { name });
+    expect(button).toBeVisible();
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    for (const handler of Object.values(sourceActions)) {
+      expect(handler).toHaveBeenCalledTimes(handler === action ? 1 : 0);
+    }
+  });
+
+  it("disables empty-state load buttons when sources cannot be opened", () => {
+    commandState.canOpenSources = false;
+    try {
+      render(<DsregcmdWorkspace />);
+      for (const { name } of emptyActions) {
+        const button = screen.getByRole("button", { name });
+        expect(button).toBeDisabled();
+        fireEvent.click(button);
+      }
+      for (const handler of Object.values(sourceActions)) {
+        expect(handler).not.toHaveBeenCalled();
+      }
+    } finally {
+      commandState.canOpenSources = true;
+    }
   });
 
   it("DSREG-006 shows export controls for JSON, status, summary, and raw input", () => {
