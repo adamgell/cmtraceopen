@@ -8,6 +8,7 @@ import {
 } from "./event-analysis-session";
 import { countByLevel, countScopeReferences, EVTX_LEVELS } from "./evtx-filter";
 import {
+  buildEvidenceIndex,
   buildSameIdSeries,
   correlationBreakdown,
   describeScopeCounts,
@@ -276,6 +277,122 @@ describe("findRecordById", () => {
     expect(findRecordById(records, 7)).toBe(records[2]);
     expect(findRecordById(records, 99)).toBeNull();
     expect(findRecordById(records, null)).toBeNull();
+  });
+});
+
+describe("event record identity", () => {
+  it("indexes native timeline compaction of decimal text on unprojected events", async () => {
+    const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
+    const exact = "1001".padStart(limit, "0");
+    const over = `0${exact}`;
+    const records = [
+      record(1, { eventRecordIdText: exact }),
+      record(2, { eventRecordId: 1001, eventRecordIdText: over }),
+    ];
+    const append = vi.mocked(appendEventLogAnalysisChunk);
+    const start = append.mock.calls.length;
+    await buildEventLogAnalysisSession({ records, entries: [], coverageGaps: [] });
+    const sent = append.mock.calls.slice(start).flatMap(([, chunk]) => chunk ?? []);
+    expect(sent.map(({ record, originalSerializedBytes }) => [
+      record.eventRecordIdText, originalSerializedBytes,
+    ])).toEqual([[exact, null], [over, null]]);
+
+    const index = buildEvidenceIndex(records);
+    expect.soft(index.candidates(100, exact)).toEqual([records[0]]);
+    expect.soft(index.candidates(100, boundUtf8WithDigest(over, limit))).toEqual([records[1]]);
+    expect.soft(index.candidates(100, over)).toEqual([]);
+    expect.soft(index.candidates(100, "1001")).toEqual([]);
+  });
+
+  it("indexes the numeric identity retained after transport projects oversized decimal text", async () => {
+    const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
+    const exact = "1001".padStart(limit, "0");
+    const safe = `0${exact}`;
+    const unsafe = "18446744073709551615".padStart(limit + 1, "0");
+    const rawXml = "x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT);
+    const records = [
+      record(1),
+      record(2, { eventRecordId: 1001, eventRecordIdText: safe, rawXml }),
+      record(3, { eventRecordId: Number(unsafe), eventRecordIdText: unsafe, rawXml }),
+      record(4, { eventRecordId: 1001, eventRecordIdText: exact }),
+    ];
+    const append = vi.mocked(appendEventLogAnalysisChunk);
+    const start = append.mock.calls.length;
+    await buildEventLogAnalysisSession({ records, entries: [], coverageGaps: [] });
+    const sent = append.mock.calls.slice(start).flatMap(([, chunk]) => chunk ?? []);
+    expect(sent.map(({ record, originalSerializedBytes }) => [
+      record.eventRecordId, record.eventRecordIdText, originalSerializedBytes !== null,
+    ])).toEqual([
+      [1001, undefined, false],
+      [1001, boundUtf8WithDigest(safe, limit), true],
+      [Number.MAX_SAFE_INTEGER + 1, boundUtf8WithDigest(unsafe, limit), true],
+      [1001, exact, false],
+    ]);
+
+    const index = buildEvidenceIndex(records);
+    const ids = (text: string) => index.candidates(100, text).map((row) => row.id);
+    expect.soft(ids("1001")).toEqual([1, 2]);
+    expect.soft(ids(exact)).toEqual([4]);
+    expect.soft(ids(safe)).toEqual([]);
+    expect.soft(ids(unsafe)).toEqual([]);
+    expect.soft(ids(String(Number.MAX_SAFE_INTEGER + 1))).toEqual([]);
+  });
+
+  it("withholds a safe decimal citation for an unsafe numeric input at the cited position", () => {
+    const row = record(1, { eventRecordId: Number.MAX_SAFE_INTEGER + 1, eventRecordIdText: "1001" });
+    const finding = findingWith(evidence({ inputRecordIndex: 0, recordId: 1001, recordIdText: "1001" }));
+    expect.soft(findingForRecord([finding], row, [row])).toBeNull();
+    expect(scopeForFinding(finding, [row], false)).toMatchObject({
+      records: [], references: [], counts: { unattributed: 1, notLoaded: 0 },
+    });
+  });
+
+  it("keeps exact decimal text distinct even when the numeric IDs coincide", () => {
+    const texts = ["1001", "0001001", "9007199254740992", "9007199254740993", "18446744073709551615"];
+    const rows = texts.map((text, id) => record(id, { eventRecordId: Number(text), eventRecordIdText: text }));
+    const index = buildEvidenceIndex(rows);
+    for (const [i, text] of texts.entries()) {
+      const candidates = index.candidates(100, text);
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0]).toBe(rows[i]);
+    }
+  });
+
+  it("keeps rewritten competitors in input order only under the native numeric identity", () => {
+    const conflict = record(3, { eventRecordId: 1001, eventRecordIdText: "1002" });
+    const numeric = record(1);
+    const padded = record(4, { eventRecordId: 1001, eventRecordIdText: " 1002" });
+    const exact = record(2, { eventRecordId: 1001, eventRecordIdText: "1001" });
+    const rows = [conflict, numeric, padded, exact];
+    const index = buildEvidenceIndex(rows);
+    expect(index.candidates(100, "1001")).toEqual(rows);
+    expect(index.candidates(100, "1002")).toEqual([]);
+    const finding = findingWith(evidence({ inputRecordIndex: 0 }));
+    expect(scopeForFinding(finding, rows, false).records).toEqual([]);
+  });
+
+  it("separates EventID zero from absent EventID and excludes archived logs", () => {
+    const zero = record(1, { eventId: 0 });
+    const missing = record(2, { eventId: 0, eventIdMissing: true, eventRecordId: 1001 });
+    const log = record(3, { eventId: 0, originKind: "log", eventRecordId: 1001 });
+    const index = buildEvidenceIndex([missing, log, zero]);
+    expect(index.candidates(0, "1001")).toEqual([zero]);
+    expect(index.candidates(null, "1001")).toEqual([missing]);
+  });
+
+  it("withholds unnumbered, unsendable and unsafe identities without usable exact text", () => {
+    const unsafe = Number.MAX_SAFE_INTEGER + 1;
+    const index = buildEvidenceIndex([
+      record(1, { eventRecordId: 0, eventRecordIdText: "0" }),
+      record(2, { eventRecordId: 0 }),
+      record(3, { eventRecordId: 0, eventRecordIdText: "1001" }),
+      record(4, { eventRecordId: unsafe }),
+      record(5, { eventRecordId: unsafe, eventRecordIdText: "1001" }),
+      record(6, { eventRecordId: unsafe, eventRecordIdText: "18446744073709551616" }),
+    ]);
+    for (const text of ["0", "1001", String(unsafe), "18446744073709551616"]) {
+      expect(index.candidates(100, text)).toEqual([]);
+    }
   });
 });
 

@@ -4,6 +4,11 @@
  * `summarizeRecords` takes its level counts from `countByLevel` in `evtx-filter.ts`, the count the
  * filter row's toggles show, so the rail and the filter row cannot disagree about one.
  */
+import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
+import {
+  EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
+  isAnalysisRecordProjected,
+} from "./event-analysis-session";
 import {
   countByLevel,
   countScopeReferences,
@@ -203,17 +208,69 @@ const ENGINE_MAX_SAFE_EVENT_RECORD_ID = Number.MAX_SAFE_INTEGER;
 const U64_MAX = BigInt("18446744073709551615");
 
 /**
- * Whether the engine refuses this identity (`diagnosis_record_identity`, event_log/commands.rs):
- * text that is empty or not all ASCII digits (padding counts, so " 7" is refused), text outside
- * u64, text that differs from a numeric id the transport could carry exactly, or a numeric id past
- * 2^53 - 1 with no text. `sentId` is the number the transport sends.
+ * Rust checks supplied decimal u64 text against every safe number. For an unsafe
+ * number, IPC refuses safe decimal text and Rust requires exact u64 text.
  */
-function isMalformedEngineIdentity(text: string | null, sentId: number): boolean {
-  if (text === null) return sentId > ENGINE_MAX_SAFE_EVENT_RECORD_ID;
+function isMalformedEngineIdentity(text: string | null, numeric: number): boolean {
+  if (text === null) return numeric > ENGINE_MAX_SAFE_EVENT_RECORD_ID;
   if (!/^[0-9]+$/.test(text)) return true;
   const parsed = BigInt(text);
   if (parsed > U64_MAX) return true;
-  return sentId <= ENGINE_MAX_SAFE_EVENT_RECORD_ID && parsed !== BigInt(sentId);
+  return numeric <= ENGINE_MAX_SAFE_EVENT_RECORD_ID
+    ? parsed !== BigInt(numeric)
+    : parsed <= BigInt(ENGINE_MAX_SAFE_EVENT_RECORD_ID);
+}
+
+/** Navigation requires the submitted identity to survive validation and transport projection. */
+export function hasExactTimelineIdentity(record: EvtxRecord): boolean {
+  const numeric = record.eventRecordId;
+  const text = record.eventRecordIdText ?? null;
+  if (!isWindowsEvent(record) || !Number.isInteger(numeric) || numeric < 0) return false;
+  if (isMalformedEngineIdentity(text, numeric)) return false;
+  if (text === null) return true;
+  // Compare the original number before IPC replaces unsafe numbers with 2^53.
+  return Number(text) === numeric
+    && (text.length <= EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT || !isAnalysisRecordProjected(record));
+}
+
+/** The identity retained by the native timeline for a submitted Windows event. */
+export function timelineRecordIdentity(record: EvtxRecord): string | null {
+  const numeric = record.eventRecordId;
+  if (!isWindowsEvent(record) || !Number.isInteger(numeric) || numeric <= 0) return null;
+  const text = record.eventRecordIdText ?? null;
+  if (text !== null && !isMalformedEngineIdentity(text, numeric)) {
+    // Valid IDs contain only ASCII digits, so their length is their UTF-8 byte count.
+    if (text.length <= EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT) return text;
+    // Rust compacts valid text after validation. Transport projection adds a
+    // nondecimal suffix before validation, which triggers sanitization instead.
+    if (!isAnalysisRecordProjected(record)) {
+      return boundUtf8WithDigest(text, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+    }
+  }
+  // Absent or malformed text leaves only a safe positive numeric identity.
+  return Number.isSafeInteger(numeric) ? String(numeric) : null;
+}
+
+/**
+ * Timeline candidates in submission order. Even a single candidate cannot
+ * authorize navigation. Diagnosis references use their native input position.
+ */
+export function buildEvidenceIndex(records: readonly EvtxRecord[]) {
+  const buckets = new Map<string, EvtxRecord[]>();
+  const key = (eventId: number | null, identity: string) => `${eventId}:${identity}`;
+  for (const record of records) {
+    const identity = timelineRecordIdentity(record);
+    if (identity === null) continue;
+    const id = key(record.eventIdMissing ? null : record.eventId, identity);
+    const bucket = buckets.get(id);
+    if (bucket) bucket.push(record);
+    else buckets.set(id, [record]);
+  }
+  return {
+    candidates(eventId: number | null, identity: string): readonly EvtxRecord[] {
+      return buckets.get(key(eventId, identity)) ?? [];
+    },
+  };
 }
 
 /** Only the original submitted array gives a native position meaning. Display fields are labels. */
