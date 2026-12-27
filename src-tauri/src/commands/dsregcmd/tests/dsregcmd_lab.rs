@@ -438,6 +438,96 @@ fn synthetic_bundle_report_includes_critical_events() {
     assert_eq!(report.linked_pair_count, 1);
 }
 
+fn check_status_collision_export(
+    status: &str,
+    computer: &str,
+    check_raw: impl FnOnce(&DsregcmdAnalysisResult),
+) {
+    let bundle = super::build_shareable_export_fixture();
+    let root = bundle.path().to_str().unwrap();
+    let status_path = super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/");
+    fs::write(bundle.path().join(&status_path), status).unwrap();
+    let export = |destination: &tempfile::TempDir| {
+        let _guard = dsregcmd_test_env_lock().lock().unwrap();
+        super::export_dsregcmd_shareable_bundle_blocking(root, destination.path().to_str().unwrap())
+    };
+
+    // The same status exports successfully before changing only the event computer.
+    let control = tempfile::tempdir().unwrap();
+    let exported = export(&control).expect("export with an unrelated hostname");
+    assert!(PathBuf::from(exported.bundle_path)
+        .join(&status_path)
+        .is_file());
+
+    let events_path = bundle.path().join(ARTIFACT_EVENT_LOGS);
+    let mut events: serde_json::Value =
+        serde_json::from_slice(&fs::read(&events_path).unwrap()).unwrap();
+    events["entries"][0]["computer"] = computer.into();
+    super::write_bundle_json(&events_path, &events);
+    let raw = {
+        let _guard = dsregcmd_test_env_lock().lock().unwrap();
+        analyze_dsregcmd_blocking(status, Some(root)).expect("analyze the original capture")
+    };
+    check_raw(&raw);
+
+    let snapshot = || {
+        let mut paths = Vec::new();
+        super::collect_files_for_test(bundle.path(), &mut paths);
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|path| (fs::read(&path).unwrap(), path))
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    let destination = tempfile::tempdir().unwrap();
+    let error = export(&destination).expect_err("masking would change the diagnosis");
+    assert!(matches!(&error, crate::error::AppError::InvalidInput(_)));
+    assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+    assert!(snapshot() == before, "the raw capture changed");
+
+    let display = error.to_string();
+    let payload = tauri::ipc::InvokeError::from(error).0;
+    for message in [display, payload.to_string()] {
+        let message = message.to_ascii_lowercase();
+        assert!(!message.contains(&computer.to_ascii_lowercase()));
+        for path in [bundle.path(), destination.path()] {
+            let private_name = path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            assert!(!message.contains(&private_name));
+        }
+    }
+}
+
+#[test]
+fn synthetic_status_collision_refuses_lost_ad_connectivity_failure() {
+    check_status_collision_export(
+        "AzureAdJoined : NO\nAD Connectivity Test : FAIL [0x54b]\n",
+        "FAIL.corp.contoso.com",
+        |raw| {
+            assert!(raw
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "ad-connectivity-failed"));
+        },
+    );
+}
+
+#[test]
+fn synthetic_status_collision_refuses_invented_device_auth_failure() {
+    check_status_collision_export(
+        "AzureAdJoined : YES\nDeviceAuthStatus : SUCCESS\n",
+        "SUCCESS.corp.contoso.com",
+        |raw| {
+            assert!(raw.facts.device_details.device_auth_status.is_some());
+            assert!(!raw.diagnostics.iter().any(|d| d.id == "device-auth-failed"));
+        },
+    );
+}
+
 #[test]
 fn synthetic_shareable_write_error_keeps_private_paths_out() {
     let parent = tempfile::tempdir().unwrap();

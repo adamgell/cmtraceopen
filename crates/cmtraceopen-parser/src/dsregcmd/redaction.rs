@@ -843,12 +843,60 @@ pub fn redacted_bundle_artifacts(
                 return Err(error.into());
             }
 
+            if is_status && text != artifact.text {
+                check_status_outcome(&artifact.text, &text, evaluated_at)?;
+            }
+
             Ok(DsregcmdBundleArtifact {
                 relative_path: artifact.relative_path,
                 text,
             })
         })
         .collect()
+}
+
+/// Re-evaluate each status file at the same instant. Identity and narrative text
+/// may change, but typed values and field presence must survive.
+fn check_status_outcome(
+    source: &str,
+    projected: &str,
+    evaluated_at: Timestamp,
+) -> Result<(), String> {
+    const ERROR: &str = "Cannot export bundle without preserving status diagnostics and coverage";
+
+    fn omit_fact_text(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => text.clear(),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(omit_fact_text),
+            _ => {}
+        }
+    }
+
+    let outcome = |text: &str| {
+        let result =
+            super::analyze_text_preserving_local_values(text, evaluated_at).map_err(|_| ERROR)?;
+        let mut facts = serde_json::to_value(result.facts).map_err(|_| ERROR)?;
+        omit_fact_text(&mut facts);
+        let derived = serde_json::to_value(result.derived).map_err(|_| ERROR)?;
+        let findings = result
+            .diagnostics
+            .into_iter()
+            .map(|d| {
+                (
+                    d.id,
+                    d.severity,
+                    d.category,
+                    d.related_error_codes,
+                    d.evidence.len(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok::<_, &str>((facts, derived, findings))
+    };
+    if outcome(source)? != outcome(projected)? {
+        return Err(ERROR.into());
+    }
+    Ok(())
 }
 
 /// Project one artifact's text, a line at a time.
@@ -2500,16 +2548,11 @@ mod tests {
         ("user SID", USER_SID),
     ];
 
-    /// The bundle's command output, carrying one identifier of every class this
-    /// projection masks and the SID spelling that makes the
-    /// built-in-Administrator rule fire from the *raw* working copy.
-    ///
-    /// The join flags are the ones that rule is gated on — it reports only a
-    /// device that did not reach Azure AD Join — so a SID reaching this fixture
-    /// is observable as a verdict rather than as a field.
+    /// An already joined device can mask the built-in Administrator SID without
+    /// losing a diagnosis. The refusal test changes only the Azure AD join flag.
     fn bundle_capture() -> String {
         format!(
-            "\n AzureAdJoined : NO\n \
+            "\n AzureAdJoined : YES\n \
              DomainJoined : YES\n \
              TenantId : {BUNDLE_TENANT_ID}\n \
              TenantName : {BUNDLE_TENANT_DOMAIN}\n \
@@ -2718,7 +2761,7 @@ mod tests {
     #[test]
     fn minimal_capture_still_classifies_optional_bundle_evidence() {
         let projected = redacted_bundle_artifacts(
-            "AzureAdJoined : NO",
+            "AzureAdJoined : YES",
             bundle_evidence(),
             unprojected_bundle_artifacts(),
             evaluated_at(),
@@ -2755,14 +2798,29 @@ mod tests {
         }
     }
 
-    /// The acceptance criteria's second half: the analyzer still reaches its
-    /// existing verdicts, because the projection is built *from* the raw values
-    /// at the hand-off rather than written back over the working copy.
+    /// On an unjoined device, masking the same SID loses the Administrator
+    /// finding. Refuse the export and keep the original verdict available.
     #[test]
     fn projecting_the_hand_off_leaves_the_raw_bundle_reaching_its_verdicts() {
-        let analysis =
-            analyze_text_with_evidence(&bundle_capture(), bundle_evidence(), evaluated_at())
-                .expect("the bundle fixture analyzes");
+        let mut artifacts = unprojected_bundle_artifacts();
+        let status = artifacts
+            .iter_mut()
+            .find(|artifact| {
+                artifact.relative_path == "evidence/command-output/dsregcmd-status.txt"
+            })
+            .expect("the bundle contains command output");
+        let capture = status
+            .text
+            .replace("AzureAdJoined : YES", "AzureAdJoined : NO");
+        status.text.clone_from(&capture);
+        let error =
+            redacted_bundle_artifacts(&capture, bundle_evidence(), artifacts, evaluated_at())
+                .expect_err("masking the SID would lose the Administrator finding");
+        assert!(error.contains("status diagnostics"));
+        assert!(!error.contains(USER_SID));
+
+        let analysis = analyze_text_with_evidence(&capture, bundle_evidence(), evaluated_at())
+            .expect("the bundle fixture analyzes");
 
         assert!(
             diagnostic_ids(&analysis).contains(&"builtin-admin-cannot-join"),

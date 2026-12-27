@@ -365,7 +365,10 @@ fn collision_events(alias: &str) -> serde_json::Value {
     })
 }
 
+const COLLISION_STATUS: &str = "AzureAdJoined : NO\nDomainJoined : TRUE\n";
+
 fn check_event_collision(
+    status: &str,
     events: serde_json::Value,
     check: impl Fn(&cmtraceopen_parser::dsregcmd::DsregcmdAnalysisResult),
 ) {
@@ -373,7 +376,6 @@ fn check_event_collision(
     use cmtraceopen_parser::intune::apps::windows::ime::models::EventLogAnalysis;
 
     let at = "2026-03-10T10:30:00Z".parse().unwrap();
-    let status = "AzureAdJoined : NO\nDomainJoined : TRUE\n";
     let analyze = |capture: &str, events| {
         let evidence = DsregcmdBundleEvidence {
             event_log_analysis: Some(events),
@@ -411,7 +413,7 @@ fn check_event_collision(
 
 #[test]
 fn bundle_projection_collision_preserves_domain_joined_or_refuses() {
-    check_event_collision(collision_events("TRUE"), |result| {
+    check_event_collision(COLLISION_STATUS, collision_events("TRUE"), |result| {
         assert_eq!(result.facts.join_state.domain_joined, Some(true));
     });
 }
@@ -430,7 +432,7 @@ fn bundle_projection_collision_preserves_positional_channel_or_refuses() {
         0,
         null
     ]);
-    check_event_collision(events, |result| {
+    check_event_collision(COLLISION_STATUS, events, |result| {
         let events = result.event_log_analysis.as_ref().unwrap();
         let query = events.live_query.as_ref().unwrap();
         assert_eq!(query.channels[0].status, EventLogLiveQueryStatus::Empty);
@@ -444,11 +446,34 @@ fn bundle_projection_collision_preserves_time_skew_diagnostic_or_refuses() {
     entry["channel"] = "TimeServiceOperational".into();
     entry["channelDisplay"] = "Time Service".into();
     entry["message"] = "time skew".into();
-    check_event_collision(events, |result| {
+    check_event_collision(COLLISION_STATUS, events, |result| {
         assert!(result
             .diagnostics
             .iter()
             .any(|d| d.id == "event-log-time-skew"));
+    });
+}
+
+#[test]
+fn bundle_projection_status_collision_preserves_ad_connectivity_failure_or_refuses() {
+    let status = "AzureAdJoined : NO\nAD Connectivity Test : FAIL [0x54b]\n";
+    check_event_collision(status, collision_events("FAIL"), |result| {
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "ad-connectivity-failed"));
+    });
+}
+
+#[test]
+fn bundle_projection_status_collision_does_not_invent_device_auth_failure() {
+    let status = "AzureAdJoined : YES\nDeviceAuthStatus : SUCCESS\n";
+    check_event_collision(status, collision_events("SUCCESS"), |result| {
+        assert!(result.facts.device_details.device_auth_status.is_some());
+        assert!(!result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "device-auth-failed"));
     });
 }
 
