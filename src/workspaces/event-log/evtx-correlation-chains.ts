@@ -606,15 +606,20 @@ export function linkedTimelinePairs(observations: readonly Relation[]): [string,
   return pairs;
 }
 
-export function buildCorrelationChains(
-  input: CorrelationChainInput,
-): CorrelationChainModel {
+export function itemsByOriginId(items: readonly TimelineItem[]): Map<string, TimelineItem> {
   const itemsById = new Map<string, TimelineItem>();
-  for (const item of input.items) {
+  for (const item of items) {
     const id = timelineOriginId(item.origin);
     const existing = itemsById.get(id);
     itemsById.set(id, existing === undefined ? item : preferItem(existing, item));
   }
+  return itemsById;
+}
+
+export function buildCorrelationChains(
+  input: CorrelationChainInput,
+): CorrelationChainModel {
+  const itemsById = itemsByOriginId(input.items);
 
   const reduced = reduceByPair(input.timelineEdges.map(classifyTimelineEdge));
 
