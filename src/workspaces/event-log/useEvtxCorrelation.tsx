@@ -645,9 +645,15 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
 
   const retry = useCallback(() => {
     retryRef.current = true;
-    setRun((previous) => previous.error === null ? previous : { ...previous, error: null });
+    setRun((previous) => {
+      // Release partial items before the effect fetches them again against the same budget.
+      if (previous.detail?.builtFor === key && previous.detail.scan.state === "incomplete") {
+        return { ...previous, detail: null, phase: "edgesOnly", error: null };
+      }
+      return previous.error === null ? previous : { ...previous, error: null };
+    });
     setRetryNonce((nonce) => nonce + 1);
-  }, []);
+  }, [key]);
 
   // Keep the latest loaded count with the model while a replacement scan runs.
   const displayed = run.detail ?? run.counts;
