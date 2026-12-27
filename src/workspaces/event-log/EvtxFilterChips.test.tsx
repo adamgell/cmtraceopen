@@ -19,6 +19,7 @@ import { moreFiltersActiveCount } from "./EvtxMoreFilters";
 import {
   DEFAULT_QUICK_FILTER,
   type EvtxRecordScope,
+  type EvtxRecordScopeCounts,
   type EvtxRecordScopeKind,
 } from "./evtx-filter";
 import { useEvtxStore } from "./evtx-store";
@@ -122,7 +123,7 @@ describe("buildFilterChips", () => {
 
 /** The en dash the spec writes between the two times of the brushed-time chip, as an escape. */
 const SEP = "\u2013";
-const NO_GAPS = { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false };
+const NO_GAPS: EvtxRecordScopeCounts = { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false };
 
 function recordOf(n: number): EvtxRecord {
   return {
@@ -388,6 +389,37 @@ describe("buildFilterChips, the transient criteria", () => {
       "2 cited events are not loaded.",
       "1 cited event cannot be matched to a loaded event: no usable record identity.",
       "1 cited reference matches more than one loaded event. Every match is included.",
+      "The diagnosis response is bounded, so this finding may cite more events than were sent.",
+    ]);
+  });
+
+  it("reports unmatched chain entries in the chip tooltip without claiming a cause or absence", () => {
+    const chip = buildFilterChips(
+      input({ recordScope: scopeOf(2, "Enrollment 7a", "chain", { ...NO_GAPS, unresolved: 3 }) }),
+    )[0];
+    expect(chip.label).toBe("Chain: Enrollment 7a");
+    expect(chip.title?.split("\n")).toEqual([
+      "Chain: Enrollment 7a",
+      "2 events in this scope.",
+      "3 entries of this chain could not be matched to a record.",
+    ]);
+    expect(chip.title).not.toMatch(/not loaded|not read/);
+  });
+
+  it("words a Chain chip's tooltip for a chain and a Finding chip's for a finding, whatever the counts", () => {
+    const gaps = { notLoaded: 1, noUsableIdentity: 0, ambiguous: 0, bounded: true };
+    const chain = buildFilterChips(input({ recordScope: scopeOf(2, "Enrollment 7a", "chain", gaps) }))[0];
+    expect(chain.title?.split("\n")).toEqual([
+      "Chain: Enrollment 7a",
+      "2 events in this scope.",
+      "1 event of this chain is not loaded.",
+      "Edges were not all loaded, so this chain may include more events.",
+    ]);
+    const finding = buildFilterChips(input({ recordScope: scopeOf(2, "Enrollment 7a", "finding", gaps) }))[0];
+    expect(finding.title?.split("\n")).toEqual([
+      "Finding: Enrollment 7a",
+      "2 events in this scope.",
+      "1 cited event is not loaded.",
       "The diagnosis response is bounded, so this finding may cite more events than were sent.",
     ]);
   });

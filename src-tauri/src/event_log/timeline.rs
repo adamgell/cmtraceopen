@@ -380,6 +380,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         mapped: _,
         event_record_id: _,
         event_record_id_text: _,
+        file_header_record_id_text: _,
         timestamp,
         timestamp_epoch,
         provider,
@@ -411,9 +412,22 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         user_sid,
         keywords,
     } = record;
-    let number = usable_record_id_text(record)
-        .map(|value| value.trim_start_matches('0').to_owned())
-        .unwrap_or_else(|| record.event_record_id.to_string());
+    let number = if let Some(value) = usable_record_id_text(record) {
+        value.trim_start_matches('0').to_owned()
+    } else if record.event_record_id != 0 {
+        record.event_record_id.to_string()
+    } else {
+        // Only the private observation digest uses the file position for unnumbered events.
+        let state = if record_id_text(record).is_some() {
+            "zero"
+        } else {
+            "missing"
+        };
+        match &record.file_header_record_id_text {
+            Some(header) => format!("{state}|file-header:{header}"),
+            None => state.to_owned(),
+        }
+    };
     let fields = (
         (
             number,
@@ -456,7 +470,7 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
     Ok(writer.0.finalize().into())
 }
 
-fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
+fn origin_of(record: &EvtxRecord, input_ordinal: usize) -> TimelineOrigin {
     if record.origin_kind == EvtxOriginKind::Log {
         return TimelineOrigin::Log {
             file: record.source_label.clone(),
@@ -479,13 +493,15 @@ fn origin_of(record: &EvtxRecord, occurrence: usize) -> TimelineOrigin {
         }
     };
     TimelineOrigin::Event {
-        stable_id: stable_event_id_with_occurrence(record, occurrence),
+        stable_id: stable_event_id_with_occurrence(record, 0),
+        input_ordinal: Some(input_ordinal),
         source: record.source_label.clone(),
         hidden_windows_case: false,
         machine: machine_of(&record.computer),
         bundle: bundle_from_source(&record.source_label),
         channel: record.channel.clone(),
         provider: record.provider.clone(),
+        provider_missing: record.provider_missing,
         process_id: record.process_id,
         activity_id: normalized_identity(record.activity_id.as_deref()),
         related_activity_id: normalized_identity(record.related_activity_id.as_deref()),
@@ -511,16 +527,9 @@ fn parsed_timestamp_epoch(record: &EvtxRecord) -> Option<i64> {
     crate::parser::windows_event_millis(record.timestamp.trim())
 }
 
-/// Converts one event, or reports why it has no position.
-pub fn from_event(record: &EvtxRecord) -> Result<TimelineItem, Box<UnplacedItem>> {
-    from_event_with_occurrence(record, 0)
-}
-
-fn from_event_with_occurrence(
-    record: &EvtxRecord,
-    occurrence: usize,
-) -> Result<TimelineItem, Box<UnplacedItem>> {
-    from_event_with_origin(record, origin_of(record, occurrence))
+#[cfg(test)]
+pub(crate) fn from_event(record: &EvtxRecord) -> Result<TimelineItem, Box<UnplacedItem>> {
+    from_event_with_timestamp(record, origin_of(record, 0), parsed_timestamp_epoch(record))
 }
 
 fn from_event_with_timestamp(
@@ -544,13 +553,6 @@ fn from_event_with_timestamp(
         omission: None,
         origin,
     })
-}
-
-fn from_event_with_origin(
-    record: &EvtxRecord,
-    origin: TimelineOrigin,
-) -> Result<TimelineItem, Box<UnplacedItem>> {
-    from_event_with_timestamp(record, origin, parsed_timestamp_epoch(record))
 }
 
 #[derive(Default)]
@@ -975,6 +977,7 @@ impl PendingEvent {
 /// occurrence suffixes are assigned only after all chunks have arrived, preserving the same stable
 /// identities as a one-shot build regardless of chunk boundaries.
 pub(crate) struct TimelineBuilder {
+    input_record_count: usize,
     log_placed: Vec<TimelineItem>,
     log_unplaced: Vec<UnplacedItem>,
     events: Vec<PendingEvent>,
@@ -992,6 +995,7 @@ pub(crate) struct TimelineBuilder {
 impl Default for TimelineBuilder {
     fn default() -> Self {
         Self {
+            input_record_count: 0,
             log_placed: Vec::new(),
             log_unplaced: Vec::new(),
             events: Vec::new(),
@@ -1058,8 +1062,11 @@ impl TimelineBuilder {
         self.push_analysis_record(record, false);
     }
 
-    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) {
-        let mut origin = origin_of(record, 0);
+    /// Returns the zero-based position in the submitted records, before timeline sorting.
+    pub(crate) fn push_analysis_record(&mut self, record: &EvtxRecord, projected: bool) -> usize {
+        let input_record_index = self.input_record_count;
+        let mut origin = origin_of(record, input_record_index);
+        self.input_record_count += 1;
         if projected && !is_transport_projected(&origin) {
             if let TimelineOrigin::Event {
                 observation_digest,
@@ -1102,6 +1109,7 @@ impl TimelineBuilder {
             sort_severity,
             item,
         });
+        input_record_index
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
@@ -1221,6 +1229,7 @@ impl TimelineBuilder {
             MAX_TIMELINE_CORRELATION_ORIGINS,
             &prior_gaps,
         );
+        timeline.input_record_count = self.input_record_count;
         timeline.projection = cmtraceopen_parser::unified_timeline::TimelineProjection {
             compacted_items: self.bounded_projection_item_count,
             projected_messages: self.projected_message_count,
@@ -1287,6 +1296,9 @@ pub fn build(entries: &[LogEntry], records: &[EvtxRecord]) -> UnifiedTimeline {
 }
 
 /// Appends new log and event records while preserving existing placed and unplaced items.
+///
+/// Start with [`build`] and preserve `input_record_count` across appends. The parser's
+/// [`merge`] cannot distinguish archived text records from separate log entries.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[EvtxRecord]) {
     let prior_counts = timeline.projection;
     let retained: usize = timeline
@@ -1296,6 +1308,7 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[E
         .map(|item| item.message.len())
         .sum();
     let mut builder = TimelineBuilder {
+        input_record_count: timeline.input_record_count,
         retained_message_preview_bytes: retained.min(MAX_TIMELINE_MESSAGE_PREVIEW_BYTES),
         bounded_projection_item_count: prior_counts.compacted_items,
         projected_message_count: prior_counts.projected_messages,
@@ -1359,6 +1372,7 @@ mod tests {
             // Distinct from event_id below, so a test cannot pass while reading the wrong one.
             event_record_id: 1234,
             event_record_id_text: None,
+            file_header_record_id_text: None,
             timestamp: String::new(),
             timestamp_epoch: timestamp_epoch.into(),
             provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"
@@ -1701,6 +1715,25 @@ mod tests {
         builder.push_event_record(&records[2]);
 
         assert_eq!(builder.finish(), expected);
+    }
+
+    #[test]
+    fn restored_append_counts_trailing_archive_text_but_not_standalone_logs() {
+        let event = record(1_000, "same event", EvtxLevel::Information);
+        let mut text = event.clone();
+        text.origin_kind = EvtxOriginKind::Log;
+        let built = build(&[entry(Some(1_500), "log")], &[event.clone(), text]);
+        let mut restored = serde_json::from_value(serde_json::to_value(built).unwrap()).unwrap();
+        append(&mut restored, &[], &[event]);
+        let ordinals: Vec<_> = restored
+            .items
+            .iter()
+            .filter_map(|row| match &row.origin {
+                TimelineOrigin::Event { input_ordinal, .. } => *input_ordinal,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ordinals, [0, 2]);
     }
 
     #[test]
@@ -2071,7 +2104,15 @@ mod tests {
         for event in [&related, &second, &first] {
             builder.push_event_record(event);
         }
-        assert_eq!(builder.finish(), expected);
+        let mut reversed = expected.clone();
+        for (position, item) in reversed.items.iter_mut().enumerate() {
+            let TimelineOrigin::Event { input_ordinal, .. } = &mut item.origin else {
+                panic!("expected an event");
+            };
+            assert_eq!(*input_ordinal, Some(position));
+            *input_ordinal = Some(2 - position);
+        }
+        assert_eq!(builder.finish(), reversed);
 
         let mut appended = build(&[], std::slice::from_ref(&first));
         append(&mut appended, &[], &[second.clone(), related]);

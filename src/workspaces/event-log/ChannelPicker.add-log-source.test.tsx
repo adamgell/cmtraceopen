@@ -5,7 +5,7 @@
  * This is the acceptance path of spec 8.19: a text log opened from the pane shows up in "Also
  * correlating" with its count, and the note says what the session is given.
  */
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LogEntry, ParseResult } from "../../types/log";
 
@@ -22,6 +22,10 @@ vi.mock("../../lib/commands", async (importOriginal) => {
     openLogSourceFile: vi.fn(),
     parseFilesBatch: vi.fn(),
     parseRegistryFile: vi.fn(),
+    allocateTailWatchEpoch: vi.fn().mockResolvedValue(2),
+    startTail: vi.fn(),
+    pauseTail: vi.fn().mockResolvedValue(undefined),
+    resumeTail: vi.fn().mockResolvedValue(undefined),
     stopTail: vi.fn().mockResolvedValue(undefined),
   };
   return { ...original, ...commands.overrides };
@@ -32,6 +36,14 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 const { ChannelPicker } = await import("./ChannelPicker");
+const { useFileWatcher } = await import("../../hooks/use-file-watcher");
+const { loadLogSource } = await import("../../lib/log-source");
+const { deferred } = await import("../../test-utils/deferred");
+
+function WatchedPicker() {
+  useFileWatcher();
+  return <ChannelPicker />;
+}
 const { useEvtxStore } = await import("./evtx-store");
 const { useLogStore } = await import("../../stores/log-store");
 const { useUiStore } = await import("../../stores/ui-store");
@@ -183,6 +195,153 @@ describe("adding a text log from the channel pane", () => {
     expect(within(section()).getByRole("status")).toHaveTextContent("1 text log is now correlated.");
     expect(within(section()).getByText("IntuneManagementExtension.log")).toBeInTheDocument();
     expect(within(section()).getByText("3 entries")).toBeInTheDocument();
+  });
+
+  function mockAliasFolder(cbsWatch: { firewallSessionId: string } | { ordinaryTailSeed: string }) {
+    const folder = "D:\\bundle";
+    const oldPath = CBS.toUpperCase();
+    useLogStore.getState().registerFirewallSource({
+      ...parsed(oldPath, 2), firewallSessionId: "existing-firewall",
+    });
+    expect(useLogStore.getState().beginFirewallWatch(oldPath, 1)).toBeDefined();
+    commands.overrides.listLogSourceFolder.mockResolvedValueOnce({
+      entries: ["msi-verbose.log", "CBS.log", "Dns.EVTX"].map((name) => ({
+        name, path: `${folder}\\${name}`, isDir: false,
+      })),
+    });
+    commands.overrides.parseFilesBatch.mockImplementationOnce(async (paths: string[]) =>
+      paths.map((path) => ({
+        ...parsed(path, LINES[path] ?? 1),
+        ...(path === CBS ? cbsWatch : { ordinaryTailSeed: path }),
+      })),
+    );
+    return folder;
+  }
+
+  it.each(["epoch", "listener"])("reports a rejected %s before folder watches start", async (pending) => {
+    const folder = mockAliasFolder({ firewallSessionId: "fresh-firewall" });
+    const ready = deferred<never>();
+    if (pending === "epoch") {
+      commands.overrides.allocateTailWatchEpoch.mockReturnValueOnce(ready.promise);
+    } else {
+      const { listen } = await import("@tauri-apps/api/event");
+      vi.mocked(listen).mockReturnValueOnce(ready.promise);
+    }
+    renderHook(useFileWatcher);
+    render(<ChannelPicker />);
+    await add("Add log folder\u2026", folder);
+    const pane = within(section());
+    const status = pane.getByRole("status");
+    await waitFor(() => expect(status).toHaveTextContent("Not read: Dns.EVTX."));
+    expect(status).not.toHaveTextContent("Live updates");
+    expect(useLogStore.getState().firewallSources[CBS.toUpperCase()]).toMatchObject({ active: false, displaced: true });
+    expect(useLogStore.getState().firewallSources[CBS]).toMatchObject({ active: false, sessionId: "fresh-firewall" });
+    const other = `${folder}\\msi-verbose.log`;
+    if (pending === "listener") {
+      act(() => useLogStore.getState().beginOrdinaryWatches(new Map([[other, 5]])));
+    }
+    const before = useLogStore.getState();
+    expect(before.sourceStatus.kind).toBe("loaded");
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await act(async () => { ready.reject(new Error("private native diagnostic")); });
+    } finally {
+      error.mockRestore();
+    }
+
+    const after = useLogStore.getState();
+    expect(commands.overrides.startTail).not.toHaveBeenCalled();
+    expect(after.entries).toBe(before.entries);
+    expect(after.ordinaryWatchEpochs).toEqual(before.ordinaryWatchEpochs);
+    expect(after.firewallSources).toEqual(before.firewallSources);
+    const notice = pending === "epoch"
+      ? "Live updates did not start for msi-verbose.log, CBS.log. Reopen the affected logs to resume."
+      : "Live updates did not start for CBS.log. Restart CMTrace Open, then reopen the log.";
+    expect.soft(after.sourceStatus).toEqual({
+      ...before.sourceStatus, detail: `${before.sourceStatus.detail} ${notice}`,
+    });
+    expect(status).toHaveTextContent(notice);
+    expect(status).toHaveTextContent("Not read: Dns.EVTX.");
+    expect(status).toHaveTextContent("2 text logs are now correlated.");
+    expect(status).not.toHaveTextContent(/bundle|private native diagnostic|Parsed in/i);
+    expect(pane.getByRole("alert")).toBeEmptyDOMElement();
+  });
+
+  it.each(["dismiss", "replace"])("announces a late watch rejection until %s", async (action) => {
+    const folder = mockAliasFolder({ ordinaryTailSeed: CBS });
+    const start = deferred<void>();
+    commands.overrides.startTail.mockImplementation((path: string) =>
+      path === CBS ? start.promise : Promise.resolve(),
+    );
+    render(<WatchedPicker />);
+    await add("Add log folder\u2026", folder);
+
+    const pane = within(section());
+    const status = pane.getByRole("status");
+    await waitFor(() => {
+      expect(status).toHaveTextContent("Not read: Dns.EVTX.");
+      expect(useLogStore.getState().ordinaryWatchEpochs.has(CBS)).toBe(true);
+    });
+    expect(status).toHaveTextContent("2 text logs are now correlated.");
+    expect(status).not.toHaveTextContent("Live updates");
+    const dismiss = pane.getByRole("button", { name: "Dismiss" });
+    dismiss.focus();
+
+    await act(async () => { start.reject(new Error("private native diagnostic")); });
+
+    expect(useLogStore.getState().ordinaryWatchEpochs.has(CBS)).toBe(false);
+    expect(status).toHaveTextContent("Live updates did not start for CBS.log. Reopen the log to resume.");
+    expect(status).not.toHaveTextContent(/msi-verbose|bundle|private native diagnostic|Parsed in/i);
+    expect(status).toHaveTextContent("Not read: Dns.EVTX.");
+    expect(status).toHaveTextContent("2 text logs are now correlated.");
+    expect(pane.getByRole("alert")).toBeEmptyDOMElement();
+    expect(dismiss).toHaveFocus();
+
+    if (action === "dismiss") {
+      const { sourceStatus } = useLogStore.getState();
+      expect(sourceStatus.detail).toContain("Parsed in");
+      fireEvent.click(dismiss);
+      expect(status).toBeEmptyDOMElement();
+      expect(useLogStore.getState().sourceStatus).toEqual(sourceStatus);
+      expect(pane.getByRole("button", { name: "Add log source\u2026" })).toHaveFocus();
+    } else {
+      await act(async () => { await loadLogSource({ kind: "file", path: IME }); });
+      expect(pane.getByText("IntuneManagementExtension.log")).toBeInTheDocument();
+      expect(pane.getByRole("status")).not.toHaveTextContent("Live updates");
+    }
+  });
+
+  it("announces a failed start again after reopening a log with no add notice", async () => {
+    renderHook(useFileWatcher);
+    const { rerender } = render(<ChannelPicker />);
+    for (const epoch of [3, 4]) {
+      const pane = within(section());
+      const status = pane.getByRole("status");
+      const start = deferred<void>();
+      commands.overrides.allocateTailWatchEpoch.mockResolvedValueOnce(epoch);
+      commands.overrides.openLogSourceFile.mockResolvedValueOnce({
+        ...parsed(CBS, 2), ordinaryTailSeed: `seed-${epoch}`,
+      });
+      commands.overrides.startTail.mockReturnValueOnce(start.promise);
+      await add("Add log file\u2026", [CBS]);
+      await waitFor(() => expect(useLogStore.getState().ordinaryWatchEpochs.get(CBS)).toBe(epoch));
+      expect(status).toBeEmptyDOMElement();
+
+      await act(async () => { start.reject(new Error("private native diagnostic")); });
+
+      expect(status).toHaveTextContent("Live updates did not start for CBS.log.");
+      expect(status).toHaveTextContent("1 text log is now correlated.");
+      const { sourceStatus } = useLogStore.getState();
+      expect(sourceStatus.detail).toContain("Live updates did not start for CBS.log.");
+      fireEvent.click(pane.getByRole("button", { name: "Dismiss" }));
+      expect(status).toBeEmptyDOMElement();
+
+      rerender(<ChannelPicker key={epoch} />);
+      expect(status).not.toBeInTheDocument();
+      expect(within(section()).getByRole("status")).toBeEmptyDOMElement();
+      expect(within(section()).queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+      expect(useLogStore.getState().sourceStatus).toEqual(sourceStatus);
+    }
   });
 
   it("refuses a registry file before anything loads", async () => {

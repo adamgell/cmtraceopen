@@ -26,6 +26,7 @@ import {
   getLogSourcePath,
   loadFilesAsLogSource,
   loadPathAsLogSource,
+  logWatchKey,
   prepareFirewallReread,
   type LoadLogSourceOptions,
   type LoadLogSourceResult,
@@ -33,7 +34,7 @@ import {
 } from "../../lib/log-source";
 import { useFilterStore } from "../../stores/filter-store";
 import { sameFirewallControl } from "../../stores/firewall-state";
-import { useLogStore } from "../../stores/log-store";
+import { getTailSourceOpenMode, useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogSource, ParseResult, PlatformKind } from "../../types/log";
 import { logWorkspace } from "../log";
@@ -248,22 +249,59 @@ async function loadAndReport(
   const platform = useUiStore.getState().currentPlatform;
   const keyOf = (path: string) => normalizeLogPath(path, platform);
   const stopped: StoppedWatches = new Map();
+  const priorOrdinary = useLogStore.getState().ordinaryWatchEpochs;
+  const priorFirewall = new Map(
+    Object.entries(useLogStore.getState().firewallSources).map(([path, owner]) => [path, owner.sessionId]),
+  );
   const staged: NonNullable<LoadLogSourceOptions["staged"]> = {
     skipFolderFile: isEventLogFile,
     beforeRead: (readPaths) => prepareFirewallReread(readPaths, stopped, platform),
     accept: (source, files) => files.some((file) => hasCorrelatedRows(file, source, platform)),
   };
+  // A replacement has a Firewall session ID or null for an ordinary watch.
+  const replacements = new Map<string, string | null>();
   const stoppedNotice = (): string[] => {
     const { firewallSources } = useLogStore.getState();
     const affected = [...stopped].flatMap(([path, control]) => {
       const owner = firewallSources[path];
-      return owner && !owner.active && sameFirewallControl(owner, control) ? [path] : [];
+      if (!owner || owner.active || !sameFirewallControl(owner, control)) return [];
+      const replacement = replacements.get(logWatchKey(path, platform));
+      return replacement !== undefined && replacement !== owner.sessionId ? [] : [path];
     });
     return affected.length > 0
       ? [`Live updates stopped for ${nameFiles(affected.sort())}. Reopen ${affected.length === 1 ? "the log" : "the affected logs"} to resume.`]
       : [];
   };
   const interrupted = (): AddLogSourceOutcome => {
+    if (stopped.size > 0) {
+      // A newer open can restore the same file under another spelling, even with no rows.
+      const live = useLogStore.getState();
+      const mode = getTailSourceOpenMode(live);
+      const rememberActive = (path: string, seed: string | undefined, session: string | null | undefined) => {
+        if (seed !== undefined) {
+          const epoch = live.ordinaryWatchEpochs.get(path);
+          if (epoch !== undefined && epoch !== priorOrdinary.get(path)) {
+            replacements.set(logWatchKey(path, platform), null);
+          }
+          return;
+        }
+        const owner = live.firewallSources[path];
+        if (owner?.active && !owner.displaced && owner.sessionId === session &&
+            owner.sessionId !== priorFirewall.get(path)) {
+          replacements.set(logWatchKey(path, platform), owner.sessionId);
+        }
+      };
+      if (mode === "aggregate-folder") {
+        for (const file of live.aggregateFiles) {
+          if (file.parserSelection.parser === "registry") continue;
+          rememberActive(file.filePath, file.ordinaryTailSeed, file.firewallSessionId);
+        }
+      } else if (mode === "single-file" && live.openFilePath && live.formatDetected &&
+                 live.parserSelection?.parser !== "registry") {
+        const path = live.openFilePath;
+        rememberActive(path, live.ordinaryTailSeed, live.firewallSources[path]?.sessionId);
+      }
+    }
     const [notice] = stoppedNotice();
     return notice
       ? { status: "notAdded", message: `Not added: the read was interrupted. ${notice}` }
@@ -313,6 +351,21 @@ async function loadAndReport(
   }
 
   const unlisted = files.filter((file) => !hasCorrelatedRows(file, source, platform));
+  const state = useLogStore.getState();
+  if (stopped.size > 0 && unlisted.length < files.length && state.activeSource === source) {
+    // An accepted batch can install a watch even for a file with no rows yet.
+    const single = pathResult?.parseResult;
+    const installed = single ? [single] : state.aggregateFiles;
+    for (const file of installed) {
+      if (file.parserSelection.parser === "registry") continue;
+      if (single && (state.openFilePath !== file.filePath || state.ordinaryTailSeed !== file.ordinaryTailSeed)) continue;
+      const owner = state.firewallSources[file.filePath];
+      if (file.ordinaryTailSeed !== undefined ||
+          (file.firewallSessionId && owner?.sessionId === file.firewallSessionId && !owner.displaced)) {
+        replacements.set(logWatchKey(file.filePath, platform), file.firewallSessionId ?? null);
+      }
+    }
+  }
   const registryExports = unlisted
     .filter((file) => file.parserSelection.parser === "registry")
     .map((file) => file.filePath);
@@ -332,10 +385,10 @@ async function loadAndReport(
   if (noEntries.length > 0) {
     parts.push(`${nameFiles(noEntries)} ${plural(noEntries.length, "holds", "hold")} no entries.`);
   }
-  parts.push(...coverage);
+  parts.push(...coverage, ...stoppedNotice());
 
   if (unlisted.length === files.length) {
-    return { status: "notAdded", message: `Not added: ${[...parts, ...stoppedNotice()].join(" ")}` };
+    return { status: "notAdded", message: `Not added: ${parts.join(" ")}` };
   }
 
   // The add took: the filter that applied to the previous log no longer describes anything.

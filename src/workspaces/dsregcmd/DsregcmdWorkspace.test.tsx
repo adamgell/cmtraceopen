@@ -1,11 +1,17 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { save } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tokens } from "@fluentui/react-components";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { DsregcmdSidebar } from "./DsregcmdSidebar";
 import { DsregcmdWorkspace } from "./DsregcmdWorkspace";
 import { useDsregcmdStore } from "./dsregcmd-store";
+import { useDsregcmdDerived } from "./use-dsregcmd-derived";
+import { buildDiagnostic } from "./dsregcmd-test-builders";
 import { analysisResult, sourceContext } from "./dsregcmd-test-fixtures";
+import { contrastRatio, readableOn } from "../../lib/color-contrast";
+import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 
 vi.mock("../../hooks/use-app-actions", () => ({
@@ -91,12 +97,19 @@ function seedReady(
     .setResults("AzureAdJoined : YES", result, sourceContext());
 }
 
+function withinFacts(container: HTMLElement) {
+  const section = container.querySelector<HTMLElement>('[data-dsregcmd-section="facts"]');
+  assert.isNotNull(section, "Expected the dsregcmd Facts section");
+  return within(section);
+}
+
 afterEach(() => {
   cleanup();
   useDsregcmdStore.getState().clear();
 });
 
 beforeEach(() => {
+  vi.clearAllMocks();
   useUiStore.setState({ currentPlatform: "windows" });
   useDsregcmdStore.getState().clear();
 });
@@ -106,36 +119,130 @@ const NO_HEADER_BUTTONS = /^(Capture|Paste|Open (Text File|Evidence Folder))/;
 
 describe("DsregcmdWorkspace fixtures", () => {
   it.each([
-    { mdmEnrolled: false, mdmUrlsPresent: true, label: "Not enrolled" },
-    { mdmEnrolled: null, mdmUrlsPresent: true, label: "Present" },
-    { mdmEnrolled: true, mdmUrlsPresent: null, label: "Registry only" },
-    { mdmEnrolled: null, mdmUrlsPresent: null, label: "Unknown" },
+    { mdmEnrolled: false, mdmUrlsPresent: true, label: "No enrollment (registry)", visibility: "Not enrolled" },
+    { mdmEnrolled: null, mdmUrlsPresent: true, label: "URLs present", visibility: "Present" },
+    { mdmEnrolled: true, mdmUrlsPresent: null, label: "Enrolled (registry)", visibility: "Registry only" },
+    { mdmEnrolled: null, mdmUrlsPresent: null, label: "No URLs", visibility: "Unknown" },
   ])(
-    "shows $label on the MDM Signals card for enrollment $mdmEnrolled and URL presence $mdmUrlsPresent",
-    ({ mdmEnrolled, mdmUrlsPresent, label }) => {
+    "shows $label in the verdict and $visibility in the management flow",
+    ({ mdmEnrolled, mdmUrlsPresent, label, visibility }) => {
       seedReady(mdmEnrolled, mdmUrlsPresent);
       render(<DsregcmdWorkspace />);
 
-      const factsCard = screen.getByText("MDM Signals").parentElement;
-      expect(factsCard).toHaveTextContent(label);
+      const status = within(screen.getByRole("list", { name: "Status" }));
+      expect(status.getByText("MDM").parentElement).toHaveTextContent(label);
+      expect(screen.getByText(new RegExp(`MDM visibility is ${visibility} and`, "i"))).toBeVisible();
     },
   );
 
-  it("DSREG-003 shows health cards and the issues overview", () => {
+  it.each([
+    { present: false, label: "Missing", icon: "Bad" },
+    { present: null, label: "Not reported", icon: "Neutral" },
+    { present: true, label: "Present · stale 6 h", icon: "Warn" },
+  ])("keeps the PRT verdict tooltip consistent with $label despite an old update time", ({ present, label, icon }) => {
+    const result = analysisResult();
+    result.facts.ssoState.azureAdPrt = present;
+    result.derived.azureAdPrtPresent = present;
+    expect(result.derived.stalePrt).toBe(true);
+    expect(result.derived.prtAgeHours).toBe(6);
+    useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const status = within(screen.getByRole("list", { name: "Status" }));
+    const chip = status.getByText("PRT").closest<HTMLElement>('[role="listitem"]');
+    if (!chip) {
+      throw new Error("Expected PRT to appear in a status list item");
+    }
+    expect(chip).toHaveTextContent(label);
+    expect(within(chip).getByRole("img", { name: icon })).toBeVisible();
+    const caption = chip.getAttribute("aria-description");
+    expect(caption).toBeTruthy();
+    if (present) {
+      expect(chip.style.backgroundColor).toBe(tokens.colorPaletteYellowBackground1);
+      expect(caption).toMatch(/stale.*6 hr/i);
+    } else {
+      expect(caption).not.toMatch(/stale|6 hr/i);
+    }
+  });
+
+  it.each([
+    { reference: true, age: "6 hr", verdict: /Present . stale 6 h$/ },
+    { reference: false, age: "(unknown)", verdict: /Present$/ },
+  ])("shows live PRT age $age from capture evidence at a later display time", ({ reference, age, verdict }) => {
+    const result = analysisResult();
+    if (!reference) {
+      result.facts.diagnostics.clientTime = null;
+      result.derived.prtReferenceTime = null;
+      result.derived.prtAgeHours = null;
+      result.derived.stalePrt = null;
+      result.diagnostics = result.diagnostics.filter((item) => item.id !== "stale-prt");
+    }
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-15T14:00:00Z"));
+      useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext("capture"));
+      render(<DsregcmdWorkspace />);
+      const status = within(screen.getByRole("list", { name: "Status" }));
+      expect(status.getByText("PRT").parentElement).toHaveTextContent(verdict);
+      expect(screen.getByText("PRT Age Hours").nextElementSibling?.textContent).toBe(age);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["solarized-dark", "light"] as const)("keeps the warning verdict subline readable in %s", (themeId) => {
+    const previousTheme = useUiStore.getState().themeId;
+    try {
+      useUiStore.setState({ themeId });
+      seedReady();
+      render(<DsregcmdWorkspace />);
+
+      const banner = screen.getByRole("region", { name: "Verdict" });
+      expect(banner.style.backgroundColor).toBe(tokens.colorPaletteYellowBackground1);
+      const subline = within(banner).getByText(/Capture confidence: High/);
+      expect(subline).toHaveTextContent("0 errors · 1 warning · 3 info");
+      const { fluentTheme } = getThemeById(themeId);
+      const fill = fluentTheme.colorPaletteYellowBackground1;
+      const preferred = fluentTheme.colorNeutralForeground2;
+      const foreground = readableOn(fill, preferred, 4.5);
+      expect(contrastRatio(foreground, fill)).toBeGreaterThanOrEqual(4.5);
+      expect(subline).toHaveStyle({ color: foreground });
+    } finally {
+      cleanup();
+      useUiStore.setState({ themeId: previousTheme });
+    }
+  });
+
+  it("DSREG-003 shows the verdict and the issues overview", () => {
     seedReady();
     render(<DsregcmdWorkspace />);
 
-    expect(screen.getAllByText("Join Type").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Current Stage").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Capture Confidence").length).toBeGreaterThan(0);
-    expect(screen.getByText("PRT State")).toBeInTheDocument();
-    expect(screen.getByText("MDM Signals")).toBeInTheDocument();
-    const factsCard = screen.getByText("MDM Signals").parentElement;
-    expect(factsCard).toHaveTextContent("Present");
-    expect(screen.getByText("NGC")).toBeInTheDocument();
-    expect(screen.getAllByText("Certificate").length).toBeGreaterThan(0);
-    expect(screen.getByText("90 days")).toBeInTheDocument();
+    const banner = screen.getByRole("region", { name: "Verdict" });
+    const verdict = within(banner);
+    expect(verdict.getByRole("heading", { level: 1 })).toHaveTextContent(
+      "Hybrid Entra joined · MDM enrollment confirmed in registry",
+    );
+    expect(verdict.getByRole("img", { name: "Warning" })).toBeVisible();
+    expect(banner).toHaveTextContent("0 errors · 1 warning · 3 info · Capture confidence: High");
+    expect(verdict.queryByText(/Top issue:/)).toBeNull();
+    const status = within(verdict.getByRole("list", { name: "Status" }));
+    expect(status.getAllByRole("listitem")).toHaveLength(7);
+    for (const [key, value] of [
+      ["Join", "Hybrid Entra ID Joined"],
+      ["Device auth", "SUCCESS"],
+      ["PRT", "Present · stale 6 h"],
+      ["MDM", "Enrolled (registry)"],
+      ["WHfB", "Configured"],
+      ["Certificate", "90 days left"],
+      ["Stage", "Post-Join"],
+    ]) {
+      expect(status.getByText(key).parentElement).toHaveTextContent(value);
+    }
+    expect(screen.queryByText("Health Summary")).toBeNull();
+    expect(screen.queryByText("MDM Signals")).toBeNull();
     expect(screen.getByText("Issues Overview")).toBeInTheDocument();
+    expect(screen.getByText("How to read the verdict")).toBeVisible();
+    expect(screen.queryByText("What the health cards mean")).not.toBeInTheDocument();
     const stalePrtCard = screen.getAllByRole("article").find(
       (card) => within(card).queryByText("Azure AD PRT appears stale") !== null,
     );
@@ -148,23 +255,157 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(stalePrtContent.getByText("Suggested fixes")).toBeInTheDocument();
   });
 
-  it("DSREG-004 shows fact groups including Policy Evidence, timeline, and flows", () => {
-    seedReady();
-    render(<DsregcmdWorkspace />);
+  it.each(["capture", "file"] as const)(
+    "keeps the complete ordered Facts list for a %s",
+    (kind) => {
+      if (kind === "capture") {
+        seedReady();
+      } else {
+        useDsregcmdStore.getState().setResults(
+          "AzureAdJoined : YES",
+          analysisResult(false),
+          sourceContext("file"),
+        );
+      }
 
-    expect(screen.getByText("Facts by Group")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Show not reported fields" }),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Policy Evidence")).toBeInTheDocument();
-    expect(screen.getByText("Join State")).toBeInTheDocument();
-    expect(screen.getByText("Operating System")).toBeInTheDocument();
-    expect(screen.getByText("Proxy Configuration")).toBeInTheDocument();
-    expect(screen.getByText("Enrollment Status")).toBeInTheDocument();
-    expect(screen.getByText("SCP Configuration")).toBeInTheDocument();
-    expect(screen.getByText("Endpoint Connectivity")).toBeInTheDocument();
+      const { factGroups } = renderHook(() => useDsregcmdDerived()).result.current;
+      const bundleGroups = kind === "capture" ? [
+        ["os-version", "Operating System"],
+        ["proxy-config", "Proxy Configuration"],
+        ["enrollment-status", "Enrollment Status"],
+        ["enterprise-mgmt-tasks", "Enterprise Management Tasks"],
+        ["endpoint-connectivity", "Endpoint Connectivity"],
+        ["scp-config", "SCP Configuration"],
+      ] : [];
+      expect(factGroups.map(({ id, title }) => [id, title])).toEqual([
+        ["join-state", "Join posture"],
+        ["sso-prt", "PRT & session"],
+        ["tenant-device", "Device authentication"],
+        ["management", "Management"],
+        ["policy-evidence", "NGC / WHfB"],
+        ["phase-evidence", "Capture"],
+        ["diagnostics", "Diagnostics and Errors"],
+        ["prejoin-registration", "Pre-Join and Registration"],
+        ["ngc-readiness", "Windows Hello and NGC"],
+        ["service-endpoints", "Service Endpoints"],
+        ...bundleGroups,
+        ["source-details", "Source Details"],
+      ]);
+    },
+  );
+
+  it("DSREG-004 keeps all fact groups in reference order alongside timeline and flows", () => {
+    seedReady();
+    const { container } = render(<DsregcmdWorkspace />);
+    const facts = withinFacts(container);
+    expect(facts.getByRole("heading", { level: 2, name: "Facts" })).toBeVisible();
+    expect(facts.getByText("raw dsregcmd values, grouped · reference only")).toBeVisible();
+    expect(facts.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
+      "Join posture", "PRT & session", "Device authentication", "Management", "NGC / WHfB",
+      "Capture", "Diagnostics and Errors", "Pre-Join and Registration", "Windows Hello and NGC",
+      "Service Endpoints", "Operating System", "Proxy Configuration", "Enrollment Status",
+      "Enterprise Management Tasks", "Endpoint Connectivity", "SCP Configuration", "Source Details",
+    ]);
+    expect(facts.getByRole("button", { name: "Show not reported fields" })).toBeVisible();
+    expect(facts.getByText("Operating System")).toBeInTheDocument();
+    expect(facts.getByText("Proxy Configuration")).toBeInTheDocument();
+    expect(facts.getByText("Enrollment Status")).toBeInTheDocument();
+    expect(facts.getByText("SCP Configuration")).toBeInTheDocument();
+    expect(facts.getByText("Endpoint Connectivity")).toBeInTheDocument();
     expect(screen.getByText("Timeline")).toBeInTheDocument();
     expect(screen.getByText("Flows")).toBeInTheDocument();
+  });
+
+  it.each(["high-contrast", "solarized-dark"] as const)(
+    "highlights only cited missing identifiers in Facts under %s",
+    (themeId) => {
+      const previousTheme = useUiStore.getState().themeId;
+      useUiStore.setState({ themeId });
+      try {
+        const result = analysisResult(false);
+        result.facts.tenantDetails.tenantId = null;
+        result.facts.deviceDetails.deviceId = null;
+        result.diagnostics.push(
+          buildDiagnostic({ id: "missing-tenant", severity: "Error", evidence: ["TenantId: (missing)"] }),
+          buildDiagnostic({ id: "missing-deviceid", severity: "Error", evidence: ["DeviceId: (missing)"] }),
+        );
+        useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext("file"));
+        const { container } = render(<DsregcmdWorkspace />);
+        const facts = withinFacts(container);
+        expect(facts.queryByText("Tenant Id")).not.toBeInTheDocument();
+        expect(facts.queryByText("Device Id")).not.toBeInTheDocument();
+        fireEvent.click(facts.getByRole("button", { name: "Show not reported fields" }));
+        const missing = (label: string) => {
+          const row = facts.getByText(label).parentElement;
+          assert.isNotNull(row, `Expected a Facts row for ${label}`);
+          return within(row).getByText("Not reported");
+        };
+        const { fluentTheme, severityPalette: { warning } } = getThemeById(themeId);
+        for (const label of ["Tenant Id", "Device Id"]) {
+          const value = missing(label);
+          expect(value).toBeVisible();
+          expect(value).toHaveAccessibleDescription("Cited as evidence (Error)");
+          expect(value).toHaveStyle({ color: warning.text, backgroundColor: warning.background });
+        }
+        const thumbprint = missing("Thumbprint");
+        expect(thumbprint).not.toHaveAccessibleDescription();
+        const card = fluentTheme.colorNeutralCardBackground;
+        const fill = card === "transparent" ? fluentTheme.colorNeutralBackground1 : card;
+        const preferred = fluentTheme.colorNeutralForeground3;
+        const foreground = readableOn(fill, preferred, 4.5);
+        expect(contrastRatio(foreground, fill)).toBeGreaterThanOrEqual(4.5);
+        if (foreground === preferred) {
+          expect(thumbprint.style.color).toBe(tokens.colorNeutralForeground3);
+        } else {
+          expect(thumbprint).toHaveStyle({ color: foreground });
+        }
+      } finally {
+        act(() => useUiStore.setState({ themeId: previousTheme }));
+      }
+    },
+  );
+
+  it("filters missing OS facts across source changes while keeping reported zero and false visible", () => {
+    const missing = analysisResult();
+    missing.osVersion = {
+      productName: null,
+      displayVersion: null,
+      currentBuild: null,
+      ubr: null,
+      editionId: null,
+    };
+    useDsregcmdStore.getState().setResults("first capture", missing, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const osGroup = () => {
+      const group = screen.getByRole("heading", { name: "Operating System" }).closest("section");
+      assert.isNotNull(group, "Expected the Operating System group section");
+      return within(group);
+    };
+    expect(osGroup().queryByText("UBR")).not.toBeInTheDocument();
+    expect(osGroup().getByText(/All fields in this group were not reported/)).toBeInTheDocument();
+    expect(osGroup().getByText("5 not reported fields hidden.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show not reported fields" }));
+    expect(osGroup().getByText("UBR")).toBeInTheDocument();
+    expect(osGroup().getAllByText(/^Not reported$/i)).toHaveLength(5);
+    expect(osGroup().queryByText(/fields hidden/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide not reported fields" }));
+    expect(osGroup().queryByText("UBR")).not.toBeInTheDocument();
+
+    const reported = analysisResult();
+    reported.osVersion = { ...missing.osVersion, ubr: 0 };
+    act(() => {
+      useDsregcmdStore.getState().setResults("second capture", reported, sourceContext("file"));
+    });
+
+    expect(osGroup().getByText("UBR")).toBeInTheDocument();
+    expect(osGroup().getByText("0")).toBeInTheDocument();
+    expect(osGroup().getByText("4 not reported fields hidden.")).toBeInTheDocument();
+    expect(osGroup().queryByText(/All fields in this group/)).not.toBeInTheDocument();
+    expect(osGroup().queryByText("Product Name")).not.toBeInTheDocument();
+    expect(screen.getByText("Proxy Enabled").parentElement).toHaveTextContent("No");
   });
 
   it("DSREG-005 shows the Event Logs surface with channel and severity filters", () => {
@@ -178,11 +419,105 @@ describe("DsregcmdWorkspace fixtures", () => {
 
     fireEvent.click(screen.getByRole("link", { name: /Event logs/ }));
 
-    expect(screen.getByText("Channel:")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("All");
     expect(screen.getByText("Severity:")).toBeInTheDocument();
     expect(screen.getByText("1 of 1 entries")).toBeInTheDocument();
     expect(screen.getAllByText("AAD Operational").length).toBeGreaterThan(0);
     expect(screen.getByText("PRT refresh failed")).toBeInTheDocument();
+  });
+
+  it.each([true, false])("restores focus on Back with sidebar visible=%s", (sidebarVisible) => {
+    seedReady();
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(
+      <>
+        {sidebarVisible && <DsregcmdSidebar />}
+        <DsregcmdWorkspace />
+      </>,
+    );
+
+    const back = screen.getByRole("button", { name: "Back to analysis" });
+    back.focus();
+    expect(back).toHaveFocus();
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    try {
+      fireEvent.click(back, { detail: 0 });
+
+      const target = sidebarVisible
+        ? screen.getByRole("link", { name: /Event logs/ })
+        : screen.getByRole("region", { name: /DSRegCmd analysis/i });
+      expect(target).toHaveFocus();
+      expect(target).toBeVisible();
+      const call = focus.mock.contexts.lastIndexOf(target);
+      expect(call).toBeGreaterThanOrEqual(0);
+      expect(focus.mock.calls[call][0]?.preventScroll ?? false).toBe(!sidebarVisible);
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it("exposes filtered positions and set size on the measured event list items", () => {
+    const result = analysisResult();
+    const events = result.eventLogAnalysis;
+    if (!events?.liveQuery) {
+      throw new Error("Expected the dsregcmd fixture to include a live event log query");
+    }
+    events.entries.push({ ...events.entries[0], id: 1, severity: "Warning", message: "PRT refresh delayed" });
+    events.totalEntryCount = 2;
+    events.warningEntryCount = 1;
+    events.channelSummaries[0].entryCount = 2;
+    events.channelSummaries[0].warningCount = 1;
+    events.liveQuery.channels[0].entryCount = 2;
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext());
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(<DsregcmdWorkspace />);
+
+    const list = screen.getByRole("list", { name: "Event log entries" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    rows.forEach((row, index) => {
+      expect(row).toHaveAttribute("data-index", String(index));
+      expect(row).toHaveAttribute("aria-posinset", String(index + 1));
+      expect(row).toHaveAttribute("aria-setsize", "2");
+      expect(within(row).getByRole("button", { name: /AAD Operational.*1098.*PRT refresh/i })).toBeVisible();
+    });
+
+    const severity = screen.getByRole("combobox", { name: "Severity:" });
+    fireEvent.change(severity, { target: { value: "Warning" } });
+    const remaining = within(list).getByRole("listitem");
+    expect(remaining).toHaveTextContent("PRT refresh delayed");
+    expect(remaining).toHaveAttribute("data-index", "0");
+    expect(remaining).toHaveAttribute("aria-posinset", "1");
+    expect(remaining).toHaveAttribute("aria-setsize", "1");
+  });
+
+  it("opens and closes a named event disclosure from the keyboard", () => {
+    seedReady();
+    useDsregcmdStore.getState().setActiveTab("event-logs");
+    render(<DsregcmdWorkspace />);
+
+    const toggle = screen.getByRole("button", { name: /AAD Operational.*1098.*PRT refresh failed/i });
+    expect(toggle).toBeInstanceOf(HTMLButtonElement);
+    expect(toggle.tabIndex).toBe(0);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Microsoft-Windows-AAD")).toBeNull();
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+
+    // JSDOM needs the native button's keyboard activation click supplied explicitly.
+    expect(fireEvent.keyDown(toggle, { key: "Enter" })).toBe(true);
+    fireEvent.click(toggle, { detail: 0 });
+    fireEvent.keyUp(toggle, { key: "Enter" });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Microsoft-Windows-AAD")).toBeVisible();
+    expect(toggle).toHaveFocus();
+
+    expect(fireEvent.keyDown(toggle, { key: " " })).toBe(true);
+    expect(fireEvent.keyUp(toggle, { key: " " })).toBe(true);
+    fireEvent.click(toggle, { detail: 0 });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Microsoft-Windows-AAD")).toBeNull();
+    expect(toggle).toHaveFocus();
   });
 
   it("renders no Analysis | Event Logs tab strip", () => {
@@ -215,13 +550,14 @@ describe("DsregcmdWorkspace fixtures", () => {
     seedReady();
     render(<DsregcmdWorkspace />);
 
-    expect(screen.getByText("Export")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy JSON" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy status text" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy summary" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save JSON..." })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save summary..." })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Show raw input" })).toBeInTheDocument();
+    const controls = within(screen.getByRole("region", { name: "Export" }));
+    expect(controls.getByText("Export")).toBeVisible();
+    for (const name of [
+      "Copy JSON", "Copy status text", "Copy summary", "Save JSON...",
+      "Save summary...", "Show raw input",
+    ]) {
+      expect(controls.getByRole("button", { name })).toBeVisible();
+    }
   });
 });
 
@@ -246,21 +582,188 @@ const PROJECTED_STATUS = ` TenantId : [tenant:2f1b8a6d5c4e3f20]
 `;
 
 describe("DsregcmdWorkspace export boundary", () => {
+  it("#862 renders the Entra verdict, seven status chips and the Export menu", async () => {
+    seedReady(null, null);
+    const storedResult = useDsregcmdStore.getState().result;
+    if (!storedResult) {
+      throw new Error("Expected the dsregcmd store to contain a fixture result");
+    }
+    const result = structuredClone(storedResult);
+    result.facts.joinState.domainJoined = false;
+    result.derived.joinType = "EntraIdJoined";
+    result.derived.joinTypeLabel = "Entra ID Joined";
+    result.diagnostics = [];
+    const input = "AzureAdJoined : YES\nDomainJoined : NO";
+    useDsregcmdStore.getState().setResults(input, result, sourceContext());
+    vi.mocked(invoke).mockResolvedValue(PROJECTED_STATUS);
+    render(<DsregcmdWorkspace />);
+
+    const verdict = within(screen.getByRole("region", { name: "Verdict" }));
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+    expect(verdict.getByRole("heading", { level: 1, name: "Entra joined · No MDM URLs reported" }).tagName).toBe("H1");
+    for (const key of ["Join", "Device auth", "PRT", "MDM", "WHfB", "Certificate", "Stage"]) {
+      expect(verdict.getByText(key)).toBeVisible();
+    }
+    const mdm = verdict.getByText("MDM").closest<HTMLElement>('[role="listitem"]');
+    if (!mdm) {
+      throw new Error("Expected MDM to appear in a verdict list item");
+    }
+    expect(mdm).toHaveTextContent("No URLs");
+    expect(mdm).toHaveAttribute(
+      "aria-description",
+      "Empty MDM URLs mean MDM isn't configured or this user isn't in MDM scope. They don't show whether the device is managed.",
+    );
+    expect(within(mdm).getByRole("img", { name: "Neutral" })).toBeVisible();
+    expect(verdict.getByRole("button", { name: "Copy summary" })).toBeVisible();
+
+    fireEvent.click(verdict.getByRole("button", { name: "Export" }));
+    const menu = within(await screen.findByRole("menu"));
+    for (const name of ["Copy JSON", "Save JSON...", "Save summary...", "Show raw input"]) {
+      expect(menu.getByRole("menuitem", { name })).toBeVisible();
+    }
+    fireEvent.click(menu.getByRole("menuitem", { name: "Copy status text" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(PROJECTED_STATUS));
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", { input });
+  });
+
   it("DSREG-007 projects the raw status text before it reaches the clipboard", async () => {
     useDsregcmdStore
       .getState()
       .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
-    vi.mocked(invoke).mockResolvedValue(PROJECTED_STATUS);
+    vi.mocked(invoke).mockResolvedValueOnce(PROJECTED_STATUS);
     render(<DsregcmdWorkspace />);
 
     fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
 
-    await waitFor(() => expect(writeText).toHaveBeenCalled());
-    const calls = vi.mocked(writeText).mock.calls;
-    const copied = calls[calls.length - 1]?.[0] ?? "";
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = vi.mocked(writeText).mock.calls[0][0];
     expect(copied).not.toContain(CLEARTEXT_STATUS_UPN);
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
+    expect(copied).toBe(PROJECTED_STATUS);
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
       input: CLEARTEXT_STATUS,
     });
+  });
+
+  const identifier = "case865@example.invalid";
+  const filename = `${identifier}.txt`;
+  const path = `C:\\temp\\${filename}`;
+
+  beforeEach(() => {
+    vi.mocked(writeText).mockClear();
+    vi.mocked(invoke).mockClear();
+  });
+
+  function seedFileAnalysis() {
+    useDsregcmdStore.getState().setResults(
+      ` User Identity : ${identifier}`,
+      analysisResult(false),
+      {
+        ...sourceContext("file"),
+        source: { kind: "file", path },
+        requestedPath: path,
+        resolvedPath: path,
+        evidenceFilePath: path,
+        displayLabel: filename,
+      },
+    );
+  }
+
+  it("DSREG-008 keeps the source filename on the source card and out of summaries", async () => {
+    seedFileAnalysis();
+    render(
+      <>
+        <DsregcmdSidebar />
+        <DsregcmdWorkspace />
+      </>,
+    );
+
+    const source = within(screen.getByRole("navigation", { name: "Source and sections" }));
+    expect(source.getByText(filename)).toBeVisible();
+    const exportSection = document.getElementById("dsregcmd-section-export");
+    if (!exportSection) throw new Error("Expected the dsregcmd Export section");
+    fireEvent.click(within(exportSection).getByRole("button", { name: "Copy summary" }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = vi.mocked(writeText).mock.calls[0][0];
+    expect(copied).toMatch(/^Source: file\n/);
+    expect(copied).toContain("Join type:");
+    expect(copied).not.toContain(identifier);
+    expect(screen.queryByText(`Source: ${filename}`, { exact: false })).not.toBeInTheDocument();
+    for (const summary of screen.queryAllByText(/^Source: .*Join type:/)) {
+      expect(summary.textContent).toBe(copied);
+    }
+  });
+
+  it.each([
+    { kind: "summary", defaultPath: "dsregcmd-summary.txt" },
+    { kind: "JSON", defaultPath: "dsregcmd-analysis.json" },
+  ])("DSREG-009 cancels Save $kind when the analysis changes", async ({ kind, defaultPath }) => {
+    seedFileAnalysis();
+    let finishSave!: (destination: string) => void;
+    vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => {
+      finishSave = resolve;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: `Save ${kind}...` }));
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ defaultPath }));
+    act(() => seedReady());
+    await act(async () => {
+      finishSave(`C:\\temp\\${defaultPath}`);
+    });
+
+    const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
+    expect(writes).toHaveLength(0);
+  });
+
+  it.each([
+    { switched: true, expected: "hides" },
+    { switched: false, expected: "shows" },
+  ])("DSREG-010 $expected a save dialog error when switched=$switched", async ({ switched }) => {
+    seedFileAnalysis();
+    const message = "Could not open the save dialog for case865@example.invalid.";
+    let rejectSave!: (error: Error) => void;
+    vi.mocked(save).mockClear().mockReturnValueOnce(new Promise<string>((_, reject) => {
+      rejectSave = reject;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save summary..." }));
+    expect(save).toHaveBeenCalledTimes(1);
+    if (switched) act(() => seedReady());
+    await act(async () => {
+      rejectSave(new Error(message));
+    });
+
+    const writes = vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file");
+    expect(writes).toHaveLength(0);
+    if (switched) {
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText(message)).toBeInTheDocument();
+    }
+  });
+
+  it("DSREG-011 discards a pending status copy when the source changes", async () => {
+    useDsregcmdStore
+      .getState()
+      .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
+    let finishProjection!: (text: string) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<string>((resolve) => {
+      finishProjection = resolve;
+    }));
+    render(<DsregcmdWorkspace />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
+    expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
+      input: CLEARTEXT_STATUS,
+    });
+    act(() => seedFileAnalysis());
+    await act(async () => {
+      finishProjection(PROJECTED_STATUS);
+    });
+
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByText(/dsregcmd status text to the clipboard/i)).not.toBeInTheDocument();
   });
 });

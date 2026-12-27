@@ -147,6 +147,9 @@ pub enum TimelineOrigin {
         /// `EvtxRecord.id` is a mutable UI index and must not be used here: live appends can
         /// reorder records and renumber it.
         stable_id: String,
+        /// Zero-based position in the input records, independent of display order and identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_ordinal: Option<usize>,
         source: String,
         /// Compaction removed the separator that identified a relative Windows path.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -159,6 +162,9 @@ pub enum TimelineOrigin {
         channel: String,
         /// Publisher that raised it, as the event's own `System` block names it.
         provider: String,
+        /// True when the provider is missing and `Unknown` is a display placeholder.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        provider_missing: bool,
         /// Emitting process, when the event declares one.
         process_id: Option<u32>,
         /// Correlation ActivityID, when the event declares one.
@@ -485,6 +491,8 @@ pub struct TimelineProjection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedTimeline {
+    /// Next record ordinal, including archived text rows but excluding separate log entries.
+    pub input_record_count: usize,
     /// Items in chronological order.
     pub items: Vec<TimelineItem>,
     /// Items with no honest position, in input order.
@@ -780,6 +788,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
             hidden_windows_case,
             machine,
             provider,
+            provider_missing,
             channel,
             process_id,
             activity_id,
@@ -851,7 +860,10 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
                 user_id.as_deref(),
                 "userId",
             );
-            let record = if *event_id_missing || is_conflicted(REUSED_EVENT_RECORD_ID) {
+            let record = if *provider_missing
+                || *event_id_missing
+                || is_conflicted(REUSED_EVENT_RECORD_ID)
+            {
                 None
             } else {
                 usable_record_text(record_id_text.as_deref())
@@ -1835,6 +1847,7 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
     let TimelineOrigin::Event {
         bundle,
         provider,
+        provider_missing,
         event_id,
         event_id_missing,
         process_id,
@@ -1855,6 +1868,7 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
         (
             bundle,
             provider,
+            provider_missing,
             event_id,
             event_id_missing,
             compacted_identities,
@@ -2251,7 +2265,9 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
             Err(item) => unplaced.push(*item),
         }
     }
+    let input_record_count = timeline.input_record_count;
     *timeline = merge(placed, unplaced);
+    timeline.input_record_count = input_record_count;
 }
 fn key_part(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -2573,6 +2589,7 @@ pub fn merge(
     let mut unplaced: Vec<UnplacedItem> = unplaced.into_iter().collect();
     unplaced.sort_by(|left, right| origin_sort_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
+        input_record_count: 0,
         items,
         unplaced,
         edges: Vec::new(),
@@ -2623,6 +2640,7 @@ mod tests {
                     .to_string(),
                 provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider"
                     .to_string(),
+                provider_missing: false,
                 process_id: None,
                 activity_id: None,
                 related_activity_id: None,
@@ -2637,6 +2655,7 @@ mod tests {
                 record_id_text: Some("1".to_string()),
                 compacted_identities: CompactedIdentities::default(),
                 observation_digest: None,
+                input_ordinal: None,
                 duplicate_of: None,
             },
         }
@@ -2836,6 +2855,7 @@ mod tests {
             bundle: Some("bundle-123".into()),
             channel: "Application".into(),
             provider: "ESENT".into(),
+            provider_missing: false,
             process_id: Some(4321),
             activity_id: Some("{activity}".into()),
             related_activity_id: None,
@@ -2850,6 +2870,7 @@ mod tests {
             record_id_text: Some("42".into()),
             compacted_identities: CompactedIdentities::default(),
             observation_digest: None,
+            input_ordinal: None,
             duplicate_of: None,
         };
         let json = serde_json::to_value(&origin).expect("serializes");

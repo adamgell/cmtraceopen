@@ -13,6 +13,7 @@ const virtualizerState = vi.hoisted(() => ({
   resizeObserverCalls: 0,
   cacheResetCalls: 0,
   resizeItemCalls: 0,
+  visibleStart: 0,
   visibleCount: null as number | null,
   scrollToIndex: vi.fn(),
   recalculate: () => undefined,
@@ -105,10 +106,11 @@ vi.mock("@tanstack/react-virtual", () => ({
       virtualizerState.totalSize = totalSize;
       return virtualizerState.totalSize;
     };
+    const startIndex = virtualizerState.visibleStart;
+    const end = Math.min(count, startIndex + (virtualizerState.visibleCount ?? count));
     const getVirtualItems = () => {
       let start = 0;
-      const visibleCount = virtualizerState.visibleCount ?? count;
-      const items = Array.from({ length: Math.min(count, visibleCount) }, (_, index) => {
+      const items = Array.from({ length: end }, (_, index) => {
         const size = measuredSize(index);
         const item = {
           index,
@@ -119,7 +121,7 @@ vi.mock("@tanstack/react-virtual", () => ({
         };
         start += size;
         return item;
-      });
+      }).slice(Math.max(0, startIndex - 1)); // Include one overscan row above the viewport.
       if (
         virtualizerState.initialItems.length === 0 &&
         virtualizerState.measuredSizes.size === 0 &&
@@ -135,6 +137,7 @@ vi.mock("@tanstack/react-virtual", () => ({
       getVirtualItems();
     };
     return {
+      range: startIndex < end ? { startIndex, endIndex: end - 1 } : null,
       getTotalSize,
       getVirtualItems,
       measureElement: virtualizerState.measureElement,
@@ -234,6 +237,7 @@ function resetVirtualizerState() {
   virtualizerState.items.length = 0;
   virtualizerState.initialItems.length = 0;
   virtualizerState.measuredSizes.clear();
+  virtualizerState.visibleStart = 0;
   virtualizerState.visibleCount = null;
   virtualizerState.measureCalls = 0;
   virtualizerState.cacheResetCalls = 0;
@@ -350,6 +354,202 @@ describe("event-viewer shared font metrics", () => {
     expect(flatRow.firstElementChild).toBe(flatCells[0]);
   });
 
+  function renderTwoEventGroups(selectedRecordId: number) {
+    seedEventLog();
+    useEvtxStore.setState({
+      records: [1, 2].map((id) => ({ ...RECORD, id, eventRecordId: id, eventId: id })),
+      selectedRecordId,
+      groupBy: ["eventId"],
+      sortField: "eventId",
+      sortDirection: "asc",
+    });
+    return render(<EvtxTimeline nowEpoch={1_000_000} />);
+  }
+
+  it("returns the Tab stop to the selected event when ungrouping removes the active header", () => {
+    const timeline = renderTwoEventGroups(2);
+    const selected = timeline.getByRole("row", { selected: true });
+    const [, group] = timeline.getAllByRole("row", { expanded: true });
+    act(() => selected.focus());
+    fireEvent.keyDown(selected, { key: "ArrowUp" });
+    expect(group).toHaveFocus();
+    expect(group).toHaveAttribute("tabindex", "0");
+
+    act(() => useEvtxStore.setState({ groupBy: [] }));
+
+    const [first, second] = recordGridRows(timeline.container);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(2);
+    expect(second).toHaveAttribute("aria-selected", "true");
+    expect(second).toHaveAttribute("tabindex", "0");
+    expect(first).toHaveAttribute("tabindex", "-1");
+  });
+
+  it("restores the Tab stop when selection returns from an event in a collapsed group", () => {
+    const timeline = renderTwoEventGroups(1);
+    const selected = timeline.getByRole("row", { selected: true });
+    const [, group] = timeline.getAllByRole("row", { expanded: true });
+    act(() => selected.focus());
+    fireEvent.keyDown(selected, { key: "ArrowDown" });
+    fireEvent.keyDown(group, { key: "ArrowLeft" });
+    expect(group).toHaveAttribute("aria-expanded", "false");
+    expect(group).toHaveFocus();
+    expect(group).toHaveAttribute("tabindex", "0");
+    expect(selected).toHaveAttribute("aria-selected", "true");
+
+    act(() => useEvtxStore.getState().setSelectedRecordId(2));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(2);
+    expect(timeline.queryByRole("row", { selected: true })).toBeNull();
+    virtualizerState.scrollToIndex.mockClear();
+    act(() => useEvtxStore.getState().setSelectedRecordId(1));
+    expect(virtualizerState.scrollToIndex).toHaveBeenCalledExactlyOnceWith(1, { align: "auto" });
+
+    expect(selected).toHaveAttribute("aria-selected", "true");
+    expect(selected).toHaveAttribute("tabindex", "0");
+    expect(group).toHaveAttribute("tabindex", "-1");
+  });
+
+  it("keeps the focused group header as the Tab stop across a clock tick", () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: ["level"] });
+    const timeline = render(<EvtxTimeline nowEpoch={1_000_000} />);
+    const child = timeline.getByRole("row", { selected: true });
+    const group = timeline.getByRole("row", { expanded: true });
+    act(() => child.focus());
+    fireEvent.keyDown(child, { key: "ArrowUp" });
+    expect(group).toHaveFocus();
+    expect(group).toHaveAttribute("tabindex", "0");
+
+    timeline.rerender(<EvtxTimeline nowEpoch={1_030_000} />);
+
+    expect(group).toHaveFocus();
+    expect(group).toHaveAttribute("tabindex", "0");
+    expect(child).toHaveAttribute("aria-selected", "true");
+    expect(child).toHaveAttribute("tabindex", "-1");
+  });
+
+  it("keeps the header as the Tab stop when a collapsed selection is renumbered", () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: ["level"] });
+    const timeline = render(<EvtxTimeline />);
+    const group = timeline.getByRole("row", { expanded: true });
+    const marker = timeline.getByRole("row", { selected: true }).dataset.evtxMarkerKey;
+    act(() => group.focus());
+    fireEvent.keyDown(group, { key: "ArrowLeft" });
+    expect(group).toHaveAttribute("aria-expanded", "false");
+
+    virtualizerState.scrollToIndex.mockClear();
+    const renumbered = { ...RECORD, id: RECORD.id + 1 };
+    act(() => useEvtxStore.setState({ records: [renumbered], selectedRecordId: renumbered.id }));
+    timeline.rerender(<EvtxTimeline nowEpoch={1_030_000} />);
+    fireEvent.keyDown(group, { key: "ArrowRight" });
+    expect(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
+
+    const child = timeline.getByRole("row", { selected: true });
+    expect(child.dataset.evtxMarkerKey).toBe(marker);
+    expect(group).toHaveFocus();
+    expect(group).toHaveAttribute("tabindex", "0");
+    expect(child).toHaveAttribute("tabindex", "-1");
+  });
+
+  it("keeps the focused header in view when re-expanding a group with an offscreen selection", () => {
+    seedEventLog();
+    const records = Array.from({ length: 32 }, (_, index) => ({
+      ...RECORD, id: index + 1, eventRecordId: index + 1, eventId: index + 1,
+    }));
+    useEvtxStore.setState({
+      records, selectedRecordId: records.length, groupBy: ["level"], sortField: "eventId", sortDirection: "asc",
+    });
+    virtualizerState.visibleCount = 2;
+    virtualizerState.visibleStart = records.length - 1;
+    const timeline = render(<EvtxTimeline />);
+    const selected = timeline.getByRole("row", { selected: true });
+
+    virtualizerState.visibleStart = 0;
+    timeline.rerender(<EvtxTimeline />);
+    expect(selected).not.toBeInTheDocument();
+    const group = timeline.getByRole("row", { expanded: true });
+    expect(group).toHaveAttribute("tabindex", "0");
+    act(() => group.focus());
+    virtualizerState.scrollToIndex.mockClear();
+    fireEvent.keyDown(group, { key: "ArrowLeft" });
+    expect(group).toHaveAttribute("aria-expanded", "false");
+    fireEvent.keyDown(group, { key: "ArrowRight" });
+    expect(group).toHaveAttribute("aria-expanded", "true");
+    expect(group).toHaveFocus();
+    expect(useEvtxStore.getState().selectedRecordId).toBe(records.length);
+    expect(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(group, { key: "ArrowDown" });
+    expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+    expect(timeline.getByRole("row", { selected: true })).toHaveFocus();
+  });
+
+  it("moves focus to the remounted child after re-expanding a group", () => {
+    seedEventLog();
+    useEvtxStore.setState({ groupBy: ["level"] });
+    const timeline = render(<EvtxTimeline />);
+    const group = timeline.getByRole("row", { expanded: true });
+    const child = timeline.getByRole("row", { selected: true });
+    expect(virtualizerState.scrollToIndex).toHaveBeenCalledWith(1, { align: "auto" });
+    act(() => child.focus());
+    fireEvent.keyDown(child, { key: "Home" });
+    expect(group).toHaveFocus();
+    virtualizerState.scrollToIndex.mockClear();
+    fireEvent.keyDown(group, { key: "ArrowLeft" });
+    expect(child).not.toBeInTheDocument();
+    fireEvent.keyDown(group, { key: "ArrowRight" });
+    expect(group).toHaveAttribute("aria-expanded", "true");
+    expect(group).toHaveFocus();
+    expect(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(group, { key: "ArrowDown" });
+
+    expect(timeline.getByRole("row", { selected: true })).toHaveFocus();
+  });
+
+  it.each(["grid", "treegrid"] as const)("keeps one Tab stop when scrolling the selected event out of the %s", (role) => {
+    seedEventLog();
+    useEvtxStore.setState({
+      records: [1, 2, 3, 4, 5, 6].map((id) => ({ ...RECORD, id, eventRecordId: id, eventId: id })),
+      groupBy: role === "treegrid" ? ["eventId"] : [],
+      sortField: "eventId",
+      sortDirection: "asc",
+    });
+    virtualizerState.visibleCount = 2;
+    const timeline = render(<EvtxTimeline />);
+    const tabStops = () => timeline.container.querySelectorAll<HTMLElement>('[tabindex="0"]');
+    const selected = timeline.getByRole("row", { selected: true });
+    expect(tabStops()).toHaveLength(1);
+    expect(tabStops()[0]).toBe(selected);
+
+    virtualizerState.visibleStart = role === "grid" ? 1 : 2;
+    timeline.rerender(<EvtxTimeline />);
+    expect(selected).toBeInTheDocument();
+    expect(selected).toHaveAttribute("aria-selected", "true");
+    expect(selected).toHaveAttribute("tabindex", "-1");
+    expect(tabStops()).toHaveLength(1);
+    expect(tabStops()[0]).toHaveAttribute("data-index", String(virtualizerState.visibleStart));
+
+    virtualizerState.visibleStart = 4;
+    timeline.rerender(<EvtxTimeline />);
+    expect(selected).not.toBeInTheDocument();
+    expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+    const firstVirtualRow = timeline.container.querySelector('[role="row"][data-index]');
+    expect(firstVirtualRow).toHaveAttribute("data-index", "3");
+    expect(tabStops()).toHaveLength(1);
+    expect(tabStops()[0]).toHaveAttribute("data-index", "4");
+    act(() => tabStops()[0].focus());
+    expect(tabStops()[0]).toHaveFocus();
+    expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+    const focused = tabStops()[0];
+    timeline.rerender(<EvtxTimeline nowEpoch={1_030_000} />);
+    expect(focused).toHaveFocus();
+    fireEvent.keyDown(focused, { key: "ArrowDown" });
+    expect(virtualizerState.scrollToIndex).toHaveBeenLastCalledWith(5, { align: "auto" });
+    expect(useEvtxStore.getState().selectedRecordId).toBe(role === "grid" ? 6 : 3);
+    expect(timeline.getByRole("row", { selected: true })).toHaveFocus();
+  });
+
   it.each(["distinct", "identical"] as const)("visits each retained event with a reused record number in the flat grid (%s)", (kind) => {
     seedEventLog();
     const earlier = { ...RECORD, eventRecordId: 42, timestampEpoch: 1000, message: "Earlier event" };
@@ -453,6 +653,28 @@ describe("event-viewer shared font metrics", () => {
       const grid = render(<EvtxTimeline />);
       expect(grid.getByRole("grid", { name: "Event log timeline - 4 records" })).toBeInTheDocument();
       expect(shownMessages(grid.container)).toHaveLength(4);
+    });
+
+    it("restores the selected event's Tab stop when the time brush clears", () => {
+      seedEventLog();
+      const records = events.slice(0, 2);
+      useEvtxStore.setState({
+        records, selectedRecordId: records[1].id, groupBy: [], sortField: "time", sortDirection: "asc",
+      });
+      const grid = render(<EvtxTimeline selectionRecords={records} />);
+      expect(recordGridRows(grid.container)[1]).toHaveAttribute("tabindex", "0");
+
+      act(() => { useEvtxStore.getState().setTimeRange({ startMs: 1000, endMs: 2000 }); });
+      expect(shownMessages(grid.container)).toEqual(["event number 1"]);
+      expect(useEvtxStore.getState().selectedRecordId).toBe(records[1].id);
+      virtualizerState.scrollToIndex.mockClear();
+      act(() => { useEvtxStore.getState().setTimeRange(null); });
+      expect(virtualizerState.scrollToIndex).toHaveBeenCalledExactlyOnceWith(1, { align: "auto" });
+
+      const [first, second] = recordGridRows(grid.container);
+      expect(second).toHaveAttribute("aria-selected", "true");
+      expect(second).toHaveAttribute("tabindex", "0");
+      expect(first).toHaveAttribute("tabindex", "-1");
     });
 
     it("shows only the events in the time range", () => {
@@ -819,6 +1041,74 @@ describe("event-viewer shared font metrics", () => {
     expect(timeHeader).toHaveAttribute("aria-sort", "ascending");
     timeline.unmount();
   });
+  it("announces the active Provider sort and keeps row navigation after column changes", () => {
+    seedEventLog();
+    useEvtxStore.setState({
+      records: [
+        { ...RECORD, provider: "Zulu" },
+        { ...RECORD, id: 2, eventRecordId: 2, provider: "Alpha" },
+      ],
+      groupBy: [],
+      sortField: "provider",
+      sortDirection: "asc",
+    });
+    const timeline = render(<EvtxTimeline />);
+    const grid = timeline.getByRole("grid");
+    act(() => {
+      useEvtxStore.setState({
+        columnConfig: { order: ["provider", "eventId", "message"], widths: { provider: 210 } },
+      });
+    });
+
+    expect(within(grid).queryByRole("columnheader", { name: "Event Time" })).toBeNull();
+    const provider = within(grid).getByRole("columnheader", { name: "Provider" });
+    expect(provider).toHaveAttribute("aria-colindex", "1");
+    expect(provider.style.width).toBe("210px");
+    const [first, second] = recordGridRows(timeline.container);
+    expect(first).toHaveTextContent("Alpha");
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(second).toHaveFocus();
+    expect(provider).toHaveAttribute("aria-sort", "ascending");
+    expect(grid.querySelectorAll("[aria-sort]")).toHaveLength(1);
+  });
+  it("describes the active Provider sort while its column is hidden", () => {
+    seedEventLog();
+    useEvtxStore.setState({
+      records: [
+        { ...RECORD, provider: "Zulu", message: "First captured" },
+        { ...RECORD, id: 2, eventRecordId: 2, provider: "Alpha", message: "Second captured" },
+      ],
+      groupBy: [],
+      sortField: "provider",
+      sortDirection: "asc",
+    });
+    const timeline = render(<EvtxTimeline />);
+    const name = "Event log timeline - 2 records";
+    const grid = timeline.getByRole("grid", { name });
+    const provider = () => within(grid).queryByRole("columnheader", { name: "Provider" });
+    expect(provider()).toHaveAttribute("aria-sort", "ascending");
+    expect(grid).not.toHaveAccessibleDescription();
+
+    act(() => useEvtxStore.getState().toggleColumnVisible("provider"));
+    const checkHidden = (direction: string, first: string) => {
+      expect(grid).toHaveAccessibleName(name);
+      expect(provider()).toBeNull();
+      expect(grid.querySelector("[aria-sort]")).toBeNull();
+      expect(grid.querySelectorAll('[tabindex="0"]')).toHaveLength(1);
+      expect(recordGridRows(grid)[0]).toHaveTextContent(first);
+      expect.soft(grid).toHaveAccessibleDescription(`Sorted by Provider, ${direction}.`);
+    };
+    checkHidden("ascending", "Second captured");
+    act(() => useEvtxStore.getState().setSortDirection("desc"));
+    checkHidden("descending", "First captured");
+
+    act(() => useEvtxStore.getState().toggleColumnVisible("provider"));
+    expect(provider()).toHaveAttribute("aria-sort", "descending");
+    expect(grid.querySelectorAll("[aria-sort]")).toHaveLength(1);
+    expect(grid).not.toHaveAccessibleDescription();
+  });
+
   it("keeps the header over its columns when the grid scrolls sideways", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: [] });

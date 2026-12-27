@@ -1,7 +1,6 @@
 import { useMemo } from "react";
 import { useDsregcmdStore } from "./dsregcmd-store";
 import {
-  computeDisplayedPrtAgeHours,
   getDisplayConfidenceAssessment,
   getDisplayPhaseAssessment,
   getFactGroups,
@@ -21,7 +20,6 @@ export function useDsregcmdDerived() {
     const diagnostics = result?.diagnostics ?? [];
     const errorCount = diagnostics.filter((item) => item.severity === "Error").length;
     const warningCount = diagnostics.filter((item) => item.severity === "Warning").length;
-    const displayedPrtAgeHours = computeDisplayedPrtAgeHours(result, sourceContext);
     const displayPhase = result
       ? getDisplayPhaseAssessment(result, errorCount, warningCount)
       : null;
@@ -30,19 +28,12 @@ export function useDsregcmdDerived() {
       : null;
     const factGroups: FactGroup[] =
       result && displayPhase && displayConfidence
-        ? getFactGroups(
-            result,
-            displayedPrtAgeHours,
-            displayPhase,
-            displayConfidence,
-            sourceContext,
-          )
+        ? getFactGroups(result, displayPhase, displayConfidence, sourceContext)
         : [];
 
     return {
       errorCount,
       warningCount,
-      displayedPrtAgeHours,
       displayPhase,
       displayConfidence,
       factGroups,

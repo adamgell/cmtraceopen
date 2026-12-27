@@ -31,6 +31,39 @@ function decodeChunks(chunks: Array<{ payloadBase64: string }>): string {
 }
 
 describe("event export invocation", () => {
+  it.each(EVTX_EXPORT_FORMATS)("streams exact XML record IDs for $value", ({ value }) => {
+    const ids = ["18446744073709551615", "18446744073709551614", "9007199254740993"];
+    const sources = ids.map((id, index) => record({
+      id: index + 1,
+      eventRecordId: Number(id),
+      eventRecordIdText: id,
+      fileHeaderRecordIdText: String(index + 8),
+    }));
+    const payload = decodeChunks([...exportPayloadChunks(value, [
+      ...sources,
+      record({ eventRecordId: 42, eventRecordIdText: "43" }),
+      record({ eventRecordId: 0, fileHeaderRecordIdText: "11" }),
+    ])]);
+    const rows = payload.trimEnd().split("\n").map((line) => JSON.parse(line));
+    expect(rows.map((row) => row.eventRecordId)).toEqual([...ids, 42, 0]);
+    expect(rows.slice(0, ids.length).map((row) => row.eventRecordIdText)).toEqual(ids);
+    expect(rows[rows.length - 1].eventRecordIdText).toBeUndefined();
+    expect(payload).not.toContain("fileHeaderRecordIdText");
+    expect(sources[0]?.eventRecordId).toBe(Number(ids[0]));
+  });
+
+  it.each([undefined, "bad", "018446744073709551615", "18446744073709551616", "9007199254740993", "8"])(
+    "refuses unsafe export identity with untrusted XML text %s",
+    (eventRecordIdText) => {
+      const source = record({
+        eventRecordId: Number("18446744073709551615"),
+        eventRecordIdText,
+        fileHeaderRecordIdText: "18446744073709551615",
+      });
+      expect(() => [...exportPayloadChunks("json", [source])]).toThrow(/EventRecordID/i);
+    },
+  );
+
   it.each(EVTX_EXPORT_FORMATS)("omits unlabelled insertion copies from $value transport", ({ value }) => {
     const source = record({ insertionStrings: ["positional-only-secret", "", "gamma"] });
     const payload = decodeChunks([...exportPayloadChunks(value, [source])]);

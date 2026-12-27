@@ -1,10 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildDiagnosticsGroup,
   buildEndpointConnectivityGroup,
   buildEnrollmentStatusGroup,
   buildEnterpriseMgmtTasksGroup,
+  buildJoinStateGroup,
+  buildManagementGroup,
+  buildNgcRows,
+  buildPhaseEvidenceGroup,
   buildProxyConfigGroup,
+  buildScpConfigGroup,
+  buildSsoGroup,
+  buildTenantDeviceGroup,
 } from "./fact-group-builders";
+import { getDisplayConfidenceAssessment, getDisplayPhaseAssessment } from "./dsregcmd-formatters";
+import { sourceContext } from "./dsregcmd-test-fixtures";
 import {
   buildAnalysisResult,
   buildDerived,
@@ -31,6 +41,163 @@ function resultWith(
     ...overrides,
   };
 }
+
+describe("diagnostic evidence keys", () => {
+  const result = buildAnalysisResult();
+  const capture = buildPhaseEvidenceGroup(
+    result,
+    getDisplayPhaseAssessment(result, 0, 0),
+    getDisplayConfidenceAssessment(result, sourceContext("file")),
+  );
+  const device = buildTenantDeviceGroup(result);
+  const diagnostics = buildDiagnosticsGroup(result);
+  const management = buildManagementGroup(result);
+  const sso = buildSsoGroup(result);
+  const join = buildJoinStateGroup(result);
+  const ngc = { rows: buildNgcRows(result) };
+  const [proxy] = buildProxyConfigGroup({
+    ...result,
+    proxyEvidence: {
+      proxyEnabled: null, proxyServer: null, proxyOverride: null,
+      autoConfigUrl: null, wpadDetected: false,
+    },
+  });
+
+  it("marks uncited optional booleans missing when the capture omits them", () => {
+    const rows = [...join.rows, ...sso.rows, ...ngc.rows];
+    for (const label of [
+      "Enterprise Joined", "Enterprise PRT", "Device Joined for NGC",
+      "User Azure AD", "Device Eligible",
+    ]) {
+      expect.soft(rows.find((row) => row.label === label)).toMatchObject({
+        value: "Not reported", isNotReported: true,
+      });
+    }
+  });
+
+  it.each([
+    [join, "Azure AD Joined", "AzureAdJoined"],
+    [join, "Domain Joined", "DomainJoined"],
+    [join, "Workplace Joined", "WorkplaceJoined"],
+    [sso, "Azure AD PRT", "AzureAdPrt"],
+    [sso, "WAM Default Set", "WamDefaultSet"],
+    [device, "TPM Protected", "TpmProtected"],
+    [ngc, "NGC Set", "NgcSet"],
+    [ngc, "Session Is Not Remote", "SessionIsNotRemote"],
+    [proxy, "Proxy Enabled", "ProxyEnabled"],
+    [device, "Tenant Id", "TenantId"],
+    [device, "Device Id", "DeviceId"],
+    [capture, "Client Error", "Client ErrorCode"],
+    [diagnostics, "Client Error", "Client ErrorCode"],
+    [diagnostics, "Server Error", "Server ErrorCode"],
+    [diagnostics, "Server Message", "Server Message"],
+    [management, "MDM URL", "MdmUrl"],
+    [management, "Compliance URL", "MdmComplianceUrl"],
+    [capture, "User Context", "User Context"],
+    [sso, "User Context", "User Context"],
+    [sso, "PRT Update Time", "AzureAdPrtUpdateTime"],
+  ] as const)("keeps the exact citation key for %s / %s", (group, label, evidenceKey) => {
+    expect(group.rows.find((row) => row.label === label)).toMatchObject({
+      value: "Not reported",
+      isNotReported: true,
+      evidenceKey,
+    });
+  });
+});
+
+describe("reported fact values", () => {
+  it.each([
+    [undefined, "Not reported", true],
+    [false, "No", false],
+    [true, "Yes", false],
+  ] as const)("preserves AzureAdPrt reporting for %s", (raw, value, isNotReported) => {
+    const result = buildAnalysisResult();
+    if (raw === undefined) Reflect.deleteProperty(result.facts.ssoState, "azureAdPrt");
+    else result.facts.ssoState.azureAdPrt = raw;
+    expect(buildSsoGroup(result).rows.find((row) => row.label === "Azure AD PRT"))
+      .toMatchObject({ evidenceKey: "AzureAdPrt", value, isNotReported });
+  });
+
+  it.each([
+    ["Unknown", "Unknown", "neutral"],
+    ["NotJoined", "Not joined", "bad"],
+    ["EntraIdJoined", "Entra ID Joined", "good"],
+  ] as const)("keeps the derived %s join verdict visible", (joinType, joinTypeLabel, tone) => {
+    const result = buildAnalysisResult({ derived: buildDerived({ joinType, joinTypeLabel }) });
+    expect(buildJoinStateGroup(result).rows.find((row) => row.label === "Join Type"))
+      .toMatchObject({ evidenceKey: "JoinType", value: joinTypeLabel, tone, isNotReported: false });
+  });
+
+  it.each([
+    ["", true],
+    ["Not reported", false],
+  ] as const)("preserves KeySignTest reporting for %s", (raw, isNotReported) => {
+    const result = buildAnalysisResult();
+    result.facts.postJoinDiagnostics.keySignTest = raw;
+    const row = buildNgcRows(result).find((item) => item.label === "Key Sign Test");
+    expect(row).toMatchObject({ evidenceKey: "KeySignTest", value: "Not reported", isNotReported });
+    if (isNotReported) expect(row?.tone ?? "neutral").toBe("neutral");
+  });
+
+  it("keeps an explicit negative recovery result visible and citable", () => {
+    const result = buildAnalysisResult();
+    result.facts.postJoinDiagnostics.aadRecoveryEnabled = false;
+    expect(buildNgcRows(result).find((row) => row.label === "AAD Recovery Enabled"))
+      .toMatchObject({ evidenceKey: "AadRecoveryEnabled", value: "No", isNotReported: false });
+  });
+
+  it.each([
+    { raw: null, isNotReported: true },
+    { raw: "", isNotReported: true },
+    { raw: "Not reported", isNotReported: false },
+  ])("preserves reporting status for $raw", ({ raw, isNotReported }) => {
+    const result = buildAnalysisResult();
+    result.facts.registration.serverMessage = raw;
+    result.facts.tenantDetails.tenantId = raw;
+
+    const expected = { value: "Not reported", isNotReported };
+    expect.soft(buildDiagnosticsGroup(result).rows).toContainEqual(
+      expect.objectContaining({ label: "Server Message", ...expected }),
+    );
+    expect.soft(buildTenantDeviceGroup(result).rows).toContainEqual(
+      expect.objectContaining({ label: "Tenant Id", ...expected }),
+    );
+  });
+});
+
+describe("buildScpConfigGroup", () => {
+  const failed = "Get-ADForest is not available on this device";
+  const keywordless = "SCP object exists but has no keywords.";
+  const notFound = buildDiagnostic({ id: "scp-not-found", severity: "Error" });
+  const missing = { value: "Not reported", tone: "neutral", isNotReported: true };
+  const absent = { value: "No", tone: "bad", isNotReported: false };
+
+  it.each([
+    ["failed lookup", true, false, failed, false, missing],
+    ["failed lookup outside a domain", false, false, failed, false, missing],
+    ["completed negative lookup", true, false, null, true, absent],
+    ["completed negative outside a domain", false, false, null, false, { ...absent, tone: "neutral" }],
+    ["present SCP", true, true, null, false, { value: "Yes", tone: "good", isNotReported: false }],
+    ["diagnosed keywordless SCP", true, false, keywordless, true, absent],
+    ["keywordless text without a diagnostic", true, false, keywordless, false, missing],
+  ] as const)("reports the SCP result for %s", (_, domainJoined, scpFound, error, diagnosed, expected) => {
+    const result = buildAnalysisResult({
+      diagnostics: diagnosed ? [notFound] : [],
+      activeEvidence: {
+        connectivityTests: [],
+        scpQuery: {
+          scpFound, error, keywords: [], tenantDomain: null, azureadId: null, domainController: null,
+        },
+      },
+    });
+    result.facts.joinState.domainJoined = domainJoined;
+    const [group] = buildScpConfigGroup(result);
+    expect(group.rows.find((row) => row.label === "SCP Found")).toMatchObject(expected);
+    if (error) {
+      expect(group.rows.find((row) => row.label === "Error")).toMatchObject({ value: error });
+    }
+  });
+});
 
 describe("buildEndpointConnectivityGroup", () => {
   it("renders malformed endpoint strings without throwing", () => {
@@ -133,6 +300,24 @@ describe("enrollment and task GUID cross-reference", () => {
     expect(row?.tone ?? "neutral").toBe("neutral");
   });
 
+  it.each([
+    { enrollmentState: null, expected: "Not reported" },
+    { enrollmentState: 0, expected: "0" },
+  ])("keeps a matched task visible with state=$expected", ({ enrollmentState, expected }) => {
+    const [group] = buildEnterpriseMgmtTasksGroup({
+      ...result,
+      enrollmentEvidence: {
+        enrollmentCount: 1,
+        enrollments: [{ ...matchedEnrollment, enrollmentState }],
+      },
+    });
+    const row = group.rows.find((candidate) => candidate.label === bracedTaskGuid);
+    expect(row).toMatchObject({
+      value: `Registry match — ${projectedUpn} — state=${expected}`,
+      isNotReported: false,
+    });
+  });
+
   it("keeps the task match unknown when the enrollment registry was unreadable", () => {
     const [group] = buildEnterpriseMgmtTasksGroup({
       ...result,
@@ -226,7 +411,7 @@ function enrollmentRows(result: DsregcmdAnalysisResult) {
 
 describe("Confirmed enrollment Facts", () => {
   it.each([
-    [null, "Not Reported", "neutral"],
+    [null, "Not reported", "neutral"],
     [0, "0", "neutral"],
     [1, "1", "neutral"],
     [2, "2", "warn"],
@@ -372,7 +557,7 @@ describe("Enrollment Status rows", () => {
       }),
     );
     expect(keyRow?.value).toBe("1");
-    expect(confirmedRow?.value).toBe("Not Reported");
+    expect(confirmedRow?.value).toBe("Not reported");
     expect(group.caption).not.toMatch(/MDM enrollment entries/);
   });
 

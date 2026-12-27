@@ -507,6 +507,133 @@ describe("useFileWatcher tail start state", () => {
     expect(stopTailMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["single-file", "ordinary"],
+    ["single-file", "Firewall"],
+    ["aggregate-folder", "ordinary"],
+    ["aggregate-folder", "Firewall"],
+  ] as const)("retires only the current rejected start in a %s %s watch", async (mode, kind) => {
+    const entry = multilineEntry();
+    const ordinary = {
+      filePath: entry.filePath, formatDetected: "Timestamped" as const, parserSelection: PLAIN_SELECTION,
+      byteOffset: 512, ordinaryTailSeed: "fixture-seed", fileSize: 512, modifiedUnixMs: null,
+      totalLines: 1, parseErrors: 0, entries: [entry],
+    };
+    const firewall = firewallSnapshot("/logs/firewall.log");
+    const target = kind === "ordinary" ? ordinary : firewall;
+    const path = target.filePath;
+    const count = mode === "single-file" ? 1 : 2;
+    if (mode === "single-file") {
+      vi.mocked(openLogSourceFile).mockResolvedValueOnce(target);
+      await loadLogSource({ kind: "file", path });
+    } else {
+      vi.mocked(parseFilesBatch).mockResolvedValueOnce([ordinary, firewall]);
+      await loadFilesAsLogSource([ordinary.filePath, firewall.filePath]);
+    }
+    const loaded = { ...useLogStore.getState().sourceStatus, detail: "One file was skipped." };
+    expect(loaded.kind).toBe("loaded");
+    useLogStore.getState().setSourceStatus(loaded);
+    const entries = useLogStore.getState().entries;
+    const retired = deferred<void>();
+    const current = deferred<void>();
+    for (const start of [retired, current]) {
+      for (let i = 0; i < count; i++) {
+        startTailMock.mockImplementationOnce((file) => file === path ? start.promise : Promise.resolve());
+      }
+    }
+    const first = renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(count));
+    first.unmount();
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(2 * count));
+    const starts = startTailMock.mock.calls.filter(([file]) => file === path);
+    expect(starts).toHaveLength(2);
+    expect(startControl(starts[1][1])).not.toEqual(startControl(starts[0][1]));
+    const before = useLogStore.getState();
+    if (kind === "ordinary") expect(before.ordinaryWatchEpochs.get(path)).toEqual(startControl(starts[1][1]));
+    else expect(before.firewallSources[path]).toMatchObject({ active: true, sessionId: firewall.firewallSessionId });
+
+    await act(async () => { retired.reject(new Error("retired native diagnostic")); });
+    const winner = useLogStore.getState();
+    expect(winner.sourceStatus).toEqual(loaded);
+    expect(winner.ordinaryWatchEpochs).toEqual(before.ordinaryWatchEpochs);
+    expect(winner.firewallSources).toEqual(before.firewallSources);
+
+    await act(async () => { current.reject(new Error("private native diagnostic")); });
+    const failed = useLogStore.getState();
+    expect(failed.entries).toBe(entries);
+    if (kind === "ordinary") {
+      expect.soft(failed.ordinaryWatchEpochs.has(path)).toBe(false);
+      expect(failed.firewallSources).toEqual(before.firewallSources);
+    } else {
+      expect.soft(failed.firewallSources[path]).toEqual({ ...before.firewallSources[path], active: false });
+      expect(failed.ordinaryWatchEpochs).toEqual(before.ordinaryWatchEpochs);
+    }
+    const name = kind === "ordinary" ? "Log_1.log" : "firewall.log";
+    expect(failed.sourceStatus).toEqual({
+      ...loaded, detail: `${loaded.detail} Live updates did not start for ${name}. Reopen the log to resume.`,
+    });
+  });
+
+  async function loadOrdinaryForWatchFailure() {
+    const entry = multilineEntry();
+    const path = entry.filePath;
+    vi.mocked(openLogSourceFile).mockResolvedValueOnce({
+      filePath: path, formatDetected: "Timestamped", parserSelection: PLAIN_SELECTION,
+      byteOffset: 512, ordinaryTailSeed: "fixture-seed", fileSize: 512, modifiedUnixMs: null,
+      totalLines: 3, parseErrors: 0, entries: [entry],
+    });
+    await loadLogSource({ kind: "file", path });
+    const { entries, sourceStatus } = useLogStore.getState();
+    const loaded = { ...sourceStatus, detail: "One file was skipped." };
+    expect(loaded.kind).toBe("loaded");
+    useLogStore.getState().setSourceStatus(loaded);
+    const message = "Live updates did not start for Log_1.log. Reopen the log to resume.";
+    return { path, entries, loaded, message, warned: { ...loaded, detail: `${loaded.detail} ${message}` } };
+  }
+
+  it.each([false, true])("reports ordinary watch failure despite a stale Firewall owner unless replaced (newer=%s)", async (newer) => {
+    const { path, entries, loaded, message, warned } = await loadOrdinaryForWatchFailure();
+    useLogStore.getState().registerFirewallSource(firewallSnapshot(path));
+    expect(useLogStore.getState().beginFirewallWatch(path, ++nextNativeEpoch)).toBeDefined();
+    const allocation = deferred<number>();
+    vi.mocked(allocateTailWatchEpoch).mockReturnValueOnce(allocation.promise);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      renderHook(() => useFileWatcher());
+      if (newer) act(() => useLogStore.getState().beginOrdinaryWatches(new Map([[path, ++nextNativeEpoch]])));
+      await act(async () => { allocation.reject(new Error("epoch unavailable")); });
+      const state = useLogStore.getState();
+      expect(allocateTailWatchEpoch).toHaveBeenCalledOnce();
+      expect(startTailMock).not.toHaveBeenCalled();
+      expect(state.entries).toBe(entries);
+      expect(state.ordinaryWatchEpochs.get(path)).toBe(newer ? nextNativeEpoch : undefined);
+      expect.soft(state.watchStartNotice).toEqual(newer ? null : { message });
+      expect(state.sourceStatus).toEqual(newer ? loaded : warned);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it.each([false, true])("deduplicates ordinary watch failure on remount and clears it on recovery (dismissed=%s)", async (dismissed) => {
+    const { entries, loaded, message, warned } = await loadOrdinaryForWatchFailure();
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      startTailMock.mockRejectedValueOnce(new Error("watch unavailable"));
+      const hook = renderHook(() => useFileWatcher());
+      await waitFor(() => expect(startTailMock).toHaveBeenCalledTimes(attempt));
+      expect(useLogStore.getState().watchStartNotice).toEqual({ message });
+      expect.soft(useLogStore.getState().sourceStatus).toEqual(warned);
+      hook.unmount();
+    }
+    if (dismissed) useLogStore.setState({ watchStartNotice: null });
+    renderHook(() => useFileWatcher());
+    await waitFor(() => expect(resumeTail).toHaveBeenCalledOnce());
+    const recovered = useLogStore.getState();
+    expect(recovered.entries).toBe(entries);
+    expect.soft(recovered.watchStartNotice).toBeNull();
+    expect(recovered.sourceStatus).toEqual(loaded);
+  });
+
   it("restarts aggregate tails when the same files are explicitly reloaded", async () => {
     const aggregateFiles: AggregateSourceFile[] = [
       {
@@ -657,7 +784,7 @@ describe("useFileWatcher tail start state", () => {
     expect(ordinaryTailEpoch(path)).toBeGreaterThan(retiredEpoch);
   });
 
-  it("discards an epoch that arrives after its source has been replaced", async () => {
+  it.each(["resolve", "reject"])("ignores a retired epoch request after replacement (%s)", async (settlement) => {
     const entry = multilineEntry();
     const path = entry.filePath;
     const retiredAllocation = deferred<number>();
@@ -681,7 +808,13 @@ describe("useFileWatcher tail start state", () => {
       ordinaryWatchEpoch: currentEpoch, ordinaryTailSeed: "replacement-seed",
     });
 
-    await act(async () => retiredAllocation.resolve(retiredEpoch));
+    const { sourceStatus } = useLogStore.getState();
+    await act(async () => {
+      if (settlement === "resolve") retiredAllocation.resolve(retiredEpoch);
+      else retiredAllocation.reject(new Error("retired allocation"));
+    });
+    expect(useLogStore.getState().sourceStatus).toEqual(sourceStatus);
+    expect(useLogStore.getState().watchStartNotice).toBeNull();
     expect(startTailMock).toHaveBeenCalledOnce();
     expect(stopTailMock).not.toHaveBeenCalled();
     expect(useLogStore.getState().ordinaryWatchEpochs.get(path)).toBe(currentEpoch);
@@ -799,7 +932,7 @@ describe("firewall watch epochs", () => {
     useLogStore.setState({ openFilePath: snapshot.filePath, sourceOpenMode: "single-file", formatDetected: "Timestamped", entries: snapshot.entries });
     return snapshot;
   }
-  it.each(["epoch", "listener"] as const)(
+  it.each(["epoch", "listener", "start"] as const)(
     "skips a displaced Firewall session when its %s arrives after a rejected reread",
     async (pending) => {
       const a = firewallSnapshot("/synthetic/pending-a.log");
@@ -807,8 +940,23 @@ describe("firewall watch epochs", () => {
       vi.mocked(parseFilesBatch).mockResolvedValueOnce([a, b]);
       await loadFilesAsLogSource([a.filePath, b.filePath]);
       const prior = useLogStore.getState().entries;
+      const loaded = { ...useLogStore.getState().sourceStatus, detail: "One file was skipped." };
+      useLogStore.getState().setSourceStatus(loaded);
       const ready = deferred<void>();
-      if (pending === "epoch") {
+      if (pending !== "listener") {
+        startTailMock.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("watch unavailable"));
+        const first = renderHook(() => useFileWatcher());
+        await waitFor(() => expect(useLogStore.getState().watchStartNotice?.message).toBe(
+          "Live updates did not start for pending-b.log. Reopen the log to resume.",
+        ));
+        first.unmount();
+        startTailMock.mockClear();
+        vi.mocked(resumeTail).mockClear();
+        vi.mocked(allocateTailWatchEpoch).mockClear();
+      }
+      if (pending === "start") {
+        startTailMock.mockReturnValueOnce(ready.promise);
+      } else if (pending === "epoch") {
         vi.mocked(allocateTailWatchEpoch).mockImplementationOnce(async () => {
           const epoch = ++nextNativeEpoch;
           await ready.promise;
@@ -823,7 +971,13 @@ describe("firewall watch epochs", () => {
       }
       renderHook(() => useFileWatcher());
       expect(allocateTailWatchEpoch).toHaveBeenCalledOnce();
-      expect(startTailMock).not.toHaveBeenCalled();
+      if (pending === "start") {
+        await waitFor(() => expect(resumeTail).toHaveBeenCalledWith(b.filePath, expect.anything()));
+        expect.soft(useLogStore.getState().watchStartNotice).toBeNull();
+        expect.soft(useLogStore.getState().sourceStatus).toEqual(loaded);
+      } else {
+        expect(startTailMock).not.toHaveBeenCalled();
+      }
 
       vi.mocked(openLogSourceFile).mockResolvedValueOnce({
         ...a, entries: [], totalLines: 0, firewallSessionId: "replacement-session",
@@ -845,7 +999,12 @@ describe("firewall watch epochs", () => {
       expect(retained.firewallSources[b.filePath]).toMatchObject({
         sessionId: b.firewallSessionId, active: true,
       });
-      expect(startTailMock.mock.calls.map(([path]) => path)).toEqual([b.filePath]);
+      const starts = startTailMock.mock.calls;
+      expect(starts.map(([path]) => path)).toEqual(pending === "start" ? [a.filePath, b.filePath] : [b.filePath]);
+      expect(resumeTail).toHaveBeenCalledOnce();
+      expect(resumeTail).toHaveBeenCalledWith(b.filePath, startControl(starts[starts.length - 1][1]));
+      expect.soft(retained.watchStartNotice).toBeNull();
+      expect(retained.sourceStatus).toEqual(loaded);
     },
   );
 
@@ -2059,6 +2218,7 @@ describe("merged tab live tailing", () => {
       const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
       try {
         seedMergedTab({ firewallPaths: mode === "firewall snapshot" ? [AGENT] : [] });
+        const { sourceStatus } = useLogStore.getState();
         vi.mocked(allocateTailWatchEpoch).mockRejectedValueOnce(new Error("epoch unavailable"));
         const hook = renderHook(() => useFileWatcher());
         render(<MergeLegendBar />);
@@ -2068,6 +2228,8 @@ describe("merged tab live tailing", () => {
         expect(allocateTailWatchEpoch).toHaveBeenCalledOnce();
         expect(startTailMock).not.toHaveBeenCalled();
         expect(useLogStore.getState().ordinaryWatchEpochs.size).toBe(0);
+        expect(useLogStore.getState().sourceStatus).toEqual(sourceStatus);
+        expect(useLogStore.getState().watchStartNotice).toBeNull();
         const ime = screen.getByRole("button", { name: /IntuneManagementExtension\.log/ });
         const agent = screen.getByRole("button", { name: /AgentExecutor\.log/ });
         if (mode === "unmount") expect(ime).not.toHaveTextContent(/not live/i);

@@ -1,5 +1,6 @@
 import {
   lazy,
+  startTransition,
   useCallback,
   useMemo,
   useRef,
@@ -198,6 +199,7 @@ interface EventLogAnalysisSnapshot {
   records: EvtxRecord[];
   entries: LogEntry[];
   coverageGaps: EvtxCoverageGap[];
+  logsScoped: boolean;
 }
 
 interface EventLogAnalysisPump {
@@ -451,15 +453,11 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosis, setDiagnosis] = useState<DiagnosisSummary | null>(null);
-  // The shared keys of the gaps `diagnosis` was built from (its snapshot's input), by the ordinal
-  // the engine echoes on each row, set and cleared with it, so the rail claims only gaps of that
-  // summary whose rows it lists, never a gap that arrived since.
-  const [diagnosisCoverageInput, setDiagnosisCoverageInput] =
-    useState<readonly string[] | null>(null);
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
+    diagnosis: DiagnosisSummary;
+    coverageInput: readonly string[];
     status: EventLogAnalysisSessionStatus;
     page: EventLogAnalysisTimelinePage;
   } | null>(null);
@@ -478,10 +476,11 @@ export function EventLogWorkspace() {
 
   const activeView = useEvtxLayoutStore((s) => s.activeView);
   const [groupedRecords, setGroupedRecords] = useState<readonly EvtxRecord[]>([]);
-  const groupedAnalysis = activeView === "grouped" && !isLoading && !logStoreLoading && analysis &&
-    analysis.snapshot.records === analysisRecords &&
-    analysis.snapshot.entries === analysisEntries && analysis.snapshot.coverageGaps === diagnosisCoverageGaps
-    ? analysis : null;
+  const sameInputs = analysis !== null && !isLoading && !logStoreLoading &&
+    analysis.snapshot.records === analysisRecords && analysis.snapshot.entries === analysisEntries &&
+    analysis.snapshot.coverageGaps === diagnosisCoverageGaps && analysis.snapshot.logsScoped === logsScoped;
+  const groupedAnalysis = activeView === "grouped" && sameInputs ? analysis : null;
+  const currentAnalysis = sameInputs && !timelinePending ? analysis : null;
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
     ids: ReadonlySet<number>;
@@ -553,8 +552,6 @@ export function EventLogWorkspace() {
       pump.publishedSessionId = null;
     }
 
-    setDiagnosis(null);
-    setDiagnosisCoverageInput(null);
     setDiagnosisError(null);
     setAnalysis(null);
     setLinks(undefined);
@@ -586,6 +583,7 @@ export function EventLogWorkspace() {
       records: analysisRecords,
       entries: analysisEntries,
       coverageGaps: diagnosisCoverageGaps,
+      logsScoped,
     };
 
     function schedule(): void {
@@ -627,11 +625,13 @@ export function EventLogWorkspace() {
             sessionId: result.status.sessionId,
             revision: result.status.revision,
           });
-          setAnalysis({ snapshot, status: result.status, page: result.initialPage });
-          setDiagnosis(result.diagnosis);
-          setDiagnosisCoverageInput(
-            coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
-          );
+          setAnalysis({
+            snapshot,
+            diagnosis: result.diagnosis,
+            coverageInput: coverageInputKeys(projectDiagnosisCoverageGaps(snapshot.coverageGaps).retainedOriginals),
+            status: result.status,
+            page: result.initialPage,
+          });
           setTimelinePending(false);
         })
         .catch((error: unknown) => {
@@ -645,8 +645,6 @@ export function EventLogWorkspace() {
           const message =
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
-          setDiagnosis(null);
-          setDiagnosisCoverageInput(null);
           setDiagnosisError(
             `Operational diagnosis could not be built: ${message}`,
           );
@@ -755,6 +753,13 @@ export function EventLogWorkspace() {
   }, [activeView, channels, records, archiveMembers]);
   const chartHideRules = useMemo(() => [quickFilter], [quickFilter]);
   const chartComparison = useEvtxChartComparison(activeView === "charts", nowEpoch);
+  const [showCharts, setShowCharts] = useState(false);
+  useEffect(() => {
+    // Commit the status before the cold import can suspend. Later visits can render immediately.
+    if (activeView === "charts" && readState === "events" && !showCharts) {
+      startTransition(() => setShowCharts(true));
+    }
+  }, [activeView, readState, showCharts]);
   const chartsViewChains = useMemo(() => {
     if (activeView !== "charts" || isLoading || logStoreLoading || timelinePending || timelineError !== null ||
         analysisStatus === null || initialTimelinePage === null ||
@@ -780,6 +785,8 @@ export function EventLogWorkspace() {
             ? "Event counts are unknown. The read was incomplete. View partial results in Table."
             : "Event counts are unknown. No Windows event data is available."}
     </div>
+  ) : !showCharts ? (
+    <RegionPlaceholder title="Loading view" loading />
   ) : (
     <EvtxChartsView
       key={loadGeneration}
@@ -1043,14 +1050,14 @@ export function EventLogWorkspace() {
           {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
-              summary={diagnosis}
-              records={analysisRecords}
+              summary={currentAnalysis?.diagnosis ?? null}
+              records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
               scopeLogCount={analysisEntries.length}
               sourceScoped={sourceScoped}
-              pending={timelinePending}
+              pending={timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis)}
               error={diagnosisError}
-              summaryCoverageInput={diagnosisCoverageInput}
+              summaryCoverageInput={currentAnalysis?.coverageInput ?? null}
             />
           </div>
         </aside>
