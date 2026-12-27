@@ -104,7 +104,7 @@ export function eventItem(
 }
 
 /** The loaded record the origin of `eventItem(n)` names, field for field. */
-export function recordFor(n: number): EvtxRecord {
+export function recordFor(n: number): EvtxRecord & { timestampEpoch: number } {
   return {
     id: n,
     eventRecordId: n,
