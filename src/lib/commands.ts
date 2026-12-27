@@ -932,6 +932,8 @@ function decodeTimelineBundle(
 /** The native export refused the request before any file could be written. */
 export class EvtxSubsetRefusedError extends Error {}
 
+export class InvalidCommandResponseError extends Error {}
+
 function invalidCommandResponse(commandName: string): never {
   throw new Error(`Command '${commandName}' returned an invalid response.`);
 }
@@ -2260,6 +2262,13 @@ export interface EventLogAnalysisTimelinePage extends Omit<
   unplacedPreview: UnplacedItem[];
   edgesPreview: TimelineCorrelationEdge[];
   coverageGapsPreview: TimelineCoverageGap[];
+  /** Source-only evidence on the first page. Null means coverage is unknown. */
+  coverageGapSources: EventLogAnalysisCoverageGapSources | null;
+}
+
+export interface EventLogAnalysisCoverageGapSources {
+  sources: Pick<TimelineCoverageGap, "source">[];
+  totalSources: number;
 }
 
 export interface EventLogAnalysisTimelineWindow {
@@ -2290,10 +2299,12 @@ export interface EventLogAnalysisEdgePage {
 }
 
 const EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT = 8 * 1024 * 1024;
+const EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT = 5_000;
+const EVENT_LOG_ANALYSIS_GAP_SOURCE_BYTE_LIMIT = 512 * 1024;
 
 function analysisCount(value: unknown, path: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2310,7 +2321,7 @@ function analysisPageSerializedBytes(value: unknown): number {
 
 function analysisRecord(value: unknown, path: string): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value as Record<string, unknown>;
 }
@@ -2339,6 +2350,60 @@ function decodeEventLogAnalysisSessionStatus(
   };
 }
 
+function decodeEventLogAnalysisCoverageGapSources(
+  value: unknown,
+  totalCoverageGaps: number | null,
+): EventLogAnalysisCoverageGapSources | null {
+  if (value === null || typeof value !== "object") return null;
+  const { sources, totalSources } = value as { sources?: unknown; totalSources?: unknown };
+  if (
+    !Array.isArray(sources) ||
+    sources.length > EVENT_LOG_ANALYSIS_GAP_SOURCE_LIMIT ||
+    typeof totalSources !== "number" ||
+    !Number.isSafeInteger(totalSources) ||
+    totalSources < sources.length ||
+    (totalCoverageGaps !== null &&
+      (totalSources > totalCoverageGaps || (totalCoverageGaps > 0 && totalSources === 0)))
+  ) {
+    return null;
+  }
+  const names = new Set<string>();
+  let remaining = EVENT_LOG_ANALYSIS_GAP_SOURCE_BYTE_LIMIT;
+  for (const row of sources as unknown[]) {
+    if (row === null || typeof row !== "object" || !("source" in row) || Object.keys(row).length !== 1) return null;
+    const { source } = row;
+    if (typeof source !== "string" || source.length === 0 || source.length > remaining || names.has(source)) return null;
+    // UTF-16 length is a lower bound on serialized UTF-8 bytes.
+    remaining -= source.length;
+    names.add(source);
+  }
+  // The initial budget covers the array. A continuation includes its envelope.
+  const json = JSON.stringify(totalCoverageGaps === null ? value : sources);
+  if (json.length > EVENT_LOG_ANALYSIS_GAP_SOURCE_BYTE_LIMIT ||
+      sessionIdEncoder.encode(json).byteLength > EVENT_LOG_ANALYSIS_GAP_SOURCE_BYTE_LIMIT) return null;
+  return { sources: Array.from(names, (source) => ({ source })), totalSources };
+}
+
+export interface EventLogAnalysisGapSourcePage extends EventLogAnalysisCoverageGapSources {
+  sessionId: string;
+  revision: number;
+  offset: number;
+}
+
+function decodeEventLogAnalysisGapSourcePage(value: unknown): EventLogAnalysisGapSourcePage {
+  const page = analysisRecord(value, "gapSourcePage");
+  const sessionId = analysisSessionId(page.sessionId, "gapSourcePage.sessionId");
+  const revision = analysisCount(page.revision, "gapSourcePage.revision");
+  const offset = analysisCount(page.offset, "gapSourcePage.offset");
+  const evidence = Object.keys(page).length === 5
+    ? decodeEventLogAnalysisCoverageGapSources(page, null)
+    : null;
+  if (!evidence || evidence.sources.length === 0 || offset > evidence.totalSources - evidence.sources.length) {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: gapSourcePage.sources");
+  }
+  return { sessionId, revision, offset, ...evidence };
+}
+
 function decodeEventLogAnalysisTimelinePage(
   value: unknown,
 ): EventLogAnalysisTimelinePage {
@@ -2365,6 +2430,7 @@ function decodeEventLogAnalysisTimelinePage(
       ? null
       : analysisCount(page.nextOffset, "page.nextOffset");
   const consumedOffset = offset + timeline.items.length;
+  const totalCoverageGaps = analysisCount(page.totalCoverageGaps, "page.totalCoverageGaps");
   if (
     consumedOffset > totalItems ||
     (offset < totalItems && timeline.items.length === 0) ||
@@ -2384,14 +2450,14 @@ function decodeEventLogAnalysisTimelinePage(
     logItems: analysisCount(page.logItems, "page.logItems"),
     totalUnplaced: analysisCount(page.totalUnplaced, "page.totalUnplaced"),
     totalEdges: analysisCount(page.totalEdges, "page.totalEdges"),
-    totalCoverageGaps: analysisCount(
-      page.totalCoverageGaps,
-      "page.totalCoverageGaps",
-    ),
+    totalCoverageGaps,
     items: timeline.items,
     unplacedPreview: timeline.unplaced,
     edgesPreview: timeline.edges,
     coverageGapsPreview: timeline.coverageGaps,
+    coverageGapSources: offset === 0
+      ? decodeEventLogAnalysisCoverageGapSources(page.coverageGapSources, totalCoverageGaps)
+      : null,
   };
 }
 
@@ -2404,7 +2470,7 @@ function analysisInteger(value: unknown, path: string): number {
 
 function analysisSessionId(value: unknown, path: string): string {
   if (!isEventLogSessionId(value)) {
-    throw new Error(`Invalid event-log analysis response: ${path}`);
+    throw new InvalidCommandResponseError(`Invalid event-log analysis response: ${path}`);
   }
   return value;
 }
@@ -2563,6 +2629,18 @@ export async function queryEventLogAnalysisTimelineWindow(
     endMs,
     limit,
   });
+}
+
+export async function queryEventLogAnalysisGapSources(
+  sessionId: string,
+  revision: number,
+  offset: number,
+): Promise<EventLogAnalysisGapSourcePage> {
+  const page = await invokeCommand("evtx_query_analysis_gap_sources", { sessionId, revision, offset });
+  if (page.sessionId !== sessionId || page.revision !== revision || page.offset !== offset) {
+    throw new InvalidCommandResponseError("Invalid event-log analysis response: gapSourcePage request mismatch");
+  }
+  return page;
 }
 
 /** Every correlation edge of a finalized session, `limit` edges at a time. */
@@ -3519,6 +3597,7 @@ const COMMAND_DECODERS = {
   evtx_finalize_analysis_session: decodeEventLogAnalysisSessionStatus,
   evtx_query_analysis_timeline: decodeEventLogAnalysisTimelinePage,
   evtx_query_analysis_timeline_window: decodeEventLogAnalysisTimelineWindow,
+  evtx_query_analysis_gap_sources: decodeEventLogAnalysisGapSourcePage,
   evtx_query_analysis_edges: decodeEventLogAnalysisEdgePage,
   evtx_diagnose_analysis_session: decodeDiagnosisSummary,
   evtx_close_analysis_session: decodeUnitResponse,
