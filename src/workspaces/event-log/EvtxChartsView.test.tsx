@@ -549,6 +549,44 @@ describe("EvtxChartsView", () => {
     expect(screen.getByTestId("kpi-value-events").style.fontSize).toBe("25px");
   });
 
+  it.each([13, 16])("uses %i px log metrics and reserves numeric type for heat counts", (size) => {
+    const metrics = getLogListMetrics(size);
+    render(<EvtxChartsView {...props({ metrics })} />);
+    const table = screen.getByRole("table", { name: "Events per hour of day by channel" });
+    expect(getComputedStyle(table).fontSize).toBe(`${metrics.fontSize}px`);
+    // jsdom resolves an unset Fluent font variable to the inherited family.
+    // Compare the declarations to preserve the distinction between the tokens.
+    const ui = screen.getByTestId("evtx-charts-view").style.fontFamily;
+    expect(ui).not.toBe("");
+    expect(ui).not.toBe(tokens.fontFamilyNumeric);
+    expect(table.style.fontFamily).toBe(ui);
+    for (const label of table.querySelectorAll<HTMLElement>("caption, th, th span")) {
+      expect(label.style.fontFamily || table.style.fontFamily, label.textContent ?? "").toBe(ui);
+    }
+    for (const cell of within(table).getAllByRole("cell")) {
+      expect(cell.style.fontFamily).toBe(tokens.fontFamilyNumeric);
+      expect(getComputedStyle(cell).fontVariantNumeric).toBe("tabular-nums");
+    }
+  });
+
+  it("gives each heat count the same channel, hour and count title as the grid", () => {
+    const { container } = render(<EvtxChartsView {...props()} />);
+    const table = screen.getByRole("table", { name: "Events per hour of day by channel" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    const grid = container.querySelectorAll<HTMLElement>("[data-cell]");
+    expect(grid).toHaveLength(rows.length * 24);
+    for (const [index, row] of rows.entries()) {
+      const channel = within(row).getByRole("rowheader").textContent;
+      const cells = within(row).getAllByRole("cell");
+      expect(cells).toHaveLength(24);
+      for (const [hour, cell] of cells.entries()) {
+        const title = `${channel} · ${String(hour).padStart(2, "0")}:00 · ${cell.textContent} events`;
+        expect(grid[index * 24 + hour].title).toBe(title);
+        expect(cell.title).toBe(title);
+      }
+    }
+  });
+
   it("colors bars from the visual tokens", () => {
     const { container } = render(<EvtxChartsView {...props()} />);
     const bars = [...container.querySelectorAll<HTMLElement>('[data-bar="channel"]')];
@@ -588,15 +626,18 @@ describe("EvtxChartsView", () => {
 });
 
 it("reveals the scrollable hourly count table in forced colors", () => {
-  const many = Array.from({ length: 1234 }, () => records[0]);
-  render(<EvtxChartsView {...props({ records: many })} />);
+  const channel = records[0].channel.repeat(24);
+  const many = Array.from({ length: 1234 }, () => ({ ...records[0], channel }));
+  render(<EvtxChartsView {...props({ records: many, channelOrder: [channel] })} />);
   const table = screen.getByRole("table", { name: "Events per hour of day by channel" });
   const wrapper = requireElement(table.parentElement, "the heat table wrapper");
   expect(getComputedStyle(wrapper).clip).toContain("rect");
 
-  // jsdom does not activate forced colors. Apply the wrapper's matching media rules.
+  // jsdom does not activate forced colors. Apply rules for the wrapper and its table.
   const active = document.createElement("style");
-  const selectors = Array.from(wrapper.classList, (name) => `.${name}`);
+  const selectors = [wrapper, ...wrapper.querySelectorAll("*")].flatMap((node) =>
+    Array.from(node.classList, (name) => `.${name}`),
+  );
   for (const sheet of Array.from(document.styleSheets)) {
     for (const rule of Array.from(sheet.cssRules)) {
       if (!(rule instanceof CSSMediaRule) || !rule.media.mediaText.includes("forced-colors: active")) continue;
@@ -624,6 +665,29 @@ it("reveals the scrollable hourly count table in forced colors", () => {
     expect(cells).toHaveLength(24);
     expect(cells[0].textContent).toBe("0");
     expect(cells[2].textContent).toBe("1234");
+
+    const header = within(row).getByRole("rowheader", { name: channel });
+    const pinned = getComputedStyle(header);
+    expect(pinned.position).toBe("sticky");
+    expect(pinned.insetInlineStart || pinned.left).toMatch(/^0(px)?$/);
+    expect(pinned.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+
+    // Bound the sticky label against this scrollport, even in a wide window.
+    expect(style.getPropertyValue("container-type")).toBe("inline-size");
+    const label = header.querySelector<HTMLElement>("span") ?? header;
+    const layout = getComputedStyle(label);
+    // Computed widths are pixels. Check the authored scrollport-relative limit.
+    const cap = /^([0-9.]+)cqi$/.exec(label.style.width);
+    expect(Number(cap?.[1])).toBeGreaterThan(0);
+    expect(Number(cap?.[1])).toBeLessThanOrEqual(50);
+    expect(label.style.maxWidth).toBe("120px");
+    if (layout.textOverflow === "ellipsis") {
+      expect(layout.overflow).toBe("hidden");
+      expect(label.getAttribute("title") ?? header.title).toBe(channel);
+    } else {
+      expect(layout.whiteSpace).toBe("normal");
+      expect(layout.overflowWrap).toBe("anywhere");
+    }
   } finally {
     active.remove();
   }

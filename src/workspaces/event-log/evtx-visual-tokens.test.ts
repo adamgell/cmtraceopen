@@ -1619,11 +1619,11 @@ describe("evtx visual tokens", () => {
     const { heatSteps } = buildEvtxVisualTokens(theme);
     expect(heatSteps).toHaveLength(7);
     expect(heatSteps).toEqual(theme.severityPalette.sequential);
-    for (const fill of heatSteps) {
-      const { hue } = hueSaturation(fill);
-      expect(hue, fill).toBeGreaterThanOrEqual(175);
-      expect(hue, fill).toBeLessThanOrEqual(290);
-    }
+    const hues = heatSteps.map((fill) => hueSaturation(fill).hue);
+    expect(Math.min(...hues)).toBeGreaterThanOrEqual(175);
+    expect(Math.max(...hues)).toBeLessThanOrEqual(290);
+    // The cool band never crosses 0°. Allow a small spread for 8-bit RGB rounding.
+    expect(Math.max(...hues) - Math.min(...hues), hues.join(", ")).toBeLessThanOrEqual(2);
   });
 
   it("contains no color literals outside comments", () => {

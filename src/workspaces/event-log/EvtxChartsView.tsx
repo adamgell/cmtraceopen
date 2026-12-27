@@ -545,15 +545,31 @@ const hourCaption = (mode: EvtxTimeZoneMode) =>
   mode === "utc" ? "hour of day, UTC" : "hour of day, local time";
 
 const HEAT_LABEL_WIDTH = 120;
+const heatCellTitle = (channel: string, hour: number, count: number) =>
+  `${channel} · ${hh(hour)}:00 · ${count} events`;
+const heatChannelLabel: CSSProperties = {
+  ...ellipsis,
+  display: "block",
+  width: "40cqi",
+  maxWidth: HEAT_LABEL_WIDTH,
+};
 const FORCED_COLORS = "@media (forced-colors: active)";
 
 // Forced colors can map every fill to Canvas. Show the exact counts in the
 // existing table, with horizontal scrolling for all 24 hours at any width.
 const useHeatStyles = makeStyles({
   visual: { display: "flex", [FORCED_COLORS]: { display: "none" } },
+  channel: {
+    position: "sticky",
+    left: 0,
+    zIndex: 1,
+    backgroundColor: "Canvas",
+    textAlign: "left",
+  },
   counts: {
     ...visuallyHidden,
     [FORCED_COLORS]: {
+      containerType: "inline-size",
       position: "static",
       clip: "auto",
       width: "auto",
@@ -600,7 +616,7 @@ function HeatMapFigure({
                 <span
                   key={hour}
                   data-cell={count === 0 ? "empty" : `step-${row.steps[hour]}`}
-                  title={`${row.channel} · ${hh(hour)}:00 · ${count} events`}
+                  title={heatCellTitle(row.channel, hour, count)}
                   style={{
                     height: 18,
                     borderRadius: 2,
@@ -628,7 +644,7 @@ function HeatMapFigure({
       <OmittedChannelsNote data={data} metrics={metrics} />
       <TextLogLinesNote data={data} metrics={metrics} />
       <div className={styles.counts}>
-        <table style={{ ...numeric, width: "100%" }}>
+        <table style={{ width: "100%", fontSize: f, fontFamily: LOG_UI_FONT_FAMILY }}>
           <caption>
             {data.omittedChannels.channels > 0
               ? `Events per hour of day by channel. ${omittedChannelsText(data)}.`
@@ -636,7 +652,9 @@ function HeatMapFigure({
           </caption>
           <thead>
             <tr>
-              <th scope="col">Channel</th>
+              <th scope="col" className={styles.channel}>
+                <span style={heatChannelLabel} title="Channel">Channel</span>
+              </th>
               {Array.from({ length: HOURS_PER_DAY }, (_, hour) => (
                 <th key={hour} scope="col">{`${hh(hour)}:00`}</th>
               ))}
@@ -645,9 +663,11 @@ function HeatMapFigure({
           <tbody>
             {data.heatMap.rows.map((row) => (
               <tr key={row.channel}>
-                <th scope="row">{row.channel}</th>
+                <th scope="row" className={styles.channel}>
+                  <span style={heatChannelLabel} title={row.channel}>{row.channel}</span>
+                </th>
                 {row.counts.map((count, hour) => (
-                  <td key={hour}>{count}</td>
+                  <td key={hour} style={numeric} title={heatCellTitle(row.channel, hour, count)}>{count}</td>
                 ))}
               </tr>
             ))}
