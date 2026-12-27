@@ -61,6 +61,13 @@ export function parseU64Text(value: unknown): bigint | null {
   }
 }
 
+export function isCanonicalRecordId(value: unknown, projection?: number): value is string {
+  if (typeof value !== "string" || value.length > 20) return false;
+  const parsed = parseU64Text(value);
+  return parsed !== null && parsed.toString() === value &&
+    (projection === undefined || Number(parsed) === projection);
+}
+
 function isArchiveMember(value: unknown): value is EvtxArchiveMember {
   if (typeof value !== "object" || value === null) return false;
   const member = value as Partial<EvtxArchiveMember>;

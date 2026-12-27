@@ -88,6 +88,7 @@ describe("buildEventLogAnalysisSession", () => {
       unplacedPreview: [],
       edgesPreview: [],
       coverageGapsPreview: [],
+      coverageGapSources: { sources: [], totalSources: 0 },
     });
     mocks.diagnose.mockReset().mockResolvedValue({
       findings: [],

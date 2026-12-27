@@ -4,14 +4,19 @@
 //! serialized back again for diagnosis. Sessions accept bounded record chunks, immediately project
 //! them into compact timeline and diagnosis models, and expose the finalized timeline by page.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod origin_lookup;
+
+pub use origin_lookup::EventLogAnalysisTimelineOriginPage;
+use origin_lookup::OriginIndex;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cmtraceopen_parser::diagnosis::{
     diagnosis_display_text_prefix, CorrelationEdge, CoverageGap, CoverageState, DiagnosisFinding,
     DiagnosisSummary, EventDiagnosis, EventDiagnosisAccumulator, EventDiagnosisProjection,
-    EvidenceRef, FindingClass,
+    EvidenceRef, FindingClass, OmittedEventMasks,
 };
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
@@ -39,6 +44,9 @@ const MAX_ANALYSIS_TIMELINE_PAGE_ITEMS: usize = 1_000;
 const MAX_ANALYSIS_TIMELINE_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES: usize = 512 * 1024;
 const MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS: usize = 100;
+// Covers the reducer's 4,096-gap budget and additional timeline projection sources.
+const MAX_ANALYSIS_COVERAGE_GAP_SOURCES: usize = 5_000;
+const MAX_ANALYSIS_COVERAGE_GAP_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_DIAGNOSIS_RESPONSE_ROWS: usize = 100;
 const MAX_ANALYSIS_SESSION_ID_BYTES: usize = 128;
 const DIAGNOSIS_RESPONSE_PROJECTION_SOURCE: &str = "diagnosis-response-projection";
@@ -86,7 +94,32 @@ pub struct EventLogAnalysisTimelinePage {
     pub unplaced_preview: Vec<UnplacedItem>,
     pub edges_preview: Vec<TimelineCorrelationEdge>,
     pub coverage_gaps_preview: Vec<TimelineCoverageGap>,
+    /// First-page structural evidence. Later pages carry null.
+    pub coverage_gap_sources: Option<EventLogAnalysisCoverageGapSources>,
     pub serialized_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventLogAnalysisCoverageGapSources {
+    pub sources: Vec<EventLogAnalysisCoverageGapSource>,
+    /// Distinct sources in the finalized timeline, including any omitted from this reply.
+    pub total_sources: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventLogAnalysisCoverageGapSource {
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventLogAnalysisCoverageGapSourcePage {
+    pub session_id: String,
+    pub revision: u64,
+    pub offset: u64,
+    #[serde(flatten)]
+    pub coverage: EventLogAnalysisCoverageGapSources,
 }
 
 /// Timeline items whose `timestampMs` lies in the closed interval `[startMs, endMs]`.
@@ -187,6 +220,7 @@ pub(crate) struct EventLogAnalysisSession {
     revision: u64,
     builder: Option<TimelineBuilder>,
     timeline: Option<UnifiedTimeline>,
+    origin_index: OriginIndex,
     finalized_timeline_counts: (usize, usize, usize),
     diagnosis_events: EventDiagnosisAccumulator,
     diagnosis_text_findings: Vec<DiagnosisFinding>,
@@ -215,6 +249,7 @@ impl EventLogAnalysisSession {
             revision: 0,
             builder: Some(TimelineBuilder::default()),
             timeline: None,
+            origin_index: OriginIndex::default(),
             finalized_timeline_counts: (0, 0, 0),
             diagnosis_events: EventDiagnosisAccumulator::new(
                 relevant_event_limit,
@@ -311,7 +346,8 @@ impl EventLogAnalysisSession {
                     continue;
                 }
             }
-            self.builder
+            let input_record_index = self
+                .builder
                 .as_mut()
                 .expect("active builder checked above")
                 .push_analysis_record(&record, original_serialized_bytes.is_some());
@@ -329,11 +365,12 @@ impl EventLogAnalysisSession {
                     }
                     match diagnosis_event_input(record, &identity) {
                         Ok(input) => {
-                            self.diagnosis_events.push_with_record_id_text(
+                            self.diagnosis_events.push_with_record_identity(
                                 input.entry,
                                 &input.event_data,
                                 &input.raw_xml,
                                 input.record_id_text.as_deref(),
+                                u32::try_from(input_record_index).ok(),
                             );
                         }
                         Err(_) => {
@@ -453,6 +490,7 @@ impl EventLogAnalysisSession {
                         reason: grouped_identity_gap_detail(detail, *count),
                     }
                 }));
+            self.origin_index = OriginIndex::new(&timeline.items);
             self.timeline = Some(timeline);
             self.revision = self.revision.saturating_add(1);
         }
@@ -537,6 +575,9 @@ impl EventLogAnalysisSession {
             unplaced_preview,
             edges_preview,
             coverage_gaps_preview,
+            coverage_gap_sources: include_previews
+                .then(|| project_coverage_gap_sources(&timeline.coverage_gaps, 0, 0))
+                .transpose()?,
             // Reserve the longest serialized u64 while selecting items. The exact self-inclusive
             // response size is fixed after `nextOffset` is known.
             serialized_bytes: u64::MAX,
@@ -644,6 +685,54 @@ impl EventLogAnalysisSession {
         Ok(window)
     }
 
+    fn timeline_origins(
+        &self,
+        revision: u64,
+        origin_ids: &[String],
+        offset: u32,
+        occurrence_offset: u32,
+    ) -> Result<EventLogAnalysisTimelineOriginPage, String> {
+        let timeline = self.finalized_timeline()?;
+        if revision != self.revision {
+            return Err("event-log analysis session revision changed".to_string());
+        }
+        self.origin_index.page(
+            &timeline.items,
+            &self.id,
+            self.revision,
+            origin_ids,
+            offset,
+            occurrence_offset,
+        )
+    }
+
+    fn coverage_gap_source_page(
+        &self,
+        revision: u64,
+        offset: u64,
+    ) -> Result<EventLogAnalysisCoverageGapSourcePage, String> {
+        let timeline = self.finalized_timeline()?;
+        if revision != self.revision {
+            return Err("event-log analysis session revision changed".to_string());
+        }
+        let start = validated_timeline_offset(offset, "coverage gap source page")?;
+        // The validated 128-byte session ID can double when JSON-escaped. The remaining
+        // 256 bytes cover field names, delimiters and three decimal u64 values.
+        let coverage = project_coverage_gap_sources(&timeline.coverage_gaps, start, 512)?;
+        if offset >= coverage.total_sources {
+            return Err("coverage gap source offset is past the available sources".to_string());
+        }
+        if coverage.sources.is_empty() {
+            return Err("coverage gap source exceeds the page byte budget".to_string());
+        }
+        Ok(EventLogAnalysisCoverageGapSourcePage {
+            session_id: self.id.clone(),
+            revision,
+            offset,
+            coverage,
+        })
+    }
+
     /// Edges `[offset, offset + limit)`, trimmed to the shared page byte budget.
     fn edge_page(&self, offset: u64, limit: u32) -> Result<EventLogAnalysisEdgePage, String> {
         let timeline = self.finalized_timeline()?;
@@ -686,8 +775,10 @@ impl EventLogAnalysisSession {
 
     fn diagnosis_snapshot(&self) -> Result<DiagnosisSnapshot, String> {
         let timeline = self.finalized_timeline()?;
+        let (event_projection, omitted_masks) = self.diagnosis_events.clone().finish_for_display();
         let mut snapshot = DiagnosisSnapshot {
-            event_projection: self.diagnosis_events.clone().finish(),
+            event_projection,
+            omitted_masks,
             text_findings: self.diagnosis_text_findings.clone(),
             identity_findings: self
                 .identity_gap_counts
@@ -758,6 +849,7 @@ impl EventLogAnalysisSession {
 
 struct DiagnosisSnapshot {
     event_projection: EventDiagnosisProjection,
+    omitted_masks: Option<OmittedEventMasks>,
     text_findings: Vec<DiagnosisFinding>,
     identity_findings: Vec<DiagnosisFinding>,
     diagnosis_input_findings: Vec<DiagnosisFinding>,
@@ -838,6 +930,18 @@ impl DiagnosisSnapshot {
     }
 
     fn summarize(self, coverage_gaps: Vec<EvtxCoverageGap>) -> DiagnosisSummary {
+        let Some(omitted_masks) = self.omitted_masks else {
+            use cmtraceopen_parser::diagnosis::{finding_for_coverage, summarize_cross_source};
+
+            let mut finding = finding_for_coverage(
+                "diagnosis-redaction",
+                CoverageState::Capped,
+                "Diagnosis withheld because omitted events exceeded the redaction budget.".into(),
+            );
+            finding.recommended_checks =
+                vec!["Run diagnosis on a smaller selection of records.".into()];
+            return summarize_cross_source(Vec::new(), vec![finding], Vec::new());
+        };
         let mut findings = self.text_findings;
         let mut tail_summary_ids = HashSet::new();
         let mut exact_details = HashMap::new();
@@ -940,7 +1044,7 @@ impl DiagnosisSnapshot {
                 }
             });
         }
-        bound_diagnosis_response(summary, &exact_details)
+        bound_diagnosis_response(summary, &exact_details, omitted_masks)
     }
 }
 
@@ -1352,6 +1456,7 @@ fn pop_largest_detail_row(summary: &mut DiagnosisSummary) -> Option<usize> {
 fn bound_diagnosis_response(
     summary: DiagnosisSummary,
     exact_details: &HashMap<String, String>,
+    omitted_masks: OmittedEventMasks,
 ) -> DiagnosisSummary {
     let actionable_finding_count = summary
         .findings
@@ -1397,15 +1502,18 @@ fn bound_diagnosis_response(
         })
         .collect::<Vec<_>>();
     let mut display_stats = DiagnosisDisplayProjectionStats::default();
-    let mut summary =
-        cmtraceopen_parser::diagnosis::redacted_display_projection_with(summary, |summary| {
+    let mut summary = cmtraceopen_parser::diagnosis::redacted_display_projection_with_masks(
+        summary,
+        omitted_masks,
+        |summary| {
             summary.findings.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             summary.evidence.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             summary.coverage_gaps.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             summary.correlations.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             summary.events.truncate(MAX_DIAGNOSIS_RESPONSE_ROWS);
             truncate_diagnosis_detail_rows(summary, &mut display_stats);
-        });
+        },
+    );
     for (index, detail) in tail_details {
         summary.coverage_gaps[index].detail = detail;
     }
@@ -1562,6 +1670,36 @@ fn converge_serialized_bytes<T: Serialize>(
         set(response, serialized_bytes);
     }
     Err("analysis response serialized byte size did not converge".to_string())
+}
+
+fn project_coverage_gap_sources(
+    gaps: &[TimelineCoverageGap],
+    start: usize,
+    envelope_bytes: usize,
+) -> Result<EventLogAnalysisCoverageGapSources, String> {
+    let names: BTreeSet<_> = gaps.iter().map(|gap| gap.source.as_str()).collect();
+    let total_sources = usize_to_u64(names.len());
+    let mut sources = Vec::new();
+    let mut remaining_bytes = MAX_ANALYSIS_COVERAGE_GAP_SOURCE_BYTES - 2 - envelope_bytes;
+    for source in names
+        .into_iter()
+        .skip(start)
+        .take(MAX_ANALYSIS_COVERAGE_GAP_SOURCES)
+    {
+        let row = EventLogAnalysisCoverageGapSource {
+            source: source.to_string(),
+        };
+        let row_bytes = serialized_len(&row)?.saturating_add(1);
+        if row_bytes > remaining_bytes {
+            break;
+        }
+        remaining_bytes -= row_bytes;
+        sources.push(row);
+    }
+    Ok(EventLogAnalysisCoverageGapSources {
+        sources,
+        total_sources,
+    })
 }
 
 fn bounded_preview<'a, T: Clone + Serialize + 'a>(
@@ -1747,6 +1885,44 @@ pub async fn evtx_query_analysis_timeline_window(
 }
 
 #[tauri::command]
+pub async fn evtx_query_analysis_timeline_origins(
+    session_id: String,
+    revision: u64,
+    origin_ids: Vec<String>,
+    offset: u32,
+    occurrence_offset: u32,
+    state: tauri::State<'_, AppState>,
+) -> Result<EventLogAnalysisTimelineOriginPage, String> {
+    let sessions = Arc::clone(&state.event_log_analysis_sessions);
+    tokio::task::spawn_blocking(move || {
+        find_session_in(&sessions, &session_id)?
+            .lock()
+            .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
+            .timeline_origins(revision, &origin_ids, offset, occurrence_offset)
+    })
+    .await
+    .map_err(|error| format!("event-log analysis origin lookup task failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn evtx_query_analysis_gap_sources(
+    session_id: String,
+    revision: u64,
+    offset: u64,
+    state: tauri::State<'_, AppState>,
+) -> Result<EventLogAnalysisCoverageGapSourcePage, String> {
+    let sessions = Arc::clone(&state.event_log_analysis_sessions);
+    tokio::task::spawn_blocking(move || {
+        find_session_in(&sessions, &session_id)?
+            .lock()
+            .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
+            .coverage_gap_source_page(revision, offset)
+    })
+    .await
+    .map_err(|error| format!("event-log analysis gap source task failed: {error}"))?
+}
+
+#[tauri::command]
 pub async fn evtx_query_analysis_edges(
     session_id: String,
     offset: u64,
@@ -1804,6 +1980,7 @@ pub fn evtx_close_analysis_session(
 
 #[cfg(test)]
 mod tests {
+    mod coverage_tests;
     mod ownership;
 
     use super::*;
@@ -1816,6 +1993,7 @@ mod tests {
             id,
             event_record_id: id,
             event_record_id_text: Some(id.to_string()),
+            file_header_record_id_text: None,
             timestamp: format!("2026-08-30T12:00:{:02}.000Z", id % 60),
             timestamp_epoch: Some(timestamp),
             provider: "Ordinary.Application.Provider".to_string(),
@@ -2648,6 +2826,30 @@ mod tests {
         items
     }
 
+    #[test]
+    fn origin_lookup_requires_a_finalized_matching_revision() {
+        let mut session = EventLogAnalysisSession::new("session".to_string());
+        assert!(session
+            .timeline_origins(0, &[], 0, 0)
+            .unwrap_err()
+            .contains("not finalized"));
+        session
+            .append(vec![record(1, 1, "message")], Vec::new())
+            .unwrap();
+        let status = session.finalize().unwrap();
+        let placed = session.page(0, 1).unwrap().items.remove(0);
+        let origin_id = cmtraceopen_parser::unified_timeline::origin_id(&placed.origin);
+        assert!(session
+            .timeline_origins(status.revision - 1, std::slice::from_ref(&origin_id), 0, 0)
+            .unwrap_err()
+            .contains("revision"));
+        let page = session
+            .timeline_origins(status.revision, &[origin_id], 0, 0)
+            .unwrap();
+        assert_eq!(page.items, vec![placed]);
+        assert_eq!(page.revision, status.revision);
+    }
+
     fn item_record_id(item: &TimelineItem) -> u64 {
         match &item.origin {
             cmtraceopen_parser::unified_timeline::TimelineOrigin::Event { record_id, .. } => {
@@ -2955,6 +3157,104 @@ mod tests {
             .collect()
     }
 
+    fn overfull_activity_group_records(groups: u64) -> Vec<EvtxRecord> {
+        (0..groups * 257)
+            .map(|index| {
+                let id = index + 1;
+                let mut record = record(id, id as i64, "ordinary informational event");
+                record.activity_id = Some(format!(
+                    "{{{:08X}-0000-0000-0000-000000000000}}",
+                    index / 257
+                ));
+                record
+            })
+            .collect()
+    }
+
+    #[test]
+    fn coverage_gap_sources_include_all_257_exact_members_beyond_the_preview() {
+        use cmtraceopen_parser::unified_timeline::origin_id;
+
+        let mut records = overfull_activity_group_records(1);
+        records.push(record(258, 258, "ordinary informational event"));
+        let session = finalized_session(records);
+        let status = session.status();
+        let page = session.page(0, 1_000).unwrap();
+        assert_eq!(page.revision, status.revision);
+        assert_eq!(page.total_edges, 0);
+        assert_eq!(page.total_coverage_gaps, 257);
+        assert_eq!(page.coverage_gaps_preview.len(), 100);
+
+        let encoded = serde_json::to_value(&page).unwrap();
+        let coverage = &encoded["coverageGapSources"];
+        assert_eq!(coverage["totalSources"], 257);
+        let actual = coverage["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["source"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = page.items[..257]
+            .iter()
+            .map(|item| origin_id(&item.origin))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(actual, expected.iter().map(String::as_str).collect());
+        assert!(!actual.contains(origin_id(&page.items[257].origin).as_str()));
+
+        let later = serde_json::to_value(session.page(100, 100).unwrap()).unwrap();
+        assert_eq!(
+            later.get("coverageGapSources"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn coverage_gap_sources_include_the_global_marker_when_the_engine_omits_gaps() {
+        let session = finalized_session(overfull_activity_group_records(16));
+        let page = session.page(0, 1).unwrap();
+        assert_eq!(page.total_coverage_gaps, 4_096);
+        assert!(!page
+            .coverage_gaps_preview
+            .iter()
+            .any(|gap| gap.source == "correlation"));
+
+        let encoded = serde_json::to_value(&page).unwrap();
+        let coverage = &encoded["coverageGapSources"];
+        assert_eq!(coverage["totalSources"], 4_096);
+        let sources = coverage["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 4_096);
+        assert!(sources.iter().any(|row| row["source"] == "correlation"));
+    }
+
+    #[test]
+    fn coverage_gap_sources_report_the_full_count_when_the_byte_budget_cuts_the_list() {
+        let mut session = finalized_session(vec![record(1, 1, "ordinary informational event")]);
+        let timeline = session.timeline.as_mut().unwrap();
+        timeline.coverage_gaps = (0..256)
+            .map(|i| TimelineCoverageGap {
+                source: format!("{i:03}-{}", "x".repeat(4096)),
+                reason: "coverage omitted for this origin".into(),
+            })
+            .collect();
+        timeline.coverage_gaps.push(TimelineCoverageGap {
+            source: timeline.coverage_gaps[0].source.clone(),
+            reason: "additional coverage gap for the same origin".into(),
+        });
+        let page = session.page(0, 1).unwrap();
+        assert_eq!(page.total_coverage_gaps, 257);
+        let encoded = serde_json::to_value(&page).unwrap();
+        let coverage = &encoded["coverageGapSources"];
+        assert_eq!(coverage["totalSources"], 256);
+        let sources = coverage["sources"].as_array().unwrap();
+        assert!(!sources.is_empty());
+        assert!(sources.len() < 256);
+        assert!(serialized_len(sources).unwrap() <= 512 * 1024);
+        assert_eq!(
+            page.serialized_bytes,
+            usize_to_u64(serialized_len(&page).unwrap())
+        );
+    }
+
     fn spread_records(count: u64, spacing_ms: i64) -> Vec<EvtxRecord> {
         (1..=count)
             .map(|id| record(id, id as i64 * spacing_ms, "ordinary informational event"))
@@ -3177,7 +3477,8 @@ mod tests {
         summary.events[0].findings[0].recommended_checks =
             (0..10).map(|index| format!("check {index}")).collect();
 
-        let bounded = bound_diagnosis_response(summary, &HashMap::new());
+        let bounded =
+            bound_diagnosis_response(summary, &HashMap::new(), OmittedEventMasks::default());
 
         assert_eq!(
             bounded.events[0].findings[0].recommended_checks.len(),
@@ -3207,6 +3508,7 @@ mod tests {
             machine: machine.map(str::to_owned),
             channel: Some(record.channel),
             activity_id: None,
+            input_record_index: None,
         })
     }
 
@@ -3259,6 +3561,7 @@ mod tests {
                 ..DiagnosisSummary::default()
             },
             &HashMap::new(),
+            OmittedEventMasks::default(),
         );
         let retained = &bounded.findings[1];
         assert_eq!(retained.evidence.len(), MAX_DIAGNOSIS_NESTED_ROWS);
@@ -3327,6 +3630,7 @@ mod tests {
                 ..DiagnosisSummary::default()
             },
             &HashMap::new(),
+            OmittedEventMasks::default(),
         );
 
         assert_eq!(bounded.findings.len(), 2);
@@ -3358,6 +3662,7 @@ mod tests {
                 ..DiagnosisSummary::default()
             },
             &HashMap::new(),
+            OmittedEventMasks::default(),
         );
 
         assert_eq!(bounded.findings.len(), MAX_DIAGNOSIS_RESPONSE_ROWS);
@@ -3517,6 +3822,7 @@ mod tests {
                     machine: Some("18".into()),
                     channel: Some("Application".into()),
                     activity_id: None,
+                    input_record_index: None,
                 },
             )],
             findings: Vec::new(),
@@ -3524,6 +3830,7 @@ mod tests {
         });
         let summary = DiagnosisSnapshot {
             event_projection,
+            omitted_masks: Some(OmittedEventMasks::default()),
             text_findings: Vec::new(),
             identity_findings: Vec::new(),
             diagnosis_input_findings: Vec::new(),
@@ -3775,6 +4082,91 @@ mod tests {
             "bounded diagnosis response was {} bytes",
             encoded.len()
         );
+    }
+
+    /// The same fixture `timeline.rs` checks and `evtx-engine-compaction.test.ts` reads.
+    fn engine_compaction_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../src/workspaces/event-log/__fixtures__/engine-compaction-vectors.json"
+        ))
+        .expect("the engine compaction vectors parse")
+    }
+
+    #[test]
+    fn display_text_compaction_matches_the_committed_vectors() {
+        let vectors = engine_compaction_vectors();
+        let cases = vectors["displayText"]
+            .as_array()
+            .expect("displayText cases");
+        assert!(cases.len() >= 5, "the vectors lost cases");
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let input = case["input"].as_str().expect("case input");
+            let mut compacted = input.to_string();
+            let mut stats = DiagnosisDisplayProjectionStats::default();
+            compact_display_text(&mut compacted, &mut stats);
+            assert_eq!(compacted, case["compacted"].as_str().unwrap(), "{name}");
+            assert_eq!(
+                stats.compacted_text_fields == 1,
+                case["changed"].as_bool().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                input.len() as u64,
+                case["inputBytes"].as_u64().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_identities_match_the_committed_vectors() {
+        use cmtraceopen_parser::unified_timeline::TimelineOrigin;
+
+        let vectors = engine_compaction_vectors();
+        let cases = vectors["identities"].as_array().expect("identity cases");
+        assert!(cases.len() >= 23, "the vectors lost cases");
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let mut source = record(1, 1_000, "m");
+            source.event_record_id = case["id"].as_u64().expect("case id");
+            source.event_record_id_text = case["text"].as_str().map(str::to_string);
+            source.origin_kind = match case["originKind"].as_str().unwrap() {
+                "log" => EvtxOriginKind::Log,
+                _ => EvtxOriginKind::Event,
+            };
+            let malformed = matches!(
+                diagnosis_record_identity(&source),
+                DiagnosisRecordIdentity::Malformed { .. }
+            );
+            assert_eq!(malformed, case["malformed"].as_bool().unwrap(), "{name}");
+            if matches!(source.origin_kind, EvtxOriginKind::Event) && malformed {
+                sanitize_malformed_timeline_record(&mut source);
+            }
+            let origin = match crate::event_log::timeline::from_event(&source) {
+                Ok(item) => item.origin,
+                Err(item) => item.origin,
+            };
+            let (record_id_text, record_id) = match origin {
+                TimelineOrigin::Event {
+                    record_id_text,
+                    record_id,
+                    ..
+                } => (record_id_text, record_id),
+                TimelineOrigin::Log { record_id, .. } => (None, record_id),
+                _ => panic!("{name}: unexpected origin variant"),
+            };
+            assert_eq!(
+                record_id_text.as_deref(),
+                case["originRecordIdText"].as_str(),
+                "{name} record id text"
+            );
+            assert_eq!(
+                record_id,
+                case["originRecordId"].as_u64().unwrap(),
+                "{name} record id"
+            );
+        }
     }
 }
 

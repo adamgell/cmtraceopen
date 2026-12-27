@@ -1073,7 +1073,10 @@ fn record_values(
             record
                 .event_record_id_text
                 .clone()
-                .unwrap_or_else(|| record.event_record_id.to_string()),
+                .or_else(|| {
+                    (record.event_record_id != 0).then(|| record.event_record_id.to_string())
+                })
+                .unwrap_or_default(),
         ),
         ("eventId", record.event_id.to_string()),
         ("level", format!("{:?}", record.level)),
@@ -1647,6 +1650,7 @@ mod tests {
             id: 1,
             event_record_id: 1,
             event_record_id_text: Some("1".into()),
+            file_header_record_id_text: None,
             timestamp: String::new(),
             timestamp_epoch: None,
             provider: "Provider".into(),
@@ -1784,6 +1788,7 @@ mod tests {
             id: id as u64,
             event_record_id: id as u64,
             event_record_id_text: Some(id.to_string()),
+            file_header_record_id_text: None,
             timestamp: String::new(),
             timestamp_epoch: Some(id as i64),
             provider: "Provider".into(),

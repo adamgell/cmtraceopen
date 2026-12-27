@@ -20,7 +20,7 @@ import {
 import { Tab, TabList, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
-import { EventDiagnosisPanel, actionableFindings, sortFindings } from "./EventDiagnosisPanel";
+import { EventDiagnosisPanel, displayedFindings } from "./EventDiagnosisPanel";
 import { parseEventIdSelectors, type EvtxQuickFilter } from "./evtx-filter";
 import type { FindingScope } from "./evtx-insights-data";
 import { EvtxDetailPane } from "./EvtxDetailPane";
@@ -30,12 +30,12 @@ import {
   useEvtxLayoutStore,
   type EvtxRailTabId,
 } from "./evtx-layout-store";
-import { findRecordById, formatCount, isWindowsEvent, recordDetailsLabel } from "./evtx-insights-data";
-import { readStateFor } from "./evtx-status-summary";
+import { findRecordById, formatCount, recordDetailsLabel } from "./evtx-insights-data";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
+import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 
 interface EvtxInsightsRailProps {
   summary: DiagnosisSummary | null;
@@ -43,18 +43,15 @@ interface EvtxInsightsRailProps {
   records: readonly EvtxRecord[];
   /** The active view can restrict navigation to its expanded rows. */
   navigationRecords?: readonly EvtxRecord[];
-  /** Open log entries included separately in the analysis session. */
-  scopeLogCount?: number;
-  /** A source field query applies to the open logs, even if every line matches. */
-  sourceScoped?: boolean;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
   error?: string | null;
   /**
-   * The shared keys of the gaps `summary` was built from, by input ordinal (`coverageInputKeys`).
-   * Retained with the summary, so the panel claims only gaps of the summary it shows.
+   * The session scope shared with the Correlation view, captured when the session was published.
    */
+  scope?: ScopeDisclosureInput | null;
+  /** The gap keys for the same diagnosis, in input ordinal order. */
   summaryCoverageInput?: readonly string[] | null;
 }
 
@@ -111,10 +108,9 @@ export function EvtxInsightsRail({
   summary,
   records,
   navigationRecords = records,
-  scopeLogCount = 0,
-  sourceScoped = false,
   pending = false,
   error = null,
+  scope = null,
   summaryCoverageInput = null,
 }: EvtxInsightsRailProps) {
   const railTab = useEvtxLayoutStore((s) => s.railTab);
@@ -149,49 +145,39 @@ export function EvtxInsightsRail({
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
-  // Snapshot the counts with each completed diagnosis so a pending build cannot change its scope.
+  // Hidden arrivals can change the loaded count without changing the visible records.
+  // Keep the displayed summary’s latest scope while its replacement is pending.
   const lastBuildRef = useRef<{
     summary: DiagnosisSummary;
     records: readonly EvtxRecord[];
-    scopeCount: number | null;
-    scopeTextCount: number;
-    scopeLogCount: number;
-    loadedCount: number | undefined;
+    scope: ScopeDisclosureInput | null;
     coverageInput: readonly string[] | null;
   } | null>(null);
-  if (summary && lastBuildRef.current?.summary !== summary) {
-    const { sourceMode, loadedChannels, timeRange } = useEvtxStore.getState();
-    let scopeTextCount = 0;
-    let loadedCount = storeRecords.length;
-    if (sourceMode !== "live") {
-      for (const record of records) {
-        if (!isWindowsEvent(record)) scopeTextCount += 1;
-      }
-      if (scopeLogCount > 0) {
-        for (const record of storeRecords) {
-          if (!isWindowsEvent(record)) loadedCount -= 1;
-        }
-      }
-    }
-    const events = records.length - scopeTextCount;
-    const eventsRead = events > 0 || readStateFor({
-      sourceMode,
-      loadedChannelCount: loadedChannels.size,
-      records: storeRecords,
-    }) === "events";
+  const previous = lastBuildRef.current;
+  if (summary && previous?.summary !== summary) {
     lastBuildRef.current = {
       summary,
       records,
-      scopeCount: eventsRead ? events : null,
-      scopeTextCount,
-      scopeLogCount,
-      loadedCount: timeRange !== null || sourceScoped ? undefined : loadedCount,
+      scope,
       coverageInput: summaryCoverageInput,
+    };
+  } else if (
+    summary &&
+    !pending &&
+    previous?.records === records &&
+    previous?.scope &&
+    scope &&
+    previous.scope.loadedCount !== scope.loadedCount
+  ) {
+    lastBuildRef.current = {
+      ...previous,
+      scope: { ...previous.scope, loadedCount: scope.loadedCount },
     };
   }
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
+  const updating = pending || isLoading || (shown !== null && shown.records !== records);
 
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
   const insightsActive = railVisible && activeTab === "insights";
@@ -205,17 +191,16 @@ export function EvtxInsightsRail({
   // callout waits for the new build.
   const findings = useMemo(
     () =>
-      shownSummary && !pending
-        ? sortFindings(actionableFindings(shownSummary.findings))
+      shownSummary && !updating
+        ? displayedFindings(shownSummary).items
         : NO_FINDINGS,
-    [shownSummary, pending],
+    [shownSummary, updating],
   );
 
   // "Filter to {n} events": the scope is the loaded events the finding names, its title is kept as
   // written (a rebuilt diagnosis may drop the finding), and Table is shown only if it was applied.
   //
-  // Both handlers read the stores when called, so they close over nothing and are made once: a new
-  // function on every render would defeat the panel's `memo` and rebuild its evidence index each time.
+  // Both handlers read the stores when called so the panel can keep stable callbacks.
   const filterToFinding = useCallback((finding: DiagnosisFinding, scope: FindingScope) => {
     const applied = useEvtxStore.getState().setRecordScope({
       kind: "finding",
@@ -243,8 +228,19 @@ export function EvtxInsightsRail({
     if (insightsActive && element) element.scrollTop = savedScrollRef.current;
   }, [insightsActive]);
 
+  // A rule can emit several cards with the same finding ID in one response.
+  const focusRequest = useRef<{ findings: readonly DiagnosisFinding[]; index: number } | null>(null);
+  useLayoutEffect(() => {
+    const request = focusRequest.current;
+    focusRequest.current = null;
+    if (!insightsActive || !request || request.findings !== findings) return;
+    const card = insightsScrollRef.current?.querySelectorAll<HTMLElement>("article[data-finding-id]")[request.index];
+    card?.scrollIntoView?.({ block: "nearest" });
+    card?.focus();
+  }, [insightsActive, findings]);
+
   // No count while a rebuild is pending: the old count would read as the new build's.
-  const actionableCount = pending ? null : (shownSummary?.overview.actionableFindingCount ?? null);
+  const actionableCount = updating ? null : (shownSummary?.overview.actionableFindingCount ?? null);
   const labels: Record<EvtxRailTabId, ReactNode> = {
     insights: (
       <>
@@ -310,17 +306,16 @@ export function EvtxInsightsRail({
       >
         <EventDiagnosisPanel
           summary={shownSummary}
-          records={cardRecords.length > 0 ? cardRecords : undefined}
-          updating={pending}
+          records={insightsActive ? shown?.records : undefined}
+          chartRecords={cardRecords}
+          updating={updating}
           error={error}
-          scopeCount={shown?.scopeCount ?? null}
-          // The panel is on screen only while the rail is shown on the tab that renders it (a
-          // persisted tab this build lacks renders Insights, so it counts as Insights here).
+          scopeCount={shown?.scope?.visibleCount ?? null}
+          scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
+          scopeLogCount={shown?.scope?.textLogCount ?? 0}
+          loadedCount={shown?.scope?.textLogsScoped ? undefined : shown?.scope?.loadedCount}
           visible={insightsActive}
           coverageInput={shown?.coverageInput ?? null}
-          scopeTextCount={shown?.scopeTextCount ?? 0}
-          scopeLogCount={shown?.scopeLogCount ?? 0}
-          loadedCount={shown?.loadedCount}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           recordsPending={cardRecords !== records}
@@ -338,6 +333,10 @@ export function EvtxInsightsRail({
             visibleRecords={debouncedRecords}
             navigationRecords={navigationRecords}
             findings={findings}
+            onRequestFindingFocus={(finding) => {
+              focusRequest.current = { findings, index: findings.indexOf(finding) };
+            }}
+            submittedRecords={updating ? NO_RECORDS : shown?.records}
           />
         </div>
       )}

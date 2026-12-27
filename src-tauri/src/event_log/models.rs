@@ -182,6 +182,9 @@ pub struct EvtxRecord {
     /// Lossless decimal EventRecordID for IPC consumers that cannot represent all u64 values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_record_id_text: Option<String>,
+    /// Physical EVTX header number, independent of System/EventRecordID on forwarded events.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub file_header_record_id_text: Option<String>,
     pub timestamp: String,
     /// Absolute milliseconds when known. A real Unix epoch timestamp is Some(0).
     pub timestamp_epoch: Option<i64>,
@@ -267,7 +270,7 @@ pub struct EvtxRecord {
 
 pub(crate) const MAX_SAFE_EVENT_RECORD_ID: u64 = 9_007_199_254_740_991;
 
-pub(crate) fn canonical_event_record_id_text(record: &EvtxRecord) -> String {
+pub(crate) fn canonical_event_record_id_text(record: &EvtxRecord) -> Option<String> {
     record
         .event_record_id_text
         .as_deref()
@@ -281,7 +284,7 @@ pub(crate) fn canonical_event_record_id_text(record: &EvtxRecord) -> String {
                 || value.parse::<u64>().ok() == Some(record.event_record_id)
         })
         .map(str::to_owned)
-        .unwrap_or_else(|| record.event_record_id.to_string())
+        .or_else(|| (record.event_record_id != 0).then(|| record.event_record_id.to_string()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

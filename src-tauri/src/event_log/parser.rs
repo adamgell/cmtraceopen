@@ -1412,28 +1412,24 @@ fn coverage_gap_from_evtx_error(source: &str, error: &evtx::err::EvtxError) -> E
             gap.chunk_id = Some(*chunk_id);
             gap
         }
-        evtx::err::EvtxError::FailedToParseRecord { record_id, .. } => {
-            let mut gap =
-                EvtxCoverageGap::new(source, EvtxCoverageGapKind::Record, error.to_string());
-            gap.set_event_record_id(*record_id);
-            gap
-        }
+        evtx::err::EvtxError::FailedToParseRecord {
+            record_id,
+            source: cause,
+        } => EvtxCoverageGap::new(
+            source,
+            EvtxCoverageGapKind::Record,
+            format!("file header {record_id}: record could not be parsed: {cause}"),
+        ),
         _ => EvtxCoverageGap::new(source, EvtxCoverageGapKind::File, error.to_string()),
     }
 }
 
-fn coverage_gap_for_record_xml(
-    source: &str,
-    event_record_id: u64,
-    reason: &str,
-) -> EvtxCoverageGap {
-    let mut gap = EvtxCoverageGap::new(
+fn coverage_gap_for_record_xml(source: &str, header_id: u64, reason: &str) -> EvtxCoverageGap {
+    EvtxCoverageGap::new(
         source,
         EvtxCoverageGapKind::Xml,
-        format!("event XML could not be parsed: {reason}"),
-    );
-    gap.set_event_record_id(event_record_id);
-    gap
+        format!("file header {header_id}: event XML could not be parsed: {reason}"),
+    )
 }
 
 fn empty_coverage_gap(source: &str) -> EvtxCoverageGap {
@@ -2271,14 +2267,15 @@ fn parse_evtx_reader<R: Read + Seek>(
     providers: &RwLock<ProviderStore>,
 ) -> Result<ParsedFile, Box<EvtxCoverageGap>> {
     let (reader, coverage) = ObservedEvtxReader::new(reader);
-    let parser = EvtxParser::from_read_seek(reader).map_err(|error| {
+    let mut parser = EvtxParser::from_read_seek(reader).map_err(|error| {
         EvtxCoverageGap::new(
             source_path,
             EvtxCoverageGapKind::File,
             format!("{parser_error_context}: {error}"),
         )
     })?;
-    let mut parsed = parse_evtx_parser(parser, source_path, source_label, maps, providers)?;
+    let mut parsed =
+        parse_evtx_records(parser.records(), source_path, source_label, maps, providers)?;
     let gaps = coverage
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2287,16 +2284,13 @@ fn parse_evtx_reader<R: Read + Seek>(
     Ok(parsed)
 }
 
-fn parse_evtx_parser<T>(
-    mut parser: EvtxParser<T>,
+fn parse_evtx_records(
+    input: impl Iterator<Item = Result<evtx::SerializedEvtxRecord<String>, evtx::err::EvtxError>>,
     source_path: &str,
     source_label: &str,
     maps: &RwLock<MapRegistry>,
     providers: &RwLock<ProviderStore>,
-) -> Result<ParsedFile, Box<EvtxCoverageGap>>
-where
-    T: std::io::Read + std::io::Seek,
-{
+) -> Result<ParsedFile, Box<EvtxCoverageGap>> {
     let source_path = source_path.to_string();
     let source_label = source_label.to_string();
 
@@ -2306,6 +2300,7 @@ where
     let mut coverage_gaps = Vec::new();
     let mut provider_gap_reasons = BTreeSet::new();
     let mut truncated = false;
+    let mut last_event_record_id = None;
 
     // Locked once for the whole file rather than per record. A hundred thousand lock round trips
     // would cost more than the parsing does.
@@ -2328,7 +2323,7 @@ where
     // XML rather than JSON. The JSON projection cannot be re-parsed into an event tree, which is
     // what the map engine, the System block, and the XML export all consume; reading XML here is
     // what makes those work on an opened file at all.
-    for record_result in parser.records() {
+    for record_result in input {
         if records.len() >= MAX_ENTRIES_PER_FILE {
             log::warn!(
                 "event=evtx_entry_cap_reached file=\"{}\" cap={}",
@@ -2357,7 +2352,7 @@ where
         };
 
         let raw_xml = record.data;
-        let event_record_id = record.event_record_id;
+        let header_id = record.event_record_id;
 
         let parsed = match super::event_node::parse_event_xml(&raw_xml) {
             Ok(root) => root,
@@ -2370,7 +2365,7 @@ where
                 parse_errors += 1;
                 coverage_gaps.push(coverage_gap_for_record_xml(
                     &source_path,
-                    event_record_id,
+                    header_id,
                     &error.to_string(),
                 ));
                 continue;
@@ -2419,7 +2414,7 @@ where
                 )
             }),
             &source_path,
-            event_record_id,
+            system.event_record_id,
             &provider,
             event_id,
             payload.as_deref(),
@@ -2436,10 +2431,13 @@ where
             .event_id
             .map(|id| super::maps::apply_registered(&maps, &channel, &provider, id, &parsed))
             .unwrap_or_default();
+        last_event_record_id = system.event_record_id;
         records.push(EvtxRecord {
             id: 0, // Will be reassigned after sorting
-            event_record_id,
+            // Forwarded events can have a different number in the collector file.
+            event_record_id: system.event_record_id.unwrap_or(0),
             event_record_id_text: system.event_record_id.map(|value| value.to_string()),
+            file_header_record_id_text: Some(header_id.to_string()),
             timestamp: timestamp_str,
             timestamp_epoch,
             provider,
@@ -2485,8 +2483,8 @@ where
             EvtxCoverageGapKind::Limit,
             format!("reader stopped at {MAX_ENTRIES_PER_FILE} events; the source may contain more"),
         );
-        if let Some(event_record_id) = records.last().map(|record| record.event_record_id) {
-            gap.set_event_record_id(event_record_id);
+        if let Some(id) = last_event_record_id {
+            gap.set_event_record_id(id);
         }
         messages.push(format_coverage_gap(&gap));
         coverage_gaps.push(gap);
@@ -2520,7 +2518,7 @@ pub(crate) enum DescriptionOutcome {
 fn resolve_event_message(
     described: Result<Option<DescriptionOutcome>, String>,
     source_path: &str,
-    event_record_id: u64,
+    event_record_id: Option<u64>,
     provider: &str,
     event_id: u32,
     payload: Option<&str>,
@@ -2533,7 +2531,9 @@ fn resolve_event_message(
     };
     let coverage_gap = |reason| {
         let mut gap = EvtxCoverageGap::new(source_path, EvtxCoverageGapKind::Provider, reason);
-        gap.set_event_record_id(event_record_id);
+        if let Some(id) = event_record_id {
+            gap.set_event_record_id(id);
+        }
         gap
     };
 
@@ -2611,6 +2611,8 @@ pub(crate) fn describe_event(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod file_identity;
+
     use std::io::{Cursor, Error, Read, Seek, SeekFrom, Write};
     use std::sync::Arc;
 
@@ -3019,6 +3021,7 @@ pub(super) mod tests {
             id: 0,
             event_record_id: 1,
             event_record_id_text: Some("1".to_string()),
+            file_header_record_id_text: None,
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             timestamp_epoch: None,
             provider: "test".to_string(),
@@ -3221,13 +3224,30 @@ pub(super) mod tests {
         assert_eq!(record_gap.kind, EvtxCoverageGapKind::Record);
 
         assert_eq!(record_gap.chunk_id, None);
-        assert_eq!(record_gap.event_record_id, Some(42));
-        assert_eq!(record_gap.event_record_id_text.as_deref(), Some("42"));
+        assert_eq!(record_gap.event_record_id, None);
+        assert_eq!(record_gap.event_record_id_text, None);
+        let evtx::err::EvtxError::FailedToParseRecord { source: cause, .. } = &record else {
+            unreachable!()
+        };
+        assert_eq!(
+            record_gap.reason,
+            format!("file header 42: record could not be parsed: {cause}")
+        );
     }
 
     #[test]
     fn coverage_gap_serialization_preserves_the_exact_u64_record_id() {
-        let gap = coverage_gap_for_record_xml("dirty.evtx", u64::MAX, "damaged XML");
+        let xml = coverage_gap_for_record_xml("dirty.evtx", u64::MAX, "damaged XML");
+        let wire = serde_json::to_value(xml).unwrap();
+        assert!(wire["eventRecordId"].is_null());
+        assert!(wire["eventRecordIdText"].is_null());
+        assert_eq!(
+            wire["reason"],
+            "file header 18446744073709551615: event XML could not be parsed: damaged XML"
+        );
+
+        let mut gap = EvtxCoverageGap::new("dirty.evtx", EvtxCoverageGapKind::Provider, "missing");
+        gap.set_event_record_id(u64::MAX);
         let serialized = serde_json::to_value(gap).expect("coverage gap serializes");
 
         assert_eq!(
@@ -3682,8 +3702,12 @@ pub(super) mod tests {
 
         assert_eq!(gap.kind, EvtxCoverageGapKind::Xml);
         assert_eq!(gap.source, "dirty.evtx");
-        assert_eq!(gap.event_record_id, Some(17));
-        assert!(gap.reason.contains("XML"));
+        assert_eq!(gap.event_record_id, None);
+        assert_eq!(gap.event_record_id_text, None);
+        assert_eq!(
+            gap.reason,
+            format!("file header 17: event XML could not be parsed: {error}")
+        );
     }
 
     #[test]
@@ -4827,7 +4851,7 @@ mod description_tests {
                 &insertions(&[("Value", "raw evidence")]),
             ),
             "coverage.evtx",
-            91,
+            Some(91),
             "Channel-Gap",
             42,
             None,
@@ -4902,7 +4926,7 @@ mod description_tests {
                 &insertions(&[("Value", "raw evidence")]),
             ),
             "coverage.evtx",
-            92,
+            Some(92),
             "Channel-Coverage",
             42,
             None,

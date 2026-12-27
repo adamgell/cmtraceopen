@@ -452,19 +452,10 @@ describe("EventLogWorkspace three-column shell", () => {
   it("loads the Timeline swimlanes behind the same tablist", async () => {
     render(<EventLogWorkspace />);
     fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+    expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Timeline" })).toHaveAttribute("aria-selected", "true");
     const panel = screen.getByRole("tabpanel", { name: "Timeline" });
     expect(await within(panel).findByTestId("timeline-swimlanes")).toBeVisible();
-    expect(screen.getByTestId("records-table")).not.toBeVisible();
-  });
-
-  it("keeps Correlation as the only placeholder behind the same tablist", () => {
-    render(<EventLogWorkspace />);
-    const name = "Correlation";
-    fireEvent.click(screen.getByRole("tab", { name }));
-    expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText(`${name} view`)).toBeVisible();
-    expect(within(screen.getByRole("tabpanel", { name })).getByText(/Not implemented in this phase/)).toBeVisible();
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 
@@ -476,6 +467,21 @@ describe("EventLogWorkspace three-column shell", () => {
     const charts = screen.getByRole("tabpanel", { name: "Charts" });
     expect(within(charts).getAllByRole("figure")).toHaveLength(4);
     expect(screen.getAllByRole("figure")).toHaveLength(5);
+    expect(screen.getByTestId("records-table")).not.toBeVisible();
+  });
+
+  it("builds the Correlation view instead of a placeholder, behind the same tablist and panel", async () => {
+    render(<EventLogWorkspace />);
+    fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+    expect(await screen.findByTestId("correlation-view")).toBeVisible();
+    expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Correlation" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByText("Correlation view")).toBeNull();
+    expect(screen.getByRole("tabpanel", { name: "Correlation" })).toContainElement(
+      screen.getByTestId("correlation-view"),
+    );
+    // No analysis session is built yet in this test: the view says so rather than showing a count.
+    expect(screen.getByTestId("correlation-view")).toHaveTextContent("Reading correlation edges");
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 

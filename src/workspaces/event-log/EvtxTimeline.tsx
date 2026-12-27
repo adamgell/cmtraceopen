@@ -211,11 +211,11 @@ export function EvtxTimeline({
   // unbrushed events selectable while this grid stays mounted with its brushed rows.
   const selectionScope = selectionRecords ?? filteredRecords;
   useEffect(() => {
-    if (selectedRecordId === null) return;
+    if (selectedRecordId === null || rowIndexByRecordId.has(selectedRecordId)) return;
     if (!selectionScope.some((record) => record.id === selectedRecordId)) {
       setSelectedRecordId(null);
     }
-  }, [selectionScope, selectedRecordId, setSelectedRecordId]);
+  }, [selectionScope, rowIndexByRecordId, selectedRecordId, setSelectedRecordId]);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
