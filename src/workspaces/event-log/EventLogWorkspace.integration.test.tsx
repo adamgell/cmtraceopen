@@ -94,6 +94,7 @@ function analysisResult(sessionId = "session-1", eventItems = 1) {
       unplacedPreview: [],
       edgesPreview: [],
       coverageGapsPreview: [],
+      coverageGapSources: { sources: [], totalSources: 0 },
     },
     diagnosis: {},
   };

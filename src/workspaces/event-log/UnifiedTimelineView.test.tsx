@@ -110,6 +110,7 @@ function timelineSessionProps(
       unplacedPreview: value.unplaced,
       edgesPreview: value.edges,
       coverageGapsPreview: value.coverageGaps,
+      coverageGapSources: null,
     },
     loadPage: vi.fn(),
   };
@@ -136,6 +137,7 @@ function timelinePage(
     unplacedPreview: [],
     edgesPreview: [],
     coverageGapsPreview: [],
+    coverageGapSources: { sources: [], totalSources: 0 },
   };
 }
 
@@ -430,6 +432,7 @@ describe("UnifiedTimelineView", () => {
           unplacedPreview: [],
           edgesPreview: [],
           coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 },
         }}
         loadPage={vi.fn()}
       />,
