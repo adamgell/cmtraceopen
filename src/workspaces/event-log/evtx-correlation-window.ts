@@ -21,9 +21,9 @@
  * Rules, all enforced here:
  * - `windowItems` comes from the backend's window count or an entirely observed center tie.
  *   It is `null` when no reply gave a count, and is never turned into 0.
- * - The result is complete only when every in-window item was read. Past the page limit (one window
- *   call and at most five more pages), past the byte budget, or on a failure, it is incomplete and
- *   says which, with the items that were read. `omittedItems` is then exact.
+ * - A read allows up to six transport attempts including retries and up to 24 MiB of serialized
+ *   replies. Each request needs room for a full reply. If a limit or failure leaves rows unread,
+ *   the result reports the reason and the exact omissions when the window count is known.
  * - Every reply must belong to the session and revision that were asked about, and a continuation
  *   page to the offset that was asked for. A reply that does not is NOT merged and not kept: the
  *   session changed under the read, so everything read is dropped and the error says so.
@@ -62,7 +62,7 @@ export const DETAIL_CONTEXT_ROW_CAP = 12;
 /** Rows asked for per call: the most one call can return (`MAX_ANALYSIS_TIMELINE_PAGE_ITEMS`). */
 const CORRELATION_WINDOW_LIMIT = EVENT_LOG_TIMELINE_PAGE_SIZE;
 
-/** Six logical pages for the dock. Details widening shares six transport attempts, including retries. */
+/** All window and page requests share six transport attempts, including retries. */
 const CORRELATION_WINDOW_MAX_CALLS = 6;
 
 export interface CorrelationWindowDeps {
@@ -112,7 +112,7 @@ export interface LoadedCorrelationWindow {
   error: string | null;
   /** The engine's serialized size of everything read: what the byte budget is measured on. */
   retainedBytes: number;
-  /** Includes the initial window. Widening counts every transport attempt, ordinary reads count pages. */
+  /** Every transport attempt, including the initial window and retries. */
   calls: number;
 }
 
@@ -144,10 +144,10 @@ export async function loadCorrelationWindow(
   input: LoadCorrelationWindowInput,
 ): Promise<LoadedCorrelationWindow> {
   const { widening } = input;
-  if (widening === undefined) return readCorrelationWindow(input);
-
   const maxCalls = Math.min(input.maxCalls ?? CORRELATION_WINDOW_MAX_CALLS, CORRELATION_WINDOW_MAX_CALLS);
   const byteBudget = Math.min(input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT, EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT);
+  if (widening === undefined) return readCorrelationWindow({ ...input, maxCalls, byteBudget });
+
   let calls = 0;
   let retainedBytes = 0;
   const probes: ProbeState = { seenEvents: 0, seenLogs: 0 };
@@ -240,20 +240,15 @@ async function readCorrelationWindow(
   if (!Number.isSafeInteger(maxCalls) || !Number.isSafeInteger(byteBudget) || byteBudget < 0) {
     return dropped("Invalid correlation read limits.", 0);
   }
-  if (input.widening && byteBudget < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
+  if (byteBudget < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
     return { ...dropped("The correlation window cannot fit one page.", 0), stoppedBy: "budget" };
   }
   let calls = 0;
-  const request = <T>(call: () => Promise<T>): Promise<T> => {
-    if (!input.widening) {
-      calls += 1;
-      return withRetry(call, isCancelled, deps.sleep);
-    }
-    return withRetry(() => {
+  const request = <T>(call: () => Promise<T>): Promise<T> =>
+    withRetry(() => {
       calls += 1;
       return call();
     }, isCancelled, deps.sleep, maxCalls - calls);
-  };
   let first: EventLogAnalysisTimelineWindow;
   try {
     first = await request(() => deps.queryWindow(status.sessionId, startMs, endMs, limit));
@@ -374,7 +369,7 @@ async function readCorrelationWindow(
     if (offset === null) {
       return result("error", "The event-log analysis lost track of where the window continues.");
     }
-    if (input.widening ? byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT : retainedBytes > byteBudget) {
+    if (byteBudget - retainedBytes < EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT) {
       return result("budget", null);
     }
     if (calls >= maxCalls) return result("callLimit", null);

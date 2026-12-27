@@ -294,13 +294,30 @@ describe("what it asks for", () => {
     expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 2, 3, 4]);
   });
 
-  it("keeps ordinary dock retries outside its logical page limit", async () => {
+  it("keeps the ordinary prefix when the last allowed attempt fails without another retry", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(2), replyCap: 1 });
-    engine.tamperPage.set(0, new Error("retry this page"));
+    engine.tamperPage.set(0, new Error("last page down"));
     const loaded = await engine.load({ maxCalls: 2 });
-    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 1]);
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1]);
+    expect(engine.sleeps).toEqual([]);
+    expect(loaded).toMatchObject({
+      items: engine.items.slice(0, 1), windowItems: 2, omittedItems: 1, complete: false,
+      calls: 2, retainedBytes: 1_000, stoppedBy: "error", error: "last page down",
+    });
+  });
+
+  it.each([{}, { maxCalls: 12 }])("charges an ordinary retry to the six transport attempts (%o)", async (limits) => {
+    const engine = new FakeEngine({ timestamps: everySecond(6), replyCap: 1 });
+    engine.tamperPage.set(0, new Error("transient page"));
+    const loaded = await engine.load(limits);
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 1, 2, 3, 4]);
     expect(engine.sleeps).toEqual([100]);
-    expect(loaded).toMatchObject({ calls: 2, complete: true, stoppedBy: null, items: engine.items });
+    expect(loaded).toMatchObject({
+      items: engine.items.slice(0, 5), windowItems: 6, omittedItems: 1, complete: false,
+      calls: 6, retainedBytes: 5_000, stoppedBy: "callLimit", error: null,
+    });
   });
 
   it("retains the prefix and original counts when the final centered probe is empty", async () => {
@@ -645,26 +662,58 @@ describe("a read that stops before it has the window", () => {
     expect(loaded).toMatchObject({ complete: true, stoppedBy: null, calls: 6, omittedItems: 0 });
   });
 
-  it("stops at the byte budget before the next call, and keeps what it read", async () => {
-    const engine = new FakeEngine({ timestamps: everySecond(500), replyCap: 100 });
-    engine.bytesPerReply = 600;
-    const loaded = await engine.load({ halfWidthMs: 5_000_000, byteBudget: 1_000 });
+  it.each([{}, { byteBudget: 4 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT }])(
+    "stops an ordinary read before a fourth 7 MiB reply would exceed 24 MiB (%o)",
+    async (limits) => {
+      const engine = new FakeEngine({ timestamps: everySecond(4), replyCap: 1 });
+      engine.bytesPerReply = 7 * 1024 * 1024;
+      const loaded = await engine.load(limits);
+      expect(engine.windowCalls).toHaveLength(1);
+      expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1, 2]);
+      expect(loaded).toMatchObject({
+        items: engine.items.slice(0, 3), windowItems: 4, omittedItems: 1, complete: false,
+        calls: 3, retainedBytes: 21 * 1024 * 1024, stoppedBy: "budget", error: null,
+      });
+    },
+  );
+
+  it.each([0, EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT - 1])(
+    "makes no ordinary request when %i bytes cannot reserve the first reply",
+    async (byteBudget) => {
+      const engine = new FakeEngine({ timestamps: everySecond(1) });
+      const loaded = await engine.load({ byteBudget });
+      expect(engine.windowCalls).toEqual([]);
+      expect(engine.pageCalls).toEqual([]);
+      expect(loaded).toMatchObject({
+        items: [], windowItems: null, omittedItems: null, complete: false,
+        calls: 0, retainedBytes: 0, stoppedBy: "budget",
+      });
+    },
+  );
+
+  it("reserves a full reply before continuing an ordinary read under a smaller budget", async () => {
+    const engine = new FakeEngine({ timestamps: everySecond(2), replyCap: 1 });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const loaded = await engine.load({ byteBudget: 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT - 1 });
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls).toEqual([]);
     expect(loaded).toMatchObject({
-      complete: false,
-      stoppedBy: "budget",
-      windowItems: 500,
-      omittedItems: 300,
-      retainedBytes: 1_200,
-      calls: 2,
+      items: engine.items.slice(0, 1), windowItems: 2, omittedItems: 1, complete: false,
+      calls: 1, retainedBytes: EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT, stoppedBy: "budget", error: null,
     });
-    expect(loaded.items).toHaveLength(200);
   });
 
-  it("is complete when the page that crosses the budget also finishes the window", async () => {
-    const engine = new FakeEngine({ timestamps: everySecond(200), replyCap: 100 });
-    engine.bytesPerReply = 600;
-    const loaded = await engine.load({ halfWidthMs: 5_000_000, byteBudget: 1_000 });
-    expect(loaded).toMatchObject({ complete: true, stoppedBy: null, omittedItems: 0 });
+  it.each([1, 3])("completes an ordinary read that exactly fits %i full replies", async (replies) => {
+    const engine = new FakeEngine({ timestamps: everySecond(replies), replyCap: 1 });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const byteBudget = replies * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const loaded = await engine.load({ byteBudget });
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls).toHaveLength(replies - 1);
+    expect(loaded).toMatchObject({
+      items: engine.items, windowItems: replies, omittedItems: 0, complete: true,
+      calls: replies, retainedBytes: byteBudget, stoppedBy: null, error: null,
+    });
   });
 
   it("stops on a failed page after the retries, keeps the items it read, and keeps the count", async () => {
@@ -679,17 +728,25 @@ describe("a read that stops before it has the window", () => {
       error: "timeline down",
       windowItems: 300,
       omittedItems: 200,
+      calls: EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 2,
+      retainedBytes: 1_000,
     });
+    expect(engine.sleeps).toEqual([100, 200]);
     expect(loaded.items).toHaveLength(100);
     expect(engine.pageCalls).toHaveLength(EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1);
   });
 
   it("retries a transient failure with the unified timeline's backoff, and then completes", async () => {
-    const engine = new FakeEngine({ timestamps: everySecond(300), replyCap: 100 });
+    const engine = new FakeEngine({ timestamps: everySecond(400), replyCap: 100 });
     engine.tamperWindow.set(0, new Error("one"));
     engine.tamperPage.set(0, new Error("two"));
     const loaded = await engine.load({ halfWidthMs: 5_000_000 });
-    expect(loaded).toMatchObject({ complete: true, windowItems: 300 });
+    expect(engine.windowCalls).toHaveLength(2);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([100, 100, 200, 300]);
+    expect(loaded).toMatchObject({
+      complete: true, windowItems: 400, omittedItems: 0, calls: 6,
+      retainedBytes: 4_000, stoppedBy: null, error: null,
+    });
     expect(engine.sleeps).toEqual([100, 100]);
   });
 
@@ -1005,7 +1062,10 @@ describe("a read that cannot start, or that fails at once", () => {
       complete: false,
       stoppedBy: "error",
       error: "session was not found",
+      calls: EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1,
+      retainedBytes: 0,
     });
+    expect(engine.sleeps).toEqual([100, 200]);
   });
 
   it.each([
