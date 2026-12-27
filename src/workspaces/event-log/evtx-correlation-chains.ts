@@ -20,6 +20,7 @@
  *   input here.
  */
 
+import { getBaseName } from "../../lib/file-paths";
 import type { DiagnosisFindingClass } from "./types";
 import {
   TIMELINE_SEVERITY_RANK,
@@ -128,6 +129,15 @@ export interface CorrelationChain {
   title: string | null;
 }
 
+/** One reduced exact or candidate pair: the unit the links index counts partners from. */
+export interface CorrelationLinkedPair {
+  /** Endpoints are ordered (`left` < `right`). */
+  left: string;
+  right: string;
+  /** The reduced label of this pair, after every observation of it was combined. */
+  strength: "exact" | "candidate";
+}
+
 export interface CorrelationChainModel {
   /** Ordered rows, capped at `CORRELATION_CHAIN_RENDER_LIMIT`. */
   chains: CorrelationChain[];
@@ -151,8 +161,14 @@ export interface CorrelationChainModel {
   /** Rows per strength before the cap, after collapsing. */
   counts: Record<CorrelationChainStrength, number>;
   /**
+   * Every reduced exact or candidate pair, NOT capped by `CORRELATION_CHAIN_RENDER_LIMIT` (that cap
+   * trims `chains` only), in the model's deterministic pair order. A pair that any observation
+   * labelled ambiguous or coverage blocked is not here: the weakest label already vetoed it.
+   */
+  linkedPairs: CorrelationLinkedPair[];
+  /**
    * Reduced pairs that cannot link two entries: fewer than 2 distinct member ids, or an exact or
-   * candidate relation with no second endpoint. Counted once per reduced pair, whatever the label.
+   * candidate relation with a missing, blank or repeated endpoint. Counted once per reduced pair.
    */
   ignoredRelationCount: number;
 }
@@ -198,6 +214,19 @@ interface Relation {
   keys: TimelineCorrelationKey[];
   evidence: CorrelationEvidenceRow[];
   gaps: TimelineCoverageGap[];
+}
+
+type LinkedRelation = Relation & CorrelationLinkedPair;
+
+function isLinkedRelation(relation: Relation): relation is LinkedRelation {
+  const { left, right, strength } = relation;
+  return (
+    isLinking(strength) &&
+    right !== null &&
+    left !== right &&
+    left.trim() !== "" &&
+    right.trim() !== ""
+  );
 }
 
 function orderEndpoints(
@@ -352,10 +381,14 @@ function messageHead(message: string): string {
     : line;
 }
 
+/**
+ * A log line is named by its FILE, never by `origin.source`: for a CCM line `source` is the code
+ * file that wrote it (`entry.source_file`), so two unrelated logs would read alike.
+ */
 function itemLabel(item: TimelineItem): string {
   return item.origin.kind === "event"
     ? item.origin.eventIdMissing ? "(no event ID)" : String(item.origin.eventId)
-    : `${item.origin.source} · line ${item.origin.line}`;
+    : `${getBaseName(item.origin.file) || item.origin.file} · line ${item.origin.line}`;
 }
 
 /** D19: highest-severity member, ties broken by earliest timestamp, then by id. */
@@ -549,8 +582,8 @@ export function timelineLinkObservation(edge: TimelineCorrelationEdge): Relation
 /** Keep endpoints paired so an ambiguous join vetoes only links touching that origin. */
 export function linkedTimelinePairs(observations: readonly Relation[]): [string, string][] {
   const pairs: [string, string][] = [];
-  for (const { left, right, strength } of reduceByPair(observations)) {
-    if (isLinking(strength) && left && right && left !== right) pairs.push([left, right]);
+  for (const relation of reduceByPair(observations)) {
+    if (isLinkedRelation(relation)) pairs.push([relation.left, relation.right]);
   }
   return pairs;
 }
@@ -567,18 +600,17 @@ export function buildCorrelationChains(
 
   const reduced = reduceByPair(input.timelineEdges.map(classifyTimelineEdge));
 
-  const links: Relation[] = [];
+  const links: LinkedRelation[] = [];
   const nonLinking = new Map<string, Relation[]>();
   let ignoredRelationCount = 0;
   for (const relation of reduced) {
-    const members = memberSet(relation);
-    const cannotLink =
-      isLinking(relation.strength) &&
-      (relation.right === null || relation.right === relation.left);
-    if (members.length < 2 || cannotLink) {
-      ignoredRelationCount += 1;
-    } else if (isLinking(relation.strength)) {
+    if (isLinkedRelation(relation)) {
       links.push(relation);
+      continue;
+    }
+    const members = memberSet(relation);
+    if (isLinking(relation.strength) || members.length < 2) {
+      ignoredRelationCount += 1;
     } else {
       // Collapse by the exact key (label, sorted member set). Unequal sets are never merged.
       const key = keyOf(relation.strength, ...members);
@@ -591,9 +623,9 @@ export function buildCorrelationChains(
   // Only exact and candidate pairs are ever unioned. This is the Q-4 invariant.
   const sets = new DisjointSet();
   for (const relation of links) {
-    sets.union(relation.left, relation.right as string);
+    sets.union(relation.left, relation.right);
   }
-  const components = new Map<string, Relation[]>();
+  const components = new Map<string, LinkedRelation[]>();
   for (const relation of links) {
     const root = sets.find(relation.left);
     const group = components.get(root);
@@ -603,11 +635,8 @@ export function buildCorrelationChains(
 
   const rows: CorrelationChain[] = [];
   for (const componentRelations of components.values()) {
-    const members = componentRelations.flatMap((relation) => [
-      relation.left,
-      relation.right as string,
-    ]);
-    const smallest = uniqueSortedStrings(members)[0] as string;
+    const members = componentRelations.flatMap(({ left, right }) => [left, right]);
+    const smallest = members.reduce((a, b) => (a < b ? a : b));
     const strength = componentRelations.reduce<"exact" | "candidate">(
       (weakest, relation) =>
         relation.strength === "candidate" ? "candidate" : weakest,
@@ -668,6 +697,8 @@ export function buildCorrelationChains(
       ? Math.max(0, input.totalTimelineEdges - input.timelineEdges.length)
       : 0,
     counts,
+    // `links` is already one relation per pair and in pair-key order; this is the uncapped list.
+    linkedPairs: links.map(({ left, right, strength }) => ({ left, right, strength })),
     ignoredRelationCount,
   };
 }
