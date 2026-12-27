@@ -159,7 +159,7 @@ class FakeEngine {
     };
   }
 
-  deps(): Partial<CorrelationWindowDeps> {
+  deps(): CorrelationWindowDeps {
     return {
       sleep: async (ms) => {
         this.sleeps.push(ms);
@@ -1041,7 +1041,7 @@ describe("a read the caller has moved on from", () => {
     const engine = new FakeEngine({ timestamps: everySecond(500), replyCap: 100 });
     let cancelled = false;
     const deps = engine.deps();
-    const pageQuery = deps.queryTimelinePage!;
+    const pageQuery = deps.queryTimelinePage;
     deps.queryTimelinePage = async (...args) => {
       const reply = await pageQuery(...args);
       cancelled = true;
@@ -1057,7 +1057,7 @@ describe("a read the caller has moved on from", () => {
     const engine = new FakeEngine({ timestamps: everySecond(5) });
     let cancelled = false;
     const deps = engine.deps();
-    const windowQuery = deps.queryWindow!;
+    const windowQuery = deps.queryWindow;
     deps.queryWindow = async (...args) => {
       const reply = await windowQuery(...args);
       cancelled = true;
@@ -1085,7 +1085,7 @@ describe("a read the caller has moved on from", () => {
     const engine = new FakeEngine({ timestamps: everySecond(300), replyCap: 100 });
     let cancelled = false;
     const deps = engine.deps();
-    const pageQuery = deps.queryTimelinePage!;
+    const pageQuery = deps.queryTimelinePage;
     let pages = 0;
     deps.queryTimelinePage = async (...args) => {
       pages += 1;
