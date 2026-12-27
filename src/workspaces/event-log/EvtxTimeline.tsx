@@ -154,7 +154,15 @@ export function EvtxTimeline({
   // Collapsing a group hides rows but keeps its records. A time brush removes them from the grid.
   const recordKeys = useMemo(() => evtxRecordKeys(filteredRecords), [filteredRecords]);
   const uiRowKeys = useMemo(
-    () => rows.map((row) => row.kind === "group" ? `group:${row.key}` : recordKeys.get(row.record.id)!),
+    () =>
+      rows.map((row) => {
+        if (row.kind === "group") return `group:${row.key}`;
+        const key = recordKeys.get(row.record.id);
+        if (key === undefined) {
+          throw new Error(`Missing timeline row key for visible record ${row.record.id}`);
+        }
+        return key;
+      }),
     [rows, recordKeys]
   );
   const uiRowIndexByKey = useMemo(
