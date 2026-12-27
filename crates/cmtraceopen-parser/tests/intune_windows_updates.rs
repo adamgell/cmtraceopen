@@ -959,6 +959,101 @@ fn restricted_named_error_codes_are_indistinguishable() {
 }
 
 #[test]
+fn public_update_export_distinguishes_known_service_guids() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let wsus = "{3DA21691-E39D-4da6-8A4B-B43877BCB1B7}";
+    let windows = "9482f4b4-e343-43b6-b170-9a65bc822c77";
+    let private = "{ABCDEFAB-0000-4000-8000-000000000001}";
+    for (guid, visible, source) in [
+        (wsus, wsus, UpdateSource::Wsus),
+        (windows, windows, UpdateSource::WindowsUpdate),
+        (private, REDACTED, UpdateSource::Unknown(REDACTED.into())),
+    ] {
+        bundle.events[0]
+            .named_data
+            .iter_mut()
+            .find(|field| field.name == "serviceGuid")
+            .unwrap()
+            .value = guid.into();
+        let exported = redacted_export_projection(&analyze_fixture(&bundle)).unwrap();
+        let scan = &exported.update_chain.unkeyed_observations[0];
+        assert_eq!(scan.source, Some(source));
+        assert_eq!(exported.policy_chain.effective_source.scanned, scan.source);
+        let field = scan
+            .named_data
+            .iter()
+            .find(|field| field.name == "serviceGuid")
+            .unwrap();
+        assert_eq!(field.value, visible);
+        assert!(!serde_json::to_string(&exported).unwrap().contains(private));
+    }
+}
+
+#[test]
+fn public_update_export_distinguishes_unestablished_workload_ownership() {
+    let scenario = "co-management-workload-not-owned-by-intune";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let absent = UpdateWorkloadOwner::UNKNOWN_WIRE_VALUE;
+    for (raw, visible) in [
+        ("fixture.owner@example.invalid", REDACTED),
+        (absent, absent),
+    ] {
+        bundle.device.update_workload_owner = Some(UpdateWorkloadOwner::Unknown(raw.into()));
+        let exported = redacted_export_projection(&analyze_fixture(&bundle)).unwrap();
+        let expected = UpdateWorkloadOwner::Unknown(visible.into());
+        assert_eq!(exported.policy_chain.workload_owner, expected);
+        assert_eq!(exported.device.update_workload_owner, Some(expected));
+    }
+}
+
+fn check_restricted_workload_owner(typed: bool) {
+    let scenario = "co-management-workload-not-owned-by-intune";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let private = "fixture.owner@example.invalid";
+    let [reserved, other] = [UpdateWorkloadOwner::UNKNOWN_WIRE_VALUE, private].map(|raw| {
+        let mut bundle = build_bundle(scenario, &manifest);
+        bundle.device.context.as_mut().unwrap().sensitivity = IntuneSensitivity::Restricted;
+        let owner = UpdateWorkloadOwner::Unknown(raw.into());
+        bundle.device.update_workload_owner = typed.then_some(owner.clone());
+        if !typed {
+            bundle.device.named_data = vec![IntuneNamedValue {
+                name: "coManagementUpdateWorkloadOwner".into(),
+                value: raw.into(),
+            }];
+        }
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(snapshot.policy_chain.workload_owner, owner);
+        redacted_export_projection(&snapshot).unwrap()
+    });
+    let json = serde_json::to_string(&other).unwrap();
+    assert!(!json.contains(private));
+    assert!(
+        serde_json::to_string(&reserved).unwrap() == json,
+        "Restricted owner values changed the export"
+    );
+    let masked = UpdateWorkloadOwner::Unknown(REDACTED.into());
+    assert_eq!(reserved.policy_chain.workload_owner, masked);
+    assert_eq!(
+        reserved.device.update_workload_owner,
+        typed.then_some(masked)
+    );
+    assert!(reserved.device.named_data.is_empty());
+}
+
+#[test]
+fn restricted_workload_owner_from_typed_facts_is_indistinguishable() {
+    check_restricted_workload_owner(true);
+}
+
+#[test]
+fn restricted_workload_owner_from_named_facts_is_indistinguishable() {
+    check_restricted_workload_owner(false);
+}
+
+#[test]
 fn public_update_export_bounds_named_windows_error_codes() {
     use cmtraceopen_parser::intune::device::windows::updates::NAMED_ERROR_CODE;
 

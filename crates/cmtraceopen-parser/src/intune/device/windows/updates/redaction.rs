@@ -80,7 +80,10 @@ pub fn redacted_export_projection(
     for conflict in &mut projected.policy_chain.conflicts {
         mask_all(&mut conflict.policy_ids);
     }
-    mask_unknown_owner(&mut projected.policy_chain.workload_owner);
+    mask_unknown_owner(
+        &mut projected.policy_chain.workload_owner,
+        snapshot.device.context.as_ref(),
+    );
     mask_unknown_source(&mut projected.policy_chain.effective_source.expected);
     mask_unknown_source(&mut projected.policy_chain.effective_source.configured);
     mask_unknown_source(&mut projected.policy_chain.effective_source.scanned);
@@ -456,8 +459,10 @@ fn mask_unknown_source(source: &mut Option<UpdateSource>) {
     }
 }
 
-fn mask_unknown_owner(owner: &mut UpdateWorkloadOwner) {
-    if let UpdateWorkloadOwner::Unknown(_) = owner {
+fn mask_unknown_owner(owner: &mut UpdateWorkloadOwner, context: Option<&IntuneObservationContext>) {
+    let restricted = context.is_some_and(|ctx| ctx.sensitivity == IntuneSensitivity::Restricted);
+    if matches!(owner, UpdateWorkloadOwner::Unknown(_)) && (restricted || !owner.is_unestablished())
+    {
         *owner = UpdateWorkloadOwner::Unknown(REDACTED.to_owned());
     }
 }
@@ -507,7 +512,7 @@ fn redact_device(device: &UpdateDeviceFacts) -> UpdateDeviceFacts {
     // does. Masking them there and not here published one value twice, in one
     // form masked and in the other in the clear.
     if let Some(owner) = redacted.update_workload_owner.as_mut() {
-        mask_unknown_owner(owner);
+        mask_unknown_owner(owner, device.context.as_ref());
     }
     // The device fixtures establish only Enterprise as a known edition.
     // An arbitrary token here can be a serial even in a public record.
@@ -689,10 +694,12 @@ fn is_public_named_value(name: &str, value: &str) -> bool {
         // Nothing to publish is nothing to leak.
         return true;
     }
-    if name.eq_ignore_ascii_case(super::sources::NAMED_UPDATE_GUID)
-        || name.eq_ignore_ascii_case(super::sources::NAMED_SERVICE_GUID)
-    {
+    if name.eq_ignore_ascii_case(super::sources::NAMED_UPDATE_GUID) {
         return reads_as_guid(value);
+    }
+    if name.eq_ignore_ascii_case(super::sources::NAMED_SERVICE_GUID) {
+        return super::sources::source_for_service_id(value)
+            .is_some_and(|source| !matches!(source, UpdateSource::Unknown(_)));
     }
     if name.eq_ignore_ascii_case(super::sources::NAMED_UPDATE_REVISION)
         || name.eq_ignore_ascii_case(super::sources::NAMED_UPDATE_COUNT)
