@@ -56,7 +56,7 @@ fn event_origin_distinguishes_missing_provider_from_literal_unknown() {
             "<Event><System>{provider}<EventID>76</EventID><Channel>System</Channel></System></Event>"
         );
         let record = parse_xml_to_record(&xml, "System", &MapRegistry::new(), None).unwrap();
-        let wire = serde_json::to_value(origin_of(&record, 0)).unwrap();
+        let wire = serde_json::to_value(origin_of(&record, None)).unwrap();
         assert_eq!(wire["provider"], "Unknown");
         assert_eq!(wire["eventId"], 76);
         assert_eq!(wire["recordId"], 0);
