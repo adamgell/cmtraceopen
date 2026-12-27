@@ -173,6 +173,23 @@ where
     }
 }
 
+fn deserialize_file_header_record_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    if text.len() > 20
+        || !text
+            .parse::<u64>()
+            .is_ok_and(|value| value.to_string() == text)
+    {
+        return Err(serde::de::Error::custom(
+            "fileHeaderRecordIdText must be canonical decimal u64 text",
+        ));
+    }
+    Ok(Some(text))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvtxRecord {
@@ -183,7 +200,11 @@ pub struct EvtxRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_record_id_text: Option<String>,
     /// Physical EVTX header number, independent of System/EventRecordID on forwarded events.
-    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_file_header_record_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub file_header_record_id_text: Option<String>,
     pub timestamp: String,
     /// Absolute milliseconds when known. A real Unix epoch timestamp is Some(0).

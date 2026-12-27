@@ -412,9 +412,22 @@ fn observation_digest(record: &EvtxRecord) -> serde_json::Result<[u8; 32]> {
         user_sid,
         keywords,
     } = record;
-    let number = usable_record_id_text(record)
-        .map(|value| value.trim_start_matches('0').to_owned())
-        .unwrap_or_else(|| record.event_record_id.to_string());
+    let number = if let Some(value) = usable_record_id_text(record) {
+        value.trim_start_matches('0').to_owned()
+    } else if record.event_record_id != 0 {
+        record.event_record_id.to_string()
+    } else {
+        // Only the private observation digest uses the file position for unnumbered events.
+        let state = if record_id_text(record).is_some() {
+            "zero"
+        } else {
+            "missing"
+        };
+        match &record.file_header_record_id_text {
+            Some(header) => format!("{state}|file-header:{header}"),
+            None => state.to_owned(),
+        }
+    };
     let fields = (
         (
             number,
