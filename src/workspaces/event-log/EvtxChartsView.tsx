@@ -362,7 +362,7 @@ function OmittedChannelsNote({
 }) {
   if (data.omittedChannels.channels === 0) return null;
   return (
-    <div style={{ fontSize: Math.max(10, metrics.fontSize - 3), color: tokens.colorNeutralForeground3 }}>
+    <div style={{ fontSize: Math.max(10, metrics.fontSize - 3), color: tokens.colorNeutralForeground2 }}>
       {omittedChannelsText(data)}
     </div>
   );
@@ -379,7 +379,7 @@ function TextLogLinesNote({
   const n = data.textLogLineCount;
   if (n === 0) return null;
   return (
-    <div style={{ fontSize: Math.max(10, metrics.fontSize - 3), color: tokens.colorNeutralForeground3 }}>
+    <div style={{ fontSize: Math.max(10, metrics.fontSize - 3), color: tokens.colorNeutralForeground2 }}>
       {`${n.toLocaleString()} text-log ${n === 1 ? "line" : "lines"} not shown; text logs have no channel`}
     </div>
   );

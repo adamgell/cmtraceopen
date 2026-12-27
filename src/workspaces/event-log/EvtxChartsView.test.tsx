@@ -234,13 +234,20 @@ describe("EvtxChartsView", () => {
     expect(screen.queryByText(/more channel/)).toBeNull();
   });
 
-  it.each(themes)("keeps heat-map labels at 4.5:1 in $id", (theme) => {
-    render(<EvtxChartsView {...props({ visualTokens: buildEvtxVisualTokens(theme) })} />);
+  it.each(themes)("keeps heat-map labels and notices at 4.5:1 in $id", (theme) => {
+    const extraChannels = Array.from({ length: 13 }, (_, i) => rec({ channel: `ch${i}`, hour: 3 }));
+    const line = rec({ originKind: "log", channel: "a.log", sourceLabel: "a.log", provider: "A", eventId: 0 });
+    render(<EvtxChartsView {...props({
+      records: [...records, ...extraChannels, line, line],
+      loadedChannelCount: 15, textLogCount: 1, visualTokens: buildEvtxVisualTokens(theme),
+    })} />);
     const heat = screen.getByRole("figure", { name: /heat map/ });
     const labels = within(heat).getAllByText(/\S/).filter((node) => !node.closest("table"));
     expect(labels.map((node) => node.textContent)).toEqual(expect.arrayContaining([
       "Activity by hour and channel", expect.stringMatching(/^hour of day, UTC/),
       "System", "Application", "00", "06", "12", "18", "None", "Fewer", "More",
+      "+3 more channels (3 events) not shown",
+      "2 text-log lines not shown; text logs have no channel",
     ]));
     const surface = resolveToken(tokens.colorNeutralBackground1, theme);
     for (const label of labels) {
