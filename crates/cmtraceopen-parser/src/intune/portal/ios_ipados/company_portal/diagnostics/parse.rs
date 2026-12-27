@@ -112,7 +112,7 @@ fn token_pattern() -> &'static Regex {
 fn subsystem_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^[A-Za-z][A-Za-z0-9\-]*(?:\.[A-Za-z0-9\-]+)+")
+        Regex::new(r"^[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+")
             .expect("subsystem pattern must compile")
     })
 }
@@ -300,12 +300,7 @@ pub fn parse_console_export_with_artifact_id(
             records_without_offset: 0,
             detail: "no parsed records".to_string(),
         },
-        versions: PortalConsoleCaptureVersions {
-            state: PortalConsoleVersionState::Unknown,
-            company_portal_version: None,
-            os_version: None,
-            evidence: None,
-        },
+        versions: UNKNOWN_VERSIONS,
         records: Vec::new(),
         coverage: Vec::new(),
         totals: PortalConsoleTotals {
@@ -667,6 +662,10 @@ fn extract_columns(head: &str, layout: &[PortalConsoleColumn]) -> Option<Columns
                 .get_or_insert_with(|| category.as_str().to_string());
         }
         columns.message = captures["text"].to_string();
+    } else if message_body.is_empty() || columns.category.is_some() {
+        // A nonempty bare message is valid in v1. In v2 only a delimited process
+        // proves where the explicit category ends and the message begins.
+        return None;
     }
 
     Some(columns)
@@ -763,12 +762,12 @@ fn build_record(
 
     // Inline metadata can include arbitrary text between '[' and ':'. Use the
     // same complete namespace as the explicit column for source attribution.
-    let subsystem = columns.subsystem.as_deref().filter(|name| {
+    let subsystem = columns.subsystem.filter(|name| {
         subsystem_pattern()
             .find(name)
             .is_some_and(|matched| matched.end() == name.len())
     });
-    let (class, signature) = classify_source(columns.process.as_deref(), subsystem);
+    let (class, signature) = classify_source(columns.process.as_deref(), subsystem.as_deref());
 
     // Continuations belong to the record message verbatim.
     let mut message = columns.message.clone();
@@ -777,7 +776,9 @@ fn build_record(
         message.push_str(continuation);
     }
 
-    let semantic = classify_semantics(&class, columns.category.as_deref());
+    // A rejected inline namespace cannot establish a boundary for its category.
+    let category = columns.category.filter(|_| subsystem.is_some());
+    let semantic = classify_semantics(&class, category.as_deref());
     PortalConsoleRecord {
         reference,
         timestamp,
@@ -789,8 +790,8 @@ fn build_record(
         source: PortalConsoleSource {
             process: columns.process,
             library: columns.library,
-            subsystem: columns.subsystem,
-            category: columns.category,
+            subsystem,
+            category,
             class,
             signature,
         },
@@ -912,7 +913,14 @@ fn normalize_timestamp(
 // Capture-level derivations
 // ---------------------------------------------------------------------------
 
-fn apply_versions(capture: &mut PortalConsoleCapture) {
+pub(super) const UNKNOWN_VERSIONS: PortalConsoleCaptureVersions = PortalConsoleCaptureVersions {
+    state: PortalConsoleVersionState::Unknown,
+    company_portal_version: None,
+    os_version: None,
+    evidence: None,
+};
+
+pub(super) fn apply_versions(capture: &mut PortalConsoleCapture) {
     let mut banners = capture.records.iter().filter_map(|record| {
         parse_version_banner(
             &record.source.class,
@@ -975,7 +983,7 @@ fn apply_ordering(capture: &mut PortalConsoleCapture) {
     };
 }
 
-fn apply_totals(capture: &mut PortalConsoleCapture) {
+pub(super) fn apply_totals(capture: &mut PortalConsoleCapture) {
     let mut totals = PortalConsoleTotals {
         source_lines: capture.totals.source_lines,
         total_records: capture.records.len(),

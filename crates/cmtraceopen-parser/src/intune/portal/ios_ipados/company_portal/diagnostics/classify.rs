@@ -30,6 +30,13 @@ pub(super) fn classify_source(
     process: Option<&str>,
     subsystem: Option<&str>,
 ) -> (PortalConsoleSourceClass, PortalConsoleSourceSignature) {
+    if process.is_none() && subsystem.is_none() {
+        return (
+            PortalConsoleSourceClass::Unattributed,
+            PortalConsoleSourceSignature::None,
+        );
+    }
+
     if let Some(process) = process {
         if COMPANY_PORTAL_PROCESSES.contains(&process) {
             return (
