@@ -47,6 +47,29 @@ fn provider_missing_survives_an_absent_event_id() {
 }
 
 #[test]
+fn event_origin_distinguishes_missing_provider_from_literal_unknown() {
+    use super::super::super::rendered::parse_xml_to_record;
+    use cmtraceopen_parser::eventmap::MapRegistry;
+
+    for (provider, missing) in [("<Provider Name='Unknown'/>", false), ("", true)] {
+        let xml = format!(
+            "<Event><System>{provider}<EventID>76</EventID><Channel>System</Channel></System></Event>"
+        );
+        let record = parse_xml_to_record(&xml, "System", &MapRegistry::new(), None).unwrap();
+        let wire = serde_json::to_value(origin_of(&record, 0)).unwrap();
+        assert_eq!(wire["provider"], "Unknown");
+        assert_eq!(wire["eventId"], 76);
+        assert_eq!(wire["recordId"], 0);
+        assert!(wire["machine"].is_null());
+        assert_eq!(
+            wire["providerMissing"].as_bool().unwrap_or(false),
+            missing,
+            "{xml}"
+        );
+    }
+}
+
+#[test]
 fn event_id_missing_survives_record_serialization() {
     use super::super::super::rendered::parse_xml_to_record;
     use cmtraceopen_parser::eventmap::MapRegistry;
@@ -97,6 +120,20 @@ fn tabular_exports_distinguish_missing_event_id_from_zero() {
             .collect::<Vec<_>>()
     });
     assert_eq!(ids, [["", "0", "326"]; 3]);
+}
+
+#[test]
+fn restored_copy_keys_distinguish_missing_provider() {
+    let restore = |row: &EvtxRecord| -> TimelineOrigin {
+        let wire = serde_json::to_value(origin_of(row, 0)).unwrap();
+        serde_json::from_value(wire).unwrap()
+    };
+    let mut row = record(1_000, "same", EvtxLevel::Information);
+    let known = restore(&row);
+    row.provider_missing = true;
+    let missing = restore(&row);
+    assert_eq!(origin_id(&known), origin_id(&missing));
+    assert!(event_copy_key(&known).unwrap() != event_copy_key(&missing).unwrap());
 }
 
 #[test]
