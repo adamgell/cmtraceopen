@@ -103,6 +103,9 @@ export interface CorrelationChainEdge {
   /** The reduced label of this pair, after every observation of it was combined. */
   strength: CorrelationChainStrength;
   keys: TimelineCorrelationKey[];
+  candidateIds: string[];
+  /** Rows validated against their own observation before pair reduction. */
+  evidence: CorrelationEvidenceRow[];
 }
 
 export interface CorrelationChain {
@@ -206,13 +209,7 @@ function isLinking(
 }
 
 /** One reduced relation: every observation of one ordered pair, combined. */
-interface Relation {
-  left: string;
-  right: string | null;
-  strength: CorrelationChainStrength;
-  candidateIds: string[];
-  keys: TimelineCorrelationKey[];
-  evidence: CorrelationEvidenceRow[];
+interface Relation extends CorrelationChainEdge {
   gaps: TimelineCoverageGap[];
 }
 
@@ -251,12 +248,29 @@ export function timelineEdgeStrength(edge: TimelineCorrelationEdge): Correlation
   return edge.strength;
 }
 
+function evidenceKey(kind: string, value: string): string {
+  return keyOf(kind === "relatedActivityId" ? "activityId" : kind, value);
+}
+
+/** Validate each observation before reduction can combine distinct keys on one pair. */
+export function evidenceForEdge(edge: CorrelationChainEdge): CorrelationEvidenceRow[] {
+  const candidates = !isLinking(edge.strength) && edge.candidateIds.length
+    ? new Set(edge.candidateIds) : undefined;
+  if (edge.right === null && !candidates) return [];
+  const keys = new Set(edge.keys.map(({ kind, value }) => evidenceKey(kind, value)));
+  return edge.evidence.filter(({ originId, field, value }) =>
+    (originId === edge.left || originId === edge.right || candidates?.has(originId)) &&
+    keys.has(evidenceKey(field, value)),
+  );
+}
+
 function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
   const gap = edge.coverage.gap;
-  return {
+  const relation: Relation = {
     ...orderEndpoints(edge.fromId, edge.toId),
     strength: timelineEdgeStrength(edge),
-    candidateIds: [...edge.candidateIds],
+    // The backend omits fromId. Both endpoints already belong to the unordered pair.
+    candidateIds: edge.candidateIds.filter((id) => id !== edge.fromId && id !== edge.toId),
     keys: [{ kind: edge.key.kind, value: edge.key.value }],
     evidence: edge.evidence.map(({ originId, field, value }) => ({
       originId,
@@ -268,13 +282,15 @@ function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
         ? [{ source: gap.source, reason: gap.reason }]
         : [],
   };
+  relation.evidence = evidenceForEdge(relation);
+  return relation;
 }
 
 function relationKeyId(key: TimelineCorrelationKey): string {
   return keyOf(key.kind, key.value);
 }
 
-function evidenceId(row: CorrelationEvidenceRow): string {
+export function evidenceId(row: CorrelationEvidenceRow): string {
   return keyOf(row.originId, row.field, row.value);
 }
 
@@ -548,6 +564,8 @@ function toRow(
       right: relation.right,
       strength: relation.strength,
       keys: relation.keys,
+      candidateIds: relation.candidateIds,
+      evidence: relation.evidence,
     })),
     keys: uniqueSorted(
       relations.flatMap((relation) => relation.keys),

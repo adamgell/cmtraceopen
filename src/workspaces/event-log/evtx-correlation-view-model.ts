@@ -18,13 +18,15 @@
  *   `[]`, there is no producer, and those markers never join a chain or a connector.
  */
 import { getBaseName, getDirectoryName } from "../../lib/file-paths";
-import type {
-  CorrelationChain,
-  CorrelationChainEdge,
-  CorrelationChainStrength,
-  CorrelationEvidenceRow,
+import {
+  evidenceForEdge,
+  evidenceId,
+  type CorrelationChain,
+  type CorrelationChainEdge,
+  type CorrelationChainStrength,
+  type CorrelationEvidenceRow,
 } from "./evtx-correlation-chains";
-import { gapsClearCompleteness, type CorrelationGaps } from "./evtx-correlation-gaps";
+import { classifyCoverageGaps, gapsClearCompleteness, type CorrelationGaps } from "./evtx-correlation-gaps";
 import { formatClock, timeZoneLabel, TIME_RANGE_SEPARATOR, type EvtxTimeZoneMode } from "./evtx-time";
 import type { EvtxLevel } from "./types";
 import {
@@ -282,33 +284,6 @@ export function shortEntryId(item: TimelineItem, lane: LaneInfo | undefined): st
   return item.origin.kind === "event" ? eventIdLabel(item.origin) : entryLabel(item, lane);
 }
 
-// ---- evidence -----------------------------------------------------------------------------------
-
-/** Activity and related-activity ids are one key kind to the engine (`correlation_kind`). */
-function keyGroup(kind: string): string {
-  return kind === "activityId" || kind === "relatedActivityId" ? "activityId" : kind;
-}
-
-/**
- * The evidence rows that back one edge: rows of one of its two endpoints, for a key the edge
- * carries (same value, and the same key kind). The row's `field` can name the related-activity
- * alias while the edge names the activity id, so the kinds are compared as the engine compares them.
- * The model keeps evidence per chain, not per edge, so this is how a connector is traced.
- */
-export function evidenceForEdge(
-  chain: Pick<CorrelationChain, "evidence">,
-  edge: Pick<CorrelationChainEdge, "left" | "right" | "keys">,
-): CorrelationEvidenceRow[] {
-  if (edge.right === null) return [];
-  return chain.evidence.filter(
-    (row) =>
-      (row.originId === edge.left || row.originId === edge.right) &&
-      edge.keys.some(
-        (key) => key.value === row.value && keyGroup(key.kind) === keyGroup(row.field),
-      ),
-  );
-}
-
 // ---- the plot -----------------------------------------------------------------------------------
 
 /**
@@ -359,7 +334,7 @@ export interface PlotConnector {
   evidence: CorrelationEvidenceRow[];
 }
 
-export type UndrawnReason = "endpointWithoutItem" | "noEvidence" | "beyondMarkerCap";
+export type UndrawnReason = "endpointWithoutItem" | "noWindow" | "noEvidence" | "beyondMarkerCap";
 
 export interface UndrawnEdge {
   left: string;
@@ -432,16 +407,18 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
   // specific to one observation (an identity alias conflict, an invalid process start), and for
   // such a member the key it would share with a context entry was never computed. Every member
   // counts, not only the drawn ones, because the key was lost whether or not the member is drawn.
-  const memberHasGap = [...chain.memberIds, ...chain.unresolvedMemberIds].some((id) =>
-    input.gaps.originIds.has(id),
-  );
+  const selectedGaps = classifyCoverageGaps(chain.coverageGaps, chain.coverageGaps.length);
+  const originHasGap = (id: string) => input.gaps.originIds.has(id);
   const chainClear =
     input.edgeInputComplete &&
     !input.narrowed &&
+    chain.strength !== "coverageBlocked" &&
     !gapsClearCompleteness(input.gaps) &&
-    !memberHasGap;
+    // An edge gap can name a collection source instead of a member's origin ID.
+    !gapsClearCompleteness(selectedGaps) && selectedGaps.originIds.size === 0 &&
+    ![...chain.memberIds, ...chain.unresolvedMemberIds].some(originHasGap);
   const labelFor = (originId: string) =>
-    chainClear && !input.gaps.originIds.has(originId) ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL;
+    chainClear && !originHasGap(originId) ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL;
   const markerCap = input.markerCap ?? CORRELATION_MARKER_CAP;
   const connectorCap = input.connectorCap ?? CORRELATION_CONNECTOR_CAP;
   const placed = chain.memberIds.flatMap((id) => {
@@ -472,12 +449,10 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     notLinkedLabel: chainClear ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL,
   };
   if (window === null) {
-    if (placed.length === 0) {
-      for (const { left, right, strength } of chain.edges) {
-        if (right !== null && isLinkingStrength(strength)) {
-          empty.undrawnEdges.push({ left, right, strength, reason: "endpointWithoutItem" });
-        }
-      }
+    for (const { left, right, strength } of chain.edges) {
+      if (right === null || !isLinkingStrength(strength)) continue;
+      const reason = memberIds.has(left) && memberIds.has(right) ? "noWindow" : "endpointWithoutItem";
+      empty.undrawnEdges.push({ left, right, strength, reason });
     }
     return empty;
   }
@@ -547,7 +522,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
       undrawnEdges.push({ ...base, reason: "beyondMarkerCap" });
       continue;
     }
-    const evidence = evidenceForEdge(chain, edge);
+    const evidence = evidenceForEdge(edge);
     if (evidence.length === 0) {
       undrawnEdges.push({ ...base, reason: "noEvidence" });
       continue;
@@ -654,10 +629,12 @@ export function whyRows(
       }),
     ).map((lane) => [lane.key, lane]),
   );
-  const position = new Map(chain.memberIds.map((id, index) => [id, index]));
+  // Retain missing members for evidence filtering, but sort them after placed entries.
+  const position = new Map(chain.memberIds.map((id, index) => [id, itemsById.has(id) ? index : undefined]));
   const unresolved = new Set(chain.unresolvedMemberIds);
+  const supported = new Set(chain.edges.flatMap(evidenceForEdge).map(evidenceId));
   return chain.evidence
-    .filter(({ originId }) => position.has(originId) || unresolved.has(originId))
+    .filter((row) => (position.has(row.originId) || unresolved.has(row.originId)) && supported.has(evidenceId(row)))
     .sort(
       (a, b) =>
         (position.get(a.originId) ?? Number.MAX_SAFE_INTEGER) -
@@ -667,7 +644,7 @@ export function whyRows(
         compareStrings(a.value, b.value),
     )
     .map((row) => {
-      const item = itemsById.get(row.originId);
+      const item = position.get(row.originId) === undefined ? undefined : itemsById.get(row.originId);
       return {
         originId: row.originId,
         entry:
@@ -846,7 +823,7 @@ export function reconcileSelection(
 
 /** Distinct partners by strength and the identifier kinds on each member's own links. */
 export function memberLinkSummary(
-  chain: Pick<CorrelationChain, "edges">,
+  chain: { edges: readonly Pick<CorrelationChainEdge, "left" | "right" | "strength" | "keys">[] },
 ): Map<string, { exact: number; candidate: number; kinds: string[] }> {
   const partners = new Map<string, { exact: Set<string>; candidate: Set<string>; kinds: Set<string> }>();
   const add = (id: string, other: string, strength: "exact" | "candidate", keys: readonly TimelineCorrelationKey[]) => {

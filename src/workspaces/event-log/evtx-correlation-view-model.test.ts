@@ -8,7 +8,9 @@ import { describe, expect, it } from "vitest";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
   buildCorrelationChains,
+  evidenceForEdge,
   type CorrelationChain,
+  type CorrelationChainEdge,
 } from "./evtx-correlation-chains";
 import {
   CORRELATION_AXIS_TICKS,
@@ -22,7 +24,6 @@ import {
   describeLanes,
   entriesText,
   entryLabel,
-  evidenceForEdge,
   formatDelta,
   isPartialChain,
   keyHeader,
@@ -370,27 +371,23 @@ describe("evidenceForEdge", () => {
     { originId: "a", field: "sessionId", value: "x" },
   ];
 
+  const edge: CorrelationChainEdge = {
+    left: "a", right: "b", strength: "exact", candidateIds: [], evidence,
+    keys: [{ kind: "activityId", value: "x" }],
+  };
+
   it("takes the rows of the edge's two endpoints for a key the edge carries", () => {
-    const rows = evidenceForEdge(
-      { evidence },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge(edge);
     expect(rows).toEqual([evidence[0], evidence[1]]);
   });
 
   it("reads the related-activity alias as the activity id, as the engine does", () => {
-    const rows = evidenceForEdge(
-      { evidence: [requireFixture(evidence[1])] },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge({ ...edge, evidence: [requireFixture(evidence[1])] });
     expect(rows).toHaveLength(1);
   });
 
   it("leaves out another edge's row on a shared endpoint, a third entry's row, and a different key kind with the same value", () => {
-    const rows = evidenceForEdge(
-      { evidence },
-      { left: "a", right: "b", keys: [{ kind: "activityId", value: "x" }] },
-    );
+    const rows = evidenceForEdge(edge);
     expect(rows).not.toContain(evidence[2]); // b's sessionId=y belongs to the edge b-c
     expect(rows).not.toContain(evidence[4]); // z is no endpoint
     expect(rows).not.toContain(evidence[5]); // sessionId=x is not the activityId key
@@ -398,7 +395,7 @@ describe("evidenceForEdge", () => {
 
   it("is empty for an edge with no second endpoint", () => {
     expect(
-      evidenceForEdge({ evidence }, { left: "a", right: null, keys: [{ kind: "activityId", value: "x" }] }),
+      evidenceForEdge({ ...edge, right: null }),
     ).toEqual([]);
   });
 });
@@ -490,6 +487,34 @@ describe("buildChainPlot", () => {
     const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items) });
     expect(plot.connectors).toEqual([]);
     expect(plot.undrawnEdges[0]?.reason).toBe("noEvidence");
+    expect(whyRows(chain, mapOf(items))).toEqual([]);
+  });
+
+  it("keeps shared activity evidence on the pair that supplied it", () => {
+    const items = [eventItem(1, T0), eventItem(2, T0 + 1_000), eventItem(3, T0 + 2_000)];
+    const ab = requireFixture(fixtureEdges("exactPair")[0]);
+    const evidence = [{ originId: rid(2), field: "relatedActivityId", value: ab.key.value }];
+    const bc = synthetic("bc", rid(2), rid(3), "exact", { key: ab.key, evidence });
+    const chain = chainOf([{ ...ab, evidence: [] }, bc], items);
+    const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items) });
+    expect(plot.connectors).toEqual([{ left: rid(2), right: rid(3), strength: "exact", evidence }]);
+    expect(plot.undrawnEdges).toEqual([
+      { left: rid(1), right: rid(2), strength: "exact", reason: "noEvidence" },
+    ]);
+    expect(whyRows(chain, mapOf(items))).toMatchObject(evidence);
+  });
+
+  it("does not match a row to another observation's key when a reversed pair is reduced", () => {
+    const items = [eventItem(1, T0), eventItem(2, T0 + 1_000)];
+    const ab = requireFixture(fixtureEdges("exactPair")[0]);
+    const ba = synthetic("ba", rid(2), rid(1), "exact", {
+      key: { kind: "sessionId", value: ab.key.value }, evidence: ab.evidence,
+    });
+    const chain = chainOf([{ ...ab, evidence: [] }, ba], items);
+    const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items) });
+    expect(plot.connectors).toEqual([]);
+    expect(plot.undrawnEdges[0]?.reason).toBe("noEvidence");
+    expect(whyRows(chain, mapOf(items))).toEqual([]);
   });
 
   it("gives a member with no item no position and no connector, and counts it", () => {
@@ -533,6 +558,21 @@ describe("buildChainPlot", () => {
     // A pinned member is still a member and still joined: nothing is dropped for being outside.
     expect(plot.connectors).toHaveLength(1);
   });
+
+  it.each([[1, "endpointWithoutItem"], [2, "noWindow"]] as const)(
+    "accounts for an undrawn exact pair with an explicit null window and %i loaded members",
+    (count, reason) => {
+      const items = [eventItem(1, T0), eventItem(2, T0 + 1_000)].slice(0, count);
+      const chain = chainOf(fixtureEdges("exactPair"), items);
+      const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items), window: null });
+      expect(plot.window).toBeNull();
+      expect(plot.members).toEqual([]);
+      expect(plot.connectors).toEqual([]);
+      expect(plot.membersWithoutItem).toBe(2 - count);
+      expect(plot.omittedMarkers).toBe(count);
+      expect(plot.undrawnEdges).toEqual([{ left: rid(1), right: rid(2), strength: "exact", reason }]);
+    },
+  );
 
   it("gives an inside member no pin label", () => {
     const items = [eventItem(1, T0), eventItem(2, T0 + 6_000)];
@@ -701,6 +741,29 @@ describe("buildChainPlot", () => {
           [rid(8), NOT_LINKED_LABEL],
           [rid(9), NO_LOADED_LINK_LABEL],
         ]);
+        expect(plot.notLinkedLabel).toBe(NO_LOADED_LINK_LABEL);
+      });
+
+      it("withdraws 'Not linked' for a member gap carried only by the selected chain", () => {
+        const edge = requireFixture(fixtureEdges("gappedPair")[0]);
+        const gap = originGap(rid(1));
+        const blocked = chainOf([{ ...edge, coverage: { state: "gap", gap } }], items);
+        expect(blocked.strength).toBe("coverageBlocked");
+        expect(blocked.coverageGaps).toEqual([gap]);
+        const plot = buildChainPlot({ ...VIEW, chain: blocked, itemsById: mapOf(items), nearby: [stray] });
+        expect(plot.showsNotLinkedLegend).toBe(true);
+        expect.soft(plot.nearby.map((m) => [m.id, m.linkLabel])).toEqual([[rid(9), NO_LOADED_LINK_LABEL]]);
+        expect(plot.notLinkedLabel).toBe(NO_LOADED_LINK_LABEL);
+      });
+
+      it("withdraws 'Not linked' for an ambiguous pair carrying a Live collection gap", () => {
+        const edge = requireFixture(fixtureEdges("gappedPair")[0]);
+        const ambiguous = chainOf([{ ...edge, strength: "ambiguous" }], items);
+        expect(ambiguous.strength).toBe("ambiguous");
+        expect(ambiguous.coverageGaps).toMatchObject([{ source: "Live" }]);
+        const plot = buildChainPlot({ ...VIEW, chain: ambiguous, itemsById: mapOf(items), nearby: [stray] });
+        expect(plot.showsNotLinkedLegend).toBe(true);
+        expect.soft(plot.nearby[0]?.linkLabel).toBe(NO_LOADED_LINK_LABEL);
         expect(plot.notLinkedLabel).toBe(NO_LOADED_LINK_LABEL);
       });
 
@@ -876,6 +939,17 @@ describe("whyRows", () => {
     expect(new Set(rows.map((r) => r.originId))).toEqual(
       new Set([...chain.memberIds, ...chain.unresolvedMemberIds]),
     );
+  });
+
+  it.each(["chain", "lookup"])("keeps an entry missing from the %s after placed evidence", (missingFrom) => {
+    const a = eventItem(1, T0 + 1_000);
+    const b = eventItem(2, T0);
+    const chain = chainOf(fixtureEdges("exactPair"), missingFrom === "chain" ? [a] : [a, b]);
+    const rows = whyRows(chain, mapOf(missingFrom === "lookup" ? [a] : [a, b]));
+    expect(rows).toMatchObject([
+      { originId: rid(1), placed: true },
+      { originId: rid(2), placed: false, entry: UNLOADED_ENTRY },
+    ]);
   });
 
   it("names an entry with no item by a neutral phrase and keeps its id, last", () => {
