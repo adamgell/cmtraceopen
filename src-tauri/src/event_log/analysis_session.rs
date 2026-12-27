@@ -869,6 +869,14 @@ impl DiagnosisSnapshot {
             }
             findings.push(finding);
         }
+        // These validators report fixed field labels and limits without copying input values.
+        let mut remember_totals = |totals: &[DiagnosisFinding]| {
+            for gap in totals.iter().flat_map(|finding| &finding.coverage_gaps) {
+                exact_details.insert(gap.id.clone(), gap.detail.clone());
+            }
+        };
+        remember_totals(&self.identity_findings);
+        remember_totals(&self.diagnosis_input_findings);
         findings.extend(self.identity_findings);
         findings.extend(self.diagnosis_input_findings);
         findings.extend(self.timeline_coverage_gaps.iter().map(|gap| {
@@ -878,6 +886,7 @@ impl DiagnosisSnapshot {
                 gap.reason.clone(),
             )
         }));
+        let cap_start = findings.len();
         append_diagnosis_cap_finding(
             &mut findings,
             "archive-text-records",
@@ -914,6 +923,7 @@ impl DiagnosisSnapshot {
                 ),
             ));
         }
+        remember_totals(&findings[cap_start..]);
         let (mut summary, omitted_masks) = self
             .event_projection
             .into_summary_with_masks(findings, self.timeline_edges);

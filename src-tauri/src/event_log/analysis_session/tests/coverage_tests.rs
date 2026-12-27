@@ -165,6 +165,86 @@ fn diagnosis_omitted_numeric_machine_preserves_projection_counts() {
 }
 
 #[test]
+fn diagnosis_omitted_numeric_machine_preserves_native_totals() {
+    use cmtraceopen_parser::intune::apps::windows::common::redact_field_value;
+
+    let mut session = EventLogAnalysisSession::with_diagnosis_limit("test-session".into(), 1);
+    let mut rows: Vec<_> = (1..=6)
+        .map(mdm_success_record)
+        .map(EventLogAnalysisRecordInput::complete)
+        .collect();
+    rows[1].record.computer = "2".into();
+    for row in &mut rows[2..4] {
+        row.record.event_record_id_text = Some("not-decimal".into());
+    }
+    for row in &mut rows[4..] {
+        row.record.raw_xml = "x".repeat(400_000);
+        row.original_serialized_bytes = Some(12 * 1024 * 1024);
+    }
+    session.append_inputs(rows, Vec::new()).unwrap();
+    session.finalize().unwrap();
+    let mut snapshot = session.diagnosis_snapshot().unwrap();
+    snapshot.omitted_archive_text_records = 2;
+    snapshot.omitted_text_entries = 2;
+    snapshot.timeline_edge_count = MAX_DIAGNOSIS_TIMELINE_EDGES + 2;
+    snapshot.omitted_text_finding_count = 2;
+    snapshot.omitted_text_finding_bytes = 222;
+    let summary = snapshot.summarize(vec![supplied_gap(DIAGNOSIS_INPUT_PROJECTION_SOURCE, "2")]);
+    assert_eq!(summary.events.len(), 1);
+    let mask = redact_field_value("host", "2");
+    let supplied = summary
+        .coverage_gaps
+        .iter()
+        .find(|g| g.input_indices == [0])
+        .unwrap();
+    assert_eq!(supplied.detail, mask);
+    for (source, prefix) in [
+        ("event-record-identity", "2 event records were excluded"),
+        (
+            DIAGNOSIS_INPUT_PROJECTION_SOURCE,
+            "2 diagnosis-relevant records",
+        ),
+        (DIAGNOSIS_INPUT_PROJECTION_SOURCE, "2 rows totaling"),
+        ("archive-text-records", "2 archive text records omitted"),
+        ("text-entries", "2 supplied text entries omitted"),
+        (
+            "timeline-correlation-edges",
+            "2 timeline correlation edges omitted",
+        ),
+        (
+            TEXT_DIAGNOSIS_PROJECTION_SOURCE,
+            "2 text-log diagnosis findings (222 serialized bytes)",
+        ),
+        (
+            "event-diagnosis-projection",
+            "1 of 2 diagnostic-family event records",
+        ),
+    ] {
+        let gap = summary
+            .coverage_gaps
+            .iter()
+            .find(|gap| {
+                gap.source == source
+                    && gap.input_indices.is_empty()
+                    && gap.detail.starts_with(prefix)
+            })
+            .unwrap_or_else(|| panic!("missing exact total for {source}: {prefix}"));
+        assert!(!gap.detail.contains(&mask), "{}", gap.detail);
+        assert!(
+            summary.findings.iter().any(|finding| {
+                finding.summary == gap.detail
+                    && finding
+                        .coverage_gaps
+                        .iter()
+                        .any(|nested| nested.id == gap.id && nested.detail == gap.detail)
+            }),
+            "missing matching finding for {}",
+            gap.id
+        );
+    }
+}
+
+#[test]
 fn diagnosis_byte_cap_preserves_omitted_peer_masking() {
     let mut first = mdm_success_record(1);
     first.provider.push_str(" server");
