@@ -290,7 +290,9 @@ function recordForEvidence(
   // The native adapter preserves supplied decimal text, including leading zeroes. Unsafe
   // numeric IDs travel as a stand-in on input, so compare the reply to the exact text.
   const exact = text ?? String(numeric);
-  if ((value.recordIdText ?? String(value.recordId)) !== exact || value.recordId !== Number(exact)) return null;
+  if (value.recordIdText == null && !Number.isSafeInteger(value.recordId)) return null;
+  if (value.recordId !== numeric || value.recordId !== Number(exact) ||
+      (value.recordIdText ?? String(value.recordId)) !== exact) return null;
   const fallback = value.fallbackIdentity;
   if (value.recordId === 0) {
     // Only unnumbered events carry a native hash. Masking can alter it in the display reply.
