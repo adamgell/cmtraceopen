@@ -325,7 +325,7 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(notice).not.toHaveTextContent("Text logs are not scoped.");
   });
 
-  it.each(["unfinished", "wrong session", "wrong revision"])("withdraws full messages during refresh and after a %s reply", async (problem) => {
+  async function openUnplacedMessage() {
     const file = "C:/logs/AppIntent.log";
     const entry = { ...logEntry(7), timestamp: null, filePath: file, component: null, sourceFile: "writer.cpp" };
     useLogStore.setState({ entries: [entry] });
@@ -340,19 +340,47 @@ describe("the scope of a session published after a hidden event arrived during i
       }] });
       return reply;
     };
-    const next = deferred<ReturnType<typeof result>>();
-    mocks.buildAnalysis.mockResolvedValueOnce(result(7)).mockReturnValueOnce(next.promise);
+    const initial = result(7);
+    mocks.buildAnalysis.mockResolvedValueOnce(initial);
     render(<EventLogWorkspace />);
     fireEvent.click(tab("Correlation"));
     await screen.findByRole("option", { name: /Exact/ });
+    fireEvent.click(screen.getByRole("option", { name: /^Not placed/ }));
+    const show = await screen.findByRole("button", { name: "Show full message" });
     const view = vi.mocked((await import("./EvtxCorrelationView")).default);
     const submitted = requireFixture(mocks.buildAnalysis.mock.calls[0])[0];
     const source = view.mock.lastCall?.[0]?.messageSource;
     expect(source?.key).toBe("messages:7");
     expect(source?.records).toBe(submitted.records);
     expect(source?.entries).toBe(submitted.entries);
-    fireEvent.click(screen.getByRole("option", { name: /^Not placed/ }));
-    fireEvent.click(await screen.findByRole("button", { name: "Show full message" }));
+    return { entry, result, initial, view, show };
+  }
+
+  it("keeps full message expansion after a refused source open and withdraws it during loading", async () => {
+    const { entry, initial } = await openUnplacedMessage();
+    vi.useFakeTimers();
+    try {
+      act(() => { useEvtxStore.getState().beginSourceOpen().finish(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+    expect(lastHookCall().status).toBe(initial.status);
+    expect(lastHookCall().initialPage).toBe(initial.initialPage);
+    fireEvent.click(screen.getByRole("button", { name: "Show full message" }));
+    expect(screen.getByRole("region", { name: "Full message" })).toHaveTextContent(entry.message);
+
+    act(() => useEvtxStore.setState({ isLoading: true }));
+    expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /full message/i })).toBeNull();
+  });
+
+  it.each(["unfinished", "wrong session", "wrong revision"])("withdraws full messages during refresh and after a %s reply", async (problem) => {
+    const { entry, result, view, show } = await openUnplacedMessage();
+    const next = deferred<ReturnType<typeof result>>();
+    mocks.buildAnalysis.mockReturnValueOnce(next.promise);
+    fireEvent.click(show);
     expect(screen.getByRole("region", { name: "Full message" })).toHaveTextContent(entry.message);
 
     view.mockClear();

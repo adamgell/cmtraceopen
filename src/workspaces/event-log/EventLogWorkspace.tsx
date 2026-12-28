@@ -901,7 +901,7 @@ export function EventLogWorkspace() {
         const key = `${status.sessionId}:${status.revision}`;
         const messageSource = status.finalized === true && page.offset === 0 &&
           page.sessionId === status.sessionId && page.revision === status.revision &&
-          snapshot.generation === loadGeneration && !correlation.updating &&
+          !correlation.updating &&
           correlation.builtFor === key && correlation.inputRecords === snapshot.records
           ? { key, records: snapshot.records, entries: snapshot.entries }
           : undefined;
