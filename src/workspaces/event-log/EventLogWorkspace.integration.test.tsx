@@ -26,6 +26,7 @@ vi.mock("../../lib/commands", () => ({
 vi.mock("./event-analysis-session", () => ({
   buildEventLogAnalysisSession: mocks.buildAnalysis,
   EVENT_LOG_ANALYSIS_PAGE_SIZE: 1_000,
+  EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT: 256,
   EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
 
@@ -250,7 +251,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
 
   it.each([
     ["complete", 8], ["veto", 6], ["wrong revision", 0], ["superseded", 0],
-    ["endpoint conflict", 6],
+    ["endpoint conflict", 6], ["filtered prepend", 6],
   ] as const)("marks Linked after all grouped pages settle (%s)", async (mode, expected) => {
     vi.useFakeTimers();
     onTestFinished(stubGroupedViewport(500));
@@ -259,7 +260,8 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     useEvtxLayoutStore.setState({ activeView: "grouped" });
     const stable = (n: number) => `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`;
     const records = Array.from({ length: 1_002 }, (_, i) => ({
-      ...RECORD, id: 2_000 + i, eventRecordId: i + 1, channel: "System", sourceLabel: "Live",
+      ...RECORD, id: mode === "filtered prepend" ? i : 2_000 + i, eventRecordId: i + 1,
+      channel: "System", sourceLabel: "Live",
       computer: "DESKTOP-01", timestampEpoch: Date.parse(RECORD.timestamp) + i,
       activityId: i < 800 ? null : `x${Math.floor((i - 800) / 2)}`,
     }));
@@ -289,7 +291,8 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       };
     };
     const edges = Array.from({ length: 101 }, (_, i) => pair(i));
-    if (mode === "veto") edges.push(pair(99, true));
+    if (mode === "veto" || mode === "filtered prepend") edges.push(pair(99, true));
+    if (mode === "filtered prepend") useEvtxStore.getState().showLoadedEventId(42);
     const result = analysisResult("paged", records.length);
     const status = { ...result.status, totalEdges: edges.length };
     const page = { ...result.initialPage, ...status };
@@ -319,6 +322,29 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     await act(async () => { release.resolve(undefined); await vi.advanceTimersByTimeAsync(1); });
     expect(screen.queryAllByText("Linked")).toHaveLength(expected);
     expect(mocks.queryEdges).toHaveBeenCalled();
+    if (mode === "filtered prepend") {
+      const badges = () => screen.getAllByTestId("evtx-grouped-item-message")
+        .map(row => row.closest('[role="row"]')?.textContent?.includes("Linked"));
+      const expectedRows = [true, true, false, false, true, true, true, true];
+      expect(badges()).toEqual(expectedRows);
+      mocks.queryTimeline.mockClear();
+      mocks.queryEdges.mockClear();
+      act(() => {
+        const at = records[0].timestampEpoch - 1;
+        const hidden = { ...records[0], eventId: 43, eventRecordId: records.length + 1,
+          timestampEpoch: at, timestamp: new Date(at).toISOString() };
+        const merged = [hidden, ...records];
+        // Live merges renumber the same objects. Record 1000 now has record 1001's old ID.
+        merged.forEach((record, id) => { record.id = id; });
+        useEvtxStore.setState({ records: merged });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+      expect(mocks.closeAnalysis).not.toHaveBeenCalled();
+      expect(mocks.queryTimeline).not.toHaveBeenCalled();
+      expect(mocks.queryEdges).not.toHaveBeenCalled();
+      expect(badges()).toEqual(expectedRows);
+    }
     if (mode === "endpoint conflict") {
       const rows = screen.getAllByTestId("evtx-grouped-item-message");
       expect(rows.map(row => row.closest('[role="row"]')?.textContent?.includes("Linked")))

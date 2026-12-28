@@ -5,18 +5,26 @@ import {
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
-import { EVENT_LOG_ANALYSIS_PAGE_SIZE } from "./event-analysis-session";
+import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
+import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, EVENT_LOG_ANALYSIS_PAGE_SIZE } from "./event-analysis-session";
 import { linkedTimelinePairs, timelineLinkObservation } from "./evtx-correlation-chains";
 import { parseU64Text } from "./evtx-coverage";
+import { hasExactTimelineIdentity, timelineRecordIdentity } from "./evtx-insights-data";
+import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
+import { normalizedProvenance, timelineTextMatches } from "./evtx-origin-text";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId } from "./unified-timeline";
+
+function identityKey(source: string, machine: string | null, channel: string, text: string): string {
+  return JSON.stringify([source, machine, channel, text]);
+}
 
 function eventKey(
   ambiguous: Set<string>, source: string, machine: string | null, channel: string,
   id: number, text?: string | null,
 ): string | null {
-  if (!source || !machine?.trim() || !channel) return null;
-  const key = (number: bigint) => JSON.stringify([source, machine.trim(), channel, number.toString()]);
+  if (!source || !machine || !channel) return null;
+  const key = (number: bigint) => identityKey(source, machine, channel, number.toString());
   const numeric = Number.isSafeInteger(id) ? BigInt(id) : null;
   const exact = text == null ? numeric : parseU64Text(text.trim());
   if (!exact || exact < 0n || (numeric !== null && numeric !== exact)) {
@@ -28,6 +36,36 @@ function eventKey(
   return key(exact);
 }
 
+function indexRecord(record: EvtxRecord, byKey: Map<string, EvtxRecord>, ambiguous: Set<string>) {
+  const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
+  const channel = boundUtf8WithDigest(record.channel, limit, true);
+  const text = record.eventRecordIdText;
+  const compact = text && text.length > limit ? boundUtf8WithDigest(text, limit) : null;
+  function remember(key: string) {
+    if (byKey.has(key)) ambiguous.add(key);
+    byKey.set(key, record);
+  }
+  function add(source: string, machine: string | null) {
+    const key = eventKey(ambiguous, source, machine, channel, record.eventRecordId, text);
+    if (!key) return;
+    remember(key);
+    if (compact) remember(identityKey(source, machine, channel, compact));
+  }
+
+  // Projected inputs reach the engine already bounded. Keep each source and machine pair together.
+  const source = boundUtf8WithDigest(record.sourceLabel, limit);
+  const machine = normalizedProvenance(boundUtf8WithDigest(record.computer, limit, true));
+  add(source, machine);
+  if (source === record.sourceLabel && machine === record.computer) return;
+
+  // Whole inputs normalize the machine first and fold Windows source digests.
+  const folded = boundUtf8WithDigest(record.sourceLabel, limit, true);
+  const nativeSource = timelineTextMatches(folded, record.sourceLabel) ? folded : source;
+  const normalized = normalizedProvenance(record.computer);
+  const nativeMachine = normalized === null ? null : boundUtf8WithDigest(normalized, limit, true);
+  if (nativeSource !== source || nativeMachine !== machine) add(nativeSource, nativeMachine);
+}
+
 function validPage(
   page: EventLogAnalysisTimelinePage | EventLogAnalysisEdgePage,
   status: EventLogAnalysisSessionStatus,
@@ -37,7 +75,8 @@ function validPage(
       page.offset !== offset || page.totalEdges !== status.totalEdges) return false;
   if ("items" in page && (page.totalItems !== status.totalItems ||
       page.eventItems !== status.eventItems || page.logItems !== status.logItems ||
-      page.totalUnplaced !== status.totalUnplaced)) return false;
+      page.totalUnplaced !== status.totalUnplaced || page.totalCoverageGaps !== status.totalCoverageGaps ||
+      !Number.isSafeInteger(page.totalCoverageGaps) || page.coverageGapsPreview.length > page.totalCoverageGaps)) return false;
   const total = "items" in page ? status.totalItems : status.totalEdges;
   const end = offset + ("items" in page ? page.items.length : page.edges.length);
   if ("items" in page && total === 0) return offset === 0 && end === 0 && page.nextOffset === null;
@@ -60,12 +99,12 @@ async function loadPairs(
   return linkedTimelinePairs(observations);
 }
 
-export async function groupedLinkedRecordIds(
+export async function groupedLinkedRecords(
   records: readonly EvtxRecord[],
   status: EventLogAnalysisSessionStatus,
   first: EventLogAnalysisTimelinePage,
   cancelled: () => boolean,
-): Promise<ReadonlySet<number> | undefined> {
+): Promise<ReadonlySet<EvtxRecord> | undefined> {
   // Unplaced origins are returned only on the first page. They are outside the placed counts.
   if (!status.finalized || !status.totalEdges ||
       first.unplacedPreview.length > status.totalUnplaced ||
@@ -73,22 +112,18 @@ export async function groupedLinkedRecordIds(
       !validPage(first, status, 0) || cancelled()) return undefined;
   const pairs = await loadPairs(status, first, cancelled);
   if (cancelled() || !pairs) return undefined;
-  const linked = new Set<number>();
+  // A live merge can renumber the same records even after publication.
+  const linked = new Set<EvtxRecord>();
   if (!pairs.length) return linked;
 
   const ambiguous = new Set<string>();
   const byKey = new Map<string, EvtxRecord>();
-  const gridCounts = new Map<number, number>();
+  const index = buildOriginIndex(records, records);
   let eventCount = 0;
   for (const record of records) {
     if (record.originKind === "log") continue;
     eventCount++;
-    gridCounts.set(record.id, (gridCounts.get(record.id) ?? 0) + 1);
-    const key = eventKey(ambiguous, record.sourceLabel, record.computer, record.channel,
-      record.eventRecordId, record.eventRecordIdText);
-    if (!key) continue;
-    if (byKey.has(key)) ambiguous.add(key);
-    byKey.set(key, record);
+    indexRecord(record, byKey, ambiguous);
   }
   const unplacedEvents = first.unplacedPreview.filter(item => item.origin.kind === "event").length;
   const unseenEvents = eventCount - status.eventItems - unplacedEvents;
@@ -96,8 +131,10 @@ export async function groupedLinkedRecordIds(
   if (unseenEvents < 0 || unseenEvents > omittedRows) return undefined;
 
   // A resolved log is a valid peer (null). An absent or conflicting endpoint is undefined.
-  const origins = new Map<string, string | null | undefined>();
-  const seenKeys = new Set<string>();
+  const origins = new Map<string, EvtxRecord | null | undefined>();
+  const seen = new Set<EvtxRecord>();
+  const conflicts = new Set<EvtxRecord>();
+  const mismatchedKeys = new Set<string>();
   function observe(origin: EventLogAnalysisTimelinePage["items"][number]["origin"], at: number | null) {
     const id = timelineOriginId(origin);
     const unique = Boolean(id) && !origins.has(id);
@@ -105,15 +142,39 @@ export async function groupedLinkedRecordIds(
       origins.set(id, unique ? null : undefined);
       return;
     }
-    const key = eventKey(ambiguous, origin.source, origin.machine, origin.channel,
-      origin.recordId, origin.recordIdText);
-    if (key && seenKeys.has(key)) ambiguous.add(key);
-    if (key) seenKeys.add(key);
-    const record = key ? byKey.get(key) : undefined;
-    const resolved = unique && !origin.identityConflicts?.length && record &&
-      gridCounts.get(record.id) === 1 && record.provider === origin.provider &&
-      record.eventId === origin.eventId && record.timestampEpoch === at;
-    origins.set(id, resolved ? key : undefined);
+    const ordinalRecord = soleRecordForOrigin(origin, index);
+    // A failed ordinal claim still disputes any other origin naming that input.
+    if (origin.inputOrdinal !== undefined && !ordinalRecord) {
+      const disputed = records[origin.inputOrdinal];
+      if (disputed) conflicts.add(disputed);
+    }
+    // A verified input row retains the decimal text behind a native digest.
+    const key = eventKey(mismatchedKeys, origin.source, origin.machine, origin.channel,
+      origin.recordId, ordinalRecord?.eventRecordIdText ?? origin.recordIdText);
+    // An unverified digest can dispute a row even when its ordinal is absent or wrong.
+    if (!key && origin.recordIdText) {
+      mismatchedKeys.add(identityKey(origin.source, origin.machine, origin.channel, origin.recordIdText));
+    }
+    const record = key && !ambiguous.has(key) ? byKey.get(key) : undefined;
+    const claim = record ?? ordinalRecord;
+    if (record && ordinalRecord && record !== ordinalRecord) {
+      conflicts.add(record);
+      conflicts.add(ordinalRecord);
+    } else if (claim) {
+      if (seen.has(claim)) conflicts.add(claim);
+      seen.add(claim);
+    }
+    const resolved = unique && !origin.identityConflicts?.length && record && record.timestampEpoch === at &&
+      (origin.inputOrdinal !== undefined
+        ? ordinalRecord === record
+        : hasExactTimelineIdentity(record) &&
+          timelineRecordIdentity(record) === (origin.recordIdText ?? String(origin.recordId)) &&
+          (origin.recordId === record.eventRecordId ||
+            (origin.recordId === 2 ** 53 && record.eventRecordId > Number.MAX_SAFE_INTEGER)) &&
+          timelineTextMatches(origin.provider, record.provider, "provider") &&
+          Boolean(record.providerMissing) === Boolean(origin.providerMissing) &&
+          Boolean(record.eventIdMissing) === Boolean(origin.eventIdMissing) && record.eventId === origin.eventId);
+    origins.set(id, resolved ? record : undefined);
   }
   for (const item of first.unplacedPreview) observe(item.origin, null);
   let placedEvents = 0;
@@ -129,10 +190,21 @@ export async function groupedLinkedRecordIds(
     if (cancelled() || !validPage(page, status, offset)) return undefined;
   }
   if (placedEvents !== status.eventItems) return undefined;
-  function resolve(id: string): number | null | undefined {
-    const key = origins.get(id);
-    if (key == null) return key;
-    return ambiguous.has(key) ? undefined : byKey.get(key)?.id;
+
+  // A malformed origin can contradict a different projection of the same row on any page.
+  for (const key of mismatchedKeys) {
+    const record = byKey.get(key);
+    if (record && !ambiguous.has(key)) conflicts.add(record);
+  }
+  // A hidden live prepend can renumber the same objects during paging.
+  const gridCounts = new Map<number, number>();
+  for (const record of records) {
+    if (record.originKind !== "log") gridCounts.set(record.id, (gridCounts.get(record.id) ?? 0) + 1);
+  }
+  function resolve(id: string): EvtxRecord | null | undefined {
+    const record = origins.get(id);
+    if (record == null) return record;
+    return !conflicts.has(record) && gridCounts.get(record.id) === 1 ? record : undefined;
   }
   for (const [left, right] of pairs) {
     const a = resolve(left);
