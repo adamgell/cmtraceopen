@@ -764,9 +764,13 @@ describe("Open in Log Viewer: arming the target", () => {
     expect(first).not.toHaveAttribute("aria-disabled", "true");
     // The store changes after the render and before the click (a diff was opened elsewhere).
     const real = useLogStore.getState();
-    vi.spyOn(useLogStore, "getState").mockReturnValue({ ...real, sourceOpenMode: "diff" });
-    fireEvent.click(first);
-    expect(real.pendingScrollTarget).toBeNull();
+    const read = vi.spyOn(useLogStore, "getState").mockReturnValue({ ...real, sourceOpenMode: "diff" });
+    try {
+      fireEvent.click(first);
+    } finally {
+      read.mockRestore();
+    }
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
     expect(useUiStore.getState().activeView).not.toBe("log");
     expect(onFail).toHaveBeenCalledTimes(1);
     expect(requireFixture(onFail.mock.calls[0]?.[0], "first onFail message")).toMatch(/^Not opened: .*comparison/);
@@ -778,12 +782,16 @@ describe("Open in Log Viewer: arming the target", () => {
     const first = openButton(0);
     const real = useLogStore.getState();
     // The line became timed in the store after the render.
-    vi.spyOn(useLogStore, "getState").mockReturnValue({
+    const read = vi.spyOn(useLogStore, "getState").mockReturnValue({
       ...real,
       entries: [entry(FILE, 1, 100), entry(FILE, 7, 700), entry(FILE, 8, 800), entry(FILE, 9)],
     });
-    fireEvent.click(first);
-    expect(real.pendingScrollTarget).toBeNull();
+    try {
+      fireEvent.click(first);
+    } finally {
+      read.mockRestore();
+    }
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
     expect(requireFixture(onFail.mock.calls[0]?.[0], "first onFail message")).toMatch(/now has a timestamp/);
   });
 
