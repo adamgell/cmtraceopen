@@ -117,6 +117,8 @@ export interface LoadedCorrelationWindow {
 }
 
 export interface CorrelationWindowWidening {
+  /** Session-wide placed count, when known before the first probe. */
+  expectedTotalItems?: number;
   narrowHalfWidthsMs: readonly number[];
   hasEnough: (window: LoadedCorrelationWindow) => boolean;
 }
@@ -150,7 +152,7 @@ export async function loadCorrelationWindow(
 
   let calls = 0;
   let retainedBytes = 0;
-  const probes: ProbeState = { seenEvents: 0, seenLogs: 0 };
+  const probes: ProbeState = { seenEvents: 0, seenLogs: 0, totalItems: widening.expectedTotalItems };
   let lastComplete: LoadedCorrelationWindow | undefined;
   for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
     const window = await readCorrelationWindow({

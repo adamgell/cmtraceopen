@@ -283,6 +283,91 @@ describe("EvtxDetailPane rail layout", () => {
     });
   });
 
+  it("reads the nearest 12 only for visible timed Details and marks the exact occurrence", async () => {
+    const { T0, eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const status = { sessionId: "00000000-0000-4000-8000-000000000968", revision: 2, totalItems: 14 };
+    const offsets = [-5000, -2000, -1600, -1200, -800, -400, 0, 0, 400, 800, 1200, 1600, 2000, 5000];
+    // The two center occurrences share a stable ID. Only the second is selected.
+    const timed = offsets.map((offset, id) => ({
+      ...recordFor(id === 7 ? 7 : id + 1), id, timestampEpoch: T0 + offset, message: `message ${id + 1}`,
+    }));
+    const untimed = { ...recordFor(15), id: timed.length, timestampEpoch: null };
+    const loaded = [...timed, untimed];
+    const submitted = [untimed, ...timed];
+    const items = timed.map((row) => {
+      const item = eventItem(row.eventRecordId, row.timestampEpoch, "info", row.message);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal: submitted.indexOf(row) } };
+    });
+    useEvtxStore.setState({ records: loaded, selectedRecordId: 7 });
+    useEvtxLayoutStore.getState().setPanel("insights", false);
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
+      ...status, startMs: T0 - 5_000, endMs: T0 + 5_000, items, offset: 0, nextOffset: null,
+      totalItems: items.length, windowItems: items.length, windowItemsBeforeCenter: 6,
+      omittedItems: 0, serializedBytes: 4_096,
+    });
+    vi.useFakeTimers();
+    const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    try {
+      render(<EvtxDetailPane visibleRecords={loaded} submittedRecords={submitted} contextStatus={status} />);
+      await settle();
+      expect(query).not.toHaveBeenCalled();
+
+      act(() => useEvtxLayoutStore.getState().setPanel("insights", true));
+      fireEvent.click(screen.getByRole("tab", { name: "XML" }));
+      await settle();
+      expect(query).not.toHaveBeenCalled();
+
+      act(() => useEvtxStore.setState({ selectedRecordId: untimed.id }));
+      await settle();
+      expect(screen.getByRole("tab", { name: "Details" })).toHaveAttribute("aria-selected", "true");
+      expect(query).not.toHaveBeenCalled();
+
+      act(() => useEvtxStore.setState({ selectedRecordId: 7 }));
+      await settle();
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(query).toHaveBeenCalledWith(status.sessionId, T0 - 5_000, T0 + 5_000, expect.any(Number));
+      const context = screen.getByRole("region", { name: "Context ±5 min" });
+      const rows = within(context).getAllByRole("listitem");
+      expect(rows).toHaveLength(12);
+      rows.forEach((row, i) => expect(row).toHaveTextContent(timed[i + 1].message));
+      expect(within(context).getByRole("listitem", { current: true })).toBe(rows[6]);
+      expect(rows[6]).toBeVisible();
+      expect(context).not.toHaveTextContent(/partial|incomplete|may be missing/i);
+    } finally {
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a context read error when the window contradicts the published session total", async () => {
+    const { recordFor } = await import("./evtx-correlation-test-fixtures");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const status = { sessionId: "00000000-0000-4000-8000-000000000968", revision: 2, totalItems: 14 };
+    const records = Array.from({ length: status.totalItems }, (_, i) => recordFor(i + 1));
+    useEvtxStore.setState({ records, selectedRecordId: 7 });
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => ({
+        sessionId, revision: status.revision, startMs, endMs, items: [], offset: 0, nextOffset: null,
+        totalItems: 0, windowItems: 0, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 256,
+      }),
+    );
+    vi.useFakeTimers();
+    try {
+      render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(query).toHaveBeenCalled();
+      const context = screen.getByRole("region", { name: "Context ±5 min" });
+      expect(context).toHaveTextContent("Could not read context.");
+      expect(context).not.toHaveTextContent("No timeline entries");
+      expect(within(context).queryAllByRole("listitem")).toHaveLength(0);
+    } finally {
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("shows the summary header, the message and the time with the computer", () => {
     render(<EvtxDetailPane />);
 

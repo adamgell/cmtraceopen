@@ -368,6 +368,35 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     });
   });
 
+  it.each(["current", "wrong revision", "wrong count"] as const)(
+    "offers Details context only for the validated analysis in submitted order (%s)",
+    async (mode) => {
+      const later = { ...RECORD, id: 2, eventRecordId: 102, timestampEpoch: 2 };
+      seed([{ ...RECORD, id: 3, channel: "Security" }, later, RECORD]);
+      const result = analysisResult("details", mode === "wrong count" ? 3 : 2);
+      mocks.buildAnalysis.mockResolvedValueOnce({
+        ...result, initialPage: { ...result.initialPage, nextOffset: 1,
+          revision: mode === "wrong revision" ? 2 : result.status.revision,
+          items: [{ timestampMs: 1, severity: "info", message: RECORD.message,
+            origin: { kind: "event", inputOrdinal: 1, recordId: RECORD.eventRecordId, source: RECORD.sourceLabel,
+              machine: RECORD.computer, channel: RECORD.channel, provider: RECORD.provider, eventId: RECORD.eventId } }],
+        },
+      });
+      const rail = () => mocks.rail.mock.lastCall?.[0];
+      render(<EventLogWorkspace />);
+      expect(rail()?.contextStatus ?? null).toBeNull();
+      await waitFor(() => expect(rail()?.summary).toBe(result.diagnosis));
+      const submitted = mocks.buildAnalysis.mock.calls[0][0].records;
+      expect(submitted).toEqual([later, RECORD]);
+      expect(rail().records).toBe(submitted);
+      expect(rail().contextStatus ?? null).toBe(mode === "current" ? result.status : null);
+      mocks.rail.mockClear();
+      act(() => useEvtxStore.setState({ records: [{ ...later }, { ...RECORD }] }));
+      expect(mocks.rail).toHaveBeenCalled();
+      expect(mocks.rail.mock.calls.every(([props]) => props.contextStatus == null)).toBe(true);
+    },
+  );
+
   it("retires a diagnosis on the first render with an identical replacement row", async () => {
     const first = analysisResult("first");
     mocks.buildAnalysis.mockResolvedValueOnce(first);

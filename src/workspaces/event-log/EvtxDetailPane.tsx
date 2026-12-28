@@ -25,6 +25,7 @@ import {
   toggleEvtxBookmark,
   toggleEvtxTag,
 } from "./evtx-marker-adapter";
+import { EvtxDetailContext, type DetailContextStatus } from "./EvtxDetailContext";
 import { useEvtxStore } from "./evtx-store";
 import { EvtxMarkerControls } from "./EvtxTimelineRow";
 import {
@@ -92,6 +93,8 @@ interface EvtxDetailPaneProps {
   onRequestFindingFocus?: (finding: DiagnosisFinding) => void;
   /** Original record order for the diagnosis, independent of navigation and chart rows. */
   submittedRecords?: readonly EvtxRecord[];
+  /** Published analysis session for these submitted records. */
+  contextStatus?: DetailContextStatus | null;
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
@@ -117,6 +120,7 @@ export function EvtxDetailPane({
   findings = NO_FINDINGS,
   onRequestFindingFocus,
   submittedRecords = NO_RECORDS,
+  contextStatus = null,
 }: EvtxDetailPaneProps) {
   const markersByFile = useMarkerStore((s) => s.markersByFile);
   const records = useEvtxStore((s) => s.records);
@@ -717,6 +721,14 @@ export function EvtxDetailPane({
                 </div>
               </div>
             )}
+
+            <EvtxDetailContext
+              status={contextStatus}
+              loaded={records}
+              submitted={submittedRecords}
+              selection={record}
+              headingStyle={sectionHeading}
+            />
 
             {finding && (
               <button
