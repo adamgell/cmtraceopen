@@ -821,19 +821,19 @@ describe("UnifiedTimelineView", () => {
       while (viewport && !["auto", "scroll"].includes(getComputedStyle(viewport).overflowY)) {
         viewport = viewport.parentElement;
       }
-      expect(viewport).not.toBeNull();
+      if (!viewport) throw new Error("Expected a vertically scrollable viewport around the timeline entries");
 
       // jsdom has no layout. Check the scroll limits without fixing the exact details cap.
       const rowPx = getLogListMetrics(fontSize).rowHeight + 2;
-      const floorPx = Number.parseFloat(getComputedStyle(viewport!).minHeight) || 0;
+      const floorPx = Number.parseFloat(getComputedStyle(viewport).minHeight) || 0;
       const detailCapPx = Number(getComputedStyle(details).maxHeight.match(/([0-9.]+)px/)?.[1]);
       expect.soft(floorPx).toBeGreaterThanOrEqual(3 * rowPx);
       expect(detailCapPx).toBeGreaterThan(0);
       // A single-line header and summary occupy 29 and 33 px in the Table strip.
       expect(29 + 33 + detailCapPx + floorPx).toBeLessThanOrEqual(320);
 
-      fireEvent.click(within(viewport!).getByRole("button", action));
-      const full = within(viewport!).getByRole("region", { name: "Full message" });
+      fireEvent.click(within(viewport).getByRole("button", action));
+      const full = within(viewport).getByRole("region", { name: "Full message" });
       // The height cap must resolve against the list's content box, even in a short strip.
       expect(full.style.maxHeight).toMatch(/^min\(.*\b100cqh\b.*\)$/);
       let sizeContainer = full.parentElement;
