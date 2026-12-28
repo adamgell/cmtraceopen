@@ -265,6 +265,42 @@ describe("what it shows", () => {
     expect(screen.queryByRole("button", show)).toBeNull();
   });
 
+  it("expands the exact projected event over 8 MiB only for a verified session occurrence", () => {
+    const { origin } = eventItem(1);
+    if (origin.kind !== "event") throw new Error("Expected the Windows event fixture");
+    const first = {
+      id: 1, eventRecordId: origin.recordId, eventRecordIdText: origin.recordIdText,
+      timestamp: "", timestampEpoch: null, provider: origin.provider, channel: origin.channel,
+      eventId: origin.eventId, level: "Information" as const, computer: origin.machine ?? "",
+      sourceLabel: origin.source, message: "Enrollment failed", eventData: [], rawXml: "",
+    };
+    // Three UTF-8 bytes per scalar put the success beyond the transport limit.
+    const message = `${first.message}\n${"\u754c".repeat(3 * 1024 * 1024)}\nEnrollment succeeded`;
+    const records = [first, { ...first, id: 2, message }];
+    const messageSource = { key: "session:1", records, entries: [] };
+    const preview: UnplacedItem = {
+      ...eventItem(1), message: "Message omitted by the analysis transport limit", messageProjected: true,
+    };
+    const items = [1, 0].map((inputOrdinal) => ({ ...preview, origin: { ...origin, inputOrdinal } }));
+    const { container, rerenderWith } = mount({ list: { items, total: 2 }, messageSource });
+    const show = { name: "Show full message" };
+    const full = { name: "Full message" };
+    const row = requireFixture(screen.getAllByRole("listitem")[0], "second submitted event");
+    expect(container.innerHTML.length).toBeLessThan(64 * 1024);
+    fireEvent.click(within(row).getByRole("button", show));
+    expect(within(row).getByRole("region", full).textContent === message).toBe(true);
+
+    rerenderWith({ messageSource: { ...messageSource, key: "session:2" } });
+    expect(screen.queryByRole("region", full)).toBeNull();
+    expect(container.textContent?.includes("Enrollment succeeded")).toBe(false);
+    rerenderWith({ list: { items: [preview], total: 1 } });
+    expect(screen.queryByRole("button", show)).toBeNull();
+    expect(container.textContent?.includes(first.message)).toBe(false);
+    rerenderWith({ updating: true });
+    expect(screen.queryByRole("button", show)).toBeNull();
+    expect(container.textContent?.includes(first.message)).toBe(false);
+  });
+
   it("uses the spec's sentence for a complete list of log lines", () => {
     mount({ list: { items: [logItem(7), logItem(9)], total: 2 } });
     expect(
