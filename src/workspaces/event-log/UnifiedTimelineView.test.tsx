@@ -463,6 +463,46 @@ describe("UnifiedTimelineView", () => {
       expect(container.textContent).toContain(value);
     });
 
+    describe("native IdentityConflict", () => {
+      const prefix = "ActivityId: activity-a; CorrelationID: activity-b; Message: ";
+      const marker = { name: "IdentityConflict", value: "activityId" };
+      const short = "x".repeat(100) + row.message;
+      const positions = ["activity-a", "activity-b", short];
+
+      function input(value: string, insertionStrings?: string[], suffix = marker) {
+        return { ...record, message: `${prefix}${value.slice(0, 77)}...`,
+          ...(insertionStrings && { insertionStrings }), eventData: [
+            { name: "ActivityId", value: "activity-a" },
+            { name: "CorrelationID", value: "activity-b" },
+            { name: "Message", value }, suffix,
+          ] };
+      }
+
+      it.each([true, false])("expands only the original fields when projected=%s", (omitted) => {
+        const value = omitted ? "x".repeat(8 * 1024 * 1024) + row.message : short;
+        const event = input(value, omitted
+          ? ["activity-a", "activity-b", value]
+          : ["activity-a", "", "activity-b", value]);
+        const preview = omitted ? projected : { ...row, origin: projected.origin, message: event.message };
+        render(<UnifiedTimelineView {...source(preview)} inputRecords={[event]} inputEntries={[]} />);
+        fireEvent.click(screen.getByRole("button", action));
+        const full = screen.getByRole("region", { name: "Full message" });
+        expect(full.textContent === prefix + value).toBe(true);
+      });
+
+      it.each([
+        ["a provider-defined IdentityConflict", input(short, [...positions, marker.value])],
+        ["missing insertions", input(short)],
+        ["reordered insertions", input(short, ["activity-b", "activity-a", short])],
+        ["an unrelated suffix", input(short, positions, { name: "ErrorCode", value: "0x80070005" })],
+      ] as const)("withholds expansion for %s", (_, event) => {
+        const preview = { ...row, origin: projected.origin, message: event.message };
+        render(<UnifiedTimelineView {...source(preview)} inputRecords={[event]} inputEntries={[]} />);
+        expect(screen.getByText(event.message)).toBeVisible();
+        expect(screen.queryByRole("button", action)).toBeNull();
+      });
+    });
+
     it.each(["ambiguous", "missing", "stale"])("withholds local event text for a %s match", (kind) => {
       const entry = kind === "ambiguous" ? { ...projected, origin } : projected;
       const inputRecords = kind === "missing" ? [] : kind === "stale"
