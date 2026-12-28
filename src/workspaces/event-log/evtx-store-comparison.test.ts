@@ -255,13 +255,19 @@ function streamedReply(args: QueryArgs, rows: EvtxRecord[], coverageGaps: unknow
  * Runs a real load of `names` against empty replies, the way an operator's Load does. This is the
  * only way a channel gets its read time, so every test that needs a loaded channel goes through it.
  */
-async function loadLive(names: string[]): Promise<void> {
+async function loadLive(names: string[], replyAt?: number): Promise<void> {
   const previous = invoke.getMockImplementation();
-  invoke.mockImplementation(async (_name: string, rawArgs: unknown) =>
-    streamedReply(rawArgs as QueryArgs, [])
-  );
-  await withClockRunning(useEvtxStore.getState().queryChannels(names));
-  if (previous) invoke.mockImplementation(previous);
+  if (!previous) throw new Error("Expected the Tauri mock bridge before loading channels");
+  invoke.mockImplementation(async (name, args) => {
+    if (name !== "evtx_query_channels" && name !== "evtx_query_remote_channels") return previous(name, args);
+    if (replyAt !== undefined) vi.setSystemTime(replyAt);
+    return streamedReply(args, []);
+  });
+  try {
+    await withClockRunning(useEvtxStore.getState().queryChannels(names));
+  } finally {
+    invoke.mockImplementation(previous);
+  }
 }
 
 /** Runs a real load with `Date` frozen at `epoch`, which is therefore when each channel was read. */
@@ -1493,13 +1499,34 @@ describe("what fixes the anchor of a live comparison", () => {
   /** One channel's load, `readMs` long on the frozen clock: issued at `at`, replied `readMs` later. */
   async function loadWithReadOf(channel: string, at: number, readMs: number): Promise<void> {
     vi.setSystemTime(at);
-    invoke.mockImplementation(async (_name: string, rawArgs: unknown) => {
-      vi.setSystemTime(at + readMs);
-      return streamedReply(rawArgs as QueryArgs, []);
-    });
-    await withClockRunning(useEvtxStore.getState().queryChannels([channel]));
+    await loadLive([channel], at + readMs);
     installBridge();
   }
+
+  it.each(["loadLive", "loadWithReadOf"])("releases a delayed comparison during %s", async (loader) => {
+    useEvtxStore.setState({ selectedChannels: new Set(["System"]) });
+    const run = startComparison();
+    await untilQueries(1);
+    const [pending] = comparisonQueries();
+    if (!pending) throw new Error("Expected a pending comparison query");
+    const { requestId } = pending.args;
+    cancelComparison();
+    await expectReturned(run);
+    expect(invoke).not.toHaveBeenCalledWith("evtx_release_channel_query", { requestId });
+
+    const load = loader === "loadLive" ? loadLive(["System"]) : loadWithReadOf("System", ANCHOR, HOUR);
+    const bridge = invoke.getMockImplementation();
+    if (!bridge) throw new Error("Expected the current load bridge");
+    // Keep the release result even when the loader resets the shared mock.
+    const release = vi.fn(bridge);
+    invoke.mockImplementation((name, args) =>
+      name === "evtx_release_channel_query" ? release(name, args) : bridge(name, args)
+    );
+    pending.resolve(reply(0));
+    await load;
+    expect(release.mock.calls).toEqual([["evtx_release_channel_query", { requestId }]]);
+    await expect(release.mock.results[0]?.value).resolves.toBeUndefined();
+  });
 
   it("states a possible gap for the anchoring channel when its own read was long", async () => {
     // The anchor is where the read was issued; the service evaluated the window at some point
