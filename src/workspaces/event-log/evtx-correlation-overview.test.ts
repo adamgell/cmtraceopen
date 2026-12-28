@@ -6,6 +6,7 @@ import { tokens } from "@fluentui/react-components";
 import { describe, expect, it } from "vitest";
 import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
+import { requireFixture } from "../../test-utils/require-fixture";
 import { STRENGTH_ORDER, type CorrelationChainStrength } from "./evtx-correlation-chains";
 import { CORRELATION_MIN_WINDOW_MS, defaultLaneWindow, type TimeWindow } from "./evtx-correlation-view-model";
 import { BRUSH_FILL_OPACITIES, BRUSH_MIN_CONTRAST, compositeOver } from "./evtx-histogram-brush";
@@ -71,9 +72,9 @@ describe("the scale (R5)", () => {
 
   it("holds each chain's default window, so the default band fits whatever the others are", () => {
     const chains = [chain("A", "exact", 0, 100), chain("far", "exact", 400, 400), chain("C", "ambiguous", 90, 130)];
-    const domain = overviewDomain(chains)!;
+    const domain = requireFixture(overviewDomain(chains));
     for (const c of chains) {
-      const own = defaultLaneWindow(c.startMs, c.endMs)!;
+      const own = requireFixture(defaultLaneWindow(c.startMs, c.endMs));
       expect(own.startMs).toBeGreaterThanOrEqual(domain.startMs);
       expect(own.endMs).toBeLessThanOrEqual(domain.endMs);
     }
@@ -97,7 +98,7 @@ describe("the bars", () => {
     chain("C", "coverageBlocked", 10, 10),
     chain("D", "ambiguous", null, null),
   ];
-  const domain = overviewDomain(chains)!;
+  const domain = requireFixture(overviewDomain(chains));
 
   it("puts a chain in its strength's row, across the domain, and counts the one with no position", () => {
     const { bars, undrawn } = overviewBars(chains, null, domain);
@@ -116,7 +117,7 @@ describe("the bars", () => {
   });
 
   it("draws a single instant as a bar of width 0, which the view gives a minimum, rather than dropping it", () => {
-    const bar = overviewBars(chains, null, domain).bars.find((entry) => entry.chainId === "C")!;
+    const bar = requireFixture(overviewBars(chains, null, domain).bars.find((entry) => entry.chainId === "C"));
     expect(bar.width).toBe(0);
   });
 
@@ -319,7 +320,7 @@ describe("the fixed measures (R1, R8, spec 8.11)", () => {
 describe("the wash behind the bars (Adam's criterion on #840)", () => {
   const themes = getAllThemes();
   const resolved = (id: string) => {
-    const theme = themes.find((candidate) => candidate.id === id)!;
+    const theme = requireFixture(themes.find((candidate) => candidate.id === id));
     const palette = tokenPalette(theme);
     return { theme, palette, opacity: overviewBandOpacity(theme) };
   };

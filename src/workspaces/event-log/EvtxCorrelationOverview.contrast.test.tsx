@@ -15,6 +15,7 @@ import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
 import type { ThemeId } from "../../lib/themes/types";
 import { useUiStore } from "../../stores/ui-store";
+import { requireFixture } from "../../test-utils/require-fixture";
 import { EvtxCorrelationOverview } from "./EvtxCorrelationOverview";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import type { CorrelationChain, CorrelationChainStrength } from "./evtx-correlation-chains";
@@ -53,7 +54,7 @@ const chains = [
 const STRENGTHS: CorrelationChainStrength[] = ["exact", "candidate", "ambiguous", "coverageBlocked"];
 
 const themes = getAllThemes();
-const themeOf = (id: string) => themes.find((candidate) => candidate.id === id)!;
+const themeOf = (id: string) => requireFixture(themes.find((candidate) => candidate.id === id));
 
 /** `rgb(r, g, b)` or `#rrggbb` as `#rrggbb`. */
 function toHex(color: string): string {
@@ -75,7 +76,8 @@ afterEach(() => {
 
 function renderIn(themeId: string, fontSize = 13) {
   useUiStore.setState({ themeId: themeId as ThemeId, logListFontSize: fontSize });
-  const window = defaultLaneWindow(chains[0]!.startMs, chains[0]!.endMs)!;
+  const selected = requireFixture(chains[0]);
+  const window = requireFixture(defaultLaneWindow(selected.startMs, selected.endMs));
   return render(
     <EvtxCorrelationOverview
       chains={chains}
@@ -114,18 +116,19 @@ function paintModel(
 ): Paint {
   const surface = resolved(tokens.colorNeutralBackground1, themeId);
   const layers = [...container.querySelectorAll<HTMLElement>("[data-evtx-layer]")];
-  const documentOrder = layers.map((node) => node.dataset.evtxLayer!);
+  const documentOrder = layers.map((node) => requireFixture(node.dataset.evtxLayer));
   const sequence = order ?? documentOrder;
-  const washLayer = layers.find((node) => node.dataset.evtxLayer === "wash")!;
+  const washLayer = requireFixture(layers.find((node) => node.dataset.evtxLayer === "wash"));
   const opacity = opacityOverride ?? Number(washLayer.style.opacity);
   const fill = resolved(washLayer.style.backgroundColor, themeId);
   const wash = compositeOver(surface, fill, opacity);
   const bars: Record<string, number> = {};
   const outlines: Paint["outlines"] = [];
   for (const bar of container.querySelectorAll<HTMLElement>("[data-bar]")) {
-    const fillNode = bar.querySelector<HTMLElement>("[data-bar-fill]")!;
+    const fillNode = requireFixture(bar.querySelector<HTMLElement>("[data-bar-fill]"));
     const color = resolved(fillNode.style.backgroundColor, themeId);
-    const outline = resolved(/var\([^)]*\)|rgb\([^)]*\)|#[0-9a-f]{6}/i.exec(bar.style.border)![0], themeId);
+    const outlineToken = requireFixture(/var\([^)]*\)|rgb\([^)]*\)|#[0-9a-f]{6}/i.exec(bar.style.border)?.[0]);
+    const outline = resolved(outlineToken, themeId);
     let empty = surface;
     let inBar = surface;
     for (const name of sequence) {
@@ -137,7 +140,7 @@ function paintModel(
         inBar = color;
       }
     }
-    bars[bar.dataset.strength!] = contrastRatio(inBar, empty);
+    bars[requireFixture(bar.dataset.strength)] = contrastRatio(inBar, empty);
     outlines.push({ onSurface: contrastRatio(outline, surface), onWash: contrastRatio(outline, wash) });
   }
   return { order: documentOrder, opacity, surface, wash, bars, outlines };
@@ -190,7 +193,7 @@ describe("the strength bars under the zoom band keep 3:1 (issue #840, Adam's cri
       dracula: 0.6,
     });
     const palette = tokenPalette(themeOf("high-contrast"));
-    expect(contrastRatio(palette.bars[0]!, compositeOver(palette.surface, palette.fill, 0.6))).toBeCloseTo(2.72, 2);
+    expect(contrastRatio(requireFixture(palette.bars[0]), compositeOver(palette.surface, palette.fill, 0.6))).toBeCloseTo(2.72, 2);
   });
 
   it("would fail in every theme at the spec's 60% if the wash were painted over the bars", () => {
@@ -198,7 +201,7 @@ describe("the strength bars under the zoom band keep 3:1 (issue #840, Adam's cri
       cleanup();
       const { container } = renderIn(theme.id);
       const swapped = paintModel(container, theme.id, ["bars", "wash", "edge", "edge"], 0.6);
-      const worst = Math.min(...STRENGTHS.map((strength) => swapped.bars[strength]!));
+      const worst = Math.min(...STRENGTHS.map((strength) => requireFixture(swapped.bars[strength])));
       expect(worst, theme.id).toBeLessThan(BRUSH_MIN_CONTRAST);
     }
   });
@@ -208,7 +211,7 @@ describe("the strength bars under the zoom band keep 3:1 (issue #840, Adam's cri
       cleanup();
       const { container } = renderIn(theme.id);
       const swapped = paintModel(container, theme.id, ["bars", "wash", "edge", "edge"]);
-      const worst = Math.min(...STRENGTHS.map((strength) => swapped.bars[strength]!));
+      const worst = Math.min(...STRENGTHS.map((strength) => requireFixture(swapped.bars[strength])));
       expect(worst, theme.id).toBeLessThan(BRUSH_MIN_CONTRAST);
     }
   });
@@ -231,7 +234,7 @@ describe("the strength bars under the zoom band keep 3:1 (issue #840, Adam's cri
     const { container } = renderIn("light");
     const palette = tokenPalette(themeOf("light"));
     const wash = paintModel(container, "light").wash;
-    const exactFaded = compositeOver(wash, palette.bars[0]!, 0.4);
+    const exactFaded = compositeOver(wash, requireFixture(palette.bars[0]), 0.4);
     expect(contrastRatio(exactFaded, wash)).toBeLessThan(BRUSH_MIN_CONTRAST);
   });
 
@@ -243,7 +246,7 @@ describe("the strength bars under the zoom band keep 3:1 (issue #840, Adam's cri
       const edges = [...container.querySelectorAll<HTMLElement>("[data-evtx-layer='edge']")];
       expect(edges).toHaveLength(2);
       for (const edge of edges) {
-        const color = resolved(/var\([^)]*\)/.exec(edge.style.borderLeft)![0], theme.id);
+        const color = resolved(requireFixture(/var\([^)]*\)/.exec(edge.style.borderLeft)?.[0]), theme.id);
         expect(contrastRatio(color, model.surface), theme.id).toBeGreaterThanOrEqual(BRUSH_MIN_CONTRAST);
         expect(contrastRatio(color, model.wash), theme.id).toBeGreaterThanOrEqual(BRUSH_MIN_CONTRAST);
       }

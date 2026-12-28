@@ -10,6 +10,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { useUiStore } from "../../stores/ui-store";
+import { requireFixture } from "../../test-utils/require-fixture";
 import { EvtxCorrelationOverview } from "./EvtxCorrelationOverview";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import type { CorrelationChain, CorrelationChainStrength } from "./evtx-correlation-chains";
@@ -57,7 +58,7 @@ const chains = [
   chain("C", "ambiguous", 400, 500),
   chain("D", "coverageBlocked", null, null),
 ];
-const domain = overviewDomain(chains)!;
+const domain = requireFixture(overviewDomain(chains));
 const win = (startS: number, endS: number): TimeWindow => ({ startMs: T0 + startS * S, endMs: T0 + endS * S });
 /** Pixels across the stubbed box for a time. */
 const xOf = (ms: number) => LEFT + ((ms - domain.startMs) / (domain.endMs - domain.startMs)) * WIDTH;
@@ -68,10 +69,11 @@ type EvtxCorrelationOverviewProps = ComponentProps<typeof EvtxCorrelationOvervie
 let onWindowChange: ReturnType<typeof vi.fn>;
 
 function mount(extra: Partial<EvtxCorrelationOverviewProps> = {}, sizes = correlationSizes(13)) {
+  const first = requireFixture(chains[0]);
   const props: EvtxCorrelationOverviewProps = {
     chains,
     selectedId: "A",
-    window: defaultLaneWindow(chains[0]!.startMs, chains[0]!.endMs),
+    window: defaultLaneWindow(first.startMs, first.endMs),
     onWindowChange: onWindowChange as unknown as EvtxCorrelationOverviewProps["onWindowChange"],
     timeZoneMode: "utc",
     sizes,
@@ -229,7 +231,7 @@ describe("what it draws", () => {
   it("draws the band over the window, never narrower than 12 px, and the handles at its two edges", () => {
     const window = win(-25, 125);
     mount({ window });
-    const wash = layer("wash")[0]!;
+    const wash = requireFixture(layer("wash")[0]);
     expect(parseFloat(wash.style.left)).toBeCloseTo(((window.startMs - domain.startMs) / (domain.endMs - domain.startMs)) * 100);
     expect(wash.style.minWidth).toBe("12px");
     const handles = [...document.querySelectorAll<HTMLElement>("[data-part='start'],[data-part='end']")];
@@ -242,11 +244,13 @@ describe("what it draws", () => {
 
   it("keeps the minimum band inside the strip with separate edge and pan targets", () => {
     mount({ chains: [chain("A", "exact", 0, 800)], window: win(988, 1000) });
-    const wash = layer("wash")[0]!;
-    const [start, end] = layer("edge");
-    const left = start!.parentElement!;
-    const right = end!.parentElement!;
-    const body = left.parentElement!;
+    const wash = requireFixture(layer("wash")[0]);
+    const edges = layer("edge");
+    const start = requireFixture(edges[0]);
+    const end = requireFixture(edges[1]);
+    const left = requireFixture(start.parentElement);
+    const right = requireFixture(end.parentElement);
+    const body = requireFixture(left.parentElement);
     const expected = document.createElement("div").style;
     expected.marginLeft = "min(0px, calc(1% - 12px))";
     expect(expected.marginLeft).not.toBe("");
@@ -256,7 +260,7 @@ describe("what it draws", () => {
     }
     expect(body).toHaveAttribute("data-part", "body");
     expect(getComputedStyle(body).pointerEvents).toBe("auto");
-    expect([start!.style.left, end!.style.right]).toEqual(["8px", "8px"]);
+    expect([start.style.left, end.style.right]).toEqual(["8px", "8px"]);
     const overlap = (handle: HTMLElement, offset: string) =>
       parseFloat(getComputedStyle(handle).width) + parseFloat(offset);
     expect(12 - overlap(left, left.style.left) - overlap(right, right.style.right)).toBeGreaterThanOrEqual(4);
@@ -264,12 +268,13 @@ describe("what it draws", () => {
 
   it("draws the wash at the opacity solved from the token map: 0.6, and 0.5 in high contrast", () => {
     mount();
-    expect(layer("wash")[0]!.style.opacity).toBe("0.6");
-    expect(layer("wash")[0]!.style.backgroundColor).toBe("var(--colorNeutralBackground1Selected)");
+    const wash = requireFixture(layer("wash")[0]);
+    expect(wash.style.opacity).toBe("0.6");
+    expect(wash.style.backgroundColor).toBe("var(--colorNeutralBackground1Selected)");
     cleanup();
     useUiStore.setState({ themeId: "high-contrast" });
     mount();
-    expect(layer("wash")[0]!.style.opacity).toBe("0.5");
+    expect(requireFixture(layer("wash")[0]).style.opacity).toBe("0.5");
   });
 
   it("labels five ticks across the strip in the chosen zone, keeping the day when the strip crosses midnight", () => {
@@ -282,7 +287,8 @@ describe("what it draws", () => {
     const across = [
       { ...chain("L", "exact", null, null), startMs: late, endMs: late + 20 * 60_000 },
     ];
-    mount({ chains: across, selectedId: "L", window: defaultLaneWindow(across[0]!.startMs, across[0]!.endMs) });
+    const crossing = requireFixture(across[0]);
+    mount({ chains: across, selectedId: "L", window: defaultLaneWindow(crossing.startMs, crossing.endMs) });
     const labels = [...screen.getByTestId("overview-axis").children].map((node) => node.textContent ?? "");
     expect(labels.some((text) => text.startsWith("Oct 7"))).toBe(true);
     expect(labels.every((text) => /^Oct \d/.test(text))).toBe(true);
@@ -327,7 +333,7 @@ describe("the right edge of a 24-hour overview", () => {
 
   it("pans a 10 s window to the end when dragging the centre of its 12 px band past the strip", () => {
     const { box } = mount({ chains: day, window: win(0, 10) });
-    const body = box.querySelector<HTMLElement>("[data-part='body']")!;
+    const body = requireFixture(box.querySelector<HTMLElement>("[data-part='body']"));
     expect(body.style.minWidth).toBe("12px");
     down(body, LEFT + 6);
     move(box, LEFT + WIDTH + 12);
@@ -336,7 +342,7 @@ describe("the right edge of a 24-hour overview", () => {
 
   it.each(["Z", "A"])("keeps the final instant's full 3 px bar inside the strip and above the end stroke with %s selected", (selectedId) => {
     const { box } = mount({ chains: day, selectedId, window: win(86_390, 86_400) });
-    const bar = box.querySelector<HTMLElement>("[data-bar='Z']")!;
+    const bar = requireFixture(box.querySelector<HTMLElement>("[data-bar='Z']"));
     const left = (86_395 / 86_400) * 100;
     expect(parseFloat(bar.style.left)).toBeCloseTo(left, 4);
     expect(bar.style.minWidth).toBe("3px");
@@ -345,18 +351,18 @@ describe("the right edge of a 24-hour overview", () => {
     expect(expected.marginLeft).not.toBe("");
     expect(bar.style.marginLeft).toBe(expected.marginLeft);
     expect(bar.dataset.selected).toBe(String(selectedId === "Z"));
-    expect(layer("wash")[0]!.style.minWidth).toBe("12px");
+    expect(requireFixture(layer("wash")[0]).style.minWidth).toBe("12px");
     const edges = layer("edge");
     expect(edges.map((edge) => edge.dataset.evtxEdge)).toEqual(["start", "end"]);
     for (const edge of edges) {
-      const target = getComputedStyle(edge.parentElement!);
+      const target = getComputedStyle(requireFixture(edge.parentElement));
       expect(target.width).toBe("12px");
       expect(target.pointerEvents).toBe("auto");
     }
     expect(getComputedStyle(bar).pointerEvents).toBe("none");
     // The end stroke occupies the last 2 px and follows the bar in document order.
     const level = (node: HTMLElement) => Number(getComputedStyle(node).zIndex) || 0;
-    expect(level(bar)).toBeGreaterThan(level(edges[1]!));
+    expect(level(bar)).toBeGreaterThan(level(requireFixture(edges[1])));
   });
 });
 
@@ -427,12 +433,12 @@ describe("dragging with the pointer", () => {
     const grab = xOf(window.startMs) + 20;
     down(box, grab);
     move(box, grab + 40);
-    const first = lastWindow()!;
+    const first = requireFixture(lastWindow());
     const delta = msOf(grab + 40) - msOf(grab);
     expect(first.startMs).toBeCloseTo(window.startMs + delta, 0);
     expect(first.endMs - first.startMs).toBe(window.endMs - window.startMs);
     move(box, grab + 80);
-    expect(lastWindow()!.startMs).toBeCloseTo(window.startMs + (msOf(grab + 80) - msOf(grab)), 0);
+    expect(requireFixture(lastWindow()).startMs).toBeCloseTo(window.startMs + (msOf(grab + 80) - msOf(grab)), 0);
     up(box, grab + 80);
     const calls = onWindowChange.mock.calls.length;
     move(box, grab + 200, 0);
@@ -445,36 +451,37 @@ describe("dragging with the pointer", () => {
     down(box, grab);
     up(box, grab + 40);
     expect(onWindowChange).toHaveBeenCalledTimes(1);
-    expect(lastWindow()!.startMs).toBeCloseTo(window.startMs + msOf(grab + 40) - msOf(grab), 0);
+    expect(requireFixture(lastWindow()).startMs).toBeCloseTo(window.startMs + msOf(grab + 40) - msOf(grab), 0);
   });
 
   it("resizes only the pressed edge when a handle is dragged", () => {
     const { box } = mount({ window });
-    const startHandle = document.querySelector("[data-part='start']")!;
+    const startHandle = requireFixture(document.querySelector("[data-part='start']"));
     const x = xOf(window.startMs);
     down(startHandle, x);
     move(box, x + 30);
-    const resized = lastWindow()!;
+    const resized = requireFixture(lastWindow());
     expect(resized.endMs).toBe(window.endMs);
     expect(resized.startMs).toBeGreaterThan(window.startMs);
     up(box, x + 30);
     cleanup();
     onWindowChange.mockClear();
     const second = mount({ window });
-    const endHandle = document.querySelector("[data-part='end']")!;
+    const endHandle = requireFixture(document.querySelector("[data-part='end']"));
     const xe = xOf(window.endMs);
     down(endHandle, xe);
     move(second.box, xe + 25);
-    expect(lastWindow()!.startMs).toBe(window.startMs);
-    expect(lastWindow()!.endMs).toBeGreaterThan(window.endMs);
+    const resizedEnd = requireFixture(lastWindow());
+    expect(resizedEnd.startMs).toBe(window.startMs);
+    expect(resizedEnd.endMs).toBeGreaterThan(window.endMs);
   });
 
   it("does not let a drag leave the strip or make the band narrower than 10 s", () => {
     const { box } = mount({ window });
-    const startHandle = document.querySelector("[data-part='start']")!;
+    const startHandle = requireFixture(document.querySelector("[data-part='start']"));
     down(startHandle, xOf(window.startMs));
     move(box, xOf(window.endMs) + 300);
-    const squeezed = lastWindow()!;
+    const squeezed = requireFixture(lastWindow());
     expect(squeezed.endMs - squeezed.startMs).toBe(CORRELATION_MIN_WINDOW_MS);
     expect(squeezed.endMs).toBe(window.endMs);
   });
@@ -543,8 +550,8 @@ describe("dragging with the pointer", () => {
   });
 
   it.each(["Escape", "pointermove", "pointerup"] as const)("retires the drag when the same chain gains a wider default in the same domain (%s)", (event) => {
-    const selected = chains[1]!;
-    const initial = defaultLaneWindow(selected.startMs, selected.endMs)!;
+    const selected = requireFixture(chains[1]);
+    const initial = requireFixture(defaultLaneWindow(selected.startMs, selected.endMs));
     const { box, rerenderWith } = mount({ selectedId: selected.id, window: initial });
     const x = xOf((initial.startMs + initial.endMs) / 2);
     down(box, x);
@@ -552,7 +559,7 @@ describe("dragging with the pointer", () => {
 
     const expanded = { ...selected, endMs: T0 + 80 * S };
     const rebuilt = chains.map((row) => row.id === selected.id ? expanded : row);
-    const wider = defaultLaneWindow(expanded.startMs, expanded.endMs)!;
+    const wider = requireFixture(defaultLaneWindow(expanded.startMs, expanded.endMs));
     expect(overviewDomain(rebuilt)).toEqual(domain);
     expect(wider.endMs - wider.startMs).toBeGreaterThan(initial.endMs - initial.startMs);
     rerenderWith({ chains: rebuilt, window: wider });
@@ -596,8 +603,8 @@ describe("dragging with the pointer", () => {
     // A rebuild: the chains now span a much narrower stretch that no longer holds the band.
     const narrower = [chain("A", "exact", 0, 40)];
     rerenderWith({ chains: narrower, window });
-    const newDomain = overviewDomain(narrower)!;
-    const fitted = lastWindow()!;
+    const newDomain = requireFixture(overviewDomain(narrower));
+    const fitted = requireFixture(lastWindow());
     expect(fitted.startMs).toBeGreaterThanOrEqual(newDomain.startMs);
     expect(fitted.endMs).toBeLessThanOrEqual(newDomain.endMs);
     onWindowChange.mockClear();
