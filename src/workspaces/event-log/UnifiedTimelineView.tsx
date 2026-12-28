@@ -3,6 +3,8 @@ import type { LogEntry } from "../../types/log";
 import type { EvtxRecord } from "./types";
 import { buildOriginIndex } from "./evtx-origin-record";
 import { FullMessage, messagePreview } from "./EvtxFullMessage";
+import { EvtxKindChip } from "./EvtxKindChip";
+import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { Button, tokens } from "@fluentui/react-components";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
@@ -479,7 +481,6 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                   );
                 }
                 const color = SEVERITY_COLORS[item.severity];
-                const fromEvent = isEventOrigin(item.origin);
 
                 return (
                   <div
@@ -507,22 +508,8 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                       lineHeight: `${metrics.rowLineHeight}px`,
                     }}
                   >
-                    <span
-                      style={{
-                        width: "40px",
-                        flexShrink: 0,
-                        textAlign: "center",
-                        fontSize: `${smallFontSize}px`,
-                        fontWeight: 700,
-                        borderRadius: "4px",
-                        backgroundColor: fromEvent
-                          ? tokens.colorBrandBackground2
-                          : tokens.colorNeutralBackground4,
-                        color: tokens.colorNeutralForeground2,
-                      }}
-                      title={fromEvent ? "Windows event" : "Text log line"}
-                    >
-                      {fromEvent ? "EVT" : "LOG"}
+                    <span style={{ width: "40px", flexShrink: 0, display: "flex", justifyContent: "center" }}>
+                      <EvtxKindChip chip={chipForOriginKind(item.origin.kind)} />
                     </span>
 
                     <span

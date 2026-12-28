@@ -1138,6 +1138,16 @@ describe("the text reads at 4.5:1 in all seven themes", () => {
     const theme = requireFixture(themes.find((candidate) => candidate.id === themeId), `theme ${themeId}`);
     const color = (value: string) => toHex(resolveToken(value, theme));
     const surface = color(tokens.colorNeutralBackground1);
+    const list = within(screen.getByRole("list", { name: "Unplaced entries" }));
+    const event = list.getByRole("img", { name: "Windows event" });
+    expect(event).toBeVisible();
+    expect(event).toHaveTextContent("EVT");
+    expect(event.style.outlineStyle).toBe("solid");
+    expect(event.style.outlineWidth).toBe("1px");
+    const selected = color(tokens.colorPaletteBlueBackground2);
+    expect(color(event.style.backgroundColor)).toBe(selected);
+    expect(contrastRatio(color(event.style.outlineColor), selected)).toBeGreaterThanOrEqual(3);
+    expect(list.getAllByRole("img", { name: "Text log line" })).toHaveLength(2);
     const pairs: [string, string, string][] = [];
     for (const chip of document.querySelectorAll<HTMLElement>("[data-chip]")) {
       pairs.push([`${chip.dataset.chip} chip`, color(chip.style.color), color(chip.style.backgroundColor)]);
