@@ -617,12 +617,8 @@ export function itemsByOriginId(items: readonly TimelineItem[]): Map<string, Tim
   return itemsById;
 }
 
-export function buildCorrelationChains(
-  input: CorrelationChainInput,
-): CorrelationChainModel {
-  const itemsById = itemsByOriginId(input.items);
-
-  const reduced = reduceByPair(input.timelineEdges.map(classifyTimelineEdge));
+function groupRelations(edges: readonly TimelineCorrelationEdge[]) {
+  const reduced = reduceByPair(edges.map(classifyTimelineEdge));
 
   const links: LinkedRelation[] = [];
   const nonLinking = new Map<string, Relation[]>();
@@ -657,15 +653,44 @@ export function buildCorrelationChains(
     else group.push(relation);
   }
 
+  return { components, links, nonLinking, ignoredRelationCount };
+}
+
+function componentSummary(relations: readonly LinkedRelation[]) {
+  const members = relations.flatMap(({ left, right }) => [left, right]);
+  const strength: "exact" | "candidate" = relations.some((r) => r.strength === "candidate")
+    ? "candidate"
+    : "exact";
+  return { members, strength };
+}
+
+/** Report every qualifying component before the screen's row cap. */
+export function buildReportChains(edges: readonly TimelineCorrelationEdge[]) {
+  const { components } = groupRelations(edges);
+  const offsetsByPair = new Map<string, number[]>();
+  const chains = Array.from(components.values(), (relations) => {
+    const { members, strength } = componentSummary(relations);
+    const edgeOffsets: number[] = [];
+    for (const { left, right } of relations) offsetsByPair.set(keyOf(left, right), edgeOffsets);
+    return { members: uniqueSortedStrings(members), strength, edgeOffsets };
+  });
+  // Revisit only the original input order so repeated observations keep their session offsets.
+  edges.forEach(({ fromId, toId }, offset) => {
+    const { left, right } = orderEndpoints(fromId, toId);
+    if (right !== null) offsetsByPair.get(keyOf(left, right))?.push(offset);
+  });
+  return chains;
+}
+
+export function buildCorrelationChains(
+  input: CorrelationChainInput,
+): CorrelationChainModel {
+  const itemsById = itemsByOriginId(input.items);
+  const { components, links, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges);
   const rows: CorrelationChain[] = [];
   for (const componentRelations of components.values()) {
-    const members = componentRelations.flatMap(({ left, right }) => [left, right]);
+    const { members, strength } = componentSummary(componentRelations);
     const smallest = members.reduce((a, b) => (a < b ? a : b));
-    const strength = componentRelations.reduce<"exact" | "candidate">(
-      (weakest, relation) =>
-        relation.strength === "candidate" ? "candidate" : weakest,
-      "exact",
-    );
     rows.push(
       toRow(
         keyOf("chain", smallest),

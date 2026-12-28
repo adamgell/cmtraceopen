@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
   queryEdges: vi.fn(),
+  report: vi.fn(),
+  viewBar: vi.fn(),
   rail: vi.fn(),
 }));
 
@@ -23,6 +25,7 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
   queryEventLogAnalysisEdges: mocks.queryEdges,
+  renderEventLogAnalysisReport: mocks.report,
   queryEventLogAnalysisGapSources: vi.fn(),
   queryEventLogAnalysisTimelineOrigins: vi.fn(),
 }));
@@ -36,7 +39,7 @@ vi.mock("./event-analysis-session", () => ({
 vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
 vi.mock("./ChannelPicker", () => ({ ChannelPicker: () => null }));
 vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
-vi.mock("./EvtxViewBar", () => ({ EvtxViewBar: () => null }));
+vi.mock("./EvtxViewBar", () => ({ EvtxViewBar: (props: unknown) => mocks.viewBar(props) ?? null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({ EvtxTimeline: () => null }));
 vi.mock("./EvtxInsightsRail", () => ({
@@ -353,6 +356,80 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       expect(rows.map(row => row.closest('[role="row"]')?.textContent?.includes("Linked")))
         .toEqual([false, false, true, true, true, true, true, true]);
     }
+  });
+
+  it.each(["replacement", "reload", "wrong revision", "file channels", "refused open"] as const)("offers Markdown only for the current published analysis (%s)", async (mode) => {
+    vi.useFakeTimers();
+    mocks.viewBar.mockReset();
+    mocks.report.mockReset().mockResolvedValue("# Event Logs report");
+    const report = () => mocks.viewBar.mock.lastCall?.[0]?.renderReport as ((signal?: AbortSignal) => Promise<string>) | undefined;
+    const signal = new AbortController().signal;
+    const gap = { source: "Security", kind: "accessDenied" as const, reason: "Access is denied (5)" };
+    const visible: EvtxRecord[] = [
+      { ...RECORD, id: 45 },
+      { ...RECORD, id: 46, originKind: "log" },
+      { ...RECORD, id: 47, eventRecordId: 102 },
+    ];
+    seed([{ ...RECORD, id: 44, channel: "Security" }, ...visible]);
+    // File opens clear the live read set. Security is still present in the file and filtered out.
+    if (mode === "file channels") useEvtxStore.setState({ loadedChannels: new Set<string>() });
+    useEvtxStore.setState({ filterSearch: "Example event", coverageDetails: [gap] });
+    useEvtxStore.getState().setTimeRange({ startMs: 0, endMs: 2 });
+    const result = analysisResult("report-session", 2);
+    const status = { ...result.status, revision: 7, logItems: 1, totalItems: 3, totalEdges: 1 };
+    mocks.buildAnalysis.mockResolvedValueOnce({
+      ...result, status,
+      initialPage: {
+        ...result.initialPage, ...status, revision: mode === "wrong revision" ? 6 : 7, nextOffset: 1,
+        items: [{ timestampMs: 1, severity: "info", message: RECORD.message,
+          origin: { kind: "event", inputOrdinal: 2, recordId: 102, source: RECORD.sourceLabel,
+            machine: RECORD.computer, channel: RECORD.channel, provider: RECORD.provider, eventId: RECORD.eventId } }],
+      },
+    });
+    render(<EventLogWorkspace />);
+    expect(report()).toBeUndefined();
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(mocks.buildAnalysis).toHaveBeenCalledWith(expect.objectContaining({ records: visible, coverageGaps: [gap] }));
+    expect(mocks.report).not.toHaveBeenCalled();
+    if (mode === "wrong revision") {
+      expect(report()).toBeUndefined();
+      return;
+    }
+    const renderReport = report();
+    expect(renderReport).toBeTypeOf("function");
+    await expect(renderReport?.(signal)).resolves.toBe("# Event Logs report");
+    expect(mocks.report.mock.calls[0][1]).toBe(signal);
+    expect(mocks.report.mock.calls).toEqual([[{
+      sessionId: status.sessionId, revision: 7, totalEdges: 1, inputOrdinals: [0, 2],
+      scope: { sourceMode: "files", window: [0, 1], filters: ["channel", "search"] },
+      coverageGaps: [gap],
+    }, signal]]);
+    if (mode === "refused open") {
+      // A failed preflight advances the generation without replacing the source or session.
+      act(() => { useEvtxStore.getState().beginSourceOpen().finish(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+      expect(mocks.closeAnalysis).not.toHaveBeenCalled();
+      await expect(renderReport?.()).rejects.toThrow(/analysis changed/i);
+      expect(mocks.report).toHaveBeenCalledTimes(1);
+      const renewed = report();
+      expect(renewed).toBeTypeOf("function");
+      expect(renewed).not.toBe(renderReport);
+      await expect(renewed?.(signal)).resolves.toBe("# Event Logs report");
+      expect(mocks.report).toHaveBeenCalledTimes(2);
+      expect(mocks.report.mock.calls[1]).toEqual(mocks.report.mock.calls[0]);
+      return;
+    }
+    mocks.viewBar.mockClear();
+    act(() => {
+      if (mode === "reload") {
+        useEvtxStore.setState((state) => ({ isLoading: true, loadGeneration: state.loadGeneration + 1 }));
+      } else {
+        useEvtxStore.setState({ records: visible.map((row) => ({ ...row })) });
+      }
+    });
+    expect(mocks.viewBar).toHaveBeenCalled();
+    expect(mocks.viewBar.mock.calls.every(([props]) => props.renderReport === undefined)).toBe(true);
   });
 
   it("passes the currently visible snapshot to one analysis session", async () => {

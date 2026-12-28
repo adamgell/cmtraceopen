@@ -15,6 +15,7 @@ import { EVTX_EXPORT_FORMATS } from "./evtx-export";
 import { defaultColumnConfig } from "./evtx-columns";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
+import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { EvtxRecord } from "./types";
 
@@ -273,14 +274,17 @@ describe("EvtxViewBar", () => {
     const items = await screen.findAllByRole("menuitem");
     expect(items.map((item) => item.textContent)).toEqual([
       ...EVTX_EXPORT_FORMATS.map((format) => format.label),
+      "Markdown report",
       "EVTX subset\u2026",
     ]);
     // Set off from the report formats by a divider that sits between them and the new item.
     const divider = requireSelector(".fui-MenuDivider");
     const follows = (a: Element, b: Element) =>
       Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(follows(items[EVTX_EXPORT_FORMATS.length - 1], divider)).toBe(true);
-    expect(follows(divider, items[EVTX_EXPORT_FORMATS.length])).toBe(true);
+    const report = screen.getByRole("menuitem", { name: "Markdown report" });
+    expect(report).toHaveAttribute("aria-disabled", "true");
+    expect(follows(report, divider)).toBe(true);
+    expect(follows(divider, screen.getByRole("menuitem", { name: /EVTX subset/ }))).toBe(true);
   });
 
   it("reorders a column and resets columns inside the Columns popover, with icon arrows", async () => {
@@ -321,6 +325,87 @@ describe("EvtxViewBar", () => {
       seedChannels();
       vi.mocked(save).mockReset().mockResolvedValue("/tmp/events.json");
       exportMock.stream.mockReset();
+    });
+
+    describe("Markdown report", () => {
+      const path = "/tmp/chosen-report.md";
+      const contents = "# Event report\n";
+      const choose = async () => {
+        await openExportMenu();
+        const item = screen.getByRole("menuitem", { name: "Markdown report" });
+        expect(item).not.toHaveAttribute("aria-disabled", "true");
+        await act(async () => { fireEvent.click(item); });
+      };
+
+      beforeEach(() => {
+        vi.mocked(save).mockResolvedValue(path);
+        vi.mocked(invoke).mockReset().mockResolvedValue(null);
+      });
+
+      it("writes only the rendered report to the chosen Markdown path", async ({ onTestFinished }) => {
+        const filePath = "/tmp/current.md";
+        const retiredSource = { path: "/tmp/retired.md", identity: "old" };
+        const { entries } = useLogStore.getState();
+        onTestFinished(() => useLogStore.setState({ entries }));
+        useLogStore.setState({ entries: [{
+          id: 1, lineNumber: 1, message: "earlier capture", filePath, retiredSource,
+          component: null, timestamp: null, timestampDisplay: null, severity: "Info",
+          thread: null, threadDisplay: null, sourceFile: null, format: "Plain", timezoneOffset: null,
+        }] });
+        const renderReport = vi.fn().mockResolvedValue(contents);
+        render(<EvtxViewBar nowEpoch={0} renderReport={renderReport} />);
+        await choose();
+        expect(save).toHaveBeenCalledWith({
+          defaultPath: "events.md",
+          filters: [{ name: "Markdown report", extensions: ["md"] }],
+        });
+        expect.soft(renderReport.mock.calls).toEqual([[expect.any(AbortSignal)]]);
+        expect(invoke).toHaveBeenCalledWith("evtx_write_markdown_report", {
+          path, contents, sourcePaths: [RECORD.sourceLabel, filePath, retiredSource.path],
+        });
+        expect(exportMock.stream).not.toHaveBeenCalled();
+      });
+
+      it("aborts the active renderer on Cancel export and discards its late result", async () => {
+        let finish!: (value: string) => void;
+        const pending = new Promise<string>((resolve) => { finish = resolve; });
+        const renderReport = vi.fn().mockResolvedValue(pending);
+        render(<EvtxViewBar nowEpoch={0} renderReport={renderReport} />);
+        await choose();
+        const signal = renderReport.mock.calls[0]?.[0] as AbortSignal | undefined;
+        expect.soft(signal?.aborted).toBe(false);
+        fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
+        expect.soft(signal?.aborted).toBe(true);
+        await act(async () => { finish(contents); });
+        expect(invoke).not.toHaveBeenCalled();
+        expect(requireSelector("[data-evtx-export-announcement]")).toHaveTextContent("Export cancelled");
+      });
+
+      it("skips rendering and writing when the save dialog is cancelled", async () => {
+        vi.mocked(save).mockResolvedValueOnce(null);
+        const renderReport = vi.fn().mockResolvedValue(contents);
+        render(<EvtxViewBar nowEpoch={0} renderReport={renderReport} />);
+        await choose();
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(renderReport).not.toHaveBeenCalled();
+        expect(invoke).not.toHaveBeenCalled();
+      });
+
+      it.each(["dialog", "rendering"])("drops a stale report during %s", async (stage) => {
+        let finish!: (value: string) => void;
+        const pending = new Promise<string>((resolve) => { finish = resolve; });
+        if (stage === "dialog") vi.mocked(save).mockReturnValueOnce(pending);
+        const renderReport = vi.fn().mockResolvedValue(stage === "rendering" ? pending : contents);
+        const { rerender } = render(<EvtxViewBar nowEpoch={0} renderReport={renderReport} />);
+        await choose();
+        expect(save).toHaveBeenCalledTimes(1);
+        const replacement = vi.fn().mockResolvedValue(contents);
+        rerender(<EvtxViewBar nowEpoch={0} renderReport={replacement} />);
+        await act(async () => { finish(stage === "dialog" ? path : contents); });
+        expect(renderReport).toHaveBeenCalledTimes(stage === "dialog" ? 0 : 1);
+        expect(replacement).not.toHaveBeenCalled();
+        expect(invoke).not.toHaveBeenCalled();
+      });
     });
 
     describe("with a transient time range or record scope", () => {
@@ -536,7 +621,7 @@ describe("EVTX subset menu entry", () => {
     render(<EvtxViewBar nowEpoch={0} />);
     const items = await openExportMenu();
     expect(items.map((item) => item.textContent)).toEqual(
-      EVTX_EXPORT_FORMATS.map((format) => format.label),
+      [...EVTX_EXPORT_FORMATS.map((format) => format.label), "Markdown report"],
     );
     expect(screen.queryByRole("menuitem", { name: /EVTX subset/ })).toBeNull();
     expect(document.querySelector(".fui-MenuDivider")).toBeNull();

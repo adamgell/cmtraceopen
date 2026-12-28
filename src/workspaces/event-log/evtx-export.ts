@@ -1,5 +1,47 @@
+import type { EventLogAnalysisReportInput } from "../../lib/commands";
 import { isCanonicalRecordId } from "./evtx-coverage";
-import type { EvtxRecord } from "./types";
+import { EVTX_LEVELS, fieldQueryError, quickFilterApplies, type VisibleRecordsInput } from "./evtx-filter";
+import { EVTX_TIME_WINDOW_MS, type EvtxRecord } from "./types";
+
+type ReportScope = EventLogAnalysisReportInput["scope"];
+
+/** Send filter categories only. The native session already holds the matching records. */
+export function eventLogReportScope(
+  sourceMode: ReportScope["sourceMode"],
+  input: VisibleRecordsInput,
+  availableChannels: Iterable<string>,
+): ReportScope | undefined {
+  const { timeRange, timeWindow, nowEpoch, quickFilter } = input;
+  const filters: ReportScope["filters"] = [];
+  for (const channel of availableChannels) {
+    if (!input.selectedChannels.has(channel)) {
+      filters.push("channel");
+      break;
+    }
+  }
+  if (input.filterLevels.size !== EVTX_LEVELS.length) filters.push("level");
+  if (input.filterEventIds.trim()) filters.push("eventId");
+  if (input.filterSearch.trim() && fieldQueryError(input.filterSearch) === null) filters.push("search");
+  if (quickFilter?.query.trim() && quickFilterApplies(quickFilter)) filters.push("quickFilter");
+  if (input.scopeRecords !== null) filters.push("recordScope");
+
+  const scope: ReportScope = { sourceMode, filters, window: null };
+  if (timeRange !== null) {
+    // The brush is half-open and can have fractional boundaries. Native epochs are integer ms.
+    const first = Math.ceil(timeRange.startMs);
+    const last = Math.ceil(timeRange.endMs) - 1;
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first > last) return undefined;
+    scope.window = [first, last];
+  }
+  // The event window has no upper bound and does not constrain open text-log entries.
+  if (timeWindow && timeWindow !== "all") {
+    if (nowEpoch === undefined) return undefined;
+    const since = Math.ceil(nowEpoch - EVTX_TIME_WINDOW_MS[timeWindow]);
+    if (!Number.isSafeInteger(since)) return undefined;
+    scope.eventSince = since;
+  }
+  return scope;
+}
 
 export const EVTX_EXPORT_FORMATS = [
   { value: "csv", label: "CSV", extension: "csv" },
