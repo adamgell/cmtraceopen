@@ -7,10 +7,12 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Badge, tokens } from "@fluentui/react-components";
+import { Badge, Link, tokens } from "@fluentui/react-components";
 import {
   ArrowSync12Regular,
   ErrorCircle12Regular,
+  Heart16Filled,
+  Open12Regular,
   Warning12Regular,
 } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -956,7 +958,8 @@ export function StatusBar() {
         <>
           <div
             style={{
-              minWidth: 0,
+              flex: 1,
+              minWidth: "25%",
               display: "flex",
               alignItems: "center",
               gap: "8px",
@@ -992,7 +995,7 @@ export function StatusBar() {
               display: "flex",
               alignItems: "center",
               gap: "10px",
-              flexShrink: 0,
+              minWidth: 0,
             }}
           >
             {graphApiIndicator && (
@@ -1001,6 +1004,7 @@ export function StatusBar() {
                   display: "flex",
                   alignItems: "center",
                   gap: "4px",
+                  flexShrink: 0,
                 }}
                 title={graphApiIndicator.title}
               >
@@ -1045,6 +1049,27 @@ export function StatusBar() {
           </div>
         </>
       </WorkspaceStatusBarContent>
+      <Link
+        href="https://github.com/sponsors/adamgell"
+        target="_blank"
+        rel="noopener noreferrer"
+        title="Sponsor @adamgell on GitHub"
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "4px",
+          flexShrink: 0,
+          borderInlineStart: "1px solid currentColor",
+          paddingInlineStart: "10px",
+          color: foreground,
+          fontSize: "12px",
+          fontWeight: tokens.fontWeightSemibold,
+        }}
+      >
+        <Heart16Filled aria-hidden="true" />
+        Sponsor on GitHub
+        <Open12Regular aria-hidden="true" />
+      </Link>
     </div>
   );
 }

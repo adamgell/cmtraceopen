@@ -277,6 +277,17 @@ describe("status bar chrome", () => {
     cleanup();
   });
 
+  it("links to GitHub Sponsors from the global status bar", () => {
+    render(<StatusBar />);
+
+    const link = screen.getByRole("link", { name: "Sponsor on GitHub" });
+    expect(screen.getByTestId("global-status-bar")).toContainElement(link);
+    expect(link).toHaveAttribute("href", "https://github.com/sponsors/adamgell");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(link.querySelector('svg:not([aria-hidden="true"])')).toBeNull();
+  });
+
   it("renders 24px tall on the brand background with no top border", () => {
     render(<StatusBar />);
 
