@@ -548,6 +548,32 @@ describe("scopeForFinding", () => {
     scopeForFinding(finding, rows, bounded);
   const names = (list: EvtxRecord[]) => list.map((r) => r.id);
 
+  it("withholds a contradictory unsafe EventRecordID even at the correct input position", () => {
+    const recordIdText = "9007199254740996";
+    const row = record(1, { eventRecordId: Number("9007199254740994"), eventRecordIdText: recordIdText });
+    const submitted = [row];
+    const finding = findingWith(evidence({ inputRecordIndex: 0, recordId: Number(recordIdText), recordIdText }));
+    const scope = find(finding, submitted);
+    expect.soft(scope.records).toEqual([]);
+    expect.soft(scope.references).toEqual([]);
+    expect.soft(scope.counts).toMatchObject({ unattributed: 1, notLoaded: 0, ambiguous: 0 });
+    expect(findingForRecord([finding], row, submitted)).toBeNull();
+  });
+
+  it.each(["omitted", "null"])("withholds an unsafe citation with %s record ID text", (kind) => {
+    const text = "9007199254740992";
+    const row = record(1, { eventRecordId: Number(text), eventRecordIdText: text });
+    const submitted = [row];
+    const ref = { inputRecordIndex: 0, recordId: Number("9007199254740993") };
+    expect(ref.recordId).toBe(row.eventRecordId);
+    const finding = findingWith(evidence(kind === "omitted" ? ref : { ...ref, recordIdText: null }));
+    const scope = find(finding, submitted);
+    expect.soft(scope.records).toEqual([]);
+    expect.soft(scope.references).toEqual([]);
+    expect.soft(scope.counts).toMatchObject({ unattributed: 1, notLoaded: 0, ambiguous: 0 });
+    expect(findingForRecord([finding], row, submitted)).toBeNull();
+  });
+
   it.each(["9007199254740993", "18446744073709551615", "0001001"])(
     "preserves exact EventRecordID text %s in both directions",
     (text) => {
