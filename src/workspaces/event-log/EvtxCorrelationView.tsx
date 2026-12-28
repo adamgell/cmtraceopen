@@ -542,6 +542,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const selectionLost = lostChainId !== null && chain !== null && !returned && !selectionPending;
   useEffect(() => {
     if (model === null || data.updating || awaitingSelection) return;
+    const current = useEvtxCorrelationStore.getState();
+    if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen) return;
     if (unplacedOpen) {
       setLostChainId(null);
       if (!showPane) selectChain(reconciled.selectedId);

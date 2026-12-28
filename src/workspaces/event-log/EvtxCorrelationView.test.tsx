@@ -5,6 +5,7 @@
  * real chain model and handed to the view through its provider, so the hook is not under test here
  * (useEvtxCorrelation.test.tsx has it).
  */
+import { Profiler } from "react";
 import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
@@ -361,6 +362,38 @@ describe("the overview strip in the view (spec 8.11)", () => {
 });
 
 describe("Not placed in Correlation", () => {
+  it("keeps a newer Not placed request made during the first commit", () => {
+    const original = { ...recordFor(3), timestampEpoch: null };
+    const records = [recordFor(1), recordFor(2), original];
+    seedStore(records);
+    const origin = eventItem(3, T0).origin;
+    if (origin.kind !== "event") throw new Error("Expected event fixture");
+    const item: UnplacedItem = {
+      reason: "missingTimestamp",
+      origin: { ...origin, inputOrdinal: 2 },
+      message: "Message omitted by the preview limit",
+      messageProjected: true,
+    };
+    const data = pairData({ builtFor: "session:1", unplacedList: { items: [item], total: 1 } });
+    render(
+      <EvtxCorrelationProvider value={data}>
+        <Profiler id="correlation" onRender={(_, phase) => {
+          if (phase === "mount") useEvtxCorrelationStore.getState().showUnplaced();
+        }}>
+          <EvtxCorrelationView messageSource={{ key: "session:1", records, entries: [] }} />
+        </Profiler>
+      </EvtxCorrelationProvider>,
+    );
+
+    const option = screen.getByRole("option", { name: /^Not placed/ });
+    expect.soft(useEvtxCorrelationStore.getState().unplacedOpen).toBe(true);
+    expect.soft(option).toHaveAttribute("aria-selected", "true");
+    expect.soft(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", option.id);
+    const pane = screen.getByTestId("unplaced-pane");
+    fireEvent.click(within(pane).getByRole("button", { name: "Show full message" }));
+    expect(within(pane).getByRole("region", { name: "Full message" })).toHaveTextContent(original.message);
+  });
+
   it.each(["copy", "open", "outside"] as const)("respects pane action focus across sessions (%s)", (target) => {
     render(<button type="button">Outside Correlation</button>);
     const outside = screen.getByRole("button", { name: "Outside Correlation" });
@@ -669,6 +702,24 @@ describe("the chain list (spec 8.11)", () => {
     expect(rows()[0]).toHaveAttribute("aria-selected", "true");
     expect(rows().filter((row) => row.getAttribute("aria-selected") === "true")).toHaveLength(1);
     await waitFor(() => expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(requireFixture(data.model?.chains[0]).id));
+  });
+
+  it("keeps a newer explicit chain request made during the first commit", () => {
+    const data = mixedData();
+    const wanted = requireFixture(data.model?.chains[1]);
+    render(
+      <EvtxCorrelationProvider value={data}>
+        <Profiler id="correlation" onRender={(_, phase) => {
+          if (phase === "mount") useEvtxCorrelationStore.getState().selectChain(wanted.id);
+        }}>
+          <EvtxCorrelationView />
+        </Profiler>
+      </EvtxCorrelationProvider>,
+    );
+
+    expect.soft(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
+    expect.soft(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", wanted.id);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(requireFixture(wanted.title));
   });
 
   it("honours a chain selected from outside the view", () => {
