@@ -28,6 +28,7 @@ import { channelColorIndices, textLogChannelNames } from "./evtx-channel-order";
 import { evtxRowMinWidth, EvtxTimelineHeader, EvtxTimelineRow } from "./EvtxTimelineRow";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { sortForGrid } from "./evtx-row-order";
+import { recordLinkStatus, type RecordLinkCounts } from "./evtx-origin-links";
 
 function evtxRecordKeys(records: readonly EvtxRecord[]): Map<number, string> {
   const keys = new Map<number, string>();
@@ -44,9 +45,11 @@ function evtxRecordKeys(records: readonly EvtxRecord[]): Map<number, string> {
 export function EvtxTimeline({
   nowEpoch,
   selectionRecords,
+  linkCounts,
 }: {
   nowEpoch?: number;
   selectionRecords?: readonly EvtxRecord[];
+  linkCounts?: RecordLinkCounts;
 } = {}) {
   const [liveNowEpoch, setLiveNowEpoch] = useState(() => Date.now());
   useEffect(() => {
@@ -82,7 +85,9 @@ export function EvtxTimeline({
   const toggleGroup = useEvtxStore((s) => s.toggleGroup);
   const columnConfig = useEvtxStore((s) => s.columnConfig);
   const isTableActive = useEvtxLayoutStore((s) => s.activeView === "table");
+  const showLinks = isTableActive && columnConfig.order.includes("links");
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
+  const revealSequence = useEvtxStore((s) => s.revealSequence);
   const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
   const markersByFile = useMarkerStore((s) => s.markersByFile);
   const logListFontSize = useUiStore((s) => s.logListFontSize);
@@ -289,6 +294,7 @@ export function EvtxTimeline({
   // the record's identity, not its id: a merge renumbers every id, and a live-tail batch must not
   // scroll the grid when only the numbering changed.
   const lastScrolledRowKeyRef = useRef<string | null>(null);
+  const lastRevealRef = useRef(revealSequence);
   useEffect(() => {
     if (selectedRowIndex === undefined || selectedRowKey === undefined) {
       // Keep the focused header in view when the same selected child reappears.
@@ -299,10 +305,11 @@ export function EvtxTimeline({
     }
     // Table stays mounted in other views. Defer the scroll until its viewport is visible.
     if (!isTableActive) return;
-    if (lastScrolledRowKeyRef.current === selectedRowKey) return;
+    if (lastScrolledRowKeyRef.current === selectedRowKey && lastRevealRef.current === revealSequence) return;
     lastScrolledRowKeyRef.current = selectedRowKey;
+    lastRevealRef.current = revealSequence;
     virtualizer.scrollToIndex(selectedRowIndex, { align: "auto" });
-  }, [isTableActive, selectedRowIndex, selectedRowKey, virtualizer]);
+  }, [isTableActive, revealSequence, selectedRowIndex, selectedRowKey, virtualizer]);
 
   const virtualRows = virtualizer.getVirtualItems();
   // Focusing an overscan row on Tab would scroll it into view.
@@ -526,6 +533,9 @@ export function EvtxTimeline({
                 key={uiRowKeys[virtualRow.index] ?? virtualRow.key}
                 ref={measureRow}
                 record={record}
+                linkStatus={showLinks && record.originKind !== "log"
+                  ? (linkCounts ? recordLinkStatus(linkCounts, record) : { kind: "unknown" })
+                  : undefined}
                 channelIndex={record.originKind === "log" ? undefined : channelIndices.get(record.channel)}
                 dataIndex={virtualRow.index}
                 isSelected={selectedRecordId === record.id}

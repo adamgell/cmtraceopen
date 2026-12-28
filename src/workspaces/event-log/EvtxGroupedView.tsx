@@ -372,7 +372,7 @@ export interface EvtxGroupedTableProps {
    * edge index may supply it: the edges the UI holds are a bounded preview, and a badge derived
    * from a prefix would leave linked events unmarked. Omitted, no event is badged.
    */
-  linkedRecordIds?: ReadonlySet<number>;
+  linkedRecords?: ReadonlySet<EvtxRecord>;
   /** The selected record (the store's `selectedRecordId`, shared by every view). */
   selectedRecordId?: number | null;
   /** Selects an expanded event: clicking its row, or Enter or Space on it (spec 9). */
@@ -390,7 +390,7 @@ export function EvtxGroupedTable({
   metrics,
   theme,
   onShowAll,
-  linkedRecordIds,
+  linkedRecords,
   selectedRecordId = null,
   onSelectRecord,
   onNavigationChange,
@@ -805,7 +805,7 @@ export function EvtxGroupedTable({
 
   const renderItem = (row: Extract<GroupedRow, { kind: "item" }>, index: number) => {
     const { record } = row;
-    const linked = linkedRecordIds?.has(record.id) ?? false;
+    const linked = linkedRecords?.has(record) ?? false;
     const selected = record.id === selectedRecordId;
     const ink = selected ? visual.selection.foreground : palette.items.ink;
     const secondary = selected ? visual.selection.foreground : palette.items.secondary;
@@ -1003,12 +1003,12 @@ export interface EvtxGroupedViewProps {
   records: EvtxRecord[];
   /** The workspace clock snapshot: a finite time window ends here. */
   nowEpoch: number;
-  linkedRecordIds?: ReadonlySet<number>;
+  linkedRecords?: ReadonlySet<EvtxRecord>;
   onNavigationChange?: (records: readonly EvtxRecord[]) => void;
 }
 
 /** The Grouped view, wired to the Event Logs stores. */
-export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds, onNavigationChange }: EvtxGroupedViewProps) {
+export function EvtxGroupedView({ records, nowEpoch, linkedRecords, onNavigationChange }: EvtxGroupedViewProps) {
   const loadedRecords = useEvtxStore((s) => s.records);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const groupBy = useEvtxStore((s) => s.groupBy);
@@ -1130,7 +1130,7 @@ export function EvtxGroupedView({ records, nowEpoch, linkedRecordIds, onNavigati
       metrics={metrics}
       theme={theme}
       onShowAll={showAll}
-      linkedRecordIds={settled.records === records ? linkedRecordIds : undefined}
+      linkedRecords={settled.records === records ? linkedRecords : undefined}
       selectedRecordId={selectedRecordId}
       onSelectRecord={selectRecordAndShowDetails}
       onNavigationChange={onNavigationChange}

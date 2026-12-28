@@ -2,6 +2,39 @@ use super::*;
 use cmtraceopen_parser::unified_timeline::origin_id;
 
 #[test]
+fn origin_lookup_accepts_10k_ids_and_counts_misses_toward_the_row_limit() {
+    let session = finalized_session(vec![record(42, 300, "same observation"); 2]);
+    let page = session.page(0, 1_000).unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(session.page(0, 1_001).is_err());
+
+    // Finalization assigns distinct occurrence IDs even to identical event records.
+    let first_id = origin_id(&page.items[0].origin);
+    let second_id = origin_id(&page.items[1].origin);
+    assert_ne!(first_id, second_id);
+    let mut ids = (0..9_998)
+        .map(|n| format!("missing|{n}"))
+        .collect::<Vec<_>>();
+    ids.extend([first_id, second_id]);
+    assert_eq!(ids.len(), 10_000);
+
+    let reply = session
+        .timeline_origins(page.revision, &ids, 0, 0)
+        .expect("origin lookup must accept 10,000 compact IDs");
+    assert!(reply.not_found_ids == ids[..9_998]);
+    assert_eq!(reply.items, page.items);
+    assert_eq!(reply.items.len() + reply.not_found_ids.len(), 10_000);
+    assert_eq!(reply.omitted_by, None);
+    assert_eq!(reply.next_offset, None);
+    assert_eq!(reply.next_occurrence_offset, 0);
+
+    ids.push(ids[0].clone());
+    assert!(session
+        .timeline_origins(page.revision, &ids, 0, 0)
+        .is_err_and(|error| error.contains("at most")));
+}
+
+#[test]
 fn origin_lookup_rejects_a_batch_that_cannot_fit_its_continuation() {
     let session = finalized_session(Vec::new());
     let status = session.status();
@@ -118,6 +151,78 @@ fn assert_record_index(reference: &EvidenceRef, expected: Option<usize>) {
 }
 
 #[test]
+fn archive_text_diagnosis_keeps_session_ordinals_across_appends() {
+    for collision in [true, false] {
+        let mut session = EventLogAnalysisSession::new("archive-ordinal".into());
+        let mut archive = record(73, 7, "Enrollment failed with error 0x80070005");
+        archive.origin_kind = EvtxOriginKind::Log;
+        archive.source_label = "App.log".into();
+        let mut standalone = evtx_log_entry(archive.clone());
+        standalone.message = "Standalone failed with error 0x80070005".into();
+        let entries = if collision { vec![standalone] } else { vec![] };
+        session
+            .append(vec![record(42, 20, "ordinary")], entries)
+            .unwrap();
+        session.append(vec![archive], vec![]).unwrap();
+        session.finalize().unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+
+        let index = |reference: &EvidenceRef| {
+            let wire = serde_json::to_value(reference).unwrap();
+            assert_eq!(wire["kind"], "textLog");
+            assert_eq!(wire["value"]["entryId"], 73);
+            wire["value"]["archiveRecordIndex"].as_u64()
+        };
+        let direct = |prefix: &str| {
+            let finding = summary
+                .findings
+                .iter()
+                .find(|finding| finding.summary.starts_with(prefix))
+                .unwrap();
+            index(&finding.evidence[0])
+        };
+        if collision {
+            assert_eq!(direct("Standalone"), None);
+        }
+        assert_eq!(direct("Enrollment"), Some(1));
+        assert_eq!(summary.evidence.len(), 1);
+        assert_eq!(index(&summary.evidence[0]), (!collision).then_some(1));
+    }
+}
+
+#[test]
+fn archive_text_diagnosis_withholds_ordinals_for_invalid_record_identity() {
+    for (numeric, text) in [
+        (73, "74"),
+        (73, "not-decimal"),
+        (9_007_199_254_740_992, "73"),
+    ] {
+        let mut archive = record(73, 7, "Enrollment failed with error 0x80070005");
+        archive.origin_kind = EvtxOriginKind::Log;
+        archive.source_label = "App.log".into();
+        archive.event_record_id = numeric;
+        archive.event_record_id_text = Some(text.into());
+        let session = finalized_session(vec![archive]);
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+        let finding = summary
+            .findings
+            .iter()
+            .find(|finding| finding.summary.starts_with("Enrollment"))
+            .expect("the archive diagnostic must survive an invalid identity");
+
+        for evidence in [&finding.evidence, &summary.evidence] {
+            let [EvidenceRef::TextLog(reference)] = evidence.as_slice() else {
+                panic!("expected one text-log citation for {text}");
+            };
+            assert_eq!(
+                reference.archive_record_index, None,
+                "record ID text {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn diagnosis_input_record_index_counts_records_across_appends_and_skips() {
     let mut session = EventLogAnalysisSession::new("test-session".into());
     let mut malformed = mdm_success_record(2);
@@ -158,28 +263,31 @@ fn diagnosis_input_record_index_counts_records_across_appends_and_skips() {
             vec![EventLogAnalysisRecordInput {
                 record: projected,
                 original_serialized_bytes: Some(12 * 1024 * 1024),
+                message_omitted: false,
             }],
             Vec::new(),
         )
         .unwrap();
+    let mut missing_status = mdm_success_record(9);
+    missing_status.event_data.clear();
     session
-        .append(vec![mdm_success_record(9)], Vec::new())
+        .append(vec![missing_status, mdm_success_record(10)], Vec::new())
         .unwrap();
     session.finalize().unwrap();
     let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
     assert_eq!(summary.events.len(), 3);
-    for (event, index) in summary.events.iter().zip([0, 5, 6]) {
+    for (event, index) in summary.events.iter().zip([0, 6, 7]) {
         assert_record_index(&event.evidence[0], Some(index));
     }
     let finding = &summary.events[1].findings[0];
-    assert_record_index(&finding.evidence[0], Some(5));
-    assert_record_index(&finding.coverage_gaps[0].evidence[0], Some(5));
+    assert_record_index(&finding.evidence[0], Some(6));
+    assert_record_index(&finding.coverage_gaps[0].evidence[0], Some(6));
     let gap = summary
         .coverage_gaps
         .iter()
         .find(|gap| !gap.evidence.is_empty())
         .unwrap();
-    assert_record_index(&gap.evidence[0], Some(5));
+    assert_record_index(&gap.evidence[0], Some(6));
     let text = summary
         .evidence
         .iter()

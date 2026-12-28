@@ -112,16 +112,25 @@ impl EvidenceRef {
         }
     }
 
-    // Reused event numbers can lead to different citations at one navigation target.
+    fn set_input_record_index(&mut self, index: Option<u32>) {
+        match self {
+            Self::Event(event) => event.input_record_index = index,
+            Self::TextLog(text) => text.archive_record_index = index,
+            _ => {}
+        }
+    }
+
+    // Distinct input records can share the same source coordinates.
     fn insert_summary<'a>(&'a self, evidence: &mut SummaryEvidence<'a>) {
         let (activity, index) = match self {
             Self::Event(event) => (event.activity_id.as_deref(), event.input_record_index),
+            Self::TextLog(text) => (None, text.archive_record_index),
             _ => (None, None),
         };
         let (slot, unique_index) = evidence
             .entry((self.stable_id(), activity))
             .or_insert((self, index));
-        // Findings revisit event citations. Once ambiguous, the aggregate stays unlinked.
+        // Findings revisit citations. Once ambiguous, the aggregate stays unlinked.
         if *unique_index != index {
             *unique_index = None;
         }
@@ -159,6 +168,9 @@ pub struct TextLogEvidenceRef {
     pub file_path: String,
     pub line_number: u32,
     pub entry_id: u64,
+    /// Zero-based archive record position, absent for standalone or ambiguous citations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_record_index: Option<u32>,
 }
 
 impl TextLogEvidenceRef {
@@ -1491,51 +1503,65 @@ pub fn event_data_summary_value(value: &str) -> Cow<'_, str> {
 /// structured spelling is "name=value". Compare the two to locate the real
 /// separator even when the provider name itself contains ':' or '='.
 fn mask_clipped_event_values(message: &mut String, fields: &[String]) {
-    if message.len() > MAX_REDACTION_TEXT_BYTES || !message.contains("...") {
-        return;
-    }
-    let mut offset = 0;
-    for field in fields.iter().take(5) {
-        let rest = &message[offset..];
+    let mut fields = fields.iter();
+    let masked = mask_clipped_event_summary(message, |rest| {
+        let field = fields.next()?;
         let name_len = field
             .bytes()
             .zip(rest.bytes())
             .take_while(|(a, b)| a == b)
             .count();
-        let Some(value) = field
-            .get(name_len..)
-            .and_then(|tail| tail.strip_prefix('='))
-        else {
+        let name = field.get(..name_len)?;
+        let value = field.get(name_len..)?.strip_prefix('=')?;
+        Some((name, value))
+    });
+    if let Cow::Owned(masked) = masked {
+        *message = masked;
+    }
+}
+
+/// Mask clipped fallback values using the original structured fields. The callback
+/// receives the remaining summary so normalized assignments can recover their names.
+pub fn mask_clipped_event_summary<'m, 'f>(
+    message: &'m str,
+    mut next_field: impl FnMut(&str) -> Option<(&'f str, &'f str)>,
+) -> Cow<'m, str> {
+    let mut masked = Cow::Borrowed(message);
+    if message.len() > MAX_REDACTION_TEXT_BYTES || !message.contains("...") {
+        return masked;
+    }
+    let mut offset = 0;
+    for _ in 0..5 {
+        let rest = &message[offset..];
+        let Some((name, value)) = next_field(rest) else {
             break;
         };
-        let Some(rendered) = rest
-            .get(name_len..)
-            .and_then(|tail| tail.strip_prefix(": "))
-        else {
+        let Some(rendered) = rest.strip_prefix(name).and_then(|s| s.strip_prefix(": ")) else {
             break;
         };
         let preview = event_data_summary_value(value);
         let Some(tail) = rendered.strip_prefix(preview.as_ref()) else {
             break;
         };
-        let last = tail.is_empty();
-        if !last && !tail.starts_with("; ") {
+        if !tail.is_empty() && !tail.starts_with("; ") {
             break;
         }
-        let start = offset + name_len + 2;
+        let start = offset + name.len() + 2;
         let end = start + preview.len();
-        // A truncated account may have lost the suffix that identifies it.
-        // Keep the complete structured field for projection and error matching.
+        // Compare before clipping so the identifying suffix is still available.
         if matches!(preview, Cow::Owned(_))
             && event_data_summary_value(&redact_event_message(value)) != preview
         {
-            message.replace_range(start..end, &" ".repeat(preview.len()));
+            masked
+                .to_mut()
+                .replace_range(start..end, &" ".repeat(preview.len()));
         }
-        if last {
+        if tail.is_empty() {
             break;
         }
         offset = end + 2;
     }
+    masked
 }
 
 type RenderedFields<'a> = BTreeMap<String, Vec<Cow<'a, str>>>;
@@ -3097,6 +3123,14 @@ fn adapt_event_entry_for_family(
 }
 /// Adapts an existing normalized text-log entry without asserting that neutral lines are failures.
 pub fn adapt_log_entry(entry: LogEntry) -> Option<DiagnosisFinding> {
+    adapt_log_entry_with_record_index(entry, None)
+}
+
+/// Preserves the submitted record position when the text came from an archive.
+pub fn adapt_log_entry_with_record_index(
+    entry: LogEntry,
+    archive_record_index: Option<u32>,
+) -> Option<DiagnosisFinding> {
     let evidence = EvidenceRef::from_text_log(TextLogEvidenceRef {
         source: entry
             .source_file
@@ -3105,6 +3139,7 @@ pub fn adapt_log_entry(entry: LogEntry) -> Option<DiagnosisFinding> {
         file_path: entry.file_path.clone(),
         line_number: entry.line_number,
         entry_id: entry.id,
+        archive_record_index,
     });
     let mut diagnostic_text = entry.message.clone();
     for value in [entry.result_code.as_deref(), entry.gle_code.as_deref()]
@@ -4135,9 +4170,7 @@ pub fn summarize_cross_source(
         .into_values()
         .map(|(reference, index)| {
             let mut reference = reference.clone();
-            if let EvidenceRef::Event(event) = &mut reference {
-                event.input_record_index = index;
-            }
+            reference.set_input_record_index(index);
             reference
         })
         .collect();
@@ -4160,9 +4193,7 @@ pub fn summarize_cross_source(
             if later.evidence.get(position) == Some(&*reference) {
                 continue;
             }
-            if let EvidenceRef::Event(event) = reference {
-                event.input_record_index = None;
-            }
+            reference.set_input_record_index(None);
         }
         true
     });

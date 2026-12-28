@@ -8,6 +8,10 @@ export const themeSeverityPalettes: Record<ThemeId, LogSeverityPalette> = {
     info: { background: "#FFFFFF", text: "#111827" },
     success: { background: "#DCFCE7", text: "#14532D" },
     highlightDefault: "#FDE68A",
+    sequential: [
+      "#d1e9f9", "#8fcbf3", "#4eabe9", "#1b93e3",
+      "#106aa6", "#074c7a", "#04314f",
+    ],
     mergeColors: [
       "#2563eb", "#dc2626", "#16a34a", "#9333ea",
       "#ea580c", "#0891b2", "#c026d3", "#854d0e",
@@ -44,6 +48,10 @@ export const themeSeverityPalettes: Record<ThemeId, LogSeverityPalette> = {
     info: { background: "#1E1E1E", text: "#D4D4D4" },
     success: { background: "#14532D", text: "#86EFAC" },
     highlightDefault: "#854D0E",
+    sequential: [
+      "#0d3a58", "#125480", "#156fab", "#34a0e8",
+      "#60baf6", "#89cefc", "#d1ecfe",
+    ],
     mergeColors: [
       "#60a5fa", "#f87171", "#4ade80", "#c084fc",
       "#fb923c", "#22d3ee", "#e879f9", "#d97706",
@@ -80,6 +88,10 @@ export const themeSeverityPalettes: Record<ThemeId, LogSeverityPalette> = {
     info: { background: "#000000", text: "#FFFFFF" },
     success: { background: "#000000", text: "#00FF00" },
     highlightDefault: "#00FF00",
+    sequential: [
+      "#013a4d", "#005774", "#01769d", "#02a4da",
+      "#0dc1fd", "#6bdaff", "#d3f4ff",
+    ],
     mergeColors: [
       "#00BFFF", "#FF4500", "#00FF00", "#FF00FF",
       "#FFA500", "#00FFFF", "#FF69B4", "#FFD700",
@@ -116,6 +128,10 @@ export const themeSeverityPalettes: Record<ThemeId, LogSeverityPalette> = {
     info: { background: "#FFFFFF", text: "#000000" },
     success: { background: "#92D050", text: "#000000" },
     highlightDefault: "#FFFF00",
+    sequential: [
+      "#dce7f2", "#aec6de", "#82a7cc", "#5887b6",
+      "#375a7d", "#26405a", "#18293a",
+    ],
     mergeColors: [
       "#2563eb", "#dc2626", "#16a34a", "#9333ea",
       "#ea580c", "#0891b2", "#c026d3", "#854d0e",
@@ -152,6 +168,10 @@ export const themeSeverityPalettes: Record<ThemeId, LogSeverityPalette> = {
     info: { background: "#002B36", text: "#839496" },
     success: { background: "#073642", text: "#90A115" },
     highlightDefault: "#586E75",
+    sequential: [
+      "#0d4c79", "#1266a2", "#1f81c7", "#429dde",
+      "#78b7e4", "#a9d3f1", "#d8edfc",
+    ],
     mergeColors: [
       "#268BD2", "#DC322F", "#859900", "#6C71C4",
       "#CB4B16", "#2AA198", "#D33682", "#B58900",
@@ -188,6 +208,10 @@ export const themeSeverityPalettes: Record<ThemeId, LogSeverityPalette> = {
     info: { background: "#2E3440", text: "#D8DEE9" },
     success: { background: "#3B4252", text: "#A3BE8C" },
     highlightDefault: "#4C566A",
+    sequential: [
+      "#1c4049", "#2b5b67", "#3f8b9e", "#60a8ba",
+      "#8dc1ce", "#b7dbe4", "#e7f3f6",
+    ],
     mergeColors: [
       "#88C0D0", "#BF616A", "#A3BE8C", "#B48EAD",
       "#D08770", "#8FBCBB", "#5E81AC", "#EBCB8B",
@@ -224,6 +248,10 @@ export const themeSeverityPalettes: Record<ThemeId, LogSeverityPalette> = {
     info: { background: "#282A36", text: "#F8F8F2" },
     success: { background: "#44475A", text: "#50FA7B" },
     highlightDefault: "#6272A4",
+    sequential: [
+      "#0f3c45", "#145a68", "#1b7a8d", "#20a2bc",
+      "#19bedf", "#62dff8", "#d4f7fe",
+    ],
     mergeColors: [
       "#8BE9FD", "#FF5555", "#50FA7B", "#BD93F9",
       "#FFB86C", "#FF79C6", "#6272A4", "#F1FA8C",

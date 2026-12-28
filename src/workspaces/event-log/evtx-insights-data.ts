@@ -22,6 +22,7 @@ import type {
   DiagnosisEventEvidence,
   DiagnosisFinding,
   DiagnosisSummary,
+  DiagnosisTextLogEvidence,
   EvtxLevel,
   EvtxRecord,
 } from "./types";
@@ -274,6 +275,22 @@ export function buildEvidenceIndex(records: readonly EvtxRecord[]) {
   };
 }
 
+/** Archive positions address the submitted records. Display paths may have been masked. */
+export function archiveRecordForEvidence(
+  value: Pick<DiagnosisTextLogEvidence, "archiveRecordIndex" | "entryId" | "lineNumber">,
+  submitted: readonly EvtxRecord[],
+): EvtxRecord | null {
+  const { archiveRecordIndex: index, entryId, lineNumber } = value;
+  if (index === undefined || !Number.isSafeInteger(index) || index < 0 || index >= submitted.length) return null;
+  const record = submitted[index];
+  if (record?.originKind !== "log" || !Number.isSafeInteger(record.id) || record.id < 0) return null;
+  if (!Number.isSafeInteger(entryId) || entryId < 0 || record.eventRecordId !== entryId ||
+      lineNumber !== Math.min(entryId, 0xffff_ffff)) return null;
+  const text = record.eventRecordIdText;
+  if (text != null && (typeof text !== "string" || isMalformedEngineIdentity(text, entryId))) return null;
+  return record;
+}
+
 /** Only the original submitted array gives a native position meaning. Display fields are labels. */
 function recordForEvidence(
   value: DiagnosisEventEvidence,
@@ -290,7 +307,9 @@ function recordForEvidence(
   // The native adapter preserves supplied decimal text, including leading zeroes. Unsafe
   // numeric IDs travel as a stand-in on input, so compare the reply to the exact text.
   const exact = text ?? String(numeric);
-  if ((value.recordIdText ?? String(value.recordId)) !== exact || value.recordId !== Number(exact)) return null;
+  if (value.recordIdText == null && !Number.isSafeInteger(value.recordId)) return null;
+  if (value.recordId !== numeric || value.recordId !== Number(exact) ||
+      (value.recordIdText ?? String(value.recordId)) !== exact) return null;
   const fallback = value.fallbackIdentity;
   if (value.recordId === 0) {
     // Only unnumbered events carry a native hash. Masking can alter it in the display reply.
@@ -335,6 +354,10 @@ export interface FindingScope {
   counts: EvtxRecordScopeCounts;
 }
 
+/**
+ * Finding filters include only Windows events. Archive records use separate navigation
+ * verified by archiveRecordForEvidence. Standalone log lines have no grid target.
+ */
 export function scopeForFinding(
   finding: DiagnosisFinding,
   submitted: readonly EvtxRecord[],

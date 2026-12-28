@@ -209,6 +209,15 @@ describe("selectTopFindings", () => {
 });
 
 describe("buildTimelineItems", () => {
+  it.each([null, "[ 2025-04-15 12:00:00.000 UTC --"])(
+    "omits missing timestamps when certificate validity is %s",
+    (validity) => {
+      const result = buildAnalysisResult();
+      result.facts.deviceDetails.deviceCertificateValidity = validity;
+      expect(buildTimelineItems(result.facts, result)).toEqual([]);
+    },
+  );
+
   it.each([
     { present: false, stale: null, age: 6, tone: "neutral" },
     { present: null, stale: null, age: 6, tone: "neutral" },

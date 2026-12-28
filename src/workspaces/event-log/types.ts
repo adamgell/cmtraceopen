@@ -334,6 +334,8 @@ export interface DiagnosisSccmEvidence {
 }
 
 export interface DiagnosisTextLogEvidence {
+  /** Zero-based submitted archive record position, absent for standalone or ambiguous citations. */
+  archiveRecordIndex?: number;
   source: string;
   filePath: string;
   lineNumber: number;

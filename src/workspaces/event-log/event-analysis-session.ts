@@ -347,10 +347,70 @@ function projectEntryForAnalysis(entry: LogEntry): LogEntry {
   };
 }
 
-function analysisRecordInput(record: EvtxRecord): {
-  input: EventLogAnalysisRecordInput;
-  serializedBytes: number;
-} {
+function omitClippedMessage(original: string, projected: { message: string }): boolean {
+  if (projected.message === original) return false;
+  // A clipped account can lose its domain before native redaction sees it.
+  const start = projected.message.lastIndexOf("…[truncated:");
+  if (start === -1) throw new Error("Missing analysis message digest.");
+  const marker = projected.message.slice(start);
+  projected.message = `Message omitted by the analysis transport limit ${marker}`;
+  return true;
+}
+
+// Native fallback summaries repeat up to five fields. Compare against the source
+// values so a literal ellipsis or separator cannot consume the following field.
+function projectFallbackFields(record: EvtxRecord, projected: EvtxRecord): boolean {
+  if (record.originKind === "log" || !record.message.includes("...")) return false;
+  const omitFallback = (clippedValue: string) => {
+    // A shortened marker can leave less than one digest's worth of display text.
+    const original = record.message.length > 31 ? record.message : clippedValue;
+    projected.message = boundUtf8WithDigest(original, 31);
+    return omitClippedMessage(original, projected);
+  };
+  let rest = record.message;
+  let clipped: string | undefined;
+  const fields: EvtxRecord["eventData"] = [];
+  for (const field of record.eventData.slice(0, 5)) {
+    const { name, value } = field;
+    if (name.length > rest.length || !rest.startsWith(`${name}: `)) return false;
+    rest = rest.slice(name.length + 2);
+    const scalars = Array.from(value.slice(0, 162));
+    let preview = value;
+    if (scalars.length > 80) {
+      const head = scalars.slice(0, 77).join("");
+      preview = `${head}...`;
+      if (!rest.startsWith(preview)) {
+        // Rust can move the cut backwards to keep a complete redaction token.
+        // Withhold that ambiguous summary instead of guessing its field boundaries.
+        const dots = rest.indexOf("...");
+        if (head.lastIndexOf("[") > head.lastIndexOf("]") &&
+            dots >= 0 && value.startsWith(rest.slice(0, dots))) {
+          return omitFallback(value);
+        }
+        return false;
+      }
+      clipped = value;
+    } else if (!rest.startsWith(value)) {
+      return false;
+    }
+    rest = rest.slice(preview.length);
+    // Any omitted field, including Message, could contradict a retained status.
+    if (value.length > EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT ||
+        utf8Encoder.encode(value).byteLength > EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT) {
+      return omitFallback(value);
+    }
+    fields.push(field);
+    if (!rest) break;
+    if (!rest.startsWith("; ")) return false;
+    rest = rest.slice(2);
+  }
+  if (!clipped || rest) return false;
+  if (fields.length !== record.eventData.length) return omitFallback(clipped);
+  projected.eventData = fields;
+  return false;
+}
+
+function measureCompleteRecord(record: EvtxRecord) {
   const originalSerializedBytes = recordSerializedBytes(record);
   const transportRecord = eventLogAnalysisRecordForTransport(record);
   const transportRecordBytes =
@@ -359,39 +419,45 @@ function analysisRecordInput(record: EvtxRecord): {
       : originalSerializedBytes -
         serializedBytes(record.eventRecordId) +
         serializedBytes(transportRecord.eventRecordId);
-  let input: EventLogAnalysisRecordInput = {
-    record: transportRecord,
-    originalSerializedBytes: null,
-  };
-  let inputBytes = transportRecordBytes + COMPLETE_RECORD_WRAPPER_BYTES;
-  if (inputBytes + 2 <= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
-    return { input, serializedBytes: inputBytes };
+  const inputBytes = transportRecordBytes + COMPLETE_RECORD_WRAPPER_BYTES;
+  return { originalSerializedBytes, transportRecord, inputBytes,
+    fits: inputBytes + 2 <= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT };
+}
+
+function analysisRecordInput(record: EvtxRecord): {
+  input: EventLogAnalysisRecordInput;
+  serializedBytes: number;
+} {
+  const { originalSerializedBytes, transportRecord, inputBytes, fits } = measureCompleteRecord(record);
+  if (fits) {
+    return { input: { record: transportRecord, originalSerializedBytes: null }, serializedBytes: inputBytes };
   }
 
-  input = {
-    record: eventLogAnalysisRecordForTransport(
-      projectRecordForAnalysis(record),
-    ),
+  const projected = projectRecordForAnalysis(record);
+  const messageOmitted = omitClippedMessage(record.message, projected) ||
+    projectFallbackFields(record, projected);
+  const input: EventLogAnalysisRecordInput = {
+    record: eventLogAnalysisRecordForTransport(projected),
     originalSerializedBytes,
+    ...(messageOmitted ? { messageOmitted: true } : {}),
   };
-  inputBytes = serializedBytes(input);
-  if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
+  const projectedBytes = serializedBytes(input);
+  if (projectedBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
     throw new Error(
       "Projected event record exceeds the 8 MiB analysis transport limit.",
     );
   }
-  return { input, serializedBytes: inputBytes };
+  return { input, serializedBytes: projectedBytes };
 }
 
 /** Use the same row envelope and transport ID as the actual session append. */
 export function isAnalysisRecordProjected(record: EvtxRecord): boolean {
-  return analysisRecordInput(record).input.originalSerializedBytes !== null;
+  // JSON needs at least one UTF-8 byte per code unit, plus the record envelope.
+  if (record.message.length + record.rawXml.length >= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) return true;
+  return !measureCompleteRecord(record).fits;
 }
 
-function analysisEntryInput(displayEntry: LogEntry): {
-  input: EventLogAnalysisLogEntryInput;
-  serializedBytes: number;
-} {
+function measureCompleteEntry(displayEntry: LogEntry) {
   let entry = displayEntry;
   if (displayEntry.sourceRecordId !== undefined || displayEntry.retiredSource !== undefined) {
     const { sourceRecordId, mergeTimestamp: _mergeTimestamp, retiredSource, ...sourceEntry } = displayEntry;
@@ -403,26 +469,38 @@ function analysisEntryInput(displayEntry: LogEntry): {
   }
 
   const originalSerializedBytes = entrySerializedBytes(entry);
-  let input: EventLogAnalysisLogEntryInput = {
-    entry,
-    originalSerializedBytes: null,
-  };
-  let inputBytes = originalSerializedBytes + COMPLETE_ENTRY_WRAPPER_BYTES;
-  if (inputBytes + 2 <= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
-    return { input, serializedBytes: inputBytes };
+  const inputBytes = originalSerializedBytes + COMPLETE_ENTRY_WRAPPER_BYTES;
+  return { entry, originalSerializedBytes, inputBytes,
+    fits: inputBytes + 2 <= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT };
+}
+
+export function isAnalysisEntryProjected(entry: LogEntry): boolean {
+  return entry.message.length >= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT || !measureCompleteEntry(entry).fits;
+}
+
+function analysisEntryInput(displayEntry: LogEntry): {
+  input: EventLogAnalysisLogEntryInput;
+  serializedBytes: number;
+} {
+  const { entry, originalSerializedBytes, inputBytes, fits } = measureCompleteEntry(displayEntry);
+  if (fits) {
+    return { input: { entry, originalSerializedBytes: null }, serializedBytes: inputBytes };
   }
 
-  input = {
-    entry: projectEntryForAnalysis(entry),
+  const projected = projectEntryForAnalysis(entry);
+  const messageOmitted = omitClippedMessage(entry.message, projected);
+  const input: EventLogAnalysisLogEntryInput = {
+    entry: projected,
     originalSerializedBytes,
+    ...(messageOmitted ? { messageOmitted: true } : {}),
   };
-  inputBytes = serializedBytes(input);
-  if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
+  const projectedBytes = serializedBytes(input);
+  if (projectedBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
     throw new Error(
       "Projected text-log entry exceeds the 8 MiB analysis transport limit.",
     );
   }
-  return { input, serializedBytes: inputBytes };
+  return { input, serializedBytes: projectedBytes };
 }
 
 async function appendRecordChunks(

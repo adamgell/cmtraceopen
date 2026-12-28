@@ -700,18 +700,20 @@ describe("hours and unplaced events", () => {
     expect(a.counts[23]).toBe(1);
     expect(a.counts.reduce((x, y) => x + y, 0)).toBe(3);
     expect(data.heatMap.maxCount).toBe(2);
-    expect(a.steps[1]).toBe(5);
-    expect(a.steps[23]).toBe(2);
+    expect(a.steps[1]).toBe(6);
+    expect(a.steps[23]).toBe(3);
     expect(a.steps[0]).toBe(-1);
   });
 });
 
 describe("heatStepIndex", () => {
-  it("marks empty cells and scales the rest across six steps", () => {
-    expect(heatStepIndex(0, 10)).toBe(-1);
-    expect(heatStepIndex(1, 1000)).toBe(0);
-    expect(heatStepIndex(10, 10)).toBe(5);
-    expect(heatStepIndex(5, 10)).toBe(2);
+  it("reserves -1 for empty cells and scales positive counts across seven steps", () => {
+    expect(Array.from({ length: 15 }, (_, count) => heatStepIndex(count, 14))).toEqual([
+      -1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    ]);
+    expect(heatStepIndex(1, 1_000_000)).toBe(0);
+    expect(heatStepIndex(1_000_000, 1_000_000)).toBe(6);
+    expect(heatStepIndex(0, 0)).toBe(-1);
     expect(heatStepIndex(3, 0)).toBe(-1);
   });
 });

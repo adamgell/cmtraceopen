@@ -2848,6 +2848,79 @@ describe("event-log analysis timeline IPC boundary", () => {
     expect(oversized === null).toBe(true);
   });
 
+  it("preserves an unplaced message at 8192 UTF-8 bytes and the total before omissions", async () => {
+    const message = "山".repeat(2730) + "é";
+    expect(new TextEncoder().encode(message)).toHaveLength(8192);
+    const row = { origin: page.items[0].origin, reason: "missingTimestamp", message };
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page, offset: 0, nextOffset: 1, serializedBytes: 9216, totalUnplaced: 2, unplacedPreview: [row],
+    });
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 1)).resolves.toMatchObject({
+      totalUnplaced: 2, unplacedPreview: [row],
+    });
+  });
+
+  it.each([undefined, 42, "山".repeat(2730) + "éx"])("rejects invalid unplaced message %#", async (message) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page, offset: 0, nextOffset: 1, serializedBytes: 9216, totalUnplaced: 1,
+      unplacedPreview: [{ origin: page.items[0].origin, reason: "missingTimestamp", message }],
+    });
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 1)).rejects.toThrow("unplaced[0].message");
+  });
+
+  it.each(["unplaced", "edges", "gaps"])(
+    "enforces the native preview byte budget through %s including JSON escapes",
+    async (through) => {
+      const encoder = new TextEncoder();
+      const bytes = (value: unknown) => encoder.encode(JSON.stringify(value)).byteLength;
+      const unplacedPreview = Array.from({ length: 51 }, (_, index) => ({
+        origin: {
+          ...page.items[0].origin, recordId: index + 3,
+          stableId: `source|Application|record-${index + 3}`,
+        },
+        reason: "missingTimestamp",
+        message: index === 50 ? "Z" : "山\n".repeat(2_020),
+      }));
+      const edgesPreview = through === "unplaced" ? [] : [{
+        id: "edge-2", fromId: "source|Application|record-1", toId: page.items[0].origin.stableId,
+        key: { kind: "activityId", value: "{00000001-0000-0000-0000-000000000000}" },
+        strength: "exact", confidence: "high", candidateIds: [], evidence: [],
+        coverage: { state: "covered" },
+      }];
+      const coverageGapsPreview = through === "gaps" ? [{ source: "event-1", reason: "first" }] : [];
+      const rows = [...unplacedPreview, ...edgesPreview, ...coverageGapsPreview];
+      // The producer reserves 4 KiB and charges the serialized row plus a separator.
+      const budget = 512 * 1024 - 4_096;
+      const charge = () => rows.reduce((sum, row) => sum + bytes(row) + 1, 0);
+      const tail = unplacedPreview[50];
+      tail.message += "Z".repeat(budget - charge());
+      expect(encoder.encode(tail.message).byteLength).toBeLessThanOrEqual(8_192);
+      expect(charge()).toBe(budget);
+
+      const query = async () => {
+        const reply = {
+          ...page, offset: 0, nextOffset: 1, serializedBytes: 600_000,
+          totalUnplaced: unplacedPreview.length, totalEdges: edgesPreview.length,
+          totalCoverageGaps: coverageGapsPreview.length,
+          unplacedPreview, edgesPreview, coverageGapsPreview,
+          coverageGapSources: {
+            sources: coverageGapsPreview.map(({ source }) => ({ source })),
+            totalSources: coverageGapsPreview.length,
+          },
+        };
+        reply.serializedBytes = bytes(reply);
+        vi.mocked(invoke).mockResolvedValueOnce(reply);
+        const decoded = await queryEventLogAnalysisTimeline(page.sessionId, 0, 1);
+        return decoded.unplacedPreview.length;
+      };
+      await expect(query()).resolves.toBe(unplacedPreview.length);
+      // A newline costs the same raw UTF-8 byte as Z and one more byte on the wire.
+      tail.message = "\n" + tail.message.slice(1);
+      expect(charge()).toBe(budget + 1);
+      await expect(query()).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    },
+  );
+
   describe("gap source continuation IPC", () => {
     const request = { sessionId: page.sessionId, revision: page.revision, offset: 2 };
     const reply = { ...request, totalSources: 4, sources: [{ source: "event-257" }] };
@@ -2990,6 +3063,46 @@ describe("event-log analysis window and edge IPC boundary", () => {
       nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null,
       items: [item], notFoundIds: [], serializedBytes: 2_048,
     };
+
+    it("decodes 10,000 mixed origin results and resumes the final duplicate group", async () => {
+      const misses = Array.from({ length: 9_999 }, (_, i) => `absent-${i}`);
+      const ids = [...misses, id];
+      const first = {
+        ...reply, notFoundIds: misses, nextOffset: 9_999, nextOccurrenceOffset: 1,
+        omittedBy: "rows", serializedBytes: 8 * 1024 * 1024,
+      };
+      const last = { ...reply, offset: 9_999, occurrenceOffset: 1, items: [eventItem(101, 11)] };
+      vi.mocked(invoke).mockResolvedValueOnce(first).mockResolvedValueOnce(last);
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, ids, 0, 0,
+      )).resolves.toMatchObject(first);
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, ids, first.nextOffset, first.nextOccurrenceOffset,
+      )).resolves.toMatchObject(last);
+    });
+
+    it("rejects 10,001 combined origin results even for two requested IDs", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce({
+        ...reply, items: Array(10_000).fill(item), notFoundIds: ["absent"],
+      });
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [id, "absent"], 0, 0,
+      )).rejects.toThrow("originPage results");
+    });
+
+    it("rejects an origin request over 10,000 IDs even when all IDs repeat", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(reply);
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, Array(10_001).fill(id), 0, 0,
+      )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
+
+    it("rejects an origin reply over 8 MiB", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...reply, serializedBytes: 8 * 1024 * 1024 + 1 });
+      await expect(queryEventLogAnalysisTimelineOrigins(
+        reply.sessionId, reply.revision, [id], 0, 0,
+      )).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    });
 
     it("rejects a one-hit continuation beyond the native u32 occurrence range", async () => {
       vi.mocked(invoke).mockResolvedValueOnce({

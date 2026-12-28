@@ -261,6 +261,17 @@ pub fn timeline_rows<'a>(
         .chain(unplaced.iter().map(|item| (&item.origin, None)))
 }
 
+/// Maximum UTF-8 bytes in a timeline message preview.
+pub const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
+
+/// Original input position for an unplaced text row, before timeline sorting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LogInput {
+    Record { ordinal: usize },
+    Entry { ordinal: usize },
+}
+
 /// Something that could not be placed, and why.
 ///
 /// Surfaced rather than dropped: a timeline that silently omits a third of a log file looks
@@ -272,9 +283,48 @@ pub struct UnplacedItem {
     pub origin: TimelineOrigin,
     /// Why it has no position.
     pub reason: UnplacedReason,
+    /// Text rows use their source array and position. Events carry origin.inputOrdinal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_input: Option<LogInput>,
+    /// Redacted, byte-bounded source text for the unplaced list.
+    pub message: String,
+    /// The native builder counts oversized fields once per row.
+    #[serde(skip)]
+    pub message_compacted: bool,
+    /// True when the parser or native builder replaced the message with a preview-budget placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_projected: bool,
     /// Evidence about a missing correlation peer follows this row across selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omission: Option<TimelineOmission>,
+}
+
+impl UnplacedItem {
+    /// Keep navigation independent of display redaction and compaction.
+    pub fn missing_timestamp(origin: TimelineOrigin, text: &str) -> Self {
+        use crate::diagnosis::{diagnosis_display_text_prefix, redact_event_message};
+        use crate::intune::apps::windows::common::REDACTION_OVERSIZE_MARKER;
+
+        let mut message = redact_event_message(text);
+        let message_compacted = message.len() > MAX_TIMELINE_MESSAGE_BYTES
+            || (message == REDACTION_OVERSIZE_MARKER && text != REDACTION_OVERSIZE_MARKER);
+        if message.len() > MAX_TIMELINE_MESSAGE_BYTES {
+            let prefix = diagnosis_display_text_prefix(
+                &message,
+                MAX_TIMELINE_MESSAGE_BYTES - '…'.len_utf8(),
+            );
+            message = format!("{prefix}…");
+        }
+        Self {
+            origin,
+            reason: UnplacedReason::MissingTimestamp,
+            log_input: None,
+            message,
+            message_compacted,
+            message_projected: false,
+            omission: None,
+        }
+    }
 }
 
 /// Why an item has no position on the timeline.
@@ -493,6 +543,12 @@ pub struct TimelineProjection {
 pub struct UnifiedTimeline {
     /// Next record ordinal, including archived text rows but excluding separate log entries.
     pub input_record_count: usize,
+    /// Next standalone log entry ordinal, including entries filtered out of this selection.
+    pub input_entry_count: usize,
+    /// [`merge_projected`] preserves stable assembly order for logs tied on timestamp and origin.
+    /// Raw parser timelines from [`merge`] and [`from_log_entries`] use message and severity
+    /// to break those ties.
+    pub preserve_log_order: bool,
     /// Items in chronological order.
     pub items: Vec<TimelineItem>,
     /// Items with no honest position, in input order.
@@ -2247,27 +2303,59 @@ pub fn from_log_entry(entry: &LogEntry) -> Result<TimelineItem, Box<UnplacedItem
             omission: None,
             origin,
         }),
-        None => Err(Box::new(UnplacedItem {
+        None => Err(Box::new(UnplacedItem::missing_timestamp(
             origin,
-            reason: UnplacedReason::MissingTimestamp,
-            omission: None,
-        })),
+            &entry.message,
+        ))),
+    }
+}
+
+const MAX_UNPLACED_PREVIEW_BYTES: usize = 512 * 1024;
+
+fn retain_unplaced_preview(row: &mut UnplacedItem, remaining: &mut usize) {
+    if row.message_projected {
+        return;
+    }
+    if let Some(left) = remaining.checked_sub(row.message.len()) {
+        *remaining = left;
+    } else {
+        row.message = "Message omitted by the preview limit".to_owned();
+        row.message_projected = true;
     }
 }
 
 /// Appends parsed log entries without losing existing placed or unplaced records.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
+    let first_entry = timeline.input_entry_count;
+    timeline.input_entry_count += entries.len();
     let mut placed = std::mem::take(&mut timeline.items);
     let mut unplaced = std::mem::take(&mut timeline.unplaced);
-    for entry in entries {
+    let mut remaining = MAX_UNPLACED_PREVIEW_BYTES;
+    for row in &mut unplaced {
+        retain_unplaced_preview(row, &mut remaining);
+    }
+    for (index, entry) in entries.iter().enumerate() {
         match from_log_entry(entry) {
             Ok(item) => placed.push(item),
-            Err(item) => unplaced.push(*item),
+            Err(mut row) => {
+                row.log_input = Some(LogInput::Entry {
+                    ordinal: first_entry + index,
+                });
+                retain_unplaced_preview(&mut row, &mut remaining);
+                unplaced.push(*row);
+            }
         }
     }
-    let input_record_count = timeline.input_record_count;
-    *timeline = merge(placed, unplaced);
-    timeline.input_record_count = input_record_count;
+    // Standalone logs do not change native record ordinals, correlations or coverage.
+    let sorted = merge_ordered(
+        placed,
+        unplaced,
+        timeline.input_record_count,
+        timeline.input_entry_count,
+        timeline.preserve_log_order,
+    );
+    timeline.items = sorted.items;
+    timeline.unplaced = sorted.unplaced;
 }
 fn key_part(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -2566,35 +2654,108 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
 
 /// Merges already-converted items into one chronological timeline.
 ///
-/// Equal timestamps use deterministic source and row identity ordering, so channel completion
-/// order and append history cannot change the merged result.
+/// Equal timestamps use deterministic source and row identity ordering. Unplaced rows are
+/// sorted by origin after the parser allocates 512 KiB to message previews in input order.
+/// Placeholders consume none of that budget. A message that does not fit leaves the remaining
+/// bytes available for later messages. On append, existing rows use the budget first.
+/// Input counts include all submitted records and standalone entries, even filtered rows.
 pub fn merge(
     placed: impl IntoIterator<Item = TimelineItem>,
     unplaced: impl IntoIterator<Item = UnplacedItem>,
+    input_record_count: usize,
+    input_entry_count: usize,
 ) -> UnifiedTimeline {
-    let mut items: Vec<TimelineItem> = placed.into_iter().collect();
-    // Sort the borrowed, potentially very large message first, then stably sort by the compact
-    // primary key. This is exactly equivalent to `(timestamp, origin, message, severity)` ordering
-    // without caching a second owned copy of every message.
-    items.sort_by(|left, right| {
-        left.message
-            .cmp(&right.message)
-            .then_with(|| left.severity.cmp(&right.severity))
-    });
+    let mut remaining = MAX_UNPLACED_PREVIEW_BYTES;
+    let unplaced = unplaced
+        .into_iter()
+        .map(|mut row| {
+            retain_unplaced_preview(&mut row, &mut remaining);
+            row
+        })
+        .collect();
+    merge_ordered(
+        placed.into_iter().collect(),
+        unplaced,
+        input_record_count,
+        input_entry_count,
+        false,
+    )
+}
+
+/// Orders rows whose caller has already applied its preview budget.
+/// Both input counts include filtered rows, as in [`merge`].
+pub fn merge_projected(
+    items: Vec<TimelineItem>,
+    unplaced: Vec<UnplacedItem>,
+    input_record_count: usize,
+    input_entry_count: usize,
+) -> UnifiedTimeline {
+    merge_ordered(items, unplaced, input_record_count, input_entry_count, true)
+}
+
+fn merge_ordered(
+    mut items: Vec<TimelineItem>,
+    mut unplaced: Vec<UnplacedItem>,
+    input_record_count: usize,
+    input_entry_count: usize,
+    preserve_log_order: bool,
+) -> UnifiedTimeline {
+    // Preview loss can change reuse and overlap markers. Compare the same base ID
+    // regardless of those markers, and let stable sorting retain restored ties.
+    fn projected_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Ordering {
+        match (left, right) {
+            (
+                TimelineOrigin::Event {
+                    stable_id: left_id,
+                    observation_digest: left_digest,
+                    ..
+                },
+                TimelineOrigin::Event {
+                    stable_id: right_id,
+                    observation_digest: right_digest,
+                    ..
+                },
+            ) => compare_key_part(
+                event_origin_base_id(left_id),
+                event_origin_base_id(right_id),
+            )
+            .then_with(|| left_digest.cmp(right_digest)),
+            _ => origin_sort_cmp(left, right),
+        }
+    }
+
+    fn text_tie(item: &TimelineItem) -> Option<(&str, TimelineSeverity)> {
+        match &item.origin {
+            TimelineOrigin::Log { .. }
+            | TimelineOrigin::Event {
+                input_ordinal: None,
+                observation_digest: None,
+                ..
+            } => Some((&item.message, item.severity)),
+            _ => None,
+        }
+    }
+
     items.sort_by(|left, right| {
         left.timestamp_ms
             .cmp(&right.timestamp_ms)
-            .then_with(|| origin_sort_cmp(&left.origin, &right.origin))
+            .then_with(|| projected_cmp(&left.origin, &right.origin))
+            .then_with(|| {
+                if preserve_log_order && matches!(left.origin, TimelineOrigin::Log { .. }) {
+                    Ordering::Equal
+                } else {
+                    text_tie(left).cmp(&text_tie(right))
+                }
+            })
     });
-    let mut unplaced: Vec<UnplacedItem> = unplaced.into_iter().collect();
-    unplaced.sort_by(|left, right| origin_sort_cmp(&left.origin, &right.origin));
+    unplaced.sort_by(|left, right| projected_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
-        input_record_count: 0,
+        input_record_count,
+        input_entry_count,
+        preserve_log_order,
         items,
         unplaced,
-        edges: Vec::new(),
-        coverage_gaps: Vec::new(),
-        projection: TimelineProjection::default(),
+        ..UnifiedTimeline::default()
     }
 }
 
@@ -2697,6 +2858,8 @@ mod tests {
                 .filter_map(|entry| from_log_entry(entry).ok())
                 .chain([event(2_000, "MDM enroll failed", TimelineSeverity::Error)]),
             [],
+            1,
+            logs.len(),
         );
 
         let messages: Vec<&str> = timeline.items.iter().map(|i| i.message.as_str()).collect();
@@ -2756,6 +2919,8 @@ mod tests {
                 event(5_000, "second supplied", TimelineSeverity::Critical),
             ],
             [],
+            3,
+            0,
         );
         let messages: Vec<&str> = timeline.items.iter().map(|i| i.message.as_str()).collect();
         assert_eq!(
@@ -2772,6 +2937,8 @@ mod tests {
                 event(-10, "before", TimelineSeverity::Info),
             ],
             [],
+            2,
+            0,
         );
         assert_eq!(timeline.items[0].message, "before");
     }
@@ -2784,6 +2951,8 @@ mod tests {
                 event(1_000, "a", TimelineSeverity::Info),
             ],
             [],
+            2,
+            0,
         );
         assert_eq!(timeline.span_ms(), Some((1_000, 3_000)));
     }
@@ -2890,7 +3059,7 @@ mod tests {
 
     #[test]
     fn appending_records_reconciles_into_the_same_deterministic_order() {
-        let mut timeline = merge([event(3_000, "last", TimelineSeverity::Info)], []);
+        let mut timeline = merge([event(3_000, "last", TimelineSeverity::Info)], [], 1, 0);
         append(
             &mut timeline,
             &[log_entry(Some(1_000), "first", Severity::Info)],
@@ -2912,8 +3081,8 @@ mod tests {
             .pop()
             .expect("log item");
         let event_item = event(5_000, "event", TimelineSeverity::Info);
-        let one = merge([log.clone(), event_item.clone()], []);
-        let two = merge([event_item, log], []);
+        let one = merge([log.clone(), event_item.clone()], [], 1, 1);
+        let two = merge([event_item, log], [], 1, 1);
         let messages_one: Vec<_> = one.items.iter().map(|item| item.message.as_str()).collect();
         let messages_two: Vec<_> = two.items.iter().map(|item| item.message.as_str()).collect();
         assert_eq!(messages_one, messages_two);
@@ -2922,7 +3091,7 @@ mod tests {
 
     #[test]
     fn append_keeps_missing_timestamps_visible_and_counts_them() {
-        let mut timeline = merge([event(1_000, "placed", TimelineSeverity::Info)], []);
+        let mut timeline = merge([event(1_000, "placed", TimelineSeverity::Info)], [], 1, 0);
         append(
             &mut timeline,
             &[log_entry(None, "unplaced", Severity::Info)],

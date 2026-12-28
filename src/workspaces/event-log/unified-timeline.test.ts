@@ -65,6 +65,7 @@ describe("assertUnifiedTimelineShape", () => {
       const unplaced = [{
         origin: { ...eventOrigin, inputOrdinal: unplacedOrdinal },
         reason: "missingTimestamp",
+        message: item.message,
       }];
       const wire = { ...timeline(), items, unplaced };
       expect(assertUnifiedTimelineShape(wire)).toStrictEqual(wire);
@@ -76,7 +77,7 @@ describe("assertUnifiedTimelineShape", () => {
     (inputOrdinal) => {
       const origin = { ...eventOrigin, inputOrdinal };
       const items = [item, { ...item, origin }];
-      const unplaced = [{ origin, reason: "missingTimestamp" }];
+      const unplaced = [{ origin, reason: "missingTimestamp", message: item.message }];
       expect(() => assertUnifiedTimelineShape({ ...timeline(), items })).toThrow(
         "Invalid unified timeline: items[1].origin.inputOrdinal",
       );
@@ -98,6 +99,58 @@ describe("assertUnifiedTimelineShape", () => {
     expect(originLabel(missing.origin)).toBe("Admin (no event ID)");
     expect(originDetail(missing.origin)).toContain("(no event ID)");
   });
+
+  const untimed = { origin: logOrigin, reason: "missingTimestamp", message: "a" };
+
+  it("preserves record, entry and omitted logInput on otherwise identical unplaced logs", () => {
+    const unplaced = [
+      { ...untimed, logInput: { kind: "record", ordinal: 0 } },
+      { ...untimed, logInput: { kind: "entry", ordinal: 7 } },
+      untimed,
+    ];
+    expect(assertUnifiedTimelineShape({ ...timeline(), unplaced }).unplaced).toStrictEqual(unplaced);
+  });
+
+  it.each([
+    [logOrigin, null],
+    [logOrigin, "record"],
+    [logOrigin, { ordinal: 0 }],
+    [logOrigin, { kind: "other", ordinal: 0 }],
+    [logOrigin, { kind: "record" }],
+    [logOrigin, { kind: "entry", ordinal: null }],
+    [logOrigin, { kind: "record", ordinal: false }],
+    [logOrigin, { kind: "entry", ordinal: "0" }],
+    [logOrigin, { kind: "record", ordinal: -1 }],
+    [logOrigin, { kind: "entry", ordinal: 0.5 }],
+    [logOrigin, { kind: "record", ordinal: Number.MAX_SAFE_INTEGER + 1 }],
+    [logOrigin, { kind: "entry", ordinal: NaN }],
+    [logOrigin, { kind: "record", ordinal: Infinity }],
+    [eventOrigin, { kind: "record", ordinal: 0 }],
+  ])("rejects invalid unplaced logInput case %# at the affected item", (origin, logInput) => {
+    const unplaced = [untimed, { ...untimed, origin, logInput }];
+    expect(() => assertUnifiedTimelineShape({ ...timeline(), unplaced })).toThrow(
+      "Invalid unified timeline: unplaced[1].logInput",
+    );
+  });
+
+  it("preserves true, false and omitted unplaced messageProjected values", () => {
+    const unplaced = [
+      { ...untimed, messageProjected: true },
+      { ...untimed, messageProjected: false },
+      untimed,
+    ];
+    expect(assertUnifiedTimelineShape({ ...timeline(), unplaced }).unplaced).toStrictEqual(unplaced);
+  });
+
+  it.each([null, "true", 1])(
+    "rejects unplaced messageProjected %j at the affected item path",
+    (messageProjected) => {
+      const unplaced = [untimed, { ...untimed, messageProjected }];
+      expect(() => assertUnifiedTimelineShape({ ...timeline(), unplaced })).toThrow(
+        "Invalid unified timeline: unplaced[1].messageProjected",
+      );
+    },
+  );
 
   it("distinguishes a missing provider from a literal Unknown provider", () => {
     const origin = { ...eventOrigin, provider: "Unknown" };
@@ -248,9 +301,9 @@ describe("unplacedSummary", () => {
     const summary = unplacedSummary(
       timeline({
         unplaced: [
-          { origin: logOrigin, reason: "missingTimestamp" },
-          { origin: logOrigin, reason: "missingTimestamp" },
-          { origin: eventOrigin, reason: "missingTimestamp" },
+          { origin: logOrigin, reason: "missingTimestamp", message: "a" },
+          { origin: logOrigin, reason: "missingTimestamp", message: "c" },
+          { origin: eventOrigin, reason: "missingTimestamp", message: "b" },
         ],
       }),
     );
@@ -263,7 +316,7 @@ describe("unplacedSummary", () => {
     expect(
       unplacedSummary(
         timeline({
-          unplaced: [{ origin: logOrigin, reason: "missingTimestamp" }],
+          unplaced: [{ origin: logOrigin, reason: "missingTimestamp", message: "a" }],
         }),
       ),
     ).toBe("1 log line could not be placed: no timestamp");
@@ -272,7 +325,7 @@ describe("unplacedSummary", () => {
   it("mentions only the source that actually contributed", () => {
     const summary = unplacedSummary(
       timeline({
-        unplaced: [{ origin: eventOrigin, reason: "missingTimestamp" }],
+        unplaced: [{ origin: eventOrigin, reason: "missingTimestamp", message: "b" }],
       }),
     );
     expect(summary).toBe("1 event could not be placed: no timestamp");
@@ -293,7 +346,7 @@ describe("timelineCounts", () => {
           },
           { timestampMs: 3, severity: "info", message: "c", origin: logOrigin },
         ],
-        unplaced: [{ origin: logOrigin, reason: "missingTimestamp" }],
+        unplaced: [{ origin: logOrigin, reason: "missingTimestamp", message: "a" }],
       }),
     );
     expect(counts).toEqual({ logs: 2, events: 1, unplaced: 1 });

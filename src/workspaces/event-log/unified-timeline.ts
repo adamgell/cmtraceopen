@@ -8,6 +8,7 @@
 
 import type { LogEntry, LogSource, PlatformKind } from "../../types/log";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
+import type { EvtxTimeRange } from "./evtx-filter";
 
 /**
  * A path as the platform compares it: Windows takes either separator and ignores case, every other
@@ -51,6 +52,22 @@ export function scopeLogEntries(
     : entries.filter((entry) =>
         logEntryBelongsToSource(entry, source, platform),
       );
+}
+
+export function clipLogEntriesToTimeRange(entries: LogEntry[], range: EvtxTimeRange | null): {
+  entries: LogEntry[];
+  untimedCount: number;
+} {
+  if (range === null) return { entries, untimedCount: 0 };
+  let untimedCount = 0;
+  const inRange = entries.filter(({ timestamp }) => {
+    if (timestamp === null || !Number.isFinite(timestamp)) {
+      untimedCount += 1;
+      return false;
+    }
+    return timestamp >= range.startMs && timestamp < range.endMs;
+  });
+  return { entries: inRange.length === entries.length ? entries : inRange, untimedCount };
 }
 
 export type TimelineSeverity =
@@ -117,6 +134,9 @@ export interface TimelineItem {
 }
 
 export interface UnplacedItem {
+  logInput?: { kind: "record" | "entry"; ordinal: number };
+  message: string;
+  messageProjected?: boolean;
   origin: TimelineOrigin;
   reason: "missingTimestamp";
 }
@@ -439,12 +459,17 @@ function decodeTimelineEdge(
   };
 }
 
-function decodeTimelineItem(value: unknown, path: string): TimelineItem {
-  const item = timelineRecord(value, path);
-  const messageProjected = item.messageProjected;
-  if (messageProjected !== undefined && typeof messageProjected !== "boolean") {
+function decodeMessageProjection(item: TimelineRecord, path: string): { messageProjected?: boolean } {
+  const { messageProjected } = item;
+  if (messageProjected === undefined) return {};
+  if (typeof messageProjected !== "boolean") {
     throw new Error(`Invalid unified timeline: ${path}.messageProjected`);
   }
+  return { messageProjected };
+}
+
+function decodeTimelineItem(value: unknown, path: string): TimelineItem {
+  const item = timelineRecord(value, path);
   return {
     timestampMs: timelineNumber(item.timestampMs, `${path}.timestampMs`),
     severity: timelineEnum(
@@ -453,15 +478,37 @@ function decodeTimelineItem(value: unknown, path: string): TimelineItem {
       TIMELINE_SEVERITIES,
     ),
     message: timelineString(item.message, `${path}.message`),
-    ...(messageProjected === undefined ? {} : { messageProjected }),
+    ...decodeMessageProjection(item, path),
     origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
   };
 }
 
 function decodeUnplacedItem(value: unknown, path: string): UnplacedItem {
   const item = timelineRecord(value, path);
+  const message = timelineString(item.message, `${path}.message`);
+  if (message.length > 8192 || utf8Encoder.encode(message).byteLength > 8192) {
+    throw new Error(`Invalid unified timeline: ${path}.message`);
+  }
+  const origin = decodeTimelineOrigin(item.origin, `${path}.origin`);
+  let logInput: UnplacedItem["logInput"];
+  if (item.logInput !== undefined) {
+    const inputPath = `${path}.logInput`;
+    if (origin.kind !== "log") {
+      throw new Error(`Invalid unified timeline: ${inputPath}`);
+    }
+    const input = timelineRecord(item.logInput, inputPath);
+    const kind = timelineEnum(input.kind, `${inputPath}.kind`, ["record", "entry"] as const);
+    const ordinal = timelineInteger(input.ordinal, `${inputPath}.ordinal`);
+    if (!Number.isSafeInteger(ordinal) || ordinal < 0) {
+      throw new Error(`Invalid unified timeline: ${inputPath}.ordinal`);
+    }
+    logInput = { kind, ordinal };
+  }
   return {
-    origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
+    message,
+    ...decodeMessageProjection(item, path),
+    origin,
+    ...(logInput === undefined ? {} : { logInput }),
     reason: timelineEnum(item.reason, `${path}.reason`, [
       "missingTimestamp",
     ] as const),
@@ -549,6 +596,13 @@ export function originDetail(origin: TimelineOrigin): string {
   ]
     .filter((part): part is string => part !== null)
     .join(" / ");
+  const record = eventRecordLabel(origin) ?? "missing";
+  const event = origin.eventIdMissing ? "(no event ID)" : `event ${origin.eventId}`;
+  return `${origin.channel} / ${origin.provider} / ${event} / record ${record} / ${provenance}`;
+}
+
+/** Display label for an event record, or null when the ID is missing. */
+export function eventRecordLabel(origin: Extract<TimelineOrigin, { kind: "event" }>): string | null {
   const textId = origin.recordIdText?.trim();
   let exactId: string | null = null;
   if (textId && /^\d+$/.test(textId)) {
@@ -558,15 +612,11 @@ export function originDetail(origin: TimelineOrigin): string {
       exactId = null;
     }
   }
-  const record =
-    exactId ??
-    (origin.recordId === 0
-      ? "missing"
-      : Number.isSafeInteger(origin.recordId)
-        ? String(origin.recordId)
-        : "unavailable (see stable identity)");
-  const event = origin.eventIdMissing ? "(no event ID)" : `event ${origin.eventId}`;
-  return `${origin.channel} / ${origin.provider} / ${event} / record ${record} / ${provenance}`;
+  if (exactId !== null) return exactId;
+  if (origin.recordId === 0) return null;
+  return Number.isSafeInteger(origin.recordId)
+    ? String(origin.recordId)
+    : "unavailable (see stable identity)";
 }
 
 /** Human-readable summary of what could not be placed.

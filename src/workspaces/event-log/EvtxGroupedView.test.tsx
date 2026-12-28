@@ -128,7 +128,7 @@ interface TableProps {
   fontSize?: number;
   theme?: CMTraceTheme;
   onShowAll?: (eventId: number) => void;
-  linkedRecordIds?: ReadonlySet<number>;
+  linkedRecords?: ReadonlySet<EvtxRecord>;
   selectedRecordId?: number | null;
   onSelectRecord?: (id: number) => void;
 }
@@ -138,7 +138,7 @@ function renderTable({
   fontSize = 13,
   theme = getAllThemes()[0],
   onShowAll,
-  linkedRecordIds,
+  linkedRecords,
   selectedRecordId,
   onSelectRecord,
 }: TableProps = {}) {
@@ -151,7 +151,7 @@ function renderTable({
         metrics={getLogListMetrics(fontSize)}
         theme={theme}
         onShowAll={onShowAll}
-        linkedRecordIds={linkedRecordIds}
+        linkedRecords={linkedRecords}
         selectedRecordId={selectedRecordId}
         onSelectRecord={onSelectRecord}
       />
@@ -277,7 +277,7 @@ describe("EvtxGroupedTable: summary table (spec 8.8)", () => {
   it("badges an item Linked only when a complete edge index names it", () => {
     const records = sampleRecords();
     const linked = requireValue(records.find((record) => record.eventId === 1000));
-    renderTable({ result: summaries(records), linkedRecordIds: new Set([linked.id]) });
+    renderTable({ result: summaries(records), linkedRecords: new Set([linked]) });
     fireEvent.click(disclosure(/^Event ID 1000/));
     expect(screen.getAllByText("Linked")).toHaveLength(1);
     cleanup();
@@ -571,14 +571,14 @@ describe.each(THEMES)("contrast in the %s theme", (_id, theme) => {
 
   function measure(expanded: boolean) {
     const result = everyLevel();
-    const linked = new Set(result.summaries.flatMap((summary) => summary.recent.map((r) => r.id)));
+    const linked = new Set(result.summaries.flatMap((summary) => summary.recent));
     // One expanded event is selected, so its text is measured on the selection background too.
     const selected = requireValue(result.summaries.find((summary) => summary.level === "Error")).recent[0];
     renderTable({
       result,
       theme,
       onShowAll: () => undefined,
-      linkedRecordIds: linked,
+      linkedRecords: linked,
       selectedRecordId: selected.id,
     });
     if (expanded) {

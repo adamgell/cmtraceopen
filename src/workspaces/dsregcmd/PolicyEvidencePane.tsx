@@ -35,7 +35,15 @@ export function SectionFrame({
   );
 }
 
-export function EmptyWorkspace({ title, body }: { title: string; body: string }) {
+export function EmptyWorkspace({
+  title,
+  body,
+  children,
+}: {
+  title: string;
+  body: string;
+  children?: ReactNode;
+}) {
   return (
     <div
       style={{
@@ -53,6 +61,7 @@ export function EmptyWorkspace({ title, body }: { title: string; body: string })
       <div style={{ marginTop: "8px", fontSize: "13px", lineHeight: 1.6 }}>
         {body}
       </div>
+      {children}
     </div>
   );
 }

@@ -30,6 +30,7 @@ import {
   originPageMatchesRequest,
   queryEventLogAnalysisEdges,
   EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE,
+  EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
   queryEventLogAnalysisTimelineOrigins,
   type EventLogAnalysisTimelineOrigins,
   type EventLogAnalysisEdgePage,
@@ -173,6 +174,11 @@ function pageMatchesStatus(
   return page.sessionId === status.sessionId && page.revision === status.revision;
 }
 
+/** Each load spends a local allowance. The hook saves its balance only with accepted data. */
+interface RetentionBudget {
+  remaining: number;
+}
+
 const MAX_GAP_SOURCE_CONTINUATIONS = 64;
 
 export async function loadGapSources(
@@ -181,6 +187,7 @@ export async function loadGapSources(
   deps: Required<CorrelationLoadDeps>,
   isCancelled: () => boolean,
   settleMs: number,
+  budget: RetentionBudget = { remaining: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT },
 ): Promise<EventLogAnalysisCoverageGapSources | "failed" | "rejected" | null> {
   if (isCancelled()) throw new CorrelationLoadCancelled();
   const totalSources = knownTotal(first.totalSources);
@@ -200,7 +207,7 @@ export async function loadGapSources(
   if (!appendSources(first.sources)) return null;
   const encoder = new TextEncoder();
   let bytes = encoder.encode(JSON.stringify(sources)).length;
-  if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+  if (bytes > budget.remaining) return null;
   await deps.sleep(settleMs);
   if (isCancelled()) throw new CorrelationLoadCancelled();
   for (let i = 0; sources.length < totalSources; i += 1) {
@@ -224,13 +231,15 @@ export async function loadGapSources(
         !Array.isArray(page.sources) || page.sources.length === 0 ||
         page.sources.length > totalSources - offset) return "rejected";
     bytes += encoder.encode(JSON.stringify(page.sources)).length;
-    if (bytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return null;
+    if (bytes > budget.remaining) return null;
     if (!appendSources(page.sources)) return "rejected";
   }
+  budget.remaining -= bytes;
   return { sources, totalSources };
 }
 
 export interface LoadEdgesInput {
+  budget?: RetentionBudget;
   /** Null while no session is published. */
   status: EventLogAnalysisSessionStatus | null;
   /** The reply for offset 0: its `edgesPreview` and its own `totalEdges` travel together. */
@@ -249,6 +258,7 @@ export interface LoadedEdges {
   /** Every edge the session holds was loaded. False when unknown, short or failed. */
   complete: boolean;
   /** Why paging stopped, when it did. */
+  stoppedBy: "budget" | "error" | null;
   error: string | null;
 }
 
@@ -260,20 +270,26 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
   const { status, initialPage, isCancelled } = input;
   if (isCancelled()) throw new CorrelationLoadCancelled();
   if (status === null || initialPage === null || !pageMatchesStatus(status, initialPage)) {
-    return { edges: [], totalEdges: null, complete: false, error: null };
+    return { edges: [], totalEdges: null, complete: false, stoppedBy: null, error: null };
   }
   const deps = { ...DEFAULT_CORRELATION_LOAD_DEPS, ...input.deps };
   const edges: TimelineCorrelationEdge[] = [];
   const total = knownTotal(initialPage.totalEdges);
-  const result = (error: string | null): LoadedEdges => ({
+  const result = (
+    error: string | null,
+    stoppedBy: LoadedEdges["stoppedBy"] = error === null ? null : "error",
+  ): LoadedEdges => ({
     edges,
     totalEdges: total,
-    complete: error === null && total !== null && edges.length === total,
+    complete: stoppedBy === null && total !== null && edges.length === total,
+    stoppedBy,
     error,
   });
   const budgetError = "The correlation edges exceeded the timeline byte budget.";
-  let retainedBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
-  if (retainedBytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) return result(budgetError);
+  const budget = input.budget ?? { remaining: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT };
+  const previewBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
+  if (previewBytes > budget.remaining) return result(budgetError, "budget");
+  budget.remaining -= previewBytes;
   edges.push(...initialPage.edgesPreview);
   if (total === null) return result(null);
 
@@ -295,10 +311,8 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     if (page.totalEdges !== total) {
       return result("The event-log analysis returned an inconsistent edge count.");
     }
-    if (retainedBytes + page.serializedBytes > EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT) {
-      return result(budgetError);
-    }
-    retainedBytes += page.serializedBytes;
+    if (page.serializedBytes > budget.remaining) return result(budgetError, "budget");
+    budget.remaining -= page.serializedBytes;
     edges.push(...page.edges);
     if (page.nextOffset === null) break;
     if (page.nextOffset <= offset) {
@@ -341,21 +355,37 @@ export interface LoadedLinkedItems {
   error: string | null;
 }
 
-/** Each completed group must account for every occurrence seen in the preview. */
+/** The IDs already match. Check the record join independently of projected display text. */
+function samePreviewOrigin(a: TimelineItem["origin"], b: TimelineItem["origin"]): boolean {
+  if (a.machine !== b.machine || a.bundle !== b.bundle) return false;
+  // A log ID already includes the source, file, line and record number.
+  if (a.kind === "log") return b.kind === "log" && a.component === b.component;
+  return b.kind === "event" && a.inputOrdinal === b.inputOrdinal &&
+    a.source === b.source && a.channel === b.channel && a.provider === b.provider &&
+    Boolean(a.providerMissing) === Boolean(b.providerMissing) &&
+    a.eventId === b.eventId && Boolean(a.eventIdMissing) === Boolean(b.eventIdMissing) &&
+    a.recordId === b.recordId && (a.recordIdText ?? null) === (b.recordIdText ?? null);
+}
+
+/** The first timeline page and the native origin index share the same occurrence order. */
 function originReplyCoversPreview(
   page: EventLogAnalysisTimelineOrigins,
   ids: readonly string[],
   end: number,
-  previewCounts: ReadonlyMap<string, number>,
+  preview: ReadonlyMap<string, readonly TimelineItem["origin"][]>,
 ): boolean {
   const found = new Map<string, number>();
   for (const { origin } of page.items) {
     const id = timelineOriginId(origin);
-    found.set(id, (found.get(id) ?? 0) + 1);
+    const group = preview.get(id);
+    if (!group) continue;
+    const index = found.get(id) ?? (id === ids[page.offset] ? page.occurrenceOffset : 0);
+    if (index < group.length && !samePreviewOrigin(group[index], origin)) return false;
+    found.set(id, index + 1);
   }
-  for (const id of ids.slice(page.offset, end)) {
-    const prior = id === ids[page.offset] ? page.occurrenceOffset : 0;
-    if (prior + (found.get(id) ?? 0) < (previewCounts.get(id) ?? 0)) return false;
+  for (let i = page.offset; i < end; i++) {
+    const id = ids[i];
+    if ((found.get(id) ?? 0) < (preview.get(id)?.length ?? 0)) return false;
   }
   return true;
 }
@@ -366,6 +396,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   const ids = [...wantedIds];
   const items: TimelineItem[] = [];
   const notFoundIds: string[] = [];
+  let retainedItems = 0;
   let checkedIds = 0;
   let retainedBytes = 0;
 
@@ -374,7 +405,8 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     error: string | null = null,
     complete = stoppedBy === null && checkedIds === ids.length,
   ): LoadedLinkedItems => ({
-    items, notFoundIds, complete, pendingIds: ids.slice(checkedIds),
+    items: retainedItems === items.length ? items : items.slice(0, retainedItems),
+    notFoundIds, complete, pendingIds: ids.slice(checkedIds),
     checkedIds, totalIds: ids.length, retainedBytes, stoppedBy, error,
   });
   if (status === null || initialPage === null || !pageMatchesStatus(status, initialPage)) {
@@ -383,12 +415,16 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   if (ids.length === 0) return result();
 
   const byteBudget = input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT;
-  const absorb = (rows: TimelineItem[], missing: string[], bytes: number, checked: number) => {
-    items.push(...rows);
+  const absorb = (
+    rows: TimelineItem[], missing: string[], bytes: number, checked: number, nextOccurrenceOffset = 0,
+  ) => {
+    for (const row of rows) items.push(row);
     for (const id of missing) notFoundIds.push(id);
     retainedBytes += bytes;
     checkedIds = checked;
-    input.onProgress?.({ checkedIds, totalIds: ids.length, retainedItems: items.length });
+    // The validated cursor counts the whole unfinished group, including rows from earlier pages.
+    retainedItems = items.length - nextOccurrenceOffset;
+    input.onProgress?.({ checkedIds, totalIds: ids.length, retainedItems });
   };
 
   // An exhaustive first page already proves both the hits and the misses.
@@ -403,14 +439,36 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     return result();
   }
 
-  const previewCounts = new Map<string, number>();
+  const preview = new Map<string, TimelineItem["origin"][]>();
   for (const { origin } of initialPage.items) {
     const id = timelineOriginId(origin);
-    previewCounts.set(id, (previewCounts.get(id) ?? 0) + 1);
+    const group = preview.get(id);
+    if (group) group.push(origin);
+    else preview.set(id, [origin]);
   }
   const deps = { ...DEFAULT_CORRELATION_LOAD_DEPS, ...input.deps };
-  for (let start = 0; start < ids.length; start += EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE) {
-    const batch = ids.slice(start, start + EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE);
+  // Rust reserves both widest u32 cursors so every continuation can reuse the same ID list.
+  const encoder = new TextEncoder();
+  const envelopeBytes = encoder.encode(JSON.stringify({
+    sessionId: status.sessionId, revision: status.revision, originIds: [],
+    offset: 0xffff_ffff, occurrenceOffset: 0xffff_ffff,
+  })).length;
+  while (checkedIds < ids.length) {
+    const start = checkedIds;
+    const limit = Math.min(ids.length, start + EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE);
+    let remaining = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT - envelopeBytes;
+    let batchEnd = start;
+    while (batchEnd < limit) {
+      // The envelope includes the brackets. Add each escaped string and its leading comma.
+      const idBytes = encoder.encode(JSON.stringify(ids[batchEnd])).length;
+      remaining -= idBytes + (batchEnd === start ? 0 : 1);
+      if (remaining < 0) break;
+      batchEnd++;
+    }
+    if (batchEnd === start) {
+      return result("error", "The origin lookup request exceeded its serialized byte budget.");
+    }
+    const batch = ids.slice(start, batchEnd);
     let offset = 0;
     let occurrenceOffset = 0;
     while (true) {
@@ -434,12 +492,12 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
           ? page.omittedBy !== null
           : page.omittedBy !== "rows" && page.omittedBy !== "bytes") ||
         !originPageMatchesRequest(page, batch, offset, occurrenceOffset) ||
-        !originReplyCoversPreview(page, batch, end, previewCounts)
+        !originReplyCoversPreview(page, batch, end, preview)
       ) {
         return result("error", "The event-log analysis returned an invalid origin lookup.");
       }
       if (retainedBytes + page.serializedBytes > byteBudget) return result("budget");
-      absorb(page.items, page.notFoundIds, page.serializedBytes, start + end);
+      absorb(page.items, page.notFoundIds, page.serializedBytes, start + end, page.nextOccurrenceOffset);
       if (page.nextOffset === null) break;
       offset = page.nextOffset;
       occurrenceOffset = page.nextOccurrenceOffset;

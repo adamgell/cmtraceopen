@@ -25,7 +25,7 @@ function placed(origin: TimelineOrigin): TimelineItem {
 }
 
 function unplaced(origin: TimelineOrigin): UnplacedItem {
-  return { origin, reason: "missingTimestamp" };
+  return { origin, reason: "missingTimestamp", message: original.message };
 }
 
 describe("archive chain record scope", () => {

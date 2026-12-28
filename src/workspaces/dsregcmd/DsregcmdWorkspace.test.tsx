@@ -14,13 +14,18 @@ import { contrastRatio, readableOn } from "../../lib/color-contrast";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 
+const commandState = vi.hoisted(() => ({ canRefresh: false, canOpenSources: true }));
+const sourceActions = vi.hoisted(() => ({
+  openSourceFileDialog: vi.fn().mockResolvedValue(undefined),
+  openSourceFolderDialog: vi.fn().mockResolvedValue(undefined),
+  pasteDsregcmdSource: vi.fn().mockResolvedValue(undefined),
+  captureDsregcmdSource: vi.fn().mockResolvedValue(undefined),
+}));
+
 vi.mock("../../hooks/use-app-actions", () => ({
   useAppActions: () => ({
-    openSourceFileDialog: vi.fn(),
-    openSourceFolderDialog: vi.fn(),
-    pasteDsregcmdSource: vi.fn(),
-    captureDsregcmdSource: vi.fn(),
-    commandState: { canRefresh: false },
+    ...sourceActions,
+    commandState,
     refreshActiveSource: vi.fn(),
   }),
 }));
@@ -213,7 +218,31 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
   });
 
-  it("DSREG-003 shows the verdict and the issues overview", () => {
+  it("#863 ranks Findings by severity and preserves engine order within ties", () => {
+    seedReady(false);
+    const store = useDsregcmdStore.getState();
+    const result = structuredClone(store.result);
+    assert.isNotNull(result, "Expected the seeded analysis");
+    const [stale, domain, hybrid, events, enrollment] = result.diagnostics;
+    result.facts.tenantDetails.tenantId = null;
+    const error = buildDiagnostic({ id: "missing-tenant", severity: "Error", evidence: ["TenantId: (missing)"] });
+    const engineOrder = [domain, enrollment, hybrid, stale, events, error];
+    result.diagnostics = [...engineOrder];
+    store.setResults(store.rawInput, result, store.sourceContext);
+    render(<DsregcmdWorkspace />);
+
+    const banner = screen.getByRole("region", { name: "Verdict" });
+    expect(banner).toHaveTextContent(`Top issue: ${error.title}`);
+    expect(banner).toHaveTextContent("1 error · 2 warnings · 3 info");
+    const cards = screen.getAllByRole("article");
+    const ranked = [error, enrollment, stale, domain, hybrid, events];
+    expect(cards).toHaveLength(ranked.length);
+    ranked.forEach((issue, index) => expect(cards[index]).toHaveTextContent(issue.title));
+    expect(result.diagnostics).toEqual(engineOrder);
+    expect(screen.getByText("6 · ranked by severity")).toBeVisible();
+  });
+
+  it("DSREG-003 shows the verdict and Findings", () => {
     seedReady();
     render(<DsregcmdWorkspace />);
 
@@ -240,7 +269,8 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
     expect(screen.queryByText("Health Summary")).toBeNull();
     expect(screen.queryByText("MDM Signals")).toBeNull();
-    expect(screen.getByText("Issues Overview")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Findings" })).toBeVisible();
+    expect(screen.getByText("4 · ranked by severity")).toBeVisible();
     expect(screen.getByText("How to read the verdict")).toBeVisible();
     expect(screen.queryByText("What the health cards mean")).not.toBeInTheDocument();
     const stalePrtCard = screen.getAllByRole("article").find(
@@ -293,6 +323,16 @@ describe("DsregcmdWorkspace fixtures", () => {
       ]);
     },
   );
+
+  it("keeps the device authentication flow neutral when status is unreported", () => {
+    const result = analysisResult(false);
+    result.facts.deviceDetails.deviceAuthStatus = null;
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext("file"));
+    const { container } = render(<DsregcmdWorkspace />);
+    const flows = container.querySelector<HTMLElement>('[data-dsregcmd-section="flows"]');
+    assert.isNotNull(flows);
+    expect(within(flows).getByText("Device authentication").style.color).toBe(tokens.colorNeutralForeground1);
+  });
 
   it("DSREG-004 keeps all fact groups in reference order alongside timeline and flows", () => {
     seedReady();
@@ -537,13 +577,42 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.queryByRole("button", { name: NO_HEADER_BUTTONS })).toBeNull();
   });
 
-  it("renders no workspace header row in the empty state", () => {
-    useDsregcmdStore.getState().clear();
+  const emptyActions = [
+    { name: "Capture now", action: sourceActions.captureDsregcmdSource },
+    { name: "Paste", action: sourceActions.pasteDsregcmdSource },
+    { name: "Open file", action: sourceActions.openSourceFileDialog },
+    { name: "Open folder", action: sourceActions.openSourceFolderDialog },
+  ];
+
+  it.each(emptyActions)("empty-state $name runs only its source action", ({ name, action }) => {
     render(<DsregcmdWorkspace />);
 
     expect(screen.queryByText("dsregcmd Workspace")).toBeNull();
-    expect(screen.queryByRole("button", { name: NO_HEADER_BUTTONS })).toBeNull();
-    expect(screen.getByText("No dsregcmd source loaded")).toBeInTheDocument();
+    expect(screen.getByText("No dsregcmd source loaded")).toBeVisible();
+    const button = screen.getByRole("button", { name });
+    expect(button).toBeVisible();
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    for (const handler of Object.values(sourceActions)) {
+      expect(handler).toHaveBeenCalledTimes(handler === action ? 1 : 0);
+    }
+  });
+
+  it("disables empty-state load buttons when sources cannot be opened", () => {
+    commandState.canOpenSources = false;
+    try {
+      render(<DsregcmdWorkspace />);
+      for (const { name } of emptyActions) {
+        const button = screen.getByRole("button", { name });
+        expect(button).toBeDisabled();
+        fireEvent.click(button);
+      }
+      for (const handler of Object.values(sourceActions)) {
+        expect(handler).not.toHaveBeenCalled();
+      }
+    } finally {
+      commandState.canOpenSources = true;
+    }
   });
 
   it("DSREG-006 shows export controls for JSON, status, summary, and raw input", () => {

@@ -1,6 +1,8 @@
 import { parseSync, Visitor, type ESTree } from "vite";
 import { describe, expect, it } from "vitest";
 
+import { readableOn } from "../color-contrast";
+import { getAllThemes } from "../themes";
 import { themeSeverityPalettes } from "./palettes";
 import type { ThemeId } from "./types";
 
@@ -198,6 +200,22 @@ const rowKinds = ["error", "warning", "info", "success"] as const;
 const rowKindPairs = rowKinds.flatMap((first, index) =>
   rowKinds.slice(index + 1).map((second) => [first, second] as const),
 );
+
+it.each(getAllThemes())("$id has seven distinct sequential fills with readable labels", (theme) => {
+  const steps = theme.severityPalette.sequential;
+  expect(steps).toEqual(expect.any(Array));
+  expect(steps).toHaveLength(7);
+  const direction = theme.colorScheme === "light" ? -1 : 1;
+  for (const [index, fill] of steps.entries()) {
+    const label = readableOn(fill, theme.fluentTheme.colorNeutralForeground1);
+    expect(contrastRatio(label, fill), fill).toBeGreaterThanOrEqual(WCAG_AA_TEXT);
+    if (index === 0) continue;
+    const previous = steps[index - 1];
+    const pair = `${previous} to ${fill}`;
+    expect(direction * (hexToLab(fill).l - hexToLab(previous).l), pair).toBeGreaterThan(0);
+    expect(deltaE76(previous, fill), pair).toBeGreaterThanOrEqual(MIN_ROW_DELTA_E);
+  }
+});
 
 describe("theme severity row palettes", () => {
   describe.each(themeIds)("%s", (themeId) => {

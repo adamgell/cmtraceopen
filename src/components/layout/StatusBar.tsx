@@ -886,9 +886,9 @@ export function StatusBar() {
       rightSegments = [
         [
           { text: String(errorCount), numeric: true },
-          { text: " errors | " },
+          { text: errorCount === 1 ? " error | " : " errors | " },
           { text: String(warningCount), numeric: true },
-          { text: " warnings | " },
+          { text: warningCount === 1 ? " warning | " : " warnings | " },
           { text: String(infoCount), numeric: true },
           { text: " info" },
         ],
