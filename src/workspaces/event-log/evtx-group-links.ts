@@ -156,9 +156,11 @@ export async function groupedLinkedRecords(
       mismatchedKeys.add(identityKey(origin.source, origin.machine, origin.channel, origin.recordIdText));
     }
     const record = key && !ambiguous.has(key) ? byKey.get(key) : undefined;
-    // A verified ordinal can expose a duplicate claim even when the projected key is shared.
     const claim = record ?? ordinalRecord;
-    if (claim) {
+    if (record && ordinalRecord && record !== ordinalRecord) {
+      conflicts.add(record);
+      conflicts.add(ordinalRecord);
+    } else if (claim) {
       if (seen.has(claim)) conflicts.add(claim);
       seen.add(claim);
     }

@@ -205,6 +205,27 @@ it("rejects conflicting record ID text across native and transport aliases in ev
   }
 });
 
+it.each([
+  ["long", false], ["long", true], ["literal", false], ["literal", true],
+] as const)("disputes the %s row when ordinal and projected key disagree, reverse=%s", async (linked, reverse) => {
+  const long = { ...recordFor(1), sourceLabel, computer };
+  const literal = { ...recordFor(1), id: 3, sourceLabel: transport.source, computer: native.machine };
+  const records = [long, recordFor(2), literal];
+  const longOrigin = { ...native, inputOrdinal: 0 };
+  const literalOrigin = { source: transport.source, machine: native.machine, inputOrdinal: 2 };
+  const first = eventItem(1, T0 + 1_000);
+  const peer = eventItem(2, T0 + 2_000);
+  const other = eventItem(1, T0 + 1_000);
+  Object.assign(first.origin, linked === "long" ? longOrigin : literalOrigin);
+  Object.assign(peer.origin, { inputOrdinal: 1 });
+  Object.assign(other.origin, linked === "long" ? literalOrigin : longOrigin, { stableId: "other-copy" });
+  const items = reverse ? [other, peer, first] : [first, peer, other];
+  expect(await links(records, items)).toEqual(new Set([linked === "long" ? long.id : literal.id, peer.origin.recordId]));
+
+  Object.assign(other.origin, literalOrigin, { inputOrdinal: 0 });
+  expect(await links(records, items)).toEqual(new Set());
+});
+
 it("keeps the unique native link in either record order when the transport key is shared", async () => {
   const long = { ...recordFor(1), sourceLabel, computer };
   const literal = { ...recordFor(1), id: 3, sourceLabel: transport.source, computer: transport.machine };
