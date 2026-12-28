@@ -22,7 +22,7 @@
  *
  * `evtx-throttle.ts` is not used: it is a throttle, not a debounce, and stays as it is.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
 import type { EvtxRecord } from "./types";
 import { CorrelationLoadCancelled, messageOf, sessionKeyOf } from "./evtx-correlation-load";
@@ -80,9 +80,17 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
   const generationRef = useRef(0);
   const readRef = useRef<CorrelationWindowRead | null>(null);
   const sessionRef = useRef<{ key: string; readyAt: number } | null>(null);
-  const retryRef = useRef(false);
+  const request = useMemo(
+    () => ({ active, key, centerMs, halfWidthMs, selection }),
+    [active, key, centerMs, halfWidthMs, selection],
+  );
+  const retryRef = useRef<{ request: typeof request; pending: boolean } | null>(null);
 
   useEffect(() => {
+    // Consume a retry even when the same commit hides or replaces its request.
+    const current = retryRef.current;
+    const retrying = current?.request === request && current.pending;
+    retryRef.current = null;
     const generation = (generationRef.current += 1);
     const cancelled = () => generationRef.current !== generation;
     const stop = () => {
@@ -101,8 +109,7 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
       setReading(false);
       return stop;
     }
-    const retrying = retryRef.current;
-    retryRef.current = false;
+    retryRef.current = { request, pending: false };
     const previous = readRef.current;
     if (
       !retrying &&
@@ -166,12 +173,14 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
     // The session key and selection identify the request. Capture its widening predicate,
     // settle times and dependencies from the same committed render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, key, centerMs, halfWidthMs, selection, retryNonce]);
+  }, [request, retryNonce]);
 
   const retry = useCallback(() => {
-    retryRef.current = true;
+    const current = retryRef.current;
+    if (current?.request !== request) return;
+    current.pending = true;
     setRetryNonce((nonce) => nonce + 1);
-  }, []);
+  }, [request]);
 
   return { window: read?.selection === selection ? read.window : null, reading, retry };
 }

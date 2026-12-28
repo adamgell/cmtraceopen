@@ -413,6 +413,24 @@ describe("Details widening at the same timestamp", () => {
     expect(view.result.current.window).toMatchObject({ halfWidthMs: HALF, windowItems: 13, calls: 2 });
   });
 
+  it("discards a retry batched with a different selection at the same instant", async () => {
+    const { deps, recover } = timeline(true);
+    const { update, view } = setup({ deps, widening: included });
+    await advance(SELECTION_SETTLE_MS + 10_000);
+    expect(view.result.current.window?.stoppedBy).toBe("error");
+    const before = deps.queryWindow.mock.calls.length;
+    recover();
+    act(() => {
+      view.result.current.retry();
+      update({ widening: filtered });
+    });
+    await advance(SELECTION_SETTLE_MS - 1);
+    expect(deps.queryWindow).toHaveBeenCalledTimes(before);
+    await advance(1);
+    expect(deps.queryWindow).toHaveBeenCalledTimes(before + 1);
+    expect(view.result.current.window).toMatchObject({ halfWidthMs: narrow, error: null });
+  });
+
   it("retries on reopen after a failed wider query retained the narrow rows", async () => {
     const { deps, recover } = timeline(true);
     const { update, view } = setup({ deps, widening: included });
@@ -447,6 +465,42 @@ describe("Details widening at the same timestamp", () => {
 });
 
 describe("a failed read and Retry", () => {
+  it.each([
+    { cause: "collapse", change: { active: false } },
+    { cause: "no instant", change: { centerMs: null } },
+    { cause: "no session", change: { status: null } },
+    { cause: "new instant", change: { centerMs: CENTER + 1_000 } },
+    { cause: "new width", change: { halfWidthMs: 30_000 } },
+    { cause: "new revision", change: { status: { sessionId: SESSION, revision: 3 } } },
+  ])("discards a retry batched with $cause", async ({ change }) => {
+    const { fake, view, update, props } = setup();
+    fake.fail();
+    await advance(SELECTION_SETTLE_MS + 10_000);
+    expect(view.result.current.window?.error).toMatch(/not found/);
+    const before = fake.calls.length;
+    fake.answerNow();
+    const revision = change.status?.revision ?? STATUS.revision;
+    fake.setRevision(revision);
+    act(() => {
+      view.result.current.retry();
+      update(change);
+    });
+    if (!props.active || props.centerMs === null || props.status === null) {
+      await advance(CORRELATION_SETTLE_MS);
+      expect(fake.calls).toHaveLength(before);
+      expect(view.result.current.reading).toBe(false);
+      update({ active: true, centerMs: CENTER, status: STATUS });
+    }
+    const wait = revision === STATUS.revision ? SELECTION_SETTLE_MS : CORRELATION_SETTLE_MS;
+    await advance(wait - 1);
+    expect(fake.calls).toHaveLength(before);
+    await advance(1);
+    expect(fake.calls).toHaveLength(before + 1);
+    expect(view.result.current.window).toMatchObject({
+      sessionKey: `${SESSION}:${revision}`, centerMs: props.centerMs, halfWidthMs: props.halfWidthMs, error: null,
+    });
+  });
+
   it("is asked again when the surface is reopened, since a failure answers nothing", async () => {
     const { fake, update, view } = setup();
     fake.fail();
