@@ -12,9 +12,10 @@ import {
   MAX_LOG_LIST_FONT_SIZE,
   MIN_LOG_LIST_FONT_SIZE,
 } from "../../lib/log-accessibility";
-import { getAllThemes, type ThemeId } from "../../lib/themes";
+import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
 import { EvtxKindChip } from "./EvtxKindChip";
+import chipSource from "./EvtxKindChip.tsx?raw";
 import { resolveToken } from "./evtx-visual-tokens";
 
 const { themeId: INITIAL_THEME_ID, logListFontSize: INITIAL_FONT_SIZE } = useUiStore.getState();
@@ -26,17 +27,24 @@ afterEach(() => {
 
 const themes = getAllThemes();
 
-/** The chip's own source, to see that it takes no size. */
-const chipSource = Object.entries(
-  import.meta.glob("./EvtxKindChip.tsx", { query: "?raw", import: "default", eager: true }) as Record<string, string>,
-)[0]![1];
+function registeredTheme(themeId: string) {
+  const theme = themes.find((candidate) => candidate.id === themeId);
+  if (!theme) throw new Error(`Missing registered chip theme ${themeId}`);
+  return theme;
+}
+
+function renderedChip(container: HTMLElement) {
+  const element = container.querySelector("[data-chip]");
+  if (!(element instanceof HTMLElement)) throw new Error("Expected a rendered HTML kind chip");
+  return element;
+}
 
 /** The colors a chip was drawn with, resolved to hex in `themeId`. */
 function drawn(chip: "EVT" | "LOG", themeId: string) {
-  useUiStore.setState({ themeId: themeId as ThemeId });
+  const theme = registeredTheme(themeId);
+  useUiStore.setState({ themeId: theme.id });
   const view = render(<EvtxKindChip chip={chip} />);
-  const element = view.container.querySelector("[data-chip]") as HTMLElement;
-  const theme = themes.find((candidate) => candidate.id === themeId)!;
+  const element = renderedChip(view.container);
   const result = {
     background: resolveToken(element.style.backgroundColor, theme),
     text: resolveToken(element.style.color, theme),
@@ -73,7 +81,7 @@ describe("EvtxKindChip", () => {
 
   it("is drawn in the mono face, bold, with the spec's padding", () => {
     const view = render(<EvtxKindChip chip="LOG" />);
-    const element = view.container.querySelector("[data-chip]") as HTMLElement;
+    const element = renderedChip(view.container);
     expect(element.style.fontFamily).toBe(LOG_MONOSPACE_FONT_FAMILY);
     expect(element.style.fontWeight).toBe("700");
     expect(element.style.padding).toBe("1px 6px");
@@ -85,7 +93,7 @@ describe("EvtxKindChip", () => {
     const sizeAt = (chip: "EVT" | "LOG", fontSize: number) => {
       useUiStore.setState({ logListFontSize: fontSize });
       const view = render(<EvtxKindChip chip={chip} />);
-      const size = (view.container.querySelector("[data-chip]") as HTMLElement).style.fontSize;
+      const size = renderedChip(view.container).style.fontSize;
       view.unmount();
       return size;
     };
@@ -104,7 +112,7 @@ describe("EvtxKindChip", () => {
     it("follows the store while it is mounted", () => {
       useUiStore.setState({ logListFontSize: MIN_LOG_LIST_FONT_SIZE });
       const view = render(<EvtxKindChip chip="EVT" />);
-      const chip = () => view.container.querySelector("[data-chip]") as HTMLElement;
+      const chip = () => renderedChip(view.container);
       expect(chip().style.fontSize).toBe("10px");
       act(() => useUiStore.setState({ logListFontSize: MAX_LOG_LIST_FONT_SIZE }));
       expect(chip().style.fontSize).toBe("16px");
@@ -114,11 +122,12 @@ describe("EvtxKindChip", () => {
       useUiStore.setState({ logListFontSize: 14 });
       const extra = { fontSize: 30, style: { fontSize: "30px" } } as Record<string, unknown>;
       const view = render(<EvtxKindChip {...extra} chip="LOG" />);
-      expect((view.container.querySelector("[data-chip]") as HTMLElement).style.fontSize).toBe("10px");
+      expect(renderedChip(view.container).style.fontSize).toBe("10px");
     });
 
     it("has no size prop to pass: its props are the kind alone", () => {
-      const body = /interface EvtxKindChipProps \{([^}]*)\}/.exec(chipSource)?.[1] ?? "";
+      const body = /interface EvtxKindChipProps \{([^}]*)\}/.exec(chipSource)?.[1];
+      if (!body) throw new Error("Missing EvtxKindChipProps in the chip source");
       expect(body.match(/^\s*\w+\??:/gm)?.map((line) => line.trim())).toEqual(["chip:"]);
     });
   });
@@ -140,7 +149,7 @@ describe("EvtxKindChip", () => {
     });
 
     it("shows why LOG is bg3: the older inline chip's bg4 pair misses 4.5:1 in solarized-dark", () => {
-      const theme = themes.find((candidate) => candidate.id === "solarized-dark")!;
+      const theme = registeredTheme("solarized-dark");
       const bg4 = contrastRatio(
         resolveToken(tokens.colorNeutralForeground2, theme),
         resolveToken(tokens.colorNeutralBackground4, theme),

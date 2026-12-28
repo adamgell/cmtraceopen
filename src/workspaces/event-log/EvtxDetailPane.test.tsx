@@ -651,10 +651,13 @@ describe("EvtxDetailPane rail extras", () => {
       const visuals = buildEvtxVisualTokens(theme);
       const card = screen.getByRole("group", { name: "Same ID" });
       const bar = card.querySelector("svg rect");
-      expect(bar).toHaveAttribute("fill", visuals.singleSeries);
+      if (!bar) throw new Error(`Missing Same ID sparkline bar in ${theme.id}`);
+      const fill = bar.getAttribute("fill");
+      if (!fill) throw new Error(`Missing Same ID sparkline fill in ${theme.id}`);
+      expect(fill).toBe(visuals.singleSeries);
       expect(
         contrastRatio(
-          resolveToken(bar!.getAttribute("fill")!, theme),
+          resolveToken(fill, theme),
           resolveToken(card.style.backgroundColor, theme),
         ),
       ).toBeGreaterThanOrEqual(3);
