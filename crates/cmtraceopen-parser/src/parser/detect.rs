@@ -591,7 +591,6 @@ pub fn detect_parser(path: &str, content: &str) -> ResolvedParser {
     let mut dns_debug_count = 0u32;
     let mut cmtlog_count = 0u32;
     let mut company_portal_count = 0u32;
-    let mut company_portal_validated_count = 0u32;
     let mut timestamp_count = 0;
     let mut has_day_first = false;
 
@@ -628,11 +627,8 @@ pub fn detect_parser(path: &str, content: &str) -> ResolvedParser {
         } else if secureboot_log::matches_secureboot_log_record(line.trim()) {
             secureboot_log_count += 1;
             timestamp_count += 1;
-        } else if let Some(observation) = company_portal_logs::classify_line(line.trim_end()) {
+        } else if company_portal_logs::matches_company_portal_log_record(line.trim_end()) {
             company_portal_count += 1;
-            if observation.app_version_is_validated {
-                company_portal_validated_count += 1;
-            }
             timestamp_count += 1;
         } else if dhcp::matches_dhcp_record(line.trim()) {
             dhcp_count += 1;
@@ -701,12 +697,11 @@ pub fn detect_parser(path: &str, content: &str) -> ResolvedParser {
         };
         ResolvedParser::dns_debug(dns_date_order)
     } else if (company_portal_path_hint && company_portal_count >= 1) || company_portal_count >= 2 {
-        // An app version outside the validated set still parses with the only
-        // grammar there is, but the selection says so.
-        if company_portal_validated_count == company_portal_count {
-            ResolvedParser::company_portal()
-        } else {
+        // The sample selects the parser. Provenance covers every confirmed record.
+        if company_portal_logs::has_experimental_record(content) {
             ResolvedParser::company_portal_experimental()
+        } else {
+            ResolvedParser::company_portal()
         }
     } else if (intune_macos_path_hint && intune_macos_count >= 1) || intune_macos_count >= 2 {
         ResolvedParser::intune_macos()

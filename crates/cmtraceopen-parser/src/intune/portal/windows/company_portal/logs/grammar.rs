@@ -49,17 +49,8 @@ const GUID_LEN: usize = 36;
 /// what keeps the matcher off arbitrary ISO-timestamped logs.
 const FRACTIONAL_DIGITS: usize = 7;
 
-/// App versions whose record layout has actually been observed.
-///
-/// Only `12-0-0` has a published verbatim record. Anything else still parses
-/// with the `V1` grammar — it is the only grammar there is — but is reported as
-/// [`CompanyPortalGrammarSupport::Experimental`] instead of being presented as
-/// a validated read.
-const VALIDATED_APP_VERSIONS: &[CompanyPortalVersionTriple] = &[CompanyPortalVersionTriple {
-    major: 12,
-    minor: 0,
-    patch: 0,
-}];
+/// Only this exact app version token has a published verbatim record.
+const VALIDATED_APP_VERSION: &str = "12-0-0";
 
 /// A record header that validated against the `V1` field grammar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +85,18 @@ pub fn looks_like_record_start(line: &str) -> bool {
         && bytes[10] == b'T'
 }
 
+/// Skip payload allocation for known versions. Only a confirmed record can
+/// supply evidence of an unfamiliar version.
+pub(super) fn is_experimental_record(line: &str) -> bool {
+    if !looks_like_record_start(line) {
+        return false;
+    }
+    let Some((fields, _)) = split_leading_fields(line) else {
+        return false;
+    };
+    fields[6] != VALIDATED_APP_VERSION && parse_record_fields(line).is_some()
+}
+
 /// Parse a single physical line against the `V1` grammar.
 ///
 /// Returns `None` unless every one of fields 1-7 validates. Callers treat
@@ -112,14 +115,12 @@ pub fn parse_record_fields(line: &str) -> Option<CompanyPortalRecordFields> {
     let triple = parse_version_triple(fields[6])?;
     let sequence: u64 = fields[4].parse().ok()?;
 
-    // Fields 2, 3, and 4 carry no stricter validatable shape, but an empty
-    // column would mean the split landed somewhere other than a real record
-    // boundary.
-    if fields[1].is_empty() || fields[2].is_empty() || fields[3].is_empty() {
+    // Preserve nonblank severity, category and scenario tokens verbatim.
+    if fields[1..=3].iter().any(|field| field.trim().is_empty()) {
         return None;
     }
 
-    let support = if VALIDATED_APP_VERSIONS.contains(&triple) {
+    let support = if fields[6] == VALIDATED_APP_VERSION {
         CompanyPortalGrammarSupport::Validated
     } else {
         CompanyPortalGrammarSupport::Experimental

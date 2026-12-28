@@ -10,44 +10,20 @@
 //! `2024-11-15T16:50:07Z INFO something` line can never satisfy.
 
 use super::grammar::parse_record_fields;
-use super::models::{
-    CompanyPortalGrammarSupport, CompanyPortalLogFileIdentity, CompanyPortalLogFileKind,
-};
+use super::models::{CompanyPortalLogFileIdentity, CompanyPortalLogFileKind};
 
-/// What a single line contributed to the detection decision.
-///
-/// Presence of this value already means the line was a confirmed record
-/// (`classify_line` returns `None` otherwise), so the only variable fact is
-/// whether the app version is in the validated set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompanyPortalLineClassification {
-    /// The record's app version is one the grammar was derived from.
-    pub app_version_is_validated: bool,
-}
-
-/// Classify one line for the detection sampler.
-///
-/// Returns `None` for anything that is not a confirmed record, so the caller's
-/// counters only ever rise on structurally proven lines.
-pub fn classify_line(line: &str) -> Option<CompanyPortalLineClassification> {
-    let fields = parse_record_fields(line)?;
-    Some(CompanyPortalLineClassification {
-        app_version_is_validated: matches!(
-            fields.app_version.support,
-            CompanyPortalGrammarSupport::Validated
-        ),
-    })
+/// Check the selected file for experimental records using the same line
+/// trimming as the record framer.
+pub(crate) fn has_experimental_record(content: &str) -> bool {
+    content
+        .lines()
+        .map(str::trim_end)
+        .any(super::grammar::is_experimental_record)
 }
 
 /// Check whether a line matches the Company Portal Windows log record grammar.
-///
-/// The boolean convenience form of [`classify_line`], kept to match the
-/// `matches_*_record` house convention used by the other dedicated parsers.
-/// `parser::detect` calls [`classify_line`] directly rather than this, because
-/// it needs the returned classification to count validated app versions, not
-/// just a yes/no.
 pub fn matches_company_portal_log_record(line: &str) -> bool {
-    classify_line(line).is_some()
+    parse_record_fields(line).is_some()
 }
 
 /// Whether a file name follows a LocalState Company Portal log pattern.
@@ -168,18 +144,14 @@ mod tests {
     }
 
     #[test]
-    fn classification_reports_validated_versus_experimental_app_versions() {
-        let validated = classify_line(
-            "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  ok",
-        )
-        .expect("record must classify");
-        assert!(validated.app_version_is_validated);
-
-        let experimental = classify_line(
-            "2026-02-03T09:15:00.1230000Z  INFO  Event  None  0  1487dc30-3bb0-46bf-98ee-76771bd9953e  13-4-2  ok",
-        )
-        .expect("record must classify");
-        assert!(!experimental.app_version_is_validated);
+    fn only_a_confirmed_record_can_change_file_provenance() {
+        let known = "2024-11-15T16:50:07.2850341Z  INFO  Event  None  0  1487dc30-3bb0-46bf-98ee-76771bd9953e  12-0-0  ok";
+        let other = "2026-02-03T09:15:00.1230000Z  INFO  Event  None  0  1487dc30-3bb0-46bf-98ee-76771bd9953e  13-4-2  ok";
+        let malformed = other.replace("2026-02-03", "2026-13-03");
+        assert!(!has_experimental_record(&format!(
+            "{known}\r\n  {other}\r\n{malformed}\n"
+        )));
+        assert!(has_experimental_record(&format!("{known}\r\n{other}\t")));
     }
 
     #[test]
