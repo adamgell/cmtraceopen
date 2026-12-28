@@ -45,7 +45,11 @@ it.each([false, true])("uses final grid IDs after a hidden prepend while paging,
   expect(gridIds(linked)).toEqual(new Set(collision ? [] : [1, 2]));
 });
 
-it("withholds a compacted unsafe ID pair when another provider claims its ordinal in any order", async () => {
+it.each([
+  ["another provider claims its ordinal", 0],
+  ["a duplicate claims a different ordinal", 2],
+  ["a duplicate omits its ordinal", undefined],
+] as const)("withholds a compacted unsafe ID pair when %s in any order", async (_, ordinal) => {
   const text = "0".repeat(256) + "18446744073709551615";
   const record = { ...recordFor(1), eventRecordId: Number(text), eventRecordIdText: text };
   const records = [record, recordFor(2), recordFor(3)];
@@ -65,8 +69,11 @@ it("withholds a compacted unsafe ID pair when another provider claims its ordina
 
   const conflict = {
     ...first,
-    origin: { ...first.origin, stableId: third.origin.stableId, provider: "Other" },
+    origin: { ...first.origin, stableId: third.origin.stableId },
   };
+  if (ordinal === 0) conflict.origin.provider = "Other";
+  else if (ordinal === undefined) delete conflict.origin.inputOrdinal;
+  else conflict.origin.inputOrdinal = ordinal;
   for (const [index, items] of [
     [first, peer, conflict], [first, conflict, peer], [peer, first, conflict],
     [peer, conflict, first], [conflict, first, peer], [conflict, peer, first],
