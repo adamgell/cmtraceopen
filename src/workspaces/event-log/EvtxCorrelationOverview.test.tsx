@@ -542,6 +542,28 @@ describe("dragging with the pointer", () => {
     expect(onWindowChange).not.toHaveBeenCalled();
   });
 
+  it.each(["Escape", "pointermove", "pointerup"] as const)("retires the drag when the same chain gains a wider default in the same domain (%s)", (event) => {
+    const selected = chains[1]!;
+    const initial = defaultLaneWindow(selected.startMs, selected.endMs)!;
+    const { box, rerenderWith } = mount({ selectedId: selected.id, window: initial });
+    const x = xOf((initial.startMs + initial.endMs) / 2);
+    down(box, x);
+    expect(box).toHaveFocus();
+
+    const expanded = { ...selected, endMs: T0 + 80 * S };
+    const rebuilt = chains.map((row) => row.id === selected.id ? expanded : row);
+    const wider = defaultLaneWindow(expanded.startMs, expanded.endMs)!;
+    expect(overviewDomain(rebuilt)).toEqual(domain);
+    expect(wider.endMs - wider.startMs).toBeGreaterThan(initial.endMs - initial.startMs);
+    rerenderWith({ chains: rebuilt, window: wider });
+    expect(box).toHaveAttribute("aria-valuetext", bandValueText(wider, "utc"));
+
+    if (event === "Escape") expect(key(box, event)).toBe(false);
+    else if (event === "pointermove") move(box, x + 40);
+    else up(box, x + 40);
+    expect(onWindowChange).not.toHaveBeenCalled();
+  });
+
   it("ends the gesture on cancel and on lost capture", () => {
     const { box } = mount({ window });
     down(box, xOf(window.startMs) + 20);

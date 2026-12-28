@@ -170,9 +170,11 @@ export function EvtxCorrelationOverview({
   const latest = useRef({ bandWindow, onWindowChange });
   latest.current = { bandWindow, onWindowChange };
 
-  // A live rebuild can change the domain under a gesture. A drag measured against the old domain
-  // would jump, so it ends; and a window that no longer fits is moved in (kept in absolute time,
-  // clamped), never dropped.
+  // A rebuild can change the selected span even when other rows hold the domain steady.
+  // End the old drag in either case and clamp the current window only if it no longer fits.
+  const selected = chains.find((row) => row.id === selectedId);
+  const selectedStart = selected?.startMs;
+  const selectedEnd = selected?.endMs;
   const domainStart = domain?.startMs;
   const domainEnd = domain?.endMs;
   const hasBand = bandWindow !== null;
@@ -182,7 +184,7 @@ export function EvtxCorrelationOverview({
     if (domainStart === undefined || domainEnd === undefined || current === null) return;
     const legal = clampWindow(current, { startMs: domainStart, endMs: domainEnd });
     if (legal.startMs !== current.startMs || legal.endMs !== current.endMs) change(legal);
-  }, [domainStart, domainEnd, selectedId, hasBand]);
+  }, [domainStart, domainEnd, selectedId, selectedStart, selectedEnd, hasBand]);
 
   const canZoom = hasBand && domain !== null && domain.endMs - domain.startMs > CORRELATION_MIN_WINDOW_MS;
   const captionHeight = sizes.label + 4;
