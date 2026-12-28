@@ -1871,6 +1871,34 @@ describe("the evidence index (P8)", () => {
 });
 
 describe("selecting an entry's record from the plot", () => {
+  it("distinguishes identical event markers by verified identity or Sequence position", () => {
+    const first = { ...recordFor(1), id: 71 };
+    const second = {
+      ...recordFor(2), id: 42, eventId: first.eventId, timestampEpoch: first.timestampEpoch, message: first.message,
+    };
+    // Session input order differs from Sequence order for these tied timestamps.
+    const records = [second, first];
+    seedStore(records);
+    const items = records.map((record, inputOrdinal) => {
+      const item = eventItem(record.eventRecordId, record.timestampEpoch, "info", record.message);
+      if (item.origin.kind !== "event") throw new Error("Expected event fixture");
+      return { ...item, origin: { ...item.origin, eventId: record.eventId, inputOrdinal } };
+    });
+    show(pairData({ items }));
+    const plot = within(screen.getByRole("figure"));
+    expect(plot.getAllByRole("button")).toHaveLength(2);
+    for (const [index, record] of [first, second].entries()) {
+      const marker = requireFixture(document.querySelector<HTMLButtonElement>(`[data-marker="${rid(record.eventRecordId)}"]`));
+      const identity = new RegExp(`(?:Sequence entry ${index + 1}|Record ?ID ${record.eventRecordId})(?![0-9])`, "i");
+      expect.soft(marker).toHaveAccessibleName(identity);
+      expect.soft(marker.title).toMatch(identity);
+      expect(marker).toHaveAccessibleName(marker.title);
+      expect.soft(plot.getAllByRole("button", { name: marker.title })).toHaveLength(1);
+      fireEvent.click(marker);
+      expect(useEvtxStore.getState().selectedRecordId).toBe(record.id);
+    }
+  });
+
   it("names both marker offsets when the local hour repeats", () => {
     const start = Date.UTC(2026, 10, 1, 5, 30);
     const end = start + 3_600_000;
@@ -2302,6 +2330,101 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expect(rowTitles()).not.toContain(wanted);
     expectSelection(requireFixture(remaining.model?.chains[0]));
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent("no longer present");
+  });
+
+  it("suspends earlier loss notices while a later revision has partial edges", async () => {
+    vi.useFakeTimers();
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    const first = fixtureEdges("exactPair");
+    const edges = [...first, ...fixtureEdges("exactPair", 10)];
+    const firstItems = [eventItem(1, T0), eventItem(2, T0 + 1_000)];
+    const items = [...firstItems, eventItem(11, T0 + 20_000), eventItem(12, T0 + 21_000)];
+    const initial = makeData({ edges, items, builtFor: "session:1" });
+    const { update } = show(initial);
+    const current = requireFixture(initial.model?.chains[0]);
+    const original = requireFixture(initial.model?.chains[1]);
+    fireEvent.click(requireFixture(rows()[1]));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(original.id);
+
+    update(makeData({ edges: first, items: firstItems, builtFor: "session:2" }));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(current.id);
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent("no longer present");
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent("no longer present");
+
+    const retry = vi.fn();
+    update(makeData({
+      edges: first, items: firstItems, totalEdges: 2, builtFor: "session:3",
+      edgeState: { error: "edges down", complete: false },
+      scan: { state: "complete" }, updating: false, retry,
+    }));
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", current.id);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(current.id);
+    const notices = screen.getByTestId("correlation-notices");
+    expect(notices).toHaveTextContent("Loading correlation edges stopped on an error (edges down).");
+    expect.soft(notices).not.toHaveTextContent("no longer present");
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent("Correlation edges are partial");
+    expect.soft(announcer()).not.toHaveTextContent("no longer present");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const text = requireFixture(vi.mocked(writeText).mock.calls[0])[0];
+    expect(text).toContain(`Exact: ${requireFixture(current.title)}`);
+    expect(text).toContain("Correlation details are paged and bounded");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(makeData({ edges, items, builtFor: "session:3" }));
+    expect(rowTitles()).toContain(original.id);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(current.id);
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", current.id);
+    expect(screen.queryByText(/^The chain that was selected is no longer present/)).toBeNull();
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).not.toHaveTextContent("no longer present");
+  });
+
+  it("preserves the saved chain through a partial edge refresh and retry", () => {
+    vi.useFakeTimers();
+    const first = fixtureEdges("exactPair");
+    const edges = [...first, ...fixtureEdges("exactPair", 10)];
+    const firstItems = [eventItem(1, T0), eventItem(2, T0 + 1_000)];
+    const items = [...firstItems, eventItem(11, T0 + 20_000), eventItem(12, T0 + 21_000)];
+    const initial = makeData({ edges, items, builtFor: "session:1" });
+    const { update } = show(initial);
+    const wanted = requireFixture(initial.model?.chains[1]);
+    fireEvent.click(requireFixture(rows()[1]));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
+
+    const retry = vi.fn();
+    update(makeData({
+      edges: first, items: firstItems, totalEdges: 2, builtFor: "session:2",
+      edgeState: { error: "edges down", complete: false },
+      scan: { state: "complete" }, updating: false, retry,
+    }));
+    expect(rowTitles()).toEqual([requireFixture(initial.model?.chains[0]).id]);
+    const notices = screen.getByTestId("correlation-notices");
+    expect(notices).toHaveTextContent("Loading correlation edges stopped on an error (edges down).");
+    expect.soft(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
+    expect.soft(screen.queryByRole("option", { selected: true })).toBeNull();
+    expect.soft(screen.getByRole("listbox")).not.toHaveAttribute("aria-activedescendant");
+    expect.soft(screen.queryByRole("button", { name: "Copy as text" })).toBeNull();
+    expect.soft(screen.queryByRole("button", { name: "Filter table to chain" })).toBeNull();
+    expect.soft(notices).not.toHaveTextContent("no longer present");
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent("Correlation edges are partial");
+    expect.soft(announcer()).not.toHaveTextContent("no longer present");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    update(makeData({ edges, items, builtFor: "session:2" }));
+    const restored = screen.getByRole("option", { selected: true });
+    expect(restored).toHaveAttribute("data-chain-id", wanted.id);
+    expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", restored.id);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(requireFixture(wanted.title));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
   });
 
   it("withholds unrelated detail while the saved chain is absent from the retained model", () => {

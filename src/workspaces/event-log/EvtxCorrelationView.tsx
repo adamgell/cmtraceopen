@@ -529,7 +529,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const showPane = unplacedOpen && unplacedPresent;
   // Missing timestamps can temporarily push the saved chain below the row cap.
   const rankingIncomplete = (model?.omittedCount ?? 0) > 0 && (!hasItems || scan.state === "incomplete");
-  const awaitingSelection = reconciled.lost && (data.updating || rankingIncomplete);
+  const selectionPending = data.updating || model?.edgeInputComplete === false || rankingIncomplete;
+  const awaitingSelection = reconciled.lost && selectionPending;
   const chain = useMemo(
     () => showPane || awaitingSelection ? null : model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
     [showPane, awaitingSelection, model, reconciled.selectedId],
@@ -538,7 +539,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // without taking selection back from the replacement.
   const [lostChainId, setLostChainId] = useState<string | null>(null);
   const returned = lostChainId !== null && model?.chains.some((row) => row.id === lostChainId);
-  const selectionLost = lostChainId !== null && chain !== null && !returned;
+  const selectionLost = lostChainId !== null && chain !== null && !returned && !selectionPending;
   useEffect(() => {
     if (model === null || data.updating || awaitingSelection) return;
     if (unplacedOpen) {
@@ -775,11 +776,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     (marker: PlotMarker) => {
       if (chain === null) return marker.entry;
       const lane = plot?.lanes.find((candidate) => candidate.key === marker.laneKey);
+      const index = marker.sequenceIndex;
+      const sequenceLabel = index !== null && (
+        sequence?.entries[index]?.sameTimeAsPrevious || sequence?.entries[index + 1]?.sameTimeAsPrevious
+      ) ? `Sequence entry ${index + 1}` : null;
       const phrase =
         marker.role === "nearby"
           ? (marker.linkLabel ?? "")
           : `${linkPhrase(chain, marker.id, linkSummary)}`;
       return [
+        sequenceLabel,
         lane?.label ?? "",
         marker.entry,
         marker.level,
@@ -791,7 +797,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         .filter((part): part is string => part !== null && part !== "")
         .join(", ");
     },
-    [chain, plot, linkSummary, instantLabel],
+    [chain, plot, linkSummary, instantLabel, sequence],
   );
 
   const activateMarker = useCallback(
