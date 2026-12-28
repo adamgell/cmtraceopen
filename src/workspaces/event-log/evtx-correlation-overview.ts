@@ -267,10 +267,19 @@ export function zoomWindowFor(state: ZoomState | null, chainId: string | null): 
 
 /**
  * The slider's value text: the window's two ends and its width, in the zone the view shows times in.
- * The ends carry their day when the window crosses midnight or is not in this year.
+ * The overview can cross midnight or an offset change even when the band fits on one side.
  */
-export function bandValueText(window: TimeWindow, mode: EvtxTimeZoneMode, nowMs?: number): string {
-  const [from, to] = tickLabels([window.startMs, window.endMs], mode, { withSeconds: true, nowMs });
+export function bandValueText(
+  window: TimeWindow,
+  mode: EvtxTimeZoneMode,
+  nowMs?: number,
+  domain: TimeWindow = window,
+): string {
+  const [, from, to] = tickLabels(
+    [domain.startMs, window.startMs, window.endMs, domain.endMs],
+    mode,
+    { withSeconds: true, nowMs },
+  );
   return `${from} to ${to}, ${formatDelta(window.endMs - window.startMs)} wide`;
 }
 

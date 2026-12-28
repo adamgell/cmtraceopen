@@ -418,6 +418,47 @@ describe("the slider", () => {
     expect(document.querySelector("[data-evtx-layer='bars']")).toHaveAttribute("aria-hidden", "true");
   });
 
+  it("distinguishes windows wholly inside either occurrence of a repeated local hour", () => {
+    vi.useRealTimers();
+    const rollback = Date.UTC(2026, 10, 1, 6);
+    const NativeDate = Date;
+    class LocalDate extends NativeDate {
+      static override now() { return T0; }
+      override getTimezoneOffset() { return this.getTime() < rollback ? 240 : 300; }
+      private wallTime() { return new NativeDate(this.getTime() - this.getTimezoneOffset() * 60_000); }
+      override getFullYear() { return this.wallTime().getUTCFullYear(); }
+      override getMonth() { return this.wallTime().getUTCMonth(); }
+      override getDate() { return this.wallTime().getUTCDate(); }
+      override getHours() { return this.wallTime().getUTCHours(); }
+      override getMinutes() { return this.wallTime().getUTCMinutes(); }
+      override getSeconds() { return this.wallTime().getUTCSeconds(); }
+    }
+    vi.stubGlobal("Date", LocalDate);
+    try {
+      const minute = 60_000;
+      const row = {
+        ...chain("A", "exact", null, null),
+        startMs: rollback - 40 * minute, endMs: rollback + 40 * minute,
+      };
+      const first = { startMs: rollback - 45 * minute, endMs: rollback - 40 * minute };
+      const second = { startMs: rollback + 15 * minute, endMs: rollback + 20 * minute };
+      const { rerenderWith } = mount({ chains: [row], window: first, timeZoneMode: "local" });
+      const value = () => screen.getByRole("slider").getAttribute("aria-valuetext");
+      const axis = screen.getByTestId("overview-axis");
+      expect(axis).toHaveTextContent("01:00 UTC-04:00");
+      expect(axis).toHaveTextContent("01:00 UTC-05:00");
+      expect.soft(value()).toBe("01:15:00 UTC-04:00 to 01:20:00 UTC-04:00, 5 min wide");
+      rerenderWith({ window: second });
+      expect.soft(value()).toBe("01:15:00 UTC-05:00 to 01:20:00 UTC-05:00, 5 min wide");
+      rerenderWith({ window: second, timeZoneMode: "utc" });
+      expect(value()).toBe("06:15:00 to 06:20:00, 5 min wide");
+      rerenderWith({ chains: [{ ...row, ...second }], window: second, timeZoneMode: "local" });
+      expect(value()).toBe("01:15:00 to 01:20:00, 5 min wide");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("follows the window it is given", () => {
     const { rerenderWith } = mount({ window: win(0, 300) });
     rerenderWith({ window: win(10, 20) });
@@ -493,6 +534,20 @@ describe("dragging with the pointer", () => {
     expect(onWindowChange).not.toHaveBeenCalled();
     down(box, xOf(window.startMs) + 20, { button: 2, buttons: 2 });
     move(box, xOf(window.startMs) + 90);
+    expect(onWindowChange).not.toHaveBeenCalled();
+  });
+
+  it("retires a primary drag when only the secondary button remains pressed", () => {
+    const { box } = mount({ window });
+    const x = xOf(window.startMs) + 20;
+    down(box, x);
+    move(box, x + 20, 3);
+    expect(onWindowChange).toHaveBeenCalledTimes(1);
+    onWindowChange.mockClear();
+
+    move(box, x + 40, 2);
+    move(box, x + 60, 2);
+    fireEvent.pointerUp(box, { clientX: x + 80, pointerId: 1, button: 2, buttons: 0 });
     expect(onWindowChange).not.toHaveBeenCalled();
   });
 

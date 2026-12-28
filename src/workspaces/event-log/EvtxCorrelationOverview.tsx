@@ -277,8 +277,9 @@ export function EvtxCorrelationOverview({
     const current = dragRef.current;
     if (current === null || current.pointerId !== event.pointerId) return;
     const release = event.type === "pointerup";
-    if (release || event.buttons === 0) dragRef.current = null;
-    if (!release && event.buttons === 0) return;
+    const primary = release ? event.button === 0 : (event.buttons & 1) !== 0;
+    if (release || !primary) dragRef.current = null;
+    if (!primary) return;
     const ms = msAt(event.clientX, current.drag);
     if (ms === null || ms === current.lastMs) return;
     current.lastMs = ms;
@@ -337,7 +338,7 @@ export function EvtxCorrelationOverview({
           "aria-valuemin": domain.startMs,
           "aria-valuemax": domain.endMs,
           "aria-valuenow": bandWindow.startMs,
-          "aria-valuetext": bandValueText(bandWindow, timeZoneMode),
+          "aria-valuetext": bandValueText(bandWindow, timeZoneMode, undefined, domain),
           "aria-keyshortcuts": "ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight Home",
         } as const);
 

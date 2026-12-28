@@ -90,6 +90,28 @@ function renderIn(themeId: string, fontSize = 13) {
   );
 }
 
+// Griffel emits one rule per declaration. Match the slider's own classes and the exact state.
+function boxCss(box: HTMLElement, state: "" | ":focus-visible") {
+  const selectors = new Set(Array.from(box.classList, (name) => `.${name}${state}`));
+  const declarations = new Map<string, string>();
+  for (const sheet of Array.from(box.ownerDocument.styleSheets)) {
+    for (const rule of Array.from(sheet.cssRules)) {
+      if (!(rule instanceof CSSStyleRule) || !selectors.has(rule.selectorText)) continue;
+      for (const property of Array.from(rule.style)) {
+        declarations.set(property, rule.style.getPropertyValue(property).trim());
+      }
+    }
+  }
+  return declarations;
+}
+
+function stripSurface(container: HTMLElement, themeId: string) {
+  const box = requireFixture(container.querySelector<HTMLElement>('[data-testid="overview-box"]'));
+  const background = requireFixture(boxCss(box, "").get("background-color"));
+  expect.soft(background, themeId).toBe(tokens.colorNeutralBackground1);
+  return resolved(background, themeId);
+}
+
 interface Paint {
   /** The layers in document order. */
   order: string[];
@@ -114,7 +136,7 @@ function paintModel(
   order?: string[],
   opacityOverride?: number,
 ): Paint {
-  const surface = resolved(tokens.colorNeutralBackground1, themeId);
+  const surface = stripSurface(container, themeId);
   const layers = [...container.querySelectorAll<HTMLElement>("[data-evtx-layer]")];
   const documentOrder = layers.map((node) => requireFixture(node.dataset.evtxLayer));
   const sequence = order ?? documentOrder;
@@ -253,22 +275,32 @@ describe("the strength bars under the zoom band keep 3:1 (issue #840, Adam's cri
     }
   });
 
-  it("keeps the focus ring at 3:1 on the strip and on the wash in every theme", () => {
-    for (const theme of themes) {
-      cleanup();
-      const { container } = renderIn(theme.id);
-      const model = paintModel(container, theme.id);
-      const focus = toHex(resolveToken(tokens.colorStrokeFocus2, theme));
-      expect(contrastRatio(focus, model.surface), theme.id).toBeGreaterThanOrEqual(BRUSH_MIN_CONTRAST);
-      expect(contrastRatio(focus, model.wash), theme.id).toBeGreaterThanOrEqual(BRUSH_MIN_CONTRAST);
-    }
-  });
+  it.each(themes.map((theme) => [theme.id] as const))(
+    "keeps the rendered slider focus ring at 3:1 on the strip and on the wash in %s",
+    (themeId) => {
+      const { container } = renderIn(themeId);
+      const box = screen.getByTestId("overview-box");
+      expect(box).toBe(screen.getByRole("slider"));
+      box.focus();
+      expect(box).toHaveFocus();
+      const ring = boxCss(box, ":focus-visible");
+      expect(ring.get("outline-style")).toBe("solid");
+      expect(ring.get("outline-width")).toBe("2px");
+      expect(ring.get("outline-offset")).toBe("1px");
+      const color = requireFixture(ring.get("outline-color"));
+      expect.soft(color).toBe(tokens.colorStrokeFocus2);
+      const focus = resolved(color, themeId);
+      const model = paintModel(container, themeId);
+      expect(contrastRatio(focus, model.surface)).toBeGreaterThanOrEqual(BRUSH_MIN_CONTRAST);
+      expect(contrastRatio(focus, model.wash)).toBeGreaterThanOrEqual(BRUSH_MIN_CONTRAST);
+    },
+  );
 });
 
 describe("the text reads at 4.5:1 on the strip's surface in every theme", () => {
   it.each(themes.map((theme) => [theme.id] as const))("in %s: the caption and the ticks", (themeId) => {
     const { container } = renderIn(themeId);
-    const surface = resolved(tokens.colorNeutralBackground1, themeId);
+    const surface = stripSurface(container, themeId);
     const caption = screen.getByTestId("overview-caption");
     expect(contrastRatio(resolved(caption.style.color, themeId), surface), `${themeId} caption`).toBeGreaterThanOrEqual(4.5);
     const tick = screen.getByTestId("overview-axis").firstElementChild as HTMLElement;
