@@ -277,7 +277,7 @@ export function buildEvidenceIndex(records: readonly EvtxRecord[]) {
 
 /** Archive positions address the submitted records. Display paths may have been masked. */
 export function archiveRecordForEvidence(
-  value: DiagnosisTextLogEvidence,
+  value: Pick<DiagnosisTextLogEvidence, "archiveRecordIndex" | "entryId" | "lineNumber">,
   submitted: readonly EvtxRecord[],
 ): EvtxRecord | null {
   const { archiveRecordIndex: index, entryId, lineNumber } = value;

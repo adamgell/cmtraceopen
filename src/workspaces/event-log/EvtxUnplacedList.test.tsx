@@ -593,6 +593,45 @@ describe("Open in Log Viewer: verified input identity", () => {
       expect(onEscape).not.toHaveBeenCalled();
     });
 
+    it.each([
+      { text: "not-decimal", valid: false },
+      { text: "7.0", valid: false },
+      { text: "8", valid: false },
+      { text: "0007", valid: true },
+      { text: undefined, valid: true },
+    ])("checks archive decimal identity before expansion and navigation ($text)", ({ text, valid }) => {
+      const prefix = "m".repeat(8189);
+      const item = { ...cited, message: `${prefix}…` };
+      const input = {
+        ...target, message: `${prefix} original archive message`,
+        ...(text === undefined ? {} : { eventRecordIdText: text }),
+      };
+      useEvtxStore.setState({ records: [input, other] });
+      const { container } = mount({
+        list: list(item), messageSource: { ...messageSource, records: [other, input] },
+      });
+      const expand = { name: "Show full message" };
+      if (valid) {
+        fireEvent.click(screen.getByRole("button", expand));
+        expect(screen.getByRole("region", { name: "Full message" }).textContent === input.message).toBe(true);
+        fireEvent.click(screen.getByRole("button", show));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(input.id);
+        expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+        return;
+      }
+
+      const button = screen.queryByRole("button", show);
+      const reveal = screen.queryByRole("button", expand);
+      expect.soft(button).toBeNull();
+      expect.soft(reveal).toBeNull();
+      if (reveal) fireEvent.click(reveal);
+      expect.soft(container.textContent?.includes(input.message)).toBe(false);
+      if (button) fireEvent.click(button);
+      expect.soft(useEvtxStore.getState().selectedRecordId).toBe(other.id);
+      expect.soft(useEvtxLayoutStore.getState().activeView).toBe("correlation");
+      expect(openButton(0)).toHaveAttribute("aria-disabled", "true");
+    });
+
     it("checks archive projection once for expansion and navigation until the submitted input changes", async () => {
       const projected = vi.spyOn(await import("./event-analysis-session"), "isAnalysisRecordProjected");
       const provider = "x".repeat(EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT) + "A";

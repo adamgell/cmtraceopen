@@ -8,6 +8,7 @@ import {
   isAnalysisRecordProjected,
 } from "./event-analysis-session";
 import { bundleOfSource } from "./evtx-collector-bundle";
+import { archiveRecordForEvidence } from "./evtx-insights-data";
 import { type buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { normalizedProvenance } from "./evtx-origin-text";
 import type { EvtxRecord } from "./types";
@@ -112,12 +113,12 @@ function validLogPosition(ordinal: number, recordId: number): boolean {
 /** Resolve the submitted archive row independently of whether its message needs expansion. */
 function archivedLogRecord(row: MessageInput["row"], records: MessageInput["records"]): EvtxRecord | null {
   const { origin, logInput } = row;
-  if (origin.kind !== "log" || logInput?.kind !== "record" ||
-      !validLogPosition(logInput.ordinal, origin.recordId)) return null;
-  const record = records?.inputs?.[logInput.ordinal];
-  if (record?.originKind !== "log" || record.timestampEpoch !== null ||
-      record.eventRecordId !== origin.recordId || origin.line !== Math.min(record.eventRecordId, 0xffff_ffff) ||
-      !archivedIdentityMatches(origin, record)) return null;
+  if (origin.kind !== "log" || logInput?.kind !== "record" || !records?.inputs) return null;
+  const record = archiveRecordForEvidence(
+    { archiveRecordIndex: logInput.ordinal, entryId: origin.recordId, lineNumber: origin.line },
+    records.inputs,
+  );
+  if (!record || record.timestampEpoch !== null || !archivedIdentityMatches(origin, record)) return null;
   return record;
 }
 
