@@ -358,7 +358,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     }
   });
 
-  it.each(["replacement", "reload", "wrong revision", "file channels", "refused open"] as const)("offers Markdown only for the current published analysis (%s)", async (mode) => {
+  it.each(["replacement", "reload", "wrong revision", "file channels", "refused open", "extra Windows event", "extra text log"] as const)("offers Markdown only for the current published analysis (%s)", async (mode) => {
     vi.useFakeTimers();
     mocks.viewBar.mockReset();
     mocks.report.mockReset().mockResolvedValue("# Event Logs report");
@@ -376,7 +376,8 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     useEvtxStore.setState({ filterSearch: "Example event", coverageDetails: [gap] });
     useEvtxStore.getState().setTimeRange({ startMs: 0, endMs: 2 });
     const result = analysisResult("report-session", 2);
-    const status = { ...result.status, revision: 7, logItems: 1, totalItems: 3, totalEdges: 1 };
+    const eventItems = mode === "extra Windows event" ? 3 : mode === "extra text log" ? 1 : 2;
+    const status = { ...result.status, revision: 7, eventItems, logItems: 3 - eventItems, totalItems: 3, totalEdges: 1 };
     mocks.buildAnalysis.mockResolvedValueOnce({
       ...result, status,
       initialPage: {
@@ -391,10 +392,12 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(150); });
     expect(mocks.buildAnalysis).toHaveBeenCalledWith(expect.objectContaining({ records: visible, coverageGaps: [gap] }));
     expect(mocks.report).not.toHaveBeenCalled();
-    if (mode === "wrong revision") {
-      expect(report()).toBeUndefined();
+    if (mode === "wrong revision" || mode === "extra Windows event" || mode === "extra text log") {
+      expect.soft(report()).toBeUndefined();
+      expect(mocks.rail.mock.lastCall?.[0]?.contextStatus).toBeNull();
       return;
     }
+    expect(mocks.rail.mock.lastCall?.[0]?.contextStatus).toBe(status);
     const renderReport = report();
     expect(renderReport).toBeTypeOf("function");
     await expect(renderReport?.(signal)).resolves.toBe("# Event Logs report");
@@ -430,6 +433,33 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     });
     expect(mocks.viewBar).toHaveBeenCalled();
     expect(mocks.viewBar.mock.calls.every(([props]) => props.renderReport === undefined)).toBe(true);
+  });
+
+  it("keeps a log-only report eligible when the unplaced preview omits a line", async () => {
+    vi.useFakeTimers();
+    mocks.viewBar.mockReset();
+    mocks.report.mockReset().mockResolvedValue("# Event Logs report");
+    seed([{ ...RECORD, channel: "Security" }]); // Only Application is selected.
+    const entries = Array.from({ length: 101 }, (_, i) => ({ ...textLog(LOG_A, i + 1), timestamp: null }));
+    useLogStore.setState({ entries });
+    const result = analysisResult("unplaced-logs", 0);
+    const status = { ...result.status, totalUnplaced: entries.length };
+    const unplacedPreview = entries.slice(0, 100).map((entry, ordinal) => ({
+      reason: "missingTimestamp", message: entry.message, logInput: { kind: "entry", ordinal },
+      origin: { kind: "log", file: LOG_A, source: LOG_A, line: entry.lineNumber,
+        recordId: entry.id, component: null, machine: null, bundle: null },
+    }));
+    mocks.buildAnalysis.mockResolvedValueOnce({
+      ...result, status, initialPage: { ...result.initialPage, totalUnplaced: entries.length, unplacedPreview },
+    });
+    render(<EventLogWorkspace />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(mocks.buildAnalysis).toHaveBeenCalledWith(expect.objectContaining({ records: [], entries }));
+    expect(mocks.rail.mock.lastCall?.[0]?.contextStatus).toBe(status);
+    const report = mocks.viewBar.mock.lastCall?.[0]?.renderReport as (() => Promise<string>) | undefined;
+    await expect(report?.()).resolves.toBe("# Event Logs report");
+    expect(mocks.report.mock.lastCall?.[0]).toMatchObject({ sessionId: status.sessionId, inputOrdinals: [] });
+    expect(mocks.queryTimeline).not.toHaveBeenCalled();
   });
 
   it.each([["live", true], ["remote", true], ["live", false]] as const)(
