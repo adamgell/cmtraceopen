@@ -24,6 +24,7 @@ import {
   correlationSizes,
   type CorrelationSizes,
 } from "./EvtxCorrelationLanes";
+import { EvtxCorrelationOverview } from "./EvtxCorrelationOverview";
 import {
   STRENGTH_LABELS,
   chainCopyText,
@@ -42,6 +43,7 @@ import {
 import type { CorrelationChain, CorrelationChainStrength } from "./evtx-correlation-chains";
 import { buildOriginIndex, resolveOriginRecords } from "./evtx-origin-record";
 import { scopeForChain } from "./evtx-origin-scope";
+import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import {
   CORRELATION_SEQUENCE_INITIAL,
@@ -49,6 +51,7 @@ import {
   chainAccessibleName,
   chainSequence,
   chainTitle,
+  defaultLaneWindow,
   entriesText,
   formatDelta,
   isPartialChain,
@@ -58,6 +61,7 @@ import {
   spanText,
   whyRows,
   type PlotMarker,
+  type TimeWindow,
 } from "./evtx-correlation-view-model";
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
@@ -499,7 +503,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       view.focus({ preventScroll: true });
       initialRetryOwner.current = doc.activeElement === view ? data : null;
     }
-  }, [data, model, unplacedOpen]);
+  }, [data, model, unplacedOpen, selectedChainId]);
   const reconciled = useMemo(
     () => reconcileSelection(model?.chains ?? [], selectedChainId),
     [model, selectedChainId],
@@ -539,6 +543,27 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const scope = scopeDisclosure(data.scope);
   const narrowed = scope !== null;
 
+  // The zoom band's window is view-local and belongs to its chain: another chain starts from its own
+  // default. It reaches the plot as `undefined` for that default (null would mean no window at all)
+  // and is never the time-range criterion.
+  const [zoom, setZoom] = useState<ZoomState | null>(null);
+  const defaultWindow = chain === null ? null : defaultLaneWindow(chain.startMs, chain.endMs);
+  const zoomChainId = chain !== null && defaultWindow !== null ? chain.id : null;
+  const zoomWindow = zoomWindowFor(zoom, zoomChainId);
+  const defaultStartMs = defaultWindow?.startMs;
+  const defaultEndMs = defaultWindow?.endMs;
+  const bandWindow: TimeWindow | null = zoomWindow ?? defaultWindow;
+  const onBandChange = useCallback(
+    (next: TimeWindow | null) => {
+      if (zoomChainId === null) return;
+      // A window equal to the chain's default IS the default, so it is stored as no override: a drag
+      // cancelled with Escape, or a move that lands exactly on it, must not freeze the plot at a
+      // concrete window and stop it following the default when a live rebuild changes it.
+      const isDefault = next !== null && next.startMs === defaultStartMs && next.endMs === defaultEndMs;
+      setZoom(next === null || isDefault ? null : { chainId: zoomChainId, window: next });
+    },
+    [zoomChainId, defaultStartMs, defaultEndMs],
+  );
   const plot = useMemo(
     () =>
       chain !== null && model !== null && hasItems
@@ -549,10 +574,15 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
             narrowed,
             gaps,
             nearby,
+            window: zoomWindow ?? undefined,
           })
         : null,
-    [chain, model, hasItems, itemsById, narrowed, gaps, nearby],
+    [chain, model, hasItems, itemsById, narrowed, gaps, nearby, zoomWindow],
   );
+  // Keep the band only while the same chain retains a loaded position.
+  useEffect(() => {
+    setZoom(null);
+  }, [zoomChainId]);
   const detachedMarkerRef = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
     if (plot !== null) return;
@@ -1093,6 +1123,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
 
             {plot !== null ? (
               <>
+                <EvtxCorrelationOverview
+                  key={bandWindow === null ? "summary" : "slider"}
+                  ref={bindPane}
+                  chains={model.chains}
+                  selectedId={chain.id}
+                  window={bandWindow}
+                  onWindowChange={onBandChange}
+                  timeZoneMode={timeZoneMode}
+                  sizes={sizes}
+                />
                 <EvtxCorrelationLanes
                   plot={plot}
                   timeZoneMode={timeZoneMode}

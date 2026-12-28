@@ -63,7 +63,7 @@ import {
   type DataOptions,
 } from "./evtx-correlation-test-fixtures";
 import type { EvtxRecord } from "./types";
-import type { TimelineCorrelationEdge, TimelineItem } from "./unified-timeline";
+import type { TimelineCorrelationEdge, TimelineItem, UnplacedItem } from "./unified-timeline";
 
 const NO_UNPROVEN_CLAIM = /not placed|no timeline position|without a timeline position|no timestamp/i;
 
@@ -135,6 +135,221 @@ function pressEnter(button: HTMLElement) {
   }
   fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
 }
+
+/** Log lines with no timestamp, as the engine lists them. */
+function unplacedLog(n: number): UnplacedItem {
+  return {
+    reason: "missingTimestamp",
+    message: `line ${n}`,
+    origin: {
+      kind: "log",
+      file: "C:\\Logs\\IntuneManagementExtension.log",
+      component: null,
+      line: n,
+      source: "writer.cpp",
+      machine: null,
+      bundle: null,
+      recordId: n,
+    },
+  };
+}
+const unplacedItems = (count: number) => Array.from({ length: count }, (_, i) => unplacedLog(i + 1));
+const slider = () => screen.getByRole("slider", { name: "Zoom window of the lane plot" });
+const axisLabels = () =>
+  Array.from((document.querySelector("[data-axis]") as HTMLElement).children).map((node) => node.textContent);
+const pinned = () => document.querySelectorAll("[data-pinned]").length;
+
+describe("the overview strip in the view (spec 8.11)", () => {
+  it("sits between the header (with its legend) and the lane plot, above the plot", () => {
+    show(mixedData());
+    const legend = screen.getByTestId("correlation-legend");
+    const overview = screen.getByTestId("correlation-overview");
+    const plot = screen.getByTestId("lane-plot");
+    expect(legend.compareDocumentPosition(overview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(overview.compareDocumentPosition(plot) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // The marker-shape legend is in the detail header, as spec 8.11 places it.
+    expect(legend).toHaveTextContent("Event");
+    expect(legend).toHaveTextContent("Log line");
+  });
+
+  it("is not drawn before the entries are read, where there is no plot either", () => {
+    show(pairData({ hasItems: false, stage: "edgesOnly" }));
+    expect(screen.queryByTestId("correlation-overview")).toBeNull();
+    expect(screen.queryByRole("slider")).toBeNull();
+  });
+
+  it("draws a bar for every chain with a position, and the selected chain's solid", () => {
+    show(mixedData());
+    const bars = document.querySelectorAll("[data-bar]");
+    expect(bars).toHaveLength(rows().length);
+    expect(document.querySelectorAll('[data-bar][data-selected="true"]')).toHaveLength(1);
+  });
+
+  it("describes both nonlinking groups as rows when the selected group has no position", () => {
+    const ambiguous = fixtureEdges("pairAndGroupDisjoint").filter((edge) => edge.strength === "ambiguous");
+    const data = makeData({
+      edges: [...ambiguous, ...fixtureEdges("gappedPair", 20)],
+      items: idsOf(ambiguous).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000)),
+    });
+    const blocked = requireFixture(requireFixture(data.model).chains.find((row) => row.strength === "coverageBlocked"));
+    useEvtxCorrelationStore.setState({ selectedChainId: blocked.id });
+    show(data);
+
+    expect(screen.getByText(/chains . strongest first/i)).toHaveTextContent(
+      /^0 chains.*1 ambiguous group.*1 coverage[ -]blocked group/i,
+    );
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", blocked.id);
+    const overview = screen.getByTestId("correlation-overview");
+    const bars = overview.querySelectorAll("[data-bar]");
+    expect(bars).toHaveLength(1);
+    expect(bars[0]).toHaveAttribute("data-strength", "ambiguous");
+    expect(overview).not.toHaveTextContent(/chain|link/i);
+    expect(within(overview).getByTestId("overview-undrawn")).toHaveTextContent(
+      "1 row has no loaded timeline position and is not drawn here.",
+    );
+    expect(within(overview).getByRole("img")).toHaveAccessibleName(
+      "Span of 1 row. The selected row has no loaded timeline position, so there is no zoom window.",
+    );
+  });
+
+  it("starts at the chain's default window, which the plot also uses", () => {
+    show(mixedData());
+    const before = axisLabels();
+    expect(slider().getAttribute("aria-valuetext")).toMatch(/ to .*, 10 s wide$/);
+    expect(before).toHaveLength(5);
+    expect(screen.getByTestId("lane-plot")).toBeInTheDocument();
+  });
+
+  it("sets the lane window: moving the band pins the entries it leaves outside, and Home brings them back", () => {
+    show(mixedData());
+    const initial = axisLabels();
+    expect(pinned()).toBe(0);
+    for (let press = 0; press < 5; press += 1) fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    expect(axisLabels()).not.toEqual(initial);
+    expect(pinned()).toBeGreaterThan(0);
+    fireEvent.keyDown(slider(), { key: "Home" });
+    expect(axisLabels()).toEqual(initial);
+    expect(pinned()).toBe(0);
+  });
+
+  it("widens the lane window with Shift+Right, which the plot's ticks show, and cannot narrow below 10 s", () => {
+    show(mixedData());
+    const initial = axisLabels();
+    fireEvent.keyDown(slider(), { key: "ArrowLeft", shiftKey: true });
+    expect(slider().getAttribute("aria-valuetext")).toMatch(/, 10 s wide$/);
+    expect(axisLabels()).toEqual(initial);
+    fireEvent.keyDown(slider(), { key: "ArrowRight", shiftKey: true });
+    // The first chain's window starts at the strip's start, so only its end can grow: 11 s.
+    expect(slider().getAttribute("aria-valuetext")).toMatch(/, 11 s wide$/);
+    expect(axisLabels()).not.toEqual(initial);
+  });
+
+  it("starts the next chain from its own default, and so does coming back", () => {
+    show(mixedData());
+    const first = slider().getAttribute("aria-valuetext");
+    for (let press = 0; press < 3; press += 1) fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    const moved = slider().getAttribute("aria-valuetext");
+    expect(moved).not.toBe(first);
+    fireEvent.click(requireFixture(rows()[1]));
+    const second = slider().getAttribute("aria-valuetext");
+    expect(second).not.toBe(moved);
+    fireEvent.click(requireFixture(rows()[0]));
+    expect(slider().getAttribute("aria-valuetext")).toBe(first);
+  });
+
+  it("keeps the band, in absolute time, through a live rebuild of the same chain", () => {
+    const view = show(mixedData());
+    for (let press = 0; press < 3; press += 1) fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    const moved = slider().getAttribute("aria-valuetext");
+    const movedAxis = axisLabels();
+    const edges = [...fixtureEdges("pairAndGroupDisjoint"), ...fixtureEdges("secondaryPair", 10), ...fixtureEdges("gappedPair", 20)];
+    const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000 + (numberOf(id) > 20 ? 10_000 : 0)));
+    view.update(makeData({ edges, items, builtFor: "session:2" }));
+    expect(axisLabels()).toEqual(movedAxis);
+    expect(slider().getAttribute("aria-valuetext")).toBe(moved);
+  });
+
+  it.each(["owned", "outside"] as const)("respects slider focus when zoom disappears on a live refresh (%s)", (mode) => {
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const { update } = show(mixedData());
+    const band = slider();
+    band.focus();
+    expect(band).toHaveFocus();
+    if (mode === "outside") outside.focus();
+    update(makeData({ items: [], edges: [], builtFor: "session:2" }));
+    expect(band).not.toBeInTheDocument();
+    const empty = screen.getByText("No correlation chains were found in this session.");
+    expect(mode === "outside" ? outside : empty).toHaveFocus();
+  });
+
+  it("withholds zoom and lane ticks when the same chain loses every position", () => {
+    const edges = [...fixtureEdges("exactPair"), ...fixtureEdges("exactPair", 10)];
+    const other = [eventItem(11, T0 + 20_000), eventItem(12, T0 + 21_000)];
+    const view = show(makeData({ edges, items: [eventItem(1, T0), eventItem(2, T0 + 1_000), ...other] }));
+    const selected = () => screen.getByRole("option", { selected: true }).getAttribute("data-chain-id");
+    const id = selected();
+    const before = axisLabels();
+    fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    expect(axisLabels()).not.toEqual(before);
+    slider().focus();
+    expect(slider()).toHaveFocus();
+
+    view.update(makeData({
+      edges, items: other, builtFor: "session:2",
+      scan: { state: "incomplete" }, unplaced: { scanComplete: false },
+    }));
+    expect(selected()).toBe(id);
+    expect(screen.getByTestId("partial-notice")).toBeInTheDocument();
+    expect(document.querySelectorAll("[data-bar]")).toHaveLength(1);
+    expect.soft(screen.queryByRole("slider")).toBeNull();
+    expect(screen.getByRole("listbox")).toHaveFocus();
+    expect.soft(document.querySelectorAll("[data-axis] > *")).toHaveLength(0);
+    expect(screen.getByRole("img", { name: /selected row has no loaded timeline position/i })).toBeInTheDocument();
+    view.update(makeData({
+      edges, items: [eventItem(1, T0), eventItem(2, T0 + 1_000), ...other], builtFor: "session:3",
+    }));
+    expect(selected()).toBe(id);
+    expect(slider()).toBeInTheDocument();
+    expect(axisLabels()).toEqual(before);
+  });
+
+  it("writes nothing to the time range, whatever is done on the band", () => {
+    const timeRange = { startMs: T0, endMs: T0 + 30_000 };
+    useEvtxStore.setState({ timeRange });
+    const original = useEvtxStore.getState().setTimeRange;
+    const spy = vi.fn(original);
+    useEvtxStore.setState({ setTimeRange: spy as typeof original });
+    try {
+      show(mixedData());
+      for (const key of ["ArrowRight", "ArrowLeft", "Home", "Escape"]) {
+        fireEvent.keyDown(slider(), { key });
+        expect(useEvtxStore.getState().timeRange).toEqual(timeRange);
+      }
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      useEvtxStore.setState({ setTimeRange: original });
+    }
+  });
+
+  it("is untouched by the unplaced items, which are never positioned on any timeline", () => {
+    const without = show(mixedData());
+    const barsWithout = Array.from(document.querySelectorAll("[data-bar]")).map((bar) => bar.outerHTML);
+    const markersWithout = Array.from(document.querySelectorAll("[data-marker]")).map((marker) => marker.getAttribute("data-marker"));
+    expect(barsWithout.length).toBeGreaterThan(0);
+    expect(markersWithout.length).toBeGreaterThan(0);
+    without.unmount();
+    show(mixedData({ unplacedList: { items: unplacedItems(5), total: 5 } }));
+    expect(Array.from(document.querySelectorAll("[data-bar]")).map((bar) => bar.outerHTML)).toEqual(barsWithout);
+    expect(Array.from(document.querySelectorAll("[data-marker]")).map((marker) => marker.getAttribute("data-marker"))).toEqual(markersWithout);
+    expect(screen.getByTestId("lane-plot").textContent).not.toMatch(/IntuneManagementExtension/);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+    expect(screen.queryByTestId("correlation-overview")).toBeNull();
+    expect(screen.queryByTestId("lane-plot")).toBeNull();
+    expect(document.querySelectorAll("[data-bar], [data-marker]")).toHaveLength(0);
+  });
+});
 
 describe("Not placed in Correlation", () => {
   it.each(["copy", "open", "outside"] as const)("respects pane action focus across sessions (%s)", (target) => {

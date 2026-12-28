@@ -43,7 +43,7 @@ export type CorrelationChainStrength =
   | "coverageBlocked";
 
 /** Strongest first. A higher index is a weaker label and wins a contradiction. */
-const STRENGTH_ORDER: readonly CorrelationChainStrength[] = [
+export const STRENGTH_ORDER: readonly CorrelationChainStrength[] = [
   "exact",
   "candidate",
   "ambiguous",
