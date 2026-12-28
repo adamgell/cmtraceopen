@@ -73,7 +73,23 @@ function clippedMessage(record: EvtxRecord): (() => string) | null {
     const shorter = scalars.slice(0, 77 - marker.length).join("");
     return `${name}: ${summaryCut(prefix, shorter).prefix}...${marker}`;
   });
-  if (!clipped || parts.join("; ") !== record.message) return null;
+  if (!clipped) return null;
+  if (parts.join("; ") !== record.message) {
+    // rendered.rs appends conflict details after summarizing the provider fields.
+    // Only the original insertions can distinguish them from same-named provider data.
+    const { insertionStrings } = record;
+    if (!insertionStrings || record.eventData.length !== fields.length ||
+        fields[fields.length - 1].name !== "IdentityConflict") return null;
+    let count = 0;
+    for (const value of insertionStrings) {
+      if (value === "") continue;
+      if (count >= fields.length - 1 || fields[count].value !== value) return null;
+      count++;
+    }
+    if (fields.some(({ name }, i) => i >= count && name !== "IdentityConflict")) return null;
+    if (parts.slice(0, count).join("; ") !== record.message) return null;
+    fields.length = count;
+  }
   return () => fields.map(({ name, value }, i) =>
     name === "Message" ? `${name}: ${value}` : parts[i],
   ).join("; ");
