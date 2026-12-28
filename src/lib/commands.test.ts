@@ -2848,6 +2848,79 @@ describe("event-log analysis timeline IPC boundary", () => {
     expect(oversized === null).toBe(true);
   });
 
+  it("preserves an unplaced message at 8192 UTF-8 bytes and the total before omissions", async () => {
+    const message = "山".repeat(2730) + "é";
+    expect(new TextEncoder().encode(message)).toHaveLength(8192);
+    const row = { origin: page.items[0].origin, reason: "missingTimestamp", message };
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page, offset: 0, nextOffset: 1, serializedBytes: 9216, totalUnplaced: 2, unplacedPreview: [row],
+    });
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 1)).resolves.toMatchObject({
+      totalUnplaced: 2, unplacedPreview: [row],
+    });
+  });
+
+  it.each([undefined, 42, "山".repeat(2730) + "éx"])("rejects invalid unplaced message %#", async (message) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...page, offset: 0, nextOffset: 1, serializedBytes: 9216, totalUnplaced: 1,
+      unplacedPreview: [{ origin: page.items[0].origin, reason: "missingTimestamp", message }],
+    });
+    await expect(queryEventLogAnalysisTimeline("analysis-session", 0, 1)).rejects.toThrow("unplaced[0].message");
+  });
+
+  it.each(["unplaced", "edges", "gaps"])(
+    "enforces the native preview byte budget through %s including JSON escapes",
+    async (through) => {
+      const encoder = new TextEncoder();
+      const bytes = (value: unknown) => encoder.encode(JSON.stringify(value)).byteLength;
+      const unplacedPreview = Array.from({ length: 51 }, (_, index) => ({
+        origin: {
+          ...page.items[0].origin, recordId: index + 3,
+          stableId: `source|Application|record-${index + 3}`,
+        },
+        reason: "missingTimestamp",
+        message: index === 50 ? "Z" : "山\n".repeat(2_020),
+      }));
+      const edgesPreview = through === "unplaced" ? [] : [{
+        id: "edge-2", fromId: "source|Application|record-1", toId: page.items[0].origin.stableId,
+        key: { kind: "activityId", value: "{00000001-0000-0000-0000-000000000000}" },
+        strength: "exact", confidence: "high", candidateIds: [], evidence: [],
+        coverage: { state: "covered" },
+      }];
+      const coverageGapsPreview = through === "gaps" ? [{ source: "event-1", reason: "first" }] : [];
+      const rows = [...unplacedPreview, ...edgesPreview, ...coverageGapsPreview];
+      // The producer reserves 4 KiB and charges the serialized row plus a separator.
+      const budget = 512 * 1024 - 4_096;
+      const charge = () => rows.reduce((sum, row) => sum + bytes(row) + 1, 0);
+      const tail = unplacedPreview[50];
+      tail.message += "Z".repeat(budget - charge());
+      expect(encoder.encode(tail.message).byteLength).toBeLessThanOrEqual(8_192);
+      expect(charge()).toBe(budget);
+
+      const query = async () => {
+        const reply = {
+          ...page, offset: 0, nextOffset: 1, serializedBytes: 600_000,
+          totalUnplaced: unplacedPreview.length, totalEdges: edgesPreview.length,
+          totalCoverageGaps: coverageGapsPreview.length,
+          unplacedPreview, edgesPreview, coverageGapsPreview,
+          coverageGapSources: {
+            sources: coverageGapsPreview.map(({ source }) => ({ source })),
+            totalSources: coverageGapsPreview.length,
+          },
+        };
+        reply.serializedBytes = bytes(reply);
+        vi.mocked(invoke).mockResolvedValueOnce(reply);
+        const decoded = await queryEventLogAnalysisTimeline(page.sessionId, 0, 1);
+        return decoded.unplacedPreview.length;
+      };
+      await expect(query()).resolves.toBe(unplacedPreview.length);
+      // A newline costs the same raw UTF-8 byte as Z and one more byte on the wire.
+      tail.message = "\n" + tail.message.slice(1);
+      expect(charge()).toBe(budget + 1);
+      await expect(query()).rejects.toBeInstanceOf(InvalidCommandResponseError);
+    },
+  );
+
   describe("gap source continuation IPC", () => {
     const request = { sessionId: page.sessionId, revision: page.revision, offset: 2 };
     const reply = { ...request, totalSources: 4, sources: [{ source: "event-257" }] };

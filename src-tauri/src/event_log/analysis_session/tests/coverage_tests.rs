@@ -191,28 +191,31 @@ fn diagnosis_input_record_index_counts_records_across_appends_and_skips() {
             vec![EventLogAnalysisRecordInput {
                 record: projected,
                 original_serialized_bytes: Some(12 * 1024 * 1024),
+                message_omitted: false,
             }],
             Vec::new(),
         )
         .unwrap();
+    let mut missing_status = mdm_success_record(9);
+    missing_status.event_data.clear();
     session
-        .append(vec![mdm_success_record(9)], Vec::new())
+        .append(vec![missing_status, mdm_success_record(10)], Vec::new())
         .unwrap();
     session.finalize().unwrap();
     let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
     assert_eq!(summary.events.len(), 3);
-    for (event, index) in summary.events.iter().zip([0, 5, 6]) {
+    for (event, index) in summary.events.iter().zip([0, 6, 7]) {
         assert_record_index(&event.evidence[0], Some(index));
     }
     let finding = &summary.events[1].findings[0];
-    assert_record_index(&finding.evidence[0], Some(5));
-    assert_record_index(&finding.coverage_gaps[0].evidence[0], Some(5));
+    assert_record_index(&finding.evidence[0], Some(6));
+    assert_record_index(&finding.coverage_gaps[0].evidence[0], Some(6));
     let gap = summary
         .coverage_gaps
         .iter()
         .find(|gap| !gap.evidence.is_empty())
         .unwrap();
-    assert_record_index(&gap.evidence[0], Some(5));
+    assert_record_index(&gap.evidence[0], Some(6));
     let text = summary
         .evidence
         .iter()

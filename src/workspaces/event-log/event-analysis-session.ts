@@ -347,6 +347,69 @@ function projectEntryForAnalysis(entry: LogEntry): LogEntry {
   };
 }
 
+function omitClippedMessage(original: string, projected: { message: string }): boolean {
+  if (projected.message === original) return false;
+  // A clipped account can lose its domain before native redaction sees it.
+  const start = projected.message.lastIndexOf("…[truncated:");
+  if (start === -1) throw new Error("Missing analysis message digest.");
+  const marker = projected.message.slice(start);
+  projected.message = `Message omitted by the analysis transport limit ${marker}`;
+  return true;
+}
+
+// Native fallback summaries repeat up to five fields. Compare against the source
+// values so a literal ellipsis or separator cannot consume the following field.
+function projectFallbackFields(record: EvtxRecord, projected: EvtxRecord): boolean {
+  if (record.originKind === "log" || !record.message.includes("...")) return false;
+  const omitFallback = (clippedValue: string) => {
+    // A shortened marker can leave less than one digest's worth of display text.
+    const original = record.message.length > 31 ? record.message : clippedValue;
+    projected.message = boundUtf8WithDigest(original, 31);
+    return omitClippedMessage(original, projected);
+  };
+  let rest = record.message;
+  let clipped: string | undefined;
+  const fields: EvtxRecord["eventData"] = [];
+  for (const field of record.eventData.slice(0, 5)) {
+    const { name, value } = field;
+    if (name.length > rest.length || !rest.startsWith(`${name}: `)) return false;
+    rest = rest.slice(name.length + 2);
+    const scalars = Array.from(value.slice(0, 162));
+    let preview = value;
+    if (scalars.length > 80) {
+      const head = scalars.slice(0, 77).join("");
+      preview = `${head}...`;
+      if (!rest.startsWith(preview)) {
+        // Rust can move the cut backwards to keep a complete redaction token.
+        // Withhold that ambiguous summary instead of guessing its field boundaries.
+        const dots = rest.indexOf("...");
+        if (head.lastIndexOf("[") > head.lastIndexOf("]") &&
+            dots >= 0 && value.startsWith(rest.slice(0, dots))) {
+          return omitFallback(value);
+        }
+        return false;
+      }
+      clipped = value;
+    } else if (!rest.startsWith(value)) {
+      return false;
+    }
+    rest = rest.slice(preview.length);
+    // Any omitted field, including Message, could contradict a retained status.
+    if (value.length > EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT ||
+        utf8Encoder.encode(value).byteLength > EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT) {
+      return omitFallback(value);
+    }
+    fields.push(field);
+    if (!rest) break;
+    if (!rest.startsWith("; ")) return false;
+    rest = rest.slice(2);
+  }
+  if (!clipped || rest) return false;
+  if (fields.length !== record.eventData.length) return omitFallback(clipped);
+  projected.eventData = fields;
+  return false;
+}
+
 function analysisRecordInput(record: EvtxRecord): {
   input: EventLogAnalysisRecordInput;
   serializedBytes: number;
@@ -368,11 +431,13 @@ function analysisRecordInput(record: EvtxRecord): {
     return { input, serializedBytes: inputBytes };
   }
 
+  const projected = projectRecordForAnalysis(record);
+  const messageOmitted = omitClippedMessage(record.message, projected) ||
+    projectFallbackFields(record, projected);
   input = {
-    record: eventLogAnalysisRecordForTransport(
-      projectRecordForAnalysis(record),
-    ),
+    record: eventLogAnalysisRecordForTransport(projected),
     originalSerializedBytes,
+    ...(messageOmitted ? { messageOmitted: true } : {}),
   };
   inputBytes = serializedBytes(input);
   if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
@@ -412,9 +477,12 @@ function analysisEntryInput(displayEntry: LogEntry): {
     return { input, serializedBytes: inputBytes };
   }
 
+  const projected = projectEntryForAnalysis(entry);
+  const messageOmitted = omitClippedMessage(entry.message, projected);
   input = {
-    entry: projectEntryForAnalysis(entry),
+    entry: projected,
     originalSerializedBytes,
+    ...(messageOmitted ? { messageOmitted: true } : {}),
   };
   inputBytes = serializedBytes(input);
   if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {

@@ -730,6 +730,8 @@ export function EventLogWorkspace() {
           status={analysisStatus}
           initialPage={initialTimelinePage}
           loadPage={loadTimelinePage}
+          inputRecords={currentAnalysis?.snapshot.records}
+          inputEntries={currentAnalysis?.snapshot.entries}
           pending={timelinePending}
         />
       </div>

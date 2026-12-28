@@ -2185,16 +2185,13 @@ export async function closeEventLogExportSession(
 export interface EventLogAnalysisRecordInput {
   record: EvtxRecord;
   originalSerializedBytes: number | null;
+  messageOmitted?: true;
 }
 
 export interface EventLogAnalysisLogEntryInput {
   entry: LogEntry;
   originalSerializedBytes: number | null;
-}
-
-interface EventLogAnalysisTransportRecord {
-  record: EvtxRecord;
-  originalSerializedBytes: number | null;
+  messageOmitted?: true;
 }
 
 // Keep an unsafe numeric ID in the u64 transport range while the optional text field carries its
@@ -2233,10 +2230,10 @@ export function eventLogAnalysisRecordForTransport(
 
 function transportDiagnosisRecords(
   records: EventLogAnalysisRecordInput[],
-): EventLogAnalysisTransportRecord[] {
-  return records.map(({ record, originalSerializedBytes }) => ({
+): EventLogAnalysisRecordInput[] {
+  return records.map(({ record, ...input }) => ({
     record: eventLogAnalysisRecordForTransport(record),
-    originalSerializedBytes,
+    ...input,
   }));
 }
 
@@ -2440,6 +2437,17 @@ function decodeEventLogAnalysisTimelinePage(
   }
   let timeline: ReturnType<typeof assertUnifiedTimelineShape>;
   try {
+    // Native selection reserves 4 KiB and charges each wire row plus one separator.
+    // Count before decoding can drop optional fields or supply defaults.
+    let remaining = 512 * 1024 - 4_096;
+    for (const rows of [page.unplacedPreview, page.edgesPreview, page.coverageGapsPreview]) {
+      for (const row of rows) {
+        remaining -= sessionIdEncoder.encode(JSON.stringify(row)).byteLength + 1;
+        if (remaining < 0) {
+          throw new Error("Invalid event-log analysis response: page.previews");
+        }
+      }
+    }
     timeline = assertUnifiedTimelineShape({
       items: page.items,
       unplaced: page.unplacedPreview,

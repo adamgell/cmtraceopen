@@ -117,6 +117,9 @@ export interface TimelineItem {
 }
 
 export interface UnplacedItem {
+  logInput?: { kind: "record" | "entry"; ordinal: number };
+  message: string;
+  messageProjected?: boolean;
   origin: TimelineOrigin;
   reason: "missingTimestamp";
 }
@@ -439,12 +442,17 @@ function decodeTimelineEdge(
   };
 }
 
-function decodeTimelineItem(value: unknown, path: string): TimelineItem {
-  const item = timelineRecord(value, path);
-  const messageProjected = item.messageProjected;
-  if (messageProjected !== undefined && typeof messageProjected !== "boolean") {
+function decodeMessageProjection(item: TimelineRecord, path: string): { messageProjected?: boolean } {
+  const { messageProjected } = item;
+  if (messageProjected === undefined) return {};
+  if (typeof messageProjected !== "boolean") {
     throw new Error(`Invalid unified timeline: ${path}.messageProjected`);
   }
+  return { messageProjected };
+}
+
+function decodeTimelineItem(value: unknown, path: string): TimelineItem {
+  const item = timelineRecord(value, path);
   return {
     timestampMs: timelineNumber(item.timestampMs, `${path}.timestampMs`),
     severity: timelineEnum(
@@ -453,15 +461,37 @@ function decodeTimelineItem(value: unknown, path: string): TimelineItem {
       TIMELINE_SEVERITIES,
     ),
     message: timelineString(item.message, `${path}.message`),
-    ...(messageProjected === undefined ? {} : { messageProjected }),
+    ...decodeMessageProjection(item, path),
     origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
   };
 }
 
 function decodeUnplacedItem(value: unknown, path: string): UnplacedItem {
   const item = timelineRecord(value, path);
+  const message = timelineString(item.message, `${path}.message`);
+  if (message.length > 8192 || utf8Encoder.encode(message).byteLength > 8192) {
+    throw new Error(`Invalid unified timeline: ${path}.message`);
+  }
+  const origin = decodeTimelineOrigin(item.origin, `${path}.origin`);
+  let logInput: UnplacedItem["logInput"];
+  if (item.logInput !== undefined) {
+    const inputPath = `${path}.logInput`;
+    if (origin.kind !== "log") {
+      throw new Error(`Invalid unified timeline: ${inputPath}`);
+    }
+    const input = timelineRecord(item.logInput, inputPath);
+    const kind = timelineEnum(input.kind, `${inputPath}.kind`, ["record", "entry"] as const);
+    const ordinal = timelineInteger(input.ordinal, `${inputPath}.ordinal`);
+    if (!Number.isSafeInteger(ordinal) || ordinal < 0) {
+      throw new Error(`Invalid unified timeline: ${inputPath}.ordinal`);
+    }
+    logInput = { kind, ordinal };
+  }
   return {
-    origin: decodeTimelineOrigin(item.origin, `${path}.origin`),
+    message,
+    ...decodeMessageProjection(item, path),
+    origin,
+    ...(logInput === undefined ? {} : { logInput }),
     reason: timelineEnum(item.reason, `${path}.reason`, [
       "missingTimestamp",
     ] as const),
