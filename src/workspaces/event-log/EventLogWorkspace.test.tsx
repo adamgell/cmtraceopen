@@ -162,6 +162,7 @@ import { sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useSavedFilterStore } from "./evtx-filter-store";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { sanitizeCriteria } from "./evtx-saved-filters";
+import { showArchiveRecord } from "./evtx-select-record";
 import { DEFAULT_QUICK_FILTER, EVTX_LEVELS } from "./evtx-filter";
 import { useEvtxViewStore } from "./evtx-views-store";
 import { defaultColumnConfig, visibleColumns } from "./evtx-columns";
@@ -2990,6 +2991,46 @@ describe("EventLogWorkspace fixtures", () => {
     switchTo("Grouped");
     switchTo("Table");
     expect(virtualizerState.scrollToIndex).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["table", "correlation"] as const)("reveals an offscreen selection once on repeated archive navigation from %s", (view) => {
+    const log = "bundle.zip::agent.log";
+    const target: EvtxRecord = {
+      ...RECORD, id: 2, eventRecordId: 7, originKind: "log", sourceLabel: log, channel: log,
+      timestamp: "", timestampEpoch: null, eventId: 0, rawXml: "",
+    };
+    const names = [RECORD.channel, log];
+    useEvtxStore.setState({
+      sourceMode: "files", timeWindow: "all", records: [RECORD, target], selectedRecordId: null,
+      channels: names.map((name) => ({ name, eventCount: 1, sourceType: { file: { path: name } } })),
+      loadedChannels: new Set(names), selectedChannels: new Set(names),
+      groupBy: [], sortField: "channel", sortDirection: "asc",
+    });
+    render(<EventLogWorkspace />);
+    const layout = useEvtxLayoutStore.getState();
+    const scroll = virtualizerState.scrollToIndex;
+    act(() => { expect(showArchiveRecord(target)).toBe(true); });
+    expect(scroll).toHaveBeenCalledExactlyOnceWith(1, { align: "auto" });
+    scroll.mockClear();
+
+    // Leave the selected second row outside the mock viewport.
+    virtualizerState.visibleCount = 1;
+    act(() => layout.setRailWidth(400));
+    expect(virtualizerState.items.map((item) => item.index)).toEqual([0]);
+    act(() => { expect(showArchiveRecord({ ...target })).toBe(false); });
+    act(() => layout.setActiveView("correlation"));
+    act(() => layout.setActiveView("table"));
+    act(() => layout.setActiveView(view));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+    expect(scroll).not.toHaveBeenCalled();
+
+    act(() => { expect(showArchiveRecord(target)).toBe(true); });
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(scroll).toHaveBeenCalledExactlyOnceWith(1, { align: "auto" });
+    act(() => layout.setRailWidth(360));
+    act(() => layout.setActiveView("correlation"));
+    act(() => layout.setActiveView("table"));
+    expect(scroll).toHaveBeenCalledTimes(1);
   });
 
   it("scrolls an externally selected row into view again after selection was cleared", () => {

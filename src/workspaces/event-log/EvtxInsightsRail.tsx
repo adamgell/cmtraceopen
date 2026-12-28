@@ -33,6 +33,7 @@ import {
 import { findRecordById, formatCount, isWindowsEvent, recordDetailsLabel } from "./evtx-insights-data";
 import { readStateFor } from "./evtx-status-summary";
 import { useRailTextColors } from "./evtx-rail-text";
+import { showArchiveRecord } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
@@ -333,6 +334,7 @@ export function EvtxInsightsRail({
           scopeTextCount={shown?.scopeTextCount ?? 0}
           scopeLogCount={shown?.scopeLogCount ?? 0}
           loadedCount={shown?.loadedCount}
+          onShowArchiveRecord={showArchiveRecord}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           recordsPending={cardRecords !== records}

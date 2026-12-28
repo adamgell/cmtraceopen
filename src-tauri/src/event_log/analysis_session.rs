@@ -413,8 +413,20 @@ impl EventLogAnalysisSession {
                         *self.diagnosis_input_gap_counts.entry(detail).or_default() += 1;
                         continue;
                     }
+                    // Text-log citations carry only a numeric ID across the JavaScript boundary.
+                    let archive_record_index = match identity {
+                        DiagnosisRecordIdentity::Valid { id, .. }
+                            if id == record.event_record_id && id <= MAX_SAFE_EVENT_RECORD_ID =>
+                        {
+                            u32::try_from(input_record_index).ok()
+                        }
+                        _ => None,
+                    };
                     if let Some(finding) =
-                        cmtraceopen_parser::diagnosis::adapt_log_entry(evtx_log_entry(record))
+                        cmtraceopen_parser::diagnosis::adapt_log_entry_with_record_index(
+                            evtx_log_entry(record),
+                            archive_record_index,
+                        )
                     {
                         self.retain_text_finding(finding)?;
                     }

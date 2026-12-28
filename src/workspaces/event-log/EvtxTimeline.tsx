@@ -83,6 +83,7 @@ export function EvtxTimeline({
   const columnConfig = useEvtxStore((s) => s.columnConfig);
   const isTableActive = useEvtxLayoutStore((s) => s.activeView === "table");
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
+  const revealSequence = useEvtxStore((s) => s.revealSequence);
   const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
   const markersByFile = useMarkerStore((s) => s.markersByFile);
   const logListFontSize = useUiStore((s) => s.logListFontSize);
@@ -289,6 +290,7 @@ export function EvtxTimeline({
   // the record's identity, not its id: a merge renumbers every id, and a live-tail batch must not
   // scroll the grid when only the numbering changed.
   const lastScrolledRowKeyRef = useRef<string | null>(null);
+  const lastRevealRef = useRef(revealSequence);
   useEffect(() => {
     if (selectedRowIndex === undefined || selectedRowKey === undefined) {
       // Keep the focused header in view when the same selected child reappears.
@@ -299,10 +301,11 @@ export function EvtxTimeline({
     }
     // Table stays mounted in other views. Defer the scroll until its viewport is visible.
     if (!isTableActive) return;
-    if (lastScrolledRowKeyRef.current === selectedRowKey) return;
+    if (lastScrolledRowKeyRef.current === selectedRowKey && lastRevealRef.current === revealSequence) return;
     lastScrolledRowKeyRef.current = selectedRowKey;
+    lastRevealRef.current = revealSequence;
     virtualizer.scrollToIndex(selectedRowIndex, { align: "auto" });
-  }, [isTableActive, selectedRowIndex, selectedRowKey, virtualizer]);
+  }, [isTableActive, revealSequence, selectedRowIndex, selectedRowKey, virtualizer]);
 
   const virtualRows = virtualizer.getVirtualItems();
   // Focusing an overscan row on Tab would scroll it into view.

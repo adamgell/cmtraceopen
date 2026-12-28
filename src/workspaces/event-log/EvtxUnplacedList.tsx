@@ -16,7 +16,7 @@
  * store can change between the two and a target that cannot be consumed would stay armed for a later
  * load. It arms the target and switches to the Log view with no reload.
  */
-import { useLayoutEffect, useMemo, useRef, type KeyboardEvent, type Ref } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, type KeyboardEvent, type Ref } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { Copy16Regular, Open16Regular } from "@fluentui/react-icons";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -27,6 +27,8 @@ import type { LogEntry } from "../../types/log";
 import type { CorrelationSizes } from "./EvtxCorrelationLanes";
 import { FullMessage, standaloneLogEntry } from "./EvtxFullMessage";
 import { buildOriginIndex } from "./evtx-origin-record";
+import { showArchiveRecord } from "./evtx-select-record";
+import { useArchiveActionKey, ARCHIVE_NO_MATCH, ARCHIVE_OPEN_FAILED } from "./useArchiveAction";
 import type { EvtxRecord } from "./types";
 import {
   OPEN_IN_LOG_VIEWER_LABEL,
@@ -61,6 +63,41 @@ interface EvtxUnplacedListProps {
   onFail: (text: string) => void;
   /** Escape on the pane: the view moves focus back to its list. */
   onEscape: () => void;
+}
+
+function ArchiveAction({ target, row, buttonFont, updating, onFail, onEscape }: Pick<
+  EvtxUnplacedListProps, "updating" | "onFail" | "onEscape"
+> & { target: EvtxRecord | null; row: UnplacedRow; buttonFont: { fontSize: string } }) {
+  const key = useArchiveActionKey(target, updating);
+  const button = useRef<HTMLElement | null>(null);
+  const escape = useRef(onEscape);
+  useLayoutEffect(() => { escape.current = onEscape; }, [onEscape]);
+  const bindButton = useCallback((node: HTMLElement | null) => {
+    const previous = button.current;
+    button.current = node;
+    if (!node && previous && previous.ownerDocument.hasFocus() && previous.ownerDocument.activeElement === previous) {
+      escape.current();
+    }
+  }, []);
+
+  if (!updating && !target) return null;
+  return (
+    <Button
+      key={key}
+      ref={bindButton}
+      appearance="subtle"
+      size="small"
+      style={buttonFont}
+      aria-label={`Show in table: ${row.label}, ${row.position}`}
+      aria-description={updating ? WAIT_FOR_UPDATE_REASON : undefined}
+      disabledFocusable={updating}
+      onClick={!updating && target ? () => {
+        if (!showArchiveRecord(target)) onFail(ARCHIVE_OPEN_FAILED);
+      } : undefined}
+    >
+      Show in table
+    </Button>
+  );
 }
 
 export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, onReply, onFail, onEscape }: EvtxUnplacedListProps) {
@@ -209,10 +246,46 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
               : // Spec 8.13 puts LOG on bg4; Foreground2 on bg4 measures 4.36:1 in solarized-dark, so
                 // it is bg3 (at least 4.86:1 in every theme).
                 { backgroundColor: tokens.colorNeutralBackground3, color: tokens.colorNeutralForeground2 };
+          const archive = item?.origin.kind === "log" && item.logInput?.kind !== "entry";
           const availability =
             row.file === null || row.line === null
               ? null
               : availabilityFor(viewer, row.file, row.line, index, isLoading);
+          const renderActions = (target: EvtxRecord | null) => {
+            const archiveReason = updating ? WAIT_FOR_UPDATE_REASON : target ? undefined : ARCHIVE_NO_MATCH;
+            return (
+              <>
+                {archive && (
+                  <>
+                    <ArchiveAction
+                      target={target}
+                      row={row}
+                      buttonFont={buttonFont}
+                      updating={updating}
+                      onFail={onFail}
+                      onEscape={onEscape}
+                    />
+                    {archiveReason && <span style={{ color: cardSecondary }}>{archiveReason}</span>}
+                  </>
+                )}
+                {availability !== null && (
+                  <Button
+                    appearance="subtle"
+                    size="small"
+                    icon={<Open16Regular />}
+                    style={buttonFont}
+                    aria-label={availability.name}
+                    aria-description={availability.reason ?? undefined}
+                    title={availability.reason ?? availability.name}
+                    disabledFocusable={!availability.enabled}
+                    onClick={() => open(row, index)}
+                  >
+                    {OPEN_IN_LOG_VIEWER_LABEL}
+                  </Button>
+                )}
+              </>
+            );
+          };
           return (
             <li
               key={row.key}
@@ -246,24 +319,17 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
               <span style={{ fontFamily: tokens.fontFamilyNumeric, color: tokens.colorNeutralForeground2 }}>
                 {row.position}
               </span>
-              {availability !== null && (
-                <Button
-                  appearance="subtle"
-                  size="small"
-                  icon={<Open16Regular />}
-                  style={buttonFont}
-                  aria-label={availability.name}
-                  aria-description={availability.reason ?? undefined}
-                  title={availability.reason ?? availability.name}
-                  disabledFocusable={!availability.enabled}
-                  onClick={() => open(row, index)}
-                >
-                  {OPEN_IN_LOG_VIEWER_LABEL}
-                </Button>
-              )}
-              {source && item ? (
-                <FullMessage key={source.key} row={item} records={records} entries={source.entries} preview={preview} onFocusedUnmount={onEscape} />
-              ) : preview}
+              {item ? (
+                <FullMessage
+                  sourceKey={source?.key}
+                  row={item}
+                  records={records}
+                  entries={source?.entries}
+                  renderActions={renderActions}
+                  preview={preview}
+                  onFocusedUnmount={onEscape}
+                />
+              ) : <>{renderActions(null)}{preview}</>}
             </li>
           );
         })}

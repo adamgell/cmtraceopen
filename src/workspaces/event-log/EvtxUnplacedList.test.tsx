@@ -17,12 +17,16 @@ import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import { EvtxUnplacedList } from "./EvtxUnplacedList";
+import { evtxViewTabId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { useEvtxStore } from "./evtx-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT } from "./evtx-timeline-paging";
 import { unplacedCopyText, describeUnplaced } from "./evtx-unplaced";
 import { resolveToken } from "./evtx-visual-tokens";
 import listSource from "./EvtxUnplacedList.tsx?raw";
 import type { UnplacedItem } from "./unified-timeline";
+
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => undefined) }));
 
 const FILE = "C:\\Logs\\IntuneManagementExtension.log";
 
@@ -452,6 +456,283 @@ describe("Open in Log Viewer: verified input identity", () => {
     }],
   };
   const list = (item: UnplacedItem) => ({ items: [item], total: 1 });
+
+  describe("Show in table for an archived log", () => {
+    const target = { ...requireFixture(source.records[0], "archive row"), id: 42, channel: FILE };
+    const other = { ...target, id: 41, provider: "Other" };
+    const messageSource = { ...source, records: [other, target] };
+    const cited: UnplacedItem = { ...archived, logInput: { kind: "record", ordinal: 1 } };
+    const show = { name: /^Show in table\b/ };
+
+    beforeEach(() => {
+      singleFileViewer({ entries: source.entries });
+      useEvtxStore.getState().reset();
+      useEvtxStore.setState({
+        records: [target, other], selectedRecordId: other.id, sourceMode: "files",
+        selectedChannels: new Set([target.channel]), timeWindow: "all",
+      });
+      useEvtxLayoutStore.setState(sanitizeLayout({ activeView: "correlation", panels: { insights: false } }));
+      render(<button role="tab" id={evtxViewTabId("table")}>Table</button>);
+    });
+
+    afterEach(() => {
+      cleanup();
+      useEvtxStore.getState().reset();
+      useEvtxLayoutStore.setState(sanitizeLayout(undefined));
+    });
+
+    it("opens the exact submitted row in Details even when the preview equals the full message", () => {
+      mount({ list: list(cited), messageSource });
+      expect(screen.queryByRole("button", { name: "Show full message" })).toBeNull();
+      const viewer = openButton(0);
+      expect(viewer).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(viewer);
+      expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+      expect(useUiStore.getState().activeView).toBe("event-log");
+
+      const button = screen.getByRole("button", show);
+      expect(button).not.toHaveAttribute("aria-disabled", "true");
+      const tab = screen.getByRole("tab", { name: "Table" });
+      button.focus();
+      const state = useEvtxStore.getState();
+      const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue({ ...state, records: [{ ...target }, other] });
+      try {
+        fireEvent.click(button);
+      } finally {
+        latest.mockRestore();
+      }
+      expect(useEvtxStore.getState().selectedRecordId).toBe(other.id);
+      expect(useEvtxLayoutStore.getState()).toMatchObject({
+        activeView: "correlation", railTab: "insights", panels: { insights: false },
+      });
+      expect(tab).not.toHaveFocus();
+
+      fireEvent.click(button);
+      expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+      expect(useEvtxLayoutStore.getState()).toMatchObject({
+        activeView: "table", railTab: "details", panels: { insights: true },
+      });
+      expect(tab).toHaveFocus();
+      expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+      expect(useUiStore.getState().activeView).toBe("event-log");
+    });
+
+    it("does not transfer a held archive click to an identically labelled replacement", () => {
+      const { rerenderWith } = mount({ list: list(cited), messageSource });
+      const held = screen.getByRole("button", show);
+      const pointer = { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0 };
+      fireEvent.pointerDown(held, { ...pointer, buttons: 1 });
+      held.focus();
+      rerenderWith({ updating: true, messageSource: undefined });
+      const pending = screen.getByRole("button", show);
+      expect(pending).toHaveAttribute("aria-disabled", "true");
+      expect(pending).toBe(held);
+      expect(pending).toHaveFocus();
+      expect(document.hasFocus()).toBe(true);
+      expect(onEscape).not.toHaveBeenCalled();
+
+      const next = { ...target, id: 43 };
+      act(() => useEvtxStore.setState({ records: [next, other] }));
+      rerenderWith({
+        list: list({ ...cited }),
+        messageSource: { ...messageSource, key: "fresh-session:2", records: [other, next] },
+      });
+      const current = screen.getByRole("button", show);
+      expect(current).not.toHaveAttribute("aria-disabled", "true");
+      expect.soft(held.isConnected).toBe(false);
+      expect.soft(onEscape).toHaveBeenCalledTimes(1);
+      fireEvent.pointerUp(held, { ...pointer, buttons: 0 });
+      fireEvent.click(held, { detail: 1 });
+      expect.soft(useEvtxStore.getState().selectedRecordId).toBe(other.id);
+      expect.soft(useEvtxLayoutStore.getState()).toMatchObject({
+        activeView: "correlation", railTab: "insights", panels: { insights: false },
+      });
+      expect.soft(screen.getByRole("tab", { name: "Table" })).not.toHaveFocus();
+
+      fireEvent.pointerDown(current, { ...pointer, buttons: 1 });
+      fireEvent.pointerUp(current, { ...pointer, buttons: 0 });
+      fireEvent.click(current, { detail: 1 });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(next.id);
+      expect(useEvtxLayoutStore.getState()).toMatchObject({
+        activeView: "table", railTab: "details", panels: { insights: true },
+      });
+    });
+
+    it("retains archive action focus when the same record returns after pending", () => {
+      const { rerenderWith } = mount({ list: list(cited), messageSource });
+      const button = screen.getByRole("button", show);
+      button.focus();
+      rerenderWith({ updating: true, messageSource: undefined });
+      expect(button).toHaveFocus();
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      rerenderWith({
+        list: list({ ...cited }),
+        messageSource: { ...messageSource, key: "fresh-session:2", records: [other, target] },
+      });
+      expect(screen.getByRole("button", show)).toBe(button);
+      expect(button).not.toHaveAttribute("aria-disabled", "true");
+      expect(button).toHaveFocus();
+      expect(onEscape).not.toHaveBeenCalled();
+    });
+
+    it("does not request archive action focus when an unrelated tab owns focus on replacement", () => {
+      const { rerenderWith } = mount({ list: list(cited), messageSource });
+      const button = screen.getByRole("button", show);
+      const tab = screen.getByRole("tab", { name: "Table" });
+      tab.focus();
+      expect(tab).toHaveFocus();
+      const next = { ...target, id: 43 };
+      act(() => useEvtxStore.setState({ records: [next, other] }));
+      rerenderWith({
+        list: list({ ...cited }),
+        messageSource: { ...messageSource, key: "fresh-session:2", records: [other, next] },
+      });
+      expect.soft(button.isConnected).toBe(false);
+      expect(screen.getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
+      expect(tab).toHaveFocus();
+      expect(onEscape).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { text: "not-decimal", valid: false },
+      { text: "7.0", valid: false },
+      { text: "8", valid: false },
+      { text: "0007", valid: true },
+      { text: undefined, valid: true },
+    ])("checks archive decimal identity before expansion and navigation ($text)", ({ text, valid }) => {
+      const prefix = "m".repeat(8189);
+      const item = { ...cited, message: `${prefix}…` };
+      const input = {
+        ...target, message: `${prefix} original archive message`,
+        ...(text === undefined ? {} : { eventRecordIdText: text }),
+      };
+      useEvtxStore.setState({ records: [input, other] });
+      const { container } = mount({
+        list: list(item), messageSource: { ...messageSource, records: [other, input] },
+      });
+      const expand = { name: "Show full message" };
+      if (valid) {
+        fireEvent.click(screen.getByRole("button", expand));
+        expect(screen.getByRole("region", { name: "Full message" }).textContent === input.message).toBe(true);
+        fireEvent.click(screen.getByRole("button", show));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(input.id);
+        expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+        return;
+      }
+
+      const button = screen.queryByRole("button", show);
+      const reveal = screen.queryByRole("button", expand);
+      expect.soft(button).toBeNull();
+      expect.soft(reveal).toBeNull();
+      if (reveal) fireEvent.click(reveal);
+      expect.soft(container.textContent?.includes(input.message)).toBe(false);
+      if (button) fireEvent.click(button);
+      expect.soft(useEvtxStore.getState().selectedRecordId).toBe(other.id);
+      expect.soft(useEvtxLayoutStore.getState().activeView).toBe("correlation");
+      expect(openButton(0)).toHaveAttribute("aria-disabled", "true");
+    });
+
+    it("checks archive projection once for expansion and navigation until the submitted input changes", async () => {
+      const projected = vi.spyOn(await import("./event-analysis-session"), "isAnalysisRecordProjected");
+      const provider = "x".repeat(EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT) + "A";
+      const component = boundUtf8WithDigest(provider, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+      expect(component).not.toBe(boundUtf8WithDigest(provider, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, true));
+      const prefix = "m".repeat(8189);
+      const item = { ...cited, origin: { ...cited.origin, component }, message: `${prefix}…` };
+      const first = { ...target, provider, message: `${prefix} first` };
+      const next = { ...first, message: `${prefix} replacement` };
+      const expand = { name: "Show full message" };
+      useEvtxStore.setState({ records: [first, other] });
+      const { rerenderWith } = mount({
+        list: list(item), messageSource: { ...messageSource, records: [other, first] },
+      });
+      expect(screen.getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByRole("button", expand)).toBeVisible();
+      expect.soft(projected).toHaveBeenCalledTimes(1);
+      rerenderWith({ onReply: vi.fn() });
+      rerenderWith({ sizes: correlationSizes(16) });
+      expect.soft(projected).toHaveBeenCalledTimes(1);
+
+      act(() => useEvtxStore.setState({ records: [next, other] }));
+      rerenderWith({ messageSource: { ...messageSource, records: [other, next] } });
+      fireEvent.click(screen.getByRole("button", expand));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent === next.message).toBe(true);
+      fireEvent.click(screen.getByRole("button", show));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(next.id);
+      expect(projected).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      { name: "Open in Log Viewer", item: linked },
+      { name: "Show in table", item: cited },
+    ])("keeps focus on $name when an update disables the action", ({ name, item }) => {
+      const { rerenderWith } = mount({ list: list(item), messageSource });
+      const action = () => screen.getByRole("button", { name: (label) => label.startsWith(`${name}:`) });
+      const enabled = action();
+      expect(enabled).not.toHaveAttribute("aria-disabled", "true");
+      enabled.focus();
+      expect(enabled).toHaveFocus();
+
+      rerenderWith({ updating: true });
+      const disabled = action();
+      expect(disabled).toHaveAttribute("aria-disabled", "true");
+      expect.soft(disabled).toHaveFocus();
+      fireEvent.click(disabled);
+      expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+      expect(useUiStore.getState().activeView).toBe("event-log");
+      expect(useEvtxStore.getState().selectedRecordId).toBe(other.id);
+      expect(useEvtxLayoutStore.getState()).toMatchObject({
+        activeView: "correlation", railTab: "insights", panels: { insights: false },
+      });
+    });
+
+    it("reports a hidden duplicate ID without claiming the visible row disappeared", () => {
+      mount({ list: list(cited), messageSource });
+      const button = screen.getByRole("button", show);
+      button.focus();
+      act(() => useEvtxStore.setState({ records: [target, other, { ...target, channel: "Hidden.log" }] }));
+      const before = useEvtxStore.getState();
+      const layout = useEvtxLayoutStore.getState();
+      fireEvent.click(button);
+      expect(button).toHaveFocus();
+      expect(useEvtxStore.getState()).toBe(before);
+      expect(useEvtxLayoutStore.getState()).toBe(layout);
+      expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+      expect(onFail).toHaveBeenCalledWith("Could not verify a single visible table row when you tried to open it.");
+    });
+
+    it("keeps an identical standalone line in the Log Viewer", () => {
+      mount({ list: list(linked), messageSource });
+      expect(screen.queryByRole("button", show)).toBeNull();
+      fireEvent.click(openButton(0));
+      expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 7, entries: source.entries });
+      expect(useUiStore.getState().activeView).toBe("log");
+      expect(useEvtxStore.getState().selectedRecordId).toBe(other.id);
+    });
+
+    it.each(["wrong ordinal", "missing input", "conflicting bundle", "updating"])("withdraws the action on %s", (reason) => {
+      const { rerenderWith } = mount({ list: list(cited), messageSource });
+      expect(screen.getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
+      const conflict = { ...cited, origin: { ...cited.origin, bundle: "another capture" } };
+      const item = reason === "missing input" ? unlinked : reason === "wrong ordinal" ? archived : conflict;
+      rerenderWith(reason === "updating" ? { updating: true } : { list: list(item) });
+      if (reason === "updating") {
+        const button = screen.getByRole("button", show);
+        expect(button).toHaveAttribute("aria-disabled", "true");
+        fireEvent.click(button);
+      } else {
+        expect.soft(screen.queryByRole("button", show)).toBeNull();
+        expect(screen.getByText("This log entry could not be matched to a single table row.")).toBeVisible();
+      }
+      expect(openButton(0)).toHaveAttribute("aria-disabled", "true");
+      expect(useEvtxStore.getState().selectedRecordId).toBe(other.id);
+      expect(useEvtxLayoutStore.getState()).toMatchObject({
+        activeView: "correlation", railTab: "insights", panels: { insights: false },
+      });
+      expect(screen.getByRole("tab", { name: "Table" })).not.toHaveFocus();
+      expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    });
+  });
 
   const rawPath = FILE.replace("Intune", "診断".repeat(42) + "Intune");
   function mountLongPath() {
