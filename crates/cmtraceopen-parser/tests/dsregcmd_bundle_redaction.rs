@@ -684,6 +684,90 @@ fn scp_domain_masks_bare_note_without_parallel_evidence() {
     }
 }
 
+fn project_unreachable_endpoint(
+    capture: &str,
+    endpoint: &str,
+    statuses: Vec<DsregcmdBundleArtifact>,
+) -> Result<Vec<DsregcmdBundleArtifact>, String> {
+    use cmtraceopen_parser::dsregcmd::{
+        DsregcmdActiveEvidence, DsregcmdBundleEvidence, DsregcmdConnectivityResult,
+    };
+
+    let tests = vec![DsregcmdConnectivityResult {
+        endpoint: endpoint.into(),
+        reachable: false,
+        timestamp: "2026-03-10T10:30:00Z".into(),
+        ..Default::default()
+    }];
+    let mut artifacts = vec![DsregcmdBundleArtifact {
+        relative_path: "evidence/connectivity/endpoint-tests.json".into(),
+        text: serde_json::to_string(&tests).unwrap(),
+    }];
+    artifacts.extend(statuses);
+    let evidence = DsregcmdBundleEvidence {
+        active_evidence: Some(DsregcmdActiveEvidence {
+            connectivity_tests: tests,
+            scp_query: None,
+        }),
+        ..Default::default()
+    };
+    redacted_bundle_artifacts(
+        capture,
+        evidence,
+        artifacts,
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    )
+}
+
+#[test]
+fn bundle_endpoint_second_status_fallback() {
+    let capture = "AzureAdJoined : YES\nDomainJoined : NO\n";
+    let endpoint = "https://autologon.microsoftazuread-sso.com";
+    let project = |host: &str| {
+        let second = format!("AzureAdJoined : YES\nDomainJoined : YES\nDevice Name : {host}\n");
+        let statuses = vec![
+            DsregcmdBundleArtifact {
+                relative_path: STATUS.into(),
+                text: capture.into(),
+            },
+            DsregcmdBundleArtifact {
+                relative_path: "dsregcmd-status.txt".into(),
+                text: second,
+            },
+        ];
+        project_unreachable_endpoint(capture, endpoint, statuses)
+    };
+
+    let published = project("WORKSTATION").expect("a distinct status can preserve the endpoint");
+    let tests: serde_json::Value = serde_json::from_str(&published[0].text).unwrap();
+    assert_eq!(tests[0]["endpoint"], endpoint);
+    assert_eq!(tests[0]["reachable"], false);
+    assert!(published[2].text.contains("DomainJoined : YES"));
+    assert!(!published[2].text.contains("WORKSTATION"));
+
+    let error = project("AUTOLOGON")
+        .expect_err("masking autologon loses seamless-sso-unreachable for the second status");
+    assert!(error.contains("endpoint diagnostics"));
+}
+
+#[test]
+fn bundle_endpoint_collision_device_login() {
+    let endpoint = "https://device.login.microsoftonline.com";
+    let project = |domain: &str| {
+        let capture = format!("AzureAdJoined : YES\nDomainName : {domain}\n");
+        project_unreachable_endpoint(&capture, endpoint, Vec::new())
+    };
+
+    let published = project("CONTOSO").expect("an unrelated domain preserves the endpoint");
+    let tests: serde_json::Value = serde_json::from_str(&published[0].text).unwrap();
+    assert_eq!(tests[0]["endpoint"], endpoint);
+    assert_eq!(tests[0]["reachable"], false);
+    assert!(
+        project("DEVICE").is_err(),
+        "masking device.login would change the unreachable endpoint diagnosis"
+    );
+}
+
 #[test]
 fn typed_event_and_scp_members_keep_their_formats() {
     use serde_json::json;
@@ -898,6 +982,80 @@ fn malformed_typed_json_identities_block_export_but_nulls_survive() {
         }
     }
     assert!(accepted.is_empty(), "export accepted {accepted:?}");
+}
+
+#[test]
+fn bundle_host_status_device_name_is_masked() {
+    for (host, notes, suffix) in [
+        ("LAPTOP-ALPHA", "LAPTOP-ALPHA laptop-alpha", ""),
+        ("NODE1", "NODE1 node1 NODE12", " NODE12"),
+    ] {
+        let capture = format!("AzureAdJoined : YES\r\n    Device Name : {host}\r\n");
+        let export = |at: &str| {
+            let published = redacted_bundle_artifacts(
+                &capture,
+                Default::default(),
+                vec![
+                    DsregcmdBundleArtifact {
+                        relative_path: STATUS.into(),
+                        text: capture.clone(),
+                    },
+                    DsregcmdBundleArtifact {
+                        relative_path: "evidence/notes.txt".into(),
+                        text: notes.into(),
+                    },
+                ],
+                at.parse().unwrap(),
+            )
+            .unwrap();
+            let mask = published[0]
+                .text
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("Device Name : "))
+                .unwrap();
+            assert!(mask.starts_with("[host:") && mask.ends_with(']'));
+            assert!(!published[0].text.to_ascii_uppercase().contains(host));
+            assert_eq!(published[1].text, format!("{mask} {mask}{suffix}"));
+            mask.to_owned()
+        };
+        assert_eq!(
+            export("2026-03-10T10:30:00Z"),
+            export("2026-08-26T09:15:00Z")
+        );
+    }
+}
+
+#[test]
+fn bundle_host_ambiguous_short_name_does_not_inherit_either_full_name() {
+    let project = |first: &str, second: &str| {
+        let events = serde_json::json!({"entries": [
+            {"id": 1, "computer": first},
+            {"id": 2, "computer": second},
+            {"id": 3, "computer": "LAPTOP-ALPHA", "message": "laptop-alpha"}
+        ]});
+        let projected = project_one_artifact(
+            "evidence/event-logs/dsregcmd-events.json",
+            &events.to_string(),
+        );
+        assert!(!projected.to_ascii_uppercase().contains("LAPTOP-ALPHA"));
+        let value: serde_json::Value = serde_json::from_str(&projected).unwrap();
+        let entries = &value["entries"];
+        let masks = [0_usize, 1, 2].map(|i| {
+            let mask = entries[i]["computer"].as_str().unwrap();
+            assert!(mask.starts_with("[host:") && mask.ends_with(']'));
+            mask.to_owned()
+        });
+        assert_eq!(entries[2]["message"], masks[2]);
+        masks
+    };
+    let east = "LAPTOP-ALPHA.east.example.test";
+    let west = "LAPTOP-ALPHA.west.example.test";
+    let [east_mask, west_mask, short_mask] = project(east, west);
+    let reversed = project(west, east);
+    assert_ne!(east_mask, west_mask);
+    assert_ne!(short_mask, east_mask);
+    assert_ne!(short_mask, west_mask);
+    assert_eq!(reversed, [west_mask, east_mask, short_mask]);
 }
 
 #[test]

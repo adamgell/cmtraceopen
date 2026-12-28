@@ -299,25 +299,17 @@ fn export_dsregcmd_shareable_bundle_blocking(
         return Err(changed());
     }
 
-    let destination_root = Path::new(destination_root);
-    let canonical_destination = shareable_destination(&bundle_root, destination_root)?;
-    let folder_name = create_shareable_bundle_folder(&canonical_destination)?;
-    let shareable_root = canonical_destination.join(&folder_name);
-    let artifact_count = match write_shareable_bundle(&shareable_root, &projected) {
-        Ok(count) => count,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&shareable_root);
-            return Err(error);
-        }
-    };
+    let canonical_destination = shareable_destination(&bundle_root, Path::new(destination_root))?;
+    let bundle_path = create_shareable_bundle_folder(&canonical_destination)?;
+    let shareable_root = Path::new(&bundle_path);
+    let artifact_count = write_shareable_bundle(shareable_root, &projected).inspect_err(|_| {
+        let _ = fs::remove_dir(shareable_root);
+    })?;
 
     log::info!("event=dsregcmd_shareable_export_complete artifact_count={artifact_count}");
 
     Ok(DsregcmdShareableBundle {
-        bundle_path: destination_root
-            .join(folder_name)
-            .to_string_lossy()
-            .into_owned(),
+        bundle_path,
         artifact_count,
     })
 }
@@ -563,13 +555,19 @@ fn create_shareable_bundle_folder(
         "cmtraceopen-dsregcmd-shareable-{:016x}",
         u64::from_ne_bytes(nonce)
     );
-    let bundle_path = destination_root.join(&folder_name);
+    let bundle_path = destination_root
+        .join(folder_name)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| {
+            crate::error::AppError::InvalidInput("Choose a Unicode export path.".into())
+        })?;
 
     fs::create_dir(&bundle_path).map_err(|_| {
         crate::error::AppError::Internal("Failed to create the shareable bundle folder.".into())
     })?;
 
-    Ok(folder_name)
+    Ok(bundle_path)
 }
 
 /// Write the projected artifacts under `destination`, returning how many files
@@ -584,11 +582,11 @@ fn write_shareable_bundle(
 ) -> Result<usize, crate::error::AppError> {
     use std::io::Write;
 
-    let mut written = 0;
-
-    for artifact in artifacts {
+    let mut files = Vec::new();
+    let mut directories = std::collections::BTreeSet::new();
+    let staged = artifacts.iter().try_for_each(|artifact| {
         if artifact.relative_path.eq_ignore_ascii_case(MANIFEST_FILE) {
-            continue;
+            return Ok(());
         }
 
         let relative = Path::new(&artifact.relative_path);
@@ -602,24 +600,44 @@ fn write_shareable_bundle(
             ));
         }
 
-        let output_path = destination.join(relative);
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).map_err(|_| {
+        // Only reuse folders created by this export.
+        let parents: Vec<_> = relative
+            .ancestors()
+            .skip(1)
+            .take_while(|path| !path.as_os_str().is_empty())
+            .map(|path| destination.join(path))
+            .take_while(|path| !directories.contains(path))
+            .collect();
+        for parent in parents.into_iter().rev() {
+            fs::create_dir(&parent).map_err(|_| {
                 crate::error::AppError::Internal(
                     "Failed to create the projected evidence folder.".into(),
                 )
             })?;
+            directories.insert(parent);
         }
-        fs::File::create_new(output_path)
-            .and_then(|mut file| file.write_all(artifact.text.as_bytes()))
+        let output_path = destination.join(relative);
+        fs::File::create_new(&output_path)
+            .and_then(|mut file| {
+                files.push(output_path);
+                file.write_all(artifact.text.as_bytes())
+            })
             .map_err(|_| {
                 crate::error::AppError::Internal("Failed to write a projected artifact.".into())
-            })?;
-        written += 1;
-    }
+            })
+    });
 
-    write_shareable_manifest(destination)?;
-    Ok(written + 1)
+    if let Err(error) = staged.and_then(|()| write_shareable_manifest(destination)) {
+        for path in files {
+            let _ = fs::remove_file(path);
+        }
+        // Reverse path order visits children before their parents.
+        for path in directories.into_iter().rev() {
+            let _ = fs::remove_dir(path);
+        }
+        return Err(error);
+    }
+    Ok(files.len() + 1)
 }
 
 fn write_shareable_manifest(destination: &Path) -> Result<(), crate::error::AppError> {
@@ -627,12 +645,15 @@ fn write_shareable_manifest(destination: &Path) -> Result<(), crate::error::AppE
 
     let pending = destination.join("manifest.pending");
     let mut file = fs::File::create_new(&pending)?;
+    let pending = tempfile::TempPath::try_from_path(pending)?;
     writeln!(
         file,
-        "{{\n  \"manifestPath\": \"{MANIFEST_FILE}\",\n  \"source\": \"live-dsregcmd-capture\",\n  \"projection\": \"dsregcmd-redacted\"\n}}"
+        "{{\n  \"manifestPath\": \"{MANIFEST_FILE}\",\n  \"projection\": \"dsregcmd-redacted\"\n}}"
     )?;
     drop(file);
-    fs::rename(pending, destination.join(MANIFEST_FILE))?;
+    pending
+        .persist_noclobber(destination.join(MANIFEST_FILE))
+        .map_err(std::io::Error::from)?;
     Ok(())
 }
 

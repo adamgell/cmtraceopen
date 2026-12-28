@@ -130,6 +130,13 @@ const MIN_UNBOUNDED_LITERAL_BYTES: usize = 6;
 /// identities require token boundaries. Shorter values can be masked in explicit fields.
 const MIN_SCRUBBED_IDENTIFIER_BYTES: usize = 4;
 
+#[derive(Clone, Copy)]
+enum HostAlias {
+    None,
+    Unique,
+    Ambiguous,
+}
+
 #[derive(Clone)]
 struct ClassifiedLiteral {
     kind: &'static str,
@@ -137,6 +144,7 @@ struct ClassifiedLiteral {
     token: String,
     requires_boundary: bool,
     derived_host: bool,
+    host_alias: HostAlias,
 }
 
 // Charge every overlapping hit before looking up its folded key.
@@ -200,17 +208,34 @@ impl IdentityLiterals {
         if short.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
             return;
         }
-        // Bind a short host name to the full name's existing token.
+        // A direct observation changes the boundary rule but cannot resolve an ambiguous alias.
         let token = self.token_for(literal).expect("registered host").to_owned();
         let canonical = canonical_identity(short);
         self.values
             .entry(caseless_key(&canonical))
+            .and_modify(|entry| {
+                if entry.kind != KIND_HOST {
+                    return;
+                }
+                match entry.host_alias {
+                    HostAlias::None => {
+                        entry.token.clone_from(&token);
+                        entry.host_alias = HostAlias::Unique;
+                    }
+                    HostAlias::Unique if entry.token != token => {
+                        entry.token = identity_token(&entry.canonical, KIND_HOST);
+                        entry.host_alias = HostAlias::Ambiguous;
+                    }
+                    _ => {}
+                }
+            })
             .or_insert(ClassifiedLiteral {
                 kind,
                 canonical,
                 token,
                 requires_boundary: true,
                 derived_host: true,
+                host_alias: HostAlias::Unique,
             });
     }
 
@@ -261,6 +286,7 @@ impl IdentityLiterals {
                 token: identity_token(literal, kind),
                 requires_boundary,
                 derived_host: false,
+                host_alias: HostAlias::None,
             });
         // Match the full braced spelling before a shorter literal can claim the opening brace.
         if let Some(guid) = super::extended::unbraced_guid(&entry.canonical) {
@@ -670,6 +696,7 @@ fn quoted_guid(value: &str) -> Option<(char, &str)> {
 fn status_identity_kind(key: &str) -> &'static str {
     match key {
         "deviceid" => KIND_DEVICE,
+        "devicename" => KIND_HOST,
         "thumbprint" => KIND_THUMBPRINT,
         "useridentity" => KIND_UPN,
         _ => KIND_TENANT,
@@ -681,6 +708,7 @@ fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
         // Mask short identities only in their typed spans and retain typed GUIDs and padded IDs whole.
         let mut spans: Vec<_> = super::parser::status_identity_ranges(prepared)
             .filter(|(key, range)| match key.as_str() {
+                "devicename" => true,
                 "domainname" | "tenantname" => range.len() < MIN_UNBOUNDED_LITERAL_BYTES,
                 "useridentity" => {
                     range.len() < MIN_UNBOUNDED_LITERAL_BYTES
@@ -801,8 +829,18 @@ pub fn redacted_bundle_artifacts(
     let (projection, decoded) =
         bundle_projection(capture_text, evidence, &mut artifacts, evaluated_at)?;
 
+    // An endpoint artifact can precede a fallback status with different join facts.
+    let statuses: Vec<_> = std::iter::once(capture_text)
+        .chain(
+            artifacts
+                .iter()
+                .filter(|a| is_status_artifact(&a.relative_path) && a.text != capture_text)
+                .map(|a| a.text.as_str()),
+        )
+        .collect();
+
     artifacts
-        .into_iter()
+        .iter()
         .zip(decoded)
         .map(|(artifact, json)| {
             projection.check_export_name(&artifact.relative_path)?;
@@ -826,7 +864,7 @@ pub fn redacted_bundle_artifacts(
             }
             let is_status = is_status_artifact(path);
             let text = if let Some(value) = json {
-                project_json_artifact(&projection, path, value)?
+                project_json_artifact(&projection, path, value, &statuses, evaluated_at)?
             } else if is_status {
                 redact_status(&artifact.text, &projection.literals)
             } else {
@@ -848,11 +886,37 @@ pub fn redacted_bundle_artifacts(
             }
 
             Ok(DsregcmdBundleArtifact {
-                relative_path: artifact.relative_path,
+                relative_path: artifact.relative_path.clone(),
                 text,
             })
         })
         .collect()
+}
+
+fn check_endpoint_outcome(
+    statuses: &[&str],
+    evaluated_at: Timestamp,
+    before: &[DsregcmdConnectivityResult],
+    after: &[DsregcmdConnectivityResult],
+) -> Result<(), String> {
+    if before == after {
+        return Ok(());
+    }
+    const ERROR: &str = "Cannot export bundle without preserving endpoint diagnostics";
+    // Active rules evaluate each status before extended findings are appended.
+    for status in statuses {
+        let result =
+            super::analyze_text_preserving_local_values(status, evaluated_at).map_err(|_| ERROR)?;
+        let findings = |tests: &[DsregcmdConnectivityResult]| {
+            super::extended::build_endpoint_diagnostics(&result, tests)
+                .into_iter()
+                .map(|finding| finding.id)
+        };
+        if findings(before).ne(findings(after)) {
+            return Err(ERROR.into());
+        }
+    }
+    Ok(())
 }
 
 /// Re-evaluate each status file at the same instant. Identity and narrative text
@@ -1050,6 +1114,8 @@ fn project_json_artifact(
     projection: &Projection,
     relative_path: &str,
     mut value: serde_json::Value,
+    statuses: &[&str],
+    evaluated_at: Timestamp,
 ) -> Result<String, String> {
     use serde::Deserialize;
 
@@ -1064,7 +1130,17 @@ fn project_json_artifact(
         .then(|| read_tasks(&value))
         .transpose()
         .map_err(|_| "Cannot export invalid scheduled task evidence")?;
+    let read_endpoints = |value: &serde_json::Value| {
+        Vec::<DsregcmdConnectivityResult>::deserialize(value)
+            .map_err(|_| "Cannot export invalid endpoint evidence")
+    };
+    let endpoints = matches!(scope, JsonScope::Endpoints)
+        .then(|| read_endpoints(&value))
+        .transpose()?;
     project_json_value(projection, &mut value, scope)?;
+    if let Some(before) = endpoints {
+        check_endpoint_outcome(statuses, evaluated_at, &before, &read_endpoints(&value)?)?;
+    }
     if tasks.is_some_and(|before| read_tasks(&value).ok() != Some(before)) {
         return Err("Cannot export bundle without losing scheduled task evidence".into());
     }
@@ -1091,6 +1167,7 @@ enum JsonScope {
     LiveChannel,
     TimestampBounds,
     Tasks,
+    Endpoints,
     Scp,
     ScpKeywords,
     ScpKeyword,
@@ -1107,6 +1184,8 @@ impl JsonScope {
             Self::Events
         } else if path.eq_ignore_ascii_case("evidence/scheduled-tasks/enterprise-mgmt-tasks.json") {
             Self::Tasks
+        } else if path.eq_ignore_ascii_case("evidence/connectivity/endpoint-tests.json") {
+            Self::Endpoints
         } else if path.eq_ignore_ascii_case("evidence/connectivity/scp-query.json") {
             Self::Scp
         } else {

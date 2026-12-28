@@ -129,7 +129,13 @@ fn wrapped_diagnostic(key: &str, row: &str) -> bool {
 fn is_identity_field(key: &str) -> bool {
     matches!(
         key,
-        "domainname" | "tenantname" | "tenantid" | "deviceid" | "thumbprint" | "useridentity"
+        "domainname"
+            | "devicename"
+            | "tenantname"
+            | "tenantid"
+            | "deviceid"
+            | "thumbprint"
+            | "useridentity"
     )
 }
 
@@ -189,7 +195,7 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
     {
         return None;
     }
-    if key == "domainname" {
+    if matches!(key, "domainname" | "devicename") {
         static DOMAIN: OnceLock<Regex> = OnceLock::new();
         let domain = DOMAIN.get_or_init(|| {
             Regex::new(r"^[\w-]+(?:\.[\w-]+)*\.?$").expect("valid wrapped domain regex")
@@ -215,7 +221,9 @@ pub(super) fn status_structure_ranges(
         {
             return None;
         }
-        apply_field(&mut DsregcmdFacts::default(), &normalize_key(name), "").then(|| label.range())
+        let key = normalize_key(name);
+        (key == "devicename" || apply_field(&mut DsregcmdFacts::default(), &key, ""))
+            .then(|| label.range())
     });
     let booleans = status_fields(input, FieldUse::Facts).filter_map(move |(key, range)| {
         boolean_field(&mut DsregcmdFacts::default(), &key)?;
@@ -275,7 +283,7 @@ pub(super) fn status_identity_ranges(
     status_fields(input, FieldUse::Masking).filter(move |(key, range)| {
         let value = &input[range.clone()];
         match key.as_str() {
-            "domainname" | "thumbprint" | "useridentity" | "tenantname" => {
+            "domainname" | "devicename" | "thumbprint" | "useridentity" | "tenantname" => {
                 normalize_absent(value).is_some()
             }
             "tenantid" | "deviceid" => normalize_absent(value).is_some() && single_id_token(value),

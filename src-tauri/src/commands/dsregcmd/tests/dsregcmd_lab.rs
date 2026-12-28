@@ -1004,6 +1004,26 @@ fn synthetic_bundle_collision_refuses_lost_proxy_configuration() {
 }
 
 #[test]
+fn synthetic_bundle_collision_preserves_device_login() {
+    let bundle = super::build_shareable_export_fixture();
+    let endpoint = crate::dsregcmd::DsregcmdConnectivityResult {
+        endpoint: "https://device.login.microsoftonline.com".into(),
+        reachable: false,
+        timestamp: "2026-09-18T00:00:00Z".into(),
+        ..Default::default()
+    };
+    super::write_bundle_json(
+        &bundle.path().join(super::super::ARTIFACT_ENDPOINT_TESTS),
+        &[endpoint],
+    );
+    check_bundle_collision_export(&bundle, "DEVICE", |result| {
+        let has_finding = |id: &str| result.diagnostics.iter().any(|d| d.id == id);
+        assert!(has_finding("endpoint-unreachable-device-login"));
+        assert!(!has_finding("endpoint-unreachable-login"));
+    });
+}
+
+#[test]
 fn synthetic_bundle_collision_refuses_lost_seamless_sso_failure() {
     let bundle = super::build_shareable_export_fixture();
     let endpoint = crate::dsregcmd::DsregcmdConnectivityResult {
@@ -1022,6 +1042,90 @@ fn synthetic_bundle_collision_refuses_lost_seamless_sso_failure() {
             .iter()
             .any(|d| d.id == "seamless-sso-unreachable"));
     });
+}
+
+#[test]
+fn synthetic_shareable_publication_refuses_existing_manifest() {
+    let output = tempfile::tempdir().unwrap();
+    let manifest = output.path().join(super::super::MANIFEST_FILE);
+    fs::write(&manifest, "{}").unwrap();
+    let sibling = output.path().join("unrelated.txt");
+    fs::write(&sibling, "keep").unwrap();
+    let artifact = crate::dsregcmd::DsregcmdBundleArtifact {
+        relative_path: super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/"),
+        text: "AzureAdJoined : NO\n".into(),
+    };
+
+    let result = super::super::write_shareable_bundle(output.path(), &[artifact]);
+
+    assert_eq!(fs::read_to_string(manifest).unwrap(), "{}");
+    assert_eq!(fs::read_to_string(sibling).unwrap(), "keep");
+    assert!(result.is_err(), "expected a manifest collision to fail");
+    assert!(!output.path().join("manifest.pending").try_exists().unwrap());
+    assert!(!output.path().join("evidence").try_exists().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn synthetic_shareable_publication_nonunicode_alias() {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+
+    let bundle = super::build_shareable_export_fixture();
+    let parent = tempfile::tempdir().unwrap();
+    let destination = parent.path().join(OsString::from_vec(vec![0xff]));
+    fs::create_dir(&destination).unwrap();
+    let alias = parent.path().join("export");
+    symlink(&destination, &alias).unwrap();
+    assert!(alias.canonicalize().unwrap().to_str().is_none());
+
+    let result = {
+        let _guard = dsregcmd_test_env_lock().lock().unwrap();
+        super::export_dsregcmd_shareable_bundle_blocking(
+            bundle.path().to_str().unwrap(),
+            alias.to_str().unwrap(),
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(crate::error::AppError::InvalidInput(_))
+    ));
+    assert!(fs::read_dir(destination).unwrap().next().is_none());
+}
+
+#[test]
+fn synthetic_shareable_publication_returns_a_resolvable_sibling_path() {
+    let bundle = super::build_shareable_export_fixture();
+    let destination = tempfile::tempdir().unwrap();
+    let child = destination.path().join("child");
+    fs::create_dir(&child).unwrap();
+    let result = {
+        let _guard = dsregcmd_test_env_lock().lock().unwrap();
+        super::export_dsregcmd_shareable_bundle_blocking(
+            bundle.path().to_str().unwrap(),
+            child.join("..").to_str().unwrap(),
+        )
+    };
+    let exported = result.expect("export to an existing sibling destination");
+    let returned = PathBuf::from(exported.bundle_path);
+    let root = super::super::resolve_canonical_bundle_root_from_folder_path(&returned)
+        .expect("the returned path must reopen without caller normalization");
+    assert_eq!(
+        root.parent().unwrap().canonicalize().unwrap(),
+        destination.path().canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn synthetic_shareable_publication_does_not_invent_a_live_source() {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(bundle.path().join(super::super::MANIFEST_FILE), "{}").unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let exported = export_fixture(&bundle, &destination).expect("export imported evidence");
+    let path = PathBuf::from(exported.bundle_path).join(super::super::MANIFEST_FILE);
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(manifest["manifestPath"], super::super::MANIFEST_FILE);
+    assert_eq!(manifest["projection"], "dsregcmd-redacted");
+    assert_ne!(manifest["source"], "live-dsregcmd-capture");
 }
 
 #[test]

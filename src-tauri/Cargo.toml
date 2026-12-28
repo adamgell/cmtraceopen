@@ -47,7 +47,7 @@ event-log = [
 ]
 collector = []
 deployment = []
-dsregcmd = ["intune-diagnostics"]
+dsregcmd = ["intune-diagnostics", "dep:tempfile"]
 esp-diagnostics = ["intune-diagnostics", "dep:cab", "dep:tempfile", "dep:zip"]
 intune-diagnostics = ["dep:evtx", "dep:quick-xml"]
 macos-diag = ["dep:plist"]

@@ -105,7 +105,8 @@ mod joininfo_controls {
         const PRIMARY: &str = "evidence/command-output/dsregcmd-status.txt";
         const NOTES: &str = "evidence/notes.txt";
         const UNRELATED: &str = "4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
-        for fallback in ["dsregcmd-status.txt", "DSREGCMD-STATUS.TXT"] {
+        const FALLBACK: &str = "dsregcmd-status.txt";
+        for fallback in [FALLBACK, "DSREGCMD-STATUS.TXT"] {
             let bundle = tempfile::tempdir().unwrap();
             let destination = tempfile::tempdir().unwrap();
             let root = bundle.path();
@@ -122,18 +123,32 @@ mod joininfo_controls {
             for (path, text) in &raw {
                 fs::write(root.join(path), text).unwrap();
             }
-            let exported = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
+            let resolves = root.join(FALLBACK).try_exists().unwrap();
+            let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
                 root.to_string_lossy().into_owned(),
                 destination.path().to_string_lossy().into_owned(),
-            ))
-            .expect("export both status files");
-            let published = Path::new(&exported.bundle_path);
+            ));
             for (path, original) in &raw {
                 assert_eq!(fs::read(root.join(path)).unwrap(), original.as_bytes());
+            }
+            if !resolves {
+                assert!(matches!(
+                    result,
+                    Err(app_lib::error::AppError::InvalidInput(_))
+                ));
+                assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+                continue;
+            }
+            let exported = result.expect("export both status files");
+            let published = Path::new(&exported.bundle_path);
+            assert!(fs::read_dir(published)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == FALLBACK));
+            for path in [PRIMARY, FALLBACK, NOTES] {
                 let text = fs::read_to_string(published.join(path)).unwrap();
                 assert!(!text.to_ascii_uppercase().contains(GUID), "{path}");
                 assert!(!text.to_ascii_lowercase().contains(OTHER), "{path}");
-                if *path == NOTES {
+                if path == NOTES {
                     assert_eq!(text.matches("[tenant:").count(), 2, "{fallback}");
                     assert!(text.contains(UNRELATED));
                 } else {
@@ -762,7 +777,7 @@ mod windows {
         if needle.is_empty() {
             return 0;
         }
-        let bounded = (4..6).contains(&needle.len())
+        let bounded = needle.len() < 6
             && needle
                 .chars()
                 .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'));
@@ -1069,14 +1084,22 @@ mod windows {
             .unwrap_or_else(|_| panic!("analyze reopened DsRegCmd bundle"))
     }
 
-    fn diagnostic_ids(analysis: &DsregcmdAnalysisResult) -> Vec<&str> {
-        let mut ids: Vec<_> = analysis
+    // Match the native export check's ordered findings, excluding generated display prose.
+    fn finding_fields(analysis: &DsregcmdAnalysisResult) -> Vec<Value> {
+        analysis
             .diagnostics
             .iter()
-            .map(|issue| issue.id.as_str())
-            .collect();
-        ids.sort_unstable();
-        ids
+            .map(|issue| {
+                serde_json::to_value((
+                    &issue.id,
+                    &issue.severity,
+                    &issue.category,
+                    &issue.evidence,
+                    &issue.related_error_codes,
+                ))
+                .expect("serialize diagnostic fields")
+            })
+            .collect()
     }
 
     fn evidence_coverage(analysis: &DsregcmdAnalysisResult) -> ([bool; 6], [[Option<bool>; 3]; 6]) {
@@ -1105,6 +1128,30 @@ mod windows {
             ]
         });
         (evidence, policy_values)
+    }
+
+    #[test]
+    fn acceptance_parity_detects_lost_connectivity_detail() {
+        let status = "AzureAdJoined : NO\nAD Connectivity Test : FAIL HELPDESK-LAPTOP01 [0x54b]\n";
+        let original = tauri::async_runtime::block_on(analyze_dsregcmd(status.to_owned(), None))
+            .expect("analyze the synthetic connectivity failure");
+        let mut reopened = original.clone();
+        assert!(finding_fields(&original) == finding_fields(&reopened));
+        let finding = reopened
+            .diagnostics
+            .iter_mut()
+            .find(|issue| issue.id == "ad-connectivity-failed")
+            .expect("AD connectivity finding");
+        let detail = finding
+            .evidence
+            .iter()
+            .position(|line| line == "Detail: 0x54b")
+            .expect("the original finding carries the failure detail");
+        finding.evidence.remove(detail);
+        assert!(
+            finding_fields(&original) != finding_fields(&reopened),
+            "unchanged diagnostic IDs must not hide a lost evidence line"
+        );
     }
 
     #[test]
@@ -1332,6 +1379,26 @@ mod windows {
         raw.push((path.into(), export.into()));
         expected.push(("User Identity", "user@contoso.com".to_owned()));
         assert_eq!(bundle_identities(root, status, &raw), expected);
+    }
+
+    #[test]
+    fn acceptance_parity_counts_only_the_short_host_in_event_values() {
+        let path = "evidence/event-logs/dsregcmd-events.json";
+        let mut log = synthetic_event_log("Registration failed at step 3 on PC100.");
+        log.entries[0].computer = Some("PC1".into());
+        let raw = serde_json::to_string(&log).expect("serialize synthetic event log");
+        let projected = super::joininfo_controls::project_artifact(
+            "AzureAdJoined : NO\n",
+            path,
+            raw.as_bytes(),
+        )
+        .expect("export synthetic event log");
+        let count = |text: &str| count_values(&decoded_values(path, text), "pc1");
+        assert_eq!(
+            (count(&raw), count(&projected)),
+            (1, 0),
+            "PC100 must not count as the captured computer PC1"
+        );
     }
 
     #[test]
@@ -1575,7 +1642,7 @@ mod windows {
             evidence_coverage(&result),
             ([false, false, false, false, true, false], [[None; 3]; 6])
         );
-        assert!(!diagnostic_ids(&result).is_empty());
+        assert!(!finding_fields(&result).is_empty());
     }
 
     #[test]
@@ -1674,14 +1741,15 @@ mod windows {
                 .map(|logs| logs.entries.len()),
             "reopened analysis changed the number of event log entries",
         );
-        let raw_findings = diagnostic_ids(&raw_analysis);
-        let projected_findings = diagnostic_ids(&projected_analysis);
+        let raw_findings = finding_fields(&raw_analysis);
+        let projected_findings = finding_fields(&projected_analysis);
         println!("RAW_FINDING_COUNT={}", raw_findings.len());
         println!("PROJECTED_FINDING_COUNT={}", projected_findings.len());
-        println!("FINDINGS_IDENTICAL={}", raw_findings == projected_findings);
+        let fields_match = raw_findings == projected_findings;
+        println!("FINDING_DECISIONS_EVIDENCE_AND_CODES_MATCH={fields_match}");
         assert!(
-            raw_findings == projected_findings,
-            "the reopened bundle reaches different findings",
+            fields_match,
+            "the reopened bundle changed diagnostic decisions, evidence or codes",
         );
 
         if raw_analysis.facts.join_state.domain_joined == Some(true) {

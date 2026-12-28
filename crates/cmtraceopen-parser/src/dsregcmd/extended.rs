@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::dsregcmd::models::{
-    DsregcmdAnalysisResult, DsregcmdDiagnosticInsight, DsregcmdJoinType,
+    DsregcmdAnalysisResult, DsregcmdConnectivityResult, DsregcmdDiagnosticInsight, DsregcmdJoinType,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogChannel, EventLogSeverity, IntuneDiagnosticSeverity,
@@ -291,23 +291,18 @@ pub fn build_extended_diagnostics(
     diagnostics
 }
 
-/// Phase 3: Rules for active diagnostics (connectivity + SCP).
-pub fn build_active_diagnostics_rules(
+pub(super) fn build_endpoint_diagnostics(
     result: &DsregcmdAnalysisResult,
+    tests: &[DsregcmdConnectivityResult],
 ) -> Vec<DsregcmdDiagnosticInsight> {
     let mut diagnostics = Vec::new();
-
-    let active = match result.active_evidence.as_ref() {
-        Some(a) => a,
-        None => return diagnostics,
-    };
 
     let has_join_failures = result
         .diagnostics
         .iter()
         .any(|d| d.severity == IntuneDiagnosticSeverity::Error);
 
-    for test in &active.connectivity_tests {
+    for test in tests {
         if !test.reachable {
             let endpoint_lower = test.endpoint.to_ascii_lowercase();
 
@@ -402,6 +397,18 @@ pub fn build_active_diagnostics_rules(
             }
         }
     }
+
+    diagnostics
+}
+
+/// Phase 3: Rules for active diagnostics (connectivity + SCP).
+pub fn build_active_diagnostics_rules(
+    result: &DsregcmdAnalysisResult,
+) -> Vec<DsregcmdDiagnosticInsight> {
+    let Some(active) = result.active_evidence.as_ref() else {
+        return Vec::new();
+    };
+    let mut diagnostics = build_endpoint_diagnostics(result, &active.connectivity_tests);
 
     if let Some(scp) = active.scp_query.as_ref() {
         let is_domain_joined = result.facts.join_state.domain_joined == Some(true);
