@@ -25,6 +25,7 @@ vi.mock("../../lib/commands", () => ({
 
 import {
   buildEventLogAnalysisSession,
+  isAnalysisRecordProjected,
   EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT,
   EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
   EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT,
@@ -72,6 +73,31 @@ function logEntry(overrides: Partial<LogEntry> = {}): LogEntry {
     ...overrides,
   };
 }
+
+describe("isAnalysisRecordProjected", () => {
+  const log = logEntry();
+  const archive: EvtxRecord = {
+    id: log.id, eventRecordId: log.lineNumber, timestamp: "", timestampEpoch: null,
+    provider: log.component ?? "", channel: log.filePath, eventId: 0, level: "Information",
+    computer: "", message: log.message, eventData: [], rawXml: "", sourceLabel: log.filePath, originKind: "log",
+  };
+
+  it.each(["message", "rawXml"] as const)("skips unrelated fields when %s alone fills the chunk", (field) => {
+    const readData = vi.fn(() => archive.eventData);
+    const record = { ...archive, [field]: "x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT),
+      get eventData() { return readData(); } };
+    expect(isAnalysisRecordProjected(record)).toBe(true);
+    expect(readData).not.toHaveBeenCalled();
+  });
+
+  it("counts UTF-8 and escaped quotes at the exact single-record chunk limit", () => {
+    const record = { ...archive, message: `${archive.message} "🙂"` };
+    const bytes = encoder.encode(JSON.stringify([{ record, originalSerializedBytes: null }])).byteLength;
+    const message = record.message + "x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT - bytes);
+    expect(isAnalysisRecordProjected({ ...record, message })).toBe(false);
+    expect(isAnalysisRecordProjected({ ...record, message: message + "x" })).toBe(true);
+  });
+});
 
 describe("buildEventLogAnalysisSession", () => {
   beforeEach(() => {
