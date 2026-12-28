@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties, type MouseEvent } from "react";
+import { useMemo, useState, type CSSProperties, type MouseEvent } from "react";
 import { tokens } from "@fluentui/react-components";
 import {
   DSREGCMD_SECTION_IDS,
@@ -9,7 +9,9 @@ import {
 import { buildTimelineItems } from "./dsregcmd-formatters";
 import { useDsregcmdDerived } from "./use-dsregcmd-derived";
 import { getVisibleFactRows } from "./FactGroupRenderer";
-import { SourceStatusNotice } from "../../components/common/sidebar-primitives";
+import { SidebarActionButton, SourceStatusNotice } from "../../components/common/sidebar-primitives";
+import { useAppActions } from "../../hooks/use-app-actions";
+import { getSafeErrorMessage } from "../../lib/commands";
 import { formatDisplayDateTime } from "../../lib/date-time-format";
 import { getBaseName } from "../../lib/file-paths";
 import { getLogListMetrics, LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -127,6 +129,51 @@ export function DsregcmdSidebar() {
   const setActiveTab = useDsregcmdStore((s) => s.setActiveTab);
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const { factGroups } = useDsregcmdDerived();
+  const isAnalyzing = useDsregcmdStore((s) => s.isAnalyzing);
+  const resultRevision = useDsregcmdStore((s) => s.resultRevision);
+  const { exportDsregcmdBundle } = useAppActions();
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{
+    revision: number;
+    kind: "error" | "info";
+    message: string;
+    detail?: string;
+  } | null>(null);
+
+  async function exportBundle() {
+    setExportNotice(null);
+    setIsExporting(true);
+    try {
+      const saved = await exportDsregcmdBundle();
+      if (saved) {
+        setExportNotice({
+          revision: resultRevision,
+          kind: "info",
+          message: "Shareable bundle saved.",
+          detail: saved.unrevealedFolderName
+            ? `Could not open the exported folder. Look for ${saved.unrevealedFolderName} in the destination you chose.`
+            : "Could not open the exported folder. Open the destination you chose to find the shareable copy.",
+        });
+      }
+    } catch (error) {
+      const reason = getSafeErrorMessage(error);
+      let detail = "Check the evidence capture and export destination.";
+      if (
+        reason === "Choose an existing export folder." ||
+        reason === "Choose an export folder outside the evidence bundle."
+      ) {
+        detail = "Choose an existing export folder outside the evidence bundle.";
+      }
+      setExportNotice({
+        revision: resultRevision,
+        kind: "error",
+        message: "Could not finish the shareable export.",
+        detail,
+      });
+    } finally {
+      setIsExporting(false);
+    }
+  }
 
   const fontSize = getLogListMetrics(logListFontSize).fontSize;
   const smallFont = Math.max(9, fontSize - 2);
@@ -365,6 +412,26 @@ export function DsregcmdSidebar() {
           On this page
         </div>
         {NAV_ORDER.map(renderItem)}
+        {hasResult && sourceContext.bundlePath && (
+          <div style={{ padding: "8px 16px", fontSize: smallFont, color: tokens.colorNeutralForeground2 }}>
+            <SidebarActionButton
+              label="Export shareable bundle"
+              disabled={isAnalyzing || isExporting}
+              onClick={() => void exportBundle()}
+            />
+            {exportNotice?.revision === resultRevision && (
+              <SourceStatusNotice
+                kind={exportNotice.kind}
+                message={exportNotice.message}
+                detail={exportNotice.detail}
+              />
+            )}
+            <div style={{ marginTop: "4px" }}>
+              The copy masks identity fields. Messages may still contain private details. Review the copy before sharing.
+              The export preserves the original bundle.
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Reason text exists only while an item references it, so it is not
