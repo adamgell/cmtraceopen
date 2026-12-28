@@ -14,8 +14,8 @@
  *   outside it is.
  * - Every cap says how much it left out: nothing is hidden silently, and an unknown count is
  *   never shown as 0.
- * - `nearby` is the seam for "Not linked" context markers (decision A on #838): production passes
- *   `[]`, there is no producer, and those markers never join a chain or a connector.
+ * - `nearby` entries provide time context. A loaded partner affects the marker label without
+ *   adding the entry to the selected chain or drawing a connector to it.
  */
 import { getBaseName, getDirectoryName } from "../../lib/file-paths";
 import {
@@ -330,24 +330,22 @@ export function shortEntryId(item: TimelineItem, lane: LaneInfo | undefined): st
 
 // ---- the plot -----------------------------------------------------------------------------------
 
-/**
- * What a context marker and the legend say when the session can speak for the entry: every edge is
- * loaded, nothing is narrowed, no correlation limit or truncation gap exists, and no gap names the
- * entry's own origin.
- */
+/** No partner is loaded and coverage is complete for the entry and selected chain. */
 export const NOT_LINKED_LABEL = "Not linked";
-/**
- * What they say otherwise. An edge that was never loaded, an event the view left out, or an origin
- * the engine never correlated may link the entry; the absence of a loaded link is a coverage
- * state, not evidence of no link.
- */
+/** Incomplete coverage leaves open the possibility of a link. */
 export const NO_LOADED_LINK_LABEL = "No loaded link";
+/** The nearby entry has a loaded partner outside the identified selection. */
+export const IN_ANOTHER_CHAIN_LABEL = "In another chain";
+/** Shared legend for nearby markers when at least one belongs to another chain. */
+export const NOT_IN_THIS_CHAIN_LABEL = "Not in this chain";
+/** A loaded partner could be the selected event when its identity is unknown. */
+export const LINK_TO_EVENT_UNKNOWN_LABEL = "Link to this event not known";
 
 export interface PlotMarker {
   id: string;
   laneKey: string;
   kind: "event" | "log";
-  /** `member`: a placed entry of the chain. `nearby`: a "Not linked" context marker (the seam). */
+  /** A placed chain member or a dotted marker for a nearby entry. */
   role: "member" | "nearby";
   timestampMs: number;
   severity: TimelineSeverity;
@@ -359,10 +357,7 @@ export interface PlotMarker {
   pinLabel: string | null;
   /** Position among the chain's placed members in time order; null for a nearby marker. */
   sequenceIndex: number | null;
-  /**
-   * For a nearby marker, "Not linked" or "No loaded link" (see `ChainPlotInput`); null for a
-   * member, which is linked or is a row that is not.
-   */
+  /** What is known about a nearby entry's links. Chain members have a null label. */
   linkLabel: string | null;
 }
 
@@ -393,7 +388,7 @@ export interface ChainPlot {
   lanes: PlotLane[];
   /** Drawn members, in time order. */
   members: PlotMarker[];
-  /** Drawn "Not linked" markers. Always empty in production. */
+  /** Drawn context markers, in time order. */
   nearby: PlotMarker[];
   connectors: PlotConnector[];
   /** Exact or candidate edges that were not drawn, with the reason. Never silent. */
@@ -407,7 +402,7 @@ export interface ChainPlot {
   membersWithoutItem: number;
   /** The legend shows the dotted entry only when such a marker is drawn. */
   showsNotLinkedLegend: boolean;
-  /** The words for that legend entry and for every nearby marker. */
+  /** Shared legend wording for the drawn context markers. Individual labels may differ. */
   notLinkedLabel: string;
 }
 
@@ -438,8 +433,12 @@ export interface ChainPlotInput {
   gaps: CorrelationGaps;
   /** Overrides the default window (the zoom band, a later phase). */
   window?: TimeWindow | null;
-  /** Context entries to draw as "Not linked" markers. Production passes none (decision A). */
+  /** Context entries to draw as dotted markers after excluding chain members. */
   nearby?: readonly TimelineItem[];
+  /** Distinct loaded exact or candidate partners by origin ID. */
+  linkPartners?: ReadonlyMap<string, number>;
+  /** Defaults to true. Set false when a partner could be the unidentified selected event. */
+  selectionIdentified?: boolean;
   markerCap?: number;
   connectorCap?: number;
 }
@@ -466,8 +465,13 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     // An edge gap can name a collection source instead of a member's origin ID.
     !gapsClearCompleteness(selectedGaps) && selectedGaps.originIds.size === 0 &&
     ![...chain.memberIds, ...chain.unresolvedMemberIds].some(originHasGap);
-  const labelFor = (originId: string) =>
-    chainClear && !originHasGap(originId) ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL;
+  const labelFor = (originId: string) => {
+    // A coverage gap cannot erase a partner already present in the loaded edges.
+    if ((input.linkPartners?.get(originId) ?? 0) > 0) {
+      return input.selectionIdentified === false ? LINK_TO_EVENT_UNKNOWN_LABEL : IN_ANOTHER_CHAIN_LABEL;
+    }
+    return chainClear && !originHasGap(originId) ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL;
+  };
   const markerCap = input.markerCap ?? CORRELATION_MARKER_CAP;
   const connectorCap = input.connectorCap ?? CORRELATION_CONNECTOR_CAP;
   const placed = placedMembers(chain, itemsById);
@@ -506,7 +510,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     return empty;
   }
 
-  // A context entry that belongs to the chain is a member, never a "Not linked" marker.
+  // Exclude all chain members from nearby markers, including unresolved and undrawn members.
   const chainIds = new Set([...chain.memberIds, ...chain.unresolvedMemberIds]);
   const context = (input.nearby ?? [])
     .filter((item) => !chainIds.has(timelineOriginId(item.origin)))
@@ -601,12 +605,14 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     omittedConnectors,
     membersWithoutItem,
     showsNotLinkedLegend: nearby.length > 0,
-    // One legend entry for the dotted marker: it says "Not linked" only if every marker it stands
-    // for may be called that.
-    notLinkedLabel:
-      chainClear && nearby.every((marker) => marker.linkLabel === NOT_LINKED_LABEL)
-        ? NOT_LINKED_LABEL
-        : NO_LOADED_LINK_LABEL,
+    // A shared legend can only claim what holds for all drawn context markers.
+    notLinkedLabel: nearby.some((marker) => marker.linkLabel === LINK_TO_EVENT_UNKNOWN_LABEL)
+      ? LINK_TO_EVENT_UNKNOWN_LABEL
+      : nearby.some((marker) => marker.linkLabel === IN_ANOTHER_CHAIN_LABEL)
+        ? NOT_IN_THIS_CHAIN_LABEL
+        : chainClear && nearby.every((marker) => marker.linkLabel === NOT_LINKED_LABEL)
+          ? NOT_LINKED_LABEL
+          : NO_LOADED_LINK_LABEL,
   };
 }
 

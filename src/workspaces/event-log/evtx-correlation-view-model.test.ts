@@ -804,6 +804,50 @@ describe("buildChainPlot", () => {
       expect(plot.members.map((m) => m.linkLabel)).toEqual([null, null]);
     });
 
+    describe("nearby entries with a loaded partner (#842)", () => {
+      const plain = eventItem(8, T0 + 2_000);
+      const input = { ...VIEW, chain: chain(), itemsById: mapOf(items), nearby: [stray, plain] };
+      const linked = { ...input, linkPartners: new Map([[rid(9), 1]]) };
+
+      it.each([
+        ["complete coverage", {}, NOT_LINKED_LABEL],
+        ["missing edges", { edgeInputComplete: false }, NO_LOADED_LINK_LABEL],
+        ["a narrowed view", { narrowed: true }, NO_LOADED_LINK_LABEL],
+        ["a gap on the partner", { gaps: classifyCoverageGaps([{ source: rid(9), reason: "x" }], 1) }, NOT_LINKED_LABEL],
+        ["a blocked chain", { chain: chainOf(fixtureEdges("gappedPair"), items) }, NO_LOADED_LINK_LABEL],
+        ["a truncated view", { edgeInputComplete: false, narrowed: true,
+          gaps: classifyCoverageGaps([{ source: "correlation", reason: "edge budget" }], 1) }, NO_LOADED_LINK_LABEL],
+      ] as const)("keeps the loaded link visible with %s", (_why, state, plainLabel) => {
+        const plot = buildChainPlot({ ...linked, ...state });
+        expect.soft(plot.nearby.map((m) => [m.id, m.linkLabel])).toEqual([
+          [rid(8), plainLabel], [rid(9), "In another chain"],
+        ]);
+        expect.soft(plot.notLinkedLabel).toBe("Not in this chain");
+        expect(plot.showsNotLinkedLegend).toBe(true);
+
+        const unknown = buildChainPlot({ ...linked, ...state, selectionIdentified: false });
+        expect.soft(unknown.nearby.map((m) => m.linkLabel)).toEqual([plainLabel, "Link to this event not known"]);
+        expect(unknown.notLinkedLabel).toBe("Link to this event not known");
+      });
+
+      it("keeps the partner outside the selected chain and treats the selection as identified by default", () => {
+        const single = { ...linked, nearby: [stray], linkPartners: new Map([[rid(9), 2]]) };
+        const plot = buildChainPlot(single);
+        expect(plot.nearby).toMatchObject([{ role: "nearby", sequenceIndex: null, linkLabel: "In another chain" }]);
+        expect(plot.members.map((m) => m.id)).toEqual([rid(1), rid(2)]);
+        expect(plot.connectors).toMatchObject([{ left: rid(1), right: rid(2) }]);
+        expect(buildChainPlot({ ...single, selectionIdentified: true })).toEqual(plot);
+      });
+
+      it("uses the coverage rules for absent, unrelated and zero partner counts", () => {
+        const clear = buildChainPlot(input);
+        expect(clear.nearby.map((m) => m.linkLabel)).toEqual([NOT_LINKED_LABEL, NOT_LINKED_LABEL]);
+        expect(clear.notLinkedLabel).toBe(NOT_LINKED_LABEL);
+        expect(buildChainPlot({ ...input, linkPartners: new Map() })).toEqual(clear);
+        expect(buildChainPlot({ ...input, linkPartners: new Map([[rid(9), 0], [rid(5), 1]]) })).toEqual(clear);
+      });
+    });
+
     describe("needs the engine's correlation gaps to allow it (J1)", () => {
       const gapped = (gaps: ReturnType<typeof classifyCoverageGaps>, nearby = [stray]) =>
         buildChainPlot({ ...VIEW, chain: chain(), itemsById: mapOf(items), nearby, gaps });
