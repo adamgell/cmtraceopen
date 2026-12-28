@@ -41,7 +41,7 @@ import {
   whyStatement,
 } from "./evtx-correlation-copy";
 import { chainKeyEvidence, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
-import { buildOriginIndex, resolveOriginRecords } from "./evtx-origin-record";
+import { buildOriginIndex, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
 import { scopeForChain } from "./evtx-origin-scope";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
@@ -527,8 +527,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const unplacedView = useMemo(() => describeUnplaced(data.unplacedList), [data.unplacedList]);
   const unplacedPresent = model !== null && unplacedView.present;
   const showPane = unplacedOpen && unplacedPresent;
-  // Counts lack timestamps, so the saved chain can temporarily fall below the row cap.
-  const awaitingSelection = reconciled.lost && !hasItems && data.error === null && (model?.omittedCount ?? 0) > 0;
+  // Missing timestamps can temporarily push the saved chain below the row cap.
+  const rankingIncomplete = (model?.omittedCount ?? 0) > 0 && (!hasItems || scan.state === "incomplete");
+  const awaitingSelection = reconciled.lost && (data.updating || rankingIncomplete);
   const chain = useMemo(
     () => showPane || awaitingSelection ? null : model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
     [showPane, awaitingSelection, model, reconciled.selectedId],
@@ -803,16 +804,20 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         reply("This entry cannot be matched to a unique origin, so no record is selected.");
         return;
       }
-      const resolution = resolveOriginRecords(origin, loadedOriginIndex(data.inputRecords));
+      const index = loadedOriginIndex(data.inputRecords);
+      const record = soleRecordForOrigin(origin, index);
+      if (record !== null) {
+        setActionMessage(null);
+        selectRecordAndShowDetails(record.id);
+        return;
+      }
+      const resolution = resolveOriginRecords(origin, index);
       if (resolution.kind === "notEvent") {
         reply("A text-log line is not an event record, so there is no record to select.");
       } else if (resolution.kind === "noUsableIdentity") {
         reply("This entry has no usable record identity, so no record is selected.");
-      } else if (resolution.kind === "unresolvedInput") {
+      } else if (resolution.kind === "unresolvedInput" || resolution.records.length === 1) {
         reply("The original input record could not be verified, so no record is selected.");
-      } else if (resolution.records.length === 1) {
-        setActionMessage(null);
-        selectRecordAndShowDetails((resolution.records[0] as { id: number }).id);
       } else if (resolution.records.length === 0) {
         reply("No loaded event matches this entry, so no record is selected.");
       } else {

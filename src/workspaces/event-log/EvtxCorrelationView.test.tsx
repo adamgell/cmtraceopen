@@ -98,6 +98,15 @@ function pairData(extra: Partial<DataOptions> = {}): EvtxCorrelationData {
   return { ...data, inputRecords: useEvtxStore.getState().records };
 }
 
+function positionedPairData(inputRecords: readonly ReturnType<typeof recordFor>[]): EvtxCorrelationData {
+  const items = inputRecords.map(({ eventRecordId, timestampEpoch }, inputOrdinal) => {
+    const item = eventItem(eventRecordId, timestampEpoch);
+    if (item.origin.kind !== "event") throw new Error("Expected event fixture");
+    return { ...item, origin: { ...item.origin, inputOrdinal } };
+  });
+  return { ...pairData({ items }), inputRecords };
+}
+
 function seedStore(records: EvtxRecord[] = []) {
   useEvtxStore.getState().reset();
   useEvtxStore.setState({ records, isLoading: false, timeZoneMode: "utc" });
@@ -1825,16 +1834,29 @@ describe("the evidence index (P8)", () => {
     expect(indexBuilds).not.toHaveBeenCalled();
   });
 
-  it("builds the field index once on click and checks session objects against current membership", () => {
+  it("does not navigate to a unique field match without a verified input position", () => {
     const inputs = [recordFor(1), recordFor(2)];
-    seedStore([inputs[0]!]);
-    show({ ...pairData(), inputRecords: inputs });
-    act(() => useEvtxStore.setState({ records: inputs }));
+    seedStore(inputs);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    const items = inputs.map((record) => eventItem(record.eventRecordId, record.timestampEpoch));
+    show(pairData({ items }));
     expect(indexBuilds).not.toHaveBeenCalled();
     fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
     expect(indexBuilds).toHaveBeenCalledTimes(1);
-    // The session's second object is loaded again by the time the marker is clicked.
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect.soft(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    expect(status()).toHaveTextContent("The original input record could not be verified");
+  });
+
+  it("opens a verified session object when it is loaded again before the click", () => {
+    const inputs = [recordFor(2), recordFor(1)];
+    seedStore([requireFixture(inputs[1])]);
+    show(positionedPairData(inputs));
+    act(() => useEvtxStore.setState({ records: [...inputs].reverse() }));
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
+    expect(indexBuilds).not.toHaveBeenCalled();
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
   });
 
   it("builds the field index once on chain filtering and checks current membership", () => {
@@ -1892,7 +1914,7 @@ describe("selecting an entry's record from the plot", () => {
       render(<div hidden><EvtxTimeline nowEpoch={T0} /></div>);
     });
     expect(ipc.mock.calls[0]?.[0]).toBe("load_markers");
-    show(pairData());
+    show(positionedPairData(records));
     fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
     expect(useEvtxStore.getState().selectedRecordId).toBe(2);
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
@@ -1929,9 +1951,10 @@ describe("selecting an entry's record from the plot", () => {
   });
 
   it.each(["conflicting", "unknown", "missing"])("does not select a preferred marker with %s origins", (state) => {
-    seedStore([recordFor(1)]);
+    const records = [recordFor(1), recordFor(2)];
+    seedStore(records);
     useEvtxLayoutStore.setState({ railTab: "insights" });
-    const data = pairData();
+    const data = positionedPairData(records);
     const item = requireFixture(data.itemsById.get(rid(1)));
     if (item.origin.kind !== "event") throw new Error("Expected event fixture");
     const other = { ...item, origin: { ...item.origin, provider: "Other" } };
@@ -2208,7 +2231,8 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expect(screen.getByRole("listbox")).toHaveFocus();
   });
 
-  it("preserves a selected chain outside the counts-only row cap during retry", () => {
+  it.each(["counts-only", "interrupted", "lookup exception"])("preserves a selected chain outside the %s row cap during retry", (mode) => {
+    vi.useFakeTimers();
     // Equal-width ids sort in the opposite order from the loaded timestamps.
     const edges = Array.from({ length: 102 }, (_, i) =>
       synthetic(`e${i}`, rid(1000 + i * 2), rid(1001 + i * 2)),
@@ -2225,8 +2249,20 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expect(retry).toHaveBeenCalledTimes(1);
 
     const counts = makeData({ edges, items: [], hasItems: false, stage: "edgesOnly", scan: { state: "idle" } });
-    for (const stage of ["edgesOnly", "scanning"] as const) {
-      update({ ...counts, stage });
+    const attempts: EvtxCorrelationData[] = mode !== "interrupted"
+      ? [counts, { ...counts, stage: "scanning" }]
+      : [makeData({
+          edges, items: [], hasItems: true, stage: "ready", retry,
+          scan: { state: "incomplete", stoppedBy: "budget" },
+          unplaced: { scanComplete: false },
+        })];
+    if (mode === "lookup exception") {
+      attempts.push({ ...counts, nextScan: null, error: "boom", retry });
+    }
+    for (const attempt of attempts) {
+      update(attempt);
+      act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+      expect.soft(announcer()).not.toHaveTextContent("no longer present");
       expect(rowTitles()).not.toContain(wanted);
       expect(screen.getByTestId("correlation-notices")).toHaveTextContent("Showing the first 100 of 102; 2 omitted.");
       expect.soft(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted);
@@ -2236,6 +2272,14 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
       const detail = within(screen.getByTestId("correlation-detail"));
       expect.soft(detail.queryByRole("heading", { level: 2 })).toBeNull();
       expect.soft(detail.queryByRole("region", { name: "Sequence" })).toBeNull();
+    }
+
+    if (mode === "lookup exception") {
+      expect(screen.getByRole("alert")).toHaveTextContent("Correlation could not be updated: boom");
+    }
+    if (mode !== "counts-only") {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(retry).toHaveBeenCalledTimes(2);
     }
 
     const expectSelection = (chain: typeof choice) => {
@@ -2260,10 +2304,30 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent("no longer present");
   });
 
-  it("keeps a chain selected in the store while a rebuild is under way, even if it is not in the old model", () => {
-    useEvtxCorrelationStore.setState({ selectedChainId: "elsewhere" });
-    show(pairData({ updating: true }));
-    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe("elsewhere");
+  it("withholds unrelated detail while the saved chain is absent from the retained model", () => {
+    const current = mixedData({ builtFor: "new:1" });
+    const wanted = requireFixture(current.model?.chains[1]);
+    useEvtxCorrelationStore.setState({ selectedChainId: wanted.id });
+    const { update } = show(pairData({ builtFor: "old:1", stage: "pending", updating: true }));
+    expect(rowTitles()).not.toContain(wanted.id);
+    expect(rows()).toHaveLength(1);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
+    const list = screen.getByRole("listbox");
+    expect(list).toHaveAttribute("aria-busy", "true");
+    expect.soft(screen.queryByRole("option", { selected: true })).toBeNull();
+    expect.soft(list).not.toHaveAttribute("aria-activedescendant");
+    const detail = within(screen.getByTestId("correlation-detail"));
+    expect.soft(detail.queryByRole("heading", { level: 2 })).toBeNull();
+    expect.soft(detail.queryByRole("region", { name: "Sequence" })).toBeNull();
+    expect.soft(detail.queryByTestId("lane-plot")).toBeNull();
+    expect(announcer()).not.toHaveTextContent("no longer present");
+
+    update(current);
+    const restored = screen.getByRole("option", { selected: true });
+    expect(restored).toHaveAttribute("data-chain-id", wanted.id);
+    expect(screen.getByRole("listbox")).toHaveAttribute("aria-activedescendant", restored.id);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(requireFixture(wanted.title));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
   });
 
   it.each([true, false])("withdraws the lost-selection notice when the original chain returns (updating=%s)", (updating) => {
