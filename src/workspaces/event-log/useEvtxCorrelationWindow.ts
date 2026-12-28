@@ -88,7 +88,16 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
     const stop = () => {
       generationRef.current += 1;
     };
-    if (!active || key === null || status === null || centerMs === null) {
+    if (key === null || status === null) {
+      setReading(false);
+      return stop;
+    }
+    // A revision starts settling even while hidden or without a selected instant.
+    const now = performance.now();
+    const session = sessionRef.current;
+    const readyAt = session && session.key !== key ? now + sessionSettleMs : session?.readyAt ?? 0;
+    sessionRef.current = { key, readyAt };
+    if (!active || centerMs === null) {
       setReading(false);
       return stop;
     }
@@ -110,11 +119,6 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
       return stop;
     }
 
-    // A selection change during a revision wait keeps the original revision deadline.
-    const now = performance.now();
-    const session = sessionRef.current;
-    const readyAt = session && session.key !== key ? now + sessionSettleMs : session?.readyAt ?? 0;
-    sessionRef.current = { key, readyAt };
     const settle = retrying ? 0 : Math.max(selectionSettleMs, Math.ceil(readyAt - now));
     const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...options.deps };
     setReading(true);

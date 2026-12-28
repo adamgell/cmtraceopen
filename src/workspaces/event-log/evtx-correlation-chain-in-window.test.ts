@@ -11,7 +11,8 @@ describe("chainInWindow (the adapter between a row and the plot)", () => {
   const row = (memberIds: string[], unresolvedMemberIds: string[] = []) => {
     const edges = [synthetic("e1", rid(1), rid(2)), synthetic("e2", rid(2), rid(3))];
     const model = buildCorrelationChains({ items: [], timelineEdges: edges, totalTimelineEdges: 2, findings: [] });
-    const full = model.chains[0]!;
+    const full = model.chains[0];
+    if (!full) throw new Error("Expected the synthetic edges to form a chain");
     return { ...full, memberIds, unresolvedMemberIds };
   };
 

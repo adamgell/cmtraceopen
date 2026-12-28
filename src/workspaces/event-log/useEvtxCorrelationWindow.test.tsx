@@ -248,6 +248,28 @@ describe("the debounce (150 ms for a selection, the session settle for a session
     expect(view.result.current.window).toMatchObject({ sessionKey: `${SESSION}:3`, centerMs, error: null });
   });
 
+  it.each([
+    { hidden: true, openAt: 100 },
+    { hidden: false, openAt: 100 },
+    { hidden: true, openAt: 400 },
+    { hidden: false, openAt: 400 },
+    { hidden: true, openAt: 600 },
+    { hidden: false, openAt: 600 },
+  ])("settles a revision published before eligibility (hidden=$hidden, eligible at $openAt ms)", async ({ hidden, openAt }) => {
+    const { fake, update, view } = setup(hidden ? { active: false } : { centerMs: null });
+    await advance(100);
+    fake.setRevision(3);
+    update({ status: { sessionId: SESSION, revision: 3 } });
+    await advance(openAt);
+    expect(fake.queryWindow).not.toHaveBeenCalled();
+    update({ active: true, centerMs: CENTER });
+    await advance(Math.max(CORRELATION_SETTLE_MS - openAt, SELECTION_SETTLE_MS) - 1);
+    expect(fake.queryWindow).not.toHaveBeenCalled();
+    await advance(1);
+    expect(fake.queryWindow).toHaveBeenCalledTimes(1);
+    expect(view.result.current.window).toMatchObject({ sessionKey: `${SESSION}:3`, centerMs: CENTER, error: null });
+  });
+
   it("reads only the newest of several session changes", async () => {
     const { fake, update } = setup();
     await advance(SELECTION_SETTLE_MS);
@@ -259,7 +281,9 @@ describe("the debounce (150 ms for a selection, the session settle for a session
     expect(fake.calls).toHaveLength(1);
     await advance(100);
     expect(fake.calls).toHaveLength(2);
-    expect(sessionKeyOf({ sessionId: fake.calls[1]!.sessionId, revision: 5 })).toBe(`${SESSION}:5`);
+    const second = fake.calls[1];
+    if (!second) throw new Error("Expected a second window query");
+    expect(sessionKeyOf({ sessionId: second.sessionId, revision: 5 })).toBe(`${SESSION}:5`);
   });
 });
 
@@ -318,9 +342,11 @@ describe("a superseded read", () => {
     await advance(SELECTION_SETTLE_MS);
     expect(fake.calls).toHaveLength(2);
     // The newer reply arrives first, then the older one.
-    await act(async () => fake.pending[1]!.resolve());
+    const [older, newer] = fake.pending;
+    if (!older || !newer) throw new Error("Expected two deferred window replies");
+    await act(async () => newer.resolve());
     expect(view.result.current.window?.centerMs).toBe(CENTER + 20_000);
-    await act(async () => fake.pending[0]!.resolve());
+    await act(async () => older.resolve());
     await advance(CORRELATION_SETTLE_MS);
     expect(view.result.current.window?.centerMs).toBe(CENTER + 20_000);
     expect(view.result.current.reading).toBe(false);
