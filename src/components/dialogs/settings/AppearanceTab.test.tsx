@@ -79,7 +79,9 @@ describe("AppearanceTab", () => {
 
     fireEvent.click(checkbox);
     expect(checkbox).not.toBeChecked();
-    const saved = JSON.parse(localStorage.getItem("cmtraceopen-ui-preferences")!);
+    const raw = localStorage.getItem("cmtraceopen-ui-preferences");
+    if (raw === null) throw new Error("Expected UI preferences to be saved after hiding the sponsor link");
+    const saved = JSON.parse(raw);
     expect(saved.state.showSponsorLink).toBe(false);
 
     fireEvent.click(screen.getByRole("button", { name: "Reset Defaults" }));
