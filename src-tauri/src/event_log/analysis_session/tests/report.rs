@@ -64,7 +64,8 @@ fn report_projection_excludes_source_text_and_markdown_injection() {
     });
     let session = finalized_session(vec![row]);
     let timeline = session.finalized_timeline().unwrap();
-    let report = render_event_tables(timeline, &visible_ids(timeline)).unwrap();
+    let report =
+        render_event_tables(timeline, &visible_ids(timeline), &session.record_levels).unwrap();
     assert!(report.contains("| 1 | 100 | Info | 1 |"));
     for secret in [machine, sid, tenant, "https:", "forged"] {
         assert!(!report.contains(secret));
@@ -84,7 +85,7 @@ fn report_selects_the_exact_source_and_keeps_decimal_record_ids() {
     let timeline = session.finalized_timeline().unwrap();
     let ids = visible_ids(timeline);
     assert_eq!(ids.len(), 2);
-    let report = render_event_tables(timeline, &ids[1..]).unwrap();
+    let report = render_event_tables(timeline, &ids[1..], &session.record_levels).unwrap();
     assert!(report.contains("| 80 | 702 | Info | 9007199254740993 |"));
     assert!(!report.contains("100"));
     assert!(!report.contains("9007199254740992"));
@@ -100,12 +101,15 @@ fn report_rejects_unknown_repeated_and_ambiguous_keys_without_echoing_input() {
         vec![ids[0].clone(), "PRIVATE".into()],
         vec![ids[0].clone(); 2],
     ] {
-        assert!(!render_event_tables(&timeline, &bad)
-            .unwrap_err()
-            .contains("PRIVATE"));
+        assert!(
+            !render_event_tables(&timeline, &bad, &session.record_levels)
+                .unwrap_err()
+                .contains("PRIVATE")
+        );
     }
+    assert!(render_event_tables(&timeline, &ids, &[]).is_err());
     timeline.items[1].origin = timeline.items[0].origin.clone();
-    assert!(render_event_tables(&timeline, &ids[..1]).is_err());
+    assert!(render_event_tables(&timeline, &ids[..1], &session.record_levels).is_err());
 }
 
 #[test]
@@ -117,7 +121,7 @@ fn report_counts_all_visible_rows_before_capping_the_table() {
     let timeline = session.finalized_timeline().unwrap();
     let mut ids = visible_ids(timeline);
     ids.reverse();
-    let report = render_event_tables(timeline, &ids).unwrap();
+    let report = render_event_tables(timeline, &ids, &session.record_levels).unwrap();
     assert!(report.contains("| 100 | 500 |"));
     assert!(report.contains("| 888 | 1 |"));
     assert!(report.contains("| Critical | 1 |"));
@@ -128,16 +132,17 @@ fn report_counts_all_visible_rows_before_capping_the_table() {
 }
 
 #[test]
-fn report_discloses_unplaced_events_without_inventing_time_or_level() {
+fn report_keeps_known_levels_without_inventing_timestamps() {
     let mut row = record(4, 0, "unplaced");
     row.timestamp_epoch = None;
     row.timestamp.clear();
     let session = finalized_session(vec![row]);
     let timeline = session.finalized_timeline().unwrap();
-    let report = render_event_tables(timeline, &visible_ids(timeline)).unwrap();
-    assert!(report.contains("| Unplaced | 100 | Unknown | 4 |"));
-    assert!(report.contains("| Unknown | 1 |"));
-    assert!(!report.contains("Info"));
+    let report =
+        render_event_tables(timeline, &visible_ids(timeline), &session.record_levels).unwrap();
+    assert!(report.contains("| Unplaced | 100 | Info | 4 |"));
+    assert!(report.contains("| Info | 1 |"));
+    assert!(!report.contains("Unknown"));
 }
 
 #[test]
@@ -153,10 +158,11 @@ fn report_sees_past_the_preview_and_separates_epoch_zero_from_unplaced() {
     let page = session.page(0, 1).unwrap();
     assert!(page.unplaced_preview.len() < 101);
     let timeline = session.finalized_timeline().unwrap();
-    let report = render_event_tables(timeline, &visible_ids(timeline)).unwrap();
+    let report =
+        render_event_tables(timeline, &visible_ids(timeline), &session.record_levels).unwrap();
     assert!(report.contains("| 0 | 100 | Info | 1 |"));
-    assert!(report.contains("| Unplaced | 100 | Unknown | 102 |"));
-    assert!(report.contains("| Unknown | 101 |"));
+    assert!(report.contains("| Unplaced | 100 | Info | 102 |"));
+    assert!(report.contains("| Info | 102 |"));
     assert!(report.contains("| 100 | 102 |"));
 }
 
@@ -167,7 +173,8 @@ fn report_never_presents_a_rounded_number_as_exact() {
     row.event_record_id_text = Some("![](https://private)".into());
     let session = finalized_session(vec![row]);
     let timeline = session.finalized_timeline().unwrap();
-    let report = render_event_tables(timeline, &visible_ids(timeline)).unwrap();
+    let report =
+        render_event_tables(timeline, &visible_ids(timeline), &session.record_levels).unwrap();
     assert!(report.contains("| 30 | 100 | Info | Unknown |"));
     assert!(!report.contains("9007199254740992"));
     assert!(!report.contains("private"));
@@ -179,7 +186,8 @@ fn report_discloses_sanitized_record_numbers_without_copying_diagnostics() {
     row.event_record_id_text = Some("![](https://private)".into());
     let session = finalized_session(vec![row]);
     let timeline = session.finalized_timeline().unwrap();
-    let report = render_event_tables(timeline, &visible_ids(timeline)).unwrap();
+    let report =
+        render_event_tables(timeline, &visible_ids(timeline), &session.record_levels).unwrap();
     assert!(report.contains("| 30 | 100 | Info | 1234 |"));
     assert!(report.contains("Some record numbers in this session could not be verified"));
     assert!(!report.contains("private"));
@@ -195,7 +203,8 @@ fn report_distinguishes_missing_event_ids_from_zero() {
     missing.event_id_missing = true;
     let session = finalized_session(vec![zero, missing]);
     let timeline = session.finalized_timeline().unwrap();
-    let report = render_event_tables(timeline, &visible_ids(timeline)).unwrap();
+    let report =
+        render_event_tables(timeline, &visible_ids(timeline), &session.record_levels).unwrap();
     let ranking = report
         .split_once("## Top 10")
         .unwrap()
@@ -220,10 +229,13 @@ fn report_breaks_ties_by_numeric_event_id_before_limiting_the_ranking() {
     let session = finalized_session(rows);
     let timeline = session.finalized_timeline().unwrap();
     let mut ids = visible_ids(timeline);
-    let report = render_event_tables(timeline, &ids).unwrap();
+    let report = render_event_tables(timeline, &ids, &session.record_levels).unwrap();
     assert!(!report.contains("could not be verified"));
     ids.reverse();
-    assert_eq!(render_event_tables(timeline, &ids).unwrap(), report);
+    assert_eq!(
+        render_event_tables(timeline, &ids, &session.record_levels).unwrap(),
+        report
+    );
     let ranking = report
         .split_once("## Top 10")
         .unwrap()
@@ -256,6 +268,49 @@ fn render(
     gaps: Vec<EvtxCoverageGap>,
 ) -> Result<String, String> {
     prepare_report(session, revision, ids, report_scope())?.render(gaps)
+}
+
+#[test]
+fn session_report_keeps_untimed_event_levels_after_archived_text() {
+    use super::super::report::prepare_report_for_ordinals;
+
+    let mut archive = record(500, 10, "archive text");
+    archive.origin_kind = EvtxOriginKind::Log;
+    let untimed = |id, level| {
+        let mut row = record(id, 0, "missing");
+        row.timestamp_epoch = None;
+        row.timestamp.clear();
+        row.level = level;
+        row
+    };
+    let session = finalized_session(vec![
+        archive,
+        untimed(42, EvtxLevel::Critical),
+        record(7, 0, "epoch"),
+        untimed(13, EvtxLevel::Warning),
+    ]);
+    let scope = serde_json::from_value(serde_json::json!({
+        "sourceMode": "files", "window": null, "filters": [], "chains": []
+    }))
+    .unwrap();
+    let report = prepare_report_for_ordinals(&session, session.revision, &[3, 2, 1], scope)
+        .unwrap()
+        .render(vec![])
+        .unwrap();
+    assert!(report.contains("| Unplaced | 100 | Critical | 42 |"));
+    assert!(report.contains("| Unplaced | 100 | Warning | 13 |"));
+    assert!(report.contains("| 0 | 100 | Info | 7 |"));
+    let mix = report
+        .split_once("## Level mix")
+        .unwrap()
+        .1
+        .split_once("## Top 10")
+        .unwrap()
+        .0;
+    for level in ["Critical", "Warning", "Info"] {
+        assert!(mix.contains(&format!("| {level} | 1 |")), "{mix}");
+    }
+    assert!(!mix.contains("Unknown"));
 }
 
 #[test]
@@ -301,8 +356,8 @@ fn session_report_resolves_event_ordinals_beyond_the_unplaced_preview() {
         .unwrap();
     assert!(report.contains("Text log entries in analysis: 1"));
     assert!(report.contains("| 0 | 100 | Info | 1 |"));
-    assert!(report.contains(&format!("| Unplaced | 100 | Unknown | {record_id} |")));
-    assert!(report.contains("| Unknown | 101 |"));
+    assert!(report.contains(&format!("| Unplaced | 100 | Info | {record_id} |")));
+    assert!(report.contains("| Info | 102 |"));
     let mut missing = ordinals.clone();
     missing.retain(|n| n != ordinal);
     assert!(prepare(&session, &missing).is_err());
@@ -328,7 +383,7 @@ fn session_report_requires_current_revision_and_complete_occurrence_membership()
     let ids = visible_ids(timeline);
     let revision = session.status().revision;
     let report = render(&session, revision, &ids, vec![]).unwrap();
-    assert!(report.contains(&render_event_tables(timeline, &ids).unwrap()));
+    assert!(report.contains(&render_event_tables(timeline, &ids, &session.record_levels).unwrap()));
     assert!(render(&session, revision - 1, &ids, vec![]).is_err());
     let other = finalized_session(vec![mdm_success_record(3)]);
     let foreign = visible_ids(other.finalized_timeline().unwrap());

@@ -432,6 +432,40 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     expect(mocks.viewBar.mock.calls.every(([props]) => props.renderReport === undefined)).toBe(true);
   });
 
+  it.each([["live", true], ["remote", true], ["live", false]] as const)(
+    "reports a deselected partial channel only when it retained events (%s, retained %s)",
+    async (sourceMode, retained) => {
+      vi.useFakeTimers();
+      mocks.viewBar.mockReset();
+      mocks.report.mockReset().mockResolvedValue("# Event Logs report");
+      const shown = { ...RECORD, sourceLabel: "Live" };
+      const partial = { ...shown, id: 2, eventRecordId: 102, channel: "Security" };
+      // A stopped channel may retain records without ever joining the completed read set.
+      useEvtxStore.setState({
+        sourceMode: "live", remoteMachine: sourceMode === "remote" ? RECORD.computer : null,
+        records: retained ? [partial, shown] : [shown], timeWindow: "all",
+        channels: ["Application", "Security"].map((name) => ({ name, eventCount: 1, sourceType: "live" as const })),
+        selectedChannels: new Set(["Application"]), loadedChannels: new Set(["Application"]),
+      });
+      const result = analysisResult();
+      mocks.buildAnalysis.mockResolvedValueOnce({
+        ...result, initialPage: { ...result.initialPage, items: [{
+          timestampMs: 1, severity: "info", message: shown.message,
+          origin: { kind: "event", inputOrdinal: 0, recordId: shown.eventRecordId, source: shown.sourceLabel,
+            machine: shown.computer, channel: shown.channel, provider: shown.provider, eventId: shown.eventId },
+        }] },
+      });
+      render(<EventLogWorkspace />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      expect(mocks.buildAnalysis).toHaveBeenCalledWith(expect.objectContaining({ records: [shown] }));
+      const renderReport = mocks.viewBar.mock.lastCall?.[0]?.renderReport as (() => Promise<string>) | undefined;
+      await expect(renderReport?.()).resolves.toBe("# Event Logs report");
+      expect(mocks.report.mock.lastCall?.[0]).toMatchObject({
+        inputOrdinals: [0], scope: { sourceMode, filters: retained ? ["channel"] : [] },
+      });
+    },
+  );
+
   it("passes the currently visible snapshot to one analysis session", async () => {
     seed([RECORD]);
     render(<EventLogWorkspace />);

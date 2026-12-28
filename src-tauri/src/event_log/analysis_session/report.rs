@@ -140,7 +140,7 @@ pub(super) fn prepare_report(
     let tables = if ids.is_empty() {
         None
     } else {
-        Some(render_event_tables(timeline, ids)?)
+        Some(render_event_tables(timeline, ids, &session.record_levels)?)
     };
     let correlations = chains::render_chains(timeline, &scope.chains)?;
     Ok(PreparedReport {
@@ -315,6 +315,7 @@ fn record_number(numeric: u64, text: Option<&str>) -> Option<u64> {
 pub fn render_event_tables(
     timeline: &UnifiedTimeline,
     ids: &[impl AsRef<str>],
+    record_levels: &[TimelineSeverity],
 ) -> Result<String, String> {
     if ids.is_empty() || ids.len() > timeline.items.len() + timeline.unplaced.len() {
         return Err(INVALID_SELECTION.into());
@@ -334,6 +335,7 @@ pub fn render_event_tables(
     for (origin, item) in timeline_rows(&timeline.items, &timeline.unplaced) {
         let TimelineOrigin::Event {
             stable_id,
+            input_ordinal,
             event_id,
             event_id_missing,
             record_id,
@@ -349,7 +351,10 @@ pub fn render_event_tables(
         if std::mem::replace(seen, true) {
             return Err(INVALID_SELECTION.into());
         }
-        let level = item.map(|row| row.severity);
+        let level = record_levels
+            .get(input_ordinal.ok_or(INVALID_SELECTION)?)
+            .copied()
+            .ok_or(INVALID_SELECTION)?;
         *levels.entry(level).or_insert(0usize) += 1;
         if !*event_id_missing {
             *events.entry(*event_id).or_insert(0usize) += 1;
@@ -405,14 +410,13 @@ pub fn render_event_tables(
     Ok(report)
 }
 
-fn level_name(level: Option<TimelineSeverity>) -> &'static str {
+fn level_name(level: TimelineSeverity) -> &'static str {
     use TimelineSeverity::*;
     match level {
-        Some(Critical) => "Critical",
-        Some(Error) => "Error",
-        Some(Warning) => "Warning",
-        Some(Info) => "Info",
-        Some(Verbose) => "Verbose",
-        None => "Unknown",
+        Critical => "Critical",
+        Error => "Error",
+        Warning => "Warning",
+        Info => "Info",
+        Verbose => "Verbose",
     }
 }

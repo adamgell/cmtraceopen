@@ -18,7 +18,7 @@ import {
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
-import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, retainedTailChannels, sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -496,13 +496,20 @@ export function EventLogWorkspace() {
       status.totalItems + status.totalUnplaced !== snapshot.records.length + snapshot.entries.length) return null;
     return currentAnalysis;
   }, [currentAnalysis]);
+  const reportChannels = useMemo(() => {
+    if (isLoading || sourceMode === null) return [];
+    // A stopped read can retain rows without marking their channel as loaded.
+    return sourceMode === "live"
+      ? retainedTailChannels({ loadedChannels, records })
+      : channels.map(({ name }) => name);
+  }, [isLoading, sourceMode, loadedChannels, records, channels]);
   const renderReport = useMemo(() => {
     if (!linkAnalysis || sourceMode === null) return undefined;
     const { snapshot, status } = linkAnalysis;
     const scope = eventLogReportScope(
       sourceMode === "live" && remoteMachine !== null ? "remote" : sourceMode,
       visibleInput,
-      sourceMode === "files" ? channels.map(({ name }) => name) : loadedChannels,
+      reportChannels,
     );
     if (!scope) return undefined;
     // A refused open advances the generation but leaves the published session intact.
@@ -526,7 +533,7 @@ export function EventLogWorkspace() {
       checkCurrent();
       return markdown;
     };
-  }, [linkAnalysis, sourceMode, remoteMachine, loadGeneration, visibleInput, channels, loadedChannels]);
+  }, [linkAnalysis, sourceMode, remoteMachine, loadGeneration, visibleInput, reportChannels]);
   const showTableLinks = activeView === "table" && columnOrder.includes("links");
   const linkScope = useMemo(() => {
     if (!showTableLinks || !linkAnalysis) return null;

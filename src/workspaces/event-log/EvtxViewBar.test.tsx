@@ -345,8 +345,16 @@ describe("EvtxViewBar", () => {
       it("writes only the rendered report to the chosen Markdown path", async ({ onTestFinished }) => {
         const filePath = "/tmp/current.md";
         const retiredSource = { path: "/tmp/retired.md", identity: "old" };
+        const inactivePath = "/tmp/inactive.md";
         const { entries } = useLogStore.getState();
-        onTestFinished(() => useLogStore.setState({ entries }));
+        const { openTab, openTabs, activeTabIndex, showInfoPane } = useUiStore.getState();
+        onTestFinished(() => {
+          useLogStore.setState({ entries });
+          useUiStore.setState({ openTabs, activeTabIndex, showInfoPane });
+        });
+        useUiStore.setState({ openTabs: [], activeTabIndex: -1 });
+        openTab(inactivePath, "inactive.md");
+        openTab(filePath, "current.md");
         useLogStore.setState({ entries: [{
           id: 1, lineNumber: 1, message: "earlier capture", filePath, retiredSource,
           component: null, timestamp: null, timestampDisplay: null, severity: "Info",
@@ -361,7 +369,7 @@ describe("EvtxViewBar", () => {
         });
         expect.soft(renderReport.mock.calls).toEqual([[expect.any(AbortSignal)]]);
         expect(invoke).toHaveBeenCalledWith("evtx_write_markdown_report", {
-          path, contents, sourcePaths: [RECORD.sourceLabel, filePath, retiredSource.path],
+          path, contents, sourcePaths: [RECORD.sourceLabel, filePath, retiredSource.path, inactivePath],
         });
         expect(exportMock.stream).not.toHaveBeenCalled();
       });

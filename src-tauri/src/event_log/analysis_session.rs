@@ -21,7 +21,8 @@ use cmtraceopen_parser::diagnosis::{
 };
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
-    TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem, UnifiedTimeline, UnplacedItem,
+    TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem, TimelineSeverity, UnifiedTimeline,
+    UnplacedItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -232,6 +233,8 @@ pub(crate) struct EventLogAnalysisSession {
     builder: Option<TimelineBuilder>,
     timeline: Option<UnifiedTimeline>,
     origin_index: OriginIndex,
+    // Record ordinals include archived text. Unplaced timeline rows omit their level.
+    record_levels: Vec<TimelineSeverity>,
     finalized_timeline_counts: (usize, usize, usize),
     diagnosis_events: EventDiagnosisAccumulator,
     diagnosis_text_findings: Vec<DiagnosisFinding>,
@@ -262,6 +265,7 @@ impl EventLogAnalysisSession {
             builder: Some(TimelineBuilder::default()),
             timeline: None,
             origin_index: OriginIndex::default(),
+            record_levels: Vec::new(),
             finalized_timeline_counts: (0, 0, 0),
             diagnosis_events: EventDiagnosisAccumulator::new(
                 relevant_event_limit,
@@ -348,6 +352,8 @@ impl EventLogAnalysisSession {
                     .projected_retained_bytes
                     .saturating_add(usize_to_u64(retained_bytes));
             }
+            self.record_levels
+                .push(super::timeline::severity_of(record.level));
             if matches!(record.origin_kind, EvtxOriginKind::Event) {
                 if let DiagnosisRecordIdentity::Malformed { detail } = &identity {
                     *self.identity_gap_counts.entry(detail.clone()).or_default() += 1;

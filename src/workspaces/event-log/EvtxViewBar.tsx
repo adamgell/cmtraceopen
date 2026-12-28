@@ -465,6 +465,9 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
         if (filePath) sourcePaths.add(filePath);
         if (retiredSource?.path) sourcePaths.add(retiredSource.path);
       }
+      for (const { filePath } of useUiStore.getState().openTabs) {
+        if (filePath) sourcePaths.add(filePath);
+      }
 
       // Once the native write starts it cannot be cancelled.
       reportAbortRef.current = null;

@@ -158,6 +158,7 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
       "CORRELATION_GAP_TRUNCATION_SOURCE",
       "DIAGNOSIS_INPUT_PROJECTION_SOURCE",
       "DIAGNOSIS_RESPONSE_PROJECTION_SOURCE",
+      "RECORD_IDENTITY_SOURCE",
       "TEXT_DIAGNOSIS_PROJECTION_SOURCE",
       "TIMELINE_CORRELATION_PROJECTION_SOURCE",
       "TIMELINE_ITEM_PROJECTION_SOURCE",
@@ -311,8 +312,8 @@ describe("the engine's coverage-gap sources (drift guard)", () => {
         byName.get("CORRELATION_GAP_TRUNCATION_SOURCE"),
         byName.get("TIMELINE_CORRELATION_PROJECTION_SOURCE"),
         byName.get("TIMELINE_TRANSPORT_PROJECTION_SOURCE"),
-        // Literals in analysis_session.rs and unified_timeline/mod.rs.
-        "event-record-identity",
+        byName.get("RECORD_IDENTITY_SOURCE"),
+        // Literal in unified_timeline/mod.rs.
         "timeline-record-id-collision",
       ].sort(),
     );
