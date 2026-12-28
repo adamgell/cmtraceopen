@@ -18,7 +18,7 @@ import {
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
-import { cancelActiveLoad, retainedTailChannels, sourceKeyOf, useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, retainedTailChannels, sourceKeyOf, useEvtxStore, type EvtxSourceMode } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -250,6 +250,10 @@ function useClearTimeRangeOnEscape(): void {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+}
+
+function countWindowsEvents(rows: readonly EvtxRecord[], sourceMode: EvtxSourceMode): number {
+  return sourceMode === "live" ? rows.length : rows.reduce((n, row) => n + Number(isWindowsEvent(row)), 0);
 }
 
 function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
@@ -494,8 +498,14 @@ export function EventLogWorkspace() {
     const { status, page, snapshot } = currentAnalysis;
     if (!matchesCorrelationPage(status, page) ||
       status.totalItems + status.totalUnplaced !== snapshot.records.length + snapshot.entries.length) return null;
-    return currentAnalysis;
-  }, [currentAnalysis]);
+    // A matching total can still substitute a Windows event for a text log.
+    // Any remaining Windows events must fit the unseen part of the unplaced list.
+    const visibleCount = countWindowsEvents(snapshot.records, sourceMode);
+    const previewEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
+    const unseen = visibleCount - status.eventItems - previewEvents;
+    if (unseen < 0 || unseen > status.totalUnplaced - page.unplacedPreview.length) return null;
+    return { ...currentAnalysis, visibleCount };
+  }, [currentAnalysis, sourceMode]);
   const reportChannels = useMemo(() => {
     if (isLoading || sourceMode === null) return [];
     // A stopped read can retain rows without marking their channel as loaded.
@@ -537,16 +547,11 @@ export function EventLogWorkspace() {
   const showTableLinks = activeView === "table" && columnOrder.includes("links");
   const linkScope = useMemo(() => {
     if (!showTableLinks || !linkAnalysis) return null;
-    const { status, page, snapshot } = linkAnalysis;
-    const eventCount = (rows: readonly EvtxRecord[]) => sourceMode === "live"
-      ? rows.length : rows.reduce((n, row) => n + Number(isWindowsEvent(row)), 0);
-    const visibleCount = eventCount(snapshot.records);
-    const previewEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
-    const unseen = visibleCount - status.eventItems - previewEvents;
-    if (!visibleCount || unseen < 0 || unseen > status.totalUnplaced - page.unplacedPreview.length) return null;
+    const { snapshot, visibleCount } = linkAnalysis;
+    if (!visibleCount) return null;
     return {
       visibleCount, visibleTextCount: snapshot.records.length - visibleCount,
-      loadedCount: eventCount(records), textLogCount: snapshot.entries.length,
+      loadedCount: countWindowsEvents(records, sourceMode), textLogCount: snapshot.entries.length,
       ...(snapshot.logsScoped ? { textLogsScoped: true as const } : {}),
     };
   }, [linkAnalysis, records, showTableLinks, sourceMode]);
