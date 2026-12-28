@@ -46,7 +46,7 @@ import {
   type UnplacedRow,
 } from "./evtx-unplaced";
 import { useRailTextColors } from "./evtx-rail-text";
-import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import { EvtxKindChip } from "./EvtxKindChip";
 
 interface EvtxUnplacedListProps {
   ref?: Ref<HTMLElement>;
@@ -104,7 +104,6 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
   const source = updating ? undefined : messageSource;
   const inputRecords = source?.records;
   const records = useMemo(() => inputRecords && buildOriginIndex(inputRecords, inputRecords), [inputRecords]);
-  const visuals = useEvtxVisualTokens();
   const { cardSecondary } = useRailTextColors();
   const view = useMemo(() => describeUnplaced(list), [list]);
   const copyRequest = useRef(0);
@@ -132,7 +131,6 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
 
   if (!view.present) return null;
 
-  const chipSize = sizes.tick;
   const availabilityFor = (current: typeof viewer, file: string, line: number, index: number, loading: boolean) => {
     const result = openAtLineAvailability(current, file, line, updating);
     const item = list?.items[index];
@@ -240,12 +238,6 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
               {row.message}
             </span>
           );
-          const chip =
-            row.kind === "event"
-              ? { backgroundColor: visuals.selection.background, color: visuals.selection.foreground }
-              : // Spec 8.13 puts LOG on bg4; Foreground2 on bg4 measures 4.36:1 in solarized-dark, so
-                // it is bg3 (at least 4.86:1 in every theme).
-                { backgroundColor: tokens.colorNeutralBackground3, color: tokens.colorNeutralForeground2 };
           const archive = item?.origin.kind === "log" && item.logInput?.kind !== "entry";
           const availability =
             row.file === null || row.line === null
@@ -301,19 +293,7 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
                 color: tokens.colorNeutralForeground1,
               }}
             >
-              <span
-                data-chip={row.chip}
-                style={{
-                  ...chip,
-                  fontFamily: tokens.fontFamilyBase,
-                  fontSize: `${chipSize}px`,
-                  fontWeight: 700,
-                  padding: "1px 6px",
-                  borderRadius: "4px",
-                }}
-              >
-                {row.chip}
-              </span>
+              <EvtxKindChip chip={row.chip} />
               <span style={{ fontFamily: tokens.fontFamilyNumeric }}>{row.label}</span>
               <span style={{ color: cardSecondary }}>{row.context}</span>
               <span style={{ fontFamily: tokens.fontFamilyNumeric, color: tokens.colorNeutralForeground2 }}>

@@ -1,7 +1,10 @@
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { contrastRatio } from "../../lib/color-contrast";
 import { getLogListMetrics } from "../../lib/log-accessibility";
+import { getAllThemes, type ThemeId } from "../../lib/themes";
+import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import { useUiStore } from "../../stores/ui-store";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { deferred } from "../../test-utils/deferred";
@@ -380,6 +383,26 @@ describe("UnifiedTimelineView", () => {
       expect(screen.getByText("coverage gaps 1")).toBeInTheDocument();
     },
   );
+
+  it.each(getAllThemes())("keeps the named EVT chip distinct on the selected surface in $id", (theme) => {
+    const { themeId } = useUiStore.getState();
+    useUiStore.setState({ themeId: theme.id as ThemeId });
+    const view = render(<UnifiedTimelineView {...timelineSessionProps(timeline)} />);
+    try {
+      const entries = screen.getByRole("region", { name: "Unified timeline entries" });
+      const event = within(entries).getByRole("img", { name: "Windows event" });
+      expect(event).toBeVisible();
+      expect(event).toHaveTextContent("EVT");
+      expect(event.style.outlineStyle).toBe("solid");
+      expect(event.style.outlineWidth).toBe("1px");
+      const selected = resolveToken(buildEvtxVisualTokens(theme).selection.background, theme);
+      expect(resolveToken(event.style.backgroundColor, theme)).toBe(selected);
+      expect(contrastRatio(resolveToken(event.style.outlineColor, theme), selected)).toBeGreaterThanOrEqual(3);
+    } finally {
+      view.unmount();
+      useUiStore.setState({ themeId });
+    }
+  });
 
   it("renders source and machine provenance while exposing unplaced coverage", () => {
     render(<UnifiedTimelineView {...timelineSessionProps(timeline)} />);
@@ -1000,6 +1023,17 @@ describe("UnifiedTimelineView", () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  it.each([
+    { logItems: 1, eventItems: 2, logs: "1 log line", events: "2 events" },
+    { logItems: 2, eventItems: 1, logs: "2 log lines", events: "1 event" },
+    { logItems: 0, eventItems: 0, logs: "0 log lines", events: "0 events" },
+  ])("labels finalized counts as $logs and $events", ({ logItems, eventItems, logs, events }) => {
+    const { status } = timelineSessionProps({ ...timeline, items: [], unplaced: [] }, logItems + eventItems);
+    render(<UnifiedTimelineView status={{ ...status, logItems, eventItems }} />);
+    expect(screen.getByText(logs)).toBeVisible();
+    expect(screen.getByText(events)).toBeVisible();
   });
 
   it("virtualizes a 100,000-item backend timeline from a bounded first page", () => {
