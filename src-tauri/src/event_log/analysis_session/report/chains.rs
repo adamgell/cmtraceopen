@@ -44,6 +44,7 @@ fn evidence(edge: &Edge) -> Result<(Claim, &'static str), String> {
         Key::ProcessStart => ("processStart", "Process start"),
         Key::SessionId => ("sessionId", "Session ID"),
         Key::DeviceId => ("deviceId", "Device ID"),
+        Key::EnrollmentId => ("enrollmentId", "Enrollment ID"),
         Key::UserId => ("userId", "User ID"),
         Key::Secondary => ("secondary", "Secondary identifier"),
         _ => return Err(INVALID.into()),

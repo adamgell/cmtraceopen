@@ -179,6 +179,9 @@ pub enum TimelineOrigin {
         /// Device identifier, when the event declares one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_id: Option<String>,
+        /// Explicit Windows enrollment GUID from event data.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enrollment_id: Option<String>,
         /// User identifier, when the event declares one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_id: Option<String>,
@@ -350,6 +353,7 @@ pub enum TimelineCorrelationKeyKind {
     ProcessStart,
     SessionId,
     DeviceId,
+    EnrollmentId,
     UserId,
     Secondary,
 }
@@ -446,6 +450,7 @@ pub fn coverage_state(reason: &str) -> TimelineCoverageState {
     } else if lower == REUSED_EVENT_RECORD_REASON
         || lower == TRANSPORT_PROJECTED_PEER_REASON
         || lower.starts_with("conflicting explicit identity aliases for ")
+        || lower.eq_ignore_ascii_case(ENROLLMENT_CONFLICT_REASON)
         || lower.starts_with("multiple exact identity candidates remain: ")
     {
         TimelineCoverageState::Skipped
@@ -623,7 +628,22 @@ fn usable_record_text(value: Option<&str>) -> Option<String> {
 
 /// Normalizes a machine name without ever treating an unknown sentinel as a concrete host.
 pub fn normalize_machine_identity(value: Option<&str>) -> Option<String> {
-    value.and_then(normalized_identity)
+    normalized_identity(value?.trim_end_matches(|c: char| c == '.' || c.is_whitespace()))
+}
+
+/// Canonical nonzero enrollment GUID shared by native ingestion and timeline correlation.
+pub fn normalized_enrollment_id(value: &str) -> Option<String> {
+    let guid = crate::dsregcmd::extended::unbraced_guid(value.trim())?;
+    (guid != "00000000-0000-0000-0000-000000000000").then(|| guid.to_ascii_lowercase())
+}
+
+const ENROLLMENT_CONFLICT_REASON: &str = "invalid or conflicting enrollmentId evidence";
+
+fn enrollment_conflict(source: &str) -> TimelineCoverageGap {
+    TimelineCoverageGap {
+        source: source.to_owned(),
+        reason: ENROLLMENT_CONFLICT_REASON.to_owned(),
+    }
 }
 
 fn key_label(kind: &TimelineCorrelationKeyKind) -> &'static str {
@@ -634,6 +654,7 @@ fn key_label(kind: &TimelineCorrelationKeyKind) -> &'static str {
         TimelineCorrelationKeyKind::ProcessStart => "processStart",
         TimelineCorrelationKeyKind::SessionId => "sessionId",
         TimelineCorrelationKeyKind::DeviceId => "deviceId",
+        TimelineCorrelationKeyKind::EnrollmentId => "enrollmentId",
         TimelineCorrelationKeyKind::UserId => "userId",
         TimelineCorrelationKeyKind::Secondary => "secondary",
     }
@@ -851,6 +872,7 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
             related_activity_id,
             session_id,
             device_id,
+            enrollment_id,
             user_id,
             process_start_time,
             identity_conflicts,
@@ -869,9 +891,15 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
                         REUSED_EVENT_RECORD_ID | TRANSPORT_PROJECTED_EVENT
                     )
                 })
-                .map(|field| TimelineCoverageGap {
-                    source: stable_id.clone(),
-                    reason: format!("conflicting explicit identity aliases for {field}"),
+                .map(|field| {
+                    if field == "enrollmentId" {
+                        enrollment_conflict(stable_id)
+                    } else {
+                        TimelineCoverageGap {
+                            source: stable_id.clone(),
+                            reason: format!("conflicting explicit identity aliases for {field}"),
+                        }
+                    }
                 })
                 .collect::<Vec<_>>();
             let is_conflicted =
@@ -916,6 +944,19 @@ fn observation_from_origin(origin: &TimelineOrigin) -> TimelineCorrelationObserv
                 user_id.as_deref(),
                 "userId",
             );
+            if let Some(raw) = enrollment_id
+                .as_deref()
+                .filter(|_| !is_conflicted("enrollmentId"))
+            {
+                if let Some(value) = normalized_enrollment_id(raw) {
+                    exact_keys.push(TimelineCorrelationKey {
+                        kind: TimelineCorrelationKeyKind::EnrollmentId,
+                        value,
+                    });
+                } else {
+                    coverage_gaps.push(enrollment_conflict(stable_id));
+                }
+            }
             let record = if *provider_missing
                 || *event_id_missing
                 || is_conflicted(REUSED_EVENT_RECORD_ID)
@@ -1231,11 +1272,60 @@ fn disambiguate_observation_ids(
 pub fn correlate_observations(
     observations: &[TimelineCorrelationObservation],
 ) -> (Vec<TimelineCorrelationEdge>, Vec<TimelineCoverageGap>) {
+    // Validate aliases within each original observation. A different row sharing
+    // its navigation ID can still supply independent competing evidence.
+    let mut conflicting_ids = HashSet::new();
+    let mut rows = std::borrow::Cow::Borrowed(observations);
+    if observations.iter().any(|row| {
+        row.exact_keys
+            .iter()
+            .any(|key| key.kind == TimelineCorrelationKeyKind::EnrollmentId)
+    }) {
+        for (row, original) in rows.to_mut().iter_mut().zip(observations) {
+            let mut enrollment = None;
+            let mut conflict = false;
+            row.exact_keys.retain(|key| {
+                if key.kind != TimelineCorrelationKeyKind::EnrollmentId {
+                    return true;
+                }
+                match normalized_enrollment_id(&key.value) {
+                    Some(value) if enrollment.as_ref().is_none_or(|id| id == &value) => {
+                        enrollment = Some(value)
+                    }
+                    _ => conflict = true,
+                }
+                false
+            });
+            if conflict {
+                conflicting_ids.insert(original.origin_id.as_str());
+                row.coverage_gaps.push(enrollment_conflict(&row.origin_id));
+            } else if let Some(value) = enrollment {
+                row.exact_keys.push(TimelineCorrelationKey {
+                    kind: TimelineCorrelationKeyKind::EnrollmentId,
+                    value,
+                });
+            }
+        }
+    }
+    if !conflicting_ids.is_empty() {
+        conflicting_ids = rows
+            .iter()
+            .filter(|row| {
+                conflicting_ids.contains(row.origin_id.as_str())
+                    && row
+                        .exact_keys
+                        .iter()
+                        .any(|key| key.kind == TimelineCorrelationKeyKind::EnrollmentId)
+                    && normalize_machine_identity(row.machine.as_deref()).is_some()
+            })
+            .map(|row| row.origin_id.as_str())
+            .collect();
+    }
     let (edges, gaps, _) = correlate_observations_inner(
-        observations,
+        &rows,
         false,
         EventRecordReuse::default(),
-        &HashSet::new(),
+        &conflicting_ids,
         &[],
         std::iter::empty(),
         &[],
@@ -1259,6 +1349,19 @@ fn correlate_observations_inner<'a>(
     use std::collections::{BTreeMap, BTreeSet};
 
     let disambiguated = disambiguate_observation_ids(observations);
+    // Coalesced keys are sorted and deduplicated. Conflicting endpoints still
+    // belong to their original groups, but cannot establish an exact pair.
+    let enrollment_conflicts: HashSet<&str> = disambiguated
+        .iter()
+        .filter(|row| {
+            let mut keys = row
+                .exact_keys
+                .iter()
+                .filter(|key| key.kind == TimelineCorrelationKeyKind::EnrollmentId);
+            keys.next().is_some() && (row.machine.is_none() || keys.next().is_some())
+        })
+        .map(|row| row.origin_id.as_str())
+        .collect();
     let mut ordered: Vec<_> = disambiguated.iter().collect();
     ordered.sort_by(|left, right| left.origin_id.cmp(&right.origin_id));
 
@@ -1272,14 +1375,18 @@ fn correlate_observations_inner<'a>(
     // One navigation ID may merge keys from differently shortened observations.
     // Group the original keys and retain their actual fields for citations.
     for (index, observation) in observations.iter().enumerate() {
-        let Some(machine) = by_id[&observation.origin_id].machine.as_ref() else {
-            continue;
-        };
+        let merged_machine = by_id[&observation.origin_id].machine.as_ref();
         let fields = compacted.get(index).copied().unwrap_or_default();
         for key in &observation.exact_keys {
+            let machine = if key.kind == TimelineCorrelationKeyKind::EnrollmentId {
+                normalize_machine_identity(observation.machine.as_deref())
+            } else {
+                merged_machine.cloned()
+            };
+            let Some(machine) = machine else { continue };
             exact_groups
                 .entry((
-                    machine.clone(),
+                    machine,
                     correlation_kind(&key.kind),
                     key.value.clone(),
                     fields.group(&key.kind),
@@ -1289,7 +1396,13 @@ fn correlate_observations_inner<'a>(
                 .and_modify(|existing| *existing = (*existing).min(key))
                 .or_insert(key);
         }
+        let Some(machine) = merged_machine else {
+            continue;
+        };
         for key in &observation.secondary_keys {
+            if key.kind == TimelineCorrelationKeyKind::EnrollmentId {
+                continue;
+            }
             secondary_groups
                 .entry((machine.clone(), key.value.clone()))
                 .or_default()
@@ -1562,6 +1675,8 @@ fn correlate_observations_inner<'a>(
             && (!conflicting_candidates.is_empty()
                 || skipped_partner.is_some()
                 || omitted_partner.is_some()
+                || enrollment_conflicts.contains(left.as_str())
+                || enrollment_conflicts.contains(right.as_str())
                 || conflicting_ids.contains(left.as_str())
                 || conflicting_ids.contains(right.as_str()));
         let strength = if ambiguous {
@@ -1637,7 +1752,17 @@ fn correlate_observations_inner<'a>(
         } else {
             [&left, &right]
                 .iter()
-                .find_map(|endpoint| by_id.get(*endpoint)?.coverage_gaps.first().cloned())
+                .find_map(|endpoint| {
+                    by_id
+                        .get(*endpoint)?
+                        .coverage_gaps
+                        .iter()
+                        .find(|gap| {
+                            key.kind == TimelineCorrelationKeyKind::EnrollmentId
+                                || gap.reason != ENROLLMENT_CONFLICT_REASON
+                        })
+                        .cloned()
+                })
                 .or_else(|| {
                     skipped_partner.map(|(source, reason)| TimelineCoverageGap {
                         source: source.to_string(),
@@ -1911,6 +2036,7 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
         related_activity_id,
         session_id,
         device_id,
+        enrollment_id,
         user_id,
         process_start_time,
         identity_conflicts,
@@ -1935,6 +2061,7 @@ pub fn event_record_fields(origin: &TimelineOrigin) -> Option<impl Eq + std::has
             related_activity_id,
             session_id,
             device_id,
+            enrollment_id,
             user_id,
             process_start_time,
             // Reuse can be discovered by a later append. It disqualifies the
@@ -2423,6 +2550,7 @@ fn write_origin_sort_key(
             related_activity_id,
             session_id,
             device_id,
+            enrollment_id,
             user_id,
             process_start_time,
             identity_conflicts,
@@ -2465,7 +2593,12 @@ fn write_origin_sort_key(
                 write_key_part(output, conflict)?;
             }
             write!(output, "|{event_id:010}|{record_id:020}|")?;
-            write_optional_text_key(output, record_id_text.as_deref())
+            write_optional_text_key(output, record_id_text.as_deref())?;
+            if let Some(id) = enrollment_id {
+                output.write_char('|')?;
+                write_key_part(output, id)?;
+            }
+            Ok(())
         }
     }
 }
@@ -2580,6 +2713,7 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 related_activity_id: left_related_activity_id,
                 session_id: left_session_id,
                 device_id: left_device_id,
+                enrollment_id: left_enrollment_id,
                 user_id: left_user_id,
                 process_start_time: left_process_start_time,
                 identity_conflicts: left_identity_conflicts,
@@ -2600,6 +2734,7 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 related_activity_id: right_related_activity_id,
                 session_id: right_session_id,
                 device_id: right_device_id,
+                enrollment_id: right_enrollment_id,
                 user_id: right_user_id,
                 process_start_time: right_process_start_time,
                 identity_conflicts: right_identity_conflicts,
@@ -2646,6 +2781,12 @@ pub fn origin_sort_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Orderin
                 left_record_id_text.as_deref(),
                 right_record_id_text.as_deref(),
             )
+        })
+        .then_with(|| match (left_enrollment_id, right_enrollment_id) {
+            (Some(left), Some(right)) => compare_key_part(left, right),
+            _ => left_enrollment_id
+                .is_some()
+                .cmp(&right_enrollment_id.is_some()),
         }),
         (TimelineOrigin::Event { .. }, TimelineOrigin::Log { .. }) => Ordering::Less,
         (TimelineOrigin::Log { .. }, TimelineOrigin::Event { .. }) => Ordering::Greater,
@@ -2807,6 +2948,7 @@ mod tests {
                 related_activity_id: None,
                 session_id: None,
                 device_id: None,
+                enrollment_id: None,
                 user_id: None,
                 process_start_time: None,
                 identity_conflicts: Vec::new(),
@@ -3030,6 +3172,7 @@ mod tests {
             related_activity_id: None,
             session_id: None,
             device_id: None,
+            enrollment_id: None,
             user_id: None,
             process_start_time: None,
             identity_conflicts: Vec::new(),

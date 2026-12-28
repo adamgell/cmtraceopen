@@ -194,6 +194,9 @@ pub struct EventLogAnalysisRecordInput {
     pub original_serialized_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_omitted: bool,
+    /// XML-confirmed enrollment hint for projected timeline competitors only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_enrollment_id: Option<String>,
 }
 
 impl EventLogAnalysisRecordInput {
@@ -203,6 +206,7 @@ impl EventLogAnalysisRecordInput {
             record,
             original_serialized_bytes: None,
             message_omitted: false,
+            projected_enrollment_id: None,
         }
     }
 }
@@ -328,6 +332,7 @@ impl EventLogAnalysisSession {
                 mut record,
                 original_serialized_bytes,
                 message_omitted,
+                projected_enrollment_id,
             } = input;
             let relevant_event = matches!(record.origin_kind, EvtxOriginKind::Event)
                 && !matches!(
@@ -357,12 +362,27 @@ impl EventLogAnalysisSession {
             if matches!(record.origin_kind, EvtxOriginKind::Event) {
                 if let DiagnosisRecordIdentity::Malformed { detail } = &identity {
                     *self.identity_gap_counts.entry(detail.clone()).or_default() += 1;
+                    // Capture only confirmed enrollment evidence before sanitization drops XML.
+                    let enrollment_id = if original_serialized_bytes.is_some() {
+                        projected_enrollment_id
+                    } else {
+                        super::event_node::extract_enrollment_id(
+                            &record.event_data,
+                            &record.raw_xml,
+                            &mut Vec::new(),
+                        )
+                    };
                     sanitize_malformed_timeline_record(&mut record);
                     // Sanitization discarded evidence needed to prove two rows are copies.
                     self.builder
                         .as_mut()
                         .expect("active builder checked above")
-                        .push_analysis_record(&record, true, message_omitted);
+                        .push_analysis_record(
+                            &record,
+                            true,
+                            message_omitted,
+                            enrollment_id.as_deref(),
+                        );
                     continue;
                 }
             }
@@ -374,6 +394,7 @@ impl EventLogAnalysisSession {
                     &record,
                     original_serialized_bytes.is_some(),
                     message_omitted,
+                    projected_enrollment_id.as_deref(),
                 );
 
             // Omitted prose could contradict even a surviving structured status.
@@ -1219,6 +1240,15 @@ fn validate_analysis_chunk(
         ));
     }
     for input in records {
+        if let Some(id) = input.projected_enrollment_id.as_deref() {
+            if input.original_serialized_bytes.is_none()
+                || input.record.origin_kind != EvtxOriginKind::Event
+                || cmtraceopen_parser::unified_timeline::normalized_enrollment_id(id).as_deref()
+                    != Some(id)
+            {
+                return Err("invalid projected enrollment hint".to_string());
+            }
+        }
         if input.message_omitted
             && !valid_transport_message_notice(
                 &input.record.message,
@@ -2572,6 +2602,7 @@ mod tests {
         session
             .append_inputs(
                 vec![EventLogAnalysisRecordInput {
+                    projected_enrollment_id: None,
                     record: projected,
                     original_serialized_bytes: Some(original_bytes),
                     message_omitted: false,

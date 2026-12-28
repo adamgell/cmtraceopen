@@ -45,6 +45,7 @@ const KEY_KIND_LABELS: Record<string, string> = {
   processStart: "process start",
   sessionId: "SessionId",
   deviceId: "DeviceId",
+  enrollmentId: "Enrollment ID",
   userId: "UserId",
   secondary: "secondary identifier",
 };
@@ -279,14 +280,27 @@ export interface ChainCopyInput {
 const MESSAGE_HEAD_CHARS = 140;
 
 /** Keep short multiline messages intact. Longer previews match the Sequence row. */
-function copiedMessage(message: string): string {
+function copiedMessage(message: string, enrollmentIds: ReadonlySet<string>): string {
   if (message.length <= MESSAGE_HEAD_CHARS) return message;
   const oneLine = message.replace(/\s+/g, " ").trim();
   let count = 0;
   let prefixEnd = 0;
   for (const point of oneLine) {
     count += 1;
-    if (count > MESSAGE_HEAD_CHARS) return `${oneLine.slice(0, prefixEnd)}…`;
+    if (count > MESSAGE_HEAD_CHARS) {
+      // Only a GUID straddling the original cut can escape the final mask.
+      if (enrollmentIds.size > 0) {
+        const guidLength = 36;
+        for (let start = prefixEnd - guidLength + 1; start < prefixEnd; start += 1) {
+          const guid = oneLine.slice(start, start + guidLength);
+          if (guid.length === guidLength && enrollmentIds.has(guid.toLowerCase())) {
+            prefixEnd = start;
+            break;
+          }
+        }
+      }
+      return `${oneLine.slice(0, prefixEnd)}…`;
+    }
     if (count < MESSAGE_HEAD_CHARS) prefixEnd += point.length;
   }
   return oneLine;
@@ -303,12 +317,42 @@ function indented(line: string): string {
  */
 export function chainCopyText(input: ChainCopyInput): string {
   const { chain, itemsById, timeZoneMode } = input;
+  const sequence = chainSequence(chain, itemsById);
+  const enrollmentIds = new Set<string>();
+  const remember = (id: string) => enrollmentIds.add(id.trim().replace(/^\{|\}$/g, "").toLowerCase());
+  for (const key of chain.keys) {
+    if (key.kind === "enrollmentId") remember(key.value);
+  }
+  const enrollmentConflicts = new Set<string>();
+  let titleConflicted = false;
+  for (const entry of sequence.entries) {
+    const origin = itemsById.get(entry.id)?.origin;
+    if (origin?.kind !== "event") continue;
+    if (origin.enrollmentId) remember(origin.enrollmentId);
+    // Conflicting values are unavailable for individual masking.
+    if (origin.identityConflicts?.includes("enrollmentId")) {
+      enrollmentConflicts.add(entry.id);
+      if (entry.highestSeverity) titleConflicted = true;
+    }
+  }
+  const maskEnrollment = (text: string) => {
+    if (enrollmentIds.size === 0) return text;
+    return text.replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, (guid) =>
+      enrollmentIds.has(guid.toLowerCase()) ? "[redacted]" : guid,
+    );
+  };
+
   const lines: string[] = [];
-  lines.push(`${STRENGTH_LABELS[chain.strength]}: ${chainTitle(chain)}`);
+  // A derived title may already end partway through an enrollment GUID.
+  const title = chainTitle(chain);
+  const copiedTitle = chain.titleEnrollmentSensitive || titleConflicted ||
+    (enrollmentIds.size > 0 && title.endsWith("..."))
+    ? "[redacted]"
+    : title;
+  lines.push(`${STRENGTH_LABELS[chain.strength]}: ${copiedTitle}`);
   if (chain.keys.length > 0) {
     lines.push(`Key: ${chain.keys.map((key) => `${key.kind} ${key.value}`).join("; ")}`);
   }
-  const sequence = chainSequence(chain, itemsById);
   const startMs = sequence.entries[0]?.timestampMs;
   const endMs = sequence.entries[sequence.entries.length - 1]?.timestampMs;
   const startZone = timeZoneLabel(timeZoneMode, startMs);
@@ -355,8 +399,11 @@ export function chainCopyText(input: ChainCopyInput): string {
         ? instant(entry.timestampMs)
         : `+${formatDelta(entry.offsetMs)}`;
     const projection = itemsById.get(entry.id)?.messageProjected ? "  [projected message]" : "";
+    const message = enrollmentConflicts.has(entry.id)
+      ? "[redacted]"
+      : copiedMessage(entry.message, enrollmentIds);
     lines.push(
-      `  ${entry.index + 1}. ${when}  ${entry.level}${projection}  ${entry.entry}  [${entry.laneLabel}]  ${copiedMessage(entry.message)}`,
+      `  ${entry.index + 1}. ${when}  ${entry.level}${projection}  ${entry.entry}  [${entry.laneLabel}]  ${message}`,
     );
     if (entry.sameTimeAsPrevious) {
       // Four spaces distinguish this notice from the six-space indent on content continuations.
@@ -374,5 +421,6 @@ export function chainCopyText(input: ChainCopyInput): string {
   const rows = whyRows(chain, itemsById, input.unplaced);
   if (rows.length === 0) lines.push("  No evidence row was loaded for this row.");
   for (const row of rows) lines.push(`  ${row.entry}: ${row.field} = ${row.value}`);
-  return lines.map(indented).join("\n");
+  // Keys can recur in the title, explanation and evidence rows.
+  return maskEnrollment(lines.map(indented).join("\n"));
 }

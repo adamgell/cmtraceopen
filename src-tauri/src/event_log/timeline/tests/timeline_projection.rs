@@ -1,7 +1,7 @@
 use super::*;
 use cmtraceopen_parser::unified_timeline::origin_id;
 
-fn assert_unplaced_conflicts(count: usize, compacted: usize) {
+fn assert_unplaced_conflicts(count: usize, compacted: usize, enrollment: bool) {
     use super::super::super::models::EvtxField;
 
     let mut projected = record(None, "undated", EvtxLevel::Information);
@@ -20,8 +20,22 @@ fn assert_unplaced_conflicts(count: usize, compacted: usize) {
             });
         }
     }
+    if enrollment {
+        use crate::event_log::event_node::{extract_event_data, parse_event_xml};
+        projected.raw_xml = concat!(
+            "<Event><EventData>",
+            r#"<Data Name="EnrollmentId">aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</Data>"#,
+            r#"<Data Name="EnrollmentId">11111111-2222-3333-4444-555555555555</Data>"#,
+            "</EventData></Event>",
+        )
+        .into();
+        let root = parse_event_xml(&projected.raw_xml).unwrap();
+        projected
+            .event_data
+            .extend(extract_event_data(&root).fields);
+    }
     let mut builder = TimelineBuilder::default();
-    builder.push_analysis_record(&projected, true, false);
+    builder.push_analysis_record(&projected, true, false, None);
     builder.push_event_record(&record(1_000, "Z", EvtxLevel::Information));
     builder.push_event_record(&record(1_000, "zz", EvtxLevel::Error));
     let timeline = builder.finish();
@@ -33,6 +47,9 @@ fn assert_unplaced_conflicts(count: usize, compacted: usize) {
         panic!("expected an event");
     };
     let mut expected = fields[..4].to_vec();
+    if enrollment {
+        expected.push("enrollmentId");
+    }
     expected.extend([TRANSPORT_PROJECTED_EVENT, REUSED_EVENT_RECORD_ID]);
     let mut actual: Vec<_> = identity_conflicts.iter().map(String::as_str).collect();
     actual.sort_unstable();
@@ -43,12 +60,17 @@ fn assert_unplaced_conflicts(count: usize, compacted: usize) {
 
 #[test]
 fn unplaced_conflicts_keep_four_source_fields_and_both_markers() {
-    assert_unplaced_conflicts(4, 0);
+    assert_unplaced_conflicts(4, 0, false);
 }
 
 #[test]
 fn unplaced_conflicts_count_a_fifth_source_field_once() {
-    assert_unplaced_conflicts(5, 1);
+    assert_unplaced_conflicts(5, 1, false);
+}
+
+#[test]
+fn enrollment_conflict_survives_four_source_conflicts_and_both_markers() {
+    assert_unplaced_conflicts(4, 0, true);
 }
 
 #[test]
@@ -76,8 +98,8 @@ fn unplaced_projection_keeps_numbered_ids_when_only_the_error_is_projected() {
     let error = record(None, "zz", EvtxLevel::Error);
     let ids = |project_error: bool| {
         let mut builder = TimelineBuilder::default();
-        builder.push_analysis_record(&info, false, false);
-        builder.push_analysis_record(&error, project_error, false);
+        builder.push_analysis_record(&info, false, false, None);
+        builder.push_analysis_record(&error, project_error, false, None);
         let mut ids = std::collections::BTreeMap::new();
         for row in builder.finish().unplaced {
             assert_eq!(
@@ -106,7 +128,7 @@ fn unplaced_preview_pressure_cannot_swap_numbered_observation_ids() {
                 ..TimelineBuilder::default()
             };
             for row in rows {
-                builder.push_analysis_record(row, projected, false);
+                builder.push_analysis_record(row, projected, false, None);
             }
             let timeline = builder.finish();
             assert_eq!(timeline.unplaced.len(), 1);
@@ -551,7 +573,7 @@ fn projected_missing_event_id_stays_distinct_from_zero() {
     missing.event_id_missing = true;
     let project = |row: &EvtxRecord| {
         let mut builder = TimelineBuilder::default();
-        builder.push_analysis_record(row, true, false);
+        builder.push_analysis_record(row, true, false, None);
         builder.finish().items.remove(0).origin
     };
     let known = project(&zero);
@@ -569,6 +591,101 @@ fn projected_missing_event_id_stays_distinct_from_zero() {
 }
 
 #[test]
+fn enrollment_id_requires_matching_direct_event_data() {
+    use crate::event_log::event_node::{extract_event_data, parse_event_xml};
+    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength;
+
+    let guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let event = |number: u64, body: String| {
+        let mut row = record(1_000, guid, EvtxLevel::Information);
+        row.event_record_id = number;
+        row.raw_xml = format!("<Event>{body}</Event>");
+        row.event_data = extract_event_data(&parse_event_xml(&row.raw_xml).unwrap()).fields;
+        row
+    };
+    let data = format!(r#"<Data Name="EnrollmentId">{guid}</Data>"#);
+    let first = event(1, format!("<EventData>{data}</EventData>"));
+    let mut second = event(
+        2,
+        format!(
+            r#"<EventData><Data Name="EnrollmentID">{{{}}}</Data></EventData>"#,
+            guid.to_ascii_uppercase()
+        ),
+    );
+    second.computer = "testhost-01.".into();
+    let timeline = build(&[], &[first.clone(), second.clone()]);
+    assert_eq!(timeline.edges.len(), 1);
+    let edge = &timeline.edges[0];
+    assert_eq!(
+        serde_json::to_value(&edge.key.kind).unwrap(),
+        "enrollmentId"
+    );
+    assert_eq!(edge.strength, TimelineCorrelationStrength::Exact);
+
+    for body in [
+        format!("<UserData><Wrapper><EnrollmentId>{guid}</EnrollmentId></Wrapper></UserData>"),
+        format!("<UserData>{data}</UserData>"),
+        format!("<EventData><EnrollmentId>{guid}</EnrollmentId></EventData>"),
+        format!("<EventData><Wrapper>{data}</Wrapper></EventData>"),
+        format!(r#"<EventData><Data Name="Enrollment-Id">{guid}</Data></EventData>"#),
+        format!(
+            r#"<EventData>{data}<Data Name="EnrollmentId">11111111-2222-3333-4444-555555555555</Data></EventData>"#
+        ),
+    ] {
+        let other = event(2, body);
+        assert!(build(&[], &[first.clone(), other]).edges.is_empty());
+    }
+    let invalid = event(
+        2,
+        r#"<EventData><Data Name="EnrollmentId">00000000-0000-0000-0000-000000000000</Data></EventData>"#.into(),
+    );
+    let incomplete = build(&[], &[first.clone(), invalid]);
+    assert!(incomplete.edges.is_empty());
+    assert!(incomplete
+        .coverage_gaps
+        .iter()
+        .any(|gap| gap.reason.contains("enrollmentId")));
+    for empty in [
+        r#"<Data Name="EnrollmentId"/>"#,
+        r#"<Data Name="enrollmentID"> </Data>"#,
+        r#"<Data Name="Enrollment&#73;d"/>"#,
+    ] {
+        let missing = event(2, format!("<EventData>{empty}</EventData>"));
+        assert!(missing.event_data.is_empty());
+        let incomplete = build(&[], &[first.clone(), missing]);
+        assert!(incomplete.edges.is_empty());
+        assert!(incomplete
+            .coverage_gaps
+            .iter()
+            .any(|gap| gap.reason.contains("enrollmentId")));
+    }
+    let mut declared = event(
+        2,
+        format!(
+            r#"<EventData>{data}<Data Name="Payload"><![CDATA[<!DOCTYPE html>]]></Data></EventData>"#
+        ),
+    );
+    assert_eq!(
+        build(&[], &[first.clone(), declared.clone()]).edges.len(),
+        1
+    );
+    declared.raw_xml.insert_str(0, "<!DOCTYPE Event>");
+    assert!(build(&[], &[first.clone(), declared.clone()])
+        .edges
+        .is_empty());
+    assert!(matches!(
+        origin_of(&declared, 0),
+        TimelineOrigin::Event {
+            enrollment_id: None,
+            ..
+        }
+    ));
+
+    second.event_data[0].value = "11111111-2222-3333-4444-555555555555".into();
+    assert!(build(&[], &[first, second]).edges.is_empty());
+}
+
+#[test]
 fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
     let undated = record(None, "undated", EvtxLevel::Information);
     let mut epoch = undated.clone();
@@ -580,7 +697,7 @@ fn projected_epoch_and_missing_clock_keep_navigation_ids_across_chunks() {
         let mut builder = TimelineBuilder::default();
         for chunk in rows.chunks(chunk_size) {
             for row in chunk {
-                builder.push_analysis_record(row, true, false);
+                builder.push_analysis_record(row, true, false, None);
             }
         }
         let timeline = builder.finish();
@@ -1064,7 +1181,7 @@ fn restored_builder_returns_the_same_index_as_the_event_origin() {
         ..Default::default()
     };
     let event = super::record(1_000, "same event", super::EvtxLevel::Information);
-    let index = builder.push_analysis_record(&event, false, false);
+    let index = builder.push_analysis_record(&event, false, false, None);
     let super::TimelineOrigin::Event { input_ordinal, .. } = builder.events[0].origin() else {
         panic!("expected an event origin");
     };

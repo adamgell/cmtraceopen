@@ -130,6 +130,8 @@ export interface CorrelationChain {
   endMs: number | null;
   /** D19. From resolved members only. Null when none is resolved. */
   title: string | null;
+  /** The original title came from an event with known or conflicting enrollment IDs. */
+  titleEnrollmentSensitive?: true;
 }
 
 /** One reduced exact or candidate pair: the unit the links index counts partners from. */
@@ -412,7 +414,7 @@ function itemLabel(item: TimelineItem): string {
 function derivedTitle(
   memberIds: readonly string[],
   itemsById: ReadonlyMap<string, TimelineItem>,
-): string | null {
+): Pick<CorrelationChain, "title" | "titleEnrollmentSensitive"> {
   let bestId: string | null = null;
   let best: TimelineItem | null = null;
   for (const id of memberIds) {
@@ -436,9 +438,15 @@ function derivedTitle(
       bestId = id;
     }
   }
-  if (best === null) return null;
+  if (best === null) return { title: null };
   const head = messageHead(best.message);
-  return head === "" ? itemLabel(best) : `${itemLabel(best)} · ${head}`;
+  if (head === "") return { title: itemLabel(best) };
+  const title = `${itemLabel(best)} · ${head}`;
+  const { origin } = best;
+  if (origin.kind === "event" && (origin.enrollmentId || origin.identityConflicts?.includes("enrollmentId"))) {
+    return { title, titleEnrollmentSensitive: true };
+  }
+  return { title };
 }
 
 /**
@@ -554,6 +562,9 @@ function toRow(
         ) || compareStrings(a, b),
     );
   const unresolved = all.filter((member) => !itemsById.has(member));
+  const findingTitle = resolved.length > 0 && isLinking(strength)
+    ? coveringFindingTitle(all, findings)
+    : null;
   return {
     id,
     strength,
@@ -581,12 +592,7 @@ function toRow(
       gapId,
     ),
     ...span(resolved, itemsById),
-    // Only a chain may borrow a finding's title; an ambiguous or blocked item is not a conclusion.
-    title:
-      resolved.length === 0
-        ? null
-        : (isLinking(strength) ? coveringFindingTitle(all, findings) : null) ??
-          derivedTitle(resolved, itemsById),
+    ...(findingTitle === null ? derivedTitle(resolved, itemsById) : { title: findingTitle }),
   };
 }
 
