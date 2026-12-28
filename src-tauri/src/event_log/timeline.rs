@@ -1209,7 +1209,16 @@ impl TimelineBuilder {
                 .then_with(|| left.sort_severity.cmp(&right.sort_severity))
                 .then_with(|| left.digest().cmp(&right.digest()))
                 .then_with(|| left.transport_projected.cmp(&right.transport_projected))
-                .then_with(|| left.message_projected().cmp(&right.message_projected()))
+                .then_with(|| {
+                    // Untimed archive logs have no original or copy to prioritize.
+                    if left.sort_timestamp.is_none()
+                        && matches!(left.origin(), TimelineOrigin::Log { .. })
+                    {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        left.message_projected().cmp(&right.message_projected())
+                    }
+                })
         });
         // A transport projection can order rows but cannot prove observation identity.
         for event in &mut self.events {

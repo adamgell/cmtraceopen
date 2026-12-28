@@ -137,6 +137,145 @@ fn unplaced_preview_pressure_cannot_swap_numbered_observation_ids() {
     }
 }
 
+fn build_with_preview_limit(
+    records: &[EvtxRecord],
+    message_preview_byte_limit: usize,
+    projected: usize,
+) -> UnifiedTimeline {
+    let mut builder = TimelineBuilder {
+        message_preview_byte_limit,
+        ..TimelineBuilder::default()
+    };
+    for record in records {
+        builder.push_event_record(record);
+    }
+    let timeline = builder.finish();
+    assert_eq!(timeline.input_record_count, records.len());
+    assert_eq!(
+        timeline.projection.retained_bytes,
+        message_preview_byte_limit
+    );
+    assert_eq!(timeline.projection.projected_messages, projected);
+    timeline
+}
+
+#[test]
+fn preview_budget_preserves_placed_event_navigation_order() {
+    let mut unrelated = record(None, "abc", EvtxLevel::Information);
+    unrelated.event_record_id += 1;
+    let records = [
+        unrelated,
+        record(1_000, "Z", EvtxLevel::Information),
+        record(1_000, "zz", EvtxLevel::Information),
+    ];
+    let [full, pressured] = [(6, 0), (4, 1)].map(|(limit, projected)| {
+        let timeline = build_with_preview_limit(&records, limit, projected);
+        assert_eq!(timeline.unplaced.len(), 1);
+        assert_eq!(timeline.unplaced[0].message, "abc");
+        assert_eq!(timeline.items.len(), 2);
+        let ids = [0, 1].map(|index| origin_id(&timeline.items[index].origin));
+        assert_ne!(ids[0], ids[1]);
+        ids
+    });
+    assert_eq!(pressured, full);
+}
+
+#[test]
+fn restored_split_event_navigation_order_survives_both_append_paths() {
+    let existing = record(5_000, "existing", EvtxLevel::Information);
+    let appended = record(5_000, "appended", EvtxLevel::Information);
+    let mut split = build(&[], &[existing]);
+    append(&mut split, &[], &[appended]);
+    let navigation = |timeline: &UnifiedTimeline| {
+        timeline
+            .items
+            .iter()
+            .filter(|row| row.timestamp_ms == 5_000)
+            .map(|row| (origin_id(&row.origin), row.message.clone()))
+            .collect::<Vec<_>>()
+    };
+    let expected = navigation(&split);
+    assert_eq!(expected.len(), 2);
+    assert_ne!(expected[0].0, expected[1].0);
+    let wire = serde_json::to_string(&split).unwrap();
+    let mut restored: UnifiedTimeline = serde_json::from_str(&wire).unwrap();
+    assert_eq!(navigation(&restored), expected);
+
+    let mut empty = restored.clone();
+    append(&mut empty, &[], &[]);
+    let mut extended = restored.clone();
+    let mut earlier = record(1_000, "Z", EvtxLevel::Information);
+    earlier.event_record_id += 1;
+    append(&mut extended, &[], &[earlier]);
+    assert_eq!(extended.items.len(), 3);
+    assert_eq!(extended.items[0].timestamp_ms, 1_000);
+    cmtraceopen_parser::unified_timeline::append(&mut restored, &[]);
+    assert_eq!(
+        [&empty, &extended, &restored].map(navigation),
+        [expected.clone(), expected.clone(), expected]
+    );
+}
+
+#[test]
+fn preview_budget_preserves_unplaced_archived_log_navigation_order() {
+    let records = ["zz", "Z"].map(|message| {
+        let mut row = record(None, message, EvtxLevel::Information);
+        row.origin_kind = EvtxOriginKind::Log;
+        row
+    });
+    let [full, pressured] = [(3, 0), (1, 1)].map(|(limit, projected)| {
+        let timeline = build_with_preview_limit(&records, limit, projected);
+        assert!(timeline.items.is_empty());
+        let rows = &timeline.unplaced;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].origin, rows[1].origin);
+        let inputs = [rows[0].log_input, rows[1].log_input];
+        for ordinal in 0..2 {
+            assert!(inputs.contains(&Some(LogInput::Record { ordinal })));
+        }
+        inputs
+    });
+    assert_eq!(pressured, full);
+}
+
+#[test]
+fn preview_budget_preserves_mixed_restored_and_native_navigation_order() {
+    let mut existing = record(1_000, "Z", EvtxLevel::Information);
+    existing.source_label = "A".repeat(38);
+    existing.computer = "TESTHOST".into();
+    existing.channel = "Application".into();
+    let mut incoming = existing.clone();
+    incoming.message = "zz".into();
+    let wire = serde_json::to_string(&build(&[], &[existing])).unwrap();
+    let mut unrelated = record(None, "abc", EvtxLevel::Information);
+    unrelated.event_record_id += 1;
+
+    let [full, pressured] = [(6, 0), (4, 1)].map(|(limit, projected)| {
+        let restored: UnifiedTimeline = serde_json::from_str(&wire).unwrap();
+        let mut builder = TimelineBuilder {
+            log_placed: restored.items,
+            input_record_count: 1,
+            retained_message_preview_bytes: 1,
+            message_preview_byte_limit: limit,
+            ..TimelineBuilder::default()
+        };
+        builder.push_event_record(&unrelated);
+        builder.push_event_record(&incoming);
+        let timeline = builder.finish();
+        assert_eq!(timeline.projection.retained_bytes, limit);
+        assert_eq!(timeline.projection.projected_messages, projected);
+        assert_eq!(timeline.unplaced.len(), 1);
+        assert_eq!(timeline.unplaced[0].message, "abc");
+        assert_eq!(timeline.items.len(), 2);
+        let ids = [0, 1].map(|index| origin_id(&timeline.items[index].origin));
+        let mut lengths = ids.each_ref().map(String::len);
+        lengths.sort_unstable();
+        assert_eq!(lengths, [98, 100]);
+        ids
+    });
+    assert_eq!(pressured, full);
+}
+
 #[test]
 fn identical_native_copies_keep_the_visible_message_as_original() {
     let event = record(1_000, "Z", EvtxLevel::Information);

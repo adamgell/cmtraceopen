@@ -2684,20 +2684,49 @@ pub fn merge_projected(
     input_record_count: usize,
     input_entry_count: usize,
 ) -> UnifiedTimeline {
-    // Sort the borrowed, potentially very large message first, then stably sort by the compact
-    // primary key. This is exactly equivalent to `(timestamp, origin, message, severity)` ordering
-    // without caching a second owned copy of every message.
-    items.sort_by(|left, right| {
-        left.message
-            .cmp(&right.message)
-            .then_with(|| left.severity.cmp(&right.severity))
-    });
+    // Preview loss can change reuse and overlap markers. Compare the same base ID
+    // regardless of those markers, and let stable sorting retain restored ties.
+    fn projected_cmp(left: &TimelineOrigin, right: &TimelineOrigin) -> Ordering {
+        match (left, right) {
+            (
+                TimelineOrigin::Event {
+                    stable_id: left_id,
+                    observation_digest: left_digest,
+                    ..
+                },
+                TimelineOrigin::Event {
+                    stable_id: right_id,
+                    observation_digest: right_digest,
+                    ..
+                },
+            ) => compare_key_part(
+                event_origin_base_id(left_id),
+                event_origin_base_id(right_id),
+            )
+            .then_with(|| left_digest.cmp(right_digest)),
+            _ => origin_sort_cmp(left, right),
+        }
+    }
+
+    fn text_tie(item: &TimelineItem) -> Option<(&str, TimelineSeverity)> {
+        match &item.origin {
+            TimelineOrigin::Log { .. }
+            | TimelineOrigin::Event {
+                input_ordinal: None,
+                observation_digest: None,
+                ..
+            } => Some((&item.message, item.severity)),
+            _ => None,
+        }
+    }
+
     items.sort_by(|left, right| {
         left.timestamp_ms
             .cmp(&right.timestamp_ms)
-            .then_with(|| origin_sort_cmp(&left.origin, &right.origin))
+            .then_with(|| projected_cmp(&left.origin, &right.origin))
+            .then_with(|| text_tie(left).cmp(&text_tie(right)))
     });
-    unplaced.sort_by(|left, right| origin_sort_cmp(&left.origin, &right.origin));
+    unplaced.sort_by(|left, right| projected_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
         input_record_count,
         input_entry_count,
