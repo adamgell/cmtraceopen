@@ -711,6 +711,31 @@ describe("buildChainPlot", () => {
       );
     });
 
+    it("keeps the selected member and its lane beyond the marker cap", () => {
+      const cap = CORRELATION_MARKER_CAP;
+      const { items, chain } = manyMembers(cap + 1);
+      const selectedMemberId = rid(cap + 1);
+      items[cap] = eventItem(cap + 1, T0 + cap * 1_000, "info", { channel: "Zulu" });
+      const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items), selectedMemberId });
+
+      expect(plot.members).toHaveLength(cap);
+      expect(plot.omittedMarkers).toBe(1);
+      expect(plot.members[cap - 1]).toMatchObject({ id: selectedMemberId, sequenceIndex: cap });
+      expect(plot.lanes.find((lane) => lane.label === "Zulu")?.markers).toMatchObject([{ id: selectedMemberId }]);
+      expect(plot.connectors).toHaveLength(cap - 2);
+      expect(plot.connectors.some((c) => c.left === selectedMemberId || c.right === selectedMemberId)).toBe(false);
+      expect(plot.undrawnEdges).toMatchObject([
+        { left: rid(cap - 1), right: rid(cap), reason: "beyondMarkerCap" },
+        { left: rid(cap), right: selectedMemberId, reason: "beyondMarkerCap" },
+      ]);
+    });
+
+    it("ignores a missing selected member at the marker cap", () => {
+      const { items, chain } = manyMembers(4);
+      const input = { ...VIEW, chain, itemsById: mapOf(items), markerCap: 3 };
+      expect(buildChainPlot({ ...input, selectedMemberId: rid(9) })).toEqual(buildChainPlot(input));
+    });
+
     it("does not draw a connector to a marker the cap left out, and reports why", () => {
       const { items, chain } = manyMembers(5);
       const plot = buildChainPlot({ ...VIEW, chain, itemsById: mapOf(items), markerCap: 3 });

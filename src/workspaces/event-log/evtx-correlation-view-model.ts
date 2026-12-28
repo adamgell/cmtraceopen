@@ -439,6 +439,8 @@ export interface ChainPlotInput {
   linkPartners?: ReadonlyMap<string, number>;
   /** Defaults to true. Set false when a partner could be the unidentified selected event. */
   selectionIdentified?: boolean;
+  /** Keep this placed member visible when the marker cap would omit it. */
+  selectedMemberId?: string | null;
   markerCap?: number;
   connectorCap?: number;
 }
@@ -515,7 +517,14 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
   const context = (input.nearby ?? [])
     .filter((item) => !chainIds.has(timelineOriginId(item.origin)))
     .sort((a, b) => a.timestampMs - b.timestampMs || compareStrings(timelineOriginId(a.origin), timelineOriginId(b.origin)));
-  const drawnMembers = placed.slice(0, markerCap);
+  const drawnMembers = placed.slice(0, markerCap).map((entry, sequenceIndex) => ({ ...entry, sequenceIndex }));
+  if (input.selectedMemberId != null && drawnMembers.length > 0 && placed.length > drawnMembers.length) {
+    const sequenceIndex = placed.findIndex((entry) => entry.id === input.selectedMemberId);
+    const selected = placed[sequenceIndex];
+    if (selected !== undefined && sequenceIndex >= drawnMembers.length) {
+      drawnMembers[drawnMembers.length - 1] = { ...selected, sequenceIndex };
+    }
+  }
   const drawnContext = context.slice(0, markerCap);
 
   const laneInfos = describeLanes([
@@ -554,7 +563,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     };
   };
 
-  const members = drawnMembers.map((entry, index) => marker(entry.id, entry.item, "member", index));
+  const members = drawnMembers.map(({ id, item, sequenceIndex }) => marker(id, item, "member", sequenceIndex));
   const nearby = drawnContext.map((item) =>
     marker(timelineOriginId(item.origin), item, "nearby", null),
   );
