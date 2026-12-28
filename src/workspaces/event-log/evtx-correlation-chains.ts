@@ -43,7 +43,7 @@ export type CorrelationChainStrength =
   | "coverageBlocked";
 
 /** Strongest first. A higher index is a weaker label and wins a contradiction. */
-const STRENGTH_ORDER: readonly CorrelationChainStrength[] = [
+export const STRENGTH_ORDER: readonly CorrelationChainStrength[] = [
   "exact",
   "candidate",
   "ambiguous",
@@ -263,6 +263,12 @@ export function evidenceForEdge(edge: CorrelationChainEdge): CorrelationEvidence
     (originId === edge.left || originId === edge.right || candidates?.has(originId)) &&
     keys.has(evidenceKey(field, value)),
   );
+}
+
+/** A reduced pair can carry keys from observations that supplied no matching evidence. */
+export function supportedKeysForEdge(edge: CorrelationChainEdge): TimelineCorrelationKey[] {
+  const supported = new Set(evidenceForEdge(edge).map(({ field, value }) => evidenceKey(field, value)));
+  return edge.keys.filter(({ kind, value }) => supported.has(evidenceKey(kind, value)));
 }
 
 function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
