@@ -161,12 +161,18 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
 
   const itemsTotal = knownTotal(status?.totalItems);
   const totalItems = itemsTotal ?? 0;
+  const rowHeight = metrics.rowHeight + 2;
+  // Keep up to three placed rows, or room for the unplaced preview. The Table
+  // strip scrolls if its actual height is too small for the list and details.
+  const minListHeight = (totalItems === 0 ? 3 : Math.min(totalItems, 3)) * rowHeight;
+  // Allow three row heights for the header and summary within the 320 px strip.
+  const maxDetailsHeight = 320 - 3 * rowHeight - minListHeight;
 
   const parentRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
     count: totalItems,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => metrics.rowHeight + 2,
+    estimateSize: () => rowHeight,
     overscan: 12,
   });
 
@@ -359,7 +365,8 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
               display: "grid",
               gap: "4px",
               padding: "0 12px 6px",
-              maxHeight: "min(320px, 40vh)",
+              boxSizing: "border-box",
+              maxHeight: `min(${maxDetailsHeight}px, 40vh)`,
               overflowY: "auto",
               overflowWrap: "anywhere",
             }}
@@ -430,8 +437,13 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
 
       {totalItems === 0 ? (
         <div
+          role="region"
+          aria-label="Unified timeline preview"
+          tabIndex={0}
           style={{
-            padding: "24px",
+            minHeight: minListHeight,
+            boxSizing: "border-box",
+            padding: unplacedCount > 0 ? "6px 12px" : "24px",
             textAlign: "center",
             color: tokens.colorNeutralForeground3,
             fontSize: `${fontSize}px`,
@@ -445,7 +457,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
             "Nothing to place on the timeline yet. Load a log file and an event source to correlate them."
           ) : (
             <>
-              <div style={{ marginBottom: "16px", fontWeight: 600 }}>{dropped}</div>
+              <div style={{ marginBottom: "4px", fontWeight: 600 }}>{dropped}</div>
               <div
                 role="list"
                 aria-label="Unplaced timeline entries"
@@ -527,10 +539,13 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
       ) : (
         <div
           ref={parentRef}
+          role="region"
+          aria-label="Unified timeline entries"
+          tabIndex={0}
           style={{
             overflowY: "auto",
             flex: 1,
-            minHeight: 0,
+            minHeight: minListHeight,
             backgroundColor: tokens.colorNeutralBackground1,
             fontFamily: LOG_UI_FONT_FAMILY,
           }}

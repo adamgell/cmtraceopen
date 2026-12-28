@@ -1,6 +1,8 @@
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { getLogListMetrics } from "../../lib/log-accessibility";
+import { useUiStore } from "../../stores/ui-store";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { deferred } from "../../test-utils/deferred";
 import {
@@ -714,6 +716,41 @@ describe("UnifiedTimelineView", () => {
     expect(screen.queryByText(`${strength} 1`)).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Show correlation details"));
     expect(screen.getByText(/^coverage blocked ·/)).toBeInTheDocument();
+  });
+
+  describe.each([11, 13, 20])("Table timeline strip at %i px", (fontSize) => {
+    beforeEach(() => {
+      const { logListFontSize } = useUiStore.getState();
+      useUiStore.setState({ logListFontSize: fontSize });
+      return () => { act(() => useUiStore.setState({ logListFontSize })); };
+    });
+
+    it.each([4, 1, 0])("keeps the list usable with %i placed rows and details open", (count) => {
+      const { items } = timelinePage(timelineSessionProps(timeline, count).status, 0);
+      const coverageGaps = Array.from({ length: 20 }, () => ({
+        source: "event-record-identity", reason: "duplicate gap",
+      }));
+      render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, items, coverageGaps })} />);
+      fireEvent.click(screen.getByText("Show correlation details"));
+      const details = screen.getByRole("region", { name: "Correlation details" });
+      const content = count > 0
+        ? screen.getByText(items[0].message)
+        : screen.getByRole("list", { name: "Unplaced timeline entries" });
+      let viewport: HTMLElement | null = content;
+      while (viewport && !["auto", "scroll"].includes(getComputedStyle(viewport).overflowY)) {
+        viewport = viewport.parentElement;
+      }
+      expect(viewport).not.toBeNull();
+
+      // jsdom has no layout. Check the scroll limits without fixing the exact details cap.
+      const rowPx = getLogListMetrics(fontSize).rowHeight + 2;
+      const floorPx = Number.parseFloat(getComputedStyle(viewport!).minHeight) || 0;
+      const detailCapPx = Number(getComputedStyle(details).maxHeight.match(/([0-9.]+)px/)?.[1]);
+      expect.soft(floorPx).toBeGreaterThanOrEqual((count === 1 ? 1 : 3) * rowPx);
+      expect(detailCapPx).toBeGreaterThan(0);
+      // A single-line header and summary occupy 29 and 33 px in the Table strip.
+      expect(29 + 33 + detailCapPx + floorPx).toBeLessThanOrEqual(320);
+    });
   });
 
   it("bounds coverage-gap details and gives duplicate gaps collision-free keys", () => {

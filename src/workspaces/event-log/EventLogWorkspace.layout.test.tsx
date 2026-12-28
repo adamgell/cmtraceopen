@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { lazy } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
@@ -29,7 +29,7 @@ vi.mock("./EvtxTimeline", () => ({
 }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
-  invoke: vi.fn().mockResolvedValue([]),
+  invoke: vi.fn(async (command: string) => (command === "load_markers" ? null : [])),
 }));
 vi.mock("./EventDiagnosisPanel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./EventDiagnosisPanel")>()),
@@ -320,7 +320,7 @@ describe("EventLogWorkspace three-column shell", () => {
     }
   });
 
-  it.each(["click", "Enter", " "])("opens Details on grouped event activation with %j, including reactivation", (key) => {
+  it.each(["click", "Enter", " "])("opens Details on grouped event activation with %j, including reactivation", async (key) => {
     onTestFinished(stubGroupedViewport(400));
     const hidden = { panels: { channels: true, insights: false, dock: false }, railTab: "insights" as const };
     useEvtxLayoutStore.setState(hidden);
@@ -328,24 +328,26 @@ describe("EventLogWorkspace three-column shell", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
     fireEvent.click(screen.getByRole("button", { name: /^Event ID 42,/ }));
 
-    const activate = () => {
+    const activate = async () => {
       expect(region("rail")).not.toBeVisible();
       const row = requireElement(
         document.querySelector<HTMLElement>('[data-evtx-grouped-row="item"]'),
         "the expanded event row",
       );
-      if (key === "click") fireEvent.click(row);
-      else fireEvent.keyDown(row, { key });
+      await act(async () => {
+        if (key === "click") fireEvent.click(row);
+        else fireEvent.keyDown(row, { key });
+      });
       expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
       expect(region("rail")).toBeVisible();
       expect(screen.getByRole("tab", { name: "Event 42" })).toHaveAttribute("aria-selected", "true");
     };
-    activate();
+    await activate();
     act(() => useEvtxLayoutStore.setState(hidden));
-    activate();
+    await activate();
   });
 
-  it("navigates Details through expanded Grouped events in display order", () => {
+  it("navigates Details through expanded Grouped events in display order", async () => {
     onTestFinished(stubGroupedViewport(1000));
     // Event 1 is older than the eight expanded items. Group 99 is opened first but sorts last.
     const records = [42, 42, 42, 42, 42, 42, 42, 42, 42, 99, 99].map((eventId, index) => {
@@ -369,22 +371,25 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(order()).toEqual(expected.map((id) => `Example event ${id}`));
     const nav = (name: string) =>
       within(screen.getByRole("region", { name: "Event log details" })).getByRole("button", { name });
-    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[0]);
+    const select = async (target: HTMLElement) => {
+      await act(async () => { fireEvent.click(target); });
+    };
+    await select(grid.getAllByTestId("evtx-grouped-item-message")[0]);
     expect(nav("Previous event")).toHaveAttribute("aria-disabled", "true");
     for (const id of expected.slice(1)) {
-      fireEvent.click(nav("Next event"));
+      await select(nav("Next event"));
       expect(useEvtxStore.getState().selectedRecordId).toBe(id);
     }
     expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
     for (const id of expected.slice(0, -1).reverse()) {
-      fireEvent.click(nav("Previous event"));
+      await select(nav("Previous event"));
       expect(useEvtxStore.getState().selectedRecordId).toBe(id);
     }
-    fireEvent.click(grid.getAllByTestId("evtx-grouped-item-message")[7]);
+    await select(grid.getAllByTestId("evtx-grouped-item-message")[7]);
     toggle(99);
     expect(order()).toEqual(expected.slice(0, 8).map((id) => `Example event ${id}`));
     expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(nav("Previous event"));
+    await select(nav("Previous event"));
     expect(useEvtxStore.getState().selectedRecordId).toBe(3);
     toggle(42);
     expect(useEvtxStore.getState().selectedRecordId).toBe(3);
@@ -392,7 +397,7 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(nav("Next event")).toHaveAttribute("aria-disabled", "true");
   });
 
-  it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", () => {
+  it("renders the Grouped view, selects an expanded event, and Show all returns to the table filtered", async () => {
     // jsdom does no layout; the virtualized list needs a viewport height to render rows.
     onTestFinished(stubGroupedViewport(400));
     render(<EventLogWorkspace />);
@@ -409,7 +414,7 @@ describe("EventLogWorkspace three-column shell", () => {
       grouped.querySelector<HTMLElement>('[data-evtx-grouped-row="item"]'),
       "the expanded event row",
     );
-    fireEvent.click(event);
+    await act(async () => { fireEvent.click(event); });
     expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
     expect(event).toHaveAttribute("aria-selected", "true");
     fireEvent.click(within(grouped).getByRole("button", { name: "Show all 1 in table" }));
@@ -457,14 +462,16 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 
-  it("keeps Correlation as the only placeholder behind the same tablist", () => {
+  it("shows the pending Correlation view behind the same tablist", async () => {
     render(<EventLogWorkspace />);
     const name = "Correlation";
     fireEvent.click(screen.getByRole("tab", { name }));
     expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText(`${name} view`)).toBeVisible();
-    expect(within(screen.getByRole("tabpanel", { name })).getByText(/Not implemented in this phase/)).toBeVisible();
+    const panel = screen.getByRole("tabpanel", { name });
+    const view = await within(panel).findByTestId("correlation-view");
+    expect(view).toBeVisible();
+    expect(view).toHaveTextContent("Reading correlation edges");
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 
@@ -491,7 +498,7 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(table).toBeVisible();
   });
 
-  it("mounts the Insights rail in the rail region and no longer renders the old card or bottom pane", () => {
+  it("mounts the Insights rail in the rail region and no longer renders the old card or bottom pane", async () => {
     render(<EventLogWorkspace />);
 
     const rail = region("rail");
@@ -503,18 +510,18 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(rail).toContainElement(diagnosis[0]);
     // No selection, no details pane; with one, the pane is in the rail and not under the grid.
     expect(screen.queryByRole("region", { name: "Event log details" })).toBeNull();
-    act(() => selectRecordAndShowDetails(RECORD.id));
+    await act(async () => selectRecordAndShowDetails(RECORD.id));
     const detail = screen.getByRole("region", { name: "Event log details" });
     expect(rail).toContainElement(detail);
     expect(region("main")).not.toContainElement(detail);
   });
 
-  it("selecting a record switches the rail to Details and shows a hidden rail", () => {
+  it("selecting a record switches the rail to Details and shows a hidden rail", async () => {
     useEvtxLayoutStore.setState({ panels: { channels: true, insights: false, dock: false } });
     render(<EventLogWorkspace />);
     expect(region("rail")).not.toBeVisible();
 
-    act(() => selectRecordAndShowDetails(RECORD.id));
+    await act(async () => selectRecordAndShowDetails(RECORD.id));
 
     expect(region("rail")).toBeVisible();
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
@@ -804,7 +811,7 @@ describe("EventLogWorkspace Charts view wiring", () => {
       expect(compare()).not.toHaveAttribute("aria-disabled", "true");
       fireEvent.click(compare());
       // Nothing was read under this test's store, so the comparison cannot fix its current period.
-      await vi.waitFor(() =>
+      await waitFor(() =>
         expect(screen.getByTestId("comparison-status").textContent).toBe(
           "Comparison unavailable: When Application was read is not recorded, so the current period cannot be compared.",
         ),

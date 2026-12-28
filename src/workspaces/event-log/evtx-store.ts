@@ -4153,7 +4153,9 @@ listen<unknown>("evtx-tail-batch", (event) => {
         tailRequestId: activeTailRequestId,
         tailChannels: new Set([...state.tailChannels, payload.channel]),
       }),
-      tailCoverageGaps: repairTailReceipt(prior, ordered, owner, previousNextSequence, sequence),
+      tailCoverageGaps: previousNextSequence === sequence && ordered.length === 0
+        ? prior
+        : repairTailReceipt(prior, ordered, owner, previousNextSequence, sequence),
     };
   });
   // A replacement can deliver rows and then fail without ever entering tailChannels.

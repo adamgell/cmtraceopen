@@ -3,16 +3,14 @@
  *
  * Every piece of finding text shown here comes from the diagnosis summary the engine produced.
  * The panel only arranges it: it never writes a finding, a verdict or a recommendation of its own
- * (soul.md: evidence first). The counts come from `overview`, which is authoritative; the arrays
- * are bounded previews, so a preview is never presented as a total.
+ * (soul.md: evidence first). Diagnosis totals come from `overview`. The Correlations card uses
+ * the shared timeline counts and opens the Correlation view. Only error-token events appear in
+ * diagnosis details.
  *
- * The two actions that narrow the view are handlers the caller supplies, so the panel itself reads
- * no store: "Filter to {n} events" on a finding (`onFilterToFinding`, which receives the loaded
- * records the finding's event evidence names and what could not be resolved), and the Top event IDs
- * click (`onFilterToEventId`). Without a handler there is no link and no button.
+ * The caller supplies both filters. The finding action passes the loaded records and unresolved
+ * evidence to `onFilterToFinding`. The Top event IDs action calls `onFilterToEventId`.
  *
  * Deferred, with the phase that owns each (that phase's change must touch this file):
- * - "Open correlation view": Phase 10 (Correlation view).
  * - "Review unplaced lines": Phase 10b (unplaced list).
  * - "{n} nearby, not linked": Phase 10c (Chains tab data).
  *
@@ -42,8 +40,10 @@ import { useCoverageClaim } from "./evtx-coverage-claims";
 import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useRailTextColors } from "./evtx-rail-text";
+import { edgeInputNotice } from "./evtx-correlation-copy";
+import { openCorrelationView } from "./evtx-correlation-store";
+import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import {
-  correlationBreakdown,
   describeScopeCounts,
   eventEvidenceLabel,
   evidenceSpansSources,
@@ -56,7 +56,6 @@ import {
   type TopEventId,
 } from "./evtx-insights-data";
 import type {
-  DiagnosisCorrelationEdge,
   DiagnosisCoverageGap,
   DiagnosisErrorToken,
   DiagnosisEvidence,
@@ -860,73 +859,59 @@ function TopEventIdsCard({
   );
 }
 
-function CorrelationSummaryCard({
-  summary,
-  sizes,
-  stale,
-}: {
-  summary: DiagnosisSummary;
-  sizes: RailSizes;
-  stale: boolean;
-}) {
+function CorrelationSummaryCard({ sizes, stale }: { sizes: RailSizes; stale: boolean }) {
+  const { counts, stage, error } = useEvtxCorrelationData();
   const { cardSecondary } = useRailTextColors();
-  const breakdown = correlationBreakdown(summary);
-  const total = summary.overview.correlationCount;
-  const preview = summary.correlations.length;
+  if (counts === null && stage === "unavailable") return null;
+
+  // A later observation can veto a link. The displayed item model may also belong to an older session.
+  const countsAreCurrent = counts !== null && !counts.updating;
+  const complete =
+    countsAreCurrent &&
+    error === null &&
+    counts.edges.error === null &&
+    counts.edges.complete &&
+    counts.edges.totalEdges === counts.edges.loaded &&
+    counts.model.edgeInputComplete;
+  if (complete && counts.edges.totalEdges === 0) return null;
+
+  const rows = complete ? counts.model.counts : null;
+  const chains = rows === null ? null : rows.exact + rows.candidate;
+  const shortfall = countsAreCurrent ? edgeInputNotice(counts.model) : null;
   const lineStyle = { fontSize: `${sizes.small}px`, color: tokens.colorNeutralForeground2 };
   const mutedStyle = { fontSize: `${sizes.small}px`, color: cardSecondary };
   return (
-    <RailCard title="Correlations" sizes={sizes} stale={stale}>
-      {breakdown.complete ? (
+    <RailCard title="Correlations" sizes={sizes} stale={stale || counts?.updating === true}>
+      <div style={complete ? lineStyle : mutedStyle} data-testid="correlation-card-headline">
+        {chains === null ? "unknown" : (
+          <><Count value={chains} /> {chains === 1 ? "chain" : "chains"}</>
+        )}
+      </div>
+      {rows && chains !== null && chains > 0 && (
         <div style={lineStyle}>
-          <Count value={breakdown.correlations} />{" "}
-          {breakdown.correlations === 1 ? "correlation" : "correlations"}
+          <Count value={rows.exact} /> exact {"·"} <Count value={rows.candidate} /> candidate
         </div>
-      ) : (
-        // The overview total counts relations of every status, so it is not a correlation count.
+      )}
+      {rows && rows.ambiguous > 0 && (
         <div style={mutedStyle}>
-          Showing the first <Count value={preview} /> of <Count value={total} /> relations
+          <Count value={rows.ambiguous} /> ambiguous
         </div>
       )}
-      {preview > 0 && (
-        <div style={lineStyle}>
-          <Count value={breakdown.exact} /> exact {"·"} <Count value={breakdown.candidate} />{" "}
-          candidate {"·"} <Count value={breakdown.ambiguous} /> ambiguous
-        </div>
-      )}
-      {breakdown.coverageBlocked > 0 && (
+      {rows && rows.coverageBlocked > 0 && (
         <div style={mutedStyle}>
-          <Count value={breakdown.coverageBlocked} /> coverage blocked
+          <Count value={rows.coverageBlocked} /> coverage blocked
         </div>
       )}
+      {shortfall && <div style={mutedStyle}>{shortfall}</div>}
+      <Link
+        as="button"
+        type="button"
+        onClick={() => openCorrelationView()}
+        style={{ justifySelf: "start", fontSize: `${sizes.small}px`, fontWeight: 600 }}
+      >
+        Open correlation view <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
+      </Link>
     </RailCard>
-  );
-}
-
-function CorrelationRow({
-  edge,
-  sizes,
-}: {
-  edge: DiagnosisCorrelationEdge;
-  sizes: RailSizes;
-}) {
-  const { cardSecondary } = useRailTextColors();
-  const target =
-    edge.right ?? (edge.candidateIds.join(", ") || "no direct match");
-  return (
-    <div style={{ display: "grid", gap: "2px", fontSize: `${sizes.small}px` }}>
-      <span>
-        Correlation: {edge.status} ({edge.basis}) {edge.left} {"→"} {target}
-      </span>
-      {edge.evidence.length > 0 && (
-        <span style={{ color: cardSecondary }}>
-          Correlation evidence:{" "}
-          {edge.evidence
-            .map((item) => `${item.originId} ${item.field}=${item.value}`)
-            .join("; ")}
-        </span>
-      )}
-    </div>
   );
 }
 
@@ -1146,12 +1131,10 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
 
   const findings = displayedFindings(summary);
   const includeOrigin = evidenceSpansSources(findings.items);
-  const correlations = summary.correlations.slice(0, DETAIL_RENDER_CAP);
   const events = capSection(
     summary.events.filter((event) => event.errorTokens.length > 0),
     summary.overview.errorTokenEventCount,
   );
-  const hasDetails = correlations.length > 0 || events.items.length > 0;
 
   return (
     <section
@@ -1231,11 +1214,9 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
 
       {recordCards}
 
-      {(summary.overview.correlationCount > 0 || summary.correlations.length > 0) && (
-        <CorrelationSummaryCard summary={summary} sizes={sizes} stale={updating} />
-      )}
+      <CorrelationSummaryCard sizes={sizes} stale={updating} />
 
-      {(hasDetails || events.omitted > 0) && (
+      {(events.items.length > 0 || events.omitted > 0) && (
         <Disclosure
           label="Show diagnosis details"
           open={detailsOpen}
@@ -1243,13 +1224,6 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
           sizes={sizes}
           stale={updating}
         >
-          {correlations.map((edge, index) => (
-            <CorrelationRow
-              key={`${edge.left}-${edge.right ?? "none"}-${index}`}
-              edge={edge}
-              sizes={sizes}
-            />
-          ))}
           {events.items.map((event, index) => (
             <EventRow key={`${event.family}-${index}`} event={event} sizes={sizes} />
           ))}
