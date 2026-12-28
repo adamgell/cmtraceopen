@@ -1,6 +1,7 @@
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { deferred } from "../../test-utils/deferred";
 import {
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
@@ -81,6 +82,7 @@ const timeline: UnifiedTimeline = {
         recordId: 1234,
       },
       reason: "missingTimestamp",
+      message: "Paged event 0",
     },
   ],
   edges: [],
@@ -394,6 +396,197 @@ describe("UnifiedTimelineView", () => {
     expect(screen.getByText("Security (4624)")).toBeInTheDocument();
     expect(screen.getByText("machine unknown · capture.evtx")).toBeInTheDocument();
     expect(screen.getByText("No timestamp")).toBeInTheDocument();
+  });
+
+  describe("unplaced messages", () => {
+    const row = timeline.unplaced[0];
+    const origin = row.origin;
+    if (origin.kind !== "event") throw new Error("Expected the Security event fixture");
+    const record = {
+      id: 1, eventRecordId: origin.recordId, eventRecordIdText: String(origin.recordId),
+      timestamp: "", timestampEpoch: null, provider: origin.provider, channel: origin.channel,
+      eventId: origin.eventId, level: "Information" as const, computer: "", sourceLabel: origin.source,
+      message: row.message, eventData: [], rawXml: "",
+    };
+    const projected = { ...row, origin: { ...origin, inputOrdinal: 0 },
+      message: "Message omitted by the analysis transport limit", messageProjected: true };
+    const action = { name: /show full message/i };
+    const source = (entry: typeof row) => timelineSessionProps({ ...timeline, items: [], unplaced: [entry] });
+
+    it.each([true, false])("shows bounded text with placed entries present=%s", (mixed) => {
+      const props = timelineSessionProps({ ...timeline, items: mixed ? timeline.items : [],
+        coverageGaps: mixed ? [{ source: "event-record-identity", reason: "duplicate gap" }] : [] });
+      render(<UnifiedTimelineView {...props} />);
+      if (mixed) fireEvent.click(screen.getByText("Show correlation details"));
+      expect(screen.getByText(row.message)).toBeVisible();
+    });
+
+    it("expands an event over 8 MiB locally at its exact input position and drops it on revision change", () => {
+      const message = "x".repeat(8 * 1024 * 1024) + row.message;
+      const props = { ...source({ ...projected, origin: { ...origin, inputOrdinal: 1 } }),
+        inputRecords: [record, { ...record, id: 2, message }], inputEntries: [] };
+      const { container, rerender } = render(<UnifiedTimelineView {...props} />);
+      expect(container.innerHTML.length).toBeLessThan(64 * 1024);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(container.textContent?.includes(message)).toBe(true);
+      expect(props.loadPage).not.toHaveBeenCalled();
+      rerender(<UnifiedTimelineView {...props} status={{ ...props.status, revision: 2 }} />);
+      expect(container.textContent?.includes(message)).toBe(false);
+      expect(screen.queryByRole("button", action)).toBeNull();
+    });
+
+    it.each([true, false])("replaces and restores the preview when projected=%s", (omitted) => {
+      const preview = omitted ? projected : { ...row, origin: projected.origin, message: "Local text…" };
+      const message = "Local text with the complete ending";
+      const props = { ...source(preview), inputRecords: [{ ...record, message }], inputEntries: [] };
+      const { container } = render(<UnifiedTimelineView {...props} />);
+      expect(screen.getByText(preview.message)).toBeVisible();
+      expect(container.textContent).not.toContain(message);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(message);
+      expect(container.textContent).not.toContain(preview.message);
+      fireEvent.click(screen.getByRole("button", { name: /hide full message/i }));
+      expect(screen.getByText(preview.message)).toBeVisible();
+      expect(container.textContent).not.toContain(message);
+    });
+
+    it("expands a clipped native Message field from the verified event", () => {
+      const value = "x".repeat(100) + row.message;
+      const message = `Message: ${value.slice(0, 77)}...`;
+      const props = { ...source({ ...row, origin: projected.origin, message }), inputEntries: [],
+        inputRecords: [{ ...record, message, eventData: [{ name: "Message", value }] }] };
+      const { container } = render(<UnifiedTimelineView {...props} />);
+      expect(container.textContent).toContain(message);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(container.textContent).toContain(value);
+    });
+
+    describe("native IdentityConflict", () => {
+      const prefix = "ActivityId: activity-a; CorrelationID: activity-b; Message: ";
+      const marker = { name: "IdentityConflict", value: "activityId" };
+      const short = "x".repeat(100) + row.message;
+      const positions = ["activity-a", "activity-b", short];
+
+      function input(value: string, insertionStrings?: string[], suffix = marker) {
+        return { ...record, message: `${prefix}${value.slice(0, 77)}...`,
+          ...(insertionStrings && { insertionStrings }), eventData: [
+            { name: "ActivityId", value: "activity-a" },
+            { name: "CorrelationID", value: "activity-b" },
+            { name: "Message", value }, suffix,
+          ] };
+      }
+
+      it.each([true, false])("expands only the original fields when projected=%s", (omitted) => {
+        const value = omitted ? "x".repeat(8 * 1024 * 1024) + row.message : short;
+        const event = input(value, omitted
+          ? ["activity-a", "activity-b", value]
+          : ["activity-a", "", "activity-b", value]);
+        const preview = omitted ? projected : { ...row, origin: projected.origin, message: event.message };
+        render(<UnifiedTimelineView {...source(preview)} inputRecords={[event]} inputEntries={[]} />);
+        fireEvent.click(screen.getByRole("button", action));
+        const full = screen.getByRole("region", { name: "Full message" });
+        expect(full.textContent === prefix + value).toBe(true);
+      });
+
+      it.each([
+        ["a provider-defined IdentityConflict", input(short, [...positions, marker.value])],
+        ["missing insertions", input(short)],
+        ["reordered insertions", input(short, ["activity-b", "activity-a", short])],
+        ["an unrelated suffix", input(short, positions, { name: "ErrorCode", value: "0x80070005" })],
+      ] as const)("withholds expansion for %s", (_, event) => {
+        const preview = { ...row, origin: projected.origin, message: event.message };
+        render(<UnifiedTimelineView {...source(preview)} inputRecords={[event]} inputEntries={[]} />);
+        expect(screen.getByText(event.message)).toBeVisible();
+        expect(screen.queryByRole("button", action)).toBeNull();
+      });
+    });
+
+    it.each(["ambiguous", "missing", "stale"])("withholds local event text for a %s match", (kind) => {
+      const entry = kind === "ambiguous" ? { ...projected, origin } : projected;
+      const inputRecords = kind === "missing" ? [] : kind === "stale"
+        ? [{ ...record, provider: "Other" }, record] : [record, { ...record, id: 2 }];
+      const props = { ...source(entry), inputRecords, inputEntries: [] };
+      const { container } = render(<UnifiedTimelineView {...props} />);
+      expect(container.textContent).toContain(projected.message);
+      expect(container.textContent).not.toContain(record.message);
+      expect(screen.queryByRole("button", action)).toBeNull();
+    });
+
+    const log = { id: 19, lineNumber: 19, message: "Ordinary anchored test log message",
+      component: null, timestamp: null, timestampDisplay: null, severity: "Info" as const,
+      thread: null, threadDisplay: null, sourceFile: null, format: "Ccm" as const,
+      filePath: "example.log", timezoneOffset: null };
+    const archive = { ...record, id: 2, originKind: "log" as const, eventRecordId: 19,
+      eventRecordIdText: "19", sourceLabel: log.filePath, provider: "", message: timeline.items[0].message };
+    function logSnapshot(logInput?: { kind: "entry" | "record"; ordinal: number }) {
+      const entry = { ...projected, ...(logInput ? { logInput } : {}),
+        origin: { kind: "log" as const, file: log.filePath, source: log.filePath, line: 19,
+          recordId: 19, component: null, machine: null, bundle: null } };
+      return { ...source(entry), inputRecords: [record, archive], inputEntries: [log] };
+    }
+
+    it("expands a native cut around [redacted] and preserves the adjacent ErrorCode", () => {
+      const value = "a".repeat(73) + "[redacted]" + row.message;
+      const message = `Message: ${"a".repeat(67)}...[redacted]; ErrorCode: 0x80070005`;
+      const props = source({ ...row, origin: projected.origin, message });
+      const input = (text: string) => [{ ...record, message, eventData: [
+        { name: "Message", value: text }, { name: "ErrorCode", value: "0x80070005" },
+      ] }];
+      const { rerender } = render(<UnifiedTimelineView {...props} inputRecords={input(log.message)} />);
+      expect(screen.queryByRole("button", action)).toBeNull();
+      rerender(<UnifiedTimelineView {...props} inputRecords={input(value)} />);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent)
+        .toBe(`Message: ${value}; ErrorCode: 0x80070005`);
+    });
+
+    it.each(["component", "machine"] as const)("verifies the native archived log %s digest", (field) => {
+      const prefix = "x".repeat(256);
+      const message = "m".repeat(9 * 1024);
+      const entry = logSnapshot({ kind: "record", ordinal: 1 }).initialPage.unplacedPreview[0];
+      if (entry.origin.kind !== "log") throw new Error("Expected the log fixture");
+      const props = source({ ...entry, message: `${message.slice(0, 8189)}…`, messageProjected: false,
+        origin: { ...entry.origin, [field]: boundUtf8WithDigest(prefix + "A", 256, field === "machine") } });
+      const inputs = (value: string) => [record, { ...archive, message,
+        provider: field === "component" ? value : "", computer: field === "machine" ? value : "" }];
+      const { rerender } = render(<UnifiedTimelineView {...props} inputRecords={inputs(prefix + "B")} />);
+      expect(screen.queryByRole("button", action)).toBeNull();
+      rerender(<UnifiedTimelineView {...props} inputRecords={inputs(prefix + "A")} />);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(message);
+    });
+
+    it("verifies a compacted component against the standalone input entry", () => {
+      const component = "x".repeat(300);
+      const entry = logSnapshot({ kind: "entry", ordinal: 0 }).initialPage.unplacedPreview[0];
+      if (entry.origin.kind !== "log") throw new Error("Expected the log fixture");
+      const props = source({ ...entry, origin: { ...entry.origin, component: boundUtf8WithDigest(component, 256) } });
+      render(<UnifiedTimelineView {...props} inputEntries={[{ ...log, component }]} />);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" })).toHaveTextContent(log.message);
+    });
+
+    it.each([
+      ["entry", 0, log.message, archive.message],
+      ["record", 1, archive.message, log.message],
+    ] as const)("uses the exact %s ordinal when log origins collide", (kind, ordinal, expected, other) => {
+      const props = logSnapshot({ kind, ordinal });
+      const { container } = render(<UnifiedTimelineView {...props} />);
+      expect(container.textContent).not.toContain(expected);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(container.textContent).toContain(expected);
+      expect(container.textContent).not.toContain(other);
+      expect(props.loadPage).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, { kind: "entry", ordinal: 1 }, { kind: "record", ordinal: 2 },
+      { kind: "record", ordinal: 0 }] as const)("withholds log text for missing or invalid input %j", (input) => {
+      const { container } = render(<UnifiedTimelineView {...logSnapshot(input)} />);
+      expect(container.textContent).toContain(projected.message);
+      expect(container.textContent).not.toContain(log.message);
+      expect(container.textContent).not.toContain(archive.message);
+      expect(screen.queryByRole("button", action)).toBeNull();
+    });
   });
 
   it("shows exact, candidate, ambiguous, and coverage states", () => {

@@ -255,6 +255,200 @@ describe("buildEventLogAnalysisSession", () => {
     expect(record.mapped).toBe(mapped);
   });
 
+  it("protects a clipped fallback when transport drops the full EventData value", async () => {
+    const value = `${"x".repeat(68)} jane.doe@example.invalid ${"x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT / 2)}`;
+    const eventData = [
+      { name: "Status", value: "Failure" },
+      { name: "Message", value },
+      { name: "ErrorCode", value: "0x80070005" },
+    ];
+    const message = `Status: Failure; Message: ${value.slice(0, 77)}...; ErrorCode: 0x80070005`;
+    const fields = eventData.map(field => `<Data Name='${field.name}'>${field.value}</Data>`).join("");
+    const record: EvtxRecord = {
+      id: 0,
+      eventRecordId: 1234,
+      eventRecordIdText: "1234",
+      timestamp: "",
+      timestampEpoch: null,
+      provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+      channel: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+      eventId: 76,
+      level: "Error",
+      computer: "TESTHOST-01",
+      message,
+      eventData,
+      rawXml: `<Event><EventData>${fields}</EventData></Event>`,
+      sourceLabel: "Live",
+      originKind: "event",
+    };
+    expect(message).toContain("jane.doe...; ErrorCode");
+    expect(encoder.encode(message).byteLength).toBeLessThan(EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT);
+
+    await buildEventLogAnalysisSession({ records: [record], entries: [], coverageGaps: [] });
+
+    const [sent] = mocks.append.mock.calls[0][1] as Array<{
+      record: EvtxRecord;
+      originalSerializedBytes: number | null;
+    }>;
+    expect(sent.originalSerializedBytes).toBeGreaterThan(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT);
+    expect(sent.record).toMatchObject({
+      eventRecordId: 1234, eventRecordIdText: "1234", timestampEpoch: null, rawXml: "",
+    });
+    expect(sent).toMatchObject({
+      messageOmitted: true,
+      record: { eventData: [], rawXml: "" },
+    });
+    expect(sent.record.message).toMatch(/^Message omitted by the analysis transport limit …\[truncated:[0-9a-f]{16}\]$/);
+    expect(JSON.stringify(sent)).not.toContain("jane.doe");
+    expect(record.message).toContain("ErrorCode: 0x80070005");
+    expect(record.message).toBe(message);
+    expect(record.eventData[1].value).toBe(value);
+  });
+
+  it("preserves contradictory completion evidence in an oversized fallback or withholds diagnosis", async () => {
+    const signal = "Enrollment completed.";
+    const sent = await projectOversizedFallback(
+      [{ name: "Status", value: "Failure" }], "Status: Failure", `${signal} `,
+    );
+    const retained = sent.record.eventData.find(field => field.name === "Message");
+    if (!sent.record.message.includes(signal) && !retained?.value.includes(signal)) {
+      expect(sent.messageOmitted).toBe(true);
+      expect(sent.record.eventData).toEqual([]);
+      expect(sent.record.message).toMatch(/^Message omitted by the analysis transport limit …\[truncated:[0-9a-f]{16}\]$/);
+    }
+  });
+
+  async function projectOversizedFallback(
+    prefix: EvtxRecord["eventData"],
+    summary: string,
+    lead = `${"x".repeat(68)} jane.doe@example.invalid `,
+  ) {
+    const value = `${lead}${"x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT / 2)}`;
+    const eventData = [...prefix.map(field => ({ ...field })), { name: "Message", value }];
+    const message = `${summary}; Message: ${value.slice(0, 77)}...`;
+    const fields = eventData.map(field => `<Data Name='${field.name}'>${field.value}</Data>`).join("");
+    const record: EvtxRecord = {
+      id: 0, eventRecordId: 1234, eventRecordIdText: "1234", timestamp: "", timestampEpoch: null,
+      provider: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
+      channel: "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+      eventId: 76, level: "Error", computer: "TESTHOST-01", message, eventData,
+      rawXml: `<Event><EventData>${fields}</EventData></Event>`, sourceLabel: "Live", originKind: "event",
+    };
+    await buildEventLogAnalysisSession({ records: [record], entries: [], coverageGaps: [] });
+    const [sent] = mocks.append.mock.calls[0][1] as import("../../lib/commands").EventLogAnalysisRecordInput[];
+    expect(sent.originalSerializedBytes).toBeGreaterThan(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT);
+    expect(record.message).toBe(message);
+    expect(record.eventData).toEqual([...prefix, { name: "Message", value }]);
+    return sent;
+  }
+
+  it("protects oversized fallback identifiers after adjacent ellipses", async () => {
+    const head = "x".repeat(58);
+    const sent = await projectOversizedFallback([
+      { name: "A", value: `${head}[redacted][redacted]tail` },
+      { name: "ID", value: "..." },
+    ], `A: ${head}...[redacted]; ID: ...`);
+    expect(sent.record.message).not.toContain("jane.doe");
+  });
+
+  it("keeps oversized fallback status evidence together or explicitly omits it", async () => {
+    const result = `Success ${"x".repeat(EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT)}`;
+    const statuses = [{ name: "Status", value: "Failure" }, { name: "Result", value: result }];
+    const sent = await projectOversizedFallback(statuses, `Status: Failure; Result: ${result.slice(0, 77)}...`);
+    if (sent.record.eventData.length === 0) {
+      expect(sent.messageOmitted).toBe(true);
+      expect(sent.record.message).toMatch(/^Message omitted by the analysis transport limit …\[truncated:[0-9a-f]{16}\]$/);
+    } else {
+      expect(sent.record.eventData).toEqual(expect.arrayContaining(statuses));
+    }
+  });
+
+  it("omits clipped event messages for both timed and untimed records", async () => {
+    const account = "CaseyProbe@example.test";
+    const prefix = `Service stopped. ${" ".repeat(8134)}`;
+    const boundary = `${prefix}${account}\nThe service wrote another diagnostic line.`;
+    const short = `Service stopped. ${account}`;
+    const oversizedXml = `<Event>${"x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT)}</Event>`;
+    const { boundUtf8WithDigest } = await import("../../lib/bounded-utf8");
+    expect(boundUtf8WithDigest(boundary, EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT)).toBe(
+      `${prefix}CaseyProbe…[truncated:027f87c77529574b]`,
+    );
+
+    const event = (eventRecordId: number, message: string, rawXml = ""): EvtxRecord => ({
+      id: eventRecordId,
+      eventRecordId,
+      eventRecordIdText: String(eventRecordId),
+      timestamp: "",
+      timestampEpoch: null,
+      provider: "Service Control Manager",
+      channel: "System",
+      eventId: 7036,
+      level: "Information",
+      computer: "TEST-PC",
+      message,
+      eventData: [],
+      rawXml,
+      sourceLabel: "sample.evtx",
+      originKind: "event",
+    });
+    const ordinary = `Service stopped. ${"x".repeat(EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT)}`;
+    const bounded = boundUtf8WithDigest(ordinary, EVENT_LOG_ANALYSIS_MESSAGE_BYTE_LIMIT);
+    const marker = bounded.slice(bounded.lastIndexOf("…[truncated:"));
+    const invalidTimestamp = "not a timestamp";
+    const validTimestamp = "2026-08-09T12:00:00.000Z";
+    const epoch = Date.parse(validTimestamp);
+    await buildEventLogAnalysisSession({
+      records: [
+        event(7, boundary),
+        event(8, short, oversizedXml),
+        event(9, boundary, oversizedXml),
+        { ...event(10, ordinary, oversizedXml), timestamp: invalidTimestamp },
+        { ...event(11, boundary, oversizedXml), timestamp: validTimestamp },
+        { ...event(12, boundary, oversizedXml), timestamp: validTimestamp, timestampEpoch: epoch },
+        { ...event(13, short, oversizedXml), timestamp: validTimestamp, timestampEpoch: epoch },
+      ],
+      entries: [],
+      coverageGaps: [],
+    });
+
+    const sent = mocks.append.mock.calls.flatMap(([, records]) => records) as Array<{
+      record: EvtxRecord;
+      originalSerializedBytes: number | null;
+    }>;
+    expect(sent.map(({ record }) => [record.eventRecordId, record.eventRecordIdText])).toEqual([
+      [7, "7"], [8, "8"], [9, "9"], [10, "10"], [11, "11"], [12, "12"], [13, "13"],
+    ]);
+    const [complete, xmlOnly, clipped, invalidText, validText, timed, timedXmlOnly] = sent;
+    expect(complete.originalSerializedBytes).toBeNull();
+    expect(complete.record.message).toBe(boundary);
+    for (const projected of [xmlOnly, clipped, invalidText, validText, timed, timedXmlOnly]) {
+      expect(projected.originalSerializedBytes).toBeGreaterThan(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT);
+      expect(projected.record.rawXml).toBe("");
+    }
+    for (const whole of [xmlOnly, timedXmlOnly]) {
+      expect(whole.record.message).toBe(short);
+      expect(whole).not.toHaveProperty("messageOmitted");
+    }
+    const notice = "Message omitted by the analysis transport limit …[truncated:027f87c77529574b]";
+    expect(clipped).toMatchObject({ messageOmitted: true, record: { message: notice } });
+    expect(invalidText).toMatchObject({
+      messageOmitted: true,
+      record: {
+        timestamp: invalidTimestamp,
+        timestampEpoch: null,
+        message: `Message omitted by the analysis transport limit ${marker}`,
+      },
+    });
+    expect(validText).toMatchObject({
+      messageOmitted: true,
+      record: { timestamp: validTimestamp, timestampEpoch: null, message: notice },
+    });
+    expect(timed).toMatchObject({
+      messageOmitted: true,
+      record: { timestamp: validTimestamp, timestampEpoch: epoch, message: notice },
+    });
+  });
+
   it("counts a 64 MiB event exactly without stringifying or encoding the full source", async () => {
     const asciiLength = 64 * 1024 * 1024 + 1;
     const rawXmlTail = '"\\\n\ud800🙂';
@@ -313,6 +507,41 @@ describe("buildEventLogAnalysisSession", () => {
       encode.mockRestore();
     }
   }, 30_000);
+
+  it("omits clipped text-log messages for both timed and untimed entries", async () => {
+    const prefix = `Service stopped. ${" ".repeat(8134)}`;
+    const timedEntry = logEntry({
+      message: `${prefix}CaseyProbe@example.test\nThe service wrote another diagnostic line.`,
+      operationName: "x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT),
+    });
+    const unplacedEntry = { ...timedEntry, id: 8, timestamp: null, timestampDisplay: null };
+    const shortEntry = { ...timedEntry, id: 9, message: "Service stopped. CaseyProbe@example.test" };
+
+    await buildEventLogAnalysisSession({
+      records: [],
+      entries: [unplacedEntry, timedEntry, shortEntry],
+      coverageGaps: [],
+    });
+
+    const [unplaced, timed, short] = mocks.append.mock.calls.flatMap(([, , entries]) => entries) as Array<{
+      entry: LogEntry;
+      originalSerializedBytes: number | null;
+    }>;
+    for (const projected of [unplaced, timed, short]) {
+      expect(projected.originalSerializedBytes).toBeGreaterThan(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT);
+    }
+    const notice = "Message omitted by the analysis transport limit …[truncated:027f87c77529574b]";
+    expect(unplaced).toMatchObject({
+      messageOmitted: true,
+      entry: { id: unplacedEntry.id, timestamp: null, message: notice },
+    });
+    expect(timed).toMatchObject({
+      messageOmitted: true,
+      entry: { id: timedEntry.id, timestamp: timedEntry.timestamp, message: notice },
+    });
+    expect(short.entry.message).toBe(shortEntry.message);
+    expect(short).not.toHaveProperty("messageOmitted");
+  });
 
   it("projects one oversized text-log entry without mutating the source", async () => {
     const message = `Anchored sample message ${"🙂".repeat(

@@ -278,7 +278,7 @@ describe("structural correlation coverage", () => {
       totalEdges: 1,
       edgesPreview: fixtureEdges("exactPair"),
       totalUnplaced,
-      unplacedPreview: [{ origin: sessionItem(2, 1, T0).origin, reason: "missingTimestamp" }],
+      unplacedPreview: [{ origin: sessionItem(2, 1, T0).origin, reason: "missingTimestamp", message: "Session started" }],
       coverageGapSources: { sources: [], totalSources: 0 },
     });
     const status = { ...props.status, totalEdges: 1, totalUnplaced: statusTotal };
@@ -330,6 +330,7 @@ describe("structural correlation coverage", () => {
       totalUnplaced: 101,
       unplacedPreview: Array.from({ length: 100 }, (_, i) => ({
         reason: "missingTimestamp" as const,
+        message: `Processing request ${i + 1}`,
         origin: { kind: "log" as const, file: "a.log", source: "a.log", line: i + 1,
           recordId: i + 1, component: null, machine: null, bundle: null },
       })),

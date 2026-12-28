@@ -637,7 +637,15 @@ fn event_observation_keeps_distinct_undated_competitors() {
     for timeline in [build(&[], &rows), split] {
         assert_eq!(timeline.unplaced.len(), 2);
         assert_eq!(timeline.items.len(), 1);
-        let wire = serde_json::to_string(&timeline).unwrap();
+        let mut serialized = serde_json::to_value(&timeline).unwrap();
+        let mut previews = Vec::new();
+        for row in serialized["unplaced"].as_array_mut().unwrap() {
+            let message = row.as_object_mut().unwrap().remove("message").unwrap();
+            previews.push(message.as_str().unwrap().to_owned());
+        }
+        previews.sort_unstable();
+        assert_eq!(previews, ["first record", "second record"]);
+        let wire = serialized.to_string();
         assert!(!wire.contains("first record"));
         assert!(!wire.contains("second record"));
         assert!(!wire.contains("observationDigest"));
@@ -1680,6 +1688,29 @@ mod native_observation_identity {
             (selected.edges, selected.coverage_gaps)
         });
         assert_eq!(after, [expected.clone(), expected]);
+    }
+
+    #[test]
+    fn empty_append_refreshes_restored_copy_and_peer_endpoints() {
+        let (_, mut selected) = original_copy_and_peer();
+        let removed = origin_id(&selected.items.remove(0).origin);
+        let mut retained = [0, 1].map(|index| origin_id(&selected.items[index].origin));
+        assert!(!retained.contains(&removed));
+        retained.sort_unstable();
+
+        append(&mut selected, &[], &[]);
+
+        assert_eq!(selected.edges.len(), 1);
+        let edge = &selected.edges[0];
+        assert_eq!(edge.strength, TimelineCorrelationStrength::Exact);
+        let mut endpoints = [edge.from_id.as_str(), edge.to_id.as_deref().unwrap()];
+        endpoints.sort_unstable();
+        assert_eq!(endpoints, retained.each_ref().map(String::as_str));
+        assert!(edge.candidate_ids.is_empty());
+        assert_eq!(edge.evidence.len(), 2);
+        for id in retained {
+            assert!(edge.evidence.iter().any(|e| e.origin_id == id));
+        }
     }
 
     #[test]
