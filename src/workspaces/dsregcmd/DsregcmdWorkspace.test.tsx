@@ -13,6 +13,9 @@ import { analysisResult, sourceContext } from "./dsregcmd-test-fixtures";
 import { contrastRatio, readableOn } from "../../lib/color-contrast";
 import { getThemeById } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
+import { exportDsregcmdShareableBundle } from "../../lib/commands";
+
+const { exportDsregcmdBundle } = vi.hoisted(() => ({ exportDsregcmdBundle: vi.fn() }));
 
 const commandState = vi.hoisted(() => ({ canRefresh: false, canOpenSources: true }));
 const sourceActions = vi.hoisted(() => ({
@@ -25,6 +28,7 @@ const sourceActions = vi.hoisted(() => ({
 vi.mock("../../hooks/use-app-actions", () => ({
   useAppActions: () => ({
     ...sourceActions,
+    exportDsregcmdBundle,
     commandState,
     refreshActiveSource: vi.fn(),
   }),
@@ -117,12 +121,66 @@ beforeEach(() => {
   vi.clearAllMocks();
   useUiStore.setState({ currentPlatform: "windows" });
   useDsregcmdStore.getState().clear();
+  exportDsregcmdBundle.mockReset();
 });
 
 /** Matches any button the removed header row used to carry, including the old "Capture" label and the toolbar's "Capture now". */
 const NO_HEADER_BUTTONS = /^(Capture|Paste|Open (Text File|Evidence Folder))/;
 
 describe("DsregcmdWorkspace fixtures", () => {
+  it("shows where the shareable bundle was saved when its folder could not be opened", async () => {
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
+      ...sourceContext(),
+      bundlePath: "C:/fixture/private-capture",
+    });
+    exportDsregcmdBundle.mockResolvedValueOnce({ unrevealedFolderName: "dsregcmd-shareable-001" });
+    render(<DsregcmdSidebar />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));
+
+    expect(await screen.findByText("Shareable bundle saved.")).toBeInTheDocument();
+    expect(screen.getByText(
+      "Could not open the exported folder. Look for dsregcmd-shareable-001 in the destination you chose.",
+    )).toBeInTheDocument();
+    expect(screen.queryByText("Could not finish the shareable export.")).toBeNull();
+  });
+
+  it("shows an export failure without exposing a private filename", async () => {
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
+      ...sourceContext(),
+      bundlePath: "C:/fixture/capture",
+    });
+    vi.mocked(invoke).mockRejectedValueOnce("Unable to read Alice-PC.evtx");
+    exportDsregcmdBundle.mockImplementationOnce(() =>
+      exportDsregcmdShareableBundle("C:/fixture/capture", "C:/fixture/output"),
+    );
+    render(<DsregcmdSidebar />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));
+
+    expect(await screen.findByText("Could not finish the shareable export.")).toBeInTheDocument();
+    expect(screen.queryByText(/Alice-PC\.evtx/)).toBeNull();
+    expect(screen.getByText("Check the evidence capture and export destination.")).toBeInTheDocument();
+  });
+
+  it("shows an export error beside the capture action", async () => {
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
+      ...sourceContext(),
+      bundlePath: "C:/fixture/capture",
+    });
+    vi.mocked(invoke).mockRejectedValueOnce("Choose an export folder outside the evidence bundle.");
+    exportDsregcmdBundle.mockImplementationOnce(() =>
+      exportDsregcmdShareableBundle("C:/fixture/capture", "C:/fixture/output"),
+    );
+    render(<DsregcmdSidebar />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));
+
+    expect(await screen.findByText("Could not finish the shareable export.")).toBeInTheDocument();
+    expect(screen.getByText("Choose an existing export folder outside the evidence bundle.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Export shareable bundle" })).toBeEnabled();
+  });
+
   it.each([
     { mdmEnrolled: false, mdmUrlsPresent: true, label: "No enrollment (registry)", visibility: "Not enrolled" },
     { mdmEnrolled: null, mdmUrlsPresent: true, label: "URLs present", visibility: "Present" },
