@@ -13,11 +13,12 @@ import { Button, ProgressBar, Spinner, tokens } from "@fluentui/react-components
 import {
   closeEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
+  renderEventLogAnalysisReport,
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
-import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
+import { cancelActiveLoad, retainedTailChannels, sourceKeyOf, useEvtxStore } from "./evtx-store";
 import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -32,6 +33,7 @@ import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { EvtxViewBar } from "./EvtxViewBar";
+import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
 import { groupedLinkedRecords } from "./evtx-group-links";
@@ -274,6 +276,7 @@ function useStableRecordMembership<T>(records: T[]): T[] {
 export function EventLogWorkspace() {
   useClearTimeRangeOnEscape();
   const sourceMode = useEvtxStore((s) => s.sourceMode);
+  const remoteMachine = useEvtxStore((s) => s.remoteMachine);
   const timeWindow = useEvtxStore((s) => s.timeWindow);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const loadError = useEvtxStore((s) => s.loadError);
@@ -493,6 +496,44 @@ export function EventLogWorkspace() {
       status.totalItems + status.totalUnplaced !== snapshot.records.length + snapshot.entries.length) return null;
     return currentAnalysis;
   }, [currentAnalysis]);
+  const reportChannels = useMemo(() => {
+    if (isLoading || sourceMode === null) return [];
+    // A stopped read can retain rows without marking their channel as loaded.
+    return sourceMode === "live"
+      ? retainedTailChannels({ loadedChannels, records })
+      : channels.map(({ name }) => name);
+  }, [isLoading, sourceMode, loadedChannels, records, channels]);
+  const renderReport = useMemo(() => {
+    if (!linkAnalysis || sourceMode === null) return undefined;
+    const { snapshot, status } = linkAnalysis;
+    const scope = eventLogReportScope(
+      sourceMode === "live" && remoteMachine !== null ? "remote" : sourceMode,
+      visibleInput,
+      reportChannels,
+    );
+    if (!scope) return undefined;
+    // A refused open advances the generation but leaves the published session intact.
+    const checkCurrent = () => {
+      if (analysisPumpRef.current.publishedSessionId !== status.sessionId ||
+        useEvtxStore.getState().loadGeneration !== loadGeneration) {
+        throw new Error("Analysis changed while preparing the report");
+      }
+    };
+    return async (signal?: AbortSignal) => {
+      checkCurrent();
+      // Archived text rows occupy positions in the submitted input, even when skipped here.
+      const inputOrdinals: number[] = [];
+      snapshot.records.forEach((row, index) => {
+        if (isWindowsEvent(row)) inputOrdinals.push(index);
+      });
+      const markdown = await renderEventLogAnalysisReport({
+        sessionId: status.sessionId, revision: status.revision, totalEdges: status.totalEdges,
+        inputOrdinals, scope, coverageGaps: snapshot.coverageGaps,
+      }, signal);
+      checkCurrent();
+      return markdown;
+    };
+  }, [linkAnalysis, sourceMode, remoteMachine, loadGeneration, visibleInput, reportChannels]);
   const showTableLinks = activeView === "table" && columnOrder.includes("links");
   const linkScope = useMemo(() => {
     if (!showTableLinks || !linkAnalysis) return null;
@@ -734,7 +775,6 @@ export function EventLogWorkspace() {
   // when the operator is most likely to widen a filter. The store records which source a completed
   // load belonged to, in the same tick the load ends, so a replayed change that starts reading
   // straight away cannot be rendered before it is known that the first load finished.
-  const remoteMachine = useEvtxStore((s) => s.remoteMachine);
   const sourcePaths = useEvtxStore((s) => s.sourcePaths);
   const completedSourceKey = useEvtxStore((s) => s.completedSourceKey);
   const sourceKey = sourceKeyOf({ sourceMode, remoteMachine, sourcePaths });
@@ -952,7 +992,7 @@ export function EventLogWorkspace() {
       )}
       {isLoading && <ProgressBar style={{ width: "100%", flexShrink: 0 }} />}
       <EvtxViewStrip />
-      <EvtxViewBar nowEpoch={nowEpoch} />
+      <EvtxViewBar nowEpoch={nowEpoch} renderReport={renderReport} />
       <EvtxFilterBar nowEpoch={nowEpoch} />
       <EvtxFilterChips
         visibleCount={visibleRecords.length}

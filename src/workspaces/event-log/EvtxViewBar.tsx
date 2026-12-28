@@ -9,6 +9,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -54,7 +55,9 @@ import {
   type FluentIcon,
 } from "@fluentui/react-icons";
 import { save } from "@tauri-apps/plugin-dialog";
+import { writeEventLogMarkdownReport } from "../../lib/commands";
 import { getLogListMetrics } from "../../lib/log-accessibility";
+import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import {
   availableColumns,
@@ -179,8 +182,7 @@ const SUBSET_TITLE =
 const SUBSET_REMOTE_REASON = "Not available for remote sources.";
 
 /**
- * The records the list shows, in the order it shows them. Every export reads this, so a file can
- * never quietly differ from the view.
+ * Raw exports and EVTX subsets use the records the list shows, in the order it shows them.
  */
 function visibleRecordsInListOrder(
   state: ReturnType<typeof useEvtxStore.getState>,
@@ -209,9 +211,11 @@ function visibleRecordsInListOrder(
 interface EvtxViewBarProps {
   /** The workspace clock snapshot, so an export selects the same records the list shows. */
   nowEpoch: number;
+  /** Available only for the workspace's current finalized analysis. */
+  renderReport?: (signal: AbortSignal) => Promise<string>;
 }
 
-export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
+export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
   const styles = useStyles();
   const activeText = useEvtxActiveTextColor();
   const logListFontSize = useUiStore((s) => s.logListFontSize);
@@ -299,6 +303,10 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
   // before the dialog opens and cleared in `finally`, so it covers the dialog and the session
   // together, and a thrown dialog error cannot leave it set.
   const exportPendingRef = useRef(false);
+  const [reportStage, setReportStage] = useState<"dialog" | "rendering" | "writing" | null>(null);
+  const reportAbortRef = useRef<AbortController | null>(null);
+  // Retire the request on every committed renderer change, even if the old renderer returns.
+  useLayoutEffect(() => () => reportAbortRef.current?.abort(), [renderReport]);
 
   // EVTX subset (spec 8.17). Windows only, and not for a remote source until remote export is
   // verified. Capture the plan once so filtering or tail updates cannot change the selection.
@@ -315,6 +323,7 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
     setExportError(null);
   };
   const openSubsetDialog = () => {
+    if (exportPendingRef.current) return;
     clearExportFeedback();
     const state = useEvtxStore.getState();
     const visible = visibleRecordsInListOrder(state, nowEpoch);
@@ -423,6 +432,63 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
       exportPendingRef.current = false;
       exportAbortRef.current = null;
       setIsExporting(false);
+    }
+  };
+
+  const exportReport = async () => {
+    if (!renderReport || exportPendingRef.current) return;
+    exportPendingRef.current = true;
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
+    clearExportFeedback();
+    setReportStage("dialog");
+    try {
+      const path = await save({
+        defaultPath: "events.md",
+        filters: [{ name: "Markdown report", extensions: ["md"] }],
+      });
+      if (!path) return;
+      controller.signal.throwIfAborted();
+      setReportStage("rendering");
+      announce("Export started");
+      setExportState("Preparing Markdown report...");
+      const contents = await renderReport(controller.signal);
+      controller.signal.throwIfAborted();
+
+      // Protect loaded evidence even when a filter hid it or the source list omitted its file.
+      const state = useEvtxStore.getState();
+      const sourcePaths = new Set(state.sourcePaths);
+      if (state.sourceMode !== "live") {
+        for (const { sourceLabel } of state.records) if (sourceLabel) sourcePaths.add(sourceLabel);
+      }
+      for (const { filePath, retiredSource } of useLogStore.getState().entries) {
+        if (filePath) sourcePaths.add(filePath);
+        if (retiredSource?.path) sourcePaths.add(retiredSource.path);
+      }
+      for (const { filePath } of useUiStore.getState().openTabs) {
+        if (filePath) sourcePaths.add(filePath);
+      }
+
+      // Once the native write starts it cannot be cancelled.
+      reportAbortRef.current = null;
+      setReportStage("writing");
+      setExportState("Saving Markdown report...");
+      await writeEventLogMarkdownReport(path, contents, [...sourcePaths]);
+      setExportState("Markdown report saved");
+      announce("Markdown report saved");
+    } catch (error) {
+      if (controller.signal.aborted) {
+        setExportState("Export cancelled");
+        announce("Export cancelled");
+      } else {
+        setExportState(null);
+        announce("");
+        setExportError(`Export failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } finally {
+      reportAbortRef.current = null;
+      exportPendingRef.current = false;
+      setReportStage(null);
     }
   };
 
@@ -564,11 +630,11 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
         >
           {exportState}
         </div>
-        {isExporting && (
+        {(isExporting || reportStage === "rendering") && (
           <Button
             size="small"
             appearance="subtle"
-            onClick={() => exportAbortRef.current?.abort()}
+            onClick={() => (reportAbortRef.current ?? exportAbortRef.current)?.abort()}
           >
             Cancel export
           </Button>
@@ -745,7 +811,7 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
               ref={exportTriggerRef}
               size="small"
               appearance="outline"
-              disabled={isExporting}
+              disabled={isExporting || reportStage !== null}
               title={EXPORT_TITLE}
               style={small}
             >
@@ -759,6 +825,9 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
                   {format.label}
                 </MenuItem>
               ))}
+              <MenuItem disabled={!renderReport} onClick={() => void exportReport()}>
+                Markdown report
+              </MenuItem>
               {subsetSupported && (
                 <>
                   <MenuDivider />

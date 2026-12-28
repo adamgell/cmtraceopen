@@ -5,6 +5,7 @@
 //! them into compact timeline and diagnosis models, and expose the finalized timeline by page.
 
 mod origin_lookup;
+pub mod report;
 
 pub use origin_lookup::EventLogAnalysisTimelineOriginPage;
 use origin_lookup::OriginIndex;
@@ -20,7 +21,8 @@ use cmtraceopen_parser::diagnosis::{
 };
 use cmtraceopen_parser::models::log_entry::LogEntry;
 use cmtraceopen_parser::unified_timeline::{
-    TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem, UnifiedTimeline, UnplacedItem,
+    TimelineCorrelationEdge, TimelineCoverageGap, TimelineItem, TimelineSeverity, UnifiedTimeline,
+    UnplacedItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +42,7 @@ use super::timeline::{
 };
 use crate::state::app_state::AppState;
 
+const RECORD_IDENTITY_SOURCE: &str = "event-record-identity";
 const MAX_ANALYSIS_TIMELINE_PAGE_ITEMS: usize = 1_000;
 const MAX_ANALYSIS_TIMELINE_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ANALYSIS_TIMELINE_PREVIEW_BYTES: usize = 512 * 1024;
@@ -177,6 +180,7 @@ pub struct EventLogAnalysisEdgePage {
 pub(crate) type SharedEventLogAnalysisSession = Arc<Mutex<EventLogAnalysisSession>>;
 
 pub(crate) struct EventLogAnalysisSessionEntry {
+    owner: SessionOwner,
     session: SharedEventLogAnalysisSession,
     last_access: Instant,
 }
@@ -229,6 +233,8 @@ pub(crate) struct EventLogAnalysisSession {
     builder: Option<TimelineBuilder>,
     timeline: Option<UnifiedTimeline>,
     origin_index: OriginIndex,
+    // Record ordinals include archived text. Unplaced timeline rows omit their level.
+    record_levels: Vec<TimelineSeverity>,
     finalized_timeline_counts: (usize, usize, usize),
     diagnosis_events: EventDiagnosisAccumulator,
     diagnosis_text_findings: Vec<DiagnosisFinding>,
@@ -237,6 +243,7 @@ pub(crate) struct EventLogAnalysisSession {
     omitted_text_finding_bytes: usize,
     identity_gap_counts: BTreeMap<String, usize>,
     diagnosis_input_gap_counts: BTreeMap<String, usize>,
+    diagnosis_coverage_digest: Option<[u8; 32]>,
     projected_row_count: usize,
     projected_original_bytes: u64,
     projected_retained_bytes: u64,
@@ -258,6 +265,7 @@ impl EventLogAnalysisSession {
             builder: Some(TimelineBuilder::default()),
             timeline: None,
             origin_index: OriginIndex::default(),
+            record_levels: Vec::new(),
             finalized_timeline_counts: (0, 0, 0),
             diagnosis_events: EventDiagnosisAccumulator::new(
                 relevant_event_limit,
@@ -269,6 +277,7 @@ impl EventLogAnalysisSession {
             omitted_text_finding_bytes: 0,
             identity_gap_counts: BTreeMap::new(),
             diagnosis_input_gap_counts: BTreeMap::new(),
+            diagnosis_coverage_digest: None,
             projected_row_count: 0,
             projected_original_bytes: 0,
             projected_retained_bytes: 0,
@@ -343,6 +352,8 @@ impl EventLogAnalysisSession {
                     .projected_retained_bytes
                     .saturating_add(usize_to_u64(retained_bytes));
             }
+            self.record_levels
+                .push(super::timeline::severity_of(record.level));
             if matches!(record.origin_kind, EvtxOriginKind::Event) {
                 if let DiagnosisRecordIdentity::Malformed { detail } = &identity {
                     *self.identity_gap_counts.entry(detail.clone()).or_default() += 1;
@@ -524,7 +535,7 @@ impl EventLogAnalysisSession {
                 .coverage_gaps
                 .extend(self.identity_gap_counts.iter().map(|(detail, count)| {
                     TimelineCoverageGap {
-                        source: "event-record-identity".to_string(),
+                        source: RECORD_IDENTITY_SOURCE.to_string(),
                         reason: grouped_identity_gap_detail(detail, *count),
                     }
                 }));
@@ -840,6 +851,45 @@ impl EventLogAnalysisSession {
         Ok(page)
     }
 
+    // Coverage arrives separately from the immutable timeline. Bind its ordered
+    // fields without keeping a second copy of the supplied source names and reasons.
+    fn coverage_digest(gaps: &[EvtxCoverageGap]) -> Result<[u8; 32], String> {
+        use sha2::Digest;
+        validate_diagnosis_coverage_gaps(gaps)?;
+        let bytes = serde_json::to_vec(gaps)
+            .map_err(|_| "Could not encode diagnosis coverage".to_string())?;
+        Ok(sha2::Sha256::digest(bytes).into())
+    }
+
+    fn diagnosis_snapshot_for_coverage(
+        &mut self,
+        gaps: &[EvtxCoverageGap],
+    ) -> Result<DiagnosisSnapshot, String> {
+        let digest = Self::coverage_digest(gaps)?;
+        if self
+            .diagnosis_coverage_digest
+            .is_some_and(|bound| bound != digest)
+        {
+            return Err("Analysis coverage changed".into());
+        }
+        let snapshot = self.diagnosis_snapshot()?;
+        self.diagnosis_coverage_digest = Some(digest);
+        Ok(snapshot)
+    }
+
+    fn prepare_published_report(
+        &self,
+        revision: u64,
+        input_ordinals: &[usize],
+        scope: report::ReportScope,
+        gaps: &[EvtxCoverageGap],
+    ) -> Result<report::PreparedReport, String> {
+        if self.diagnosis_coverage_digest != Some(Self::coverage_digest(gaps)?) {
+            return Err("Report coverage does not match the diagnosis".into());
+        }
+        report::prepare_report_for_ordinals(self, revision, input_ordinals, scope)
+    }
+
     fn diagnosis_snapshot(&self) -> Result<DiagnosisSnapshot, String> {
         let timeline = self.finalized_timeline()?;
         let mut snapshot = DiagnosisSnapshot {
@@ -893,7 +943,7 @@ impl EventLogAnalysisSession {
                 .coverage_gaps
                 .iter()
                 .filter(|gap| {
-                    gap.source != "event-record-identity"
+                    gap.source != RECORD_IDENTITY_SOURCE
                         && gap.source != TIMELINE_ITEM_PROJECTION_SOURCE
                         && gap.source != TIMELINE_MESSAGE_PROJECTION_SOURCE
                         && gap.source != TIMELINE_TRANSPORT_PROJECTION_SOURCE
@@ -1836,6 +1886,7 @@ fn insert_analysis_session(
     sessions: &mut EventLogAnalysisSessionRegistry,
     id: String,
     session: SharedEventLogAnalysisSession,
+    owner: SessionOwner,
     now: Instant,
 ) -> Result<(), String> {
     prune_stale_analysis_sessions(sessions, now);
@@ -1847,6 +1898,7 @@ fn insert_analysis_session(
     sessions.insert(
         id,
         EventLogAnalysisSessionEntry {
+            owner,
             session,
             last_access: now,
         },
@@ -1857,12 +1909,16 @@ fn insert_analysis_session(
 fn access_analysis_session(
     sessions: &mut EventLogAnalysisSessionRegistry,
     session_id: &str,
+    owner: &SessionOwner,
     now: Instant,
 ) -> Option<SharedEventLogAnalysisSession> {
-    let session = sessions.get_mut(session_id).map(|entry| {
-        entry.last_access = now;
-        entry.session.clone()
-    })?;
+    let session = sessions
+        .get_mut(session_id)
+        .filter(|entry| &entry.owner == owner)
+        .map(|entry| {
+            entry.last_access = now;
+            entry.session.clone()
+        })?;
     prune_stale_analysis_sessions(sessions, now);
     Some(session)
 }
@@ -1875,22 +1931,25 @@ fn access_analysis_session(
 fn find_session_in(
     sessions: &Mutex<EventLogAnalysisSessionRegistry>,
     session_id: &str,
+    owner: &SessionOwner,
 ) -> Result<SharedEventLogAnalysisSession, String> {
     validate_session_id(session_id)?;
     let mut guard = sessions
         .lock()
         .map_err(|_| "event-log analysis session registry lock was poisoned".to_string())?;
-    access_analysis_session(&mut guard, session_id, Instant::now())
+    access_analysis_session(&mut guard, session_id, owner, Instant::now())
         .ok_or_else(|| "event-log analysis session was not found".to_string())
 }
 
 #[tauri::command]
 pub fn evtx_create_analysis_session(
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogAnalysisSessionStatus, String> {
     let id = uuid::Uuid::new_v4().to_string();
     let session = EventLogAnalysisSession::new(id.clone());
     let status = session.status();
+    let owner = session_owner(&webview);
     let mut sessions = state
         .event_log_analysis_sessions
         .lock()
@@ -1899,6 +1958,7 @@ pub fn evtx_create_analysis_session(
         &mut sessions,
         id,
         Arc::new(Mutex::new(session)),
+        owner,
         Instant::now(),
     )?;
     Ok(status)
@@ -1909,11 +1969,13 @@ pub async fn evtx_append_analysis_chunk(
     session_id: String,
     records: Vec<EventLogAnalysisRecordInput>,
     entries: Vec<EventLogAnalysisLogEntryInput>,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogAnalysisSessionStatus, String> {
+    let owner = session_owner(&webview);
     let sessions = Arc::clone(&state.event_log_analysis_sessions);
     tokio::task::spawn_blocking(move || {
-        find_session_in(&sessions, &session_id)?
+        find_session_in(&sessions, &session_id, &owner)?
             .lock()
             .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
             .append_inputs(records, entries)
@@ -1925,11 +1987,13 @@ pub async fn evtx_append_analysis_chunk(
 #[tauri::command]
 pub async fn evtx_finalize_analysis_session(
     session_id: String,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogAnalysisSessionStatus, String> {
+    let owner = session_owner(&webview);
     let sessions = Arc::clone(&state.event_log_analysis_sessions);
     tokio::task::spawn_blocking(move || {
-        find_session_in(&sessions, &session_id)?
+        find_session_in(&sessions, &session_id, &owner)?
             .lock()
             .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
             .finalize()
@@ -1943,11 +2007,13 @@ pub async fn evtx_query_analysis_timeline(
     session_id: String,
     offset: u64,
     limit: u32,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogAnalysisTimelinePage, String> {
+    let owner = session_owner(&webview);
     let sessions = Arc::clone(&state.event_log_analysis_sessions);
     tokio::task::spawn_blocking(move || {
-        find_session_in(&sessions, &session_id)?
+        find_session_in(&sessions, &session_id, &owner)?
             .lock()
             .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
             .page(offset, limit)
@@ -1962,11 +2028,13 @@ pub async fn evtx_query_analysis_timeline_window(
     start_ms: i64,
     end_ms: i64,
     limit: u32,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogAnalysisTimelineWindow, String> {
+    let owner = session_owner(&webview);
     let sessions = Arc::clone(&state.event_log_analysis_sessions);
     tokio::task::spawn_blocking(move || {
-        find_session_in(&sessions, &session_id)?
+        find_session_in(&sessions, &session_id, &owner)?
             .lock()
             .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
             .window(start_ms, end_ms, limit)
@@ -1982,11 +2050,13 @@ pub async fn evtx_query_analysis_timeline_origins(
     origin_ids: Vec<String>,
     offset: u32,
     occurrence_offset: u32,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogAnalysisTimelineOriginPage, String> {
+    let owner = session_owner(&webview);
     let sessions = Arc::clone(&state.event_log_analysis_sessions);
     tokio::task::spawn_blocking(move || {
-        find_session_in(&sessions, &session_id)?
+        find_session_in(&sessions, &session_id, &owner)?
             .lock()
             .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
             .timeline_origins(revision, &origin_ids, offset, occurrence_offset)
@@ -2000,11 +2070,13 @@ pub async fn evtx_query_analysis_gap_sources(
     session_id: String,
     revision: u64,
     offset: u64,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogAnalysisCoverageGapSourcePage, String> {
+    let owner = session_owner(&webview);
     let sessions = Arc::clone(&state.event_log_analysis_sessions);
     tokio::task::spawn_blocking(move || {
-        find_session_in(&sessions, &session_id)?
+        find_session_in(&sessions, &session_id, &owner)?
             .lock()
             .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
             .coverage_gap_source_page(revision, offset)
@@ -2018,11 +2090,13 @@ pub async fn evtx_query_analysis_edges(
     session_id: String,
     offset: u64,
     limit: u32,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogAnalysisEdgePage, String> {
+    let owner = session_owner(&webview);
     let sessions = Arc::clone(&state.event_log_analysis_sessions);
     tokio::task::spawn_blocking(move || {
-        find_session_in(&sessions, &session_id)?
+        find_session_in(&sessions, &session_id, &owner)?
             .lock()
             .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
             .edge_page(offset, limit)
@@ -2035,19 +2109,20 @@ pub async fn evtx_query_analysis_edges(
 pub async fn evtx_diagnose_analysis_session(
     session_id: String,
     coverage_gaps: Option<Vec<EvtxCoverageGap>>,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<DiagnosisSummary, String> {
     let coverage_gaps = coverage_gaps.unwrap_or_default();
-    validate_diagnosis_coverage_gaps(&coverage_gaps)?;
     // Everything below the handle clone belongs off the async executor: the registry lookup runs the
     // stale-session prune, and the snapshot clones the bounded event projection, the text findings
     // and the identity findings. Only the handles are taken here, before the first await.
+    let owner = session_owner(&webview);
     let sessions = Arc::clone(&state.event_log_analysis_sessions);
     tokio::task::spawn_blocking(move || {
-        let snapshot = find_session_in(&sessions, &session_id)?
+        let snapshot = find_session_in(&sessions, &session_id, &owner)?
             .lock()
             .map_err(|_| "event-log analysis session lock was poisoned".to_string())?
-            .diagnosis_snapshot()?;
+            .diagnosis_snapshot_for_coverage(&coverage_gaps)?;
         // The session guard was released with the statement above, so the summary runs without it.
         Ok(snapshot.summarize(coverage_gaps))
     })
@@ -2058,15 +2133,88 @@ pub async fn evtx_diagnose_analysis_session(
 #[tauri::command]
 pub fn evtx_close_analysis_session(
     session_id: String,
+    webview: tauri::Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    validate_session_id(&session_id)?;
-    state
-        .event_log_analysis_sessions
+    close_session_in(
+        &state.event_log_analysis_sessions,
+        &session_id,
+        &session_owner(&webview),
+    )
+}
+
+type SessionOwner = (String, String);
+
+fn session_owner(webview: &tauri::Webview) -> SessionOwner {
+    (
+        webview.window().label().to_owned(),
+        webview.label().to_owned(),
+    )
+}
+
+fn close_session_in(
+    sessions: &Mutex<EventLogAnalysisSessionRegistry>,
+    id: &str,
+    owner: &SessionOwner,
+) -> Result<(), String> {
+    validate_session_id(id)?;
+    let mut guard = sessions
         .lock()
-        .map_err(|_| "event-log analysis session registry lock was poisoned".to_string())?
-        .remove(&session_id);
+        .map_err(|_| "event-log analysis session registry lock was poisoned")?;
+    if guard.get(id).is_some_and(|entry| &entry.owner == owner) {
+        guard.remove(id);
+    }
     Ok(())
+}
+
+fn retire_analysis_sessions(
+    registry: &mut EventLogAnalysisSessionRegistry,
+    window: &str,
+    webview: Option<&str>,
+) {
+    registry.retain(|_, entry| {
+        entry.owner.0 != window || webview.is_some_and(|label| entry.owner.1 != label)
+    });
+}
+
+pub(crate) fn retire_analysis_owner(state: &AppState, window: &str, webview: Option<&str>) {
+    match state.event_log_analysis_sessions.lock() {
+        Ok(mut registry) => retire_analysis_sessions(&mut registry, window, webview),
+        Err(_) => {
+            log::error!("event-log analysis session registry lock was poisoned during teardown")
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn evtx_render_analysis_report(
+    webview: tauri::Webview,
+    session_id: String,
+    revision: u64,
+    input_ordinals: Vec<usize>,
+    scope: report::ReportScope,
+    coverage_gaps: Vec<EvtxCoverageGap>,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let owner = session_owner(&webview);
+    let sessions = Arc::clone(&state.event_log_analysis_sessions);
+    tokio::task::spawn_blocking(move || {
+        let session = find_session_in(&sessions, &session_id, &owner)?;
+        let prepared = {
+            let guard = session
+                .lock()
+                .map_err(|_| "event-log analysis session lock was poisoned")?;
+            guard.prepare_published_report(revision, &input_ordinals, scope, &coverage_gaps)?
+        };
+        let markdown = prepared.render(coverage_gaps)?;
+        let current = find_session_in(&sessions, &session_id, &owner)?;
+        if !Arc::ptr_eq(&session, &current) {
+            return Err("Analysis session changed".into());
+        }
+        Ok(markdown)
+    })
+    .await
+    .map_err(|_| "Analysis report task failed".to_string())?
 }
 
 #[cfg(test)]
@@ -2078,6 +2226,7 @@ mod tests {
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
 
     mod remote_publication;
+    mod report;
 
     fn record(id: u64, timestamp: i64, message: &str) -> EvtxRecord {
         EvtxRecord {
@@ -2146,6 +2295,7 @@ mod tests {
         sessions.insert(
             "requested".into(),
             EventLogAnalysisSessionEntry {
+                owner: ("main".into(), "events".into()),
                 session: shared_session("requested"),
                 last_access: stale,
             },
@@ -2153,12 +2303,19 @@ mod tests {
         sessions.insert(
             "other".into(),
             EventLogAnalysisSessionEntry {
+                owner: ("main".into(), "events".into()),
                 session: shared_session("other"),
                 last_access: stale,
             },
         );
 
-        assert!(access_analysis_session(&mut sessions, "requested", now).is_some());
+        assert!(access_analysis_session(
+            &mut sessions,
+            "requested",
+            &("main".into(), "events".into()),
+            now
+        )
+        .is_some());
         assert!(sessions.contains_key("requested"));
         assert!(!sessions.contains_key("other"));
         assert_eq!(sessions["requested"].last_access, now);
@@ -2170,12 +2327,20 @@ mod tests {
         let mut sessions = EventLogAnalysisSessionRegistry::new();
         for index in 0..MAX_ANALYSIS_SESSIONS {
             let id = format!("session-{index}");
-            insert_analysis_session(&mut sessions, id.clone(), shared_session(&id), now).unwrap();
+            insert_analysis_session(
+                &mut sessions,
+                id.clone(),
+                shared_session(&id),
+                ("main".into(), "events".into()),
+                now,
+            )
+            .unwrap();
         }
         assert!(insert_analysis_session(
             &mut sessions,
             "overflow".into(),
             shared_session("overflow"),
+            ("main".into(), "events".into()),
             now,
         )
         .unwrap_err()
@@ -2188,6 +2353,7 @@ mod tests {
             &mut sessions,
             "replacement".into(),
             shared_session("replacement"),
+            ("main".into(), "events".into()),
             now,
         )
         .unwrap();
@@ -4237,9 +4403,6 @@ mod screenshot_replies {
         let page_size = input["pageSize"].as_u64().unwrap() as u32;
         let session_id = input["sessionId"].as_str().unwrap().to_string();
 
-        // The validation evtx_diagnose_analysis_session runs before it touches the session.
-        validate_diagnosis_coverage_gaps(&gaps).unwrap();
-
         let mut session = EventLogAnalysisSession::new(session_id.clone());
         let create = session.status();
         let mut append = Vec::new();
@@ -4266,7 +4429,7 @@ mod screenshot_replies {
             }
         }
         let diagnosis = session
-            .diagnosis_snapshot()
+            .diagnosis_snapshot_for_coverage(&gaps)
             .unwrap()
             .summarize(gaps.clone());
 

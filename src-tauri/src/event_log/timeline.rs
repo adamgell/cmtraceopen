@@ -35,7 +35,7 @@ pub(crate) const TIMELINE_MESSAGE_PROJECTION_SOURCE: &str = "timeline-message-pr
 /// decoded form. Information is the resting state, matching how the decoder treats a level it does
 /// not recognise.
 ///
-fn severity_of(level: EvtxLevel) -> TimelineSeverity {
+pub(super) fn severity_of(level: EvtxLevel) -> TimelineSeverity {
     match level {
         EvtxLevel::Critical => TimelineSeverity::Critical,
         EvtxLevel::Error => TimelineSeverity::Error,

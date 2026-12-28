@@ -777,6 +777,58 @@ pub fn reject_source_destination(
     Ok(())
 }
 
+pub(crate) fn write_markdown_report(
+    path: &Path,
+    contents: &str,
+    source_paths: &[String],
+) -> Result<(), String> {
+    let validate = || {
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            return Err("The report destination must be a .md file".to_owned());
+        }
+        #[cfg(windows)]
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains(':'))
+        {
+            return Err("The report destination cannot be a file stream".to_owned());
+        }
+        reject_source_destination(source_paths, Some(path))
+    };
+    validate()?;
+    write_to_staged_destination(
+        path,
+        |file| {
+            file.write_all(contents.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("cannot write Markdown report: {error}"))?;
+            Ok(ExportStats {
+                bytes: contents.len() as u64,
+                records: 0,
+            })
+        },
+        validate,
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn evtx_write_markdown_report(
+    path: String,
+    contents: String,
+    source_paths: Vec<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        write_markdown_report(Path::new(&path), &contents, &source_paths)
+    })
+    .await
+    .map_err(|_| "Markdown report write task failed".to_owned())?
+}
+
 /// Writes records to an already-open sink.
 pub fn write_records<W: Write + ?Sized>(
     writer: &mut W,
