@@ -305,14 +305,20 @@ describe("what it draws", () => {
   });
 
   it("says so, in a frame, when no row has a position, and offers no slider", () => {
-    mount({ chains: [chain("D", "exact", null, null)], selectedId: "D", window: null });
+    const sizes = correlationSizes(20);
+    const { container, box } = mount({ chains: [chain("D", "exact", null, null)], selectedId: "D", window: null }, sizes);
+    container.style.width = "180px";
     expect(screen.getByTestId("overview-box")).toHaveTextContent(
       "No row has a loaded timeline position, so there is nothing to show here.",
     );
     expect(screen.queryByRole("slider")).toBeNull();
     expect(screen.getByTestId("overview-caption")).not.toHaveTextContent(/drag the band to zoom|·/);
-    expect(screen.getByTestId("overview-box").style.height).toBe("48px");
-    expect(screen.getByTestId("overview-box").textContent).not.toMatch(/no timestamp|not placed/i);
+    // jsdom cannot measure wrapping. The frame must grow when the explanation needs more lines.
+    expect(box.style.fontSize).toBe(`${sizes.lane}px`);
+    expect(box.style.minHeight).toBe("48px");
+    expect(box.style.height).toBe("");
+    expect(getComputedStyle(box).whiteSpace).not.toBe("nowrap");
+    expect(box.textContent).not.toMatch(/no timestamp|not placed/i);
   });
 
   it("draws the bars with no band, and says why, when the selected row has no position", () => {
@@ -391,6 +397,30 @@ describe("the slider", () => {
     expect(screen.getByTestId("overview-caption")).toHaveTextContent("drag the band to zoom");
     expect(key(slider, "ArrowRight")).toBe(false);
     expect(lastWindow()).toEqual(win(1, 11));
+  });
+
+  it.each([false, true])("preserves keyboard focus through a position refresh unless moved away (%s)", (moveAway) => {
+    const ref: { current: HTMLDivElement | null } = { current: null };
+    const { rerenderWith } = mount({ ref, selectedId: "B", window: win(40, 60) });
+    const other = render(<button type="button">Another control</button>).getByRole("button");
+    const slider = screen.getByRole("slider");
+    slider.focus();
+    expect(document.activeElement).toBe(slider);
+
+    const missing = chains.map((row) => row.id === "B" ? { ...row, startMs: null, endMs: null } : row);
+    rerenderWith({ chains: missing, window: null });
+    const fallback = screen.getByRole("img", { name: /selected row has no loaded timeline position/i });
+    expect(ref.current).toBe(screen.getByTestId("correlation-overview"));
+    expect(document.activeElement).toBe(fallback);
+    expect(fallback).not.toHaveAttribute("tabindex", "0");
+    expect(key(fallback, "ArrowRight")).toBe(true);
+
+    if (moveAway) other.focus();
+    rerenderWith({ chains, window: win(40, 60) });
+    const restored = screen.getByRole("slider", { name: "Zoom window of the lane plot" });
+    expect(ref.current).toBe(screen.getByTestId("correlation-overview"));
+    expect(document.activeElement).toBe(moveAway ? other : restored);
+    expect(onWindowChange).not.toHaveBeenCalled();
   });
 
   it("is one named slider whose value text is the band's two ends and width", () => {
@@ -484,6 +514,45 @@ describe("dragging with the pointer", () => {
     const calls = onWindowChange.mock.calls.length;
     move(box, grab + 200, 0);
     expect(onWindowChange.mock.calls.length).toBe(calls);
+  });
+
+  it("keeps dragging and restores the press on Escape after two delayed parent updates", () => {
+    const { box, rerenderWith } = mount({ window });
+    const x = xOf(window.startMs) + 20;
+    down(box, x);
+    move(box, x + 10);
+    const first = requireFixture(lastWindow());
+    move(box, x + 20);
+    const second = requireFixture(lastWindow());
+    expect(second.startMs).toBeGreaterThan(first.startMs);
+
+    // Recreating unchanged coverage must not interrupt delayed parent feedback.
+    rerenderWith({ chains: chains.map((row) => ({ ...row })), window: { ...first } });
+    rerenderWith({ chains: chains.map((row) => ({ ...row })), window: { ...second } });
+    move(box, x + 30);
+    expect.soft(onWindowChange).toHaveBeenCalledTimes(3);
+    expect.soft(requireFixture(lastWindow()).startMs).toBeGreaterThan(second.startMs);
+    expect(key(box, "Escape")).toBe(false);
+    expect(lastWindow()).toEqual(window);
+  });
+
+  it("keeps dragging through parent feedback but ignores a move and release after replacement", () => {
+    const { box, rerenderWith } = mount({ window });
+    const x = xOf(window.startMs) + 20;
+    down(box, x);
+    move(box, x + 10);
+    const first = requireFixture(lastWindow());
+    rerenderWith({ window: { ...first } });
+    move(box, x + 20);
+    expect(onWindowChange).toHaveBeenCalledTimes(2);
+    expect(requireFixture(lastWindow()).startMs).toBeGreaterThan(first.startMs);
+
+    const replacement = win(40, 60);
+    rerenderWith({ window: replacement });
+    expect(box).toHaveAttribute("aria-valuetext", bandValueText(replacement, "utc"));
+    move(box, x + 30);
+    up(box, x + 40);
+    expect(onWindowChange).toHaveBeenCalledTimes(2);
   });
 
   it("pans to the release position without an intermediate move", () => {
@@ -626,6 +695,48 @@ describe("dragging with the pointer", () => {
     expect(onWindowChange).not.toHaveBeenCalled();
   });
 
+  it.each(["Escape", "pointer"] as const)("retires a pan when refreshed coverage restores an unseen intermediate window (%s)", (event) => {
+    const manual = win(50, 200);
+    const restored = win(-25, 125);
+    const { box, rerenderWith } = mount({ selectedId: "A", window: manual });
+    const grab = xOf(T0 + 125 * S);
+    down(box, grab);
+    move(box, LEFT - 1);
+    expect(lastWindow()).toEqual(restored);
+    move(box, grab);
+    expect(lastWindow()).toEqual(manual);
+    // The parent coalesces both moves into the original range.
+    rerenderWith({ window: { ...manual } });
+    expect(onWindowChange).toHaveBeenCalledTimes(2);
+    onWindowChange.mockClear();
+
+    const refreshed = chains.map((row) => row.id === "D" ? chain("D", "coverageBlocked", 170, 190) : row);
+    expect(overviewDomain(refreshed)).toEqual(domain);
+    rerenderWith({ chains: refreshed, window: restored });
+    expect(box).toHaveAttribute("aria-valuetext", bandValueText(restored, "utc"));
+    if (event === "Escape") expect(key(box, event)).toBe(false);
+    move(box, grab + 30);
+    up(box, grab + 40);
+    expect(onWindowChange).not.toHaveBeenCalled();
+  });
+
+  it("does not restore a stale zoom on Escape after coverage refresh replaces the window", () => {
+    const { box, rerenderWith } = mount({ selectedId: "B", window: win(40, 60) });
+    down(box, xOf(T0 + 50 * S));
+    expect(box).toHaveFocus();
+
+    // D gains a position inside the domain. B keeps its span but the parent resets its zoom.
+    const refreshed = chains.map((row) =>
+      row.id === "D" ? chain("D", "coverageBlocked", 170, 190) : row,
+    );
+    expect(overviewDomain(refreshed)).toEqual(domain);
+    const restored = win(35, 65);
+    rerenderWith({ chains: refreshed, window: restored });
+    expect(box).toHaveAttribute("aria-valuetext", bandValueText(restored, "utc"));
+    expect(key(box, "Escape")).toBe(false);
+    expect(onWindowChange).not.toHaveBeenCalled();
+  });
+
   it("ends the gesture on cancel and on lost capture", () => {
     const { box } = mount({ window });
     down(box, xOf(window.startMs) + 20);
@@ -745,7 +856,7 @@ describe("it is the lane window and nothing else (6a)", () => {
     }
   });
 
-  it("keeps a brushed range when Escape is pressed on the band, because the key is spent before the window's handler", () => {
+  it.each(["band", "image", "empty"] as const)("keeps the brushed range on Escape with focus on the %s", (state) => {
     const range = { startMs: T0, endMs: T0 + 60 * S };
     useEvtxStore.setState({ timeRange: range });
     // The workspace's own rule: Escape clears the range unless something already used the key.
@@ -755,10 +866,24 @@ describe("it is the lane window and nothing else (6a)", () => {
     };
     window.addEventListener("keydown", clearOnEscape);
     try {
-      const { box } = mount({ window: win(100, 200) });
+      const { box, rerenderWith } = mount({ window: win(100, 200) });
       box.focus();
-      key(box, "Escape");
+      if (state !== "band") {
+        const refreshed = chains.map((row) => state === "empty" || row.id === "A"
+          ? { ...row, startMs: null, endMs: null } : row);
+        rerenderWith({ chains: refreshed, window: null });
+        expect(screen.queryByRole("slider")).toBeNull();
+        expect(box).toBe(state === "image" ? screen.getByRole("img") : screen.getByText(/No row has a loaded timeline position/));
+        expect(box.tabIndex).toBe(-1);
+        expect(document.querySelector('[tabindex="0"]')).toBeNull();
+      }
+      const focused = requireFixture(document.activeElement);
+      expect(focused).toBe(box);
+      if (state !== "band") expect(key(focused, "ArrowRight")).toBe(true);
+      const unspent = key(focused, "Escape");
       expect(useEvtxStore.getState().timeRange).toEqual(range);
+      expect(unspent).toBe(false);
+      expect(onWindowChange).not.toHaveBeenCalled();
       // And the same key from somewhere that does not spend it does clear it: the listener is live.
       fireEvent.keyDown(document.body, { key: "Escape" });
       expect(useEvtxStore.getState().timeRange).toBeNull();

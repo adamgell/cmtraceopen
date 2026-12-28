@@ -138,6 +138,13 @@ interface EvtxCorrelationOverviewProps {
   sizes: CorrelationSizes;
 }
 
+// A refresh can leave focus on the inactive box. Escape still belongs to the overview.
+function onInactiveKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+    event.preventDefault();
+  }
+}
+
 function partOf(target: EventTarget | null): BandDrag["part"] | null {
   if (!(target instanceof Element)) return null;
   const part = target.closest("[data-part]")?.getAttribute("data-part");
@@ -165,16 +172,22 @@ export function EvtxCorrelationOverview({
   );
   const boxRef = useRef<HTMLDivElement>(null);
   // The gesture in progress, if any. A ref: it changes with every pointer event and nothing is drawn from it.
-  const dragRef = useRef<{ pointerId: number; lastMs: number; drag: BandDrag } | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    lastMs: number;
+    drag: BandDrag;
+    pending: TimeWindow[];
+  } | null>(null);
   // What the effect below needs when the domain changes, without re-running when they change.
   const latest = useRef({ bandWindow, onWindowChange });
   latest.current = { bandWindow, onWindowChange };
 
-  // A rebuild can change the selected span even when other rows hold the domain steady.
-  // End the old drag in either case and clamp the current window only if it no longer fits.
-  const selected = chains.find((row) => row.id === selectedId);
-  const selectedStart = selected?.startMs;
-  const selectedEnd = selected?.endMs;
+  // A refresh can reset the window to a pending move even if the selected span and domain stay put.
+  // Compare the capped rows by value so a render with equivalent chains keeps the drag alive.
+  const coverageKey = useMemo(
+    () => JSON.stringify(chains.map(({ id, startMs, endMs }) => [id, startMs, endMs])),
+    [chains],
+  );
   const domainStart = domain?.startMs;
   const domainEnd = domain?.endMs;
   const hasBand = bandWindow !== null;
@@ -184,7 +197,20 @@ export function EvtxCorrelationOverview({
     if (domainStart === undefined || domainEnd === undefined || current === null) return;
     const legal = clampWindow(current, { startMs: domainStart, endMs: domainEnd });
     if (legal.startMs !== current.startMs || legal.endMs !== current.endMs) change(legal);
-  }, [domainStart, domainEnd, selectedId, selectedStart, selectedEnd, hasBand]);
+  }, [domainStart, domainEnd, selectedId, coverageKey, hasBand]);
+
+  const windowStart = bandWindow?.startMs;
+  const windowEnd = bandWindow?.endMs;
+  useLayoutEffect(() => {
+    const current = dragRef.current;
+    if (!current) return;
+    // The parent can deliver moves late or coalesce several into one render.
+    const index = current.pending.findIndex(
+      (range) => range.startMs === windowStart && range.endMs === windowEnd,
+    );
+    if (index < 0) dragRef.current = null;
+    else current.pending.splice(0, index + 1);
+  }, [windowStart, windowEnd]);
 
   const canZoom = hasBand && domain !== null && domain.endMs - domain.startMs > CORRELATION_MIN_WINDOW_MS;
   const captionHeight = sizes.label + 4;
@@ -215,13 +241,17 @@ export function EvtxCorrelationOverview({
 
   if (domain === null) {
     return (
-      <div data-testid="correlation-overview">
+      <div ref={ref} data-testid="correlation-overview">
         {caption}
         <div
+          ref={boxRef}
+          tabIndex={-1}
+          onKeyDown={onInactiveKeyDown}
           data-testid="overview-box"
           className={styles.box}
           style={{
-            height: `${OVERVIEW_BOX_HEIGHT_PX}px`,
+            minHeight: `${OVERVIEW_BOX_HEIGHT_PX}px`,
+            whiteSpace: "normal",
             display: "flex",
             alignItems: "center",
             padding: "0 10px",
@@ -269,7 +299,12 @@ export function EvtxCorrelationOverview({
     if (part === null) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture?.(event.pointerId);
-    dragRef.current = { pointerId: event.pointerId, lastMs: ms, drag: { part, origin: bandWindow, grabMs: ms } };
+    dragRef.current = {
+      pointerId: event.pointerId,
+      lastMs: ms,
+      drag: { part, origin: bandWindow, grabMs: ms },
+      pending: [],
+    };
     event.currentTarget.focus({ preventScroll: true });
   };
 
@@ -283,7 +318,12 @@ export function EvtxCorrelationOverview({
     const ms = msAt(event.clientX, current.drag);
     if (ms === null || ms === current.lastMs) return;
     current.lastMs = ms;
-    onWindowChange(dragBand(current.drag, ms, domain));
+    const next = dragBand(current.drag, ms, domain);
+    const previous = current.pending[current.pending.length - 1] ?? bandWindow;
+    if (!release && (next.startMs !== previous?.startMs || next.endMs !== previous?.endMs)) {
+      current.pending.push(next);
+    }
+    onWindowChange(next);
   };
 
   const cancelGesture = (event: PointerEvent<HTMLDivElement>) => {
@@ -320,6 +360,8 @@ export function EvtxCorrelationOverview({
     !canZoom
       ? ({
           role: "img",
+          tabIndex: -1,
+          onKeyDown: onInactiveKeyDown,
           "aria-label": bandWindow === null
             ? `${spans}. The selected row has no loaded timeline position, so there is no zoom window.`
             : `${spans}. The lane plot shows the full range.`,
@@ -343,7 +385,7 @@ export function EvtxCorrelationOverview({
         } as const);
 
   return (
-    <div key={sliderProps.role} ref={ref} data-testid="correlation-overview">
+    <div ref={ref} data-testid="correlation-overview">
       {caption}
       <div
         ref={boxRef}

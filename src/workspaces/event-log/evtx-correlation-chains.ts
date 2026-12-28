@@ -265,12 +265,6 @@ export function evidenceForEdge(edge: CorrelationChainEdge): CorrelationEvidence
   );
 }
 
-/** A reduced pair can carry keys from observations that supplied no matching evidence. */
-export function supportedKeysForEdge(edge: CorrelationChainEdge): TimelineCorrelationKey[] {
-  const supported = new Set(evidenceForEdge(edge).map(({ field, value }) => evidenceKey(field, value)));
-  return edge.keys.filter(({ kind, value }) => supported.has(evidenceKey(kind, value)));
-}
-
 function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
   const gap = edge.coverage.gap;
   const relation: Relation = {

@@ -1220,46 +1220,16 @@ describe("reconcileSelection", () => {
 });
 
 describe("memberLinkSummary", () => {
-  it("keeps only the key supported by related activity evidence on a reduced pair", () => {
-    const ab = requireFixture(fixtureEdges("exactPair")[0]);
-    const alias = { originId: rid(2), field: "relatedActivityId", value: ab.key.value };
-    const ba = synthetic("ba", rid(2), rid(1), "exact", {
-      key: { kind: "sessionId", value: ab.key.value },
-      evidence: [],
-    });
-    const chain = chainOf([{ ...ab, evidence: [alias] }, ba], [eventItem(1, 0), eventItem(2, 1_000)]);
-    expect(chain.edges).toHaveLength(1);
-    const edge = requireFixture(chain.edges[0]);
-    expect(edge.keys).toHaveLength(2);
-    const summary = memberLinkSummary(chain);
-    expect(edge.evidence).toEqual([alias]);
-    for (const id of [rid(1), rid(2)]) {
-      expect(summary.get(id)).toEqual({ exact: 1, candidate: 0, kinds: ["activityId"] });
-    }
-  });
-
   it("counts distinct exact and candidate partners and ignores edges that are not links", () => {
-    const exact: CorrelationChainEdge = {
-      left: "a", right: "b", strength: "exact", candidateIds: [],
-      keys: [{ kind: "activityId", value: "x" }],
-      evidence: [{ originId: "a", field: "activityId", value: "x" }],
-    };
-    const edges: CorrelationChainEdge[] = [
-      exact,
-      {
-        left: "a", right: "c", strength: "candidate", candidateIds: [],
-        keys: [{ kind: "secondary", value: "s" }],
-        evidence: [{ originId: "c", field: "secondary", value: "s" }],
-      },
-      {
-        left: "a", right: "d", strength: "ambiguous", candidateIds: [],
-        keys: [{ kind: "userId", value: "u" }],
-        evidence: [{ originId: "d", field: "userId", value: "u" }],
-      },
-      { ...exact, left: "b", right: "a" },
-      { left: "e", right: null, strength: "exact", keys: [], candidateIds: [], evidence: [] },
-    ];
-    const summary = memberLinkSummary({ edges });
+    const summary = memberLinkSummary({
+      edges: [
+        { left: "a", right: "b", strength: "exact", keys: [{ kind: "activityId", value: "x" }] },
+        { left: "a", right: "c", strength: "candidate", keys: [{ kind: "secondary", value: "s" }] },
+        { left: "a", right: "d", strength: "ambiguous", keys: [{ kind: "userId", value: "u" }] },
+        { left: "b", right: "a", strength: "exact", keys: [{ kind: "activityId", value: "x" }] },
+        { left: "e", right: null, strength: "exact", keys: [] },
+      ],
+    });
     expect(summary.get("a")).toEqual({ exact: 1, candidate: 1, kinds: ["activityId", "secondary"] });
     expect(summary.get("b")).toEqual({ exact: 1, candidate: 0, kinds: ["activityId"] });
     expect(summary.get("c")).toEqual({ exact: 0, candidate: 1, kinds: ["secondary"] });
