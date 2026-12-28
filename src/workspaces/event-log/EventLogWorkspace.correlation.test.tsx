@@ -360,6 +360,40 @@ describe("the scope of a session published after a hidden event arrived during i
     return { entry, result, initial, view, show };
   }
 
+  it("expands reversed unplaced Windows twins by submitted ordinal through the workspace", async () => {
+    const first = { ...recordFor(1), timestampEpoch: null, message: "Enrollment failed" };
+    const message = `${first.message}\n${"界".repeat(3 * 1024 * 1024)}\nEnrollment succeeded`;
+    const second = { ...first, id: 2, message };
+    const hidden = { ...first, id: 3, level: "Warning" as const, message: "Hidden twin" };
+    useEvtxStore.setState({ records: [hidden, first, second], filterLevels: new Set(["Information"]) });
+    const { origin } = eventItem(1, T0);
+    const unplacedPreview = [1, 0].map((inputOrdinal) => ({
+      reason: "missingTimestamp", messageProjected: true, message: "Message omitted by the analysis transport limit",
+      origin: { ...origin, inputOrdinal },
+    }));
+    const reply = analysisResult("reversed-events", 0);
+    const totals = { totalItems: 0, totalEdges: 0, totalUnplaced: 2 };
+    Object.assign(reply.status, totals);
+    Object.assign(reply.initialPage, totals, { items: [], edgesPreview: [], unplacedPreview });
+    mocks.buildAnalysis.mockResolvedValueOnce(reply);
+    render(<EventLogWorkspace />);
+    fireEvent.click(tab("Correlation"));
+    fireEvent.click(await screen.findByRole("option", { name: /^Not placed/ }));
+    const submitted = requireFixture(mocks.buildAnalysis.mock.calls[0])[0] as { records: readonly { id: number }[] };
+    expect(submitted.records.map((row) => row.id)).toEqual([1, 2]);
+    expect(lastHookCall().inputRecords === submitted.records).toBe(true);
+    const list = await screen.findByRole("list", { name: "Unplaced entries" });
+    const rows = within(list).getAllByRole("listitem");
+    const ordinal1 = within(requireFixture(rows[0]));
+    const ordinal0 = within(requireFixture(rows[1]));
+    const show = { name: "Show full message" };
+    const full = { name: "Full message" };
+    fireEvent.click(ordinal0.getByRole("button", show));
+    fireEvent.click(ordinal1.getByRole("button", show));
+    expect(ordinal0.queryByRole("region", full)?.textContent === first.message).toBe(true);
+    expect(ordinal1.queryByRole("region", full)?.textContent === second.message).toBe(true);
+  });
+
   it("keeps full message expansion after a refused source open and withdraws it during loading", async () => {
     const { entry, initial } = await openUnplacedMessage();
     vi.useFakeTimers();
