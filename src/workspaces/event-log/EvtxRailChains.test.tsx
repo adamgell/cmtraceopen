@@ -54,7 +54,7 @@ import {
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
 import { WAIT_FOR_UPDATE_REASON } from "./evtx-unplaced";
-import { resolveToken } from "./evtx-visual-tokens";
+import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem, type UnplacedItem } from "./unified-timeline";
 import { EvtxCorrelationProvider, UNAVAILABLE_CORRELATION, type EvtxCorrelationData } from "./useEvtxCorrelation";
@@ -877,13 +877,21 @@ describe("the chain of the selected event", () => {
       const selected = card();
       expect(selected).toHaveAttribute("aria-current", "true");
       expect(selected.style.opacity).toBe("1");
-      const chip = within(selected).getAllByRole("img", { name: "Windows event" })[0]!;
-      expect(chip.style.outlineStyle).toBe("solid");
-      expect(chip.style.outlineWidth).toBe("1px");
-      expect(contrastRatio(
-        resolveToken(chip.style.outlineColor, theme),
-        resolveToken(selected.style.backgroundColor, theme),
-      )).toBeGreaterThanOrEqual(3);
+      const chips = within(selected).getAllByRole("img", { name: "Windows event" });
+      expect(chips).toHaveLength(2);
+      const outline = buildEvtxVisualTokens(theme).markOutline("selected");
+      for (const chip of chips) {
+        expect(chip).toHaveAttribute("aria-label", "Windows event");
+        expect(chip).toHaveAttribute("title", "Windows event");
+        expect(chip.style.outlineStyle).toBe("solid");
+        expect(chip.style.outlineWidth).toBe("1px");
+        expect(chip.style.outlineOffset).toBe("-1px");
+        expect(chip.style.outlineColor).toBe(outline);
+        expect(contrastRatio(
+          resolveToken(chip.style.outlineColor, theme),
+          resolveToken(selected.style.backgroundColor, theme),
+        )).toBeGreaterThanOrEqual(3);
+      }
     };
 
     assertSelectedChipContrast();
