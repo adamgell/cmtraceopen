@@ -104,7 +104,7 @@ export interface LoadedCorrelationWindow {
   omittedItems: number | null;
   /** A centered probe contributed rows beyond an unread part of the interval. */
   hasUnreadGap?: true;
-  /** A retained complete probe includes every entry at center despite omissions elsewhere. */
+  /** A complete point or a retained probe verifies every entry at the center timestamp. */
   centerComplete?: true;
   /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
@@ -370,7 +370,9 @@ async function readCorrelationWindow(
       omittedItems: windowItems - items.length,
       ...(outer && first.offset > outer.nextOffset && items.length > 0 ? { gapBeforeProbe: true as const } : {}),
       ...(pending?.items.length ? { hasUnreadGap: true as const } : {}),
-      ...(!complete && centerComplete ? { centerComplete: true as const } : {}),
+      ...((complete && halfWidthMs === 0) || (!complete && centerComplete)
+        ? { centerComplete: true as const }
+        : {}),
       complete,
       stoppedBy,
       error,
