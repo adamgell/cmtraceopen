@@ -27,6 +27,7 @@ import type { LogEntry } from "../../types/log";
 import type { CorrelationSizes } from "./EvtxCorrelationLanes";
 import { FullMessage, standaloneLogEntry } from "./EvtxFullMessage";
 import { buildOriginIndex } from "./evtx-origin-record";
+import { showArchiveRecord } from "./evtx-select-record";
 import type { EvtxRecord } from "./types";
 import {
   OPEN_IN_LOG_VIEWER_LABEL,
@@ -209,10 +210,52 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
               : // Spec 8.13 puts LOG on bg4; Foreground2 on bg4 measures 4.36:1 in solarized-dark, so
                 // it is bg3 (at least 4.86:1 in every theme).
                 { backgroundColor: tokens.colorNeutralBackground3, color: tokens.colorNeutralForeground2 };
+          const archive = item?.origin.kind === "log" && item.logInput?.kind === "record" ? item : null;
           const availability =
             row.file === null || row.line === null
               ? null
               : availabilityFor(viewer, row.file, row.line, index, isLoading);
+          const renderActions = (target: EvtxRecord | null) => {
+            const archiveReason = updating ? WAIT_FOR_UPDATE_REASON
+              : target ? undefined : "The archived row could not be verified.";
+            return (
+              <>
+                {archive && (
+                  <>
+                    <Button
+                      appearance="subtle"
+                      size="small"
+                      style={buttonFont}
+                      aria-label={`Show in table: ${row.label}, ${row.position}`}
+                      aria-description={archiveReason}
+                      disabledFocusable={target === null}
+                      onClick={target ? () => {
+                        if (!showArchiveRecord(target)) onFail("The archived row is no longer available in the table.");
+                      } : undefined}
+                    >
+                      Show in table
+                    </Button>
+                    {archiveReason && <span style={{ color: cardSecondary }}>{archiveReason}</span>}
+                  </>
+                )}
+                {availability !== null && (
+                  <Button
+                    appearance="subtle"
+                    size="small"
+                    icon={<Open16Regular />}
+                    style={buttonFont}
+                    aria-label={availability.name}
+                    aria-description={availability.reason ?? undefined}
+                    title={availability.reason ?? availability.name}
+                    disabledFocusable={!availability.enabled}
+                    onClick={() => open(row, index)}
+                  >
+                    {OPEN_IN_LOG_VIEWER_LABEL}
+                  </Button>
+                )}
+              </>
+            );
+          };
           return (
             <li
               key={row.key}
@@ -246,24 +289,17 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
               <span style={{ fontFamily: tokens.fontFamilyNumeric, color: tokens.colorNeutralForeground2 }}>
                 {row.position}
               </span>
-              {availability !== null && (
-                <Button
-                  appearance="subtle"
-                  size="small"
-                  icon={<Open16Regular />}
-                  style={buttonFont}
-                  aria-label={availability.name}
-                  aria-description={availability.reason ?? undefined}
-                  title={availability.reason ?? availability.name}
-                  disabledFocusable={!availability.enabled}
-                  onClick={() => open(row, index)}
-                >
-                  {OPEN_IN_LOG_VIEWER_LABEL}
-                </Button>
-              )}
-              {source && item ? (
-                <FullMessage key={source.key} row={item} records={records} entries={source.entries} preview={preview} onFocusedUnmount={onEscape} />
-              ) : preview}
+              {item ? (
+                <FullMessage
+                  sourceKey={source?.key}
+                  row={item}
+                  records={records}
+                  entries={source?.entries}
+                  renderActions={renderActions}
+                  preview={preview}
+                  onFocusedUnmount={onEscape}
+                />
+              ) : <>{renderActions(null)}{preview}</>}
             </li>
           );
         })}
