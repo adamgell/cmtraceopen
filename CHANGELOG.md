@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Event Log finding links (#957)**. If a large Windows record ID is missing its exact digits or disagrees with the original, the finding stays unlinked so it cannot point to a different event.
 - **Event Log finding evidence (#954)**. When a diagnosis shows only the first four evidence references, each finding now reports how many more were omitted.
 - **Bounded session reads and narrower frontend file grants (#681)**: Session restore reads UTF-8 `.cmtrace` files through an asynchronous backend command with a 16 MiB precheck, opened-file validation, and a limit during reading. Final symbolic links, multiply linked files, and Windows reparse points are refused; parent directory aliases remain supported. Windows cloud-placeholder/reparse files require an ordinary non-reparse copy. JSON and session-shape validation stay in the frontend. The current Open Session menu still uses a picker; stored recent-session paths have no UI consumer yet. Broad frontend read/write command grants are replaced by text-file grants, preserving the dialog-provided path scope.
 - **Event Log status (#847, #934)** The status bar shows event counts and when the data last changed. A cancelled retry keeps the previous Updated time if it adds no data. If it retains new events, Updated advances to the retry time. If no channel starts following new events, the source shows “not tailing” and you can retry.
