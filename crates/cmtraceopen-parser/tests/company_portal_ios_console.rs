@@ -471,12 +471,26 @@ fn item06_final_process_prefix_without_a_body_is_unattributed() {
     let header = lines.next().unwrap();
     let first = lines.next().unwrap();
     let (prefix, _) = lines.next().unwrap().split_once("CompanyPortal:").unwrap();
-    let last = format!("{prefix}CompanyPortal:");
-    let capture = parse_console_export(&format!("{header}\n{first}\n{last}"));
-    let partial = record_at(&capture, 1);
-    assert_eq!(partial.raw_text, last);
-    assert_eq!(partial.source.class, PortalConsoleSourceClass::Unattributed);
-    assert_eq!(capture.totals.other_process_records, 0);
+    for suffix in ["", " ", "   "] {
+        let last = format!("{prefix}CompanyPortal:{suffix}");
+        let capture = parse_console_export(&format!("{header}\n{first}\n{last}"));
+        let partial = record_at(&capture, 1);
+        assert_eq!(partial.raw_text, last);
+        assert_eq!(partial.source.class, PortalConsoleSourceClass::Unattributed);
+        assert_eq!(partial.source.signature, PortalConsoleSourceSignature::None);
+        assert!(partial.semantic.is_none());
+        assert_eq!(capture.totals.company_portal_records, 1);
+        assert_eq!(capture.totals.other_process_records, 0);
+    }
+
+    // A continuation can supply the missing payload.
+    let tail = MULTILINE_PAYLOAD.lines().nth(3).unwrap();
+    let input = format!("{header}\n{first}\n{prefix}CompanyPortal: \n{tail}");
+    let capture = parse_console_export(&input);
+    let folded = record_at(&capture, 1);
+    assert_eq!(folded.source.class, PortalConsoleSourceClass::CompanyPortal);
+    assert_eq!(folded.continuation_line_count, 1);
+    assert!(message_of(folded).ends_with(tail));
 }
 
 #[test]
@@ -1676,6 +1690,156 @@ fn item12_process_message_certificate_value_masks_the_row() {
 }
 
 #[test]
+fn item12_leading_certificate_fragment_is_not_shared_as_coverage() {
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let export =
+        SUPPORTED_BASELINE.replacen('\n', &format!("\n{marker}\n-----END CERTIFICATE-----\n"), 1);
+    let capture = parse_console_export(&export);
+    let before = &capture.coverage[0];
+    assert_eq!(before.kind, PortalConsoleCoverageKind::TruncatedLeading);
+    assert!(before.raw_text.contains(marker));
+    let projected = redacted_export_projection(&capture);
+    assert!(!serde_json::to_string(&projected).unwrap().contains(marker));
+    let after = &projected.coverage[0];
+    assert_eq!(after.kind, before.kind);
+    assert_eq!(after.first_line_number, before.first_line_number);
+    assert_eq!(after.last_line_number, before.last_line_number);
+    assert!(after.raw_text == REDACTED_TOKEN);
+    assert!(record_at(&projected, 0) == record_at(&capture, 0));
+    assert!(redacted_export_projection(&projected) == projected);
+}
+
+#[test]
+fn item12_missing_original_row_withholds_message_and_attribution_without_a_label() {
+    let mut capture = parse_console_export_with_artifact_id(SUPPORTED_BASELINE, "case-4711");
+    let row = &mut capture.records[0];
+    assert_eq!(row.source.class, PortalConsoleSourceClass::CompanyPortal);
+    assert_eq!(row.message.value, "Beginning device enrollment flow");
+    row.raw_text.clear();
+    assert_first_row_masked(&capture, "Beginning device enrollment flow");
+}
+
+#[test]
+fn item12_missing_raw_text_cannot_hide_a_cut_off_inline_certificate() {
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let prefix = SUBSYSTEM_COLUMNS
+        .split_once("Profile installation requested")
+        .unwrap()
+        .0;
+    let export =
+        format!("{prefix}[com.microsoft.CompanyPortal:-----BEGIN CERTIFICATE-----] {marker}");
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.source.category.as_deref(), Some("Enrollment"));
+    assert!(message_of(first).ends_with(marker));
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_certificate_end_in_reconstructed_message_masks_the_row() {
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let export = SUBSYSTEM_COLUMNS.replacen(
+        "Profile installation requested",
+        &format!(
+            "[com.microsoft.CompanyPortal:-----BEGIN CERTIFICATE-----] {marker}\n-----END CERTIFICATE-----"
+        ),
+        1,
+    );
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.source.category.as_deref(), Some("Enrollment"));
+    assert!(message_of(first).starts_with(marker));
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_certificate_cut_off_before_its_end_masks_the_row() {
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let mut lines = SUPPORTED_BASELINE.lines();
+    let header = lines.next().unwrap();
+    let (prefix, _) = lines.next().unwrap().split_once("CompanyPortal:").unwrap();
+    let export = format!("{header}\n{prefix}CompanyPortal: -----BEGIN CERTIFICATE-----\n{marker}");
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert!(message_of(first).ends_with(marker));
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_certificate_opener_in_library_masks_the_row() {
+    let row = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let opener = "-----BEGIN CERTIFICATE-----";
+    let replacement =
+        format!("{prefix}CompanyPortal: ({opener}) {marker}\n-----END CERTIFICATE-----");
+    let export = SUPPORTED_BASELINE.replacen(row, &replacement, 1);
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(first.source.library.as_deref(), Some(opener));
+    assert!(message_of(first).starts_with(marker));
+    assert_eq!(first.continuation_line_count, 1);
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_bearer_in_type_masks_activity_even_without_raw_text() {
+    let row = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let marker = "0xcafe1234";
+    let replacement = row
+        .replacen("Default", "Bearer", 1)
+        .replacen("0x0", marker, 1);
+    let export = SUPPORTED_BASELINE.replacen(row, &replacement, 1);
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(first.level.raw, "Bearer");
+    assert_eq!(first.activity_id.as_deref(), Some(marker));
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_device_id_split_across_inline_subsystem_and_category_masks_the_row() {
+    let guid = "1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f9";
+    let category = format!("{guid}_tail");
+    let export = SUPPORTED_BASELINE.replacen(
+        "com.microsoft.CompanyPortal:Enrollment]",
+        &format!("com.microsoft.CompanyPortal.deviceId:{category}]"),
+        1,
+    );
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.source.category.as_deref(), Some(category.as_str()));
+    assert_first_row_masked(&capture, guid);
+}
+
+#[test]
+fn item12_process_message_device_and_tenant_ids_mask_the_row() {
+    let row = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    for (process, guid) in [
+        ("deviceId", "1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f9"),
+        ("tenantId", "8f3c2a10-4b5d-4e6f-9a70-1c2d3e4f5a6b"),
+    ] {
+        // The underscore prevents the generic GUID rule from matching the message alone.
+        let message = format!("{guid}_tail");
+        let replacement = format!("{prefix}{process}: {message}");
+        let export = SUPPORTED_BASELINE.replacen(row, &replacement, 1);
+        let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+        let first = record_at(&capture, 0);
+        assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+        assert_eq!(first.source.process.as_deref(), Some(process));
+        assert!(first.source.library.is_none());
+        assert!(first.source.subsystem.is_none());
+        assert!(first.source.category.is_none());
+        assert!(message_of(first) == message, "unexpected process boundary");
+        assert_first_row_masked(&capture, guid);
+    }
+}
+
+#[test]
 fn item12_process_message_ordinary_thumbprint_keeps_attribution() {
     let thumbprint = "AABBCCDDEEFF00112233445566778899";
     let message = format!("thumbprint: {thumbprint}");
@@ -1771,7 +1935,7 @@ fn assert_first_row_masked(capture: &PortalConsoleCapture, marker: &str) {
     assert_eq!(after.source.class, PortalConsoleSourceClass::Unattributed);
     assert_eq!(after.source.signature, PortalConsoleSourceSignature::None);
     assert!(after.semantic.is_none());
-    assert!(record_at(&projected, 1) == record_at(capture, 1));
+    assert!(projected.records.get(1) == capture.records.get(1));
     assert_eq!(projected.coverage.len(), capture.coverage.len());
     for (gap, masked) in capture.coverage.iter().zip(&projected.coverage) {
         assert_eq!(masked.kind, gap.kind);

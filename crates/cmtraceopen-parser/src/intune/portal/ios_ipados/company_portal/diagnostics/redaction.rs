@@ -5,9 +5,9 @@
 //! input always produces byte-identical output, and applying the projection twice is a
 //! no-op.
 //!
-//! Ordinary rows keep their structural attribution. When a keyed secret spans parsed fields,
-//! the export withholds the row's text and attribution while preserving its timestamp and
-//! exact source reference.
+//! Ordinary rows keep their structural attribution. If a sensitive value crosses fields
+//! or the original row is missing, the export withholds text and attribution while
+//! preserving the timestamp and exact source reference.
 
 use std::sync::OnceLock;
 
@@ -54,7 +54,9 @@ pub fn redacted_export_projection(capture: &PortalConsoleCapture) -> PortalConso
     let mut masked_starts = Vec::new();
     let mut masked_ends = Vec::new();
     for record in &mut redacted.records {
-        if secret_in_metadata(record, explicit_subsystem) {
+        // An explicit column may have displaced the only inline label.
+        // Without the original frame we cannot prove the remaining text is safe.
+        if record.raw_text.trim().is_empty() || secret_in_metadata(record, explicit_subsystem) {
             masked_starts.push(record.reference.first_line_number);
             masked_ends.push(record.reference.last_line_number);
             mask_record(record);
@@ -83,7 +85,11 @@ pub fn redacted_export_projection(capture: &PortalConsoleCapture) -> PortalConso
     for coverage in &mut redacted.coverage {
         let started = masked_starts.partition_point(|&line| line <= coverage.last_line_number);
         let ended = masked_ends.partition_point(|&line| line < coverage.first_line_number);
-        if started > ended {
+        // A leading fragment may be the only copy of an incomplete block.
+        if started > ended
+            || incomplete_certificate(&coverage.raw_text)
+            || incomplete_certificate(&coverage.detail)
+        {
             coverage.raw_text = REDACTED_TOKEN.to_string();
             coverage.detail = REDACTED_TOKEN.to_string();
         } else {
@@ -124,21 +130,25 @@ fn secret_in_metadata(record: &PortalConsoleRecord, explicit_subsystem: bool) ->
         raw
     };
     let source = &record.source;
-    if has_sensitive_label(prefix)
+    // Type is a single word and Activity is a hex ID. A bearer label in Type
+    // consumes the following ID even if the raw prefix was discarded.
+    if incomplete_certificate(message)
+        || (record.level.raw.eq_ignore_ascii_case("bearer") && record.activity_id.is_some())
+        || has_sensitive_label(prefix)
         || source.process.as_deref().is_some_and(|process| {
             let key = format!("{process}:");
             has_sensitive_label(&key)
                 || (source.library.is_none()
                     && (explicit_subsystem || source.subsystem.is_none())
-                    && split_thumbprint(&key, message))
+                    && split_process_value(key, message))
         })
         || source.library.as_deref().is_some_and(has_sensitive_label)
     {
         return true;
     }
 
-    // Reconstructed records can lack the raw prefix. Restore only the separators
-    // used by this layout so labels and values are checked together.
+    // Check the exported fields as well as the raw copy. Only the inline
+    // layout separates the subsystem and category with a colon.
     let subsystem = source.subsystem.as_deref().unwrap_or_default();
     let category = source.category.as_deref().unwrap_or_default();
     if explicit_subsystem {
@@ -318,6 +328,9 @@ fn has_sensitive_label(text: &str) -> bool {
     keyed_secret_pattern().is_match(text)
         || bearer_token_pattern().is_match(text)
         || certificate_thumbprint_pattern().is_match(text)
+        || certificate_marker_pattern().is_match(text)
+        || tenant_id_pattern().is_match(text)
+        || device_id_pattern().is_match(text)
 }
 
 fn keyed_secret_pattern() -> &'static Regex {
@@ -370,11 +383,37 @@ fn guid_pattern() -> &'static Regex {
     })
 }
 
+const CERTIFICATE_LABEL: &str = r"[A-Z ]*CERTIFICATE-----";
+
+fn certificate_marker_pattern() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Regex::new(&format!(r"-----(?:BEGIN|END) {CERTIFICATE_LABEL}"))
+            .expect("certificate marker must compile")
+    })
+}
+
+// A copy can end mid-block or lose the start marker to a parsed column.
+// Only complete, non-overlapping blocks are safe for field-level replacement.
+fn incomplete_certificate(message: &str) -> bool {
+    let mut open = false;
+    for marker in certificate_marker_pattern().find_iter(message) {
+        let starts = marker.as_str().starts_with("-----BEGIN ");
+        if starts == open {
+            return true;
+        }
+        open = starts;
+    }
+    open
+}
+
 fn certificate_block_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"(?s)-----BEGIN [A-Z ]*CERTIFICATE-----.*?-----END [A-Z ]*CERTIFICATE-----")
-            .expect("certificate block pattern must compile")
+        Regex::new(&format!(
+            "(?s)-----BEGIN {CERTIFICATE_LABEL}.*?-----END {CERTIFICATE_LABEL}"
+        ))
+        .expect("certificate block pattern must compile")
     })
 }
 
@@ -391,19 +430,22 @@ fn certificate_thumbprint_pattern() -> &'static Regex {
     })
 }
 
-fn split_thumbprint(key: &str, message: &str) -> bool {
-    static KEY: OnceLock<Regex> = OnceLock::new();
-    static VALUE: OnceLock<Regex> = OnceLock::new();
-    let key_pattern = KEY.get_or_init(|| {
-        Regex::new(&format!(r"(?i){THUMBPRINT_LABEL}{LABEL_SEPARATOR}\z"))
-            .expect("thumbprint key pattern must compile")
-    });
-    let value_pattern = VALUE.get_or_init(|| {
-        Regex::new(&format!(r"(?i)\A\s*{THUMBPRINT_VALUE}"))
-            .expect("thumbprint value pattern must compile")
-    });
-    // Only a value at the split boundary belongs to the process label.
-    key_pattern.is_match(key) && value_pattern.is_match(message)
+fn split_process_value(mut key: String, message: &str) -> bool {
+    let boundary = key.len();
+    // A match needs at most a quote and 16 colon-separated octets (48 chars),
+    // or an opening delimiter and a GUID (37). Never copy a whole log message.
+    key.extend(message.trim_start().chars().take(48));
+    [
+        certificate_thumbprint_pattern(),
+        tenant_id_pattern(),
+        device_id_pattern(),
+    ]
+    .iter()
+    .any(|pattern| {
+        pattern
+            .find_iter(&key)
+            .any(|value| value.start() < boundary && value.end() > boundary)
+    })
 }
 
 /// Dotted-quad IPv4, each octet bounded to 0-255 so a dotted version string such as

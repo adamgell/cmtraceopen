@@ -747,6 +747,18 @@ fn build_record(
         });
     };
 
+    // The process delimiter alone is not evidence of a complete final row.
+    // A folded message can start on the next line.
+    if may_be_truncated
+        && columns.message.trim().is_empty()
+        && frame
+            .continuations
+            .iter()
+            .all(|line| line.trim().is_empty())
+    {
+        return unparsed(PortalConsoleParseState::Truncated);
+    }
+
     let timestamp = normalize_timestamp(columns.timestamp_text.as_deref(), decimal_separator);
     if timestamp.kind == PortalTimestampKind::Invalid {
         // The column *was* examined and rejected, so this record keeps the real `Invalid`
