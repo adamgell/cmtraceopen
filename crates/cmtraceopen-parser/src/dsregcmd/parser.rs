@@ -1,7 +1,9 @@
 use regex::Regex;
 
 use crate::dsregcmd::models::DsregcmdFacts;
-use crate::intune::apps::windows::common::{starts_redacted_field, wrapped_credential_value};
+use crate::intune::apps::windows::common::{
+    is_redaction_token, starts_redacted_field, wrapped_credential_value,
+};
 use std::sync::OnceLock;
 
 fn field_line_re() -> &'static Regex {
@@ -124,6 +126,13 @@ fn wrapped_diagnostic(key: &str, row: &str) -> bool {
     }
 }
 
+fn is_identity_field(key: &str) -> bool {
+    matches!(
+        key,
+        "domainname" | "tenantname" | "tenantid" | "deviceid" | "thumbprint" | "useridentity"
+    )
+}
+
 fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range<usize>> {
     let mut start = start;
     let mut lines = input.get(start..)?.split_inclusive('\n');
@@ -134,16 +143,23 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
         }
         start += candidate.len();
     };
-    if !matches!(
-        key,
-        "domainname" | "tenantname" | "tenantid" | "deviceid" | "thumbprint" | "useridentity"
-    ) {
+    if !is_identity_field(key) {
         return wrapped_diagnostic(key, line.trim()).then_some(start..start + line.len());
     }
     let row = line.trim();
     let id = matches!(key, "tenantid" | "deviceid");
     if id && !single_id_token(row) {
         return None;
+    }
+    // Only GUID masks retain quotes. Exclude padding before id_token trims it.
+    let mask = if id && row.starts_with(['\'', '"']) && !row.contains(char::is_whitespace) {
+        id_token(row)
+    } else {
+        row
+    };
+    // Check both brackets because is_redaction_token trims arbitrary quotes.
+    if mask.starts_with('[') && mask.ends_with(']') && is_redaction_token(mask) {
+        return Some(start..start + line.len());
     }
     let braced_id = id && row.ends_with('}');
     if row.starts_with('[')
@@ -183,6 +199,29 @@ fn wrapped_value(input: &str, start: usize, key: &str) -> Option<std::ops::Range
         }
     }
     Some(start..start + line.len())
+}
+
+/// Preserve known field labels and the boolean values read by the parser.
+/// Other text, including unrecognized values, still needs literal masking.
+pub(super) fn status_structure_ranges(
+    input: &str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let labels = field_line_re().captures_iter(input).filter_map(|fields| {
+        let label = fields.get(1)?;
+        let name = label.as_str();
+        if !name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b' ' | b'\t' | b'-'))
+        {
+            return None;
+        }
+        apply_field(&mut DsregcmdFacts::default(), &normalize_key(name), "").then(|| label.range())
+    });
+    let booleans = status_fields(input, FieldUse::Facts).filter_map(move |(key, range)| {
+        boolean_field(&mut DsregcmdFacts::default(), &key)?;
+        parse_bool(&input[range.clone()]).map(|_| range)
+    });
+    labels.chain(booleans)
 }
 
 /// A credential payload is never promoted to a diagnostic. Identity-shaped

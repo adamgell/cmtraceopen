@@ -438,6 +438,633 @@ fn synthetic_bundle_report_includes_critical_events() {
     assert_eq!(report.linked_pair_count, 1);
 }
 
+fn check_status_collision_export(
+    status: &str,
+    computer: &str,
+    check: impl Fn(&DsregcmdAnalysisResult),
+) {
+    let bundle = super::build_shareable_export_fixture();
+    let path = super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/");
+    fs::write(bundle.path().join(path), status).unwrap();
+    check_bundle_collision_export(&bundle, computer, check);
+}
+
+fn check_registry_root(
+    file: &str,
+    key: &str,
+    field: &str,
+    value: &str,
+    other: &str,
+    extract: impl Fn(crate::dsregcmd::DsregcmdBundleEvidence) -> Option<String>,
+) {
+    let bundle = super::build_shareable_export_fixture();
+    let path = format!("evidence/registry/{file}");
+    let root = format!("[{key}]\n\"{field}\"=\"{value}\"\n");
+    let child = format!("[{key}\\Backup]\n\"{field}\"=\"{other}\"\n");
+    for (rows, expected) in [
+        (root.clone(), Some(value)),
+        (child.clone(), None),
+        (format!("{root}\n{child}"), Some(value)),
+        (format!("{child}\n{root}"), Some(value)),
+    ] {
+        let text = format!("Windows Registry Editor Version 5.00\n\n{rows}");
+        fs::write(bundle.path().join(&path), &text).unwrap();
+        let disk = {
+            let _guard = dsregcmd_test_env_lock().lock().unwrap();
+            super::super::load_bundle_registry_evidence(bundle.path())
+        };
+        let memory = crate::dsregcmd::registry::parse_bundle_registry_evidence(|name| {
+            (name == path).then_some(text.as_str())
+        });
+        assert_eq!(extract(disk).as_deref(), expected, "disk reader");
+        assert_eq!(extract(memory).as_deref(), expected, "export reader");
+    }
+}
+
+#[test]
+fn synthetic_export_proxy_ignores_internet_settings_descendants() {
+    check_registry_root(
+        "proxy-internet-settings.reg",
+        r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        "ProxyServer",
+        "proxy.example:8080",
+        "backup.example:8888",
+        |e| e.proxy_evidence?.proxy_server,
+    );
+}
+
+#[test]
+fn synthetic_export_os_ignores_current_version_descendants() {
+    check_registry_root(
+        "os-version.reg",
+        r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuild",
+        "22631",
+        "17763",
+        |e| e.os_version?.current_build,
+    );
+}
+
+const PIN_PROVIDERS_PATH: &str = "evidence/registry/policymanager-providers.reg";
+const PIN_PROVIDER_VOTES: &str = r#"Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\Providers\{11111111-1111-1111-1111-111111111111}\default\Device\PassportForWork\Policies]
+"EnablePinRecovery"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\Providers\{22222222-2222-2222-2222-222222222222}\default\Device\PassportForWork\Policies]
+"EnablePinRecovery"=dword:00000000
+"#;
+
+#[test]
+fn synthetic_pin_provider_conflict_is_distinct_from_absence() {
+    let pin = |text: &str| {
+        crate::dsregcmd::registry::parse_bundle_registry_evidence(|path| {
+            (path == PIN_PROVIDERS_PATH).then_some(text)
+        })
+        .policy_evidence
+        .pin_recovery_enabled
+    };
+    let agreed = pin(&PIN_PROVIDER_VOTES.replace("dword:00000000", "dword:00000001"));
+    assert_eq!(agreed.provider_value, Some(true));
+    let absent = pin(&PIN_PROVIDER_VOTES.replace("PassportForWork", "SomeOtherPolicy"));
+    let disputed = pin(PIN_PROVIDER_VOTES);
+    assert_eq!(disputed.provider_value, None);
+    assert_eq!(disputed.display_value, None);
+    assert!(disputed.note.is_some());
+    assert_ne!(disputed.note, absent.note);
+}
+
+#[test]
+fn synthetic_export_refuses_lost_pin_recovery_policy() {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(
+        bundle
+            .path()
+            .join("evidence/registry/policymanager-device.reg"),
+        r#"Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\Current\Device\PassportForWork\Policies]
+"EnablePinRecovery"=dword:00000001
+"#,
+    )
+    .unwrap();
+    check_bundle_collision_export(&bundle, "PASSPORTFORWORK", |result| {
+        assert_eq!(
+            result.policy_evidence.pin_recovery_enabled.display_value,
+            Some(true)
+        );
+    });
+}
+
+#[test]
+fn synthetic_transfer_preserves_nested_key_sign_result_or_refuses() {
+    let bundle = super::build_shareable_export_fixture();
+    let nested = super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/");
+    let top = super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE;
+    fs::write(
+        bundle.path().join(&nested),
+        "AzureAdJoined : YES\nKeySignTest : PASSED\n",
+    )
+    .unwrap();
+    let verify = |root: &str, stage: &str| {
+        let text = fs::read_to_string(PathBuf::from(root).join(&nested)).unwrap();
+        let result = {
+            let _guard = dsregcmd_test_env_lock().lock().unwrap();
+            analyze_dsregcmd_blocking(&text, Some(root)).unwrap()
+        };
+        assert_eq!(
+            result.facts.post_join_diagnostics.key_sign_test.as_deref(),
+            Some("PASSED"),
+            "{stage}"
+        );
+    };
+    fs::write(
+        bundle.path().join(top),
+        "AzureAdJoined : YES\nDomainName : UNRELATED\n",
+    )
+    .unwrap();
+    let control = tempfile::tempdir().unwrap();
+    verify(
+        &export_fixture(&bundle, &control).unwrap().bundle_path,
+        "control",
+    );
+
+    fs::write(
+        bundle.path().join(top),
+        "AzureAdJoined : YES\nDomainName : PASSED\n",
+    )
+    .unwrap();
+    verify(bundle.path().to_str().unwrap(), "original capture");
+    check_transfer(&bundle, |root| {
+        verify(root, "reopened collision");
+        let masked = fs::read_to_string(PathBuf::from(root).join(top)).unwrap();
+        assert!(masked.contains("DomainName : [tenant:"));
+        assert!(!masked.to_ascii_uppercase().contains("PASSED"));
+    });
+}
+
+#[test]
+fn synthetic_pin_provider_conflict_blocks_lower_priority_machine_policy() {
+    let bundle = super::build_shareable_export_fixture();
+    let pin =
+        || crate::dsregcmd::registry::load_whfb_policy_evidence(bundle.path()).pin_recovery_enabled;
+    fs::write(
+        bundle
+            .path()
+            .join("evidence/registry/hklm-microsoft-policies.reg"),
+        r#"Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Policies\PassportForWork]
+"EnablePinRecovery"=dword:00000001
+"#,
+    )
+    .unwrap();
+    assert_eq!(pin().display_value, Some(true));
+    fs::write(bundle.path().join(PIN_PROVIDERS_PATH), PIN_PROVIDER_VOTES).unwrap();
+    assert_eq!(pin().display_value, None);
+}
+
+#[test]
+fn synthetic_pin_provider_conflict_keeps_current_policy_visible() {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(
+        bundle
+            .path()
+            .join("evidence/registry/policymanager-device.reg"),
+        r#"Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\Current\Device\PassportForWork\Policies]
+"EnablePinRecovery"=dword:00000001
+"#,
+    )
+    .unwrap();
+    fs::write(bundle.path().join(PIN_PROVIDERS_PATH), PIN_PROVIDER_VOTES).unwrap();
+    let pin =
+        crate::dsregcmd::registry::load_whfb_policy_evidence(bundle.path()).pin_recovery_enabled;
+    assert_eq!(pin.current_value, Some(true));
+    assert_eq!(pin.display_value, Some(true));
+    assert_eq!(pin.provider_value, None);
+    assert!(
+        pin.note.is_some(),
+        "the provider dispute must remain visible"
+    );
+}
+
+#[test]
+fn synthetic_pin_provider_conflict_cannot_disappear_during_export() {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(bundle.path().join(PIN_PROVIDERS_PATH), PIN_PROVIDER_VOTES).unwrap();
+    check_bundle_collision_export(&bundle, "PASSPORTFORWORK", |result| {
+        let pin = &result.policy_evidence.pin_recovery_enabled;
+        assert_eq!(pin.provider_value, None);
+        assert_eq!(pin.display_value, None);
+    });
+}
+
+#[test]
+fn synthetic_export_refuses_displaced_detail_in_additional_top_level_status() {
+    let bundle = super::build_shareable_export_fixture();
+    let top = super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE;
+    fs::write(
+        bundle.path().join(top),
+        "AzureAdJoined : NO\nAD Connectivity Test : FAIL HELPDESK-LAPTOP01 [0x54b]\n",
+    )
+    .unwrap();
+    check_collision_at(&bundle, super::EXPORT_COMPUTER, top, |result| {
+        assert!(result.diagnostics.iter().any(|d| {
+            d.id == "ad-connectivity-failed" && d.evidence.iter().any(|s| s == "Detail: 0x54b")
+        }));
+    });
+}
+
+fn export_fixture(
+    bundle: &tempfile::TempDir,
+    destination: &tempfile::TempDir,
+) -> Result<super::super::DsregcmdShareableBundle, crate::error::AppError> {
+    let _guard = dsregcmd_test_env_lock().lock().unwrap();
+    super::export_dsregcmd_shareable_bundle_blocking(
+        bundle.path().to_str().unwrap(),
+        destination.path().to_str().unwrap(),
+    )
+}
+
+#[test]
+fn synthetic_export_allows_domain_matching_only_static_network_advice() {
+    let bundle = super::build_bundle_with_registry_artifact(
+        b"Windows Registry Editor Version 5.00\n\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\n",
+    );
+    let path = super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/");
+    let status = "AzureAdJoined : YES\nDomainName : NETWORK\n";
+    fs::write(bundle.path().join(&path), status).unwrap();
+    let finding = |text: &str, root: &str| {
+        let result = {
+            let _guard = dsregcmd_test_env_lock().lock().unwrap();
+            analyze_dsregcmd_blocking(text, Some(root)).unwrap()
+        };
+        let d = result
+            .diagnostics
+            .into_iter()
+            .find(|d| d.id == "missing-tenant")
+            .expect("missing tenant finding");
+        (d.category, d.severity, d.evidence, d.related_error_codes)
+    };
+    let before = finding(status, bundle.path().to_str().unwrap());
+    let destination = tempfile::tempdir().unwrap();
+    let out = export_fixture(&bundle, &destination).expect("static advice can change");
+    let masked = fs::read_to_string(PathBuf::from(&out.bundle_path).join(&path)).unwrap();
+    assert!(masked.contains("DomainName : [tenant:"));
+    assert!(!masked.to_ascii_uppercase().contains("NETWORK"));
+    assert_eq!(finding(&masked, &out.bundle_path), before);
+    assert_eq!(
+        fs::read_to_string(bundle.path().join(path)).unwrap(),
+        status
+    );
+}
+
+// Directory entries retain their spelling even when lookup ignores case.
+fn capture_files(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut paths = Vec::new();
+    super::collect_files_for_test(root, &mut paths);
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            (name, fs::read(path).unwrap())
+        })
+        .collect()
+}
+
+fn check_transfer(bundle: &tempfile::TempDir, verify: impl FnOnce(&str)) {
+    let before = capture_files(bundle.path());
+    let destination = tempfile::tempdir().unwrap();
+    let result = export_fixture(bundle, &destination);
+    assert!(capture_files(bundle.path()) == before, "capture changed");
+    match result {
+        Ok(out) => verify(&out.bundle_path),
+        Err(error) => {
+            assert!(matches!(error, crate::error::AppError::InvalidInput(_)));
+            assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+        }
+    }
+}
+
+fn portable_evidence_fixture() -> tempfile::TempDir {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(
+        bundle
+            .path()
+            .join("evidence/registry/proxy-internet-settings.reg"),
+        r#"Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
+"ProxyEnable"=dword:00000001
+"#,
+    )
+    .unwrap();
+    bundle
+}
+
+#[test]
+fn synthetic_transfer_sibling_cannot_override_registry_directory_spelling() {
+    let bundle = portable_evidence_fixture();
+    let proxy = "evidence/registry/proxy-internet-settings.reg";
+    let dir = bundle.path().join("evidence/registry");
+    fs::write(dir.join("00-notes.txt"), "notes").unwrap();
+    let control = tempfile::tempdir().unwrap();
+    let out = export_fixture(&bundle, &control).expect("canonical registry exports");
+    let expected = capture_files(std::path::Path::new(&out.bundle_path));
+    assert!(expected.contains_key(proxy));
+
+    // Force the directory entry to change case even on case-insensitive disks.
+    let staging = dir.with_file_name("staging");
+    fs::rename(&dir, &staging).unwrap();
+    fs::rename(staging, dir.with_file_name("REGISTRY")).unwrap();
+    assert!(capture_files(bundle.path()).contains_key("evidence/REGISTRY/00-notes.txt"));
+    check_transfer(&bundle, |root| {
+        let actual = capture_files(std::path::Path::new(root));
+        assert!(actual.contains_key(proxy), "missing exact path {proxy}");
+        assert_eq!(actual[proxy], expected[proxy]);
+        assert!(actual
+            .keys()
+            .any(|p| p.eq_ignore_ascii_case("evidence/registry/00-notes.txt")));
+    });
+}
+
+fn check_portable_evidence_name(relative: &str) {
+    let bundle = portable_evidence_fixture();
+    let control = tempfile::tempdir().unwrap();
+    let out = export_fixture(&bundle, &control).expect("canonical evidence exports");
+    let expected = capture_files(std::path::Path::new(&out.bundle_path));
+    assert!(expected.contains_key(relative));
+
+    let file = bundle.path().join(relative);
+    let upper = file.with_file_name(file.file_name().unwrap().to_ascii_uppercase());
+    let bytes = fs::read(&file).unwrap();
+    fs::remove_file(file).unwrap();
+    fs::write(upper, bytes).unwrap();
+    check_transfer(&bundle, |root| {
+        let actual = capture_files(std::path::Path::new(root));
+        assert!(
+            actual.contains_key(relative),
+            "missing exact path {relative}"
+        );
+        assert!(
+            actual == expected,
+            "source casing changed the projected bundle"
+        );
+    });
+}
+
+#[test]
+fn synthetic_transfer_uses_portable_proxy_path() {
+    check_portable_evidence_name("evidence/registry/proxy-internet-settings.reg");
+}
+
+#[test]
+fn synthetic_transfer_uses_portable_event_path() {
+    check_portable_evidence_name(ARTIFACT_EVENT_LOGS);
+}
+
+#[test]
+fn synthetic_export_status_name_must_resolve_on_disk() {
+    let bundle = super::build_shareable_export_fixture();
+    let path = super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/");
+    let canonical = bundle.path().join(&path);
+    let alternate = canonical.with_file_name("DSREGCMD-STATUS.TXT");
+    let control = tempfile::tempdir().unwrap();
+    export_fixture(&bundle, &control).expect("canonical status resolves");
+    let status = fs::read(&canonical).unwrap();
+    fs::remove_file(&canonical).unwrap();
+    fs::write(&alternate, &status).unwrap();
+    let case_insensitive = canonical.try_exists().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let result = export_fixture(&bundle, &destination);
+    if case_insensitive {
+        let exported = result.expect("the native reader can resolve this filename");
+        assert!(PathBuf::from(exported.bundle_path).join(path).is_file());
+    } else {
+        assert!(matches!(
+            result,
+            Err(crate::error::AppError::InvalidInput(_))
+        ));
+        assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+    }
+    assert!(fs::read(alternate).unwrap() == status);
+}
+
+fn check_bundle_collision_export(
+    bundle: &tempfile::TempDir,
+    computer: &str,
+    check: impl Fn(&DsregcmdAnalysisResult),
+) {
+    let status = super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/");
+    check_collision_at(bundle, computer, &status, check);
+}
+
+fn check_collision_at(
+    bundle: &tempfile::TempDir,
+    computer: &str,
+    status_path: &str,
+    check: impl Fn(&DsregcmdAnalysisResult),
+) {
+    let root = bundle.path().to_str().unwrap();
+    let verify = |path: &str| {
+        let status = fs::read_to_string(PathBuf::from(path).join(status_path)).unwrap();
+        let analysis = {
+            let _guard = dsregcmd_test_env_lock().lock().unwrap();
+            analyze_dsregcmd_blocking(&status, Some(path)).expect("analyze the assembled bundle")
+        };
+        check(&analysis);
+    };
+    let export = |destination: &tempfile::TempDir| {
+        let _guard = dsregcmd_test_env_lock().lock().unwrap();
+        super::export_dsregcmd_shareable_bundle_blocking(root, destination.path().to_str().unwrap())
+    };
+
+    let events_path = bundle.path().join(ARTIFACT_EVENT_LOGS);
+    let mut events: serde_json::Value =
+        serde_json::from_slice(&fs::read(&events_path).unwrap()).unwrap();
+    events["entries"][0]["computer"] = "HELPDESK-LAPTOP02.corp.contoso.com".into();
+    super::write_bundle_json(&events_path, &events);
+
+    // The same status exports successfully before changing only the event computer.
+    let control = tempfile::tempdir().unwrap();
+    let exported = export(&control).expect("export with an unrelated hostname");
+    verify(&exported.bundle_path);
+
+    events["entries"][0]["computer"] = computer.into();
+    super::write_bundle_json(&events_path, &events);
+    verify(root);
+
+    let snapshot = || {
+        let mut paths = Vec::new();
+        super::collect_files_for_test(bundle.path(), &mut paths);
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|path| (fs::read(&path).unwrap(), path))
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    let destination = tempfile::tempdir().unwrap();
+    let error = match export(&destination) {
+        Err(error) => error,
+        Ok(exported) => {
+            verify(&exported.bundle_path);
+            panic!("expected refusal of a diagnosis-changing collision");
+        }
+    };
+    assert!(matches!(&error, crate::error::AppError::InvalidInput(_)));
+    assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+    assert!(snapshot() == before, "the raw capture changed");
+
+    let display = error.to_string();
+    let payload = tauri::ipc::InvokeError::from(error).0;
+    for message in [display, payload.to_string()] {
+        let message = message.to_ascii_lowercase();
+        assert!(!message.contains(&computer.to_ascii_lowercase()));
+        for path in [bundle.path(), destination.path()] {
+            let private_name = path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            assert!(!message.contains(&private_name));
+        }
+    }
+}
+
+#[test]
+fn synthetic_status_collision_refuses_lost_ad_connectivity_failure() {
+    check_status_collision_export(
+        "AzureAdJoined : NO\nAD Connectivity Test : FAIL [0x54b]\n",
+        "FAIL.corp.contoso.com",
+        |raw| {
+            assert!(raw
+                .diagnostics
+                .iter()
+                .any(|d| d.id == "ad-connectivity-failed"));
+        },
+    );
+}
+
+#[test]
+fn synthetic_status_collision_refuses_displaced_ad_connectivity_detail() {
+    check_status_collision_export(
+        "AzureAdJoined : NO\nAD Connectivity Test : FAIL HELPDESK-LAPTOP01 [0x54b]\n",
+        super::EXPORT_COMPUTER,
+        |result| {
+            let finding = result
+                .diagnostics
+                .iter()
+                .find(|d| d.id == "ad-connectivity-failed")
+                .expect("the AD connectivity failure survives");
+            assert!(finding.evidence.iter().any(|line| line == "Detail: 0x54b"));
+        },
+    );
+}
+
+#[test]
+fn synthetic_status_collision_refuses_invented_device_auth_failure() {
+    check_status_collision_export(
+        "AzureAdJoined : YES\nDeviceAuthStatus : SUCCESS\n",
+        "SUCCESS.corp.contoso.com",
+        |raw| {
+            assert!(raw.facts.device_details.device_auth_status.is_some());
+            assert!(!raw.diagnostics.iter().any(|d| d.id == "device-auth-failed"));
+        },
+    );
+}
+
+#[test]
+fn synthetic_bundle_collision_refuses_lost_proxy_configuration() {
+    let bundle = super::build_shareable_export_fixture();
+    fs::write(
+        bundle
+            .path()
+            .join("evidence/registry/proxy-internet-settings.reg"),
+        r#"Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings]
+"ProxyEnable"=dword:00000001
+"#,
+    )
+    .unwrap();
+    check_bundle_collision_export(&bundle, "PROXYENABLE", |result| {
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "proxy-configured"));
+    });
+}
+
+#[test]
+fn synthetic_bundle_collision_refuses_lost_seamless_sso_failure() {
+    let bundle = super::build_shareable_export_fixture();
+    let endpoint = crate::dsregcmd::DsregcmdConnectivityResult {
+        endpoint: "https://autologon.microsoftazuread-sso.com".into(),
+        reachable: false,
+        timestamp: "2026-09-18T00:00:00Z".into(),
+        ..Default::default()
+    };
+    super::write_bundle_json(
+        &bundle.path().join(super::super::ARTIFACT_ENDPOINT_TESTS),
+        &[endpoint],
+    );
+    check_bundle_collision_export(&bundle, "AUTOLOGON", |result| {
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|d| d.id == "seamless-sso-unreachable"));
+    });
+}
+
+#[test]
+fn synthetic_shareable_export_refuses_existing_projected_artifact() {
+    let output = tempfile::tempdir().expect("create export folder");
+    let artifact = crate::dsregcmd::DsregcmdBundleArtifact {
+        relative_path: super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE.into(),
+        text: "replacement".into(),
+    };
+    let path = output.path().join(&artifact.relative_path);
+    fs::write(&path, "first evidence").expect("seed projected artifact");
+
+    let result = super::super::write_shareable_bundle(output.path(), &[artifact]);
+
+    assert!(result.is_err(), "expected an artifact collision to fail");
+    assert!(!output.path().join(super::super::MANIFEST_FILE).exists());
+    assert_eq!(
+        fs::read_to_string(path).expect("read original artifact"),
+        "first evidence"
+    );
+}
+
+#[test]
+fn synthetic_shareable_write_error_keeps_private_paths_out() {
+    let parent = tempfile::tempdir().unwrap();
+    let destination = parent.path().join("private-destination-645");
+    let artifact = crate::dsregcmd::DsregcmdBundleArtifact {
+        relative_path: "private-artifact-645.txt".into(),
+        text: String::new(),
+    };
+    fs::create_dir_all(destination.join(&artifact.relative_path)).unwrap();
+
+    let error = super::super::write_shareable_bundle(&destination, &[artifact])
+        .expect_err("a directory occupies the projected artifact path");
+    assert!(matches!(&error, crate::error::AppError::Internal(_)));
+    let display = error.to_string();
+    let payload = tauri::ipc::InvokeError::from(error).0;
+    for message in [display, payload.to_string()] {
+        assert!(!message.contains("private-destination-645"));
+        assert!(!message.contains("private-artifact-645.txt"));
+    }
+}
+
 #[test]
 fn synthetic_capture_configuration_requires_two_nonempty_paths_or_both_unset() {
     assert!(matches!(capture_paths(None, None), Ok(None)));

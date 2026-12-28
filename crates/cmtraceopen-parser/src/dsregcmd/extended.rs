@@ -461,6 +461,33 @@ pub fn build_active_diagnostics_rules(
     diagnostics
 }
 
+/// Event conditions that depend on text subject to bundle redaction.
+#[derive(PartialEq, Eq)]
+pub(super) struct EventMatches {
+    mentions_time_sync: bool,
+    aad_error: bool,
+}
+
+pub(super) fn event_matches(
+    channel_display: &str,
+    message: &str,
+    severity: Option<EventLogSeverity>,
+) -> EventMatches {
+    let channel = channel_display.to_ascii_lowercase();
+    let mentions_time_sync = (channel.contains("time service") || channel.contains("system")) && {
+        let message = message.to_ascii_lowercase();
+        message.contains("time skew") || message.contains("time synchronization")
+    };
+    let aad_error = channel.contains("aad")
+        && severity.is_some_and(|level| {
+            level.is_error_or_warning() && !matches!(level, EventLogSeverity::Warning)
+        });
+    EventMatches {
+        mentions_time_sync,
+        aad_error,
+    }
+}
+
 /// Phase 4: Rules based on event log evidence.
 pub fn build_event_log_diagnostics(
     result: &DsregcmdAnalysisResult,
@@ -482,13 +509,13 @@ pub fn build_event_log_diagnostics(
     let has_tpm_errors = result.diagnostics.iter().any(|d| d.id.starts_with("tpm-"));
 
     // A time synchronization message alone establishes neither failure nor timing.
-    let mentions_time_sync = event_log.entries.iter().any(|e| {
-        let channel_display = e.channel_display.to_ascii_lowercase();
-        let message_lower = e.message.to_ascii_lowercase();
-        (channel_display.contains("time service") || channel_display.contains("system"))
-            && (message_lower.contains("time skew")
-                || message_lower.contains("time synchronization"))
-    });
+    let mut mentions_time_sync = false;
+    let mut aad_errors = 0usize;
+    for entry in &event_log.entries {
+        let matches = event_matches(&entry.channel_display, &entry.message, Some(entry.severity));
+        mentions_time_sync |= matches.mentions_time_sync;
+        aad_errors += usize::from(matches.aad_error);
+    }
 
     if mentions_time_sync && has_join_failures {
         diagnostics.push(issue(
@@ -529,21 +556,6 @@ pub fn build_event_log_diagnostics(
             ));
         }
     }
-
-    // Check for AAD operational errors
-    let aad_errors = event_log
-        .entries
-        .iter()
-        .filter(|e| {
-            let channel_display = e.channel_display.to_ascii_lowercase();
-            channel_display.contains("aad")
-                && e.severity.is_error_or_warning()
-                && !matches!(
-                    e.severity,
-                    crate::intune::apps::windows::ime::models::EventLogSeverity::Warning
-                )
-        })
-        .count();
 
     if aad_errors > 0 {
         diagnostics.push(issue(
