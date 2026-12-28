@@ -19,6 +19,7 @@ import {
   timelineRetentionWindowForRange,
   useUnifiedTimelinePaging,
 } from "./useUnifiedTimelinePaging";
+import { EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT, isAnalysisRecordProjected } from "./event-analysis-session";
 import { FullMessage } from "./EvtxFullMessage";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import correlationFixtures from "./__fixtures__/correlation-edges.json";
@@ -588,6 +589,97 @@ describe("UnifiedTimelineView", () => {
       rerender(<UnifiedTimelineView {...props} inputRecords={inputs(prefix + "A")} />);
       fireEvent.click(screen.getByRole("button", action));
       expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(message);
+    });
+
+    it("does not remeasure a verified archive record when toggling its full message", () => {
+      const entry = logSnapshot({ kind: "record", ordinal: 1 }).initialPage.unplacedPreview[0];
+      if (entry.origin.kind !== "log") throw new Error("Expected the log fixture");
+      const provider = "x".repeat(256) + "A";
+      const message = "m".repeat(9 * 1024);
+      let reads = 0;
+      const inputs = [record, { ...archive, provider, message,
+        get rawXml() { reads += 1; return archive.rawXml; } }];
+      const origin = { ...entry.origin, component: boundUtf8WithDigest(provider, 256) };
+      const valid = { ...entry, origin, message: `${message.slice(0, 8189)}…`, messageProjected: false };
+      const view = (item: typeof entry) => <UnifiedTimelineView {...source(item)} inputRecords={inputs} />;
+      const { rerender } = render(view(valid));
+      expect(reads).toBeGreaterThan(0);
+      reads = 0;
+      fireEvent.click(screen.getByRole("button", action));
+      fireEvent.click(screen.getByRole("button", { name: /hide full message/i }));
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(message);
+      expect.soft(reads).toBe(0);
+
+      rerender(view({ ...valid, logInput: { kind: "record", ordinal: 0 } }));
+      expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+      rerender(view({ ...valid, origin: { ...origin, component: null } }));
+      expect(screen.queryByRole("button", { name: /full message/i })).toBeNull();
+    });
+
+    it.each([false, true])("requires the exact archived log identity when transport projected=%s", (transportProjected) => {
+      const entry = logSnapshot({ kind: "record", ordinal: 1 }).initialPage.unplacedPreview[0];
+      if (entry.origin.kind !== "log") throw new Error("Expected the log fixture");
+      const wrongBundle = timeline.items[0].origin.bundle;
+      if (!wrongBundle) throw new Error("Expected the placed event bundle");
+      const sourceLabel = `C:/${"x/".repeat(128)}${log.filePath}`;
+      const provider = "x".repeat(256) + "A";
+      const message = "m".repeat(9 * 1024);
+      const input = { ...archive, sourceLabel, provider, message,
+        rawXml: transportProjected ? "x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) : archive.rawXml };
+      expect(isAnalysisRecordProjected(input)).toBe(transportProjected);
+
+      // Both paths preserve log source case. Only transport projection folds the provider digest.
+      const file = boundUtf8WithDigest(sourceLabel, 256);
+      const wrongPath = boundUtf8WithDigest(sourceLabel, 256, true);
+      const component = boundUtf8WithDigest(provider, 256, transportProjected);
+      const wrongComponent = boundUtf8WithDigest(provider, 256, !transportProjected);
+      expect(wrongPath).not.toBe(file);
+      expect(wrongComponent).not.toBe(component);
+      const expected = { ...entry.origin, file, source: file, component };
+      const preview = transportProjected
+        ? `${projected.message} ${boundUtf8WithDigest(message, 31)}`
+        : `${message.slice(0, 8189)}…`;
+      const show = (origin: typeof expected) => render(
+        <UnifiedTimelineView {...source({ ...entry, origin, message: preview, messageProjected: transportProjected })}
+          inputRecords={[record, input]} />
+      );
+
+      const valid = show(expected);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(message);
+      valid.unmount();
+
+      for (const [field, wrong] of Object.entries({ bundle: wrongBundle, file: wrongPath, source: wrongPath, component: wrongComponent })) {
+        const view = show({ ...expected, [field]: wrong });
+        expect(view.container.textContent).toContain(preview);
+        expect.soft(screen.queryByRole("button", action), field).toBeNull();
+        view.unmount();
+      }
+    });
+
+    it.each([false, true])("verifies the archived bundle and machine when transport projected=%s", (bounded) => {
+      const bundleId = "CMTRACE-20260822-120000-HOST-0123456789abcdef0123456789abcdef";
+      const sourceLabel = `C:/${"Cases/".repeat(44)}${bundleId}/evidence/ccm.log`;
+      const file = boundUtf8WithDigest(sourceLabel, 256);
+      const message = "x".repeat(bounded ? EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT : 9 * 1024) + archive.message;
+      const input = { ...archive, sourceLabel, channel: sourceLabel, computer: `HOST.${" ".repeat(256)}`, message };
+      expect(isAnalysisRecordProjected(input)).toBe(bounded);
+      const entry = logSnapshot({ kind: "record", ordinal: 1 }).initialPage.unplacedPreview[0];
+      if (entry.origin.kind !== "log") throw new Error("Expected the log fixture");
+      const identity = { ...entry.origin, file, source: file, bundle: bounded ? null : bundleId,
+        machine: bounded ? "HOST" : "HOST." };
+      const view = (origin: typeof identity) => (
+        <UnifiedTimelineView {...source({ ...entry, origin, message: "Message omitted by the preview limit" })}
+          inputRecords={[record, input]} />
+      );
+      const { rerender } = render(view({ ...identity, bundle: bounded ? bundleId : null }));
+      expect.soft(screen.queryByRole("button", action), "wrong bundle").toBeNull();
+      rerender(view({ ...identity, machine: bounded ? "HOST." : "HOST" }));
+      expect.soft(screen.queryByRole("button", action), "wrong machine").toBeNull();
+      rerender(view(identity));
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent === message).toBe(true);
     });
 
     it("verifies a compacted component against the standalone input entry", () => {
