@@ -8,6 +8,7 @@
 
 import type { LogEntry, LogSource, PlatformKind } from "../../types/log";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
+import type { EvtxTimeRange } from "./evtx-filter";
 
 /**
  * A path as the platform compares it: Windows takes either separator and ignores case, every other
@@ -51,6 +52,22 @@ export function scopeLogEntries(
     : entries.filter((entry) =>
         logEntryBelongsToSource(entry, source, platform),
       );
+}
+
+export function clipLogEntriesToTimeRange(entries: LogEntry[], range: EvtxTimeRange | null): {
+  entries: LogEntry[];
+  untimedCount: number;
+} {
+  if (range === null) return { entries, untimedCount: 0 };
+  let untimedCount = 0;
+  const inRange = entries.filter(({ timestamp }) => {
+    if (timestamp === null || !Number.isFinite(timestamp)) {
+      untimedCount += 1;
+      return false;
+    }
+    return timestamp >= range.startMs && timestamp < range.endMs;
+  });
+  return { entries: inRange.length === entries.length ? entries : inRange, untimedCount };
 }
 
 export type TimelineSeverity =
@@ -579,6 +596,13 @@ export function originDetail(origin: TimelineOrigin): string {
   ]
     .filter((part): part is string => part !== null)
     .join(" / ");
+  const record = eventRecordLabel(origin) ?? "missing";
+  const event = origin.eventIdMissing ? "(no event ID)" : `event ${origin.eventId}`;
+  return `${origin.channel} / ${origin.provider} / ${event} / record ${record} / ${provenance}`;
+}
+
+/** Display label for an event record, or null when the ID is missing. */
+export function eventRecordLabel(origin: Extract<TimelineOrigin, { kind: "event" }>): string | null {
   const textId = origin.recordIdText?.trim();
   let exactId: string | null = null;
   if (textId && /^\d+$/.test(textId)) {
@@ -588,15 +612,11 @@ export function originDetail(origin: TimelineOrigin): string {
       exactId = null;
     }
   }
-  const record =
-    exactId ??
-    (origin.recordId === 0
-      ? "missing"
-      : Number.isSafeInteger(origin.recordId)
-        ? String(origin.recordId)
-        : "unavailable (see stable identity)");
-  const event = origin.eventIdMissing ? "(no event ID)" : `event ${origin.eventId}`;
-  return `${origin.channel} / ${origin.provider} / ${event} / record ${record} / ${provenance}`;
+  if (exactId !== null) return exactId;
+  if (origin.recordId === 0) return null;
+  return Number.isSafeInteger(origin.recordId)
+    ? String(origin.recordId)
+    : "unavailable (see stable identity)";
 }
 
 /** Human-readable summary of what could not be placed.
