@@ -28,6 +28,7 @@ import { channelColorIndices, textLogChannelNames } from "./evtx-channel-order";
 import { evtxRowMinWidth, EvtxTimelineHeader, EvtxTimelineRow } from "./EvtxTimelineRow";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { sortForGrid } from "./evtx-row-order";
+import { recordLinkStatus, type RecordLinkCounts } from "./evtx-origin-links";
 
 function evtxRecordKeys(records: readonly EvtxRecord[]): Map<number, string> {
   const keys = new Map<number, string>();
@@ -44,9 +45,11 @@ function evtxRecordKeys(records: readonly EvtxRecord[]): Map<number, string> {
 export function EvtxTimeline({
   nowEpoch,
   selectionRecords,
+  linkCounts,
 }: {
   nowEpoch?: number;
   selectionRecords?: readonly EvtxRecord[];
+  linkCounts?: RecordLinkCounts;
 } = {}) {
   const [liveNowEpoch, setLiveNowEpoch] = useState(() => Date.now());
   useEffect(() => {
@@ -82,6 +85,7 @@ export function EvtxTimeline({
   const toggleGroup = useEvtxStore((s) => s.toggleGroup);
   const columnConfig = useEvtxStore((s) => s.columnConfig);
   const isTableActive = useEvtxLayoutStore((s) => s.activeView === "table");
+  const showLinks = isTableActive && columnConfig.order.includes("links");
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const revealSequence = useEvtxStore((s) => s.revealSequence);
   const setSelectedRecordId = useEvtxStore((s) => s.setSelectedRecordId);
@@ -529,6 +533,9 @@ export function EvtxTimeline({
                 key={uiRowKeys[virtualRow.index] ?? virtualRow.key}
                 ref={measureRow}
                 record={record}
+                linkStatus={showLinks && record.originKind !== "log"
+                  ? (linkCounts ? recordLinkStatus(linkCounts, record) : { kind: "unknown" })
+                  : undefined}
                 channelIndex={record.originKind === "log" ? undefined : channelIndices.get(record.channel)}
                 dataIndex={virtualRow.index}
                 isSelected={selectedRecordId === record.id}

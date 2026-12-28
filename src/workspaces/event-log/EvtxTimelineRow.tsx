@@ -29,6 +29,7 @@ import {
   type EvtxColumnId,
   type EvtxColumnSpec,
 } from "./evtx-columns";
+import type { RecordLinkStatus } from "./evtx-origin-links";
 import type { EvtxSortField } from "./evtx-store";
 import type { EvtxTimeZoneMode } from "./evtx-time";
 import { buildEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
@@ -438,18 +439,31 @@ export interface EvtxTimelineRowProps {
    * disagree with the pane.
    */
   channelIndex?: number;
-  /**
-   * Distinct records sharing an Exact or Candidate correlation edge with this one. Only a complete
-   * edge index may supply it: the edges the UI holds are a bounded preview, and a count taken
-   * from a prefix would pass an undercount off as the whole. Omitted, the links cell is empty.
-   */
-  linkCount?: number;
+  /** Distinct linked entries and whether the count is a lower bound. Omitted when inactive. */
+  linkStatus?: RecordLinkStatus;
   onTag?: (record: EvtxRecord) => void;
   onBookmark?: (record: EvtxRecord) => void;
   grouped?: boolean;
   depth?: number;
   tabIndex?: number;
   onFocus?: () => void;
+}
+
+function linkCellContent(status?: RecordLinkStatus) {
+  if (status?.kind === "unknown") {
+    return { state: "unknown", label: "Unknown", title: "Link count unknown", text: "?" };
+  }
+  if (status?.kind !== "linked" || !Number.isInteger(status.count) || status.count <= 0) {
+    return { state: "empty", label: "Empty", title: undefined, text: null };
+  }
+  const { count, atLeast } = status;
+  const label = atLeast ? `At least ${count}` : String(count);
+  return {
+    state: "count",
+    label,
+    title: `${label} linked ${count === 1 ? "entry" : "entries"}`,
+    text: atLeast ? `${count}+` : label,
+  };
 }
 
 export const EvtxTimelineRow = memo(
@@ -470,7 +484,7 @@ export const EvtxTimelineRow = memo(
       quickFilter = undefined,
       quickFilterMatch = false,
       channelIndex,
-      linkCount,
+      linkStatus,
       onTag,
       onBookmark,
       grouped = false,
@@ -527,7 +541,6 @@ export const EvtxTimelineRow = memo(
         />
       </>
     );
-    const hasLinks = linkCount !== undefined && Number.isInteger(linkCount) && linkCount > 0;
     return (
       <div
         data-index={dataIndex}
@@ -642,35 +655,38 @@ export const EvtxTimelineRow = memo(
           }
 
           if (column.id === "links") {
+            const links = linkCellContent(linkStatus);
+            const width = columnWidth(columnConfig, column) ?? DESCRIPTION_MIN_WIDTH_PX;
+            const gap = 3;
+            const normalSize = Math.max(10, fontSize - 3);
+            // Reserve 0.7em per digit or plus sign. Drop the icon before reducing the text.
+            const countEm = links.state === "count" ? (links.text?.length ?? 0) * 0.7 : 0;
+            const showIcon = links.state === "count" && countEm * normalSize + 12 + gap <= width;
+            const size = countEm * normalSize > width
+              ? Math.max(10, Math.floor(width / countEm))
+              : normalSize;
             return (
               <div
                 key={column.id}
                 {...common}
-                aria-label={hasLinks ? `${column.label}: ${linkCount}` : `${column.label}: Empty`}
-                title={
-                  hasLinks
-                    ? `${linkCount} linked ${linkCount === 1 ? "event" : "events"}`
-                    : undefined
-                }
-                data-evtx-links-cell={hasLinks ? "count" : "empty"}
+                aria-label={`${column.label}: ${links.label}`}
+                title={links.title}
+                data-evtx-links-cell={links.state}
                 style={{
                   ...box,
                   display: "flex",
                   alignItems: "center",
-                  gap: "3px",
+                  gap: `${gap}px`,
+                  overflow: "hidden",
+                  whiteSpace: "nowrap",
                   ...NUMERIC,
-                  // The spec's f - 3, held to the caption floor of 10 (section 7.1).
-                  fontSize: `${Math.max(10, fontSize - 3)}px`,
+                  fontSize: `${size}px`,
                   fontWeight: 600,
                   color: palette.link,
                 }}
               >
-                {hasLinks && (
-                  <>
-                    <Link12Regular aria-hidden="true" />
-                    <span>{linkCount}</span>
-                  </>
-                )}
+                {showIcon && <Link12Regular aria-hidden="true" />}
+                {links.text !== null && <span>{links.text}</span>}
               </div>
             );
           }

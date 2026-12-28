@@ -258,6 +258,7 @@ export interface LoadedEdges {
   /** Every edge the session holds was loaded. False when unknown, short or failed. */
   complete: boolean;
   /** Why paging stopped, when it did. */
+  stoppedBy: "budget" | "error" | null;
   error: string | null;
 }
 
@@ -269,21 +270,25 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
   const { status, initialPage, isCancelled } = input;
   if (isCancelled()) throw new CorrelationLoadCancelled();
   if (status === null || initialPage === null || !pageMatchesStatus(status, initialPage)) {
-    return { edges: [], totalEdges: null, complete: false, error: null };
+    return { edges: [], totalEdges: null, complete: false, stoppedBy: null, error: null };
   }
   const deps = { ...DEFAULT_CORRELATION_LOAD_DEPS, ...input.deps };
   const edges: TimelineCorrelationEdge[] = [];
   const total = knownTotal(initialPage.totalEdges);
-  const result = (error: string | null): LoadedEdges => ({
+  const result = (
+    error: string | null,
+    stoppedBy: LoadedEdges["stoppedBy"] = error === null ? null : "error",
+  ): LoadedEdges => ({
     edges,
     totalEdges: total,
-    complete: error === null && total !== null && edges.length === total,
+    complete: stoppedBy === null && total !== null && edges.length === total,
+    stoppedBy,
     error,
   });
   const budgetError = "The correlation edges exceeded the timeline byte budget.";
   const budget = input.budget ?? { remaining: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT };
   const previewBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
-  if (previewBytes > budget.remaining) return result(budgetError);
+  if (previewBytes > budget.remaining) return result(budgetError, "budget");
   budget.remaining -= previewBytes;
   edges.push(...initialPage.edgesPreview);
   if (total === null) return result(null);
@@ -306,7 +311,7 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     if (page.totalEdges !== total) {
       return result("The event-log analysis returned an inconsistent edge count.");
     }
-    if (page.serializedBytes > budget.remaining) return result(budgetError);
+    if (page.serializedBytes > budget.remaining) return result(budgetError, "budget");
     budget.remaining -= page.serializedBytes;
     edges.push(...page.edges);
     if (page.nextOffset === null) break;

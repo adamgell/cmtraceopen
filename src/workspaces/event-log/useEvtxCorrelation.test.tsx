@@ -346,6 +346,119 @@ describe("edges only (the Insights card, which needs counts and no scan)", () =>
   });
 });
 
+describe("correlation while disabled", () => {
+  it.each([false, true])("skips even edge reads on a cold start (needItems: %s)", async (needItems) => {
+    const session = new FakeSession({ itemCount: 3, pairs: [[1, 2]], previewEdges: 0 });
+    const props = { ...session.props({ needItems, initialPage: session.page(0, 1) }), enabled: false };
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await act(async () => undefined);
+    expect.soft(session.edgeCalls).toEqual([]);
+    expect.soft(session.originCalls).toEqual([]);
+    expect(result.current.stage).toBe("unavailable");
+  });
+
+  it.each(["edge", "origin"])("recovers a failed %s read when the same page reopens", async (kind) => {
+    const session = new FakeSession({ itemCount: 4, pairs: [[0, 1], [2, 3]], previewEdges: 1 });
+    const failure = kind === "edge" ? session.failEdgePages : session.failOriginReplies;
+    const calls = kind === "edge" ? session.edgeCalls : session.originCalls;
+    failure.remaining = 99;
+    const active = session.props({ needItems: true, initialPage: session.page(0, 1) });
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: active,
+    });
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(calls).toHaveLength(3);
+    expect(result.current.itemsById.has("item-3")).toBe(false);
+    if (kind === "edge") {
+      expect(result.current.edges).toMatchObject({ loaded: 1, complete: false, error: "edges down" });
+      expect(result.current.linkPartners.has("item-3")).toBe(false);
+    } else {
+      expect(result.current.scan).toMatchObject({ state: "incomplete", error: "timeline down" });
+    }
+
+    rerender({ ...active, enabled: false });
+    expect(result.current.stage).toBe("unavailable");
+    failure.remaining = 0;
+    rerender(active);
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect.soft(calls).toHaveLength(4);
+    expect.soft(result.current.edges.complete).toBe(true);
+    expect.soft(result.current.scan.state).toBe("complete");
+    expect.soft(result.current.linkPartners.get("item-3")).toBe(1);
+    expect(result.current.itemsById.has("item-3")).toBe(true);
+  });
+
+  it("keeps the 24 MiB edge budget stop when the same page reopens", async () => {
+    const session = new FakeSession({ itemCount: 8, pairs: [[0, 1], [2, 3], [4, 5], [6, 7]], previewEdges: 1 });
+    const deps = session.deps();
+    const edgePage = requireFixture(deps.queryEdgePage);
+    const active = session.props({
+      needItems: true, initialPage: session.page(0, 1),
+      deps: {
+        ...deps,
+        // The preview leaves room for only two of the three 8 MiB replies.
+        queryEdgePage: async (id, offset) => ({
+          ...await edgePage(id, offset, 1), serializedBytes: 8 * 1024 * 1024,
+        }),
+      },
+    });
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: active,
+    });
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const stopped = result.current.edges;
+    expect(stopped).toMatchObject({
+      loaded: 3, totalEdges: 4, complete: false, error: expect.stringContaining("byte budget"),
+    });
+    expect(session.edgeCalls.map(({ offset }) => offset)).toEqual([1, 2, 3]);
+    expect(session.originCalls).toHaveLength(1);
+
+    rerender({ ...active, enabled: false });
+    expect(result.current.stage).toBe("unavailable");
+    rerender(active);
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.edges).toEqual(stopped);
+    expect(result.current.linkPartners.get("item-5")).toBe(1);
+    expect(result.current.linkPartners.has("item-7")).toBe(false);
+    expect.soft(session.edgeCalls.map(({ offset }) => offset)).toEqual([1, 2, 3]);
+    expect(session.originCalls).toHaveLength(1);
+  });
+
+  it("hides completed data and reuses it only for the same first page on reopen", async () => {
+    const session = new FakeSession({ itemCount: 3, pairs: [[1, 2]], previewEdges: 0 });
+    const active = session.props({ needItems: true, initialPage: session.page(0, 1) });
+    const disabled = { ...active, enabled: false };
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: active,
+    });
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const model = requireFixture(result.current.model);
+    expect(result.current.itemsById.has("item-1")).toBe(true);
+
+    rerender(disabled);
+    expect.soft(result.current).toMatchObject({
+      stage: "unavailable", builtFor: null, model: null, counts: null, unplacedList: null,
+    });
+    expect.soft(result.current.itemsById.size).toBe(0);
+    rerender(active);
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.model).toBe(model);
+    expect(session.edgeCalls).toHaveLength(1);
+    expect(session.originCalls).toHaveLength(1);
+
+    rerender(disabled);
+    const initialPage = { ...session.page(0, 1), edgesPreview: [edgeBetween(0, 0, 2)] };
+    rerender({ ...disabled, initialPage });
+    await act(async () => undefined);
+    expect.soft(session.originCalls).toHaveLength(1);
+    rerender({ ...active, initialPage });
+    await waitFor(() => expect(result.current.itemsById.has("item-0")).toBe(true));
+    expect(result.current.itemsById.has("item-1")).toBe(false);
+    expect(session.edgeCalls).toHaveLength(1);
+    expect(session.originCalls).toHaveLength(2);
+  });
+});
+
 describe("paging a short preview", () => {
   it("waits for the settle delay before the first call, then reads the rest", async () => {
     const pairs: [number, number][] = Array.from({ length: 50 }, (_, i) => [i * 2, i * 2 + 1]);
