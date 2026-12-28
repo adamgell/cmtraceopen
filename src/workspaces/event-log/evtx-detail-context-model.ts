@@ -16,15 +16,32 @@ function contextRows(window: LoadedCorrelationWindow, displayable: Displayable) 
     Math.abs(item.timestampMs - window.centerMs) <= DETAIL_CONTEXT_HALF_WIDTH_MS && displayable(item));
 }
 
-function coversNearest(window: LoadedCorrelationWindow, count: number): boolean {
-  return window.complete && window.halfWidthMs > 0 &&
-    (count >= DETAIL_CONTEXT_ROW_CAP || window.halfWidthMs === DETAIL_CONTEXT_HALF_WIDTH_MS);
+function coversNearest(window: LoadedCorrelationWindow, rows: readonly TimelineItem[]): boolean {
+  if (window.error !== null || window.stoppedBy === "error" || window.hasUnreadGap) return false;
+  if (window.complete && window.halfWidthMs === DETAIL_CONTEXT_HALF_WIDTH_MS) return true;
+  if (rows.length < DETAIL_CONTEXT_ROW_CAP) return false;
+  if (window.halfWidthMs === 0) return window.complete && window.centerComplete === true;
+  if (window.complete) return true;
+
+  // The reader validates timeline order. An unread tail can tie the last observed row,
+  // so twelve displayable rows must be strictly closer, even if that last row is hidden.
+  const last = window.items[window.items.length - 1];
+  if (!last || last.timestampMs <= window.centerMs) return false;
+  const boundary = last.timestampMs - window.centerMs;
+  let closer = 0;
+  for (const row of rows) {
+    if (Math.abs(row.timestampMs - window.centerMs) < boundary) {
+      closer += 1;
+      if (closer === DETAIL_CONTEXT_ROW_CAP) return true;
+    }
+  }
+  return false;
 }
 
 export function detailContextWidening(displayable: Displayable): CorrelationWindowWidening {
   return {
     narrowHalfWidthsMs: [5_000, 30_000, 120_000],
-    hasEnough: (window) => coversNearest(window, contextRows(window, displayable).length),
+    hasEnough: (window) => coversNearest(window, contextRows(window, displayable)),
   };
 }
 
@@ -41,7 +58,7 @@ export function rankDetailContext(
     .slice(0, DETAIL_CONTEXT_ROW_CAP)
     .sort((a, b) => a.order - b.order)
     .map(({ item }) => item);
-  return { rows, nearestProven: coversNearest(window, rows.length) };
+  return { rows, nearestProven: coversNearest(window, rows) };
 }
 
 export function bindDetailContext(

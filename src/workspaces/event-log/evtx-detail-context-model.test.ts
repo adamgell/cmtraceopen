@@ -68,11 +68,13 @@ describe("Details binding to session inputs", () => {
     delete gap.centerComplete;
     const uncertain = bindDetailContext(gap, window.sessionKey, loaded, submitted, selected, visible);
     expect(uncertain).toEqual({ rows: others, nearestProven: false, selected: null });
+    expect(detailContextWidening(visible).hasEnough(gap)).toBe(false);
 
     const result = bindDetailContext(window, window.sessionKey, loaded, submitted, selected, visible);
     expect(result?.selected).toBe(target);
     expect(result?.rows).toEqual([...others.slice(0, 11), target]);
-    expect(result?.nearestProven).toBe(false);
+    expect(result?.nearestProven).toBe(true);
+    expect(detailContextWidening(visible).hasEnough(window)).toBe(true);
   });
 
   it("uses the submitted ordinal including archived rows and favors only the selected occurrence", async () => {
@@ -160,7 +162,12 @@ describe("Details context", () => {
     expect(window.items).toEqual(items);
     const partial = { ...window, complete: false, stoppedBy: "callLimit" as const,
       windowItems: items.length + 1, omittedItems: 1, centerComplete: true as const };
-    expect(rankDetailContext(partial, visible, null).nearestProven).toBe(false);
+    // The twelfth row is 6 ms away and the ordered prefix already reaches +7 ms.
+    expect(rankDetailContext(partial, visible, null).nearestProven).toBe(true);
+    expect(detailContextWidening(visible).hasEnough(partial)).toBe(true);
+    const gap = { ...partial, hasUnreadGap: true as const };
+    expect(rankDetailContext(gap, visible, null).nearestProven).toBe(false);
+    expect(detailContextWidening(visible).hasEnough(gap)).toBe(false);
   });
 
   it("favors only the verified occurrence in a center tie sharing one stable ID", async () => {
@@ -171,8 +178,21 @@ describe("Details context", () => {
     const { window } = await read(items);
     expect(rankDetailContext(window, visible, null).rows).toEqual(items.slice(0, 12));
     expect(rankDetailContext(window, visible, items[12]).rows).toEqual([...items.slice(0, 11), items[12]]);
-    const point = { ...window, halfWidthMs: 0, startMs: center, endMs: center, centerComplete: true as const };
-    expect(rankDetailContext(point, visible, items[12]).nearestProven).toBe(false);
+    const unverified = { ...window, halfWidthMs: 0, startMs: center, endMs: center };
+    const point = { ...unverified, centerComplete: true as const };
+    const widening = detailContextWidening(visible);
+    expect(widening.hasEnough(point)).toBe(true);
+    expect(rankDetailContext(point, visible, items[12])).toEqual({
+      rows: [...items.slice(0, 11), items[12]], nearestProven: true,
+    });
+    for (const uncertain of [
+      unverified,
+      { ...point, complete: false, items: items.slice(0, 12), omittedItems: 1, stoppedBy: "callLimit" as const },
+      { ...point, stoppedBy: "error" as const, error: "continuation failed" },
+    ]) {
+      expect(widening.hasEnough(uncertain)).toBe(false);
+      expect(rankDetailContext(uncertain, visible, null).nearestProven).toBe(false);
+    }
   });
 
   it("counts only rows within the closed five-minute radius on a wider read", async () => {
