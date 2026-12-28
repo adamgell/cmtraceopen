@@ -19,6 +19,7 @@
  */
 import { getBaseName, getDirectoryName } from "../../lib/file-paths";
 import {
+  compareStrings,
   evidenceForEdge,
   evidenceId,
   type CorrelationChain,
@@ -51,10 +52,6 @@ export const CORRELATION_SEQUENCE_INITIAL = 200;
 export const CORRELATION_AXIS_TICKS = 5;
 /** Spec 8.11: the key value is truncated in the middle to 12 characters. */
 export const KEY_VALUE_DISPLAY_CHARS = 12;
-
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 export function levelOfSeverity(severity: TimelineSeverity): EvtxLevel {
   switch (severity) {
@@ -366,6 +363,11 @@ export interface ChainPlot {
   /** The words for that legend entry and for every nearby marker. */
   notLinkedLabel: string;
 }
+
+export type PlotChain = Pick<
+  CorrelationChain,
+  "memberIds" | "unresolvedMemberIds" | "edges" | "evidence" | "startMs" | "endMs"
+>;
 
 export interface ChainPlotInput {
   chain: CorrelationChain;
