@@ -1135,6 +1135,7 @@ export function EventLogWorkspace() {
           {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
+              contextStatus={linkAnalysis?.status ?? null}
               summary={currentAnalysis?.diagnosis ?? null}
               records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}

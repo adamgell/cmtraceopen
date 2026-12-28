@@ -1,0 +1,199 @@
+import { describe, expect, it } from "vitest";
+import { eventItem, recordFor } from "./evtx-correlation-test-fixtures";
+import { loadCorrelationWindow } from "./evtx-correlation-window";
+import {
+  DETAIL_CONTEXT_HALF_WIDTH_MS,
+  bindDetailContext,
+  detailContextWidening,
+  rankDetailContext,
+} from "./evtx-detail-context-model";
+import type { TimelineItem } from "./unified-timeline";
+
+const center = 1_000_000;
+const status = { sessionId: "00000000-0000-4000-8000-000000000842", revision: 2 };
+const widths = [5_000, 30_000, 120_000, 300_000];
+const visible = () => true;
+
+async function read(all: TimelineItem[], displayable: (item: TimelineItem) => boolean = visible, maxCalls = 6) {
+  const probes: number[] = [];
+  const window = await loadCorrelationWindow({
+    status, centerMs: center, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, maxCalls,
+    isCancelled: () => false, widening: detailContextWidening(displayable),
+    deps: {
+      queryWindow: async (_id, startMs, endMs) => {
+        probes.push(endMs - center);
+        const items = all.filter(({ timestampMs }) => startMs <= timestampMs && timestampMs <= endMs);
+        return { ...status, startMs, endMs, items, totalItems: all.length,
+          offset: all.filter((item) => item.timestampMs < startMs).length,
+          windowItemsBeforeCenter: items.filter((item) => item.timestampMs < center).length,
+          windowItems: items.length, omittedItems: 0, nextOffset: null, serializedBytes: 4_096 };
+      },
+    },
+  });
+  expect(window.error).toBeNull();
+  expect(window.calls).toBeLessThanOrEqual(6);
+  return { window, probes };
+}
+
+describe("Details binding to session inputs", () => {
+  const selected = { ...recordFor(42), timestampEpoch: center };
+  const twins = Array.from({ length: 12 }, (_, i) => ({ ...selected, id: i + 1 }));
+  const archived = { ...selected, id: 41, originKind: "log" as const };
+  const submitted = [...twins, archived, selected];
+  const loaded = [selected, archived, ...twins.slice().reverse()];
+  const item = eventItem(42, center);
+  const origin = item.origin;
+  if (origin.kind !== "event") throw new Error("Expected an event fixture");
+  const occurrence = (inputOrdinal: number): TimelineItem => ({ ...item, origin: { ...origin, inputOrdinal } });
+  const others = twins.map((_, ordinal) => occurrence(ordinal));
+  const target = occurrence(submitted.length - 1);
+
+  it("verifies a center tie crossed by a contiguous prefix but not across an unread gap", async () => {
+    const all = [...others, target, eventItem(43, center + 1), eventItem(44, center + 2)];
+    const window = await loadCorrelationWindow({
+      status, centerMs: center, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, limit: 14, maxCalls: 1,
+      isCancelled: () => false, widening: detailContextWidening(visible),
+      deps: {
+        queryWindow: async (_id, startMs, endMs, limit) => ({
+          ...status, startMs, endMs, items: all.slice(0, limit), totalItems: all.length, offset: 0,
+          windowItemsBeforeCenter: 0, windowItems: all.length, omittedItems: all.length - limit,
+          nextOffset: limit, serializedBytes: 4_096,
+        }),
+      },
+    });
+    expect(window).toMatchObject({ calls: 1, complete: false, stoppedBy: "callLimit", error: null,
+      windowItems: 15, omittedItems: 1, items: all.slice(0, 14) });
+    expect(window.hasUnreadGap).toBeUndefined();
+    const gap = { ...window, hasUnreadGap: true as const };
+    delete gap.centerComplete;
+    const uncertain = bindDetailContext(gap, window.sessionKey, loaded, submitted, selected, visible);
+    expect(uncertain).toEqual({ rows: others, nearestProven: false, selected: null });
+
+    const result = bindDetailContext(window, window.sessionKey, loaded, submitted, selected, visible);
+    expect(result?.selected).toBe(target);
+    expect(result?.rows).toEqual([...others.slice(0, 11), target]);
+    expect(result?.nearestProven).toBe(false);
+  });
+
+  it("uses the submitted ordinal including archived rows and favors only the selected occurrence", async () => {
+    const { window, probes } = await read([...others, target]);
+    expect(probes).toEqual([5_000]);
+    const result = bindDetailContext(window, window.sessionKey, loaded, submitted, selected, visible);
+    expect(result?.selected).toBe(target);
+    expect(result).toEqual({ ...rankDetailContext(window, visible, target), selected: target });
+    expect(result?.rows).toEqual([...others.slice(0, 11), target]);
+    const displayable = (row: TimelineItem) => row !== others[0];
+    expect(bindDetailContext(window, window.sessionKey, loaded, submitted, selected, displayable)?.rows)
+      .toEqual([...others.slice(1), target]);
+  });
+
+  it("drops stale sessions, different center instants and selections absent by reference from either input", async () => {
+    const { window } = await read([target]);
+    const key = window.sessionKey;
+    const moved = { ...selected, timestampEpoch: center + 1 };
+    expect(bindDetailContext(window, `${key}:stale`, loaded, submitted, selected, visible)).toBeNull();
+    expect(bindDetailContext(window, key, [moved, ...twins, archived], [...twins, archived, moved], moved, visible))
+      .toBeNull();
+    expect(bindDetailContext(window, key, loaded, submitted, { ...selected }, visible)).toBeNull();
+    expect(bindDetailContext(window, key, [{ ...selected }, archived, ...twins], submitted, selected, visible))
+      .toBeNull();
+    expect(bindDetailContext(window, key, loaded, [...twins, archived, { ...selected }], selected, visible))
+      .toBeNull();
+  });
+
+  it.each([false, true])("leaves conflicting claims on the selected ordinal unbiased (hidden conflict: %s)", async (hidden) => {
+    const conflict = { ...item, origin: { ...origin, inputOrdinal: submitted.length - 1, provider: "Other" } };
+    const displayable = (row: TimelineItem) => !hidden || row !== conflict;
+    const { window } = await read([...others, target, conflict], displayable);
+    const result = bindDetailContext(window, window.sessionKey, loaded, submitted, selected, displayable);
+    expect(result).toEqual({ rows: others, nearestProven: true, selected: null });
+  });
+
+  it("keeps unbiased context for absent, unverified or duplicate center occurrences", async () => {
+    const mismatch = { ...item, origin: { ...origin, inputOrdinal: submitted.length - 1, provider: "Other" } };
+    for (const extra of [[], [item], [occurrence(twins.length)], [mismatch], [target, occurrence(submitted.length - 1)]]) {
+      const { window } = await read([...others, ...extra]);
+      const result = bindDetailContext(window, window.sessionKey, loaded, submitted, selected, visible);
+      expect(result).toEqual({ ...rankDetailContext(window, visible, null), selected: null });
+      expect(result?.rows).toEqual(others);
+      expect(result?.nearestProven).toBe(true);
+    }
+  });
+
+  it("distinguishes an incomplete center tie from a retained complete center on a partial read", async () => {
+    const { window } = await read([...others, target]);
+    const partial = { ...window, complete: false, stoppedBy: "callLimit" as const,
+      windowItems: window.items.length + 1, omittedItems: 1 };
+    const result = bindDetailContext(partial, window.sessionKey, loaded, submitted, selected, visible);
+    expect(result).toEqual({ ...rankDetailContext(partial, visible, null), selected: null });
+    expect(result?.rows).toEqual(others);
+    const retained = { ...partial, centerComplete: true as const };
+    const verified = bindDetailContext(retained, window.sessionKey, loaded, submitted, selected, visible);
+    expect(verified?.selected).toBe(target);
+    expect(verified).toEqual({ ...rankDetailContext(retained, visible, target), selected: target });
+    expect(verified?.nearestProven).toBe(false);
+  });
+});
+
+describe("Details context", () => {
+  it.each(widths)("stops when the twelfth displayable row enters at ±%i ms", async (width) => {
+    const near = Array.from({ length: 11 }, (_, i) => eventItem(i + 1, center + i - 5));
+    const hidden = eventItem(12, center + 6);
+    const displayable = (item: TimelineItem) => item !== hidden;
+    // AgentExecutor.log exemplar from evtx-correlation-window.test.ts.
+    const file = "C:\\Logs\\AgentExecutor.log";
+    const log: TimelineItem = { timestampMs: center - width, severity: "info",
+      message: "Starting Powershell Execution", origin: { kind: "log", file, source: file,
+        component: "AgentExecutor", line: 19, recordId: 19, machine: null, bundle: null } };
+    const { window, probes } = await read([log, ...near, hidden], displayable);
+    expect(probes).toEqual(widths.filter((probe) => probe <= width));
+    const result = rankDetailContext(window, displayable, null);
+    expect(result.rows).toEqual([log, ...near]);
+    expect(result.nearestProven).toBe(true);
+  });
+
+  it("chooses by distance before restoring timeline order and leaves the read intact", async () => {
+    const offsets = [-8, -7, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7];
+    const items = offsets.map((ms, i) => eventItem(i + 1, center + ms));
+    const { window } = await read(items);
+    expect(rankDetailContext(window, visible, null).rows).toEqual(items.slice(2, 14));
+    expect(window.items).toEqual(items);
+    const partial = { ...window, complete: false, stoppedBy: "callLimit" as const,
+      windowItems: items.length + 1, omittedItems: 1, centerComplete: true as const };
+    expect(rankDetailContext(partial, visible, null).nearestProven).toBe(false);
+  });
+
+  it("favors only the verified occurrence in a center tie sharing one stable ID", async () => {
+    const item = eventItem(1, center);
+    const origin = item.origin;
+    if (origin.kind !== "event") throw new Error("Expected an event fixture");
+    const items = Array.from({ length: 13 }, (_, inputOrdinal) => ({ ...item, origin: { ...origin, inputOrdinal } }));
+    const { window } = await read(items);
+    expect(rankDetailContext(window, visible, null).rows).toEqual(items.slice(0, 12));
+    expect(rankDetailContext(window, visible, items[12]).rows).toEqual([...items.slice(0, 11), items[12]]);
+    const point = { ...window, halfWidthMs: 0, startMs: center, endMs: center, centerComplete: true as const };
+    expect(rankDetailContext(point, visible, items[12]).nearestProven).toBe(false);
+  });
+
+  it("counts only rows within the closed five-minute radius on a wider read", async () => {
+    const near = Array.from({ length: 11 }, (_, i) => eventItem(i + 1, center + i - 5));
+    const { window } = await read(near);
+    const wide = { ...window, halfWidthMs: 600_000, startMs: center - 600_000, endMs: center + 600_000,
+      items: [...near, eventItem(12, center + 300_001)], windowItems: 12 };
+    const edges = [eventItem(12, center - 300_000), ...near.slice(0, 10), eventItem(13, center + 300_000)];
+    expect(rankDetailContext({ ...wide, items: edges }, visible, null))
+      .toEqual({ rows: edges, nearestProven: true });
+    expect(rankDetailContext(wide, visible, null)).toEqual({ rows: near, nearestProven: false });
+    expect(detailContextWidening(visible).hasEnough(wide)).toBe(false);
+  });
+
+  it("requires the full five minutes to prove a sparse result", async () => {
+    const items = [eventItem(1, center)];
+    const limited = await read(items, visible, 1);
+    expect(limited.window).toMatchObject({ complete: true, stoppedBy: "callLimit", halfWidthMs: 5_000 });
+    expect(rankDetailContext(limited.window, visible, null).nearestProven).toBe(false);
+    const full = await read(items);
+    expect(full.probes).toEqual(widths);
+    expect(rankDetailContext(full.window, visible, null).nearestProven).toBe(true);
+  });
+});
