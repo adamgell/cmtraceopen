@@ -76,6 +76,7 @@ import { originLookup, type OriginLookup } from "./evtx-origin-scope";
 import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
+import type { UnplacedListInput } from "./evtx-unplaced";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 
@@ -197,6 +198,8 @@ export interface EvtxCorrelationData {
    * built from, never from a newer status that has not replaced it.
    */
   unplaced: UnplacedEvidence;
+  /** The displayed model's first-page preview. Null when there is no model. */
+  unplacedList: UnplacedListInput | null;
   /** Distinct exact and candidate partners per origin id, from the uncapped pairs of `model`. */
   linkPartners: ReadonlyMap<string, number>;
   /** The newest session's counts-only model, or null. */
@@ -245,6 +248,7 @@ export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
   scan: IDLE_SCAN,
   nextScan: null,
   unplaced: NO_UNPLACED,
+  unplacedList: null,
   linkPartners: NO_PARTNERS,
   counts: null,
   updating: false,
@@ -265,6 +269,7 @@ interface ModelState {
   scope: ScopeDisclosureInput | null;
   scan: CorrelationScanState;
   unplaced: UnplacedEvidence;
+  unplacedList: UnplacedListInput;
   linkPartners: ReadonlyMap<string, number>;
 }
 
@@ -356,6 +361,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     initialPage.sessionId === sessionId && initialPage.revision === revision
     ? sessionKeyOf(status)
     : null;
+  const pageTotal = knownTotal(initialPage?.totalUnplaced);
+  const unplacedTotal = initialPage !== null && pageTotal !== null &&
+    pageTotal === status?.totalUnplaced && pageTotal >= initialPage.unplacedPreview.length
+    ? pageTotal
+    : null;
 
   useEffect(() => {
     const generation = (generationRef.current += 1);
@@ -413,14 +423,20 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         findings: NO_FINDINGS,
       });
     // From this run's own page and status, so the evidence belongs to the model it is stored with.
-    const unplacedListComplete =
-      initialPage.unplacedPreview.length === initialPage.totalUnplaced &&
-      initialPage.totalUnplaced === status.totalUnplaced;
+    const preview = initialPage.unplacedPreview;
+    const unplacedList: UnplacedListInput = { items: preview, total: unplacedTotal };
+    const unplacedListComplete = unplacedList.total === preview.length;
     const unplacedEvidence = (scanComplete: boolean) => ({
       scanComplete,
       unplacedListComplete,
       unplacedIds: new Set(initialPage.unplacedPreview.map((entry) => timelineOriginId(entry.origin))),
     });
+
+    // A corrected status can change the proof without changing the page, edges or items.
+    if (cache.counts && cache.counts.unplacedList.total !== unplacedList.total) {
+      cache.counts = undefined;
+      cache.detail = undefined;
+    }
 
     // A finished full model serves every consumer; a counts-only one serves a consumer that needs
     // no items. Neither is rebuilt for a toggle of `needItems`.
@@ -458,13 +474,15 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         if (previousLoad) await previousLoad;
         if (cancelled()) return;
         let edges = cache.edges;
-        if (edges === undefined) {
-          // A replacement page or short-edge retry spends this revision's budget again.
+        if (cache.counts === undefined) {
+          // Retire this revision's models only after the interrupted load has finished.
           setRun((previous) => ({
             ...previous,
             detail: previous.detail?.builtFor === sessionKey ? null : previous.detail,
             counts: previous.counts?.builtFor === sessionKey ? null : previous.counts,
           }));
+        }
+        if (edges === undefined) {
           // The first reply's preview is enough when it holds every edge that same reply counts.
           const total = knownTotal(initialPage.totalEdges);
           if (total === null || initialPage.edgesPreview.length < total) {
@@ -504,6 +522,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             scope,
             scan: IDLE_SCAN,
             unplaced: unplacedEvidence(false),
+            unplacedList,
             linkPartners: linkPartnerCounts(model.linkedPairs),
           };
           cache.counts = counts;
@@ -628,6 +647,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             error: linked.error,
           },
           unplaced,
+          unplacedList: counts.unplacedList,
           linkPartners: linkPartnerCounts(full.linkedPairs),
         };
         cache.detail = detail;
@@ -649,11 +669,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     void load.then(release, release);
 
     return stop;
-    // `status` and `initialPage` are read through their identifiers: a new object for the same
-    // session and revision is the same session. `initialPage` is listed because the first page
-    // belongs to the session it was fetched for.
+    // The same revision can reuse its first page while the status total changes
+    // whether that page's unplaced count is corroborated.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, revision, initialPage, pending, needItems, settleMs, retryNonce]);
+  }, [sessionId, revision, status?.totalUnplaced, initialPage, unplacedTotal, pending, needItems, settleMs, retryNonce]);
 
   const retry = useCallback(() => {
     retryRef.current = true;
@@ -667,17 +686,25 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     setRetryNonce((nonce) => nonce + 1);
   }, [key]);
 
-  // Keep the latest loaded count with the model while a replacement scan runs.
+  // Update the displayed revision before commit, even while an interrupted lookup drains.
   const displayed = run.detail ?? run.counts;
-  if (
-    displayed &&
-    displayed.builtFor === key &&
-    displayed.scope &&
-    scope &&
-    !Object.is(displayed.scope.loadedCount, scope.loadedCount)
-  ) {
-    const updated = { ...displayed, scope };
-    setRun(run.detail ? { ...run, detail: updated } : { ...run, counts: updated });
+  if (displayed && displayed.builtFor === key) {
+    let updated = displayed;
+    if (displayed.scope && scope && !Object.is(displayed.scope.loadedCount, scope.loadedCount)) {
+      updated = { ...updated, scope };
+    }
+    const total = displayed.unplacedList.total;
+    if (total !== null && total !== unplacedTotal) {
+      updated = {
+        ...updated,
+        origins: null,
+        unplaced: { ...displayed.unplaced, unplacedListComplete: false },
+        unplacedList: { ...displayed.unplacedList, total: null },
+      };
+    }
+    if (updated !== displayed) {
+      setRun(run.detail ? { ...run, detail: updated } : { ...run, counts: updated });
+    }
   }
 
   const buildFailure = options.buildFailure;
@@ -708,6 +735,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       scan: primary?.scan ?? IDLE_SCAN,
       nextScan: stage === "scanning" ? run.nextScan : null,
       unplaced: primary?.unplaced ?? NO_UNPLACED,
+      unplacedList: primary?.unplacedList ?? null,
       linkPartners: primary?.linkPartners ?? NO_PARTNERS,
       counts:
         run.counts === null
