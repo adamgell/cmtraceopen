@@ -545,6 +545,10 @@ pub struct UnifiedTimeline {
     pub input_record_count: usize,
     /// Next standalone log entry ordinal, including entries filtered out of this selection.
     pub input_entry_count: usize,
+    /// [`merge_projected`] preserves stable assembly order for logs tied on timestamp and origin.
+    /// Raw parser timelines from [`merge`] and [`from_log_entries`] use message and severity
+    /// to break those ties.
+    pub preserve_log_order: bool,
     /// Items in chronological order.
     pub items: Vec<TimelineItem>,
     /// Items with no honest position, in input order.
@@ -2343,11 +2347,12 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
         }
     }
     // Standalone logs do not change native record ordinals, correlations or coverage.
-    let sorted = merge_projected(
+    let sorted = merge_ordered(
         placed,
         unplaced,
         timeline.input_record_count,
         timeline.input_entry_count,
+        timeline.preserve_log_order,
     );
     timeline.items = sorted.items;
     timeline.unplaced = sorted.unplaced;
@@ -2668,21 +2673,32 @@ pub fn merge(
             row
         })
         .collect();
-    merge_projected(
+    merge_ordered(
         placed.into_iter().collect(),
         unplaced,
         input_record_count,
         input_entry_count,
+        false,
     )
 }
 
 /// Orders rows whose caller has already applied its preview budget.
 /// Both input counts include filtered rows, as in [`merge`].
 pub fn merge_projected(
+    items: Vec<TimelineItem>,
+    unplaced: Vec<UnplacedItem>,
+    input_record_count: usize,
+    input_entry_count: usize,
+) -> UnifiedTimeline {
+    merge_ordered(items, unplaced, input_record_count, input_entry_count, true)
+}
+
+fn merge_ordered(
     mut items: Vec<TimelineItem>,
     mut unplaced: Vec<UnplacedItem>,
     input_record_count: usize,
     input_entry_count: usize,
+    preserve_log_order: bool,
 ) -> UnifiedTimeline {
     // Preview loss can change reuse and overlap markers. Compare the same base ID
     // regardless of those markers, and let stable sorting retain restored ties.
@@ -2724,12 +2740,19 @@ pub fn merge_projected(
         left.timestamp_ms
             .cmp(&right.timestamp_ms)
             .then_with(|| projected_cmp(&left.origin, &right.origin))
-            .then_with(|| text_tie(left).cmp(&text_tie(right)))
+            .then_with(|| {
+                if preserve_log_order && matches!(left.origin, TimelineOrigin::Log { .. }) {
+                    Ordering::Equal
+                } else {
+                    text_tie(left).cmp(&text_tie(right))
+                }
+            })
     });
     unplaced.sort_by(|left, right| projected_cmp(&left.origin, &right.origin));
     UnifiedTimeline {
         input_record_count,
         input_entry_count,
+        preserve_log_order,
         items,
         unplaced,
         ..UnifiedTimeline::default()

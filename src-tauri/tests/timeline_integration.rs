@@ -1691,6 +1691,29 @@ mod native_observation_identity {
     }
 
     #[test]
+    fn empty_append_refreshes_restored_copy_and_peer_endpoints() {
+        let (_, mut selected) = original_copy_and_peer();
+        let removed = origin_id(&selected.items.remove(0).origin);
+        let mut retained = [0, 1].map(|index| origin_id(&selected.items[index].origin));
+        assert!(!retained.contains(&removed));
+        retained.sort_unstable();
+
+        append(&mut selected, &[], &[]);
+
+        assert_eq!(selected.edges.len(), 1);
+        let edge = &selected.edges[0];
+        assert_eq!(edge.strength, TimelineCorrelationStrength::Exact);
+        let mut endpoints = [edge.from_id.as_str(), edge.to_id.as_deref().unwrap()];
+        endpoints.sort_unstable();
+        assert_eq!(endpoints, retained.each_ref().map(String::as_str));
+        assert!(edge.candidate_ids.is_empty());
+        assert_eq!(edge.evidence.len(), 2);
+        for id in retained {
+            assert!(edge.evidence.iter().any(|e| e.origin_id == id));
+        }
+    }
+
+    #[test]
     fn restored_copy_remains_a_competitor_after_append() {
         let (_, mut selected) = original_copy_and_peer();
         selected.items.remove(0);

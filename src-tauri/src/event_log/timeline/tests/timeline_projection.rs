@@ -216,6 +216,102 @@ fn restored_split_event_navigation_order_survives_both_append_paths() {
     );
 }
 
+fn retained_z_position(timeline: &UnifiedTimeline, peer_projected: bool) -> usize {
+    assert!(timeline.unplaced.is_empty());
+    let rows = &timeline.items;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].timestamp_ms, rows[1].timestamp_ms);
+    assert_eq!(rows[0].origin, rows[1].origin);
+    assert_eq!(rows[0].severity, rows[1].severity);
+    let position = rows
+        .iter()
+        .position(|row| row.retained_message() == Some("Z"))
+        .expect("Z fits in both preview budgets");
+    assert_eq!(rows[1 - position].message_projected, peer_projected);
+    position
+}
+
+#[test]
+fn preview_budget_preserves_placed_log_order_for_archived_records() {
+    let [full, pressured] = [(3, 0), (1, 1)].map(|(limit, projected)| {
+        [["Z", "zz"], ["zz", "Z"]].map(|messages| {
+            let records = messages.map(|message| {
+                let mut row = record(1_000, message, EvtxLevel::Information);
+                row.origin_kind = EvtxOriginKind::Log;
+                row
+            });
+            let timeline = build_with_preview_limit(&records, limit, projected);
+            retained_z_position(&timeline, projected == 1)
+        })
+    });
+    assert_eq!(pressured, full);
+}
+
+#[test]
+fn preview_budget_preserves_placed_log_order_for_entries() {
+    let [full, pressured] = [(3, 0), (1, 1)].map(|(limit, projected)| {
+        [["Z", "zz"], ["zz", "Z"]].map(|messages| {
+            let mut builder = TimelineBuilder {
+                message_preview_byte_limit: limit,
+                ..TimelineBuilder::default()
+            };
+            for message in messages {
+                builder.push_log_entry(&entry(Some(1_000), message));
+            }
+            let timeline = builder.finish();
+            assert_eq!(timeline.projection.retained_bytes, limit);
+            assert_eq!(timeline.projection.projected_messages, projected);
+            retained_z_position(&timeline, projected == 1)
+        })
+    });
+    assert_eq!(pressured, full);
+}
+
+#[test]
+fn empty_native_append_preserves_restored_parser_log_order() {
+    use cmtraceopen_parser::unified_timeline as parser;
+
+    let positions = [false, true].map(|empty_native_append| {
+        let mut timeline = parser::from_log_entries(&[entry(Some(1_000), "zz")]);
+        if empty_native_append {
+            append(&mut timeline, &[], &[]);
+        }
+        let wire = serde_json::to_string(&timeline).unwrap();
+        let mut restored: UnifiedTimeline = serde_json::from_str(&wire).unwrap();
+        parser::append(&mut restored, &[entry(Some(1_000), "Z")]);
+        retained_z_position(&restored, false)
+    });
+    assert_eq!(positions, [0, 0]);
+}
+
+#[test]
+fn restored_native_entries_keep_log_order_on_tied_parser_append() {
+    use cmtraceopen_parser::unified_timeline as parser;
+
+    let first = entry(Some(1_000), "zz");
+    let appended = entry(Some(1_000), "Z");
+    let position_after_restore = |timeline: UnifiedTimeline, projected: bool| {
+        assert_eq!(timeline.input_record_count, 0);
+        assert_eq!(timeline.input_entry_count, 1);
+        let wire = serde_json::to_string(&timeline).unwrap();
+        let mut restored: UnifiedTimeline = serde_json::from_str(&wire).unwrap();
+        parser::append(&mut restored, std::slice::from_ref(&appended));
+        retained_z_position(&restored, projected)
+    };
+
+    let raw = parser::from_log_entries(std::slice::from_ref(&first));
+    assert_eq!(position_after_restore(raw, false), 0);
+    let native = [2, 1].map(|limit| {
+        let mut builder = TimelineBuilder {
+            message_preview_byte_limit: limit,
+            ..TimelineBuilder::default()
+        };
+        builder.push_log_entry(&first);
+        position_after_restore(builder.finish(), limit == 1)
+    });
+    assert_eq!(native, [1, 1]);
+}
+
 #[test]
 fn preview_budget_preserves_unplaced_archived_log_navigation_order() {
     let records = ["zz", "Z"].map(|message| {
