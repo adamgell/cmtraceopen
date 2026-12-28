@@ -184,6 +184,27 @@ function dotPoint(list: readonly EvtxRecord[], lane: number, dot: number) {
   };
 }
 
+it("exposes the replacement time range on both sliders at the first source commit", () => {
+  useEvtxStore.setState({ sourceMode: "files", sourcePaths: ["a.evtx"] });
+  syncStore(records);
+  const fresh = records.map((row) => ({
+    ...row, timestampEpoch: requireValue(row.timestampEpoch, "fixture timestamp") + 5 * DAY + HOUR,
+  }));
+  const committed = vi.fn();
+  const capture = (node: HTMLDivElement | null) => {
+    if (node) committed(...Array.from(node.querySelectorAll('[role="slider"]'), (slider) => slider.getAttribute("aria-valuetext")));
+  };
+  function Probe() {
+    const list = useEvtxStore((state) => state.records);
+    return <div ref={list === fresh ? capture : null}>{stack(list)}</div>;
+  }
+  render(<Probe />);
+  act(() => { useEvtxStore.setState({ sourcePaths: ["b.evtx"], records: fresh }); });
+  const { edges } = buildHistogram(fresh, "utc");
+  const range = expect.stringContaining(formatTimeRange(edges[edges.length - 2], edges[edges.length - 1], "utc"));
+  expect(committed).toHaveBeenNthCalledWith(1, range, range);
+});
+
 const subjects = [
   { name: "histogram" as const, label: "Time range" },
   { name: "swimlanes" as const, label: "Time range, by lane" },
@@ -769,7 +790,7 @@ describe("clicking a dot", () => {
   it("does nothing on empty lane space: no selection, no range, no toggle of a bucket", () => {
     const { laneSlider } = mount();
     seedRange(rangeOf(30, 33));
-    useEvtxStore.setState({ selectedRecordId: 7 });
+    act(() => useEvtxStore.setState({ selectedRecordId: 7 }));
     // Lane 0 is at y 18; this is the middle of the gap between the first two dots, far from both.
     const between = (pick(0, 3).x + pick(0, 4).x) / 2;
     expect(hitTest(buildSwimlanes(records, "provider", "utc"), { plotWidth: PLOT_W, laneHeight: LANE }, between - LEFT + PLOT_INSET_PX, 18)).toBeNull();
@@ -787,7 +808,7 @@ describe("clicking a dot", () => {
     down(laneSlider, target.x + reach, target.y);
     up(laneSlider, target.x + reach, target.y);
     expect(useEvtxStore.getState().selectedRecordId).toBe(target.record.id);
-    useEvtxStore.setState({ selectedRecordId: null });
+    act(() => useEvtxStore.setState({ selectedRecordId: null }));
     down(laneSlider, target.x + reach + 0.5, target.y);
     up(laneSlider, target.x + reach + 0.5, target.y);
     expect(useEvtxStore.getState().selectedRecordId).toBeNull();
@@ -804,7 +825,7 @@ describe("clicking a dot", () => {
     expect(useEvtxStore.getState().selectedRecordId).toBe(target.record.id);
     expect(setTimeRangeSpy).not.toHaveBeenCalled();
 
-    useEvtxStore.setState({ selectedRecordId: null });
+    act(() => useEvtxStore.setState({ selectedRecordId: null }));
     down(laneSlider, target.x, target.y);
     move(laneSlider, target.x + 3, target.y);
     up(laneSlider, target.x + 3, target.y);
@@ -1147,7 +1168,7 @@ describe("the lane cursor", () => {
       expect(requireValue(laneSlider.getAttribute("aria-valuetext"), "slider attribute").startsWith("second, ")).toBe(true);
 
       const next = grown(list);
-      syncStore(next);
+      act(() => syncStore(next));
       rerender(stack(next));
       act(() => {
         vi.advanceTimersByTime(DERIVATION_THROTTLE_MS);
@@ -1326,7 +1347,7 @@ describe("a reload that finishes inside the throttle window", () => {
     const fresh = records.map((record) => ({ ...record }));
     // The load starts (records empty, loading) and ends before the 75 ms timer fires.
     rerender(stack([], true));
-    syncStore(fresh);
+    act(() => syncStore(fresh));
     rerender(stack(fresh));
     return fresh;
   }

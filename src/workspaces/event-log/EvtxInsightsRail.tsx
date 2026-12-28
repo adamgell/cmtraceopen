@@ -15,6 +15,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
 } from "react";
 import { Tab, TabList, tokens } from "@fluentui/react-components";
@@ -30,8 +31,8 @@ import {
   useEvtxLayoutStore,
   type EvtxRailTabId,
 } from "./evtx-layout-store";
-import { findRecordById, formatCount, isWindowsEvent, recordDetailsLabel } from "./evtx-insights-data";
-import { readStateFor } from "./evtx-status-summary";
+import { findRecordById, formatCount, recordDetailsLabel } from "./evtx-insights-data";
+import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
@@ -43,10 +44,8 @@ interface EvtxInsightsRailProps {
   records: readonly EvtxRecord[];
   /** The active view can restrict navigation to its expanded rows. */
   navigationRecords?: readonly EvtxRecord[];
-  /** Open log entries included separately in the analysis session. */
-  scopeLogCount?: number;
-  /** A source field query applies to the open logs, even if every line matches. */
-  sourceScoped?: boolean;
+  /** Published with the diagnosis and shared with the Correlation view. */
+  scope?: ScopeDisclosureInput | null;
   /** A diagnosis build is under way; `summary` is null meanwhile. */
   pending?: boolean;
   /** Why the last diagnosis build failed. */
@@ -111,8 +110,7 @@ export function EvtxInsightsRail({
   summary,
   records,
   navigationRecords = records,
-  scopeLogCount = 0,
-  sourceScoped = false,
+  scope = null,
   pending = false,
   error = null,
   summaryCoverageInput = null,
@@ -149,48 +147,32 @@ export function EvtxInsightsRail({
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
-  // Snapshot the counts with each completed diagnosis so a pending build cannot change its scope.
-  const lastBuildRef = useRef<{
+  // Hidden arrivals can change the loaded count without changing the visible records.
+  // Keep the displayed summary's latest scope while its replacement is pending.
+  // React discards these state updates if a render suspends and is abandoned.
+  const [shown, setShown] = useState<{
     summary: DiagnosisSummary;
     records: readonly EvtxRecord[];
-    scopeCount: number | null;
-    scopeTextCount: number;
-    scopeLogCount: number;
-    loadedCount: number | undefined;
+    scope: ScopeDisclosureInput | null;
     coverageInput: readonly string[] | null;
   } | null>(null);
-  if (summary && lastBuildRef.current?.summary !== summary) {
-    const { sourceMode, loadedChannels, timeRange } = useEvtxStore.getState();
-    let scopeTextCount = 0;
-    let loadedCount = storeRecords.length;
-    if (sourceMode !== "live") {
-      for (const record of records) {
-        if (!isWindowsEvent(record)) scopeTextCount += 1;
-      }
-      if (scopeLogCount > 0) {
-        for (const record of storeRecords) {
-          if (!isWindowsEvent(record)) loadedCount -= 1;
-        }
-      }
-    }
-    const events = records.length - scopeTextCount;
-    const eventsRead = events > 0 || readStateFor({
-      sourceMode,
-      loadedChannelCount: loadedChannels.size,
-      records: storeRecords,
-    }) === "events";
-    lastBuildRef.current = {
-      summary,
-      records,
-      scopeCount: eventsRead ? events : null,
-      scopeTextCount,
-      scopeLogCount,
-      loadedCount: timeRange !== null || sourceScoped ? undefined : loadedCount,
-      coverageInput: summaryCoverageInput,
-    };
+  if (error || (!summary && !pending)) {
+    if (shown) setShown(null);
+  } else if (summary && shown?.summary !== summary) {
+    setShown({ summary, records, scope, coverageInput: summaryCoverageInput });
+  } else if (
+    summary &&
+    !pending &&
+    shown?.records === records &&
+    shown.scope &&
+    scope &&
+    shown.scope.loadedCount !== scope.loadedCount
+  ) {
+    setShown({
+      ...shown,
+      scope: { ...shown.scope, loadedCount: scope.loadedCount },
+    });
   }
-  if (error || (!summary && !pending)) lastBuildRef.current = null;
-  const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
   const updating = pending || isLoading || (shown !== null && shown.records !== records);
 
@@ -325,14 +307,14 @@ export function EvtxInsightsRail({
           chartRecords={cardRecords}
           updating={updating}
           error={error}
-          scopeCount={shown?.scopeCount ?? null}
+          scopeCount={shown?.scope?.visibleCount ?? null}
+          scopeTextCount={shown?.scope?.visibleTextCount ?? 0}
+          scopeLogCount={shown?.scope?.textLogCount ?? 0}
+          loadedCount={shown?.scope?.textLogsScoped ? undefined : shown?.scope?.loadedCount}
           // The panel is on screen only while the rail is shown on the tab that renders it (a
           // persisted tab this build lacks renders Insights, so it counts as Insights here).
           visible={insightsActive}
           coverageInput={shown?.coverageInput ?? null}
-          scopeTextCount={shown?.scopeTextCount ?? 0}
-          scopeLogCount={shown?.scopeLogCount ?? 0}
-          loadedCount={shown?.loadedCount}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
           recordsPending={cardRecords !== records}
