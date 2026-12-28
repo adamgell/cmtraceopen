@@ -17,3 +17,11 @@ export const EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT = 2;
 
 /** The most serialized timeline bytes one consumer keeps in memory. */
 export const EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT = 24 * 1024 * 1024;
+
+/**
+ * The first timeline page previews up to this many unplaced items, correlation edges and coverage
+ * gaps per collection, all within one byte budget. A test checks this limit against
+ * `MAX_ANALYSIS_TIMELINE_PREVIEW_ITEMS` in analysis_session.rs. Table shows only these first-page
+ * previews. Outside Table, correlation edges have a separate pager.
+ */
+export const EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT = 100;

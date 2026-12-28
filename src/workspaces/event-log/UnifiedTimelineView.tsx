@@ -1,10 +1,8 @@
-import { memo, useMemo, useRef, useState } from "react";
-import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { useMemo, useRef } from "react";
 import type { LogEntry } from "../../types/log";
 import type { EvtxRecord } from "./types";
-import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
-import { normalizedProvenance, provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
+import { buildOriginIndex } from "./evtx-origin-record";
+import { FullMessage, messagePreview } from "./EvtxFullMessage";
 import { Button, tokens } from "@fluentui/react-components";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
@@ -24,8 +22,9 @@ import {
   type TimelineSeverity,
   type UnifiedTimeline,
 } from "./unified-timeline";
+import { EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT } from "./evtx-timeline-paging";
 
-const UNPLACED_PREVIEW_LIMIT = 100;
+const EDGE_EVIDENCE_ROWS_SHOWN = 100;
 
 const SEVERITY_COLORS: Record<TimelineSeverity, string> = {
   critical: tokens.colorPaletteRedForeground1,
@@ -47,121 +46,6 @@ export interface UnifiedTimelineViewProps extends UnifiedTimelineSource {
   inputEntries?: readonly LogEntry[];
 }
 
-// Match diagnosis_display_text_prefix when a scalar boundary splits a masking token.
-function summaryCut(value: string, prefix: string) {
-  const start = prefix.lastIndexOf("[");
-  if (start >= 0) {
-    const token = /\[(?:redacted|[a-z]+:[0-9a-fA-F]{16})\]/y;
-    token.lastIndex = start;
-    const marker = token.exec(value)?.[0];
-    if (marker && token.lastIndex > prefix.length) return { prefix: prefix.slice(0, start), marker };
-  }
-  return { prefix, marker: "" };
-}
-
-// Expand only a native summary reproduced exactly from its ordered source fields.
-function clippedMessage(record: EvtxRecord): (() => string) | null {
-  const fields = record.eventData.slice(0, 5);
-  if (fields.filter(({ name }) => name === "Message").length !== 1) return null;
-  let clipped = false;
-  const parts = fields.map(({ name, value }) => {
-    const scalars = Array.from(value.slice(0, 162));
-    if (scalars.length <= 80) return `${name}: ${value}`;
-    if (name === "Message") clipped = true;
-    const { prefix, marker } = summaryCut(value, scalars.slice(0, 77).join(""));
-    if (!marker || marker.length > 77) return `${name}: ${prefix}...`;
-    const shorter = scalars.slice(0, 77 - marker.length).join("");
-    return `${name}: ${summaryCut(prefix, shorter).prefix}...${marker}`;
-  });
-  if (!clipped) return null;
-  if (parts.join("; ") !== record.message) {
-    // rendered.rs appends conflict details after summarizing the provider fields.
-    // Only the original insertions can distinguish them from same-named provider data.
-    const { insertionStrings } = record;
-    if (!insertionStrings || record.eventData.length !== fields.length ||
-        fields[fields.length - 1].name !== "IdentityConflict") return null;
-    let count = 0;
-    for (const value of insertionStrings) {
-      if (value === "") continue;
-      if (count >= fields.length - 1 || fields[count].value !== value) return null;
-      count++;
-    }
-    if (fields.some(({ name }, i) => i >= count && name !== "IdentityConflict")) return null;
-    if (parts.slice(0, count).join("; ") !== record.message) return null;
-    fields.length = count;
-  }
-  return () => fields.map(({ name, value }, i) =>
-    name === "Message" ? `${name}: ${value}` : parts[i],
-  ).join("; ");
-}
-
-interface MessageInput {
-  row: UnifiedTimeline["unplaced"][number];
-  records: ReturnType<typeof buildOriginIndex> | undefined;
-  entries: readonly LogEntry[] | undefined;
-}
-
-function archivedComponentMatches(component: string | null, provider: string): boolean {
-  if (provenanceAgrees(component, provider)) return true;
-  // Native log components preserve case when compacted after normalization.
-  const normalized = normalizedProvenance(provider);
-  return normalized !== null && component === boundUtf8WithDigest(normalized, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-}
-
-function localMessage({ row, records, entries }: MessageInput): (() => string) | null {
-  const { origin, logInput } = row;
-  const original = (message: string) => message !== row.message ? () => message : null;
-  if (isEventOrigin(origin)) {
-    const record = records && !logInput && soleRecordForOrigin(origin, records);
-    if (!record || record.timestampEpoch !== null) return null;
-    return clippedMessage(record) ?? original(record.message);
-  }
-  if (!logInput || !Number.isSafeInteger(logInput.ordinal) || logInput.ordinal < 0 ||
-      !Number.isSafeInteger(origin.recordId) || origin.recordId < 0) return null;
-  if (logInput.kind === "record") {
-    const record = records?.inputs?.[logInput.ordinal];
-    if (record?.originKind !== "log" || record.timestampEpoch !== null ||
-        record.eventRecordId !== origin.recordId || origin.line !== Math.min(record.eventRecordId, 0xffff_ffff) ||
-        !timelineTextMatches(origin.file, record.sourceLabel) || !timelineTextMatches(origin.source, record.sourceLabel) ||
-        !provenanceAgrees(origin.machine, record.computer) || !archivedComponentMatches(origin.component, record.provider)) return null;
-    return original(record.message);
-  }
-  if (logInput.kind !== "entry") return null;
-  const entry = entries?.[logInput.ordinal];
-  if (!entry || entry.timestamp !== null || (entry.sourceRecordId ?? entry.id) !== origin.recordId ||
-      entry.lineNumber !== origin.line || origin.machine !== null) return null;
-  const component = entry.component === null ? null
-    : boundUtf8WithDigest(entry.component, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-  if (component !== origin.component) return null;
-  const file = entry.retiredSource?.path ?? entry.filePath;
-  if (!timelineTextMatches(origin.file, file) || !timelineTextMatches(origin.source, entry.sourceFile ?? file)) return null;
-  return original(entry.message);
-}
-
-function messagePreview(message: string) {
-  return <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message}</div>;
-}
-
-const FullMessage = memo(function FullMessage(input: MessageInput) {
-  const [open, setOpen] = useState(false);
-  const read = localMessage(input);
-  if (!read) return messagePreview(input.row.message);
-  return (
-    <>
-      {!open && messagePreview(input.row.message)}
-      <Button size="small" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {open ? "Hide full message" : "Show full message"}
-      </Button>
-      {open && (
-        <div role="region" aria-label="Full message" tabIndex={0}
-          style={{ maxHeight: "16rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-          {read()}
-        </div>
-      )}
-    </>
-  );
-});
-
 /**
  * The merged view of events and text logs.
  *
@@ -177,12 +61,18 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
 
   const itemsTotal = knownTotal(status?.totalItems);
   const totalItems = itemsTotal ?? 0;
+  const unplacedCount = status?.totalUnplaced ?? 0;
+  const rowHeight = metrics.rowHeight + 2;
+  // Keep rows readable when a narrow strip needs a horizontal scrollbar.
+  const minListHeight = 3 * rowHeight;
+  // Allow three row heights for the header and summary within the 320 px strip.
+  const maxDetailsHeight = 320 - 3 * rowHeight - minListHeight;
 
   const parentRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
     count: totalItems,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => metrics.rowHeight + 2,
+    estimateSize: () => rowHeight,
     overscan: 12,
   });
 
@@ -222,14 +112,13 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
   );
   const correlationCounts = correlationModel.edgeInputComplete ? correlationModel.counts : null;
   const coverageGapCount = status?.totalCoverageGaps ?? 0;
-  const unplacedCount = status?.totalUnplaced ?? 0;
   const dropped =
     unplacedCount === 0
       ? null
       : `${unplacedCount.toLocaleString()} timeline ${unplacedCount === 1 ? "item" : "items"} could not be placed: no timestamp`;
   const unplacedPreview = previewTimeline.unplaced.slice(
     0,
-    UNPLACED_PREVIEW_LIMIT,
+    EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,
   );
   const unplacedOmittedCount = unplacedCount - unplacedPreview.length;
   const records = useMemo(() => inputRecords && buildOriginIndex(inputRecords, inputRecords), [inputRecords]);
@@ -240,15 +129,15 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
       <div style={{ minWidth: 0, flex: "1 1 100%", color: tokens.colorNeutralForeground1 }}>
         {current ? (
           <FullMessage key={`${status?.sessionId}:${status?.revision}`}
-            row={row} records={records} entries={inputEntries} />
+            row={row} records={records} entries={inputEntries} fitToContainer />
         ) : messagePreview(row.message)}
       </div>
     );
   };
-  const correlationPreview = correlationEdges.slice(0, UNPLACED_PREVIEW_LIMIT);
+  const correlationPreview = correlationEdges.slice(0, EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT);
   const omittedCorrelationEdges =
     correlationModel.unloadedEdgeCount + correlationEdges.length - correlationPreview.length;
-  const coverageGapPreview = coverageGaps.slice(0, UNPLACED_PREVIEW_LIMIT);
+  const coverageGapPreview = coverageGaps.slice(0, EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT);
   const coverageGapOmittedCount = coverageGapCount - coverageGapPreview.length;
 
   const fontSize = metrics.fontSize;
@@ -375,7 +264,8 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
               display: "grid",
               gap: "4px",
               padding: "0 12px 6px",
-              maxHeight: "min(320px, 40vh)",
+              boxSizing: "border-box",
+              maxHeight: `min(${maxDetailsHeight}px, 40vh)`,
               overflowY: "auto",
               overflowWrap: "anywhere",
             }}
@@ -402,16 +292,16 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                 {edge.candidateIds.length > 0 && (
                   <span>candidate IDs: {edge.candidateIds.join(", ")}</span>
                 )}
-                {edge.evidence.slice(0, UNPLACED_PREVIEW_LIMIT).map((evidence) => (
+                {edge.evidence.slice(0, EDGE_EVIDENCE_ROWS_SHOWN).map((evidence) => (
                   <span key={`${edge.id}-${evidence.originId}-${evidence.field}`}>
                     {evidence.field}: {evidence.value} ({evidence.originId})
                   </span>
                 ))}
-                {edge.evidence.length > UNPLACED_PREVIEW_LIMIT && (
+                {edge.evidence.length > EDGE_EVIDENCE_ROWS_SHOWN && (
                   <span>
-                    Showing the first {UNPLACED_PREVIEW_LIMIT.toLocaleString()} of{" "}
+                    Showing the first {EDGE_EVIDENCE_ROWS_SHOWN.toLocaleString()} of{" "}
                     {edge.evidence.length.toLocaleString()} evidence items;{" "}
-                    {(edge.evidence.length - UNPLACED_PREVIEW_LIMIT).toLocaleString()} omitted.
+                    {(edge.evidence.length - EDGE_EVIDENCE_ROWS_SHOWN).toLocaleString()} omitted.
                   </span>
                 )}
                 {edge.coverage.gap && (
@@ -446,8 +336,15 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
 
       {totalItems === 0 ? (
         <div
+          role="region"
+          aria-label="Unified timeline preview"
+          tabIndex={0}
           style={{
-            padding: "24px",
+            flex: 1,
+            containerType: "size",
+            minHeight: minListHeight,
+            boxSizing: "border-box",
+            padding: unplacedCount > 0 ? "6px 12px" : "24px",
             textAlign: "center",
             color: tokens.colorNeutralForeground3,
             fontSize: `${fontSize}px`,
@@ -461,7 +358,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
             "Nothing to place on the timeline yet. Load a log file and an event source to correlate them."
           ) : (
             <>
-              <div style={{ marginBottom: "16px", fontWeight: 600 }}>{dropped}</div>
+              <div style={{ marginBottom: "4px", fontWeight: 600 }}>{dropped}</div>
               <div
                 role="list"
                 aria-label="Unplaced timeline entries"
@@ -543,172 +440,178 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
       ) : (
         <div
           ref={parentRef}
+          role="region"
+          aria-label="Unified timeline entries"
+          tabIndex={0}
           style={{
             overflowY: "auto",
             flex: 1,
-            minHeight: 0,
+            minHeight: minListHeight,
             backgroundColor: tokens.colorNeutralBackground1,
             fontFamily: LOG_UI_FONT_FAMILY,
           }}
         >
-          <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
-            {virtualRows.map((virtualRow) => {
-              const item = itemAt(virtualRow.index);
-              if (!item) {
+          {/* Size messages against the space above the horizontal scrollbar. */}
+          <div style={{ height: "100%", containerType: "size" }}>
+            <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
+              {virtualRows.map((virtualRow) => {
+                const item = itemAt(virtualRow.index);
+                if (!item) {
+                  return (
+                    <div
+                      key={virtualRow.key}
+                      data-index={virtualRow.index}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: `${virtualRow.size}px`,
+                        transform: `translateY(${virtualRow.start}px)`,
+                        padding: "2px 12px",
+                        boxSizing: "border-box",
+                        color: tokens.colorNeutralForeground4,
+                        fontSize: `${smallFontSize}px`,
+                      }}
+                    >
+                      Loading timeline row…
+                    </div>
+                  );
+                }
+                const color = SEVERITY_COLORS[item.severity];
+                const fromEvent = isEventOrigin(item.origin);
+
                 return (
                   <div
                     key={virtualRow.key}
                     data-index={virtualRow.index}
+                    ref={virtualizer.measureElement}
                     style={{
                       position: "absolute",
                       top: 0,
                       left: 0,
                       width: "100%",
-                      height: `${virtualRow.size}px`,
                       transform: `translateY(${virtualRow.start}px)`,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "10px",
                       padding: "2px 12px",
                       boxSizing: "border-box",
-                      color: tokens.colorNeutralForeground4,
-                      fontSize: `${smallFontSize}px`,
+                      borderLeft: `4px solid ${color}`,
+                      borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
+                      backgroundColor:
+                        virtualRow.index % 2 === 0
+                          ? tokens.colorNeutralBackground1
+                          : tokens.colorNeutralBackground2,
+                      fontSize: `${fontSize}px`,
+                      lineHeight: `${metrics.rowLineHeight}px`,
                     }}
                   >
-                    Loading timeline row…
+                    <span
+                      style={{
+                        width: "40px",
+                        flexShrink: 0,
+                        textAlign: "center",
+                        fontSize: `${smallFontSize}px`,
+                        fontWeight: 700,
+                        borderRadius: "4px",
+                        backgroundColor: fromEvent
+                          ? tokens.colorBrandBackground2
+                          : tokens.colorNeutralBackground4,
+                        color: tokens.colorNeutralForeground2,
+                      }}
+                      title={fromEvent ? "Windows event" : "Text log line"}
+                    >
+                      {fromEvent ? "EVT" : "LOG"}
+                    </span>
+
+                    <span
+                      style={{
+                        width: "175px",
+                        flexShrink: 0,
+                        fontFamily: LOG_MONOSPACE_FONT_FAMILY,
+                        fontSize: `${monoFontSize}px`,
+                        color: tokens.colorNeutralForeground3,
+                      }}
+                    >
+                      {formatEventTime(item.timestampMs, timeZoneMode)}
+                    </span>
+                    <span
+                      style={{
+                        width: "220px",
+                        flexShrink: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontSize: `${smallFontSize}px`,
+                        color: tokens.colorNeutralForeground3,
+                      }}
+                      title={originDetail(item.origin)}
+                    >
+                      {originLabel(item.origin)}
+                    </span>
+
+                    <span
+                      style={{
+                        width: "180px",
+                        flexShrink: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontSize: `${smallFontSize}px`,
+                        color: tokens.colorNeutralForeground4,
+                      }}
+                      title={originDetail(item.origin)}
+                    >
+                      {originContext(item.origin)}
+                    </span>
+
+                    <span
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        color: tokens.colorNeutralForeground1,
+                      }}
+                      title={item.message}
+                    >
+                      {item.message}
+                    </span>
                   </div>
                 );
-              }
-              const color = SEVERITY_COLORS[item.severity];
-              const fromEvent = isEventOrigin(item.origin);
-
-              return (
-                <div
-                  key={virtualRow.key}
-                  data-index={virtualRow.index}
-                  ref={virtualizer.measureElement}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    transform: `translateY(${virtualRow.start}px)`,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "10px",
-                    padding: "2px 12px",
-                    boxSizing: "border-box",
-                    borderLeft: `4px solid ${color}`,
-                    borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
-                    backgroundColor:
-                      virtualRow.index % 2 === 0
-                        ? tokens.colorNeutralBackground1
-                        : tokens.colorNeutralBackground2,
-                    fontSize: `${fontSize}px`,
-                    lineHeight: `${metrics.rowLineHeight}px`,
-                  }}
-                >
-                  <span
-                    style={{
-                      width: "40px",
-                      flexShrink: 0,
-                      textAlign: "center",
-                      fontSize: `${smallFontSize}px`,
-                      fontWeight: 700,
-                      borderRadius: "4px",
-                      backgroundColor: fromEvent
-                        ? tokens.colorBrandBackground2
-                        : tokens.colorNeutralBackground4,
-                      color: tokens.colorNeutralForeground2,
-                    }}
-                    title={fromEvent ? "Windows event" : "Text log line"}
-                  >
-                    {fromEvent ? "EVT" : "LOG"}
-                  </span>
-
-                  <span
-                    style={{
-                      width: "175px",
-                      flexShrink: 0,
-                      fontFamily: LOG_MONOSPACE_FONT_FAMILY,
-                      fontSize: `${monoFontSize}px`,
-                      color: tokens.colorNeutralForeground3,
-                    }}
-                  >
-                    {formatEventTime(item.timestampMs, timeZoneMode)}
-                  </span>
-                  <span
-                    style={{
-                      width: "220px",
-                      flexShrink: 0,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      fontSize: `${smallFontSize}px`,
-                      color: tokens.colorNeutralForeground3,
-                    }}
-                    title={originDetail(item.origin)}
-                  >
-                    {originLabel(item.origin)}
-                  </span>
-
-                  <span
-                    style={{
-                      width: "180px",
-                      flexShrink: 0,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      fontSize: `${smallFontSize}px`,
-                      color: tokens.colorNeutralForeground4,
-                    }}
-                    title={originDetail(item.origin)}
-                  >
-                    {originContext(item.origin)}
-                  </span>
-
-                  <span
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      color: tokens.colorNeutralForeground1,
-                    }}
-                    title={item.message}
-                  >
-                    {item.message}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-          {unplacedCount > 0 && (
-            <div
-              style={{
-                padding: "10px 12px",
-                borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
-                color: tokens.colorPaletteMarigoldForeground1,
-                fontSize: `${smallFontSize}px`,
-              }}
-            >
-              {unplacedPreview.map((unplaced, index) => (
-                <div
-                  key={`${originDetail(unplaced.origin)}-${index}`}
-                  style={{ padding: "4px 0" }}
-                >
-                  {isEventOrigin(unplaced.origin) ? "Unplaced event" : "Unplaced log"}: no timestamp ·{" "}
-                  {originContext(unplaced.origin)}
-                  {renderMessage(unplaced)}
-                </div>
-              ))}
-              {unplacedOmittedCount > 0 && (
-                <div style={{ padding: "4px 0" }}>
-                  Showing the first {unplacedPreview.length.toLocaleString()} of{" "}
-                  {unplacedCount.toLocaleString()} unplaced entries;{" "}
-                  {unplacedOmittedCount.toLocaleString()} omitted.
-                </div>
-              )}
+              })}
             </div>
-          )}
+            {unplacedCount > 0 && (
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderTop: `1px solid ${tokens.colorNeutralStroke2}`,
+                  color: tokens.colorPaletteMarigoldForeground1,
+                  fontSize: `${smallFontSize}px`,
+                }}
+              >
+                {unplacedPreview.map((unplaced, index) => (
+                  <div
+                    key={`${originDetail(unplaced.origin)}-${index}`}
+                    style={{ padding: "4px 0" }}
+                  >
+                    {isEventOrigin(unplaced.origin) ? "Unplaced event" : "Unplaced log"}: no timestamp ·{" "}
+                    {originContext(unplaced.origin)}
+                    {renderMessage(unplaced)}
+                  </div>
+                ))}
+                {unplacedOmittedCount > 0 && (
+                  <div style={{ padding: "4px 0" }}>
+                    Showing the first {unplacedPreview.length.toLocaleString()} of{" "}
+                    {unplacedCount.toLocaleString()} unplaced entries;{" "}
+                    {unplacedOmittedCount.toLocaleString()} omitted.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

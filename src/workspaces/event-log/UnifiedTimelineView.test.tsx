@@ -1,6 +1,8 @@
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { getLogListMetrics } from "../../lib/log-accessibility";
+import { useUiStore } from "../../stores/ui-store";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { deferred } from "../../test-utils/deferred";
 import {
@@ -17,6 +19,7 @@ import {
   timelineRetentionWindowForRange,
   useUnifiedTimelinePaging,
 } from "./useUnifiedTimelinePaging";
+import { FullMessage } from "./EvtxFullMessage";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import correlationFixtures from "./__fixtures__/correlation-edges.json";
 import { assertUnifiedTimelineShape, type UnifiedTimeline } from "./unified-timeline";
@@ -398,19 +401,20 @@ describe("UnifiedTimelineView", () => {
     expect(screen.getByText("No timestamp")).toBeInTheDocument();
   });
 
+  const row = timeline.unplaced[0];
+  const origin = row.origin;
+  if (origin.kind !== "event") throw new Error("Expected the Security event fixture");
+  const record = {
+    id: 1, eventRecordId: origin.recordId, eventRecordIdText: String(origin.recordId),
+    timestamp: "", timestampEpoch: null, provider: origin.provider, channel: origin.channel,
+    eventId: origin.eventId, level: "Information" as const, computer: "", sourceLabel: origin.source,
+    message: row.message, eventData: [], rawXml: "",
+  };
+  const projected = { ...row, origin: { ...origin, inputOrdinal: 0 },
+    message: "Message omitted by the analysis transport limit", messageProjected: true };
+  const action = { name: /show full message/i };
+
   describe("unplaced messages", () => {
-    const row = timeline.unplaced[0];
-    const origin = row.origin;
-    if (origin.kind !== "event") throw new Error("Expected the Security event fixture");
-    const record = {
-      id: 1, eventRecordId: origin.recordId, eventRecordIdText: String(origin.recordId),
-      timestamp: "", timestampEpoch: null, provider: origin.provider, channel: origin.channel,
-      eventId: origin.eventId, level: "Information" as const, computer: "", sourceLabel: origin.source,
-      message: row.message, eventData: [], rawXml: "",
-    };
-    const projected = { ...row, origin: { ...origin, inputOrdinal: 0 },
-      message: "Message omitted by the analysis transport limit", messageProjected: true };
-    const action = { name: /show full message/i };
     const source = (entry: typeof row) => timelineSessionProps({ ...timeline, items: [], unplaced: [entry] });
 
     it.each([true, false])("shows bounded text with placed entries present=%s", (mixed) => {
@@ -524,6 +528,36 @@ describe("UnifiedTimelineView", () => {
           recordId: 19, component: null, machine: null, bundle: null } };
       return { ...source(entry), inputRecords: [record, archive], inputEntries: [log] };
     }
+
+    it("restores focus only on unmount using the latest callback", () => {
+      const { initialPage, inputEntries } = logSnapshot({ kind: "entry", ordinal: 0 });
+      const restores: string[] = [];
+      const message = (label: string) => (
+        <FullMessage row={initialPage.unplacedPreview[0]} records={undefined} entries={inputEntries}
+          onFocusedUnmount={() => restores.push(label)} />
+      );
+      const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      try {
+        const { rerender, unmount } = render(message("first"));
+        const button = screen.getByRole("button", action);
+        button.focus();
+        rerender(message("second"));
+        expect(button).toHaveFocus();
+        expect(restores).toEqual([]);
+
+        fireEvent.click(button);
+        const region = screen.getByRole("region", { name: "Full message" });
+        region.focus();
+        rerender(message("latest"));
+        expect(region).toHaveFocus();
+        expect(restores).toEqual([]);
+
+        unmount();
+        expect(restores).toEqual(["latest"]);
+      } finally {
+        hasFocus.mockRestore();
+      }
+    });
 
     it("expands a native cut around [redacted] and preserves the adjacent ErrorCode", () => {
       const value = "a".repeat(73) + "[redacted]" + row.message;
@@ -754,6 +788,67 @@ describe("UnifiedTimelineView", () => {
     expect(screen.queryByText(`${strength} 1`)).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Show correlation details"));
     expect(screen.getByText(/^coverage blocked ·/)).toBeInTheDocument();
+  });
+
+  describe.each([11, 13, 20])("Table timeline strip at %i px", (fontSize) => {
+    beforeEach(() => {
+      const { logListFontSize } = useUiStore.getState();
+      useUiStore.setState({ logListFontSize: fontSize });
+      return () => { act(() => useUiStore.setState({ logListFontSize })); };
+    });
+
+    it("reserves three row heights for a single placed event without unplaced entries", () => {
+      render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, unplaced: [] })} />);
+      const viewport = screen.getByRole("region", { name: "Unified timeline entries" });
+      const rowPx = getLogListMetrics(fontSize).rowHeight + 2;
+      expect(Number.parseFloat(getComputedStyle(viewport).minHeight)).toBeGreaterThanOrEqual(3 * rowPx);
+    });
+
+    it.each([4, 1, 0])("keeps the list usable with %i placed rows and details open", (count) => {
+      const { items } = timelinePage(timelineSessionProps(timeline, count).status, 0);
+      const coverageGaps = Array.from({ length: 20 }, () => ({
+        source: "event-record-identity", reason: "duplicate gap",
+      }));
+      const props = timelineSessionProps({ ...timeline, items, coverageGaps, unplaced: [projected] });
+      const message = Array.from({ length: 180 }, () => record.message).join("\n");
+      render(<UnifiedTimelineView {...props} inputRecords={[{ ...record, message }]} />);
+      fireEvent.click(screen.getByText("Show correlation details"));
+      const details = screen.getByRole("region", { name: "Correlation details" });
+      const content = count > 0
+        ? screen.getByText(items[0].message)
+        : screen.getByRole("list", { name: "Unplaced timeline entries" });
+      let viewport: HTMLElement | null = content;
+      while (viewport && !["auto", "scroll"].includes(getComputedStyle(viewport).overflowY)) {
+        viewport = viewport.parentElement;
+      }
+      expect(viewport).not.toBeNull();
+
+      // jsdom has no layout. Check the scroll limits without fixing the exact details cap.
+      const rowPx = getLogListMetrics(fontSize).rowHeight + 2;
+      const floorPx = Number.parseFloat(getComputedStyle(viewport!).minHeight) || 0;
+      const detailCapPx = Number(getComputedStyle(details).maxHeight.match(/([0-9.]+)px/)?.[1]);
+      expect.soft(floorPx).toBeGreaterThanOrEqual(3 * rowPx);
+      expect(detailCapPx).toBeGreaterThan(0);
+      // A single-line header and summary occupy 29 and 33 px in the Table strip.
+      expect(29 + 33 + detailCapPx + floorPx).toBeLessThanOrEqual(320);
+
+      fireEvent.click(within(viewport!).getByRole("button", action));
+      const full = within(viewport!).getByRole("region", { name: "Full message" });
+      // The height cap must resolve against the list's content box, even in a short strip.
+      expect(full.style.maxHeight).toMatch(/^min\(.*\b100cqh\b.*\)$/);
+      let sizeContainer = full.parentElement;
+      while (sizeContainer && sizeContainer.style.containerType !== "size") {
+        sizeContainer = sizeContainer.parentElement;
+      }
+      if (count === 0) {
+        expect(sizeContainer).toBe(viewport);
+      } else {
+        // A full-height child excludes the horizontal scrollbar from the message height.
+        expect(sizeContainer?.style.height).toBe("100%");
+        expect(sizeContainer?.parentElement).toBe(viewport);
+        expect(sizeContainer).toContainElement(content);
+      }
+    });
   });
 
   it("bounds coverage-gap details and gives duplicate gaps collision-free keys", () => {
