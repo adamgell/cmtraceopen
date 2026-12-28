@@ -2,10 +2,14 @@ import { memo, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type 
 import { Button } from "@fluentui/react-components";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import type { LogEntry } from "../../types/log";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, isAnalysisRecordProjected } from "./event-analysis-session";
+import {
+  EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
+  isAnalysisEntryProjected,
+  isAnalysisRecordProjected,
+} from "./event-analysis-session";
 import { bundleOfSource } from "./evtx-collector-bundle";
 import { type buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
-import { normalizedProvenance, timelineTextMatches } from "./evtx-origin-text";
+import { normalizedProvenance } from "./evtx-origin-text";
 import type { EvtxRecord } from "./types";
 import { isEventOrigin, type TimelineOrigin, type UnifiedTimeline } from "./unified-timeline";
 
@@ -120,12 +124,22 @@ export function standaloneLogEntry(row: MessageInput["row"], entries: MessageInp
   const entry = entries?.[logInput.ordinal];
   if (!entry || entry.timestamp !== null || (entry.sourceRecordId ?? entry.id) !== origin.recordId ||
       entry.lineNumber !== origin.line || origin.machine !== null) return null;
-  const component = entry.component === null ? null
-    : boundUtf8WithDigest(entry.component, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
-  if (component !== origin.component) return null;
+  const compact = (value: string | null) => value === null ? null
+    : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
   const file = entry.retiredSource?.path ?? entry.filePath;
-  if (!timelineTextMatches(origin.file, file) || !timelineTextMatches(origin.source, entry.sourceFile ?? file)) return null;
-  return entry;
+  const source = entry.sourceFile ?? file;
+  if (origin.component !== compact(entry.component) || origin.file !== compact(file) ||
+      origin.source !== compact(source)) return null;
+
+  // Rust derives the bundle from the received paths before compacting the log origin.
+  const nativeMatches = origin.bundle === compact(bundleOfSource(source) ?? bundleOfSource(file));
+  if (source !== origin.source || file !== origin.file) {
+    const projectedMatches = origin.bundle === (bundleOfSource(origin.source) ?? bundleOfSource(origin.file));
+    if (nativeMatches !== projectedMatches && isAnalysisEntryProjected(entry)) {
+      return projectedMatches ? entry : null;
+    }
+  }
+  return nativeMatches ? entry : null;
 }
 
 export function messagePreview(message: string) {

@@ -682,6 +682,39 @@ describe("UnifiedTimelineView", () => {
       expect(screen.getByRole("region", { name: "Full message" }).textContent === message).toBe(true);
     });
 
+    it.each([false, true])("verifies standalone paths and bundle when transport projected=%s", (bounded) => {
+      const entry = logSnapshot({ kind: "entry", ordinal: 0 }).initialPage.unplacedPreview[0];
+      if (entry.origin.kind !== "log") throw new Error("Expected the log fixture");
+      const sourceBundle = "CMTRACE-20260822-120000-HOST-0123456789abcdef0123456789abcdef";
+      const fileBundle = "CMTRACE-20260822-120000-HOST-abcdef0123456789abcdef0123456789";
+      const padding = "cases/".repeat(44);
+      const sourceFile = `c:/${padding}${sourceBundle}/evidence/dhcp.log`;
+      const filePath = `c:/${fileBundle}/evidence/${padding}Ccm.log`;
+      const message = "x".repeat(bounded ? EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT : 9 * 1024) + log.message;
+      const inputEntries = [{ ...log, id: 0, sourceRecordId: log.id, filePath, sourceFile, message }];
+      // Projection hides the source bundle but leaves the physical file's bundle visible.
+      const identity = { ...entry.origin, file: boundUtf8WithDigest(filePath, 256),
+        source: boundUtf8WithDigest(sourceFile, 256), bundle: bounded ? fileBundle : sourceBundle };
+      const foldedFile = boundUtf8WithDigest(filePath, 256, true);
+      const foldedSource = boundUtf8WithDigest(sourceFile, 256, true);
+      expect(foldedFile).not.toBe(identity.file);
+      expect(foldedSource).not.toBe(identity.source);
+      const view = (origin: typeof identity) => (
+        <UnifiedTimelineView {...source({ ...entry, origin, message: "Message omitted by the preview limit" })}
+          inputEntries={inputEntries} />
+      );
+      const { container, rerender } = render(view({ ...identity, bundle: bounded ? sourceBundle : fileBundle }));
+      expect.soft(screen.queryByRole("button", action), "wrong bundle").toBeNull();
+      rerender(view({ ...identity, file: foldedFile }));
+      expect.soft(screen.queryByRole("button", action), "folded file").toBeNull();
+      rerender(view({ ...identity, source: foldedSource }));
+      expect.soft(screen.queryByRole("button", action), "folded source").toBeNull();
+      rerender(view(identity));
+      fireEvent.click(screen.getByRole("button", action));
+      const full = container.querySelector('[role="region"][aria-label="Full message"]');
+      expect(full?.textContent === message).toBe(true);
+    });
+
     it("verifies a compacted component against the standalone input entry", () => {
       const component = "x".repeat(300);
       const entry = logSnapshot({ kind: "entry", ordinal: 0 }).initialPage.unplacedPreview[0];
