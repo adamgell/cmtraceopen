@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { tokens } from "@fluentui/react-components";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "../../test-utils/deferred";
 import { requireValue } from "../../test-utils/require-value";
 
 // The store subscribes to backend events at module scope. Capturing the handlers lets a test
@@ -128,7 +129,7 @@ interface TableProps {
   fontSize?: number;
   theme?: CMTraceTheme;
   onShowAll?: (eventId: number) => void;
-  linkedRecordIds?: ReadonlySet<number>;
+  linkedRecords?: ReadonlySet<EvtxRecord>;
   selectedRecordId?: number | null;
   onSelectRecord?: (id: number) => void;
 }
@@ -138,7 +139,7 @@ function renderTable({
   fontSize = 13,
   theme = getAllThemes()[0],
   onShowAll,
-  linkedRecordIds,
+  linkedRecords,
   selectedRecordId,
   onSelectRecord,
 }: TableProps = {}) {
@@ -151,7 +152,7 @@ function renderTable({
         metrics={getLogListMetrics(fontSize)}
         theme={theme}
         onShowAll={onShowAll}
-        linkedRecordIds={linkedRecordIds}
+        linkedRecords={linkedRecords}
         selectedRecordId={selectedRecordId}
         onSelectRecord={onSelectRecord}
       />
@@ -277,7 +278,7 @@ describe("EvtxGroupedTable: summary table (spec 8.8)", () => {
   it("badges an item Linked only when a complete edge index names it", () => {
     const records = sampleRecords();
     const linked = requireValue(records.find((record) => record.eventId === 1000));
-    renderTable({ result: summaries(records), linkedRecordIds: new Set([linked.id]) });
+    renderTable({ result: summaries(records), linkedRecords: new Set([linked]) });
     fireEvent.click(disclosure(/^Event ID 1000/));
     expect(screen.getAllByText("Linked")).toHaveLength(1);
     cleanup();
@@ -293,7 +294,7 @@ describe("EvtxGroupedTable: keyboard", () => {
     const first = disclosure(/^Event ID 1000/);
     expect(first).toHaveAttribute("tabindex", "0");
     expect(disclosure(/^Event ID 4625/)).toHaveAttribute("tabindex", "-1");
-    first.focus();
+    act(() => { first.focus(); });
 
     fireEvent.keyDown(first, { key: "ArrowRight" });
     expect(disclosure(/^Event ID 1000/)).toHaveAttribute("aria-expanded", "true");
@@ -346,7 +347,7 @@ describe("EvtxGroupedTable: selecting an expanded event (spec 9)", () => {
 
   it("selects the focused event with Enter or Space, and leaves the buttons' own keys alone", () => {
     const { errors, onSelectRecord } = expandedErrors();
-    disclosure(/^Event ID 1000/).focus();
+    act(() => { disclosure(/^Event ID 1000/).focus(); });
     fireEvent.keyDown(requireValue(document.activeElement), { key: "Enter" });
     // Enter on the disclosure button is the button's own: no record is selected.
     expect(onSelectRecord).not.toHaveBeenCalled();
@@ -571,14 +572,14 @@ describe.each(THEMES)("contrast in the %s theme", (_id, theme) => {
 
   function measure(expanded: boolean) {
     const result = everyLevel();
-    const linked = new Set(result.summaries.flatMap((summary) => summary.recent.map((r) => r.id)));
+    const linked = new Set(result.summaries.flatMap((summary) => summary.recent));
     // One expanded event is selected, so its text is measured on the selection background too.
     const selected = requireValue(result.summaries.find((summary) => summary.level === "Error")).recent[0];
     renderTable({
       result,
       theme,
       onShowAll: () => undefined,
-      linkedRecordIds: linked,
+      linkedRecords: linked,
       selectedRecordId: selected.id,
     });
     if (expanded) {
@@ -1284,10 +1285,22 @@ describe("a selection made in the Grouped view with the table mounted", () => {
     });
   });
 
-  afterEach(() => useEvtxStore.getState().reset());
+  afterEach(() => {
+    cleanup();
+    vi.mocked(invoke).mockReset();
+    useEvtxStore.getState().reset();
+  });
 
-  it("holds when the event sits in a group the table has collapsed, and survives a return to Table", () => {
+  async function renderTableAndGrouped() {
+    const markerFile = deferred<null>();
+    vi.mocked(invoke).mockReturnValueOnce(markerFile.promise);
     const view = render(<TableAndGrouped />);
+    await act(async () => { markerFile.resolve(null); });
+    return view;
+  }
+
+  it("holds when the event sits in a group the table has collapsed, and survives a return to Table", async () => {
+    const view = await renderTableAndGrouped();
     const grouped = screen.getByRole("grid", { name: /^Grouped events/ });
     fireEvent.click(within(grouped).getByRole("button", { name: /^Event ID 7036/ }));
     const event = [...itemRows()][0];
@@ -1303,8 +1316,8 @@ describe("a selection made in the Grouped view with the table mounted", () => {
     expect(useEvtxStore.getState().selectedRecordId).toBe(id);
   });
 
-  it("is still cleared when the filters drop the selected event", () => {
-    render(<TableAndGrouped />);
+  it("is still cleared when the filters drop the selected event", async () => {
+    await renderTableAndGrouped();
     fireEvent.click(screen.getByRole("button", { name: /^Event ID 7036/ }));
     fireEvent.click([...itemRows()][0]);
     expect(useEvtxStore.getState().selectedRecordId).not.toBeNull();

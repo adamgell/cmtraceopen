@@ -60,8 +60,10 @@ vi.mock("./EvtxInsightsRail", () => ({
 }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 vi.mock("./EvtxGroupedView", () => ({
-  EvtxGroupedView: ({ linkedRecordIds }: { linkedRecordIds?: ReadonlySet<number> }) => (
-    <span data-testid="grouped-link-ids">{linkedRecordIds && [...linkedRecordIds].sort().join(",")}</span>
+  EvtxGroupedView: ({ records, linkedRecords }: EvtxGroupedViewProps) => (
+    <span data-testid="grouped-link-ids">
+      {records.filter((row) => linkedRecords?.has(row)).map((row) => row.id).sort((a, b) => a - b).join(",")}
+    </span>
   ),
 }));
 // Counts how often the lazy view's module is evaluated: once it is first needed, not before.
@@ -95,6 +97,7 @@ import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { useEvtxStore } from "./evtx-store";
 import { deferred } from "../../test-utils/deferred";
 import { useLogStore } from "../../stores/log-store";
+import type { EvtxGroupedViewProps } from "./EvtxGroupedView";
 import type { UseEvtxCorrelationOptions } from "./useEvtxCorrelation";
 import type { LogEntry } from "../../types/log";
 

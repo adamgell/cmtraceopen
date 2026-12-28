@@ -35,7 +35,7 @@ import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
-import { groupedLinkedRecordIds } from "./evtx-group-links";
+import { groupedLinkedRecords } from "./evtx-group-links";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
@@ -500,11 +500,11 @@ export function EventLogWorkspace() {
     analysis.snapshot.coverageGaps === diagnosisCoverageGaps &&
     analysis.snapshot.textLogsScoped === textLogsScoped &&
     analysis.snapshot.textLogsTimeClipped === textLogsTimeClipped;
-  const groupedAnalysis = activeView === "grouped" && sameInputs ? analysis : null;
   const currentAnalysis = sameInputs && !timelinePending ? analysis : null;
+  const groupedAnalysis = activeView === "grouped" ? currentAnalysis : null;
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
-    rows: readonly EvtxRecord[];
+    members: ReadonlySet<EvtxRecord>;
   }>();
   const linkRecords = groupedAnalysis?.snapshot.records;
   const linkStatus = groupedAnalysis?.status;
@@ -512,22 +512,16 @@ export function EventLogWorkspace() {
   useEffect(() => {
     if (!linkRecords || !linkStatus || !linkPage || links?.status === linkStatus) return;
     let cancelled = false;
-    void groupedLinkedRecordIds(linkRecords, linkStatus, linkPage, () => cancelled)
-      .then((ids) => {
-        if (!cancelled && ids) {
-          setLinks({ status: linkStatus, rows: linkRecords.filter((row) => ids.has(row.id)) });
-        }
+    void groupedLinkedRecords(linkRecords, linkStatus, linkPage, () => cancelled)
+      .then((members) => {
+        if (!cancelled && members) setLinks({ status: linkStatus, members });
       })
       .catch(() => {
         // A failed continuation leaves the link index unknown. Never publish a prefix.
       });
     return () => { cancelled = true; };
   }, [linkRecords, linkStatus, linkPage, links?.status]);
-  // A hidden earlier event can renumber grid IDs without changing the analyzed rows.
-  const linkedRecordIds = useMemo(
-    () => links && links.status === linkStatus ? new Set(links.rows.map((row) => row.id)) : undefined,
-    [links, linkStatus, records],
-  );
+  const linkedRecords = links && links.status === linkStatus ? links.members : undefined;
   const panels = useEvtxLayoutStore((s) => s.panels);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
@@ -881,7 +875,7 @@ export function EventLogWorkspace() {
           key={sourceKey}
           records={analysisRecords}
           nowEpoch={nowEpoch}
-          linkedRecordIds={linkedRecordIds}
+          linkedRecords={linkedRecords}
           onNavigationChange={setGroupedRecords}
         />
       ),

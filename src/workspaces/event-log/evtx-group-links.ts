@@ -15,12 +15,16 @@ import { normalizedProvenance, timelineTextMatches } from "./evtx-origin-text";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId } from "./unified-timeline";
 
+function identityKey(source: string, machine: string | null, channel: string, text: string): string {
+  return JSON.stringify([source, machine, channel, text]);
+}
+
 function eventKey(
   ambiguous: Set<string>, source: string, machine: string | null, channel: string,
   id: number, text?: string | null,
 ): string | null {
   if (!source || !machine || !channel) return null;
-  const key = (number: bigint) => JSON.stringify([source, machine, channel, number.toString()]);
+  const key = (number: bigint) => identityKey(source, machine, channel, number.toString());
   const numeric = Number.isSafeInteger(id) ? BigInt(id) : null;
   const exact = text == null ? numeric : parseU64Text(text.trim());
   if (!exact || exact < 0n || (numeric !== null && numeric !== exact)) {
@@ -35,11 +39,17 @@ function eventKey(
 function indexRecord(record: EvtxRecord, byKey: Map<string, EvtxRecord>, ambiguous: Set<string>) {
   const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
   const channel = boundUtf8WithDigest(record.channel, limit, true);
-  function add(source: string, machine: string | null) {
-    const key = eventKey(ambiguous, source, machine, channel, record.eventRecordId, record.eventRecordIdText);
-    if (!key) return;
+  const text = record.eventRecordIdText;
+  const compact = text && text.length > limit ? boundUtf8WithDigest(text, limit) : null;
+  function remember(key: string) {
     if (byKey.has(key)) ambiguous.add(key);
     byKey.set(key, record);
+  }
+  function add(source: string, machine: string | null) {
+    const key = eventKey(ambiguous, source, machine, channel, record.eventRecordId, text);
+    if (!key) return;
+    remember(key);
+    if (compact) remember(identityKey(source, machine, channel, compact));
   }
 
   // Projected inputs reach the engine already bounded. Keep each source and machine pair together.
@@ -89,12 +99,12 @@ async function loadPairs(
   return linkedTimelinePairs(observations);
 }
 
-export async function groupedLinkedRecordIds(
+export async function groupedLinkedRecords(
   records: readonly EvtxRecord[],
   status: EventLogAnalysisSessionStatus,
   first: EventLogAnalysisTimelinePage,
   cancelled: () => boolean,
-): Promise<ReadonlySet<number> | undefined> {
+): Promise<ReadonlySet<EvtxRecord> | undefined> {
   // Unplaced origins are returned only on the first page. They are outside the placed counts.
   if (!status.finalized || !status.totalEdges ||
       first.unplacedPreview.length > status.totalUnplaced ||
@@ -102,7 +112,8 @@ export async function groupedLinkedRecordIds(
       !validPage(first, status, 0) || cancelled()) return undefined;
   const pairs = await loadPairs(status, first, cancelled);
   if (cancelled() || !pairs) return undefined;
-  const linked = new Set<number>();
+  // A live merge can renumber the same records even after publication.
+  const linked = new Set<EvtxRecord>();
   if (!pairs.length) return linked;
 
   const ambiguous = new Set<string>();
@@ -131,10 +142,20 @@ export async function groupedLinkedRecordIds(
       origins.set(id, unique ? null : undefined);
       return;
     }
-    const key = eventKey(mismatchedKeys, origin.source, origin.machine, origin.channel,
-      origin.recordId, origin.recordIdText);
-    const record = key && !ambiguous.has(key) ? byKey.get(key) : undefined;
     const ordinalRecord = soleRecordForOrigin(origin, index);
+    // A failed ordinal claim still disputes any other origin naming that input.
+    if (origin.inputOrdinal !== undefined && !ordinalRecord) {
+      const disputed = records[origin.inputOrdinal];
+      if (disputed) conflicts.add(disputed);
+    }
+    // A verified input row retains the decimal text behind a native digest.
+    const key = eventKey(mismatchedKeys, origin.source, origin.machine, origin.channel,
+      origin.recordId, ordinalRecord?.eventRecordIdText ?? origin.recordIdText);
+    // An unverified digest can dispute a row even when its ordinal is absent or wrong.
+    if (!key && origin.recordIdText) {
+      mismatchedKeys.add(identityKey(origin.source, origin.machine, origin.channel, origin.recordIdText));
+    }
+    const record = key && !ambiguous.has(key) ? byKey.get(key) : undefined;
     // A verified ordinal can expose a duplicate claim even when the projected key is shared.
     const claim = record ?? ordinalRecord;
     if (claim) {
@@ -178,10 +199,10 @@ export async function groupedLinkedRecordIds(
   for (const record of records) {
     if (record.originKind !== "log") gridCounts.set(record.id, (gridCounts.get(record.id) ?? 0) + 1);
   }
-  function resolve(id: string): number | null | undefined {
+  function resolve(id: string): EvtxRecord | null | undefined {
     const record = origins.get(id);
     if (record == null) return record;
-    return !conflicts.has(record) && gridCounts.get(record.id) === 1 ? record.id : undefined;
+    return !conflicts.has(record) && gridCounts.get(record.id) === 1 ? record : undefined;
   }
   for (const [left, right] of pairs) {
     const a = resolve(left);

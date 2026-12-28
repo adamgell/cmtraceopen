@@ -3,7 +3,12 @@ import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import * as commands from "../../lib/commands";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT as limit } from "./event-analysis-session";
 import { eventItem, fixtureEdges, recordFor, T0 } from "./evtx-correlation-test-fixtures";
-import { groupedLinkedRecordIds } from "./evtx-group-links";
+import { groupedLinkedRecords } from "./evtx-group-links";
+import type { EvtxRecord } from "./types";
+
+function gridIds(records: ReadonlySet<EvtxRecord> | undefined) {
+  return records && new Set(Array.from(records, record => record.id));
+}
 
 function session(items = [eventItem(1, T0 + 1_000), eventItem(2, T0 + 2_000)]) {
   const edgesPreview = fixtureEdges("exactPair");
@@ -20,7 +25,7 @@ function session(items = [eventItem(1, T0 + 1_000), eventItem(2, T0 + 2_000)]) {
 
 function links(records: ReturnType<typeof recordFor>[], items: ReturnType<typeof eventItem>[]) {
   const { status, page } = session(items);
-  return groupedLinkedRecordIds(records, status, page, () => false);
+  return groupedLinkedRecords(records, status, page, () => false).then(gridIds);
 }
 
 it.each([false, true])("uses final grid IDs after a hidden prepend while paging, collision=%s", async (collision) => {
@@ -34,8 +39,64 @@ it.each([false, true])("uses final grid IDs after a hidden prepend while paging,
   });
   onTestFinished(() => { query.mockRestore(); });
   const prefix = { ...page, items: page.items.slice(0, 1), nextOffset: 1 };
-  expect(await groupedLinkedRecordIds([first, second], status, prefix, () => false))
-    .toEqual(new Set(collision ? [] : [1, 2]));
+  const linked = await groupedLinkedRecords([first, second], status, prefix, () => false);
+  expect(linked?.has(first)).toBe(!collision);
+  expect(linked?.has(second)).toBe(!collision);
+  expect(gridIds(linked)).toEqual(new Set(collision ? [] : [1, 2]));
+});
+
+it.each([
+  ["another provider claims its ordinal", 0],
+  ["a duplicate claims a different ordinal", 2],
+  ["a duplicate omits its ordinal", undefined],
+] as const)("withholds a compacted unsafe ID pair when %s in any order", async (_, ordinal) => {
+  const text = "0".repeat(256) + "18446744073709551615";
+  const record = { ...recordFor(1), eventRecordId: Number(text), eventRecordIdText: text };
+  const records = [record, recordFor(2), recordFor(3)];
+  const first = eventItem(1, T0 + 1_000);
+  const peer = eventItem(2, T0 + 2_000);
+  const third = eventItem(3, T0 + 3_000);
+  if (first.origin.kind !== "event" || peer.origin.kind !== "event" || third.origin.kind !== "event") {
+    throw new Error("Expected event fixtures");
+  }
+  first.origin.inputOrdinal = 0;
+  first.origin.recordId = 2 ** 53;
+  first.origin.recordIdText = boundUtf8WithDigest(text, limit);
+  peer.origin.inputOrdinal = 1;
+  third.origin.inputOrdinal = 2;
+  expect(await links(records.slice(0, 2), [first, peer])).toEqual(new Set([1, 2]));
+  expect(await links(records, [first, peer, third])).toEqual(new Set([1, 2]));
+
+  const conflict = {
+    ...first,
+    origin: { ...first.origin, stableId: third.origin.stableId },
+  };
+  if (ordinal === 0) conflict.origin.provider = "Other";
+  else if (ordinal === undefined) delete conflict.origin.inputOrdinal;
+  else conflict.origin.inputOrdinal = ordinal;
+  for (const [index, items] of [
+    [first, peer, conflict], [first, conflict, peer], [peer, first, conflict],
+    [peer, conflict, first], [conflict, first, peer], [conflict, peer, first],
+  ].entries()) {
+    expect.soft(await links(records, items), `timeline order ${index + 1}`).toEqual(new Set());
+  }
+});
+
+const rawRecordId = "0".repeat(256) + "1";
+
+it.each([
+  ["matching proof", rawRecordId, 0, 1_000, [1, 2]],
+  ["a different digest", "0" + rawRecordId, 0, 1_000, []],
+  ["no ordinal", rawRecordId, undefined, 1_000, []],
+  ["a contradictory ordinal", rawRecordId, 1, 1_000, []],
+  ["a different timestamp", rawRecordId, 0, 1_001, []],
+] as const)("checks a native compacted record ID with %s", async (_, text, inputOrdinal, offset, expected) => {
+  const record = { ...recordFor(1), eventRecordIdText: rawRecordId };
+  const first = eventItem(1, T0 + offset);
+  const peer = eventItem(2, T0 + 2_000);
+  Object.assign(first.origin, { inputOrdinal, recordIdText: boundUtf8WithDigest(text, limit) });
+  Object.assign(peer.origin, { inputOrdinal: 1 });
+  expect(await links([record, recordFor(2)], [first, peer])).toEqual(new Set(expected));
 });
 
 it("does not redirect an endpoint from a contradictory input ordinal to a field match", async () => {
@@ -47,13 +108,14 @@ it("does not redirect an endpoint from a contradictory input ordinal to a field 
 it.each(["totalEdges", "totalCoverageGaps"] as const)("withholds grouped links when the page disagrees on %s", async (field) => {
   const { status, page } = session();
   page[field]++;
-  expect(await groupedLinkedRecordIds([recordFor(1), recordFor(2)], status, page, () => false)).toBeUndefined();
+  expect(await groupedLinkedRecords([recordFor(1), recordFor(2)], status, page, () => false)).toBeUndefined();
 });
 
 it("keeps a covered pair when only the gap preview is bounded", async () => {
   const { status, page } = session();
   status.totalCoverageGaps = page.totalCoverageGaps = 1;
-  expect(await groupedLinkedRecordIds([recordFor(1), recordFor(2)], status, page, () => false)).toEqual(new Set([1, 2]));
+  const records = [recordFor(1), recordFor(2)];
+  expect(await groupedLinkedRecords(records, status, page, () => false)).toEqual(new Set(records));
 });
 
 it.each([
