@@ -20,6 +20,7 @@
  */
 import { getBaseName } from "../../lib/file-paths";
 import type { SourceOpenMode } from "../../lib/tab-snapshot-cache";
+import { chipForOriginKind, type KindChip } from "./evtx-kind-chip-value";
 import { EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT } from "./evtx-timeline-paging";
 import {
   eventRecordLabel,
@@ -45,7 +46,7 @@ export interface UnplacedRow {
   originId: string;
   kind: "event" | "log";
   /** The kind chip the Chains tab uses (8.13): `EVT` or `LOG`. */
-  chip: "EVT" | "LOG";
+  chip: KindChip;
   /** `originLabel`: the file (with its component) or `channel leaf (event id)`. */
   label: string;
   /** `originContext`: machine and source. */
@@ -83,6 +84,7 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
   const base = {
     key: `${originId}#${index}`,
     originId,
+    chip: chipForOriginKind(origin.kind),
     label: originLabel(origin),
     context: originContext(origin),
     message: item.message,
@@ -94,7 +96,6 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
     return {
       ...base,
       kind: "event",
-      chip: "EVT",
       position: record === null ? "no record ID" : `record ${record}`,
       file: null,
       line: null,
@@ -103,7 +104,6 @@ function toRow(item: UnplacedItem, index: number): UnplacedRow {
   return {
     ...base,
     kind: "log",
-    chip: "LOG",
     position: `line ${origin.line}`,
     file: origin.file,
     line: origin.line,
