@@ -457,10 +457,7 @@ export function isAnalysisRecordProjected(record: EvtxRecord): boolean {
   return !measureCompleteRecord(record).fits;
 }
 
-function analysisEntryInput(displayEntry: LogEntry): {
-  input: EventLogAnalysisLogEntryInput;
-  serializedBytes: number;
-} {
+function measureCompleteEntry(displayEntry: LogEntry) {
   let entry = displayEntry;
   if (displayEntry.sourceRecordId !== undefined || displayEntry.retiredSource !== undefined) {
     const { sourceRecordId, mergeTimestamp: _mergeTimestamp, retiredSource, ...sourceEntry } = displayEntry;
@@ -472,29 +469,38 @@ function analysisEntryInput(displayEntry: LogEntry): {
   }
 
   const originalSerializedBytes = entrySerializedBytes(entry);
-  let input: EventLogAnalysisLogEntryInput = {
-    entry,
-    originalSerializedBytes: null,
-  };
-  let inputBytes = originalSerializedBytes + COMPLETE_ENTRY_WRAPPER_BYTES;
-  if (inputBytes + 2 <= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
-    return { input, serializedBytes: inputBytes };
+  const inputBytes = originalSerializedBytes + COMPLETE_ENTRY_WRAPPER_BYTES;
+  return { entry, originalSerializedBytes, inputBytes,
+    fits: inputBytes + 2 <= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT };
+}
+
+export function isAnalysisEntryProjected(entry: LogEntry): boolean {
+  return entry.message.length >= EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT || !measureCompleteEntry(entry).fits;
+}
+
+function analysisEntryInput(displayEntry: LogEntry): {
+  input: EventLogAnalysisLogEntryInput;
+  serializedBytes: number;
+} {
+  const { entry, originalSerializedBytes, inputBytes, fits } = measureCompleteEntry(displayEntry);
+  if (fits) {
+    return { input: { entry, originalSerializedBytes: null }, serializedBytes: inputBytes };
   }
 
   const projected = projectEntryForAnalysis(entry);
   const messageOmitted = omitClippedMessage(entry.message, projected);
-  input = {
+  const input: EventLogAnalysisLogEntryInput = {
     entry: projected,
     originalSerializedBytes,
     ...(messageOmitted ? { messageOmitted: true } : {}),
   };
-  inputBytes = serializedBytes(input);
-  if (inputBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
+  const projectedBytes = serializedBytes(input);
+  if (projectedBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
     throw new Error(
       "Projected text-log entry exceeds the 8 MiB analysis transport limit.",
     );
   }
-  return { input, serializedBytes: inputBytes };
+  return { input, serializedBytes: projectedBytes };
 }
 
 async function appendRecordChunks(
