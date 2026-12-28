@@ -492,17 +492,16 @@ pub fn update_key_from(named_data: &[IntuneNamedValue], text: Option<&str>) -> U
     let kb_article = match kb_article {
         Some(article) => Some(article),
         None => {
-            let mut articles = named_data
+            let titles = named_data
                 .iter()
                 .filter(|field| field.name.eq_ignore_ascii_case(NAMED_UPDATE_TITLE))
-                .flat_map(|field| kb_re().captures_iter(&field.value));
-            let article = articles.next().map(|caps| format!("KB{}", &caps[1]));
-            if let Some(first) = &article {
-                if articles.any(|caps| caps[1] != first[2..]) {
-                    return UpdateKey::default();
-                }
+                .map(|field| field.value.as_str());
+            match agreed_article(titles) {
+                Ok(Some(article)) => Some(article),
+                // Ambiguous prose cannot supply an article or invalidate a named GUID.
+                Ok(None) => text.and_then(prose_article),
+                Err(()) => return UpdateKey::default(),
             }
-            article.or_else(|| text.and_then(first_kb))
         }
     };
     UpdateKey {
@@ -529,6 +528,31 @@ fn normalize_guid(raw: &str) -> Option<String> {
 
 fn first_kb(text: &str) -> Option<String> {
     kb_re().captures(text).map(|caps| format!("KB{}", &caps[1]))
+}
+
+// A package name can contradict a standalone KB, but cannot supply one.
+fn prose_article(text: &str) -> Option<String> {
+    static PACKAGE: OnceLock<Regex> = OnceLock::new();
+    let article = agreed_article([text]).ok()??;
+    let package =
+        PACKAGE.get_or_init(|| Regex::new(r"(?i)\bPackage_for_KB([0-9]{6,8})\b").unwrap());
+    package
+        .captures_iter(text)
+        .all(|caps| caps[1] == article[2..])
+        .then_some(article)
+}
+
+fn agreed_article<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<Option<String>, ()> {
+    let mut articles = texts
+        .into_iter()
+        .flat_map(|text| kb_re().captures_iter(text));
+    let Some(first) = articles.next() else {
+        return Ok(None);
+    };
+    if articles.any(|caps| caps[1] != first[1]) {
+        return Err(());
+    }
+    Ok(Some(format!("KB{}", &first[1])))
 }
 
 // ── Policy chain classification ─────────────────────────────────────────────
@@ -983,8 +1007,9 @@ fn supplemental_observation_from_entry(
     supplemental_observation_from_text(log, &entry.message, u64::from(entry.line_number), severity)
 }
 
-/// Lift one supplemental line into an observation, or `None` when it names no
-/// update.
+/// Lift one supplemental line into an observation only when all KB mentions
+/// agree on one article. A missing or conflicting article leaves the line
+/// unattributed.
 ///
 /// Two deliberate restrictions:
 ///
@@ -1003,14 +1028,12 @@ fn supplemental_observation_from_text(
     line_number: u64,
     severity_outcome: Option<UpdateOutcome>,
 ) -> Option<UpdateObservation> {
+    let kb_article = prose_article(text)?;
     let key = UpdateKey {
         update_id: None,
-        kb_article: first_kb(text),
+        kb_article: Some(kb_article),
         revision: None,
     };
-    if !key.is_identified() {
-        return None;
-    }
 
     // A line that names a deferral is not reporting a failure, whatever its
     // severity: a held update and a broken one need opposite responses.

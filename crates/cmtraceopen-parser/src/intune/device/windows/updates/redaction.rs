@@ -99,10 +99,14 @@ pub fn redacted_export_projection(
         {
             mask_present(&mut observation.activity_id);
         }
-        scrub_text_option(&mut observation.title);
         if observation.context.sensitivity == IntuneSensitivity::Restricted {
+            observation.title = None;
+            if !observation.key.is_identified() {
+                observation.key.revision = None;
+            }
             observation.error = None;
         } else {
+            scrub_text_option(&mut observation.title);
             mask_unreadable_error(&mut observation.error);
         }
         observation.named_data = redact_named(&observation.named_data, Some(&observation.context));

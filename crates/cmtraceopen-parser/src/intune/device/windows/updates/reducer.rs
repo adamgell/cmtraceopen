@@ -90,7 +90,13 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
             }
             EventClassification::UnknownProvider(provider) => {
                 input_coverage.unknown_provider_events += 1;
-                unknown_providers.insert(provider);
+                unknown_providers.insert(
+                    if event.context.sensitivity == IntuneSensitivity::Restricted {
+                        super::REDACTED.to_owned()
+                    } else {
+                        provider
+                    },
+                );
                 input_coverage
                     .evidence
                     .push(event.context.evidence_ref.clone());
@@ -1031,8 +1037,10 @@ fn build_transaction(
         .iter()
         .filter(|phase| phase.supplemental.is_none())
         .all(|phase| phase.is_placed);
+    // Transactions do not retain the title's source sensitivity.
     let title = observations
         .iter()
+        .filter(|observation| observation.context.sensitivity != IntuneSensitivity::Restricted)
         .find_map(|observation| observation.title.clone());
     let order = phase_order(observations);
 
