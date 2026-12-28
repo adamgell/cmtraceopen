@@ -820,6 +820,46 @@ fn session_report_chain_discloses_coverage_exclusion() {
 }
 
 #[test]
+fn session_report_chain_names_the_activity_field_shared_by_both_witnesses() {
+    for (field, label) in [
+        ("activityId", "Activity ID"),
+        ("relatedActivityId", "Related Activity ID"),
+    ] {
+        let mut records = correlated_records(3);
+        if field == "relatedActivityId" {
+            for record in &mut records[1..] {
+                record.related_activity_id = record.activity_id.take();
+            }
+        }
+        let session = finalized_session(records);
+        let timeline = session.finalized_timeline().unwrap();
+        let ids = visible_ids(timeline);
+        assert_eq!(timeline.edges.len(), 1);
+        let edge = &timeline.edges[0];
+        assert_eq!(edge.evidence.len(), 2);
+        for id in &ids[1..=2] {
+            assert!(edge
+                .evidence
+                .iter()
+                .any(|w| { w.origin_id == *id && w.field == field && w.value == edge.key.value }));
+        }
+        let report = chain_scope(&session, exact_chains(timeline).into()).unwrap();
+        assert_eq!(report.matches("### Exact").count(), 1);
+        let lines: Vec<_> = report
+            .lines()
+            .filter(|line| line.starts_with("- Event "))
+            .collect();
+        assert_eq!(lines.len(), 1);
+        let pair = if ids[1] < ids[2] {
+            "2 and Event 3"
+        } else {
+            "3 and Event 2"
+        };
+        assert_eq!(lines[0], format!("- Event {pair} · {label}"));
+    }
+}
+
+#[test]
 fn session_report_chain_preserves_directional_evidence_beyond_table_cap() {
     let mut records = correlated_records(503);
     let child = &mut records[502];

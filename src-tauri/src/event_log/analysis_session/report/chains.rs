@@ -219,7 +219,14 @@ pub(super) fn render_chains(
                     "- {} · Activity ID and {} · Related Activity ID",
                     references[a], references[b]
                 ),
-                _ => writeln!(out, "- {} and {} · {label}", references[a], references[b]),
+                (true, true) => writeln!(
+                    out,
+                    "- {} and {} · Related Activity ID",
+                    references[a], references[b]
+                ),
+                (false, false) => {
+                    writeln!(out, "- {} and {} · {label}", references[a], references[b])
+                }
             }
             .unwrap();
         }
