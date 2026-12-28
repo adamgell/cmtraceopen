@@ -148,7 +148,11 @@ describe("what it shows", () => {
     if (item.origin.kind !== "log") throw new Error("expected log origin");
     item.origin = { ...item.origin, source: file, machine: "TEST-PC", component: "Client" };
     useEvtxLayoutStore.setState({ activeView: "correlation" });
-    useEvtxStore.setState({ records: [archive, { ...archive, id: 43 }] });
+    useEvtxStore.setState({
+      records: [archive, { ...archive, id: 43 }],
+      selectedChannels: new Set([archive.channel]),
+      timeWindow: "all",
+    });
     mount({ list: { items: [item], total: 1 }, inputRecords: [archive] });
 
     const button = screen.getByRole("button", { name: /Show in table/ });
@@ -168,8 +172,12 @@ describe("what it shows", () => {
     act(() => useEvtxStore.setState({ records: [{ ...archive, id: 41, provider: "Other" }, archive] }));
     expect(button).not.toHaveAttribute("aria-disabled", "true");
     const state = useEvtxStore.getState();
-    for (const replacement of [timed, { ...archive, id: 43, message: "replacement" }]) {
-      const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue({ ...state, records: [replacement] });
+    for (const atClick of [
+      { ...state, records: [timed] },
+      { ...state, records: [{ ...archive, id: 43, message: "replacement" }] },
+      { ...state, timeRange: { startMs: 0, endMs: 1 } },
+    ]) {
+      const latest = vi.spyOn(useEvtxStore, "getState").mockReturnValue(atClick);
       try {
         fireEvent.click(button);
       } finally {
