@@ -7,8 +7,11 @@
  * user closed; and clicking the row that is already selected changes no id, yet must still bring
  * the Details tab back. Every view calls this from its click and Enter/Space handlers.
  */
-import { useEvtxLayoutStore } from "./evtx-layout-store";
-import { useEvtxStore } from "./evtx-store";
+import { filesWindowAnchor } from "./evtx-comparison";
+import { buildGroupedRows, selectVisibleRecords } from "./evtx-filter";
+import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
+import { comparisonVisibility, useEvtxStore } from "./evtx-store";
+import type { EvtxRecord } from "./types";
 
 /**
  * A row click or Enter/Space on a row. Arrow, Home and End are selection moves and call
@@ -17,7 +20,52 @@ import { useEvtxStore } from "./evtx-store";
  */
 export function selectRecordAndShowDetails(id: number): void {
   useEvtxStore.getState().setSelectedRecordId(id);
+  showDetails();
+}
+
+function showDetails(): void {
   const layout = useEvtxLayoutStore.getState();
   layout.setRailTab("details");
   layout.setPanel("insights", true);
+}
+
+function isUniqueArchiveTarget(target: EvtxRecord, records: readonly EvtxRecord[]): boolean {
+  if (target.originKind !== "log" || !Number.isSafeInteger(target.id) || target.id < 0) return false;
+  // A filter can hide a second row with the same grid ID.
+  let found = false;
+  for (const record of records) {
+    if (record.id !== target.id) continue;
+    if (found || record !== target) return false;
+    found = true;
+  }
+  return found;
+}
+
+/** Recheck the verified analysis input against the current table before changing the view. */
+export function showArchiveRecord(target: EvtxRecord): boolean {
+  const state = useEvtxStore.getState();
+  const { records, groupBy, collapsedGroups, timeZoneMode, toggleGroup } = state;
+  if (state.isLoading || !isUniqueArchiveTarget(target, records)) return false;
+  const now = Date.now();
+  const visible = selectVisibleRecords({
+    ...comparisonVisibility(state),
+    records,
+    timeWindow: state.timeWindow,
+    nowEpoch: state.sourceMode === "files" ? filesWindowAnchor(records, now) : now,
+    timeRange: state.timeRange,
+    scopeRecords: state.recordScope?.records ?? null,
+  });
+  if (!visible.includes(target)) return false;
+
+  if (collapsedGroups.size > 0) {
+    // Include child groups hidden beneath a collapsed parent.
+    for (const row of buildGroupedRows([target], groupBy, new Set(), timeZoneMode)) {
+      if (row.kind === "group" && collapsedGroups.has(row.key)) toggleGroup(row.key);
+    }
+  }
+  useEvtxLayoutStore.getState().setActiveView("table");
+  state.selectAndRevealRecord(target.id);
+  showDetails();
+  document.getElementById(evtxViewTabId("table"))?.focus();
+  return true;
 }

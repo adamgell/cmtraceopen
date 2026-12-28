@@ -1594,6 +1594,8 @@ interface EvtxState {
   sortField: EvtxSortField;
   sortDirection: EvtxSortDirection;
   selectedRecordId: number | null;
+  /** Explicit Table reveals can repeat without changing the selected record. */
+  revealSequence: number;
 loadGeneration: number;
   tailMode: EvtxLiveMode | null;
   /** The current source's latest tail start completed without an active channel. */
@@ -1663,6 +1665,7 @@ loadGeneration: number;
   setSortField: (field: EvtxSortField) => void;
   setSortDirection: (direction: EvtxSortDirection) => void;
   setSelectedRecordId: (id: number | null) => void;
+  selectAndRevealRecord: (id: number) => void;
   reset: () => void;
 }
 
@@ -1861,6 +1864,11 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
     if (currentServerFilterKey() !== before) refreshBeforeLoad();
   };
 
+  const selectRecord = (id: number | null, reveal: boolean) => {
+    preservedSelectedRecordKey = null;
+    set({ selectedRecordId: id, revealSequence: get().revealSequence + (reveal ? 1 : 0) });
+  };
+
   const store = ({
   records: [],
   remoteMachine: null,
@@ -1900,6 +1908,7 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   sortField: "time",
   sortDirection: "asc",
   selectedRecordId: null,
+  revealSequence: 0,
   tailMode: null,
   tailStartFailed: false,
   tailRequestId: null,
@@ -3450,10 +3459,8 @@ export const useEvtxStore = create<EvtxState>()((set, get) => {
   },
   setSortField: (field) => set({ sortField: field }),
   setSortDirection: (direction) => set({ sortDirection: direction }),
-  setSelectedRecordId: (id) => {
-    preservedSelectedRecordKey = null;
-    set({ selectedRecordId: id });
-  },
+  setSelectedRecordId: (id) => selectRecord(id, false),
+  selectAndRevealRecord: (id) => selectRecord(id, true),
 
   reset: () => {
     discardQueuedRefresh();

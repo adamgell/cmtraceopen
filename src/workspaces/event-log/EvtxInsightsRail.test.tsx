@@ -14,12 +14,12 @@ import {
   soleQuickFilterEventId,
 } from "./EvtxInsightsRail";
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
-import { evtxRailPanelId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { evtxRailPanelId, evtxViewTabId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { evtxMarkerFileKey } from "./evtx-marker-adapter";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { useMarkerStore } from "../../stores/marker-store";
-import type { DiagnosisSummary, EvtxRecord } from "./types";
+import type { DiagnosisSummary, DiagnosisTextLogEvidence, EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
   id: 1,
@@ -199,6 +199,169 @@ describe("EvtxInsightsRail", () => {
       level: "Information",
     };
     const mixed = [RECORD, text];
+
+    describe("Show in table from a text-log finding", () => {
+      const twin = { ...text, id: 42 };
+      const submitted = [text, RECORD, twin];
+      const location = { source: text.sourceLabel, filePath: text.sourceLabel, lineNumber: 101, entryId: 101 };
+      const citation = { ...location, archiveRecordIndex: 0 };
+      const unmatched = "This log entry could not be matched to a single table row.";
+      const refused = "Could not verify a single visible table row when you tried to open it.";
+      const show = { name: /^Show in table\b/ };
+
+      const findingSummary = (value: DiagnosisTextLogEvidence): DiagnosisSummary => ({
+        ...SUMMARY,
+        findings: [{ ...SUMMARY.findings[0], evidence: [{ kind: "textLog", value }] }],
+      });
+
+      function renderFinding(value: DiagnosisTextLogEvidence, records = submitted) {
+        const summary = findingSummary(value);
+        useEvtxStore.setState({
+          sourceMode: "files", records: [...records].reverse(), selectedRecordId: RECORD.id,
+          selectedChannels: new Set([text.channel, RECORD.channel]), timeWindow: "all",
+        });
+        useEvtxLayoutStore.getState().setActiveView("grouped");
+        render(<button role="tab" id={evtxViewTabId("table")}>Table</button>);
+        return render(<EvtxInsightsRail summary={summary} records={records} />);
+      }
+
+      it("opens the submitted archive object through a projected path without displaying its position", () => {
+        renderFinding({ ...citation, source: "[redacted]", filePath: "[redacted]" });
+        const card = screen.getByRole("article", { name: "Enrollment failed" });
+        expect(card).not.toHaveTextContent(/archiveRecordIndex|\b0\b/);
+        const button = within(card).getByRole("button", show);
+        expect(button).not.toHaveAccessibleName(/archiveRecordIndex|\b0\b/);
+        fireEvent.click(button);
+        expect(useEvtxStore.getState().selectedRecordId).toBe(text.id);
+        expect(useEvtxStore.getState().recordScope).toBeNull();
+        expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "table", railTab: "details" });
+        expect(tab("Table")).toHaveFocus();
+      });
+
+      it.each([
+        { reason: "standalone at the same location", value: location },
+        { reason: "conflicting ID", value: { ...citation, entryId: 102 } },
+        { reason: "conflicting line", value: { ...citation, lineNumber: 102 } },
+        { reason: "Windows event at the cited position", value: { ...citation, archiveRecordIndex: 1 } },
+        { reason: "fractional position", value: { ...citation, archiveRecordIndex: 0.5 } },
+        { reason: "missing position in the array", value: { ...citation, archiveRecordIndex: 2 } },
+      ])("withholds the action for $reason", ({ value }) => {
+        renderFinding(value, [text, RECORD]);
+        const card = screen.getByRole("article", { name: "Enrollment failed" });
+        expect(card).toBeVisible();
+        expect(screen.queryByRole("button", show)).toBeNull();
+        expect(within(card).getByText(unmatched)).toBeVisible();
+      });
+
+      it("withholds the action for matching unsafe numeric IDs", () => {
+        const entryId = Number.MAX_SAFE_INTEGER + 1;
+        renderFinding({ ...citation, entryId, lineNumber: 0xffff_ffff }, [{ ...text, eventRecordId: entryId }, RECORD]);
+        expect(screen.queryByRole("button", show)).toBeNull();
+        expect(screen.getByText(unmatched)).toBeVisible();
+      });
+
+      it.each(["same target", "reordered twins", "missing position"])("keeps focus safe after refresh with %s", (change) => {
+        const { rerender } = renderFinding(citation);
+        const button = screen.getByRole("button", show);
+        button.focus();
+        expect(button).toHaveFocus();
+        const records = change === "reordered twins" ? [twin, RECORD, text] : submitted;
+        rerender(<EvtxInsightsRail summary={null} records={records} pending />);
+        const pending = screen.getByRole("button", show);
+        expect(pending).toHaveAttribute("aria-disabled", "true");
+        expect(pending).toHaveFocus();
+        fireEvent.click(pending);
+
+        const summary = findingSummary(change === "missing position" ? location : citation);
+        rerender(<EvtxInsightsRail summary={summary} records={records} />);
+        const card = screen.getByRole("article", { name: "Enrollment failed" });
+        if (change === "missing position") {
+          expect(within(card).queryByRole("button", show)).toBeNull();
+        } else {
+          const current = within(card).getByRole("button", show);
+          expect(current).not.toHaveAttribute("aria-disabled", "true");
+          if (change === "same target") expect(current).toHaveFocus();
+        }
+        if (change !== "same target") expect.soft(card).toHaveFocus();
+        expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+        expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "grouped", railTab: "insights" });
+        expect(tab("Table")).not.toHaveFocus();
+      });
+
+      it("does not transfer a pointer press across a refresh to an identically labelled archive twin", () => {
+        const { rerender } = renderFinding(citation);
+        const pressed = screen.getByRole("button", show);
+        fireEvent.pointerDown(pressed, { pointerId: 1, button: 0, buttons: 1 });
+        pressed.focus();
+        const records = [twin, RECORD, text];
+        rerender(<EvtxInsightsRail summary={null} records={records} pending />);
+        expect(pressed).toHaveFocus();
+        expect(pressed).toHaveAttribute("aria-disabled", "true");
+
+        rerender(<EvtxInsightsRail summary={findingSummary(citation)} records={records} />);
+        const replacement = screen.getByRole("button", show);
+        expect.soft(pressed).not.toBeInTheDocument();
+        expect(replacement).not.toHaveAttribute("aria-disabled", "true");
+        fireEvent.pointerUp(replacement, { pointerId: 1, button: 0, buttons: 0 });
+        // JSDOM does not synthesize a click. Deliver the outstanding activation to the pressed node.
+        fireEvent.click(pressed, { detail: 1 });
+        expect.soft(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+        expect.soft(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "grouped", railTab: "insights" });
+        expect.soft(screen.getByRole("article", { name: "Enrollment failed" })).toHaveFocus();
+
+        fireEvent.pointerDown(replacement, { pointerId: 2, button: 0, buttons: 1 });
+        fireEvent.pointerUp(replacement, { pointerId: 2, button: 0, buttons: 0 });
+        fireEvent.click(replacement, { detail: 1 });
+        expect(useEvtxStore.getState().selectedRecordId).toBe(twin.id);
+        expect(tab("Table")).toHaveFocus();
+      });
+
+      it("describes the refused attempt in the past after the archive row becomes visible again", () => {
+        renderFinding(citation);
+        const card = within(screen.getByRole("article", { name: "Enrollment failed" }));
+        const channels = useEvtxStore.getState().selectedChannels;
+        act(() => useEvtxStore.setState({ selectedChannels: new Set([RECORD.channel]) }));
+        fireEvent.click(card.getByRole("button", show));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(RECORD.id);
+        expect(card.getByRole("status")).toBeVisible();
+
+        act(() => useEvtxStore.setState({ selectedChannels: channels }));
+        expect.soft(card.getByRole("status")).toHaveTextContent(refused);
+        fireEvent.click(card.getByRole("button", show));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(text.id);
+        expect(tab("Table")).toHaveFocus();
+      });
+
+      it.each(["hidden", "hidden duplicate ID", "replaced", "updating"])("leaves the view and focus unchanged when the row is %s", (state) => {
+        const { rerender } = renderFinding(citation);
+        const button = screen.getByRole("button", show);
+        button.focus();
+        expect(button).toHaveFocus();
+        if (state === "updating") {
+          rerender(<EvtxInsightsRail summary={null} records={submitted} pending />);
+          expect(screen.getByRole("button", show)).toHaveAttribute("aria-disabled", "true");
+        } else if (state === "hidden") {
+          act(() => useEvtxStore.setState({ selectedChannels: new Set([RECORD.channel]) }));
+        } else if (state === "hidden duplicate ID") {
+          act(() => useEvtxStore.setState({ records: [twin, RECORD, text, { ...text, channel: "Hidden.log" }] }));
+        } else {
+          act(() => useEvtxStore.setState({ records: [twin, RECORD, { ...text }] }));
+        }
+        const before = useEvtxStore.getState();
+        const layout = useEvtxLayoutStore.getState();
+        invoke.mockClear();
+        const current = screen.getByRole("button", show);
+        fireEvent.click(current);
+        expect(current).toHaveFocus();
+        expect(useEvtxStore.getState()).toBe(before);
+        expect(useEvtxLayoutStore.getState()).toBe(layout);
+        expect(invoke).not.toHaveBeenCalled();
+        if (state !== "updating") {
+          const card = within(screen.getByRole("article", { name: "Enrollment failed" }));
+          expect(card.getByRole("status")).toHaveTextContent(refused);
+        }
+      });
+    });
 
     it("shows only the Windows event when Top event IDs selects zero", () => {
       const event = { ...RECORD, eventId: 0 };
