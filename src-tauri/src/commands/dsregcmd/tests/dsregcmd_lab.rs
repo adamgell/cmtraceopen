@@ -21,7 +21,7 @@ use std::{env, fmt, fs};
 
 use regex::Regex;
 
-use super::super::{analyze_dsregcmd_blocking, ARTIFACT_EVENT_LOGS};
+use super::super::{analyze_dsregcmd_blocking, DsregcmdExportExpectation, ARTIFACT_EVENT_LOGS};
 use super::dsregcmd_test_env_lock;
 use crate::dsregcmd::DsregcmdAnalysisResult;
 use crate::intune::apps::windows::ime::models::{
@@ -595,7 +595,8 @@ fn synthetic_transfer_preserves_nested_key_sign_result_or_refuses() {
     )
     .unwrap();
     verify(bundle.path().to_str().unwrap(), "original capture");
-    check_transfer(&bundle, |root| {
+    let (_, observed) = observe_fixture(bundle.path());
+    check_transfer(&bundle, &observed, |root| {
         verify(root, "reopened collision");
         let masked = fs::read_to_string(PathBuf::from(root).join(top)).unwrap();
         assert!(masked.contains("DomainName : [tenant:"));
@@ -677,15 +678,46 @@ fn synthetic_export_refuses_displaced_detail_in_additional_top_level_status() {
     });
 }
 
-fn export_fixture(
+pub(super) fn observe_fixture(
+    root: &std::path::Path,
+) -> (DsregcmdAnalysisResult, DsregcmdExportExpectation) {
+    let files = super::super::read_bundle_text_artifacts(root).unwrap();
+    let (status, _, _) = super::super::read_export_bundle(&files).unwrap();
+    let result = {
+        let _guard = dsregcmd_test_env_lock().lock().unwrap();
+        analyze_dsregcmd_blocking(&status.text, Some(root.to_str().unwrap())).unwrap()
+    };
+    let expected = DsregcmdExportExpectation {
+        raw_input: status.text.clone(),
+        evidence_file_path: root
+            .join(&status.relative_path)
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        result: serde_json::to_value(&result).unwrap(),
+    };
+    (result, expected)
+}
+
+fn export_observed(
     bundle: &tempfile::TempDir,
-    destination: &tempfile::TempDir,
+    destination: &std::path::Path,
+    expected: &DsregcmdExportExpectation,
 ) -> Result<super::super::DsregcmdShareableBundle, crate::error::AppError> {
     let _guard = dsregcmd_test_env_lock().lock().unwrap();
     super::export_dsregcmd_shareable_bundle_blocking(
         bundle.path().to_str().unwrap(),
-        destination.path().to_str().unwrap(),
+        destination.to_str().unwrap(),
+        expected,
     )
+}
+
+fn export_fixture(
+    bundle: &tempfile::TempDir,
+    destination: &tempfile::TempDir,
+) -> Result<super::super::DsregcmdShareableBundle, crate::error::AppError> {
+    let (_, expected) = observe_fixture(bundle.path());
+    export_observed(bundle, destination.path(), &expected)
 }
 
 #[test]
@@ -739,10 +771,14 @@ fn capture_files(root: &std::path::Path) -> std::collections::BTreeMap<String, V
         .collect()
 }
 
-fn check_transfer(bundle: &tempfile::TempDir, verify: impl FnOnce(&str)) {
+fn check_transfer(
+    bundle: &tempfile::TempDir,
+    observed: &DsregcmdExportExpectation,
+    verify: impl FnOnce(&str),
+) {
     let before = capture_files(bundle.path());
     let destination = tempfile::tempdir().unwrap();
-    let result = export_fixture(bundle, &destination);
+    let result = export_observed(bundle, destination.path(), observed);
     assert!(capture_files(bundle.path()) == before, "capture changed");
     match result {
         Ok(out) => verify(&out.bundle_path),
@@ -776,7 +812,9 @@ fn synthetic_transfer_sibling_cannot_override_registry_directory_spelling() {
     let dir = bundle.path().join("evidence/registry");
     fs::write(dir.join("00-notes.txt"), "notes").unwrap();
     let control = tempfile::tempdir().unwrap();
-    let out = export_fixture(&bundle, &control).expect("canonical registry exports");
+    let (_, observed) = observe_fixture(bundle.path());
+    let out =
+        export_observed(&bundle, control.path(), &observed).expect("canonical registry exports");
     let expected = capture_files(std::path::Path::new(&out.bundle_path));
     assert!(expected.contains_key(proxy));
 
@@ -785,7 +823,7 @@ fn synthetic_transfer_sibling_cannot_override_registry_directory_spelling() {
     fs::rename(&dir, &staging).unwrap();
     fs::rename(staging, dir.with_file_name("REGISTRY")).unwrap();
     assert!(capture_files(bundle.path()).contains_key("evidence/REGISTRY/00-notes.txt"));
-    check_transfer(&bundle, |root| {
+    check_transfer(&bundle, &observed, |root| {
         let actual = capture_files(std::path::Path::new(root));
         assert!(actual.contains_key(proxy), "missing exact path {proxy}");
         assert_eq!(actual[proxy], expected[proxy]);
@@ -798,7 +836,9 @@ fn synthetic_transfer_sibling_cannot_override_registry_directory_spelling() {
 fn check_portable_evidence_name(relative: &str) {
     let bundle = portable_evidence_fixture();
     let control = tempfile::tempdir().unwrap();
-    let out = export_fixture(&bundle, &control).expect("canonical evidence exports");
+    let (_, observed) = observe_fixture(bundle.path());
+    let out =
+        export_observed(&bundle, control.path(), &observed).expect("canonical evidence exports");
     let expected = capture_files(std::path::Path::new(&out.bundle_path));
     assert!(expected.contains_key(relative));
 
@@ -807,7 +847,7 @@ fn check_portable_evidence_name(relative: &str) {
     let bytes = fs::read(&file).unwrap();
     fs::remove_file(file).unwrap();
     fs::write(upper, bytes).unwrap();
-    check_transfer(&bundle, |root| {
+    check_transfer(&bundle, &observed, |root| {
         let actual = capture_files(std::path::Path::new(root));
         assert!(
             actual.contains_key(relative),
@@ -830,6 +870,53 @@ fn synthetic_transfer_uses_portable_event_path() {
     check_portable_evidence_name(ARTIFACT_EVENT_LOGS);
 }
 
+#[cfg(windows)]
+#[test]
+fn synthetic_shareable_publication_accepts_direct_uppercase_status_only_when_matched() {
+    use super::super::{
+        load_dsregcmd_source, DsregcmdPathSourceKind, DSREGCMD_TOP_LEVEL_FALLBACK_FILE,
+    };
+
+    let bundle = tempfile::tempdir().unwrap();
+    let root = bundle.path();
+    fs::write(root.join(super::super::MANIFEST_FILE), "{}").unwrap();
+    let canonical = root.join(DSREGCMD_TOP_LEVEL_FALLBACK_FILE);
+    let selected = root.join(DSREGCMD_TOP_LEVEL_FALLBACK_FILE.to_ascii_uppercase());
+    let status = "AzureAdJoined : NO\nDomainJoined : NO\n";
+    fs::write(&selected, status).unwrap();
+    let case_insensitive = canonical.try_exists().unwrap();
+    if !case_insensitive {
+        // Identical text in a distinct file must not establish a bundle match.
+        fs::write(&canonical, status).unwrap();
+    }
+
+    let path = selected.to_str().unwrap();
+    let loaded = load_dsregcmd_source(DsregcmdPathSourceKind::File, path.to_owned()).unwrap();
+    assert_eq!(loaded.resolved_path.as_deref(), Some(path));
+    assert_eq!(loaded.input, status);
+    if !case_insensitive {
+        assert!(loaded.bundle_path.is_none());
+        return;
+    }
+
+    assert_eq!(loaded.bundle_path.as_deref(), root.to_str());
+    let result = {
+        let _guard = dsregcmd_test_env_lock().lock().unwrap();
+        analyze_dsregcmd_blocking(&loaded.input, loaded.bundle_path.as_deref()).unwrap()
+    };
+    let expected = DsregcmdExportExpectation {
+        raw_input: loaded.input,
+        evidence_file_path: loaded.evidence_file_path.unwrap(),
+        result: serde_json::to_value(result).unwrap(),
+    };
+    let destination = tempfile::tempdir().unwrap();
+    let exported = export_observed(&bundle, destination.path(), &expected)
+        .expect("direct selection resolves to the reader's fallback status");
+    assert!(PathBuf::from(exported.bundle_path)
+        .join(DSREGCMD_TOP_LEVEL_FALLBACK_FILE)
+        .is_file());
+}
+
 #[test]
 fn synthetic_export_status_name_must_resolve_on_disk() {
     let bundle = super::build_shareable_export_fixture();
@@ -837,13 +924,14 @@ fn synthetic_export_status_name_must_resolve_on_disk() {
     let canonical = bundle.path().join(&path);
     let alternate = canonical.with_file_name("DSREGCMD-STATUS.TXT");
     let control = tempfile::tempdir().unwrap();
-    export_fixture(&bundle, &control).expect("canonical status resolves");
+    let (_, observed) = observe_fixture(bundle.path());
+    export_observed(&bundle, control.path(), &observed).expect("canonical status resolves");
     let status = fs::read(&canonical).unwrap();
     fs::remove_file(&canonical).unwrap();
     fs::write(&alternate, &status).unwrap();
     let case_insensitive = canonical.try_exists().unwrap();
     let destination = tempfile::tempdir().unwrap();
-    let result = export_fixture(&bundle, &destination);
+    let result = export_observed(&bundle, destination.path(), &observed);
     if case_insensitive {
         let exported = result.expect("the native reader can resolve this filename");
         assert!(PathBuf::from(exported.bundle_path).join(path).is_file());
@@ -881,10 +969,7 @@ fn check_collision_at(
         };
         check(&analysis);
     };
-    let export = |destination: &tempfile::TempDir| {
-        let _guard = dsregcmd_test_env_lock().lock().unwrap();
-        super::export_dsregcmd_shareable_bundle_blocking(root, destination.path().to_str().unwrap())
-    };
+    let export = |destination: &tempfile::TempDir| export_fixture(bundle, destination);
 
     let events_path = bundle.path().join(ARTIFACT_EVENT_LOGS);
     let mut events: serde_json::Value =
@@ -1078,13 +1163,8 @@ fn synthetic_shareable_publication_nonunicode_alias() {
     symlink(&destination, &alias).unwrap();
     assert!(alias.canonicalize().unwrap().to_str().is_none());
 
-    let result = {
-        let _guard = dsregcmd_test_env_lock().lock().unwrap();
-        super::export_dsregcmd_shareable_bundle_blocking(
-            bundle.path().to_str().unwrap(),
-            alias.to_str().unwrap(),
-        )
-    };
+    let (_, observed) = observe_fixture(bundle.path());
+    let result = export_observed(&bundle, &alias, &observed);
     assert!(matches!(
         result,
         Err(crate::error::AppError::InvalidInput(_))
@@ -1098,13 +1178,8 @@ fn synthetic_shareable_publication_returns_a_resolvable_sibling_path() {
     let destination = tempfile::tempdir().unwrap();
     let child = destination.path().join("child");
     fs::create_dir(&child).unwrap();
-    let result = {
-        let _guard = dsregcmd_test_env_lock().lock().unwrap();
-        super::export_dsregcmd_shareable_bundle_blocking(
-            bundle.path().to_str().unwrap(),
-            child.join("..").to_str().unwrap(),
-        )
-    };
+    let (_, observed) = observe_fixture(bundle.path());
+    let result = export_observed(&bundle, &child.join(".."), &observed);
     let exported = result.expect("export to an existing sibling destination");
     let returned = PathBuf::from(exported.bundle_path);
     let root = super::super::resolve_canonical_bundle_root_from_folder_path(&returned)
@@ -1113,6 +1188,104 @@ fn synthetic_shareable_publication_returns_a_resolvable_sibling_path() {
         root.parent().unwrap().canonicalize().unwrap(),
         destination.path().canonicalize().unwrap()
     );
+}
+
+#[test]
+fn synthetic_shareable_publication_refuses_displaced_analyzed_status() {
+    let bundle = tempfile::tempdir().unwrap();
+    let root = bundle.path();
+    fs::write(root.join(super::super::MANIFEST_FILE), "{}").unwrap();
+    fs::write(
+        root.join(super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE),
+        "AzureAdJoined : NO\nDomainJoined : NO\n",
+    )
+    .unwrap();
+    let (displayed, observed) = observe_fixture(root);
+    assert_eq!(
+        PathBuf::from(&observed.evidence_file_path),
+        root.join(super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE)
+    );
+    assert_eq!(displayed.facts.join_state.azure_ad_joined, Some(false));
+
+    // While the destination picker is open, a nested status takes priority.
+    let nested = root.join(super::super::DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/"));
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::write(nested, "AzureAdJoined : YES\nDomainJoined : NO\n").unwrap();
+    let before = capture_files(root);
+    let destination = tempfile::tempdir().unwrap();
+    let result = export_observed(&bundle, destination.path(), &observed);
+    assert!(
+        capture_files(root) == before,
+        "the original capture changed"
+    );
+    if let Ok(exported) = &result {
+        let (reopened, _) = observe_fixture(std::path::Path::new(&exported.bundle_path));
+        assert_eq!(reopened.facts.join_state.azure_ad_joined, Some(true));
+        panic!("published AzureAdJoined YES while the displayed analysis said NO");
+    }
+    assert!(matches!(
+        result,
+        Err(crate::error::AppError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn synthetic_shareable_publication_refuses_changed_evidence_with_same_status() {
+    let bundle = portable_evidence_fixture();
+    let root = bundle.path();
+    let (displayed, observed) = observe_fixture(root);
+    assert!(displayed.proxy_evidence.is_some());
+    fs::remove_file(root.join("evidence/registry/proxy-internet-settings.reg")).unwrap();
+    let (updated, current) = observe_fixture(root);
+    assert!(updated.proxy_evidence.is_none());
+    assert_eq!(observed.raw_input, current.raw_input);
+    assert_eq!(observed.evidence_file_path, current.evidence_file_path);
+    let before = capture_files(root);
+    let destination = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        export_observed(&bundle, destination.path(), &observed),
+        Err(crate::error::AppError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+    assert!(
+        capture_files(root) == before,
+        "the original capture changed"
+    );
+    export_observed(&bundle, destination.path(), &current)
+        .expect("a fresh analysis can export the updated evidence");
+}
+
+#[test]
+fn synthetic_shareable_publication_accepts_whole_prt_age_from_javascript() {
+    let bundle = tempfile::tempdir().unwrap();
+    let root = bundle.path();
+    fs::write(root.join(super::super::MANIFEST_FILE), "{}").unwrap();
+    fs::write(
+        root.join(super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE),
+        concat!(
+            "AzureAdJoined : YES\nAzureAdPrt : YES\n",
+            "AzureAdPrtUpdateTime : 2025-03-10 09:30:00.000 UTC\n",
+            "Client Time : 2025-03-10 10:30:00.000 UTC\n",
+        ),
+    )
+    .unwrap();
+    let (displayed, mut expected) = observe_fixture(root);
+    assert_eq!(displayed.derived.prt_age_hours, Some(1.0));
+
+    // JSON.stringify sends a whole-valued age without the fractional part.
+    expected.result["derived"]["prtAgeHours"] = serde_json::json!(1);
+    let accepted = tempfile::tempdir().unwrap();
+    export_observed(&bundle, accepted.path(), &expected)
+        .expect("same PRT age after the JavaScript round trip");
+
+    expected.result["derived"]["prtAgeHours"] = serde_json::json!(2);
+    let refused = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        export_observed(&bundle, refused.path(), &expected),
+        Err(crate::error::AppError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read_dir(refused.path()).unwrap().count(), 0);
 }
 
 #[test]

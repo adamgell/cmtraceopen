@@ -437,7 +437,9 @@ fn identity_token(value: &str, kind: &str) -> String {
 fn scp_tenant_keyword(keyword: &str) -> Option<(&str, &str)> {
     let (label, value) = keyword.trim().split_once(':')?;
     let value = value.trim();
-    (matches!(label, "azureADName" | "azureADId") && !value.is_empty()).then_some((label, value))
+    let tenant =
+        label.eq_ignore_ascii_case("azureADName") || label.eq_ignore_ascii_case("azureADId");
+    (tenant && !value.is_empty()).then_some((label, value))
 }
 
 /// The projection: the classification above, applied to a whole analysis.
@@ -665,14 +667,17 @@ pub fn redacted_status_text(input: &str) -> String {
     if input.len() > MAX_REDACTION_TEXT_BYTES {
         return REDACTION_OVERSIZE_MARKER.to_owned();
     }
-    redact_status(input, &capture_literals(input))
+    let projection = Projection {
+        literals: capture_literals(input),
+    };
+    redact_status(input, &projection)
 }
 
-fn redact_status(input: &str, literals: &IdentityLiterals) -> String {
+fn redact_status(input: &str, projection: &Projection) -> String {
     let mut output = String::with_capacity(input.len());
     let mut start = 0;
     for end in super::parser::blank_field_boundaries(input).chain([input.len()]) {
-        let section = redact_status_section(&input[start..end], literals);
+        let section = redact_status_section(&input[start..end], projection);
         if section.len() > MAX_REDACTION_TEXT_BYTES - output.len() {
             return REDACTION_OVERSIZE_MARKER.to_owned();
         }
@@ -703,7 +708,7 @@ fn status_identity_kind(key: &str) -> &'static str {
     }
 }
 
-fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
+fn redact_status_section(input: &str, projection: &Projection) -> String {
     redact_text_with_field_spans(input, None, |prepared| {
         // Mask short identities only in their typed spans and retain typed GUIDs and padded IDs whole.
         let mut spans: Vec<_> = super::parser::status_identity_ranges(prepared)
@@ -726,9 +731,7 @@ fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
             .map(|(key, range)| {
                 let value = &prepared[range.clone()];
                 let kind = status_identity_kind(&key);
-                let token = literals
-                    .token_for(value)
-                    .map_or_else(|| identity_token(value, kind), str::to_owned);
+                let token = projection.identity_value(value, kind);
                 if matches!(key.as_str(), "tenantid" | "deviceid") {
                     if let Some((quote, _)) = quoted_guid(value) {
                         return (range, format!("{quote}{token}{quote}"));
@@ -746,7 +749,7 @@ fn redact_status_section(input: &str, literals: &IdentityLiterals) -> String {
         spans.sort_unstable_by_key(|(range, _)| range.start);
         spans
     })
-    .map_source_gaps(|source, before, after| literals.scrub_gap(source, before, after))
+    .map_source_gaps(|source, before, after| projection.literals.scrub_gap(source, before, after))
 }
 
 /// One text artifact of a capture bundle: where it sits in the bundle, and what
@@ -795,8 +798,9 @@ pub struct DsregcmdBundleArtifact {
 ///
 /// An artifact whose path identifies it as JSON is projected as JSON — parsed,
 /// every decoded string value projected, serialized back as valid JSON. Status
-/// files use the capture projection and other text keeps the line-oriented pass.
-/// The JSON and line-oriented passes are not
+/// files use the capture projection. Registry files retain assignment boundaries,
+/// and ordinary text keeps wrapped values together.
+/// The JSON and plain-text passes are not
 /// interchangeable: a real event log escapes its message text, so a
 /// `DOMAIN\account` account name reaches the line-oriented pass preceded by the
 /// `t` of an escaped tab, and `t` is an identifier character, so the boundary
@@ -866,9 +870,15 @@ pub fn redacted_bundle_artifacts(
             let text = if let Some(value) = json {
                 project_json_artifact(&projection, path, value, &statuses, evaluated_at)?
             } else if is_status {
-                redact_status(&artifact.text, &projection.literals)
+                redact_status(&artifact.text, &projection)
             } else {
-                project_artifact_text(&projection, &artifact.text)
+                if path
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("reg"))
+                {
+                    check_encoded_registry_strings(&projection, &artifact.text)?;
+                }
+                project_artifact_text(&projection, path, &artifact.text)
             };
 
             // JSON serialization leaves the omission marker unchanged.
@@ -891,6 +901,49 @@ pub fn redacted_bundle_artifacts(
             })
         })
         .collect()
+}
+
+// Read just the inputs consumed by the SCP rules. Sparse artifacts can omit
+// keywords and still carry a query result. Never infer an absent scpFound.
+fn scp_rule_input(value: &serde_json::Value) -> Option<DsregcmdScpQueryResult> {
+    Some(DsregcmdScpQueryResult {
+        scp_found: value["scpFound"].as_bool()?,
+        tenant_domain: value["tenantDomain"].as_str().map(str::to_owned),
+        error: value["error"].as_str().map(str::to_owned),
+        azuread_id: None,
+        domain_controller: None,
+        keywords: Vec::new(),
+    })
+}
+
+fn check_scp_outcome(
+    projection: &Projection,
+    statuses: &[&str],
+    evaluated_at: Timestamp,
+    before: &DsregcmdScpQueryResult,
+    after: &DsregcmdScpQueryResult,
+) -> Result<(), String> {
+    const ERROR: &str = "Cannot export bundle without preserving SCP diagnostics";
+    let findings = |text: &str, query: &DsregcmdScpQueryResult| {
+        let mut result =
+            super::analyze_text_preserving_local_values(text, evaluated_at).map_err(|_| ERROR)?;
+        result.active_evidence = Some(DsregcmdActiveEvidence {
+            connectivity_tests: Vec::new(),
+            scp_query: Some(query.clone()),
+        });
+        Ok::<_, &str>(
+            super::extended::build_active_diagnostics_rules(&result)
+                .into_iter()
+                .map(|finding| finding.id),
+        )
+    };
+    for status in statuses {
+        let projected = redact_status(status, projection);
+        if findings(status, before)?.ne(findings(&projected, after)?) {
+            return Err(ERROR.into());
+        }
+    }
+    Ok(())
 }
 
 fn check_endpoint_outcome(
@@ -979,25 +1032,128 @@ fn check_status_outcome(
     Ok(())
 }
 
-/// Project one artifact's text, a line at a time.
-///
-/// Line by line because the shared grammar refuses an oversized input rather
-/// than masking it: it replaces any `text` longer than its own input bound with
-/// a single marker. Fed a whole artifact, a real capture's half-megabyte event
-/// log came back as that marker — the evidence was lost *and* the JSON was left
-/// unparseable, so a bundle reopened from the hand-off silently reached
-/// different verdicts (nine findings instead of ten on the machine this was
-/// measured on).
-///
-/// Registry exports and other plain-text artifacts are processed one line at a time.
-/// Status files keep wrapped identities with their labels, and JSON files are projected
-/// from decoded values before reaching this helper.
-///
-/// If any line produces an omission marker, the bundle export rejects the artifact.
-fn project_artifact_text(projection: &Projection, text: &str) -> String {
+/// Hex-encoded registry strings bypass line-oriented masking. The registry
+/// display parser tolerates damaged UTF-16, which is unsafe at export time.
+fn check_encoded_registry_strings(projection: &Projection, text: &str) -> Result<(), String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    const INVALID: &str = "Cannot export malformed encoded registry text";
+    // REG_SZ, REG_EXPAND_SZ, REG_LINK and REG_MULTI_SZ. Leave binary data alone.
+    static STRING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^(?:"(?:[^"\\]|\\.)*"|[^"=]+)\s*=\s*hex\s*\(\s*0*([1267])\s*\)"#)
+            .expect("encoded registry string assignment")
+    });
+    let byte = |token: &str| {
+        if token.len() != 2 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(INVALID);
+        }
+        u8::from_str_radix(token, 16).map_err(|_| INVALID)
+    };
+    let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        let Some(tag) = STRING.captures(line) else {
+            continue;
+        };
+        let mut hex = line[tag[0].len()..]
+            .trim_start()
+            .strip_prefix(':')
+            .ok_or(INVALID)?
+            .to_owned();
+        while hex.ends_with('\\') {
+            hex.pop();
+            hex.push_str(lines.next().ok_or(INVALID)?);
+        }
+        let mut bytes = hex.split(',').map(str::trim);
+        let mut units = Vec::new();
+        while let Some(low) = bytes.next() {
+            let high = bytes.next().ok_or(INVALID)?;
+            units.push(u16::from_le_bytes([byte(low)?, byte(high)?]));
+        }
+        let decoded = String::from_utf16(&units).map_err(|_| INVALID)?;
+        let data = match &tag[1] {
+            "7" => decoded.strip_suffix("\0\0").ok_or(INVALID)?,
+            "6" => decoded.strip_suffix('\0').unwrap_or(&decoded),
+            _ => decoded.strip_suffix('\0').ok_or(INVALID)?,
+        };
+        if &tag[1] != "7" && data.contains('\0') {
+            return Err(INVALID.into());
+        }
+        // The assignment can identify a credential even when its decoded
+        // value has no recognizable shape. Never mask just the first hex line.
+        let (name, _) = tag[0].rsplit_once('=').ok_or(INVALID)?;
+        let assignment = format!("{name}=\"{data}\"");
+        if assignment.len() > MAX_REDACTION_TEXT_BYTES || projection.text(&assignment) != assignment
+        {
+            return Err("Cannot export sensitive encoded registry text".into());
+        }
+        for part in data.split('\0') {
+            if part.is_empty() && !data.is_empty() {
+                return Err(INVALID.into());
+            }
+            if part.len() > MAX_REDACTION_TEXT_BYTES || projection.text(part) != part {
+                return Err("Cannot export sensitive encoded registry text".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ordinary notes can wrap a credential onto another line. Keep the entire
+/// note together or let the caller refuse the export at the grammar limit.
+/// Registry assignments retain their line boundaries. JSON and status files
+/// have their own projections.
+fn project_artifact_text(projection: &Projection, path: &str, text: &str) -> String {
+    if !is_registry_artifact(path) {
+        if text.len() > MAX_REDACTION_TEXT_BYTES {
+            return REDACTION_OVERSIZE_MARKER.to_owned();
+        }
+        return projection.text(text);
+    }
     text.split_inclusive('\n')
-        .map(|line| projection.text(line))
+        .map(|line| {
+            if line.len() <= MAX_REDACTION_TEXT_BYTES {
+                if let Some(masked) = project_registry_assignment(projection, line) {
+                    return masked;
+                }
+            }
+            projection.text(line)
+        })
         .collect()
+}
+
+fn is_registry_artifact(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("reg"))
+}
+
+fn registry_string(raw: &str) -> Option<&str> {
+    let value = raw.trim().strip_prefix('"')?.strip_suffix('"')?;
+    (!value.contains(['"', '\\']) && !value.chars().any(char::is_control)).then_some(value)
+}
+
+fn is_registration_field(name: &str) -> bool {
+    name.eq_ignore_ascii_case("\"RegisteredOwner\"")
+        || name.eq_ignore_ascii_case("\"RegisteredOrganization\"")
+}
+
+// A shaped match can consume just the suffix of an address containing an apostrophe.
+fn project_registry_assignment(projection: &Projection, line: &str) -> Option<String> {
+    let (name, raw) = line.split_once('=')?;
+    let field = name.trim();
+    if !field.eq_ignore_ascii_case("\"UserEmail\"") && !is_registration_field(field) {
+        return None;
+    }
+    let value = registry_string(raw)?;
+    let entry = projection.literals.classified(value)?;
+    let start = line.len() - raw.trim_start().len() + 1;
+    Some(format!(
+        "{}{}{}{}",
+        projection.text(name),
+        &line[name.len()..start],
+        projection.identity_value(value, entry.kind),
+        &line[start + value.len()..]
+    ))
 }
 
 fn is_status_artifact(relative_path: &str) -> bool {
@@ -1137,7 +1293,15 @@ fn project_json_artifact(
     let endpoints = matches!(scope, JsonScope::Endpoints)
         .then(|| read_endpoints(&value))
         .transpose()?;
+    let scp = match scope {
+        JsonScope::Scp => scp_rule_input(&value),
+        _ => None,
+    };
     project_json_value(projection, &mut value, scope)?;
+    if let Some(before) = scp {
+        let after = scp_rule_input(&value).ok_or("Cannot export invalid SCP evidence")?;
+        check_scp_outcome(projection, statuses, evaluated_at, &before, &after)?;
+    }
     if let Some(before) = endpoints {
         check_endpoint_outcome(statuses, evaluated_at, &before, &read_endpoints(&value)?)?;
     }
@@ -1878,7 +2042,7 @@ fn bundle_projection(
     }
     let mut decoded = Vec::with_capacity(artifacts.len());
     let mut json_order = Vec::new();
-    let mut joininfo_structure = Vec::new();
+    let mut registry_structure = Vec::new();
     for artifact in artifacts {
         let path = &artifact.relative_path;
         if is_json_artifact(path) {
@@ -1894,11 +2058,12 @@ fn bundle_projection(
             decoded.push(Some(value));
         } else {
             decoded.push(None);
-            if path
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("reg"))
-            {
-                collect_joininfo_keys(&artifact.text, &mut literals, &mut joininfo_structure)?;
+            if is_registry_artifact(path) {
+                collect_registry_identities(
+                    &artifact.text,
+                    &mut literals,
+                    &mut registry_structure,
+                )?;
             }
         }
     }
@@ -1920,11 +2085,11 @@ fn bundle_projection(
     // The registry and task readers require GUIDs. A file cannot carry the
     // separate masked matches available to the in-memory analysis.
     let projection = Projection { literals };
-    if joininfo_structure
+    if registry_structure
         .into_iter()
         .any(|name| projection.text(name) != name)
     {
-        return Err("Cannot export bundle without preserving JoinInfo registry names".into());
+        return Err("Cannot export bundle without preserving registry names".into());
     }
     if !projection.masked_enrollment_keys(&result).is_empty() {
         return Err(
@@ -1934,9 +2099,8 @@ fn bundle_projection(
     Ok((projection, decoded))
 }
 
-/// Only the immediate child identifies the join. A key alone does not
-/// establish a tenant. Descendants can contain unrelated correlation IDs.
-fn collect_joininfo_keys<'a>(
+/// Classify fields only under the exact CurrentVersion key or an immediate JoinInfo child.
+fn collect_registry_identities<'a>(
     text: &'a str,
     literals: &mut IdentityLiterals,
     structure: &mut Vec<&'a str>,
@@ -1975,29 +2139,47 @@ fn collect_joininfo_keys<'a>(
     }
 
     let mut in_joininfo_child = false;
+    let mut in_current_version = false;
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
         if line.starts_with('[') {
             in_joininfo_child = false;
-        } else if in_joininfo_child {
-            let (name, value) = line.split_once('=').unwrap_or((line, ""));
-            if name.trim().eq_ignore_ascii_case("\"IdpDomain\"") {
-                structure.push(name.trim());
-                let domain = value
-                    .trim()
-                    .strip_prefix('"')
-                    .and_then(|value| value.strip_suffix('"'))
-                    .ok_or(INVALID)?;
-                if domain.contains(['"', '\\']) || domain.chars().any(char::is_control) {
-                    return Err(INVALID.into());
+            in_current_version = line.eq_ignore_ascii_case(
+                r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion]",
+            ) || line
+                .eq_ignore_ascii_case(r"[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion]");
+            if in_current_version {
+                structure.push(line);
+                continue;
+            }
+        } else if in_joininfo_child || in_current_version {
+            let (name, raw) = line.split_once('=').unwrap_or((line, ""));
+            let name = name.trim();
+            if in_current_version && name.starts_with('"') {
+                structure.push(name);
+            }
+            let kind = if in_joininfo_child && name.eq_ignore_ascii_case("\"IdpDomain\"") {
+                Some(KIND_TENANT)
+            } else if in_joininfo_child && name.eq_ignore_ascii_case("\"UserEmail\"") {
+                Some(KIND_UPN)
+            } else if in_current_version && is_registration_field(name) {
+                Some("sensitive")
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                if in_joininfo_child {
+                    structure.push(name);
                 }
-                let domain = domain.trim();
-                if domain.is_empty() || redact_field_value(KIND_TENANT, domain) == domain {
+                let value = registry_string(raw)
+                    .ok_or("Cannot export an invalid registry identity")?
+                    .trim();
+                if value.is_empty() || redact_field_value(kind, value) == value {
                     continue;
                 }
-                if domain.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
-                    return Err(INVALID.into());
+                if value.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
+                    return Err("Cannot export a short registry identity".into());
                 }
-                literals.push_identifier(domain, KIND_TENANT);
+                literals.push_identifier(value, kind);
                 continue;
             }
         }

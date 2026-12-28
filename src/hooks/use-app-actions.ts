@@ -626,7 +626,17 @@ export function useAppActions(): AppActionHandlers {
       return;
     }
 
-    const { resultRevision } = useDsregcmdStore.getState();
+    const { resultRevision, result, rawInput, sourceContext } = useDsregcmdStore.getState();
+    const { evidenceFilePath } = sourceContext;
+    if (
+      sourceContext.bundlePath !== dsregcmdBundlePath ||
+      !result ||
+      !rawInput?.trim() ||
+      !evidenceFilePath?.trim()
+    ) {
+      return;
+    }
+    const expected = { rawInput, evidenceFilePath, result };
 
     const selected = await open({
       multiple: false,
@@ -641,7 +651,10 @@ export function useAppActions(): AppActionHandlers {
     const current = useDsregcmdStore.getState();
     if (
       current.resultRevision !== resultRevision ||
-      current.sourceContext.bundlePath !== dsregcmdBundlePath
+      current.sourceContext.bundlePath !== dsregcmdBundlePath ||
+      current.sourceContext.evidenceFilePath !== evidenceFilePath ||
+      current.rawInput !== rawInput ||
+      current.result !== result
     ) {
       return;
     }
@@ -649,6 +662,7 @@ export function useAppActions(): AppActionHandlers {
     const exported = await exportDsregcmdShareableBundle(
       dsregcmdBundlePath,
       destinationPath,
+      expected,
     );
     try {
       await revealInFileManager(exported.bundlePath);

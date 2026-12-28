@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useDsregcmdStore } from "../workspaces/dsregcmd/dsregcmd-store";
+import { analysisResult, sourceContext } from "../workspaces/dsregcmd/dsregcmd-test-fixtures";
 import { useUiStore } from "../stores/ui-store";
 
 const analyzeDsregcmdPath = vi.hoisted(() => vi.fn());
@@ -58,12 +59,26 @@ describe("openPathForActiveWorkspace dsregcmd", () => {
     const bundlePath = "C:/Evidence/old";
     const destination = "C:/Export";
     const exportedPath = "C:/Export/shareable";
+    const rawInput = "AzureAdJoined : YES\r\n";
+    const evidenceFilePath = `${bundlePath}/dsregcmd-status.txt`;
+
+    function expectAnalyzedExport() {
+      expect(exportDsregcmdShareableBundle).toHaveBeenCalledOnce();
+      const [root, target, expected] = exportDsregcmdShareableBundle.mock.calls[0];
+      expect([root, target]).toEqual([bundlePath, destination]);
+      expect(expected?.rawInput === rawInput).toBe(true);
+      expect(expected?.evidenceFilePath === evidenceFilePath).toBe(true);
+      expect(expected?.result === useDsregcmdStore.getState().result).toBe(true);
+    }
 
     beforeEach(() => {
       useDsregcmdStore.getState().clear();
-      useDsregcmdStore.setState((state) => ({
-        sourceContext: { ...state.sourceContext, bundlePath },
-      }));
+      useDsregcmdStore.getState().setResults(rawInput, analysisResult(), {
+        ...sourceContext("file"),
+        source: { kind: "folder", path: bundlePath },
+        bundlePath,
+        evidenceFilePath,
+      });
       exportDsregcmdShareableBundle.mockResolvedValue({ bundlePath: exportedPath });
     });
 
@@ -71,6 +86,25 @@ describe("openPathForActiveWorkspace dsregcmd", () => {
       act(() => {
         useDsregcmdStore.getState().clear();
       });
+    });
+
+    it.each(["result", "raw input", "evidence path", "blank path"])("skips export without a usable %s", async (missing) => {
+      useDsregcmdStore.setState((state) => ({
+        result: missing === "result" ? null : state.result,
+        rawInput: missing === "raw input" ? "   " : state.rawInput,
+        sourceContext: {
+          ...state.sourceContext,
+          evidenceFilePath: missing === "evidence path" ? null : missing === "blank path" ? "  " : evidenceFilePath,
+        },
+      }));
+      const { result } = renderHook(() => useAppActions());
+      await vi.mocked(open).withImplementation(async () => destination, async () => {
+        await act(async () => {
+          await result.current.exportDsregcmdBundle();
+        });
+      });
+      expect(exportDsregcmdShareableBundle).not.toHaveBeenCalled();
+      expect(revealInFileManager).not.toHaveBeenCalled();
     });
 
     it("skips the write when results change at the same path while the picker is open", async () => {
@@ -111,7 +145,7 @@ describe("openPathForActiveWorkspace dsregcmd", () => {
         await result.current.exportDsregcmdBundle();
       });
 
-      expect(exportDsregcmdShareableBundle).toHaveBeenCalledWith(bundlePath, destination);
+      expectAnalyzedExport();
       expect(revealInFileManager).toHaveBeenCalledWith(exportedPath);
     });
 
@@ -126,7 +160,7 @@ describe("openPathForActiveWorkspace dsregcmd", () => {
         });
       });
 
-      expect(exportDsregcmdShareableBundle).toHaveBeenCalledWith(bundlePath, destination);
+      expectAnalyzedExport();
       expect(revealInFileManager).toHaveBeenCalledWith(exportedPath);
     });
 

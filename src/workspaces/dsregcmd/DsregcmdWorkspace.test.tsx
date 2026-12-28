@@ -128,6 +128,34 @@ beforeEach(() => {
 const NO_HEADER_BUTTONS = /^(Capture|Paste|Open (Text File|Evidence Folder))/;
 
 describe("DsregcmdWorkspace fixtures", () => {
+  it.each(["capture", "folder"] as const)("identifies the original %s paths after saving a shareable copy", async (kind) => {
+    const bundlePath = "C:/fixture/private-capture";
+    const evidenceFilePath = `${bundlePath}/dsregcmd-status.txt`;
+    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
+      ...sourceContext(kind === "capture" ? "capture" : "file"),
+      source: kind === "capture" ? { kind } : { kind, path: bundlePath },
+      bundlePath,
+      evidenceFilePath,
+    });
+    exportDsregcmdBundle.mockResolvedValueOnce({ unrevealedFolderName: "dsregcmd-shareable-001" });
+    render(<DsregcmdSidebar />);
+    fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));
+    expect(await screen.findByText("Shareable bundle saved.")).toBeVisible();
+
+    const toggle = screen.getByText("Show paths");
+    fireEvent.click(toggle);
+    const paths = toggle.closest("details");
+    assert.isNotNull(paths);
+    expect(within(paths).getByText(bundlePath)).toBeVisible();
+    expect(within(paths).getByText(evidenceFilePath)).toBeVisible();
+    if (kind === "capture") {
+      expect(paths).toHaveTextContent(/original,? unmasked capture/i);
+    } else {
+      expect(paths).toHaveTextContent(/imported files may contain private details/i);
+      expect(paths).not.toHaveTextContent(/\b(?:raw|masked|unmasked)\b/i);
+    }
+  });
+
   it("shows where the shareable bundle was saved when its folder could not be opened", async () => {
     useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
       ...sourceContext(),
@@ -145,15 +173,41 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.queryByText("Could not finish the shareable export.")).toBeNull();
   });
 
-  it("shows an export failure without exposing a private filename", async () => {
-    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
+  function mockFailedBundleExport(reason: string) {
+    const bundlePath = "C:/fixture/capture";
+    const expected = {
+      rawInput: "AzureAdJoined : YES",
+      evidenceFilePath: `${bundlePath}/dsregcmd-status.txt`,
+      result: analysisResult(),
+    };
+    useDsregcmdStore.getState().setResults(expected.rawInput, expected.result, {
       ...sourceContext(),
-      bundlePath: "C:/fixture/capture",
+      bundlePath,
+      evidenceFilePath: expected.evidenceFilePath,
     });
-    vi.mocked(invoke).mockRejectedValueOnce("Unable to read Alice-PC.evtx");
+    vi.mocked(invoke).mockRejectedValueOnce(reason);
     exportDsregcmdBundle.mockImplementationOnce(() =>
-      exportDsregcmdShareableBundle("C:/fixture/capture", "C:/fixture/output"),
+      exportDsregcmdShareableBundle(bundlePath, "C:/fixture/output", expected),
     );
+  }
+
+  const sourceChanged = "The analyzed status or evidence changed. Analyze the bundle again before exporting.";
+
+  it("asks for a new analysis when the export source changed", async () => {
+    mockFailedBundleExport(sourceChanged);
+    render(<DsregcmdSidebar />);
+    fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));
+
+    expect(await screen.findByText("Could not finish the shareable export.")).toBeVisible();
+    expect(screen.getByText(sourceChanged)).toBeVisible();
+    expect(screen.queryByText("Shareable bundle saved.")).toBeNull();
+  });
+
+  it.each([
+    "Unable to read Alice-PC.evtx",
+    `${sourceChanged} Alice-PC.evtx`,
+  ])("shows an export failure without exposing a private filename %#", async (reason) => {
+    mockFailedBundleExport(reason);
     render(<DsregcmdSidebar />);
 
     fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));
@@ -164,14 +218,7 @@ describe("DsregcmdWorkspace fixtures", () => {
   });
 
   it("shows an export error beside the capture action", async () => {
-    useDsregcmdStore.getState().setResults("AzureAdJoined : YES", analysisResult(), {
-      ...sourceContext(),
-      bundlePath: "C:/fixture/capture",
-    });
-    vi.mocked(invoke).mockRejectedValueOnce("Choose an export folder outside the evidence bundle.");
-    exportDsregcmdBundle.mockImplementationOnce(() =>
-      exportDsregcmdShareableBundle("C:/fixture/capture", "C:/fixture/output"),
-    );
+    mockFailedBundleExport("Choose an export folder outside the evidence bundle.");
     render(<DsregcmdSidebar />);
 
     fireEvent.click(screen.getByRole("button", { name: "Export shareable bundle" }));

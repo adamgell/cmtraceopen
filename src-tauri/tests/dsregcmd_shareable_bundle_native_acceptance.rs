@@ -7,6 +7,46 @@
 //! The report contains only fixed labels, counts, and booleans.
 
 #[cfg(feature = "dsregcmd")]
+use app_lib::commands::dsregcmd::DsregcmdExportExpectation;
+
+#[cfg(feature = "dsregcmd")]
+fn analyzed_expectation(
+    root: &str,
+    raw_input: String,
+    evidence_file_path: String,
+) -> DsregcmdExportExpectation {
+    use app_lib::commands::dsregcmd::analyze_dsregcmd;
+
+    let analysis =
+        tauri::async_runtime::block_on(analyze_dsregcmd(raw_input.clone(), Some(root.to_owned())))
+            .unwrap_or_else(|_| panic!("analyze the source before export"));
+    DsregcmdExportExpectation {
+        raw_input,
+        evidence_file_path,
+        result: serde_json::to_value(analysis)
+            .unwrap_or_else(|_| panic!("serialize the displayed analysis")),
+    }
+}
+
+#[cfg(feature = "dsregcmd")]
+fn fixture_expectation(root: &std::path::Path) -> DsregcmdExportExpectation {
+    let nested = root.join("evidence/command-output/dsregcmd-status.txt");
+    let selected = if nested.try_exists().expect("check synthetic status") {
+        nested
+    } else {
+        root.join("dsregcmd-status.txt")
+    };
+    analyzed_expectation(
+        root.to_str().expect("synthetic bundle path"),
+        std::fs::read_to_string(&selected).expect("read selected synthetic status"),
+        selected
+            .to_str()
+            .expect("synthetic evidence path")
+            .to_owned(),
+    )
+}
+
+#[cfg(feature = "dsregcmd")]
 #[test]
 fn shareable_export_masks_a_tenant_guid_found_only_in_the_joininfo_key() {
     use app_lib::commands::dsregcmd::export_dsregcmd_shareable_bundle;
@@ -36,6 +76,7 @@ fn shareable_export_masks_a_tenant_guid_found_only_in_the_joininfo_key() {
     let exported = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
         root.to_string_lossy().into_owned(),
         destination.path().to_string_lossy().into_owned(),
+        fixture_expectation(root),
     ))
     .expect("export synthetic bundle");
     assert_eq!(
@@ -86,6 +127,7 @@ mod joininfo_controls {
         let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             root.to_string_lossy().into_owned(),
             destination.path().to_string_lossy().into_owned(),
+            super::fixture_expectation(root),
         ));
         let Ok(exported) = result else {
             assert!(fs::read_dir(destination.path())
@@ -127,6 +169,7 @@ mod joininfo_controls {
             let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
                 root.to_string_lossy().into_owned(),
                 destination.path().to_string_lossy().into_owned(),
+                super::fixture_expectation(root),
             ));
             for (path, original) in &raw {
                 assert_eq!(fs::read(root.join(path)).unwrap(), original.as_bytes());
@@ -353,6 +396,7 @@ mod joininfo_controls {
         let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             root.to_string_lossy().into_owned(),
             destination.path().to_string_lossy().into_owned(),
+            super::fixture_expectation(&root),
         ));
         let Err(error) = result else {
             panic!("export published a rewritten artifact name");
@@ -421,6 +465,7 @@ mod joininfo_controls {
         let error = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             root.to_string_lossy().into_owned(),
             destination.path().to_string_lossy().into_owned(),
+            super::fixture_expectation(&root),
         ))
         .expect_err("truncated UTF-16 must prevent export");
         assert!(fs::read_dir(destination.path()).unwrap().next().is_none());
@@ -446,6 +491,7 @@ mod joininfo_controls {
         let exported = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             root.to_string_lossy().into_owned(),
             destination.path().to_string_lossy().into_owned(),
+            super::fixture_expectation(root),
         ))
         .expect("export with a case-variant manifest");
         let published = Path::new(&exported.bundle_path);
@@ -474,6 +520,7 @@ mod joininfo_controls {
         let result = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             root.to_string_lossy().into_owned(),
             destination.path().to_string_lossy().into_owned(),
+            super::fixture_expectation(root),
         ));
         for entry in fs::read_dir(destination.path()).unwrap() {
             assert!(!entry.unwrap().path().join("manifest.json").exists());
@@ -508,6 +555,7 @@ mod joininfo_controls {
         let error = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             root.to_string_lossy().into_owned(),
             destination.path().to_string_lossy().into_owned(),
+            super::fixture_expectation(root),
         ))
         .expect_err("manifest staging must fail on the projected artifact");
         assert!(
@@ -628,6 +676,7 @@ mod joininfo_controls {
             let export = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
                 root.to_string_lossy().into_owned(),
                 destination.path().to_string_lossy().into_owned(),
+                super::fixture_expectation(root),
             ));
             if let Some(name) = tenant {
                 structural_collisions.push((
@@ -1235,6 +1284,7 @@ mod windows {
             tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
                 root.to_string_lossy().into_owned(),
                 destination.path().to_string_lossy().into_owned(),
+                super::fixture_expectation(root),
             ))
         };
 
@@ -1666,9 +1716,15 @@ mod windows {
 
         let destination =
             tempfile::tempdir().unwrap_or_else(|_| panic!("create temporary export destination"));
+        let expected = super::analyzed_expectation(
+            &bundle_path,
+            capture.input,
+            capture.evidence_file_path.expect("captured evidence path"),
+        );
         let projected = tauri::async_runtime::block_on(export_dsregcmd_shareable_bundle(
             bundle_path.clone(),
             destination.path().to_string_lossy().into_owned(),
+            expected,
         ))
         .unwrap_or_else(|_| panic!("the shareable export must succeed"));
         let exported = read_artifacts(Path::new(&projected.bundle_path));

@@ -3072,10 +3072,16 @@ export async function redactDsregcmdStatusText(input: string): Promise<string> {
 export async function exportDsregcmdShareableBundle(
   bundlePath: string,
   destinationRoot: string,
+  expected: {
+    rawInput: string;
+    evidenceFilePath: string;
+    result: DsregcmdAnalysisResult;
+  },
 ): Promise<DsregcmdShareableBundle> {
   return invokeCommand("export_dsregcmd_shareable_bundle", {
     bundlePath,
     destinationRoot,
+    expected,
   });
 }
 
@@ -3899,8 +3905,8 @@ const COMMAND_DECODERS = {
   redact_dsregcmd_status_text: decodeStringResponse,
   export_dsregcmd_shareable_bundle: (value, commandName) =>
     decodeRecordResponse<DsregcmdShareableBundle>(value, commandName, {
-      bundlePath: (field) => typeof field === "string",
-      artifactCount: isFiniteCommandNumber,
+      bundlePath: (field) => typeof field === "string" && field.trim().length > 0,
+      artifactCount: (field) => isNonNegativeCommandCount(field) && field > 0,
     }),
   load_dsregcmd_source: (value, commandName) =>
     decodeRecordResponse<DsregcmdResolvedSource>(value, commandName, {

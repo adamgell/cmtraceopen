@@ -52,6 +52,38 @@ fn bundle_projection_retains_distinct_artifact_paths() {
 }
 
 #[test]
+fn registry_encoded_safe_path_and_binary_stay_unchanged() {
+    let path = "%SystemRoot%\\System32\\drivers\\HTTP.sys\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "Windows Registry Editor Version 5.00\n\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Test]\n\"Path\"=hex(2):{path}\n\"Binary\"=hex:00,d8,ff\n"
+    );
+    assert_eq!(project_one_artifact("other.REG", &source), source);
+}
+
+#[test]
+fn registry_encoded_invalid_strings_refuse_export_without_echoing_input() {
+    for value in ["hex(2):73,00,00,d8,00,00", r"HeX(7):73,00,\"] {
+        let error = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            vec![DsregcmdBundleArtifact {
+                relative_path: "evidence/registry/hkcu-policies.reg".into(),
+                text: format!("[HKEY_LOCAL_MACHINE\\SOFTWARE\\Test]\n\"Servers\"={value}\n"),
+            }],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+        .expect_err("damaged registry strings cannot be checked for identities");
+        assert!(!error.contains("Servers"));
+        assert!(!error.contains("73,00"));
+    }
+}
+
+#[test]
 fn shared_json_identity_masks_are_independent_of_artifact_order() {
     use serde_json::{json, Value};
 
@@ -201,6 +233,82 @@ const JOININFO_REGISTRY_ROOT: &str =
     r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo";
 const JOININFO_REGISTRY_CHILD_ID: &str = "8F9B2B41-1C0D-4F3A-9A1B-7D2E5C6F8A90";
 
+const JOININFO_PATH: &str = "evidence/registry/cdj-joininfo.reg";
+const OS_PATH: &str = "evidence/registry/os-version.reg";
+const OS_ROOT: &str = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+#[test]
+fn registry_identity_masks_the_entire_joininfo_user_email() {
+    let child = format!(r"{JOININFO_REGISTRY_ROOT}\{JOININFO_REGISTRY_CHILD_ID}");
+    for email in ["pat@LAB", "mara'quinn@example.test"] {
+        let registry = format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[{child}]\r\n\"uSeReMaIl\"=\"{email}\"\r\n"
+        );
+        let projected = project_one_artifact(JOININFO_PATH, &registry).to_ascii_lowercase();
+        assert!(projected.contains(r#""useremail"=""#));
+        for part in email.split(['@', '\'']) {
+            assert!(
+                !projected.contains(&part.to_ascii_lowercase()),
+                "leaked {part}"
+            );
+        }
+    }
+}
+
+#[test]
+fn registry_identity_masks_os_registration_and_keeps_build_facts() {
+    let registry = format!(
+        r#"Windows Registry Editor Version 5.00
+
+[{OS_ROOT}]
+"RegisteredOwner"="Marin Valdez"
+"RegisteredOrganization"="Orchid Lantern"
+"CurrentBuild"="22631"
+"DisplayVersion"="23H2"
+"UBR"=dword:00000fa0
+"#
+    );
+    let projected = project_one_artifact(OS_PATH, &registry);
+    for fact in [
+        r#""CurrentBuild"="22631""#,
+        r#""DisplayVersion"="23H2""#,
+        r#""UBR"=dword:00000fa0"#,
+    ] {
+        assert!(projected.lines().any(|line| line == fact));
+    }
+    let lower = projected.to_ascii_lowercase();
+    for part in ["marin", "valdez", "orchid", "lantern"] {
+        assert!(!lower.contains(part), "leaked {part}");
+    }
+}
+
+#[test]
+fn registry_identity_refuses_alternate_value_types() {
+    let child = format!(r"{JOININFO_REGISTRY_ROOT}\{JOININFO_REGISTRY_CHILD_ID}");
+    for (path, key, field) in [
+        (JOININFO_PATH, child.as_str(), "UserEmail"),
+        (OS_PATH, OS_ROOT, "RegisteredOwner"),
+        (OS_PATH, OS_ROOT, "RegisteredOrganization"),
+    ] {
+        for value in [
+            "hex(2):70,00,61,00,74,00,40,00,4c,00,41,00,42,00,00,00",
+            "dword:0000002a",
+        ] {
+            let error = redacted_bundle_artifacts(
+                "AzureAdJoined : YES\n",
+                Default::default(),
+                vec![DsregcmdBundleArtifact {
+                    relative_path: path.into(),
+                    text: format!("[{key}]\n\"{field}\"={value}\n"),
+                }],
+                "2026-03-10T10:30:00Z".parse().unwrap(),
+            )
+            .expect_err("unsupported registry identity type");
+            assert!(!error.contains(value));
+        }
+    }
+}
+
 #[test]
 fn joininfo_registry_domain_stays_within_immediate_child_keys() {
     let child = format!(r"{JOININFO_REGISTRY_ROOT}\{JOININFO_REGISTRY_CHILD_ID}");
@@ -256,6 +364,138 @@ fn joininfo_registry_domain_reexports_masked_values_unchanged() {
     assert!(projected.contains("\"IdpDomain\"=\"[tenant:"));
     assert!(!projected.contains("tenant.example.test"));
     assert_eq!(project_one_artifact("join.REG", &projected), projected);
+}
+
+#[test]
+fn registry_identity_refuses_continued_encoded_password() {
+    let path = "evidence/registry/hkcu-policies.reg";
+    // The wrapped-note fixture's hunter2 value as a terminated REG_EXPAND_SZ.
+    let source = concat!(
+        "Windows Registry Editor Version 5.00\r\n\r\n",
+        "[HKEY_CURRENT_USER\\Software\\Policies\\Fixture]\r\n",
+        "\"Password\"=hex(2):68,00,75,00,\\\r\n",
+        "  6e,00,74,00,65,00,\\\r\n",
+        "  72,00,32,00,00,00\r\n"
+    );
+    let control = source.replace("Password", "Servers");
+    assert_eq!(project_one_artifact(path, &control), control);
+    let Err(error) = redacted_bundle_artifacts(
+        "AzureAdJoined : YES\n",
+        Default::default(),
+        vec![DsregcmdBundleArtifact {
+            relative_path: path.into(),
+            text: source.into(),
+        }],
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    ) else {
+        panic!("encoded password must stop export");
+    };
+    for fragment in ["hunter2", "68,00", "6e,00", "72,00"] {
+        assert!(!error.to_ascii_lowercase().contains(fragment));
+    }
+}
+
+#[test]
+fn registry_identity_hides_apostrophe_email_prefix_in_notes() {
+    let email = "mara'quinn@example.test";
+    let child = format!(r"{JOININFO_REGISTRY_ROOT}\{JOININFO_REGISTRY_CHILD_ID}");
+    let code = "Client ErrorCode : 0x801c03f2";
+    let notes = "evidence/notes.txt";
+    let result = redacted_bundle_artifacts(
+        "AzureAdJoined : YES\n",
+        Default::default(),
+        vec![
+            DsregcmdBundleArtifact {
+                relative_path: notes.into(),
+                text: format!("Review {email}\n{code}\n"),
+            },
+            DsregcmdBundleArtifact {
+                relative_path: JOININFO_PATH.into(),
+                text: format!("[{child}]\n\"UserEmail\"=\"{email}\"\n"),
+            },
+        ],
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    );
+    let output = match result {
+        Ok(files) => {
+            let note = files.iter().find(|a| a.relative_path == notes).unwrap();
+            assert!(note.text.contains(code));
+            note.text.to_ascii_lowercase()
+        }
+        Err(error) => error.to_ascii_lowercase(),
+    };
+    for fragment in ["mara", "quinn", "example.test"] {
+        assert!(
+            !output.contains(fragment),
+            "partial JoinInfo address escaped"
+        );
+    }
+}
+
+#[test]
+fn registry_identity_protects_encoded_policy_strings() {
+    let project = |value: &str| {
+        redacted_bundle_artifacts(
+            "AzureAdJoined : YES\nDomainName : fabrikam.test\n",
+            Default::default(),
+            vec![DsregcmdBundleArtifact {
+                relative_path: "evidence/registry/hkcu-policies.reg".into(),
+                text: format!(
+                    "Windows Registry Editor Version 5.00\r\n\r\n\
+                     [HKEY_CURRENT_USER\\Software\\Policies\\Fixture]\r\n\"Servers\"={value}\r\n"
+                ),
+            }],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+        .map(|out| {
+            let (_, data) = out[0].text.split_once("\"Servers\"=").unwrap();
+            data.trim().to_owned()
+        })
+    };
+    let control = project(r#""FaBrIkAm.test""#).expect("quoted policy projects");
+    let mask = control.trim_matches('"');
+    assert!(mask.starts_with("[tenant:"));
+
+    let hex = |s: &str| {
+        s.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut unsafe_types = Vec::new();
+    for (tag, encoded, expected) in [
+        ("hex(2)", hex("FaBrIkAm.test\0"), hex(&format!("{mask}\0"))),
+        (
+            "HeX(7)",
+            format!("{},\\\r\n  {}", hex("public\0FaBr"), hex("IkAm.test\0\0")),
+            hex(&format!("public\0{mask}\0\0")),
+        ),
+    ] {
+        match project(&format!("{tag}:{encoded}")) {
+            Err(error) => {
+                let lower = error.to_ascii_lowercase();
+                assert!(!lower.contains("fabrikam"));
+                assert!(!lower.contains(&hex("FaBr").to_ascii_lowercase()));
+            }
+            Ok(value) => {
+                let flat = value
+                    .replace("\\\r\n", "")
+                    .replace("\\\n", "")
+                    .split(',')
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if !flat.eq_ignore_ascii_case(&format!("{tag}:{expected}")) {
+                    unsafe_types.push(tag);
+                }
+            }
+        }
+    }
+    assert!(
+        unsafe_types.is_empty(),
+        "unsafe policy values {unsafe_types:?}"
+    );
 }
 
 const OVERSIZED_FIXTURE_MARKER: &str = "synthetic-oversize-evidence";
@@ -643,6 +883,71 @@ fn non_string_accounts_are_indistinguishable_in_review_notes() {
 }
 
 #[test]
+fn scp_bundle_masks_superseded_mixed_case_keywords() {
+    let old_id = "8F9B2B41-1C0D-4F3A-9A1B-7D2E5C6F8A90";
+    let current_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let scp = serde_json::json!({
+        "scpFound": true, "tenantDomain": "contoso.com", "azureadId": current_id,
+        "keywords": [format!("AzureADId:{old_id}"), "AzureADName:LAB",
+            format!("azureADId:{current_id}"), "azureADName:contoso.com"],
+        "domainController": null, "error": null
+    });
+    let text = project_one_artifact("evidence/connectivity/scp-query.json", &scp.to_string());
+    let projected: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let keywords = &projected["keywords"];
+    for (index, label, old, field) in [
+        (0, "AzureADId:", old_id, "azureadId"),
+        (1, "AzureADName:", "LAB", "tenantDomain"),
+    ] {
+        let token = keywords[index]
+            .as_str()
+            .unwrap()
+            .strip_prefix(label)
+            .unwrap();
+        assert!(token.starts_with("[tenant:"));
+        assert_ne!(token, projected[field].as_str().unwrap());
+        assert!(!text
+            .to_ascii_lowercase()
+            .contains(&old.to_ascii_lowercase()));
+    }
+}
+
+#[test]
+fn scp_bundle_refuses_loss_of_keywordless_diagnosis() {
+    use cmtraceopen_parser::dsregcmd::{
+        analyze_text_with_evidence, DsregcmdActiveEvidence, DsregcmdBundleEvidence,
+    };
+
+    let at = "2026-03-10T10:30:00Z".parse().unwrap();
+    let scp = serde_json::json!({
+        "scpFound": false, "tenantDomain": null, "azureadId": null,
+        "keywords": [], "domainController": null, "error": "no keywords"
+    });
+    let evidence = || DsregcmdBundleEvidence {
+        active_evidence: Some(DsregcmdActiveEvidence {
+            connectivity_tests: Vec::new(),
+            scp_query: Some(serde_json::from_value(scp.clone()).unwrap()),
+        }),
+        ..Default::default()
+    };
+    let source = vec![DsregcmdBundleArtifact {
+        relative_path: "evidence/connectivity/scp-query.json".into(),
+        text: scp.to_string(),
+    }];
+    let capture = "AzureAdJoined : NO\nDomainJoined : YES\nTenantName : No Keywords\n";
+    let original = analyze_text_with_evidence(capture, evidence(), at).unwrap();
+    assert!(original.diagnostics.iter().any(|d| d.id == "scp-not-found"));
+    let control = capture.replace("No Keywords", "Contoso");
+    redacted_bundle_artifacts(&control, evidence(), source.clone(), at)
+        .expect("unrelated tenant name leaves SCP evidence intact");
+    assert!(
+        redacted_bundle_artifacts(capture, evidence(), source.clone(), at).is_err(),
+        "masking the no keywords sentinel would lose scp-not-found"
+    );
+    assert_eq!(source[0].text, scp.to_string());
+}
+
+#[test]
 fn scp_domain_masks_bare_note_without_parallel_evidence() {
     let domain = "tenant.example.test";
     let scp = serde_json::json!({"scpFound": true, "tenantDomain": domain});
@@ -843,6 +1148,67 @@ fn incomplete_or_mismatched_quoted_masks_are_not_wrapped_ids() {
         let facts = analyze_text(&status, at).unwrap().facts;
         assert!(facts.tenant_details.tenant_id.is_none());
     }
+}
+
+#[test]
+fn bundle_raw_host_mask_spelling_cannot_expose_a_domain() {
+    let capture = concat!(
+        "AzureAdJoined : YES\n",
+        "DomainName : deadbeef\n",
+        "Device Name : [host:deadbeefdeadbeef]\n",
+    );
+    let published = redacted_bundle_artifacts(
+        capture,
+        Default::default(),
+        vec![DsregcmdBundleArtifact {
+            relative_path: STATUS.into(),
+            text: capture.into(),
+        }],
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    )
+    .expect("a classified device name can be masked");
+    let text = &published[0].text;
+    assert!(text.contains("AzureAdJoined : YES"));
+    assert!(text.contains("DomainName : [tenant:"));
+    assert!(text.contains("Device Name : [host:"));
+    assert!(!text.to_ascii_lowercase().contains("deadbeef"));
+}
+
+fn check_wrapped_note_password(eol: &str) {
+    let path = "evidence/notes.txt";
+    let code = "Client ErrorCode : 0x801c03f2";
+    let clean = format!("setup.exe{eol}  /quiet{eol}{code}{eol}");
+    assert_eq!(project_one_artifact(path, &clean), clean);
+    for label in ["Password:", "setup.exe -Password"] {
+        let published = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            vec![DsregcmdBundleArtifact {
+                relative_path: path.into(),
+                text: format!("{label}{eol}  hunter2{eol}{code}{eol}"),
+            }],
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        );
+        match published {
+            Ok(files) => {
+                let note = &files[0].text;
+                assert!(!note.contains("hunter2"), "wrapped value survived {label}");
+                assert!(note.contains(code));
+                assert!(!note.contains("[redacted: oversized text omitted]"));
+            }
+            Err(error) => assert!(!error.contains("hunter2")),
+        }
+    }
+}
+
+#[test]
+fn bundle_wrapped_note_password_lf() {
+    check_wrapped_note_password("\n");
+}
+
+#[test]
+fn bundle_wrapped_note_password_crlf() {
+    check_wrapped_note_password("\r\n");
 }
 
 #[test]

@@ -157,12 +157,15 @@ export function DsregcmdSidebar() {
       }
     } catch (error) {
       const reason = getSafeErrorMessage(error);
+      const sourceChanged = "The analyzed status or evidence changed. Analyze the bundle again before exporting.";
       let detail = "Check the evidence capture and export destination.";
       if (
         reason === "Choose an existing export folder." ||
         reason === "Choose an export folder outside the evidence bundle."
       ) {
         detail = "Choose an existing export folder outside the evidence bundle.";
+      } else if (reason === sourceChanged) {
+        detail = sourceChanged;
       }
       setExportNotice({
         revision: resultRevision,
@@ -378,6 +381,13 @@ export function DsregcmdSidebar() {
         {pathRows.length > 0 && (
           <details style={{ fontSize: tinyFont, color: tokens.colorNeutralForeground3 }}>
             <summary style={{ cursor: "pointer" }}>Show paths</summary>
+            {sourceContext.bundlePath && (
+              <div role="note" style={{ marginTop: "4px", fontSize: smallFont, color: tokens.colorNeutralForeground1 }}>
+                {sourceContext.source?.kind === "capture"
+                  ? "These paths point to the original, unmasked capture. Share only a reviewed copy."
+                  : "Imported files may contain private details. Review them before sharing."}
+              </div>
+            )}
             {pathRows.map((row) => (
               <div key={row.label} style={{ marginTop: "4px", wordBreak: "break-word" }}>
                 <div>{row.label}</div>

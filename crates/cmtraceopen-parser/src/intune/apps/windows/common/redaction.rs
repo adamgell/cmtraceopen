@@ -232,7 +232,10 @@ fn stable_token(kind: &str, value: &str) -> String {
 fn upn_patterns() -> &'static (Regex, Regex) {
     static CELL: OnceLock<(Regex, Regex)> = OnceLock::new();
     CELL.get_or_init(|| {
-        let local = r"[A-Za-z0-9._%+\-]+@";
+        // Match internal apostrophes before a suffix can be masked on its own.
+        // Single quotes surrounding the address remain outside the token.
+        let atom = r"[A-Za-z0-9._%+\-]+";
+        let local = format!(r"{atom}(?:'+{atom})*@");
         let domain = r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}";
         (
             Regex::new(&format!("{local}{domain}")).expect("UPN regex must compile"),

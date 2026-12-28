@@ -155,6 +155,15 @@ pub struct DsregcmdShareableBundle {
     pub artifact_count: usize,
 }
 
+/// The displayed input and projected analysis for this local export request.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DsregcmdExportExpectation {
+    pub raw_input: String,
+    pub evidence_file_path: String,
+    pub result: serde_json::Value,
+}
+
 /// Write a projected copy of a capture bundle that may leave the machine.
 ///
 /// The working bundle stays raw. It is the analyzer's own input — the captured
@@ -174,13 +183,14 @@ pub struct DsregcmdShareableBundle {
 pub async fn export_dsregcmd_shareable_bundle(
     bundle_path: String,
     destination_root: String,
+    expected: DsregcmdExportExpectation,
 ) -> Result<DsregcmdShareableBundle, crate::error::AppError> {
     // Projecting a bundle walks its tree and then reads and writes every
     // artifact, which is the same blocking class as the live capture and the
     // bundle analysis, so it moves off the command thread alongside them
     // (issue #627).
     tokio::task::spawn_blocking(move || {
-        export_dsregcmd_shareable_bundle_blocking(&bundle_path, &destination_root)
+        export_dsregcmd_shareable_bundle_blocking(&bundle_path, &destination_root, &expected)
     })
     .await
     .map_err(|join_error| {
@@ -195,6 +205,7 @@ pub async fn export_dsregcmd_shareable_bundle(
 fn export_dsregcmd_shareable_bundle_blocking(
     bundle_path: &str,
     destination_root: &str,
+    expected: &DsregcmdExportExpectation,
 ) -> Result<DsregcmdShareableBundle, crate::error::AppError> {
     let bundle_root = resolve_canonical_bundle_root_from_folder_path(Path::new(bundle_path))
         .filter(|root| plain_bundle_entry(root).unwrap_or(false))
@@ -204,8 +215,19 @@ fn export_dsregcmd_shareable_bundle_blocking(
             )
         })?;
     let artifacts = read_bundle_text_artifacts(&bundle_root)?;
-    let (status, alternate, evidence) = read_export_bundle(&artifacts)?;
-    let capture_text = status.to_owned();
+    let (status, alternate, mut evidence) = read_export_bundle(&artifacts)?;
+    let stale = || {
+        crate::error::AppError::InvalidInput(
+            "The analyzed status or evidence changed. Analyze the bundle again before exporting."
+                .into(),
+        )
+    };
+    if Path::new(&expected.evidence_file_path) != bundle_root.join(&status.relative_path)
+        || expected.raw_input != status.text
+    {
+        return Err(stale());
+    }
+    let capture_text = status.text.clone();
     let alternate = alternate.map(str::to_owned);
     // Identity fields may be masked. Enrollment keys and their state must survive reopening.
     let enrollment_states = |evidence: &crate::dsregcmd::DsregcmdEnrollmentEvidence| {
@@ -252,9 +274,11 @@ fn export_dsregcmd_shareable_bundle_blocking(
     if evidence.policy_evidence != reopened.policy_evidence {
         return Err(changed());
     }
-    let outcome = |text: &str, evidence| {
-        let result = crate::dsregcmd::analyze_text_with_evidence(text, evidence, evaluated_at)
-            .map_err(|_| changed())?;
+    let analyze = |text: &str, evidence| {
+        crate::dsregcmd::analyze_text_with_evidence(text, evidence, evaluated_at)
+            .map_err(|_| changed())
+    };
+    let outcome = |result: DsregcmdAnalysisResult| {
         let links = result
             .event_log_analysis
             .map(|events| events.correlation_links);
@@ -289,13 +313,32 @@ fn export_dsregcmd_shareable_bundle_blocking(
     match (alternate, projected_alternate) {
         (None, None) => {}
         (Some(before), Some(after)) => {
-            if outcome(&before, evidence.clone())? != outcome(after, reopened.clone())? {
+            let original = analyze(&before, evidence.clone())?;
+            let projected = analyze(after, reopened.clone())?;
+            if outcome(original)? != outcome(projected)? {
                 return Err(changed());
             }
         }
         _ => return Err(changed()),
     }
-    if outcome(&capture_text, evidence)? != outcome(projected_status, reopened)? {
+    // The disk reader builds policy paths from the bundle root, one component at a time.
+    for relative in &mut evidence.policy_evidence.artifact_paths {
+        let mut path = bundle_root.clone();
+        path.extend(relative.split('/'));
+        *relative = path.into_os_string().into_string().map_err(|_| stale())?;
+    }
+    let current = analyze(&capture_text, evidence)?;
+    let mut snapshot = serde_json::to_value(&current).map_err(|_| stale())?;
+    // JSON.stringify writes a whole PRT age as an integer.
+    let age = &expected.result["derived"]["prtAgeHours"];
+    if age.is_u64() && age.as_f64() == current.derived.prt_age_hours {
+        snapshot["derived"]["prtAgeHours"] = age.clone();
+    }
+    if snapshot != expected.result {
+        return Err(stale());
+    }
+    let published = analyze(&projected_status.text, reopened)?;
+    if outcome(current)? != outcome(published)? {
         return Err(changed());
     }
 
@@ -317,12 +360,18 @@ fn export_dsregcmd_shareable_bundle_blocking(
 /// Reconstruct the inputs the native analyzer will read from one export snapshot.
 fn read_export_bundle(
     artifacts: &[crate::dsregcmd::DsregcmdBundleArtifact],
-) -> Result<(&str, Option<&str>, crate::dsregcmd::DsregcmdBundleEvidence), crate::error::AppError> {
+) -> Result<
+    (
+        &crate::dsregcmd::DsregcmdBundleArtifact,
+        Option<&str>,
+        crate::dsregcmd::DsregcmdBundleEvidence,
+    ),
+    crate::error::AppError,
+> {
     let read = |path: &str| {
         artifacts
             .iter()
             .find(|artifact| artifact.relative_path.eq_ignore_ascii_case(path))
-            .map(|artifact| artifact.text.as_str())
     };
     let nested = read(&DSREGCMD_EVIDENCE_RELATIVE_PATH.join("/"));
     let top = read(DSREGCMD_TOP_LEVEL_FALLBACK_FILE);
@@ -333,7 +382,8 @@ fn read_export_bundle(
             DSREGCMD_TOP_LEVEL_FALLBACK_FILE
         ))
     })?;
-    let mut evidence = registry::parse_bundle_registry_evidence(read);
+    let mut evidence =
+        registry::parse_bundle_registry_evidence(|path| read(path).map(|a| a.text.as_str()));
     let connectivity_tests: Vec<_> =
         read_export_evidence_json(artifacts, ARTIFACT_ENDPOINT_TESTS, '[')?.unwrap_or_default();
     let scp_query = read_export_evidence_json(artifacts, ARTIFACT_SCP_QUERY, '{')?;
@@ -346,7 +396,7 @@ fn read_export_bundle(
     evidence.scheduled_task_evidence =
         read_export_evidence_json(artifacts, ARTIFACT_SCHEDULED_TASKS, '{')?;
     evidence.event_log_analysis = read_export_evidence_json(artifacts, ARTIFACT_EVENT_LOGS, '{')?;
-    Ok((status, nested.and(top), evidence))
+    Ok((status, nested.and(top).map(|a| a.text.as_str()), evidence))
 }
 
 fn read_export_evidence_json<T: DeserializeOwned>(
@@ -922,13 +972,19 @@ fn load_dsregcmd_source_impl(
                     error
                 ))
             })?;
-            let bundle_path = resolve_bundle_root_from_file_path(path)
-                .map(|value| value.to_string_lossy().to_string());
+            let resolved_path = path.to_string_lossy().into_owned();
+            let (bundle_path, evidence_file_path) = match resolve_file_bundle_evidence(path) {
+                Some((root, selected)) => (
+                    Some(root.to_string_lossy().into_owned()),
+                    selected.to_string_lossy().into_owned(),
+                ),
+                None => (None, resolved_path.clone()),
+            };
             Ok(DsregcmdResolvedSource {
                 input,
                 bundle_path,
-                resolved_path: Some(path.to_string_lossy().to_string()),
-                evidence_file_path: Some(path.to_string_lossy().to_string()),
+                resolved_path: Some(resolved_path),
+                evidence_file_path: Some(evidence_file_path),
             })
         }
         DsregcmdPathSourceKind::Folder => {
@@ -1232,13 +1288,13 @@ fn write_scheduled_task_evidence(
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_bundle_root_from_file_path(path: &Path) -> Option<PathBuf> {
+fn resolve_file_bundle_evidence(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let (root, selected) = resolve_folder_bundle_evidence(path.parent()?).ok()?;
     (path
         .file_name()?
         .eq_ignore_ascii_case(selected.file_name()?)
         && path.canonicalize().ok()? == selected.canonicalize().ok()?)
-    .then_some(root)
+    .then_some((root, selected))
 }
 
 #[cfg(target_os = "windows")]
@@ -1968,6 +2024,8 @@ extern "system" {
 mod tests {
     mod dsregcmd_lab;
     mod enrollment_export;
+
+    use dsregcmd_lab::observe_fixture;
 
     #[cfg(windows)]
     #[test]
@@ -3097,6 +3155,7 @@ mod tests {
     #[test]
     fn exporting_refuses_a_bundle_holding_a_non_regular_entry() {
         let bundle = build_shareable_export_fixture();
+        let (_, observed) = observe_fixture(bundle.path());
         let outside = tempfile::tempdir().expect("create outside dir");
         let secret = outside.path().join("outside.txt");
         std::fs::write(&secret, "outside the bundle\n").expect("write outside file");
@@ -3107,6 +3166,7 @@ mod tests {
         let error = match export_dsregcmd_shareable_bundle_blocking(
             &bundle.path().to_string_lossy(),
             &destination.path().to_string_lossy(),
+            &observed,
         ) {
             Ok(exported) => panic!(
                 "a bundle holding a link must be refused, but the export wrote {}",
@@ -3116,6 +3176,7 @@ mod tests {
         };
 
         let message = error.to_string();
+        assert!(message.contains("Cannot verify a capture bundle entry"));
         assert!(!message.contains("linked.txt"));
         assert!(
             !message.contains("outside the bundle"),
@@ -3142,6 +3203,7 @@ mod tests {
         let exported = export_dsregcmd_shareable_bundle_blocking(
             &bundle.path().to_string_lossy(),
             &destination.path().to_string_lossy(),
+            &observe_fixture(bundle.path()).1,
         )
         .expect("export the shareable bundle");
 
@@ -3210,12 +3272,15 @@ mod tests {
 
     #[test]
     fn exporting_refuses_a_folder_that_is_not_a_bundle() {
-        let not_a_bundle = tempfile::tempdir().expect("create temp dir");
+        let not_a_bundle = build_shareable_export_fixture();
+        let (_, observed) = observe_fixture(not_a_bundle.path());
+        std::fs::remove_file(not_a_bundle.path().join(super::MANIFEST_FILE)).unwrap();
         let destination = tempfile::tempdir().expect("create destination dir");
 
         let error = export_dsregcmd_shareable_bundle_blocking(
             &not_a_bundle.path().to_string_lossy(),
             &destination.path().to_string_lossy(),
+            &observed,
         )
         .expect_err("expected a non-bundle folder to be refused");
 
@@ -3231,17 +3296,15 @@ mod tests {
     /// written from it would look projected without being projected.
     #[test]
     fn exporting_refuses_a_bundle_with_no_command_output() {
-        let bundle = tempfile::tempdir().expect("create temp dir");
-        std::fs::write(
-            bundle.path().join("manifest.json"),
-            "{\n  \"manifestPath\": \"manifest.json\"\n}\n",
-        )
-        .expect("write manifest");
+        let bundle = build_shareable_export_fixture();
+        let (_, observed) = observe_fixture(bundle.path());
+        std::fs::remove_file(&observed.evidence_file_path).unwrap();
         let destination = tempfile::tempdir().expect("create destination dir");
 
         let error = export_dsregcmd_shareable_bundle_blocking(
             &bundle.path().to_string_lossy(),
             &destination.path().to_string_lossy(),
+            &observed,
         )
         .expect_err("expected a bundle with no command output to be refused");
 
@@ -3263,6 +3326,7 @@ mod tests {
             (super::ARTIFACT_SCHEDULED_TASKS, "[]"),
         ] {
             let bundle = build_shareable_export_fixture();
+            let (_, observed) = observe_fixture(bundle.path());
             let artifact = bundle.path().join(relative_path);
             std::fs::create_dir_all(artifact.parent().expect("evidence directory"))
                 .expect("create evidence directory");
@@ -3272,6 +3336,7 @@ mod tests {
             let error = export_dsregcmd_shareable_bundle_blocking(
                 &bundle.path().to_string_lossy(),
                 &destination.path().to_string_lossy(),
+                &observed,
             )
             .expect_err("expected the export to refuse invalid evidence");
             assert!(matches!(&error, crate::error::AppError::InvalidInput(_)));
@@ -3289,6 +3354,7 @@ mod tests {
     fn exporting_projection_failure_creates_no_output() {
         for malformed_json in [false, true] {
             let bundle = build_shareable_export_fixture();
+            let (_, observed) = observe_fixture(bundle.path());
             let (relative_path, invalid_text, expected_error) = if malformed_json {
                 ("evidence/event-logs/dsregcmd-events.json", "{", "JSON")
             } else {
@@ -3311,10 +3377,17 @@ mod tests {
                 let error = export_dsregcmd_shareable_bundle_blocking(
                     &bundle.path().to_string_lossy(),
                     &destination.to_string_lossy(),
+                    &observed,
                 )
                 .expect_err("projection must fail before writing output");
                 assert!(matches!(error, crate::error::AppError::InvalidInput(_)));
-                assert!(error.to_string().contains(expected_error), "{error}");
+                let message = error.to_string();
+                assert!(
+                    message.contains(expected_error)
+                        || (!malformed_json
+                            && message.contains("The analyzed status or evidence changed.")),
+                    "{error}"
+                );
                 if existing_destination {
                     assert_eq!(
                         std::fs::read_dir(&destination)
@@ -3380,6 +3453,7 @@ mod tests {
         let exported = export_dsregcmd_shareable_bundle_blocking(
             &bundle.path().to_string_lossy(),
             &destination.path().to_string_lossy(),
+            &observe_fixture(bundle.path()).1,
         )
         .expect("export a bundle whose registry artifact is UTF-16LE");
 
@@ -3400,11 +3474,20 @@ mod tests {
     fn exporting_refuses_an_artifact_that_is_not_text() {
         let binary = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10";
 
-        let bundle = build_bundle_with_registry_artifact(binary);
+        let bundle = build_bundle_with_registry_artifact(
+            b"Windows Registry Editor Version 5.00\n\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Enrollments]\n",
+        );
+        let (_, observed) = observe_fixture(bundle.path());
+        std::fs::write(
+            bundle.path().join("evidence/registry/enrollments.reg"),
+            binary,
+        )
+        .unwrap();
         let destination = tempfile::tempdir().expect("create destination dir");
         let error = export_dsregcmd_shareable_bundle_blocking(
             &bundle.path().to_string_lossy(),
             &destination.path().to_string_lossy(),
+            &observed,
         )
         .expect_err("expected a non-text artifact to be refused");
 

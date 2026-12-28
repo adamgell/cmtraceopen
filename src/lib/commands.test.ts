@@ -122,14 +122,48 @@ beforeEach(() => {
 });
 
 describe("DsRegCmd shareable export IPC response validation", () => {
+  const expected = {
+    rawInput: "AzureAdJoined : YES\r\n",
+    evidenceFilePath: "C:/capture/dsregcmd-status.txt",
+    result: analysisResult(),
+  };
+  const exportBundle = () => exportDsregcmdShareableBundle("C:/capture", "C:/exports", expected);
+
+  it("sends the analyzed source and result to the native exporter", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ bundlePath: "C:/exports/shareable", artifactCount: 1 });
+    await exportBundle();
+    const [command, payload] = vi.mocked(invoke).mock.calls[0];
+    expect(command).toBe("export_dsregcmd_shareable_bundle");
+    const args = payload as { bundlePath: string; destinationRoot: string; expected?: typeof expected };
+    expect(args.bundlePath).toBe("C:/capture");
+    expect(args.destinationRoot).toBe("C:/exports");
+    expect(args.expected?.rawInput === expected.rawInput).toBe(true);
+    expect(args.expected?.evidenceFilePath === expected.evidenceFilePath).toBe(true);
+    expect(args.expected?.result === expected.result).toBe(true);
+  });
+
+  it.each([
+    { bundlePath: "" },
+    { bundlePath: "  \t " },
+    { artifactCount: 0 },
+    { artifactCount: -1 },
+    { artifactCount: 1.5 },
+    { artifactCount: Number.MAX_SAFE_INTEGER + 1 },
+  ])("rejects an invalid shareable bundle reply %j", async (invalid) => {
+    vi.mocked(invoke).mockResolvedValueOnce({ bundlePath: "C:/exports/shareable", artifactCount: 1, ...invalid });
+    await expect(exportBundle()).rejects.toThrow(
+      "Command 'export_dsregcmd_shareable_bundle' returned an invalid response.",
+    );
+  });
+
   it("accepts a finite artifact count and rejects nonfinite counts", async () => {
     const result = { bundlePath: "C:/exports/shareable", artifactCount: 1 };
     vi.mocked(invoke).mockResolvedValueOnce(result);
-    await expect(exportDsregcmdShareableBundle("C:/capture", "C:/exports")).resolves.toEqual(result);
+    await expect(exportBundle()).resolves.toEqual(result);
 
     for (const artifactCount of [NaN, Infinity]) {
       vi.mocked(invoke).mockResolvedValueOnce({ ...result, artifactCount });
-      await expect(exportDsregcmdShareableBundle("C:/capture", "C:/exports")).rejects.toThrow(
+      await expect(exportBundle()).rejects.toThrow(
         "Command 'export_dsregcmd_shareable_bundle' returned an invalid response.",
       );
     }
