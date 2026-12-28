@@ -92,7 +92,7 @@ function archivedIdentityMatches(origin: Extract<TimelineOrigin, { kind: "log" }
   return isAnalysisRecordProjected(record) ? projectedMatches : nativeMatches;
 }
 
-function localMessage({ row, records, entries }: MessageInput): (() => string) | null {
+function localMessage({ row, records, entries }: MessageInput, archive: EvtxRecord | null): (() => string) | null {
   const { origin, logInput } = row;
   const original = (message: string) => message !== row.message ? () => message : null;
   if (isEventOrigin(origin)) {
@@ -100,20 +100,25 @@ function localMessage({ row, records, entries }: MessageInput): (() => string) |
     if (!record || record.timestampEpoch !== null) return null;
     return clippedMessage(record) ?? original(record.message);
   }
-  if (logInput?.kind === "record") {
-    if (!validLogPosition(logInput.ordinal, origin.recordId)) return null;
-    const record = records?.inputs?.[logInput.ordinal];
-    if (record?.originKind !== "log" || record.timestampEpoch !== null ||
-        record.eventRecordId !== origin.recordId || origin.line !== Math.min(record.eventRecordId, 0xffff_ffff) ||
-        !archivedIdentityMatches(origin, record)) return null;
-    return original(record.message);
-  }
+  if (logInput?.kind === "record") return archive ? original(archive.message) : null;
   const entry = standaloneLogEntry(row, entries);
   return entry ? original(entry.message) : null;
 }
 
 function validLogPosition(ordinal: number, recordId: number): boolean {
   return Number.isSafeInteger(ordinal) && ordinal >= 0 && Number.isSafeInteger(recordId) && recordId >= 0;
+}
+
+/** Resolve the submitted archive row independently of whether its message needs expansion. */
+function archivedLogRecord(row: MessageInput["row"], records: MessageInput["records"]): EvtxRecord | null {
+  const { origin, logInput } = row;
+  if (origin.kind !== "log" || logInput?.kind !== "record" ||
+      !validLogPosition(logInput.ordinal, origin.recordId)) return null;
+  const record = records?.inputs?.[logInput.ordinal];
+  if (record?.originKind !== "log" || record.timestampEpoch !== null ||
+      record.eventRecordId !== origin.recordId || origin.line !== Math.min(record.eventRecordId, 0xffff_ffff) ||
+      !archivedIdentityMatches(origin, record)) return null;
+  return record;
 }
 
 /** Resolve the exact standalone analysis input before expanding text or opening its viewer line. */
@@ -147,11 +152,38 @@ export function messagePreview(message: string) {
 }
 
 export const FullMessage = memo(function FullMessage(input: MessageInput & {
+  sourceKey?: string;
   preview?: ReactNode;
+  renderActions?: (archive: EvtxRecord | null) => ReactNode;
   onFocusedUnmount?: () => void;
   fitToContainer?: boolean;
 }) {
-  const { row, records, entries, onFocusedUnmount } = input;
+  const { row, records, entries } = input;
+  const archive = useMemo(() => archivedLogRecord(row, records), [row, records]);
+  const read = useMemo(() => localMessage({ row, records, entries }, archive), [row, records, entries, archive]);
+  const preview = input.preview ?? messagePreview(row.message);
+  return (
+    <>
+      {input.renderActions?.(archive)}
+      {read ? (
+        <ExpandableMessage
+          key={input.sourceKey}
+          read={read}
+          preview={preview}
+          onFocusedUnmount={input.onFocusedUnmount}
+          fitToContainer={input.fitToContainer}
+        />
+      ) : preview}
+    </>
+  );
+});
+
+function ExpandableMessage({ read, preview, onFocusedUnmount, fitToContainer }: {
+  read: () => string;
+  preview: ReactNode;
+  onFocusedUnmount?: () => void;
+  fitToContainer?: boolean;
+}) {
   const button = useRef<HTMLButtonElement>(null);
   const region = useRef<HTMLDivElement>(null);
   const restoreFocus = useEffectEvent(() => {
@@ -163,12 +195,9 @@ export const FullMessage = memo(function FullMessage(input: MessageInput & {
   });
   useLayoutEffect(() => () => restoreFocus(), []);
   const [open, setOpen] = useState(false);
-  const read = useMemo(() => localMessage({ row, records, entries }), [row, records, entries]);
-  const preview = input.preview ?? messagePreview(row.message);
-  if (!read) return preview;
   // Keep the focus outline inside the timeline scrollport.
   const ceiling = "16rem";
-  const maxHeight = input.fitToContainer ? `min(${ceiling}, calc(100cqh - 4px))` : ceiling;
+  const maxHeight = fitToContainer ? `min(${ceiling}, calc(100cqh - 4px))` : ceiling;
   return (
     <>
       {!open && preview}
@@ -183,4 +212,4 @@ export const FullMessage = memo(function FullMessage(input: MessageInput & {
       )}
     </>
   );
-});
+}

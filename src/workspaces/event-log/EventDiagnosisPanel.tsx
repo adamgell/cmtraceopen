@@ -42,7 +42,9 @@ import { useCoverageClaim } from "./evtx-coverage-claims";
 import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useRailTextColors } from "./evtx-rail-text";
+import { ARCHIVE_NO_MATCH, ARCHIVE_OPEN_FAILED, useArchiveActionKey } from "./useArchiveAction";
 import {
+  archiveRecordForEvidence,
   correlationBreakdown,
   describeScopeCounts,
   eventEvidenceLabel,
@@ -124,6 +126,8 @@ interface EventDiagnosisPanelProps {
   scopeLogCount?: number;
   /** Loaded event count for comparison when only event criteria narrowed the diagnosis. */
   loadedCount?: number;
+  /** Open a verified archive citation if its submitted row is still visible. */
+  onShowArchiveRecord?: (record: EvtxRecord) => boolean;
   /** Narrow the view to the loaded events named by a finding. */
   onFilterToFinding?: (finding: DiagnosisFinding, scope: FindingScope) => void;
   /** Narrow the view to one event ID. */
@@ -293,6 +297,37 @@ const linkButtonStyle = {
   color: tokens.colorBrandForeground1,
 } as const;
 
+function returnFocusOnArchiveButtonRemoval(button: HTMLButtonElement | null) {
+  if (!button) return;
+  return () => {
+    if (button.ownerDocument.activeElement === button) button.closest("article")?.focus();
+  };
+}
+
+function ArchiveCitationButton({ target, label, stale, onShow }: {
+  target: EvtxRecord;
+  label: string;
+  stale: boolean;
+  onShow: (record: EvtxRecord) => void;
+}) {
+  const key = useArchiveActionKey(target, stale);
+
+  return (
+    <button
+      key={key}
+      ref={returnFocusOnArchiveButtonRemoval}
+      type="button"
+      style={linkButtonStyle}
+      aria-label={`Show in table: ${label}`}
+      aria-disabled={stale || undefined}
+      aria-description={stale ? "Wait for the diagnosis to update." : undefined}
+      onClick={stale ? undefined : () => onShow(target)}
+    >
+      Show in table
+    </button>
+  );
+}
+
 function FindingCard({
   finding,
   includeOrigin,
@@ -301,6 +336,8 @@ function FindingCard({
   visuals,
   scope,
   onFilter,
+  records,
+  onShowArchiveRecord,
 }: {
   finding: DiagnosisFinding;
   includeOrigin: boolean;
@@ -310,10 +347,13 @@ function FindingCard({
   /** What the finding's event evidence resolves to; null when the panel has no way to filter. */
   scope: FindingScope | null;
   onFilter?: (finding: DiagnosisFinding, scope: FindingScope) => void;
+  records?: readonly EvtxRecord[];
+  onShowArchiveRecord?: EventDiagnosisPanelProps["onShowArchiveRecord"];
 }) {
   const [checksExpanded, setChecksExpanded] = useState(false);
   const { cardSecondary } = useRailTextColors();
   const [evidenceExpanded, setEvidenceExpanded] = useState(false);
+  const [refused, setRefused] = useState<DiagnosisEvidence | null>(null);
   const level = visuals.findingSeverityVisual(finding.severity);
   const shownEvidence = evidenceExpanded
     ? finding.evidence.slice(0, DETAIL_RENDER_CAP)
@@ -401,9 +441,33 @@ function FindingCard({
             wordBreak: "break-word",
           }}
         >
-          {shownEvidence.map((item, index) => (
-            <div key={index}>{evidenceLabel(item, includeOrigin)}</div>
-          ))}
+          {shownEvidence.map((item, index) => {
+            const label = evidenceLabel(item, includeOrigin);
+            const target = item.kind === "textLog" && records && onShowArchiveRecord
+              ? archiveRecordForEvidence(item.value, records) : null;
+            return (
+              <div key={index}>
+                {label}
+                {item.kind === "textLog" && records && onShowArchiveRecord && !stale && !target && (
+                  <div style={{ color: cardSecondary }}>{ARCHIVE_NO_MATCH}</div>
+                )}
+                {target && onShowArchiveRecord && (
+                  <>
+                    {" "}
+                    <ArchiveCitationButton
+                      target={target}
+                      label={label}
+                      stale={stale}
+                      onShow={(record) => setRefused(onShowArchiveRecord(record) ? null : item)}
+                    />
+                    {!stale && refused === item && (
+                      <span role="status"> {ARCHIVE_OPEN_FAILED}</span>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
           {omittedEvidence > 0 && (
             <div style={{ color: cardSecondary }}>
               {omittedLabel(omittedEvidence, "evidence reference")}
@@ -1050,6 +1114,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   scopeTextCount,
   scopeLogCount = 0,
   loadedCount,
+  onShowArchiveRecord,
   onFilterToFinding,
   onFilterToEventId,
   recordsPending = false,
@@ -1193,6 +1258,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
               visuals={visuals}
               scope={onFilterToFinding && records ? scopeForFinding(finding, records, engineBounded) : null}
               onFilter={onFilterToFinding}
+              records={records}
+              onShowArchiveRecord={onShowArchiveRecord}
             />
           ))}
           <OmittedRows
