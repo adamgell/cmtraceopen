@@ -271,6 +271,25 @@ export function supportedKeysForEdge(edge: CorrelationChainEdge): TimelineCorrel
   return edge.keys.filter(({ kind, value }) => supported.has(evidenceKey(kind, value)));
 }
 
+/** Count each reduced pair once, even when several keys support that pair. */
+export function chainKeyEvidence(
+  chain: Pick<CorrelationChain, "strength" | "keys" | "edges">,
+) {
+  if (!isLinking(chain.strength)) return { keys: chain.keys, partial: null };
+  const supported = new Set<string>();
+  let backed = 0;
+  for (const edge of chain.edges) {
+    const keys = supportedKeysForEdge(edge);
+    if (keys.length === 0) continue;
+    backed += 1;
+    for (const key of keys) supported.add(relationKeyId(key));
+  }
+  return {
+    keys: chain.keys.filter((key) => supported.has(relationKeyId(key))),
+    partial: backed > 0 && backed === chain.edges.length ? null : { backed, total: chain.edges.length },
+  };
+}
+
 function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
   const gap = edge.coverage.gap;
   const relation: Relation = {
