@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from "react";
+import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@fluentui/react-components";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import type { LogEntry } from "../../types/log";
@@ -61,9 +61,8 @@ function localMessage({ row, records, entries }: MessageInput): (() => string) |
     if (!record || record.timestampEpoch !== null) return null;
     return clippedMessage(record) ?? original(record.message);
   }
-  if (!logInput || !Number.isSafeInteger(logInput.ordinal) || logInput.ordinal < 0 ||
-      !Number.isSafeInteger(origin.recordId) || origin.recordId < 0) return null;
-  if (logInput.kind === "record") {
+  if (logInput?.kind === "record") {
+    if (!validLogPosition(logInput.ordinal, origin.recordId)) return null;
     const record = records?.inputs?.[logInput.ordinal];
     if (record?.originKind !== "log" || record.timestampEpoch !== null ||
         record.eventRecordId !== origin.recordId || origin.line !== Math.min(record.eventRecordId, 0xffff_ffff) ||
@@ -71,7 +70,19 @@ function localMessage({ row, records, entries }: MessageInput): (() => string) |
         !provenanceAgrees(origin.machine, record.computer) || !archivedComponentMatches(origin.component, record.provider)) return null;
     return original(record.message);
   }
-  if (logInput.kind !== "entry") return null;
+  const entry = standaloneLogEntry(row, entries);
+  return entry ? original(entry.message) : null;
+}
+
+function validLogPosition(ordinal: number, recordId: number): boolean {
+  return Number.isSafeInteger(ordinal) && ordinal >= 0 && Number.isSafeInteger(recordId) && recordId >= 0;
+}
+
+/** Resolve the exact standalone analysis input before expanding text or opening its viewer line. */
+export function standaloneLogEntry(row: MessageInput["row"], entries: MessageInput["entries"]): LogEntry | null {
+  const { origin, logInput } = row;
+  if (origin.kind !== "log" || logInput?.kind !== "entry" ||
+      !validLogPosition(logInput.ordinal, origin.recordId)) return null;
   const entry = entries?.[logInput.ordinal];
   if (!entry || entry.timestamp !== null || (entry.sourceRecordId ?? entry.id) !== origin.recordId ||
       entry.lineNumber !== origin.line || origin.machine !== null) return null;
@@ -80,14 +91,26 @@ function localMessage({ row, records, entries }: MessageInput): (() => string) |
   if (component !== origin.component) return null;
   const file = entry.retiredSource?.path ?? entry.filePath;
   if (!timelineTextMatches(origin.file, file) || !timelineTextMatches(origin.source, entry.sourceFile ?? file)) return null;
-  return original(entry.message);
+  return entry;
 }
 
 export function messagePreview(message: string) {
   return <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message}</div>;
 }
 
-export const FullMessage = memo(function FullMessage(input: MessageInput & { preview?: ReactNode }) {
+export const FullMessage = memo(function FullMessage(input: MessageInput & { preview?: ReactNode; onFocusedUnmount?: () => void }) {
+  const { onFocusedUnmount } = input;
+  const button = useRef<HTMLButtonElement>(null);
+  const region = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!onFocusedUnmount) return;
+    return () => {
+      const doc = button.current?.ownerDocument;
+      if (doc?.hasFocus() && (doc.activeElement === button.current || doc.activeElement === region.current)) {
+        onFocusedUnmount();
+      }
+    };
+  }, [onFocusedUnmount]);
   const [open, setOpen] = useState(false);
   const read = localMessage(input);
   const preview = input.preview ?? messagePreview(input.row.message);
@@ -95,11 +118,11 @@ export const FullMessage = memo(function FullMessage(input: MessageInput & { pre
   return (
     <>
       {!open && preview}
-      <Button size="small" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <Button ref={button} size="small" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? "Hide full message" : "Show full message"}
       </Button>
       {open && (
-        <div role="region" aria-label="Full message" tabIndex={0}
+        <div ref={region} role="region" aria-label="Full message" tabIndex={0}
           style={{ flexBasis: "100%", minWidth: 0, maxHeight: "16rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
           {read()}
         </div>

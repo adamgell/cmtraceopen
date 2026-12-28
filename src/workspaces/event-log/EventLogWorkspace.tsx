@@ -893,7 +893,21 @@ export function EventLogWorkspace() {
       render: () => <EvtxSwimlaneView records={contextRecords} loading={isLoading} />,
     },
     charts: { keepAlive: false, render: renderChartsView },
-    correlation: { keepAlive: false, render: () => <EvtxCorrelationView /> },
+    correlation: {
+      keepAlive: false,
+      render: () => {
+        if (!currentAnalysis) return <EvtxCorrelationView />;
+        const { status, page, snapshot } = currentAnalysis;
+        const key = `${status.sessionId}:${status.revision}`;
+        const messageSource = status.finalized === true && page.offset === 0 &&
+          page.sessionId === status.sessionId && page.revision === status.revision &&
+          snapshot.generation === loadGeneration && !correlation.updating &&
+          correlation.builtFor === key && correlation.inputRecords === snapshot.records
+          ? { key, records: snapshot.records, entries: snapshot.entries }
+          : undefined;
+        return <EvtxCorrelationView messageSource={messageSource} />;
+      },
+    },
   };
 
   // The one polite live region for newly reported gaps, whichever surface shows them. It is the

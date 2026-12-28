@@ -1339,6 +1339,52 @@ describe("items (the Correlation view and the Chains tab)", () => {
   });
 });
 
+describe("the displayed Not placed list", () => {
+  it("keeps the preview and key with the displayed model across refreshes", async () => {
+    const one = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount: 1, totalUnplaced: 4 });
+    const two = new FakeSession({
+      id: "00000000-0000-4000-8000-0000000008a2", itemCount: 2_500, pairs: [[5, 1_200]],
+    });
+    const page = one.page();
+    page.unplacedPreview = page.unplacedPreview.map((item) => ({ ...item, messageProjected: true }));
+    const first = one.props({ initialPage: page });
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: first,
+    });
+    await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+    const list = { items: page.unplacedPreview, total: 4 };
+    expect(result.current.unplacedList).toEqual(list);
+    rerender({ ...first, needItems: true });
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplacedList).toEqual(list);
+
+    rerender({ ...NONE, pending: true });
+    expect(result.current.unplacedList).toEqual(list);
+    two.originGate = gate();
+    rerender(two.props({ needItems: true }));
+    await waitFor(() => expect(result.current.counts?.builtFor).toBe(`${two.id}:1`));
+    expect(result.current).toMatchObject({ builtFor: `${one.id}:1`, updating: true, unplacedList: list });
+    act(() => two.originGate?.open());
+    await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:1`));
+    expect(result.current.unplacedList).toEqual({ items: [], total: 0 });
+    rerender(two.props({ initialPage: page }));
+    expect(result.current.unplacedList).toBeNull();
+    expect(result.current.builtFor).toBeNull();
+  });
+
+  it.each([
+    [0, 0, 1], [2, 1, 1], [2, 2, 5], [2, 3, 2], [0, Number.NaN, 0], [0, 1.5, 1.5],
+  ])("preserves %i rows but reports unknown for page %s and status %s", async (unplacedCount, totalUnplaced, status) => {
+    const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount, totalUnplaced: status });
+    const initialPage = { ...session.page(), totalUnplaced };
+    const props = session.props({ initialPage, needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplacedList).toEqual({ items: initialPage.unplacedPreview, total: null });
+    expect(result.current.unplaced.unplacedListComplete).toBe(false);
+  });
+});
+
 describe("a session that changes", () => {
   const pairsOf = (count: number): [number, number][] =>
     Array.from({ length: count }, (_, i) => [i * 2, i * 2 + 1]);

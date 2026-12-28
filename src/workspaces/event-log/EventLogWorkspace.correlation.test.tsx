@@ -67,7 +67,8 @@ vi.mock("./EvtxGroupedView", () => ({
 // Counts how often the lazy view's module is evaluated: once it is first needed, not before.
 vi.mock("./EvtxCorrelationView", async (importOriginal) => {
   mocks.viewLoaded();
-  return importOriginal<typeof import("./EvtxCorrelationView")>();
+  const actual = await importOriginal<typeof import("./EvtxCorrelationView")>();
+  return { ...actual, default: vi.fn(actual.default) };
 });
 // The real hook, with its options recorded.
 vi.mock("./useEvtxCorrelation", async (importOriginal) => {
@@ -178,7 +179,7 @@ beforeEach(() => {
   let built = 0;
   mocks.buildAnalysis.mockImplementation(async () => analysisResult(`session-${(built += 1)}`));
   useEvtxLayoutStore.setState({ activeView: "table" });
-  useEvtxCorrelationStore.setState({ selectedChainId: null });
+  useEvtxCorrelationStore.getState().selectChain(null);
   useLogStore.setState({ entries: [], activeSource: null, sourceOpenMode: "merged" });
   seed();
 });
@@ -322,6 +323,52 @@ describe("the scope of a session published after a hidden event arrived during i
     const notice = await screen.findByTestId("correlation-notices");
     expect(notice).toHaveTextContent("Links and strengths are computed over the 2 events visible.");
     expect(notice).not.toHaveTextContent("Text logs are not scoped.");
+  });
+
+  it.each(["unfinished", "wrong session", "wrong revision"])("withdraws full messages during refresh and after a %s reply", async (problem) => {
+    const file = "C:/logs/AppIntent.log";
+    const entry = { ...logEntry(7), timestamp: null, filePath: file, component: null, sourceFile: "writer.cpp" };
+    useLogStore.setState({ entries: [entry] });
+    useEvtxStore.setState({ filterLevels: new Set(["Information"]) });
+    const result = (revision: number) => {
+      const reply = analysisResult("messages");
+      Object.assign(reply.status, { revision, totalUnplaced: 1 });
+      Object.assign(reply.initialPage, { revision, totalUnplaced: 1, unplacedPreview: [{
+        reason: "missingTimestamp", messageProjected: true, message: "Message omitted by the preview limit",
+        logInput: { kind: "entry", ordinal: 0 },
+        origin: { kind: "log", file, line: 7, recordId: 7, source: entry.sourceFile, component: null, machine: null, bundle: null },
+      }] });
+      return reply;
+    };
+    const next = deferred<ReturnType<typeof result>>();
+    mocks.buildAnalysis.mockResolvedValueOnce(result(7)).mockReturnValueOnce(next.promise);
+    render(<EventLogWorkspace />);
+    fireEvent.click(tab("Correlation"));
+    await screen.findByRole("option", { name: /Exact/ });
+    const view = vi.mocked((await import("./EvtxCorrelationView")).default);
+    const submitted = requireFixture(mocks.buildAnalysis.mock.calls[0])[0];
+    const source = view.mock.lastCall?.[0]?.messageSource;
+    expect(source?.key).toBe("messages:7");
+    expect(source?.records).toBe(submitted.records);
+    expect(source?.entries).toBe(submitted.entries);
+    fireEvent.click(screen.getByRole("option", { name: /^Not placed/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Show full message" }));
+    expect(screen.getByRole("region", { name: "Full message" })).toHaveTextContent(entry.message);
+
+    view.mockClear();
+    act(() => useLogStore.setState({ entries: [{ ...entry, message: logEntry(8).message }] }));
+    await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId("correlation-updating")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+    const reply = result(8);
+    if (problem === "unfinished") reply.status.finalized = false;
+    if (problem === "wrong session") reply.initialPage.sessionId = "other";
+    if (problem === "wrong revision") reply.initialPage.revision = 7;
+    await act(async () => next.resolve(reply));
+    expect(lastHookCall().status).toBe(reply.status);
+    expect(view).toHaveBeenCalled();
+    for (const [props] of view.mock.calls) expect(props?.messageSource).toBeUndefined();
+    expect(screen.queryByRole("button", { name: /full message/i })).toBeNull();
   });
 
   async function expectTextOnlyClippingDisclosure() {

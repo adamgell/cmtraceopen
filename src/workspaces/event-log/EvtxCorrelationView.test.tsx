@@ -112,7 +112,7 @@ const alertText = () => screen.getByTestId("correlation-action-alert");
 beforeEach(() => {
   localStorage.clear();
   useUiStore.setState({ themeId: "light" });
-  useEvtxCorrelationStore.setState({ selectedChainId: null });
+  useEvtxCorrelationStore.setState({ selectedChainId: null, unplacedOpen: false });
   useEvtxLayoutStore.setState({ activeView: "correlation" });
   seedStore();
   vi.mocked(writeText).mockReset();
@@ -135,6 +135,110 @@ function pressEnter(button: HTMLElement) {
   }
   fireEvent.keyUp(button, { key: "Enter", code: "Enter" });
 }
+
+describe("Not placed in Correlation", () => {
+  it.each(["copy", "open", "outside"] as const)("respects pane action focus across sessions (%s)", (target) => {
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const session = (builtFor: string) => pairData({
+      builtFor,
+      unplacedList: {
+        total: 1,
+        items: [{
+          reason: "missingTimestamp", message: "message 7",
+          origin: {
+            kind: "log", file: "C:\\Logs\\IntuneManagementExtension.log", line: 7, recordId: 7,
+            source: "writer.cpp", component: null, machine: null, bundle: null,
+          },
+        }],
+      },
+    });
+    const { update } = show(session("session:1"));
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    const name = target === "open" ? /^Open in Log Viewer:/ : "Copy as text";
+    const action = within(screen.getByTestId("unplaced-pane")).getByRole("button", { name });
+    action.focus();
+    expect(action).toHaveFocus();
+    if (target === "outside") outside.focus();
+    update(session("other:1"));
+    expect(target === "outside" ? outside : screen.getByRole("listbox")).toHaveFocus();
+  });
+
+  it.each(["region", "hide", "outside"] as const)("withdraws stale original text and respects focus on refresh (%s)", (target) => {
+    render(<button type="button">Outside Correlation</button>);
+    const outside = screen.getByRole("button", { name: "Outside Correlation" });
+    const original = { ...recordFor(3), timestampEpoch: null };
+    const records = [recordFor(1), recordFor(2), original];
+    seedStore(records);
+    const item = {
+      reason: "missingTimestamp" as const,
+      origin: { ...eventItem(3, T0).origin, inputOrdinal: 2 },
+      message: "Message omitted by the preview limit",
+      messageProjected: true,
+    };
+    const data = { ...pairData({ builtFor: "session:1" }), unplacedList: { items: [item], total: 1 } };
+    const view = (key: string, updating = false, value: EvtxCorrelationData = data) => (
+      <EvtxCorrelationProvider value={{ ...value, updating }}>
+        <EvtxCorrelationView messageSource={{ key, records, entries: [] }} />
+      </EvtxCorrelationProvider>
+    );
+    const { rerender } = render(view("session:1"));
+    const list = screen.getByRole("listbox");
+    const option = within(list).getByRole("option", { name: /^Not placed \(1\)/ });
+    fireEvent.keyDown(list, { key: "End" });
+    expect(option).toHaveAttribute("aria-selected", "true");
+    expect(list).toHaveAttribute("aria-activedescendant", option.id);
+    expect(screen.queryByTestId("lane-plot")).toBeNull();
+    const expand = { name: "Show full message" };
+    for (const stale of [view("session:1", true), view("session:2")]) {
+      rerender(view("session:1"));
+      fireEvent.click(screen.getByRole("button", expand));
+      const region = screen.getByRole("region", { name: "Full message" });
+      const hide = screen.getByRole("button", { name: "Hide full message" });
+      expect(region).toHaveTextContent(original.message);
+      const owner = target === "hide" ? hide : region;
+      owner.focus();
+      expect(owner).toHaveFocus();
+      if (target === "outside") outside.focus();
+      rerender(stale);
+      expect(region).not.toBeInTheDocument();
+      expect(hide).not.toBeInTheDocument();
+      expect(target === "outside" ? outside : list).toHaveFocus();
+      expect(screen.getByText(item.message)).toBeVisible();
+      expect(screen.queryByRole("button", expand)).toBeNull();
+      expect(document.body.textContent).not.toContain(original.message);
+    }
+    rerender(view("session:1"));
+    const button = screen.getByRole("button", expand);
+    button.focus();
+    expect(fireEvent.keyDown(button, { key: "Escape" })).toBe(false);
+    expect(list).toHaveFocus();
+    fireEvent.keyDown(list, { key: "ArrowUp" });
+    expect(screen.queryByTestId("unplaced-pane")).toBeNull();
+    expect(screen.getByTestId("lane-plot")).toBeInTheDocument();
+
+    fireEvent.keyDown(list, { key: "End" });
+    fireEvent.click(screen.getByRole("button", expand));
+    const owner = target === "hide"
+      ? screen.getByRole("button", { name: "Hide full message" })
+      : screen.getByRole("region", { name: "Full message" });
+    owner.focus();
+    expect(owner).toHaveFocus();
+    if (target === "outside") outside.focus();
+    rerender(view("session:2", false, makeData({ items: [], edges: [], builtFor: "session:2" })));
+    expect(screen.queryByRole("listbox")).toBeNull();
+    const empty = screen.getByText("No correlation chains were found in this session.");
+    if (target === "outside") expect(outside).toHaveFocus();
+    else expect([empty, screen.getByTestId("correlation-view")]).toContain(document.activeElement);
+  });
+
+  it("can open an unknown count even when the model has no chains", () => {
+    show({ ...makeData({ items: [], edges: [] }), unplacedList: { items: [], total: null } });
+    fireEvent.click(screen.getByRole("option", { name: /^Not placed \(count unknown\)/ }));
+    expect(screen.getByTestId("unplaced-pane")).toHaveTextContent("is not known");
+    expect(screen.getAllByRole("status")).toHaveLength(2);
+  });
+});
 
 describe("without a model", () => {
   it("says there is no analysis when none exists, and claims nothing", () => {

@@ -64,6 +64,9 @@ import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
 import { describeScopeCounts } from "./evtx-insights-data";
 import type { EvtxRecord } from "./types";
+import type { LogEntry } from "../../types/log";
+import { EvtxUnplacedList } from "./EvtxUnplacedList";
+import { describeUnplaced, notPlacedCaption, notPlacedLabel, type UnplacedView } from "./evtx-unplaced";
 import { useRailTextColors } from "./evtx-rail-text";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
@@ -95,6 +98,7 @@ export interface EvtxCorrelationViewProps {
    * ("Not linked" or "No loaded link") is wired and tested through the view, not only in the plot.
    */
   nearby?: readonly TimelineItem[];
+  messageSource?: { key: string; records: readonly EvtxRecord[]; entries: readonly LogEntry[] };
 }
 
 const useStyles = makeStyles({
@@ -268,6 +272,49 @@ function ChainRow({
   );
 }
 
+function NotPlacedRow({
+  id,
+  view,
+  selected,
+  palette,
+  onSelect,
+}: {
+  id: string;
+  view: UnplacedView;
+  selected: boolean;
+  palette: Palette;
+  onSelect: () => void;
+}) {
+  const styles = useStyles();
+  const { sizes, visuals } = palette;
+  return (
+    <div
+      role="option"
+      id={id}
+      aria-label={`${notPlacedLabel(view)}. ${notPlacedCaption(view)}`}
+      aria-selected={selected}
+      data-unplaced-option=""
+      className={styles.option}
+      onClick={onSelect}
+      style={{
+        display: "grid",
+        gap: "3px",
+        padding: "8px 12px",
+        borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
+        backgroundColor: selected ? visuals.selection.background : "transparent",
+        boxShadow: selected ? `inset 3px 0 0 ${visuals.selection.border}` : undefined,
+        color: selected ? visuals.selection.foreground : palette.listPrimary,
+        fontFamily: LOG_UI_FONT_FAMILY,
+      }}
+    >
+      <div style={{ fontSize: `${Math.max(10, sizes.f - 1)}px`, fontWeight: 600 }}>{notPlacedLabel(view)}</div>
+      <div style={{ fontSize: `${sizes.label}px`, color: selected ? visuals.selection.foreground : palette.listSecondary }}>
+        {notPlacedCaption(view)}
+      </div>
+    </div>
+  );
+}
+
 function CardHeading({ children, palette }: { children: string; palette: Palette }) {
   return (
     <h3
@@ -366,7 +413,7 @@ function revealChainRow(list: HTMLDivElement | null, index: number): void {
   }
 }
 
-export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelationViewProps = {}) {
+export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource }: EvtxCorrelationViewProps = {}) {
   const styles = useStyles();
   const data = useEvtxCorrelationData();
   const uid = useId();
@@ -378,12 +425,24 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const selectedChainId = useEvtxCorrelationStore((s) => s.selectedChainId);
   const selectChain = useEvtxCorrelationStore((s) => s.selectChain);
   const listRef = useRef<HTMLDivElement>(null);
+  const focusList = useCallback(() => listRef.current?.focus(), []);
   const viewRef = useRef<HTMLDivElement>(null);
   const retryRef = useRef<HTMLButtonElement>(null);
   const emptyResultRef = useRef<HTMLDivElement>(null);
   const firstNewWhy = useRef<HTMLTableRowElement>(null);
   const firstNewSequence = useRef<HTMLLIElement>(null);
   const detachedTarget = useRef<HTMLElement | null>(null);
+  const unplacedOpen = useEvtxCorrelationStore((s) => s.unplacedOpen);
+  const bindPane = useCallback((pane: HTMLElement | null) => {
+    if (!pane) return;
+    return () => {
+      const doc = pane.ownerDocument;
+      const active = doc.activeElement;
+      if (active instanceof HTMLElement && pane.contains(active) && doc.hasFocus()) {
+        detachedTarget.current = active;
+      }
+    };
+  }, []);
   // React clears each ref before the focused element leaves the document.
   const { bindList, bindRetry, bindEmpty, bindWhy, bindSequence } = useMemo(() => {
     const bind = <T extends HTMLElement,>(ref: { current: T | null }) => (node: T | null) => {
@@ -440,14 +499,19 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
       view.focus({ preventScroll: true });
       initialRetryOwner.current = doc.activeElement === view ? data : null;
     }
-  }, [data, model]);
+  }, [data, model, unplacedOpen]);
   const reconciled = useMemo(
     () => reconcileSelection(model?.chains ?? [], selectedChainId),
     [model, selectedChainId],
   );
+  const showUnplaced = useEvtxCorrelationStore((s) => s.showUnplaced);
+  const unplacedView = useMemo(() => describeUnplaced(data.unplacedList), [data.unplacedList]);
+  const unplacedPresent = model !== null && unplacedView.present;
+  const showPane = unplacedOpen && unplacedPresent;
+  // Keep the stored chain choice while the pane replaces its detail.
   const chain = useMemo(
-    () => model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
-    [model, reconciled.selectedId],
+    () => showPane ? null : model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
+    [showPane, model, reconciled.selectedId],
   );
   // A pending model cannot establish loss. A returning chain clears its notice
   // without taking selection back from the replacement.
@@ -456,13 +520,18 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   const selectionLost = lostChainId !== null && chain !== null && !returned;
   useEffect(() => {
     if (model === null || data.updating) return;
+    if (unplacedOpen) {
+      setLostChainId(null);
+      if (!showPane) selectChain(reconciled.selectedId);
+      return;
+    }
     if (reconciled.selectedId !== selectedChainId) {
       setLostChainId(reconciled.lost ? selectedChainId : null);
       selectChain(reconciled.selectedId);
     } else if (returned) {
       setLostChainId(null);
     }
-  }, [model, data.updating, reconciled.selectedId, reconciled.lost, selectedChainId, selectChain, returned]);
+  }, [model, data.updating, reconciled.selectedId, reconciled.lost, selectedChainId, selectChain, returned, unplacedOpen, showPane]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:
@@ -555,7 +624,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
   useLayoutEffect(() => {
     setMessage(null);
     return () => { copyRequest.current += 1; };
-  }, [chain]);
+  }, [chain, showPane, data.builtFor, data.updating]);
   const pickChain = useCallback(
     (chainId: string | null) => {
       setLostChainId(null);
@@ -602,20 +671,22 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
 
   const optionId = (index: number) => `${uid}-chain-${index}`;
   const selectedId = chain?.id;
-  const selectedIndex = model?.chains.findIndex((row) => row.id === selectedId) ?? -1;
+  const chains = model?.chains ?? [];
+  const selectedIndex = showPane ? chains.length : chains.findIndex((row) => row.id === selectedId);
   const selectedOptionId = selectedIndex >= 0 ? optionId(selectedIndex) : undefined;
   useLayoutEffect(() => {
     revealChainRow(listRef.current, selectedIndex);
   }, [selectedId, selectedIndex]);
 
   const onListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const chains = model?.chains ?? [];
+    const count = chains.length + (unplacedPresent ? 1 : 0);
     const go = (index: number) => {
-      const targetIndex = Math.min(Math.max(index, 0), chains.length - 1);
+      if (count === 0) return;
+      const targetIndex = Math.min(Math.max(index, 0), count - 1);
       const target = chains[targetIndex];
-      if (target === undefined) return;
       event.preventDefault();
-      pickChain(target.id);
+      if (target === undefined) showUnplaced();
+      else pickChain(target.id);
       if (targetIndex === selectedIndex) {
         revealChainRow(event.currentTarget, targetIndex);
       }
@@ -631,7 +702,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
         go(0);
         return;
       case "End":
-        go(chains.length - 1);
+        go(count - 1);
         return;
       case "Escape":
         // Spent here: the workspace's own Escape handler would otherwise clear the time range.
@@ -886,13 +957,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
               ? "No correlation chains were found in this session."
               : "No chains were found among the edges that were loaded."}
           </div>
-        ) : (
+        ) : null}
+        {(model.chains.length > 0 || unplacedPresent) && (
           <div
             ref={bindList}
             role="listbox"
             aria-busy={data.updating || reading || undefined}
             tabIndex={0}
-            aria-label="Correlation chains, strongest first"
+            aria-label={unplacedPresent
+              ? "Correlation chains, strongest first, and items that are not placed"
+              : "Correlation chains, strongest first"}
             aria-activedescendant={selectedOptionId}
             onKeyDown={onListKeyDown}
             style={{ overflowY: "auto", flex: 1, minHeight: 0 }}
@@ -908,6 +982,15 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
                 onSelect={pickChain}
               />
             ))}
+            {unplacedPresent && (
+              <NotPlacedRow
+                id={optionId(model.chains.length)}
+                view={unplacedView}
+                selected={showPane}
+                palette={palette}
+                onSelect={showUnplaced}
+              />
+            )}
           </div>
         )}
       </div>
@@ -953,6 +1036,19 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY }: EvtxCorrelat
           <div role="alert" style={{ fontSize: `${sizes.lane}px`, color: tokens.colorNeutralForeground1 }}>
             {`Correlation could not be updated: ${data.error}`}
           </div>
+        )}
+        {showPane && (
+          <EvtxUnplacedList
+            key={data.builtFor}
+            ref={bindPane}
+            list={data.unplacedList}
+            updating={data.updating}
+            messageSource={!data.updating && messageSource?.key === data.builtFor ? messageSource : undefined}
+            sizes={sizes}
+            onReply={reply}
+            onFail={fail}
+            onEscape={focusList}
+          />
         )}
         {chain === null ? null : (
           <>

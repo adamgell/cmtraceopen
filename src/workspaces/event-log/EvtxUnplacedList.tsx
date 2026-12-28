@@ -16,7 +16,7 @@
  * store can change between the two and a target that cannot be consumed would stay armed for a later
  * load. It arms the target and switches to the Log view with no reload.
  */
-import { useLayoutEffect, useMemo, useRef, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, type KeyboardEvent, type Ref } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { Copy16Regular, Open16Regular } from "@fluentui/react-icons";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -25,7 +25,7 @@ import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import type { CorrelationSizes } from "./EvtxCorrelationLanes";
-import { FullMessage } from "./EvtxFullMessage";
+import { FullMessage, standaloneLogEntry } from "./EvtxFullMessage";
 import { buildOriginIndex } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
 import {
@@ -47,6 +47,7 @@ import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 
 interface EvtxUnplacedListProps {
+  ref?: Ref<HTMLElement>;
   /** The engine's unplaced list and its count, from the model on show. Null is no run: nothing to show. */
   list: UnplacedListInput | null;
   /** Only for the current list's verified session and revision. */
@@ -62,7 +63,7 @@ interface EvtxUnplacedListProps {
   onEscape: () => void;
 }
 
-export function EvtxUnplacedList({ list, updating, messageSource, sizes, onReply, onFail, onEscape }: EvtxUnplacedListProps) {
+export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, onReply, onFail, onEscape }: EvtxUnplacedListProps) {
   const source = updating ? undefined : messageSource;
   const inputRecords = source?.records;
   const records = useMemo(() => inputRecords && buildOriginIndex(inputRecords, inputRecords), [inputRecords]);
@@ -77,22 +78,49 @@ export function EvtxUnplacedList({ list, updating, messageSource, sizes, onReply
   const sourceOpenMode = useLogStore((s) => s.sourceOpenMode);
   const entries = useLogStore((s) => s.entries);
 
+  const isLoading = useLogStore((s) => s.isLoading);
+  const inputEntries = source?.entries;
+  const viewerRows = useMemo(() => view.rows.map((row, index) => {
+    const item = list?.items[index];
+    const input = item && standaloneLogEntry(item, inputEntries);
+    // The engine may compact the path. Only the verified active input supplies its full spelling.
+    return input && !input.retiredSource && input.filePath !== row.file
+      ? { ...row, file: input.filePath }
+      : row;
+  }), [view.rows, list, inputEntries]);
   const viewer = useMemo(
-    () => logViewerLines(openFilePath, sourceOpenMode, entries, view.rows),
-    [openFilePath, sourceOpenMode, entries, view.rows],
+    () => logViewerLines(openFilePath, sourceOpenMode, entries, viewerRows),
+    [openFilePath, sourceOpenMode, entries, viewerRows],
   );
 
   if (!view.present) return null;
 
   const chipSize = sizes.tick;
-  const open = (row: UnplacedRow) => {
+  const availabilityFor = (current: typeof viewer, file: string, line: number, index: number, loading: boolean) => {
+    const result = openAtLineAvailability(current, file, line, updating);
+    if (!result.enabled) return result;
+    const item = list?.items[index];
+    const input = item && standaloneLogEntry(item, source?.entries);
+    if (input && current.lines.get(file)?.get(line)?.entry === input) {
+      return loading
+        ? { ...result, enabled: false, reason: "Wait until the Log Viewer finishes loading." }
+        : result;
+    }
+    return {
+      ...result,
+      enabled: false,
+      reason: "The active line could not be verified against the standalone log entry used for this analysis.",
+    };
+  };
+
+  const open = (row: UnplacedRow, index: number) => {
     if (row.file === null || row.line === null) return;
     // Judged again from the store as it is NOW, never from the render's copy or a derived list.
     // `updating` is the committed render's: a button drawn for stale data is disabled, and a disabled
     // button does not click.
     const state = useLogStore.getState();
     const now = logViewerLines(state.openFilePath, state.sourceOpenMode, state.entries, [row]);
-    const result = openAtLineAvailability(now, row.file, row.line, updating);
+    const result = availabilityFor(now, row.file, row.line, index, state.isLoading);
     if (!result.enabled) {
       onFail(`Not opened: ${result.reason ?? "the Log Viewer cannot show this line."}`);
       return;
@@ -131,6 +159,7 @@ export function EvtxUnplacedList({ list, updating, messageSource, sizes, onReply
   const buttonFont = { fontSize: `${sizes.lane}px` };
   return (
     <section
+      ref={ref}
       aria-label="Items without a timestamp"
       data-testid="unplaced-pane"
       onKeyDown={onKeyDown}
@@ -160,7 +189,7 @@ export function EvtxUnplacedList({ list, updating, messageSource, sizes, onReply
         aria-label="Unplaced entries"
         style={{ listStyle: "none", margin: 0, padding: 0, display: "grid", fontSize: `${sizes.lane}px` }}
       >
-        {view.rows.map((row, index) => {
+        {viewerRows.map((row, index) => {
           const item = list?.items[index];
           const preview = row.message && (
             <span {...messagePreviewProps(row)} style={{ flexBasis: "100%", minWidth: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
@@ -176,7 +205,7 @@ export function EvtxUnplacedList({ list, updating, messageSource, sizes, onReply
           const availability =
             row.file === null || row.line === null
               ? null
-              : openAtLineAvailability(viewer, row.file, row.line, updating);
+              : availabilityFor(viewer, row.file, row.line, index, isLoading);
           return (
             <li
               key={row.key}
@@ -219,13 +248,13 @@ export function EvtxUnplacedList({ list, updating, messageSource, sizes, onReply
                   aria-description={availability.reason ?? undefined}
                   title={availability.reason ?? availability.name}
                   disabledFocusable={!availability.enabled}
-                  onClick={() => open(row)}
+                  onClick={() => open(row, index)}
                 >
                   {OPEN_IN_LOG_VIEWER_LABEL}
                 </Button>
               )}
               {source && item ? (
-                <FullMessage key={source.key} row={item} records={records} entries={source.entries} preview={preview} />
+                <FullMessage key={source.key} row={item} records={records} entries={source.entries} preview={preview} onFocusedUnmount={onEscape} />
               ) : preview}
             </li>
           );

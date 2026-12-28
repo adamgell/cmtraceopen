@@ -69,7 +69,9 @@ describe("the cap and what it left out", () => {
   it("counts only flagged messages in the displayed rows, even with an unknown total", () => {
     const projected = { ...logItem(1), messageProjected: true };
     const view = describeUnplaced(list([projected, logItem(1), projected], null), 2);
-    expect(unplacedMessageNotice(view.rows)).toBe("1 of 2 message previews is a placeholder.");
+    expect(unplacedMessageNotice(view.rows)).toBe("The engine supplied a placeholder for 1 of 2 message previews.");
+    expect(unplacedMessageNotice([projected])).toBe("The engine supplied a placeholder for this message preview.");
+    expect(unplacedMessageNotice([projected, projected])).toBe("The engine supplied placeholders for 2 of 2 message previews.");
     expect(unplacedMessageNotice([logItem(1)])).toBeNull();
     expect(unplacedMessageNotice([])).toBeNull();
   });

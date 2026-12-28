@@ -184,16 +184,16 @@ export function messagePreviewProps(row: Pick<UnplacedItem, "messageProjected">,
   };
 }
 
-/** Count visible messages only. Unlisted rows have their own omission notice. */
+/** Count engine previews for listed rows, even when a local original is open. */
 export function unplacedMessageNotice(
   rows: readonly Pick<UnplacedItem, "message" | "messageProjected">[],
 ): string | null {
-  const shown = rows.filter((row) => row.message.length > 0);
-  const projected = shown.filter((row) => row.messageProjected).length;
+  const previews = rows.filter((row) => row.message.length > 0);
+  const projected = previews.filter((row) => row.messageProjected).length;
   if (projected === 0) return null;
-  if (shown.length === 1) return PROJECTED_MESSAGE_NOTE;
-  const noun = projected === 1 ? "is a placeholder" : "are placeholders";
-  return `${count(projected)} of ${count(shown.length)} message previews ${noun}.`;
+  if (previews.length === 1) return "The engine supplied a placeholder for this message preview.";
+  const noun = projected === 1 ? "a placeholder" : "placeholders";
+  return `The engine supplied ${noun} for ${count(projected)} of ${count(previews.length)} message previews.`;
 }
 
 /** The line after the rows when the cap or the engine's preview left some out, or null when none. */
@@ -250,7 +250,8 @@ export function unplacedCardLine(list: UnplacedListInput | null): string | null 
 
 interface LineMatch {
   count: number;
-  timed: boolean;
+  /** Compare by reference only after ruling out absent and ambiguous lines. */
+  entry?: { timestamp: number | null };
 }
 
 interface LogViewerLines {
@@ -270,7 +271,7 @@ export function logViewerLines(
   for (const { file, line } of wanted) {
     if (file === null || line === null) continue;
     const byLine = lines.get(file) ?? new Map<number, LineMatch>();
-    byLine.set(line, { count: 0, timed: false });
+    byLine.set(line, { count: 0 });
     lines.set(file, byLine);
   }
   if (lines.size > 0 && sourceOpenMode !== null && sourceOpenMode !== "diff") {
@@ -279,7 +280,7 @@ export function logViewerLines(
       const match = lines.get(entry.filePath)?.get(entry.lineNumber);
       if (!match) continue;
       match.count += 1;
-      match.timed ||= entry.timestamp !== null;
+      match.entry = entry;
     }
   }
   return { openFilePath, sourceOpenMode, lines };
@@ -334,7 +335,7 @@ export function openAtLineAvailability(
   if (match.count > 1) {
     return no(`More than one active entry matches line ${count(line)} in ${getBaseName(file)}.`);
   }
-  if (match.timed) {
+  if (match.entry?.timestamp !== null) {
     return no(
       `Line ${count(line)} of this file now has a timestamp in the Log Viewer, so the list of lines without one is out of date.`,
     );

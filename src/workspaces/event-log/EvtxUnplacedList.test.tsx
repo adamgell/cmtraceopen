@@ -8,7 +8,9 @@ import type { ComponentProps } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tokens } from "@fluentui/react-components";
+import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { contrastRatio } from "../../lib/color-contrast";
+import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
 import { getAllThemes } from "../../lib/themes";
 import type { ThemeId } from "../../lib/themes/types";
 import { useLogStore } from "../../stores/log-store";
@@ -62,7 +64,10 @@ function eventItem(n: number): UnplacedItem {
 }
 
 const entry = (filePath: string, lineNumber: number, timestamp: number | null = null) =>
-  ({ filePath, lineNumber, timestamp, message: `line ${lineNumber}` }) as unknown as LogEntry;
+  ({
+    filePath, lineNumber, timestamp, id: lineNumber, component: null, sourceFile: "writer.cpp",
+    message: `line ${lineNumber} in writer.cpp`,
+  }) as unknown as LogEntry;
 
 type EvtxUnplacedListProps = ComponentProps<typeof EvtxUnplacedList>;
 
@@ -71,8 +76,17 @@ let onFail: ReturnType<typeof vi.fn>;
 let onEscape: ReturnType<typeof vi.fn>;
 
 function mount(extra: Partial<EvtxUnplacedListProps> = {}, fontSize = 13) {
+  const entries = useLogStore.getState().entries;
+  const viewerItem = (line: number): UnplacedItem => {
+    const ordinal = entries.findIndex((candidate) =>
+      !candidate.retiredSource && candidate.filePath === FILE && candidate.lineNumber === line,
+    );
+    if (ordinal < 0) return logItem(line);
+    return { ...logItem(line), message: entries[ordinal]!.message, logInput: { kind: "entry", ordinal } };
+  };
   const props: EvtxUnplacedListProps = {
-    list: { items: [logItem(7), logItem(9), eventItem(1)], total: 3 },
+    list: { items: [viewerItem(7), viewerItem(9), eventItem(1)], total: 3 },
+    messageSource: { key: "session:1", records: [], entries },
     updating: false,
     sizes: correlationSizes(fontSize),
     onReply: onReply as unknown as EvtxUnplacedListProps["onReply"],
@@ -110,7 +124,7 @@ beforeEach(() => {
     activeView: "event-log",
     enabledWorkspaces: null,
   });
-  useLogStore.setState({ openFilePath: null, sourceOpenMode: null, entries: [], pendingScrollTarget: null });
+  useLogStore.setState({ openFilePath: null, sourceOpenMode: null, entries: [], pendingScrollTarget: null, isLoading: false });
 });
 afterEach(() => {
   cleanup();
@@ -144,7 +158,7 @@ describe("what it shows", () => {
     mount({ list: { items, total: 3 } });
     const rows = within(screen.getByRole("list", { name: "Unplaced entries" })).getAllByRole("listitem");
     expect(rows).toHaveLength(3);
-    expect(screen.getByText("1 of 3 message previews is a placeholder.")).toBeInTheDocument();
+    expect(screen.getByText("The engine supplied a placeholder for 1 of 3 message previews.")).toBeInTheDocument();
     rows.forEach((row, index) => {
       const text = within(row).getByText(message);
       expect(text.textContent).toBe(message);
@@ -162,7 +176,7 @@ describe("what it shows", () => {
     singleFileViewer();
     const entries = useLogStore.getState().entries;
     const items = [
-      { ...logItem(7), message: "line 7 in writer.cpp" },
+      { ...logItem(7), message: "line 7 in writer.cpp", logInput: { kind: "entry" as const, ordinal: 1 } },
       {
         ...eventItem(1),
         message: "Message available in event grid/log view [8193 bytes; digest=1234567890abcdef]",
@@ -175,7 +189,7 @@ describe("what it shows", () => {
     expect(within(rows[0]).getByText(items[0].message)).toBeInTheDocument();
     expect(within(rows[1]).getByText(items[1].message)).toBeInTheDocument();
     expect(rows[1]).toHaveTextContent("record 88001");
-    expect(screen.getByText("1 of 2 message previews is a placeholder.")).toBeInTheDocument();
+    expect(screen.getByText("The engine supplied a placeholder for 1 of 2 message previews.")).toBeInTheDocument();
     expect(screen.getByTestId("unplaced-omitted")).toHaveTextContent("3 omitted");
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(onReply).toHaveBeenCalled());
@@ -207,6 +221,7 @@ describe("what it shows", () => {
     fireEvent.click(screen.getByRole("button", show));
     expect(screen.getByRole("region", { name: "Full message" }).textContent === original.message).toBe(true);
     expect(container.textContent?.includes(row.message)).toBe(false);
+    expect(container.textContent?.includes("The engine supplied a placeholder for this message preview.")).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     await waitFor(() => expect(onReply).toHaveBeenCalled());
@@ -390,6 +405,133 @@ describe("Open in Log Viewer: which rows get a button, and its name", () => {
     singleFileViewer();
     mount();
     for (const button of openButtons()) expect(button).not.toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe("Open in Log Viewer: verified input identity", () => {
+  const unlinked = logItem(7);
+  delete unlinked.logInput;
+  unlinked.origin.source = FILE;
+  const linked: UnplacedItem = { ...unlinked, logInput: { kind: "entry", ordinal: 0 } };
+  const archived: UnplacedItem = { ...unlinked, logInput: { kind: "record", ordinal: 0 } };
+  const original = {
+    ...entry(FILE, 7), id: 7, component: null, sourceFile: FILE, message: unlinked.message,
+  };
+  const replacement = { ...original, message: entry(FILE, 7).message };
+  const source = {
+    key: "session:1", entries: [original],
+    records: [{
+      id: 7, eventRecordId: 7, originKind: "log" as const, sourceLabel: FILE,
+      timestamp: "", timestampEpoch: null, provider: "", computer: "", channel: "",
+      eventId: 0, level: "Information" as const, message: unlinked.message, eventData: [], rawXml: "",
+    }],
+  };
+  const list = (item: UnplacedItem) => ({ items: [item], total: 1 });
+
+  const rawPath = FILE.replace("Intune", "診断".repeat(42) + "Intune");
+  function mountLongPath() {
+    const compact = boundUtf8WithDigest(rawPath, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+    expect(compact).not.toBe(rawPath);
+    const input = entry(rawPath, 7);
+    const item: UnplacedItem = {
+      ...logItem(7, compact), message: input.message, logInput: { kind: "entry", ordinal: 0 },
+    };
+    singleFileViewer({ openFilePath: rawPath, entries: [input] });
+    mount({ list: list(item) });
+    const button = openButtons()[0]!;
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    return button;
+  }
+
+  it("opens the raw viewer path and line for a compacted standalone origin", () => {
+    const button = mountLongPath();
+    const entries = useLogStore.getState().entries;
+    fireEvent.click(button);
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: rawPath, lineNumber: 7, entries });
+    expect(useUiStore.getState().activeView).toBe("log");
+  });
+
+  it.each([
+    ["another file with the same prefix", rawPath.replace("Intune", "Other")],
+    ["a replacement at the same path", rawPath],
+  ])("refuses a compacted origin after a switch to %s before click", (_why, file) => {
+    const button = mountLongPath();
+    const state = useLogStore.getState();
+    const read = vi.spyOn(useLogStore, "getState").mockReturnValue({
+      ...state, openFilePath: file, entries: [entry(file, 7)],
+    });
+    fireEvent.click(button);
+    read.mockRestore();
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("event-log");
+    expect(onFail).toHaveBeenCalledWith(expect.stringMatching(/^Not opened: /));
+  });
+
+  it("opens the verified entry when its input ordinal differs from its viewer index", () => {
+    const entries = [entry(FILE, 1, 100), original];
+    singleFileViewer({ entries });
+    mount({ list: list(linked), messageSource: source });
+    const button = openButtons()[0]!;
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(button);
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 7, entries });
+    expect(useUiStore.getState().activeView).toBe("log");
+  });
+
+  it.each([
+    { why: "archived record at the same path and line", item: archived, messageSource: source, current: original },
+    { why: "missing log input", item: unlinked, messageSource: source, current: original },
+    { why: "missing session source", item: linked, messageSource: undefined, current: original },
+    { why: "wrong input ordinal", item: linked, messageSource: { ...source, entries: [entry(FILE, 9), original] }, current: original },
+    { why: "replaced untimed entry", item: linked, messageSource: source, current: replacement },
+  ])("refuses an uncertain link for $why", ({ item, messageSource, current }) => {
+    singleFileViewer({ entries: [current] });
+    mount({ list: list(item), messageSource });
+    const button = openButtons()[0]!;
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAttribute("aria-description", expect.stringMatching(/\S/));
+    fireEvent.click(button);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("event-log");
+  });
+
+  it("disables the outgoing entry while the Log Viewer is loading", () => {
+    singleFileViewer({ entries: [original], isLoading: true });
+    mount({ list: list(linked), messageSource: source });
+    const button = openButtons()[0]!;
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAttribute("aria-description", expect.stringMatching(/loading/i));
+    fireEvent.click(button);
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("event-log");
+  });
+
+  it("refuses the same outgoing entry when loading starts before click", () => {
+    singleFileViewer({ entries: [original] });
+    mount({ list: list(linked), messageSource: source });
+    const button = openButtons()[0]!;
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    const state = useLogStore.getState();
+    const read = vi.spyOn(useLogStore, "getState").mockReturnValue({ ...state, isLoading: true });
+    fireEvent.click(button);
+    read.mockRestore();
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("event-log");
+    expect(onFail).toHaveBeenCalledWith(expect.stringMatching(/^Not opened: .*loading/i));
+  });
+
+  it("rechecks the exact untimed entry when the file and line are reused before click", () => {
+    singleFileViewer({ entries: [original] });
+    mount({ list: list(linked), messageSource: source });
+    const button = openButtons()[0]!;
+    expect(button).not.toHaveAttribute("aria-disabled", "true");
+    const state = useLogStore.getState();
+    const read = vi.spyOn(useLogStore, "getState").mockReturnValue({ ...state, entries: [replacement] });
+    fireEvent.click(button);
+    read.mockRestore();
+    expect(useLogStore.getState().pendingScrollTarget).toBeNull();
+    expect(useUiStore.getState().activeView).toBe("event-log");
+    expect(onFail).toHaveBeenCalledWith(expect.stringMatching(/^Not opened: /));
   });
 });
 

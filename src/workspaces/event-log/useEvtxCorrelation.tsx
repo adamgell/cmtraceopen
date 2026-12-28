@@ -76,6 +76,7 @@ import { originLookup, type OriginLookup } from "./evtx-origin-scope";
 import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
+import type { UnplacedListInput } from "./evtx-unplaced";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 
@@ -197,6 +198,8 @@ export interface EvtxCorrelationData {
    * built from, never from a newer status that has not replaced it.
    */
   unplaced: UnplacedEvidence;
+  /** The displayed model's first-page preview. Null when there is no model. */
+  unplacedList: UnplacedListInput | null;
   /** Distinct exact and candidate partners per origin id, from the uncapped pairs of `model`. */
   linkPartners: ReadonlyMap<string, number>;
   /** The newest session's counts-only model, or null. */
@@ -245,6 +248,7 @@ export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
   scan: IDLE_SCAN,
   nextScan: null,
   unplaced: NO_UNPLACED,
+  unplacedList: null,
   linkPartners: NO_PARTNERS,
   counts: null,
   updating: false,
@@ -265,6 +269,7 @@ interface ModelState {
   scope: ScopeDisclosureInput | null;
   scan: CorrelationScanState;
   unplaced: UnplacedEvidence;
+  unplacedList: UnplacedListInput;
   linkPartners: ReadonlyMap<string, number>;
 }
 
@@ -413,9 +418,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         findings: NO_FINDINGS,
       });
     // From this run's own page and status, so the evidence belongs to the model it is stored with.
-    const unplacedListComplete =
-      initialPage.unplacedPreview.length === initialPage.totalUnplaced &&
-      initialPage.totalUnplaced === status.totalUnplaced;
+    const preview = initialPage.unplacedPreview;
+    const total = knownTotal(initialPage.totalUnplaced);
+    const unplacedList: UnplacedListInput = {
+      items: preview,
+      total: total !== null && total === status.totalUnplaced && total >= preview.length ? total : null,
+    };
+    const unplacedListComplete = unplacedList.total === preview.length;
     const unplacedEvidence = (scanComplete: boolean) => ({
       scanComplete,
       unplacedListComplete,
@@ -504,6 +513,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             scope,
             scan: IDLE_SCAN,
             unplaced: unplacedEvidence(false),
+            unplacedList,
             linkPartners: linkPartnerCounts(model.linkedPairs),
           };
           cache.counts = counts;
@@ -628,6 +638,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             error: linked.error,
           },
           unplaced,
+          unplacedList: counts.unplacedList,
           linkPartners: linkPartnerCounts(full.linkedPairs),
         };
         cache.detail = detail;
@@ -708,6 +719,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       scan: primary?.scan ?? IDLE_SCAN,
       nextScan: stage === "scanning" ? run.nextScan : null,
       unplaced: primary?.unplaced ?? NO_UNPLACED,
+      unplacedList: primary?.unplacedList ?? null,
       linkPartners: primary?.linkPartners ?? NO_PARTNERS,
       counts:
         run.counts === null
