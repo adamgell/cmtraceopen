@@ -8,8 +8,9 @@ the desktop app. For an interactive export, open the
 
 From the [release assets][releases], choose the separate
 `event-log-export` binary for Windows x64, macOS ARM64, or Linux x64.
-Rename it to `event-log-export` (`event-log-export.exe` on Windows)
-and put it on your `PATH`.
+Rename it to `event-log-export` (`event-log-export.exe` on Windows).
+On macOS and Linux, run `chmod u+x ./event-log-export` from the directory
+containing the renamed file. Then move the file to a directory on your `PATH`.
 
 To build from source, expand **Build from source** in the
 [project README](../../README.md). The binary goes into
