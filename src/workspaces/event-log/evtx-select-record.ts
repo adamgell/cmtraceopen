@@ -20,6 +20,10 @@ import type { EvtxRecord } from "./types";
  */
 export function selectRecordAndShowDetails(id: number): void {
   useEvtxStore.getState().setSelectedRecordId(id);
+  showDetails();
+}
+
+function showDetails(): void {
   const layout = useEvtxLayoutStore.getState();
   layout.setRailTab("details");
   layout.setPanel("insights", true);
@@ -60,7 +64,8 @@ export function showArchiveRecord(target: EvtxRecord): boolean {
     }
   }
   useEvtxLayoutStore.getState().setActiveView("table");
-  selectRecordAndShowDetails(target.id);
+  state.selectAndRevealRecord(target.id);
+  showDetails();
   document.getElementById(evtxViewTabId("table"))?.focus();
   return true;
 }
