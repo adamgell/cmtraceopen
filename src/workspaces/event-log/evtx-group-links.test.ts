@@ -45,6 +45,36 @@ it.each([false, true])("uses final grid IDs after a hidden prepend while paging,
   expect(gridIds(linked)).toEqual(new Set(collision ? [] : [1, 2]));
 });
 
+it("withholds a compacted unsafe ID pair when another provider claims its ordinal in any order", async () => {
+  const text = "0".repeat(256) + "18446744073709551615";
+  const record = { ...recordFor(1), eventRecordId: Number(text), eventRecordIdText: text };
+  const records = [record, recordFor(2), recordFor(3)];
+  const first = eventItem(1, T0 + 1_000);
+  const peer = eventItem(2, T0 + 2_000);
+  const third = eventItem(3, T0 + 3_000);
+  if (first.origin.kind !== "event" || peer.origin.kind !== "event" || third.origin.kind !== "event") {
+    throw new Error("Expected event fixtures");
+  }
+  first.origin.inputOrdinal = 0;
+  first.origin.recordId = 2 ** 53;
+  first.origin.recordIdText = boundUtf8WithDigest(text, limit);
+  peer.origin.inputOrdinal = 1;
+  third.origin.inputOrdinal = 2;
+  expect(await links(records.slice(0, 2), [first, peer])).toEqual(new Set([1, 2]));
+  expect(await links(records, [first, peer, third])).toEqual(new Set([1, 2]));
+
+  const conflict = {
+    ...first,
+    origin: { ...first.origin, stableId: third.origin.stableId, provider: "Other" },
+  };
+  for (const [index, items] of [
+    [first, peer, conflict], [first, conflict, peer], [peer, first, conflict],
+    [peer, conflict, first], [conflict, first, peer], [conflict, peer, first],
+  ].entries()) {
+    expect.soft(await links(records, items), `timeline order ${index + 1}`).toEqual(new Set());
+  }
+});
+
 const rawRecordId = "0".repeat(256) + "1";
 
 it.each([

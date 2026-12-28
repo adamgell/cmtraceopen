@@ -133,6 +133,11 @@ export async function groupedLinkedRecords(
       return;
     }
     const ordinalRecord = soleRecordForOrigin(origin, index);
+    // A failed ordinal claim still disputes any other origin naming that input.
+    if (origin.inputOrdinal !== undefined && !ordinalRecord) {
+      const disputed = records[origin.inputOrdinal];
+      if (disputed) conflicts.add(disputed);
+    }
     // A verified input row retains the decimal text behind a native digest.
     const key = eventKey(mismatchedKeys, origin.source, origin.machine, origin.channel,
       origin.recordId, ordinalRecord?.eventRecordIdText ?? origin.recordIdText);
