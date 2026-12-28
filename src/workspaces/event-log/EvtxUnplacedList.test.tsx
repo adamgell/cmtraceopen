@@ -285,13 +285,18 @@ describe("what it shows", () => {
     const { container, rerenderWith } = mount({ list: { items, total: 2 }, messageSource });
     const show = { name: "Show full message" };
     const full = { name: "Full message" };
-    const row = requireFixture(screen.getAllByRole("listitem")[0], "second submitted event");
+    const rows = screen.getAllByRole("listitem");
+    const secondSubmitted = requireFixture(rows[0], "second submitted event");
+    const firstSubmitted = requireFixture(rows[1], "first submitted event");
     expect(container.innerHTML.length).toBeLessThan(64 * 1024);
-    fireEvent.click(within(row).getByRole("button", show));
-    expect(within(row).getByRole("region", full).textContent === message).toBe(true);
+    fireEvent.click(within(firstSubmitted).getByRole("button", show));
+    fireEvent.click(within(secondSubmitted).getByRole("button", show));
+    expect(screen.queryAllByRole("region", full).length).toBe(2);
+    expect(within(firstSubmitted).queryByRole("region", full)?.textContent === first.message).toBe(true);
+    expect(within(secondSubmitted).queryByRole("region", full)?.textContent === message).toBe(true);
 
     rerenderWith({ messageSource: { ...messageSource, key: "session:2" } });
-    expect(screen.queryByRole("region", full)).toBeNull();
+    expect(screen.queryAllByRole("region", full).length).toBe(0);
     expect(container.textContent?.includes("Enrollment succeeded")).toBe(false);
     rerenderWith({ list: { items: [preview], total: 1 } });
     expect(screen.queryByRole("button", show)).toBeNull();
