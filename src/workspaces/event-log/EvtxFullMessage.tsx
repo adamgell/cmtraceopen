@@ -1,12 +1,13 @@
-import { memo, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@fluentui/react-components";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import type { LogEntry } from "../../types/log";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, isAnalysisRecordProjected } from "./event-analysis-session";
+import { bundleOfSource } from "./evtx-collector-bundle";
 import { type buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
-import { normalizedProvenance, provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
+import { normalizedProvenance, timelineTextMatches } from "./evtx-origin-text";
 import type { EvtxRecord } from "./types";
-import { isEventOrigin, type UnifiedTimeline } from "./unified-timeline";
+import { isEventOrigin, type TimelineOrigin, type UnifiedTimeline } from "./unified-timeline";
 
 // Match diagnosis_display_text_prefix when a scalar boundary splits a masking token.
 function summaryCut(value: string, prefix: string) {
@@ -62,11 +63,29 @@ interface MessageInput {
   entries: readonly LogEntry[] | undefined;
 }
 
-function archivedComponentMatches(component: string | null, provider: string): boolean {
-  if (provenanceAgrees(component, provider)) return true;
-  // Native log components preserve case when compacted after normalization.
-  const normalized = normalizedProvenance(provider);
-  return normalized !== null && component === boundUtf8WithDigest(normalized, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+function archivedIdentityMatches(origin: Extract<TimelineOrigin, { kind: "log" }>, record: EvtxRecord): boolean {
+  const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
+  const file = boundUtf8WithDigest(record.sourceLabel, limit);
+  if (origin.file !== file || origin.source !== file) return false;
+
+  const compact = (value: string | null, foldAscii = false) =>
+    value === null ? null : boundUtf8WithDigest(value, limit, foldAscii);
+  const bundle = bundleOfSource(record.sourceLabel);
+  const machine = normalizedProvenance(record.computer);
+  const boundedComputer = boundUtf8WithDigest(record.computer, limit, true);
+
+  // Rust derives provenance from the received record before compacting the log origin.
+  const nativeMatches = origin.bundle === compact(bundle)
+    && origin.component === compact(normalizedProvenance(record.provider))
+    && origin.machine === (machine === record.computer ? boundedComputer : compact(machine, true));
+  // Transport projection bounds the source and folds provider and computer digests first.
+  const projectedMatches = origin.bundle === (file === record.sourceLabel ? bundle : bundleOfSource(file))
+    && origin.component === normalizedProvenance(boundUtf8WithDigest(record.provider, limit, true))
+    && origin.machine === normalizedProvenance(boundedComputer);
+
+  // Measuring the complete record is only necessary when projection changes the verdict.
+  if (nativeMatches === projectedMatches) return nativeMatches;
+  return isAnalysisRecordProjected(record) ? projectedMatches : nativeMatches;
 }
 
 function localMessage({ row, records, entries }: MessageInput): (() => string) | null {
@@ -82,8 +101,7 @@ function localMessage({ row, records, entries }: MessageInput): (() => string) |
     const record = records?.inputs?.[logInput.ordinal];
     if (record?.originKind !== "log" || record.timestampEpoch !== null ||
         record.eventRecordId !== origin.recordId || origin.line !== Math.min(record.eventRecordId, 0xffff_ffff) ||
-        !timelineTextMatches(origin.file, record.sourceLabel) || !timelineTextMatches(origin.source, record.sourceLabel) ||
-        !provenanceAgrees(origin.machine, record.computer) || !archivedComponentMatches(origin.component, record.provider)) return null;
+        !archivedIdentityMatches(origin, record)) return null;
     return original(record.message);
   }
   const entry = standaloneLogEntry(row, entries);
@@ -119,7 +137,7 @@ export const FullMessage = memo(function FullMessage(input: MessageInput & {
   onFocusedUnmount?: () => void;
   fitToContainer?: boolean;
 }) {
-  const { onFocusedUnmount } = input;
+  const { row, records, entries, onFocusedUnmount } = input;
   const button = useRef<HTMLButtonElement>(null);
   const region = useRef<HTMLDivElement>(null);
   const restoreFocus = useEffectEvent(() => {
@@ -131,8 +149,8 @@ export const FullMessage = memo(function FullMessage(input: MessageInput & {
   });
   useLayoutEffect(() => () => restoreFocus(), []);
   const [open, setOpen] = useState(false);
-  const read = localMessage(input);
-  const preview = input.preview ?? messagePreview(input.row.message);
+  const read = useMemo(() => localMessage({ row, records, entries }), [row, records, entries]);
+  const preview = input.preview ?? messagePreview(row.message);
   if (!read) return preview;
   // Keep the focus outline inside the timeline scrollport.
   const ceiling = "16rem";
