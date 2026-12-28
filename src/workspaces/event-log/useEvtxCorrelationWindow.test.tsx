@@ -227,6 +227,27 @@ describe("the debounce (150 ms for a selection, the session settle for a session
     expect(fake.calls).toHaveLength(2);
   });
 
+  it.each([
+    { moveAt: null, dueAt: CORRELATION_SETTLE_MS },
+    { moveAt: 100, dueAt: CORRELATION_SETTLE_MS },
+    { moveAt: 400, dueAt: 400 + SELECTION_SETTLE_MS },
+  ])("settles a revision published before the first read (selection move at $moveAt ms)", async ({ moveAt, dueAt }) => {
+    const { fake, update, view } = setup();
+    await advance(SELECTION_SETTLE_MS - 1);
+    fake.setRevision(3);
+    update({ status: { sessionId: SESSION, revision: 3 } });
+    const centerMs = moveAt === null ? CENTER : CENTER + 1_000;
+    if (moveAt !== null) {
+      await advance(moveAt);
+      update({ centerMs });
+    }
+    await advance(dueAt - (moveAt ?? 0) - 1);
+    expect(fake.queryWindow).not.toHaveBeenCalled();
+    await advance(1);
+    expect(fake.queryWindow).toHaveBeenCalledTimes(1);
+    expect(view.result.current.window).toMatchObject({ sessionKey: `${SESSION}:3`, centerMs, error: null });
+  });
+
   it("reads only the newest of several session changes", async () => {
     const { fake, update } = setup();
     await advance(SELECTION_SETTLE_MS);

@@ -79,7 +79,7 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
   const [retryNonce, setRetryNonce] = useState(0);
   const generationRef = useRef(0);
   const readRef = useRef<CorrelationWindowRead | null>(null);
-  const requestedKeyRef = useRef<string | null>(null);
+  const sessionRef = useRef<{ key: string; readyAt: number } | null>(null);
   const retryRef = useRef(false);
 
   useEffect(() => {
@@ -105,19 +105,23 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
       previous.window.sessionKey === key &&
       previous.window.centerMs === centerMs
     ) {
+      sessionRef.current = { key, readyAt: 0 };
       setReading(false);
       return stop;
     }
 
-    const sessionChanged = requestedKeyRef.current !== null && requestedKeyRef.current !== key;
-    const settle = retrying ? 0 : sessionChanged ? sessionSettleMs : selectionSettleMs;
+    // A selection change during a revision wait keeps the original revision deadline.
+    const now = performance.now();
+    const session = sessionRef.current;
+    const readyAt = session && session.key !== key ? now + sessionSettleMs : session?.readyAt ?? 0;
+    sessionRef.current = { key, readyAt };
+    const settle = retrying ? 0 : Math.max(selectionSettleMs, Math.ceil(readyAt - now));
     const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...options.deps };
     setReading(true);
     void (async () => {
       try {
         await deps.sleep(settle);
         if (cancelled()) return;
-        requestedKeyRef.current = key;
         const result = await loadCorrelationWindow({
           status,
           centerMs,
