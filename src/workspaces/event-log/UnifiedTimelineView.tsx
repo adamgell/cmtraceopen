@@ -164,8 +164,8 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
       >
         {status !== null && (
           <>
-            <span>{status.logItems.toLocaleString()} log lines</span>
-            <span>{status.eventItems.toLocaleString()} events</span>
+            <span>{status.logItems.toLocaleString()} {status.logItems === 1 ? "log line" : "log lines"}</span>
+            <span>{status.eventItems.toLocaleString()} {status.eventItems === 1 ? "event" : "events"}</span>
           </>
         )}
         {/* Only shown when something was actually dropped; a "0 unplaced" badge would read as

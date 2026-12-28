@@ -1025,6 +1025,17 @@ describe("UnifiedTimelineView", () => {
     }
   });
 
+  it.each([
+    { logItems: 1, eventItems: 2, logs: "1 log line", events: "2 events" },
+    { logItems: 2, eventItems: 1, logs: "2 log lines", events: "1 event" },
+    { logItems: 0, eventItems: 0, logs: "0 log lines", events: "0 events" },
+  ])("labels finalized counts as $logs and $events", ({ logItems, eventItems, logs, events }) => {
+    const { status } = timelineSessionProps({ ...timeline, items: [], unplaced: [] }, logItems + eventItems);
+    render(<UnifiedTimelineView status={{ ...status, logItems, eventItems }} />);
+    expect(screen.getByText(logs)).toBeVisible();
+    expect(screen.getByText(events)).toBeVisible();
+  });
+
   it("virtualizes a 100,000-item backend timeline from a bounded first page", () => {
     const items = Array.from({ length: 20 }, (_, index) => ({
       ...timeline.items[0],
