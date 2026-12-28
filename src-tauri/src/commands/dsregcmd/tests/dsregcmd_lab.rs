@@ -1257,6 +1257,50 @@ fn synthetic_shareable_publication_refuses_changed_evidence_with_same_status() {
 }
 
 #[test]
+fn synthetic_shareable_publication_accepts_unchanged_capture_across_freshness_thresholds() {
+    let bundle = tempfile::tempdir().unwrap();
+    let root = bundle.path();
+    fs::write(root.join(super::super::MANIFEST_FILE), "{}").unwrap();
+    let status = root.join(super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE);
+    // The parser's fixed recent-interactive capture, evaluated on both sides of 15 minutes.
+    let capture = concat!(
+        "AzureAdJoined : YES\nDomainJoined : YES\nAzureAdPrt : YES\n",
+        "AzureAdPrtUpdateTime : 2026-03-10 10:30:00.000 UTC\n",
+        "Client Time : 2026-03-10 10:30:00.000 UTC\n",
+        "User Context : UN-ELEVATED User\nSessionIsNotRemote : YES\n",
+    );
+    fs::write(&status, capture).unwrap();
+    let evidence = {
+        let _guard = dsregcmd_test_env_lock().lock().unwrap();
+        super::super::load_bundle_evidence(root.to_str().unwrap())
+    };
+    let captured: jiff::Timestamp = "2026-03-10T10:30:00Z".parse().unwrap();
+    let before = capture_files(root);
+    for (minutes, confidence) in [(15, "high"), (16, "medium"), (1441, "low")] {
+        let evaluated = captured + jiff::SignedDuration::from_secs(minutes * 60);
+        let displayed =
+            crate::dsregcmd::analyze_text_with_evidence(capture, evidence.clone(), evaluated)
+                .unwrap();
+        let expected = DsregcmdExportExpectation {
+            raw_input: capture.into(),
+            evidence_file_path: status.to_str().unwrap().to_owned(),
+            result: serde_json::to_value(displayed).unwrap(),
+        };
+        assert_eq!(expected.result["derived"]["captureConfidence"], confidence);
+        let destination = tempfile::tempdir().unwrap();
+        let exported = export_observed(&bundle, destination.path(), &expected)
+            .expect("elapsed time alone must not invalidate the displayed analysis");
+        assert!(PathBuf::from(exported.bundle_path)
+            .join(super::super::DSREGCMD_TOP_LEVEL_FALLBACK_FILE)
+            .is_file());
+        assert!(
+            capture_files(root) == before,
+            "the original capture changed"
+        );
+    }
+}
+
+#[test]
 fn synthetic_shareable_publication_accepts_whole_prt_age_from_javascript() {
     let bundle = tempfile::tempdir().unwrap();
     let root = bundle.path();

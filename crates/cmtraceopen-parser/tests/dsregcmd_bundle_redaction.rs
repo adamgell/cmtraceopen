@@ -367,6 +367,99 @@ fn joininfo_registry_domain_reexports_masked_values_unchanged() {
 }
 
 #[test]
+fn registry_identity_allows_complete_quoted_password_prompt() {
+    let path = "evidence/registry/hkcu-policies.reg";
+    let prompt = r#""DisplayPrompt"="Enter Password:""#;
+    let build = r#""CurrentBuild"="22631""#;
+    for eol in ["\n", "\r\n"] {
+        let header = format!("Windows Registry Editor Version 5.00{eol}{eol}[{OS_ROOT}]{eol}");
+        let adjacent = format!("{header}{prompt}{eol}{build}{eol}");
+        assert!(project_one_artifact(path, &adjacent).contains(build));
+    }
+}
+
+#[test]
+fn registry_identity_protects_wrapped_plain_passwords() {
+    let path = "evidence/registry/hkcu-policies.reg";
+    for eol in ["\n", "\r\n"] {
+        let header = format!("Windows Registry Editor Version 5.00{eol}{eol}[{OS_ROOT}]{eol}");
+        let build = r#""CurrentBuild"="22631""#;
+        let clean = format!("{header}{build}{eol}");
+        assert_eq!(project_one_artifact(path, &clean), clean);
+        let version = r#""DisplayVersion"="23H2""#;
+        let directory = r#""InstallPath"="C:\\Tools\\access-token""#;
+        let adjacent = format!("{header}{version}{eol}{directory}{eol}{build}{eol}");
+        assert_eq!(project_one_artifact(path, &adjacent), adjacent);
+        let blank_line = format!("Password:{eol}");
+        for label in [
+            "\"Password\"=",
+            "\"Password\"=\"",
+            "[PASSWORD:",
+            "Password:",
+            blank_line.as_str(),
+            "setup.exe -Password",
+        ] {
+            for value in ["hunter2", "(hunter2)"] {
+                let published = redacted_bundle_artifacts(
+                    "AzureAdJoined : YES\n",
+                    Default::default(),
+                    vec![DsregcmdBundleArtifact {
+                        relative_path: path.into(),
+                        text: format!("{header}{label}{eol}  {value}{eol}{build}{eol}"),
+                    }],
+                    "2026-03-10T10:30:00Z".parse().unwrap(),
+                );
+                match published {
+                    Ok(files) => {
+                        assert!(
+                            !files[0].text.contains("hunter2"),
+                            "wrapped value survived {label}"
+                        );
+                        assert!(files[0].text.contains(build));
+                    }
+                    Err(error) => assert!(!error.contains("hunter2")),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn registry_identity_masks_are_independent_of_artifact_order() {
+    let child = format!(r"{JOININFO_REGISTRY_ROOT}\{JOININFO_REGISTRY_CHILD_ID}");
+    let mut source = vec![
+        DsregcmdBundleArtifact {
+            relative_path: OS_PATH.into(),
+            text: format!("[{OS_ROOT}]\n\"RegisteredOwner\"=\"Orchid\"\n"),
+        },
+        DsregcmdBundleArtifact {
+            relative_path: JOININFO_PATH.into(),
+            text: format!("[{child}]\n\"IdpDomain\"=\"Orchid\"\n"),
+        },
+    ];
+    let project = |artifacts| {
+        let published = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            artifacts,
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        )
+        .expect("both registry identities can be masked");
+        let mut by_path = std::collections::BTreeMap::new();
+        for artifact in published {
+            assert!(!artifact.text.to_ascii_lowercase().contains("orchid"));
+            by_path.insert(artifact.relative_path, artifact.text);
+        }
+        assert!(by_path[OS_PATH].contains("\"RegisteredOwner\"=\"["));
+        assert!(by_path[JOININFO_PATH].contains("\"IdpDomain\"=\"["));
+        by_path
+    };
+    let forward = project(source.clone());
+    source.reverse();
+    assert_eq!(forward, project(source));
+}
+
+#[test]
 fn registry_identity_refuses_continued_encoded_password() {
     let path = "evidence/registry/hkcu-policies.reg";
     // The wrapped-note fixture's hunter2 value as a terminated REG_EXPAND_SZ.

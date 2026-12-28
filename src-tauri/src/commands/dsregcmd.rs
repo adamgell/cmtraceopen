@@ -334,6 +334,15 @@ fn export_dsregcmd_shareable_bundle_blocking(
     if age.is_u64() && age.as_f64() == current.derived.prt_age_hours {
         snapshot["derived"]["prtAgeHours"] = age.clone();
     }
+    // An unchanged interactive capture can cross a freshness threshold while
+    // the destination picker is open. Normalize only the display comparison.
+    for field in ["captureConfidence", "captureConfidenceReason"] {
+        let displayed = &expected.result["derived"][field];
+        if !displayed.is_string() || !snapshot["derived"][field].is_string() {
+            return Err(stale());
+        }
+        snapshot["derived"][field] = displayed.clone();
+    }
     if snapshot != expected.result {
         return Err(stale());
     }

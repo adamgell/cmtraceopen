@@ -88,8 +88,8 @@ use jiff::Timestamp;
 
 use crate::intune::apps::windows::common::{
     append_caseless_char, caseless_key, redact_field_value, redact_text,
-    redact_text_with_field_spans, starts_wrapped_upn, MAX_REDACTION_TEXT_BYTES,
-    REDACTION_OVERSIZE_MARKER,
+    redact_text_with_field_spans, starts_wrapped_upn, wrapped_credential_value,
+    MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -872,10 +872,8 @@ pub fn redacted_bundle_artifacts(
             } else if is_status {
                 redact_status(&artifact.text, &projection)
             } else {
-                if path
-                    .rsplit_once('.')
-                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("reg"))
-                {
+                if is_registry_artifact(path) {
+                    check_wrapped_registry_credentials(&artifact.text)?;
                     check_encoded_registry_strings(&projection, &artifact.text)?;
                 }
                 project_artifact_text(&projection, path, &artifact.text)
@@ -1028,6 +1026,43 @@ fn check_status_outcome(
     };
     if outcome(source)? != outcome(projected)? {
         return Err(ERROR.into());
+    }
+    Ok(())
+}
+
+/// Registry assignments are projected separately. A credential split across
+/// nonblank rows would lose its label during that pass.
+fn check_wrapped_registry_credentials(text: &str) -> Result<(), String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static QUOTED_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:"(?:[^"\\\r]|\\[^\r])*"|@)[ \t]*=[ \t]*"(?:[^"\\\r]|\\[^\r])*"$"#)
+            .expect("quoted registry string assignment")
+    });
+
+    let mut previous = "";
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        if line.len() > MAX_REDACTION_TEXT_BYTES {
+            return Err("Cannot export an oversized registry row".into());
+        }
+        let row = line.trim();
+        if row.is_empty() {
+            continue;
+        }
+        // Probe the label independently of the payload's punctuation. Bracketed
+        // MSI properties require a closing bracket in the probe.
+        let probe = if previous.contains('[') { "x]" } else { "x" };
+        if wrapped_credential_value(previous, probe, 0) {
+            return Err("Cannot export a wrapped registry credential".into());
+        }
+        // A complete string can end in a prompt such as "Enter Password:".
+        previous = row
+            .strip_suffix(['"', '\''])
+            .filter(|label| label.ends_with([':', '=']) || label.ends_with(char::is_whitespace))
+            .filter(|_| !QUOTED_ASSIGNMENT.is_match(row))
+            .unwrap_or(row)
+            .trim_end();
     }
     Ok(())
 }
@@ -2042,7 +2077,7 @@ fn bundle_projection(
     }
     let mut decoded = Vec::with_capacity(artifacts.len());
     let mut json_order = Vec::new();
-    let mut registry_structure = Vec::new();
+    let mut registry_order = Vec::new();
     for artifact in artifacts {
         let path = &artifact.relative_path;
         if is_json_artifact(path) {
@@ -2059,13 +2094,18 @@ fn bundle_projection(
         } else {
             decoded.push(None);
             if is_registry_artifact(path) {
-                collect_registry_identities(
-                    &artifact.text,
-                    &mut literals,
-                    &mut registry_structure,
-                )?;
+                registry_order.push((
+                    caseless_key(&normalize_artifact_separators(path)),
+                    artifact.text.as_str(),
+                ));
             }
         }
+    }
+    // Use the same unique path keys as the output collision check.
+    registry_order.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut registry_structure = Vec::new();
+    for (_, text) in registry_order {
+        collect_registry_identities(text, &mut literals, &mut registry_structure)?;
     }
     // The first classification owns the token. Follow assembled evidence order without moving artifacts.
     json_order.sort_by_key(|(scope, _)| match scope {
