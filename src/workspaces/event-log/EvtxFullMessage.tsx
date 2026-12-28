@@ -1,0 +1,109 @@
+import { memo, useState, type ReactNode } from "react";
+import { Button } from "@fluentui/react-components";
+import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
+import type { LogEntry } from "../../types/log";
+import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { type buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
+import { normalizedProvenance, provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
+import type { EvtxRecord } from "./types";
+import { isEventOrigin, type UnifiedTimeline } from "./unified-timeline";
+
+// Match diagnosis_display_text_prefix when a scalar boundary splits a masking token.
+function summaryCut(value: string, prefix: string) {
+  const start = prefix.lastIndexOf("[");
+  if (start >= 0) {
+    const token = /\[(?:redacted|[a-z]+:[0-9a-fA-F]{16})\]/y;
+    token.lastIndex = start;
+    const marker = token.exec(value)?.[0];
+    if (marker && token.lastIndex > prefix.length) return { prefix: prefix.slice(0, start), marker };
+  }
+  return { prefix, marker: "" };
+}
+
+// Expand only a native summary reproduced exactly from its ordered source fields.
+function clippedMessage(record: EvtxRecord): (() => string) | null {
+  const fields = record.eventData.slice(0, 5);
+  if (fields.filter(({ name }) => name === "Message").length !== 1) return null;
+  let clipped = false;
+  const parts = fields.map(({ name, value }) => {
+    const scalars = Array.from(value.slice(0, 162));
+    if (scalars.length <= 80) return `${name}: ${value}`;
+    if (name === "Message") clipped = true;
+    const { prefix, marker } = summaryCut(value, scalars.slice(0, 77).join(""));
+    if (!marker || marker.length > 77) return `${name}: ${prefix}...`;
+    const shorter = scalars.slice(0, 77 - marker.length).join("");
+    return `${name}: ${summaryCut(prefix, shorter).prefix}...${marker}`;
+  });
+  if (!clipped || parts.join("; ") !== record.message) return null;
+  return () => fields.map(({ name, value }, i) =>
+    name === "Message" ? `${name}: ${value}` : parts[i],
+  ).join("; ");
+}
+
+interface MessageInput {
+  row: UnifiedTimeline["unplaced"][number];
+  records: ReturnType<typeof buildOriginIndex> | undefined;
+  entries: readonly LogEntry[] | undefined;
+}
+
+function archivedComponentMatches(component: string | null, provider: string): boolean {
+  if (provenanceAgrees(component, provider)) return true;
+  // Native log components preserve case when compacted after normalization.
+  const normalized = normalizedProvenance(provider);
+  return normalized !== null && component === boundUtf8WithDigest(normalized, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+}
+
+function localMessage({ row, records, entries }: MessageInput): (() => string) | null {
+  const { origin, logInput } = row;
+  const original = (message: string) => message !== row.message ? () => message : null;
+  if (isEventOrigin(origin)) {
+    const record = records && !logInput && soleRecordForOrigin(origin, records);
+    if (!record || record.timestampEpoch !== null) return null;
+    return clippedMessage(record) ?? original(record.message);
+  }
+  if (!logInput || !Number.isSafeInteger(logInput.ordinal) || logInput.ordinal < 0 ||
+      !Number.isSafeInteger(origin.recordId) || origin.recordId < 0) return null;
+  if (logInput.kind === "record") {
+    const record = records?.inputs?.[logInput.ordinal];
+    if (record?.originKind !== "log" || record.timestampEpoch !== null ||
+        record.eventRecordId !== origin.recordId || origin.line !== Math.min(record.eventRecordId, 0xffff_ffff) ||
+        !timelineTextMatches(origin.file, record.sourceLabel) || !timelineTextMatches(origin.source, record.sourceLabel) ||
+        !provenanceAgrees(origin.machine, record.computer) || !archivedComponentMatches(origin.component, record.provider)) return null;
+    return original(record.message);
+  }
+  if (logInput.kind !== "entry") return null;
+  const entry = entries?.[logInput.ordinal];
+  if (!entry || entry.timestamp !== null || (entry.sourceRecordId ?? entry.id) !== origin.recordId ||
+      entry.lineNumber !== origin.line || origin.machine !== null) return null;
+  const component = entry.component === null ? null
+    : boundUtf8WithDigest(entry.component, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
+  if (component !== origin.component) return null;
+  const file = entry.retiredSource?.path ?? entry.filePath;
+  if (!timelineTextMatches(origin.file, file) || !timelineTextMatches(origin.source, entry.sourceFile ?? file)) return null;
+  return original(entry.message);
+}
+
+export function messagePreview(message: string) {
+  return <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message}</div>;
+}
+
+export const FullMessage = memo(function FullMessage(input: MessageInput & { preview?: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const read = localMessage(input);
+  const preview = input.preview ?? messagePreview(input.row.message);
+  if (!read) return preview;
+  return (
+    <>
+      {!open && preview}
+      <Button size="small" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? "Hide full message" : "Show full message"}
+      </Button>
+      {open && (
+        <div role="region" aria-label="Full message" tabIndex={0}
+          style={{ flexBasis: "100%", minWidth: 0, maxHeight: "16rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+          {read()}
+        </div>
+      )}
+    </>
+  );
+});

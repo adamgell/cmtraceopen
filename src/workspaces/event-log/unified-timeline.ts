@@ -596,6 +596,13 @@ export function originDetail(origin: TimelineOrigin): string {
   ]
     .filter((part): part is string => part !== null)
     .join(" / ");
+  const record = eventRecordLabel(origin) ?? "missing";
+  const event = origin.eventIdMissing ? "(no event ID)" : `event ${origin.eventId}`;
+  return `${origin.channel} / ${origin.provider} / ${event} / record ${record} / ${provenance}`;
+}
+
+/** Display label for an event record, or null when the ID is missing. */
+export function eventRecordLabel(origin: Extract<TimelineOrigin, { kind: "event" }>): string | null {
   const textId = origin.recordIdText?.trim();
   let exactId: string | null = null;
   if (textId && /^\d+$/.test(textId)) {
@@ -605,15 +612,11 @@ export function originDetail(origin: TimelineOrigin): string {
       exactId = null;
     }
   }
-  const record =
-    exactId ??
-    (origin.recordId === 0
-      ? "missing"
-      : Number.isSafeInteger(origin.recordId)
-        ? String(origin.recordId)
-        : "unavailable (see stable identity)");
-  const event = origin.eventIdMissing ? "(no event ID)" : `event ${origin.eventId}`;
-  return `${origin.channel} / ${origin.provider} / ${event} / record ${record} / ${provenance}`;
+  if (exactId !== null) return exactId;
+  if (origin.recordId === 0) return null;
+  return Number.isSafeInteger(origin.recordId)
+    ? String(origin.recordId)
+    : "unavailable (see stable identity)";
 }
 
 /** Human-readable summary of what could not be placed.
