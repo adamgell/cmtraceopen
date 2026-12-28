@@ -16,6 +16,7 @@ import type {
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import type { CorrelationLoadDeps } from "./evtx-correlation-load";
 import { recordFor } from "./evtx-correlation-test-fixtures";
+import { describeUnplaced, unplacedCopyText } from "./evtx-unplaced";
 import type { EvtxRecord } from "./types";
 import {
   CORRELATION_SETTLE_MS,
@@ -1336,6 +1337,104 @@ describe("items (the Correlation view and the Chains tab)", () => {
     const second = renderHook(() => useEvtxCorrelation(cutProps));
     await waitFor(() => expect(second.result.current.stage).toBe("ready"));
     expect(second.result.current.unplaced.unplacedListComplete).toBe(false);
+  });
+});
+
+describe("the displayed Not placed list", () => {
+  it.each(["edgesOnly", "ready"])("rechecks the unplaced total when a status update reuses the page from %s", async (stage) => {
+    const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]] });
+    const first = session.props({ needItems: stage === "ready" });
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: first,
+    });
+    await waitFor(() => expect(result.current.stage).toBe(stage));
+    expect(result.current.unplacedList).toEqual({ items: [], total: 0 });
+
+    rerender({ ...first, needItems: true, status: { ...session.status(), totalUnplaced: 1 } });
+    await waitFor(() => {
+      expect(result.current.stage).toBe("ready");
+      expect(result.current.unplacedList).toEqual({ items: [], total: null });
+    });
+    expect(result.current.unplaced.unplacedListComplete).toBe(false);
+  });
+
+  it.each(["status", "preview"])("withdraws a contradicted unplaced total while an origin lookup is blocked (%s)", async (change) => {
+    const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], unplacedCount: 2, totalUnplaced: 1 });
+    session.originGate = gate();
+    const replacement = session.page();
+    const page = { ...replacement, unplacedPreview: replacement.unplacedPreview.slice(0, 1) };
+    const first = session.props({ initialPage: page, needItems: true });
+    const commits: ReturnType<typeof useEvtxCorrelation>[] = [];
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => {
+      const data = useEvtxCorrelation(props);
+      useLayoutEffect(() => {
+        commits.push(data);
+      });
+      return data;
+    }, { initialProps: first });
+    await waitFor(() => expect(session.originCalls).toHaveLength(1));
+    expect(result.current.unplacedList?.total).toBe(1);
+    expect(result.current.unplaced.unplacedListComplete).toBe(true);
+
+    const next = change === "status"
+      ? { ...first, status: { ...session.status(), totalUnplaced: 2 } }
+      : { ...first, initialPage: replacement };
+    commits.length = 0;
+    rerender(next);
+    expect(commits.length).toBeGreaterThan(0);
+    expect(session.originCalls).toHaveLength(1);
+    act(() => session.originGate?.open());
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplacedList).toEqual({ items: next.initialPage?.unplacedPreview, total: null });
+    for (const { unplacedList, unplaced } of commits) {
+      expect(unplacedList?.total ?? null).toBeNull();
+      expect(unplaced.unplacedListComplete).toBe(false);
+      expect(unplacedCopyText(describeUnplaced(unplacedList))).toContain("is not known.");
+    }
+  });
+
+  it("keeps the preview and key with the displayed model across refreshes", async () => {
+    const one = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount: 1, totalUnplaced: 4 });
+    const two = new FakeSession({
+      id: "00000000-0000-4000-8000-0000000008a2", itemCount: 2_500, pairs: [[5, 1_200]],
+    });
+    const page = one.page();
+    page.unplacedPreview = page.unplacedPreview.map((item) => ({ ...item, messageProjected: true }));
+    const first = one.props({ initialPage: page });
+    const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+      initialProps: first,
+    });
+    await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+    const list = { items: page.unplacedPreview, total: 4 };
+    expect(result.current.unplacedList).toEqual(list);
+    rerender({ ...first, needItems: true });
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplacedList).toEqual(list);
+
+    rerender({ ...NONE, pending: true });
+    expect(result.current.unplacedList).toEqual(list);
+    two.originGate = gate();
+    rerender(two.props({ needItems: true }));
+    await waitFor(() => expect(result.current.counts?.builtFor).toBe(`${two.id}:1`));
+    expect(result.current).toMatchObject({ builtFor: `${one.id}:1`, updating: true, unplacedList: list });
+    act(() => two.originGate?.open());
+    await waitFor(() => expect(result.current.builtFor).toBe(`${two.id}:1`));
+    expect(result.current.unplacedList).toEqual({ items: [], total: 0 });
+    rerender(two.props({ initialPage: page }));
+    expect(result.current.unplacedList).toBeNull();
+    expect(result.current.builtFor).toBeNull();
+  });
+
+  it.each([
+    [0, 0, 1], [2, 1, 1], [2, 2, 5], [2, 3, 2], [0, Number.NaN, 0], [0, 1.5, 1.5],
+  ])("preserves %i rows but reports unknown for page %s and status %s", async (unplacedCount, totalUnplaced, status) => {
+    const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], unplacedCount, totalUnplaced: status });
+    const initialPage = { ...session.page(), totalUnplaced };
+    const props = session.props({ initialPage, needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.unplacedList).toEqual({ items: initialPage.unplacedPreview, total: null });
+    expect(result.current.unplaced.unplacedListComplete).toBe(false);
   });
 });
 

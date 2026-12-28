@@ -135,6 +135,7 @@ export interface DataOptions {
   scan?: Partial<EvtxCorrelationData["scan"]>;
   nextScan?: EvtxCorrelationData["nextScan"];
   unplaced?: Partial<EvtxCorrelationData["unplaced"]>;
+  unplacedList?: EvtxCorrelationData["unplacedList"];
   edgeState?: Partial<EvtxCorrelationData["edges"]>;
   error?: string | null;
   retry?: () => void;
@@ -215,6 +216,7 @@ export function makeData(options: DataOptions): EvtxCorrelationData {
       ...options.unplaced,
     },
     linkPartners: linkPartnerCounts(model.linkedPairs),
+    unplacedList: options.unplacedList ?? null,
     counts: options.counts === undefined ? makeCounts(options) : options.counts,
     updating: options.updating ?? false,
     error: options.error ?? null,
