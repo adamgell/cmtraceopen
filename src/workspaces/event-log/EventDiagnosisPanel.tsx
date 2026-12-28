@@ -225,7 +225,8 @@ function evidenceLabel(evidence: DiagnosisEvidence, includeOrigin = false): stri
   if (value && typeof value === "object") {
     const details = Object.entries(value)
       .filter(
-        ([, field]) => typeof field === "string" || typeof field === "number",
+        ([key, field]) =>
+          key !== "archiveRecordIndex" && (typeof field === "string" || typeof field === "number"),
       )
       .map(([field, fieldValue]) => `${field}=${String(fieldValue)}`)
       .join(", ");

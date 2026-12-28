@@ -151,6 +151,78 @@ fn assert_record_index(reference: &EvidenceRef, expected: Option<usize>) {
 }
 
 #[test]
+fn archive_text_diagnosis_keeps_session_ordinals_across_appends() {
+    for collision in [true, false] {
+        let mut session = EventLogAnalysisSession::new("archive-ordinal".into());
+        let mut archive = record(73, 7, "Enrollment failed with error 0x80070005");
+        archive.origin_kind = EvtxOriginKind::Log;
+        archive.source_label = "App.log".into();
+        let mut standalone = evtx_log_entry(archive.clone());
+        standalone.message = "Standalone failed with error 0x80070005".into();
+        let entries = if collision { vec![standalone] } else { vec![] };
+        session
+            .append(vec![record(42, 20, "ordinary")], entries)
+            .unwrap();
+        session.append(vec![archive], vec![]).unwrap();
+        session.finalize().unwrap();
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+
+        let index = |reference: &EvidenceRef| {
+            let wire = serde_json::to_value(reference).unwrap();
+            assert_eq!(wire["kind"], "textLog");
+            assert_eq!(wire["value"]["entryId"], 73);
+            wire["value"]["archiveRecordIndex"].as_u64()
+        };
+        let direct = |prefix: &str| {
+            let finding = summary
+                .findings
+                .iter()
+                .find(|finding| finding.summary.starts_with(prefix))
+                .unwrap();
+            index(&finding.evidence[0])
+        };
+        if collision {
+            assert_eq!(direct("Standalone"), None);
+        }
+        assert_eq!(direct("Enrollment"), Some(1));
+        assert_eq!(summary.evidence.len(), 1);
+        assert_eq!(index(&summary.evidence[0]), (!collision).then_some(1));
+    }
+}
+
+#[test]
+fn archive_text_diagnosis_withholds_ordinals_for_invalid_record_identity() {
+    for (numeric, text) in [
+        (73, "74"),
+        (73, "not-decimal"),
+        (9_007_199_254_740_992, "73"),
+    ] {
+        let mut archive = record(73, 7, "Enrollment failed with error 0x80070005");
+        archive.origin_kind = EvtxOriginKind::Log;
+        archive.source_label = "App.log".into();
+        archive.event_record_id = numeric;
+        archive.event_record_id_text = Some(text.into());
+        let session = finalized_session(vec![archive]);
+        let summary = session.diagnosis_snapshot().unwrap().summarize(Vec::new());
+        let finding = summary
+            .findings
+            .iter()
+            .find(|finding| finding.summary.starts_with("Enrollment"))
+            .expect("the archive diagnostic must survive an invalid identity");
+
+        for evidence in [&finding.evidence, &summary.evidence] {
+            let [EvidenceRef::TextLog(reference)] = evidence.as_slice() else {
+                panic!("expected one text-log citation for {text}");
+            };
+            assert_eq!(
+                reference.archive_record_index, None,
+                "record ID text {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn diagnosis_input_record_index_counts_records_across_appends_and_skips() {
     let mut session = EventLogAnalysisSession::new("test-session".into());
     let mut malformed = mdm_success_record(2);
