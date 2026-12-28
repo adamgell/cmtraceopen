@@ -662,9 +662,9 @@ fn extract_columns(head: &str, layout: &[PortalConsoleColumn]) -> Option<Columns
                 .get_or_insert_with(|| category.as_str().to_string());
         }
         columns.message = captures["text"].to_string();
-    } else if message_body.is_empty() || columns.category.is_some() {
-        // A nonempty bare message is valid in v1. In v2 only a delimited process
-        // proves where the explicit category ends and the message begins.
+    } else if columns.category.is_some() {
+        // V2 needs a process delimiter on the head to prove where Category ends.
+        // A V1 message can be empty or start on a continuation line.
         return None;
     }
 

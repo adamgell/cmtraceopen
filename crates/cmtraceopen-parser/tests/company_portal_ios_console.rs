@@ -440,6 +440,52 @@ Timestamp                       Thread     Type        Activity             PID 
 // ---------------------------------------------------------------------------
 
 #[test]
+fn item06_v1_continuation_after_ttl_keeps_time_without_inferring_a_process() {
+    let row = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    let tail = "  CompanyPortal: text on the next line";
+    for end in ["", "\n"] {
+        let head = prefix.trim_end();
+        let input = format!("{CONSOLE_HEADER}\n{head}\n{tail}{end}");
+        let capture = parse_console_export(&input);
+        let record = record_at(&capture, 0);
+        assert_eq!(record.parse_state, PortalConsoleParseState::Parsed);
+        assert!(record.timestamp.normalized_utc.is_some());
+        assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+        assert_eq!(record.source.process, None);
+        assert_eq!(record.continuation_line_count, 1);
+        assert_eq!(message_of(record), format!("\n{tail}"));
+        assert_eq!(record.raw_text, format!("{head}\n{tail}"));
+        assert!(capture.coverage.is_empty());
+    }
+}
+
+#[test]
+fn item06_terminated_v1_row_without_text_keeps_its_timestamp() {
+    let row = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    let head = prefix.trim_end();
+    let capture = parse_console_export(&format!("{CONSOLE_HEADER}\n{head}\n"));
+    let record = record_at(&capture, 0);
+    assert_eq!(record.parse_state, PortalConsoleParseState::Parsed);
+    assert!(record.timestamp.normalized_utc.is_some());
+    assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(message_of(record), "");
+    assert_eq!(record.raw_text, head);
+}
+
+#[test]
+fn item06_v2_continuation_cannot_supply_a_missing_head_delimiter() {
+    let (prefix, _) = V2_EMPTY_CATEGORY.split_once("CompanyPortal:").unwrap();
+    let input = format!("{V2_HEADER}\n{prefix}Enrollment\n  CompanyPortal: next line\n");
+    let capture = parse_console_export(&input);
+    let record = record_at(&capture, 0);
+    assert_eq!(record.parse_state, PortalConsoleParseState::Malformed);
+    assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(record.continuation_line_count, 1);
+}
+
+#[test]
 fn item06_final_row_ending_at_ttl_has_no_source_and_visible_coverage() {
     let mut lines = SUPPORTED_BASELINE.lines();
     let header = lines.next().unwrap();
