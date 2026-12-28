@@ -22,7 +22,7 @@
  *
  * `evtx-throttle.ts` is not used: it is a throttle, not a debounce, and stays as it is.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
 import type { EvtxRecord } from "./types";
 import { CorrelationLoadCancelled, messageOf, sessionKeyOf } from "./evtx-correlation-load";
@@ -68,39 +68,48 @@ interface CorrelationWindowRead {
 }
 
 export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOptions): EvtxCorrelationWindowState {
-  const { status, centerMs, halfWidthMs, active } = options;
-  const selection = options.widening?.selection ?? null;
+  const { status, centerMs, halfWidthMs, active, widening } = options;
+  const selection = widening?.selection ?? null;
   const selectionSettleMs = options.selectionSettleMs ?? CORRELATION_SELECTION_SETTLE_MS;
   const sessionSettleMs = options.sessionSettleMs ?? CORRELATION_SETTLE_MS;
   const key = sessionKeyOf(status);
-  const statusRef = useRef(status);
-  statusRef.current = status;
-  const depsRef = useRef(options.deps);
-  depsRef.current = options.deps;
-  const wideningRef = useRef(options.widening);
-  wideningRef.current = options.widening;
 
   const [read, setRead] = useState<CorrelationWindowRead | null>(null);
   const [reading, setReading] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const generationRef = useRef(0);
   const readRef = useRef<CorrelationWindowRead | null>(null);
-  const requestedKeyRef = useRef<string | null>(null);
-  const retryRef = useRef(false);
+  const sessionRef = useRef<{ key: string; readyAt: number } | null>(null);
+  const request = useMemo(
+    () => ({ active, key, centerMs, halfWidthMs, selection }),
+    [active, key, centerMs, halfWidthMs, selection],
+  );
+  const retryRef = useRef<{ request: typeof request; pending: boolean } | null>(null);
 
   useEffect(() => {
+    // Consume a retry even when the same commit hides or replaces its request.
+    const current = retryRef.current;
+    const retrying = current?.request === request && current.pending;
+    retryRef.current = null;
     const generation = (generationRef.current += 1);
     const cancelled = () => generationRef.current !== generation;
     const stop = () => {
       generationRef.current += 1;
     };
-    const current = statusRef.current;
-    if (!active || key === null || current === null || centerMs === null) {
+    if (key === null || status === null) {
       setReading(false);
       return stop;
     }
-    const retrying = retryRef.current;
-    retryRef.current = false;
+    // A revision starts settling even while hidden or without a selected instant.
+    const now = performance.now();
+    const session = sessionRef.current;
+    const readyAt = session && session.key !== key ? now + sessionSettleMs : session?.readyAt ?? 0;
+    sessionRef.current = { key, readyAt };
+    if (!active || centerMs === null) {
+      setReading(false);
+      return stop;
+    }
+    retryRef.current = { request, pending: false };
     const previous = readRef.current;
     if (
       !retrying &&
@@ -112,26 +121,25 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
       previous.window.sessionKey === key &&
       previous.window.centerMs === centerMs
     ) {
+      sessionRef.current = { key, readyAt: 0 };
       setReading(false);
       return stop;
     }
 
-    const sessionChanged = requestedKeyRef.current !== null && requestedKeyRef.current !== key;
-    const settle = retrying ? 0 : sessionChanged ? sessionSettleMs : selectionSettleMs;
-    const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...depsRef.current };
+    const settle = retrying ? 0 : Math.max(selectionSettleMs, Math.ceil(readyAt - now));
+    const deps = { ...DEFAULT_CORRELATION_WINDOW_DEPS, ...options.deps };
     setReading(true);
     void (async () => {
       try {
         await deps.sleep(settle);
         if (cancelled()) return;
-        requestedKeyRef.current = key;
         const result = await loadCorrelationWindow({
-          status: current,
+          status,
           centerMs,
           halfWidthMs,
           isCancelled: cancelled,
           deps,
-          widening: wideningRef.current,
+          widening,
         });
         if (cancelled()) return;
         const completed = { window: result, requestedWidthMs: halfWidthMs, selection };
@@ -162,15 +170,17 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
       }
     })();
     return stop;
-    // `status` is read through its key: a new object for the same session and revision is the same
-    // session, and the settle constants and deps are read when the request starts.
+    // The session key and selection identify the request. Capture its widening predicate,
+    // settle times and dependencies from the same committed render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, key, centerMs, halfWidthMs, selection, retryNonce]);
+  }, [request, retryNonce]);
 
   const retry = useCallback(() => {
-    retryRef.current = true;
+    const current = retryRef.current;
+    if (current?.request !== request) return;
+    current.pending = true;
     setRetryNonce((nonce) => nonce + 1);
-  }, []);
+  }, [request]);
 
   return { window: read?.selection === selection ? read.window : null, reading, retry };
 }

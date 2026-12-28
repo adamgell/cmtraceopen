@@ -6,6 +6,8 @@
  * interval, the continuation, the byte budget) are evtx-correlation-window.test.ts's.
  */
 import { act, renderHook } from "@testing-library/react";
+import { startTransition, useState } from "react";
+import { eventItem, recordFor } from "./evtx-correlation-test-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EventLogAnalysisTimelineWindow } from "../../lib/commands";
 import { sessionKeyOf } from "./evtx-correlation-load";
@@ -225,6 +227,49 @@ describe("the debounce (150 ms for a selection, the session settle for a session
     expect(fake.calls).toHaveLength(2);
   });
 
+  it.each([
+    { moveAt: null, dueAt: CORRELATION_SETTLE_MS },
+    { moveAt: 100, dueAt: CORRELATION_SETTLE_MS },
+    { moveAt: 400, dueAt: 400 + SELECTION_SETTLE_MS },
+  ])("settles a revision published before the first read (selection move at $moveAt ms)", async ({ moveAt, dueAt }) => {
+    const { fake, update, view } = setup();
+    await advance(SELECTION_SETTLE_MS - 1);
+    fake.setRevision(3);
+    update({ status: { sessionId: SESSION, revision: 3 } });
+    const centerMs = moveAt === null ? CENTER : CENTER + 1_000;
+    if (moveAt !== null) {
+      await advance(moveAt);
+      update({ centerMs });
+    }
+    await advance(dueAt - (moveAt ?? 0) - 1);
+    expect(fake.queryWindow).not.toHaveBeenCalled();
+    await advance(1);
+    expect(fake.queryWindow).toHaveBeenCalledTimes(1);
+    expect(view.result.current.window).toMatchObject({ sessionKey: `${SESSION}:3`, centerMs, error: null });
+  });
+
+  it.each([
+    { hidden: true, openAt: 100 },
+    { hidden: false, openAt: 100 },
+    { hidden: true, openAt: 400 },
+    { hidden: false, openAt: 400 },
+    { hidden: true, openAt: 600 },
+    { hidden: false, openAt: 600 },
+  ])("settles a revision published before eligibility (hidden=$hidden, eligible at $openAt ms)", async ({ hidden, openAt }) => {
+    const { fake, update, view } = setup(hidden ? { active: false } : { centerMs: null });
+    await advance(100);
+    fake.setRevision(3);
+    update({ status: { sessionId: SESSION, revision: 3 } });
+    await advance(openAt);
+    expect(fake.queryWindow).not.toHaveBeenCalled();
+    update({ active: true, centerMs: CENTER });
+    await advance(Math.max(CORRELATION_SETTLE_MS - openAt, SELECTION_SETTLE_MS) - 1);
+    expect(fake.queryWindow).not.toHaveBeenCalled();
+    await advance(1);
+    expect(fake.queryWindow).toHaveBeenCalledTimes(1);
+    expect(view.result.current.window).toMatchObject({ sessionKey: `${SESSION}:3`, centerMs: CENTER, error: null });
+  });
+
   it("reads only the newest of several session changes", async () => {
     const { fake, update } = setup();
     await advance(SELECTION_SETTLE_MS);
@@ -236,7 +281,9 @@ describe("the debounce (150 ms for a selection, the session settle for a session
     expect(fake.calls).toHaveLength(1);
     await advance(100);
     expect(fake.calls).toHaveLength(2);
-    expect(sessionKeyOf({ sessionId: fake.calls[1]!.sessionId, revision: 5 })).toBe(`${SESSION}:5`);
+    const second = fake.calls[1];
+    if (!second) throw new Error("Expected a second window query");
+    expect(sessionKeyOf({ sessionId: second.sessionId, revision: 5 })).toBe(`${SESSION}:5`);
   });
 });
 
@@ -295,9 +342,11 @@ describe("a superseded read", () => {
     await advance(SELECTION_SETTLE_MS);
     expect(fake.calls).toHaveLength(2);
     // The newer reply arrives first, then the older one.
-    await act(async () => fake.pending[1]!.resolve());
+    const [older, newer] = fake.pending;
+    if (!older || !newer) throw new Error("Expected two deferred window replies");
+    await act(async () => newer.resolve());
     expect(view.result.current.window?.centerMs).toBe(CENTER + 20_000);
-    await act(async () => fake.pending[0]!.resolve());
+    await act(async () => older.resolve());
     await advance(CORRELATION_SETTLE_MS);
     expect(view.result.current.window?.centerMs).toBe(CENTER + 20_000);
     expect(view.result.current.reading).toBe(false);
@@ -325,7 +374,133 @@ describe("a superseded read", () => {
   });
 });
 
+describe("Details widening at the same timestamp", () => {
+  const narrow = 5_000;
+  const rows = Array.from({ length: 13 }, (_, i) => eventItem(i + 1, i < 12 ? CENTER : CENTER + 6_000));
+  function request(n: number): NonNullable<WindowOptions["widening"]> {
+    const selection = { ...recordFor(n), timestampEpoch: CENTER };
+    return {
+      selection,
+      narrowHalfWidthsMs: [narrow],
+      hasEnough: ({ items }) => items.filter(({ origin }) =>
+        origin.kind !== "event" || origin.recordId !== selection.eventRecordId
+      ).length >= 12,
+    };
+  }
+  const filtered = request(14);
+  const included = request(1);
+
+  function timeline(failWide = false) {
+    const queryWindow = vi.fn(async (id: string, start: number, end: number) => {
+      if (failWide && end === CENTER + HALF) throw new Error("read timed out");
+      const items = rows.filter((row) => row.timestampMs >= start && row.timestampMs <= end);
+      return {
+        ...replyFor(id, STATUS.revision, start, end), items, totalItems: rows.length,
+        windowItems: items.length, windowItemsBeforeCenter: 0, serializedBytes: JSON.stringify(items).length,
+      };
+    });
+    return { deps: { queryWindow }, recover: () => { failWide = false; } };
+  }
+
+  it("hides the prior result and widens when excluding the new selection leaves eleven rows", async () => {
+    const { deps } = timeline();
+    const { update, view } = setup({ deps, widening: filtered });
+    await advance(SELECTION_SETTLE_MS);
+    expect(view.result.current.window?.halfWidthMs).toBe(narrow);
+    update({ widening: included });
+    expect(view.result.current.window).toBeNull();
+    await advance(SELECTION_SETTLE_MS);
+    expect(view.result.current.window).toMatchObject({ halfWidthMs: HALF, windowItems: 13, calls: 2 });
+  });
+
+  it("discards a retry batched with a different selection at the same instant", async () => {
+    const { deps, recover } = timeline(true);
+    const { update, view } = setup({ deps, widening: included });
+    await advance(SELECTION_SETTLE_MS + 10_000);
+    expect(view.result.current.window?.stoppedBy).toBe("error");
+    const before = deps.queryWindow.mock.calls.length;
+    recover();
+    act(() => {
+      view.result.current.retry();
+      update({ widening: filtered });
+    });
+    await advance(SELECTION_SETTLE_MS - 1);
+    expect(deps.queryWindow).toHaveBeenCalledTimes(before);
+    await advance(1);
+    expect(deps.queryWindow).toHaveBeenCalledTimes(before + 1);
+    expect(view.result.current.window).toMatchObject({ halfWidthMs: narrow, error: null });
+  });
+
+  it("retries on reopen after a failed wider query retained the narrow rows", async () => {
+    const { deps, recover } = timeline(true);
+    const { update, view } = setup({ deps, widening: included });
+    await advance(SELECTION_SETTLE_MS + 10_000);
+    expect(view.result.current.window).toMatchObject({ windowItems: 12, stoppedBy: "error" });
+    expect(deps.queryWindow.mock.calls.length).toBeLessThanOrEqual(6);
+    update({ active: false });
+    recover();
+    update({ active: true });
+    await advance(SELECTION_SETTLE_MS);
+    expect(view.result.current.window).toMatchObject({ windowItems: 13, error: null, calls: 2 });
+  });
+
+  it("keeps the visible selection's predicate while the next selection suspends", async () => {
+    const { deps } = timeline();
+    const pending = new Promise<never>(() => {});
+    const suspend = vi.fn(() => { throw pending; });
+    const { result } = renderHook(() => {
+      const [next, setNext] = useState(false);
+      const state = useEvtxCorrelationWindow({
+        status: STATUS, centerMs: CENTER, halfWidthMs: HALF, active: true, deps,
+        widening: next ? included : filtered,
+      });
+      if (next) suspend();
+      return { ...state, setNext };
+    });
+    await act(async () => { startTransition(() => result.current.setNext(true)); });
+    expect(suspend).toHaveBeenCalled();
+    await advance(SELECTION_SETTLE_MS);
+    expect(result.current.window).toMatchObject({ halfWidthMs: narrow, calls: 1 });
+  });
+});
+
 describe("a failed read and Retry", () => {
+  it.each([
+    { cause: "collapse", change: { active: false } },
+    { cause: "no instant", change: { centerMs: null } },
+    { cause: "no session", change: { status: null } },
+    { cause: "new instant", change: { centerMs: CENTER + 1_000 } },
+    { cause: "new width", change: { halfWidthMs: 30_000 } },
+    { cause: "new revision", change: { status: { sessionId: SESSION, revision: 3 } } },
+  ])("discards a retry batched with $cause", async ({ change }) => {
+    const { fake, view, update, props } = setup();
+    fake.fail();
+    await advance(SELECTION_SETTLE_MS + 10_000);
+    expect(view.result.current.window?.error).toMatch(/not found/);
+    const before = fake.calls.length;
+    fake.answerNow();
+    const revision = change.status?.revision ?? STATUS.revision;
+    fake.setRevision(revision);
+    act(() => {
+      view.result.current.retry();
+      update(change);
+    });
+    if (!props.active || props.centerMs === null || props.status === null) {
+      await advance(CORRELATION_SETTLE_MS);
+      expect(fake.calls).toHaveLength(before);
+      expect(view.result.current.reading).toBe(false);
+      update({ active: true, centerMs: CENTER, status: STATUS });
+    }
+    const wait = revision === STATUS.revision ? SELECTION_SETTLE_MS : CORRELATION_SETTLE_MS;
+    await advance(wait - 1);
+    expect(fake.calls).toHaveLength(before);
+    await advance(1);
+    expect(fake.calls).toHaveLength(before + 1);
+    expect(view.result.current.window).toMatchObject({
+      sessionKey: `${SESSION}:${revision}`, centerMs: props.centerMs, halfWidthMs: props.halfWidthMs, error: null,
+    });
+  });
+
   it("is asked again when the surface is reopened, since a failure answers nothing", async () => {
     const { fake, update, view } = setup();
     fake.fail();
