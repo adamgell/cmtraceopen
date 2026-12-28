@@ -3,6 +3,7 @@ import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
   CORRELATION_CHAIN_RENDER_LIMIT,
   buildCorrelationChains,
+  buildReportChains,
   linkedTimelinePairs,
   timelineLinkObservation,
   type CorrelationChain,
@@ -551,6 +552,20 @@ describe("collapse key clauses", () => {
 });
 
 describe("contradicting observations on one pair", () => {
+  it("keeps a blank bridge from reconnecting a vetoed pair in the report and on screen", () => {
+    const timelineEdges = [
+      tEdge("direct", "a", "b", "exact"),
+      tEdge("left", "a", "   ", "exact"),
+      tEdge("valid", "b", "c", "exact"),
+      tEdge("right", "   ", "b", "candidate"),
+      tEdge("veto", "b", "a", "ambiguous"),
+    ];
+    expect(build({ timelineEdges }).linkedPairs).toEqual([{ left: "b", right: "c", strength: "exact" }]);
+    expect(buildReportChains(timelineEdges)).toEqual([
+      { members: ["b", "c"], strength: "exact", edgeOffsets: [2] },
+    ]);
+  });
+
   it("lets an ambiguous observation veto an exact one", () => {
     const model = build({
       timelineEdges: [
@@ -1663,5 +1678,30 @@ describe("linkedPairs, the uncapped reduced pair list the links index counts fro
       .map((edge) => `${edge.left}+${edge.right}:${edge.strength}`)
       .sort();
     expect(pairsOf(model).sort()).toEqual(fromChains);
+  });
+});
+
+describe("Markdown report chains", () => {
+  it("preserves original offsets, weakens a repeated pair and honors later vetoes", () => {
+    const edges = [
+      tEdge("one", "a", "b", "exact"),
+      tEdge("two", "c", "d", "exact"),
+      tEdge("three", "d", "e", "exact"),
+      tEdge("veto", "b", "a", "ambiguous"),
+      tEdge("weak", "d", "c", "candidate"),
+    ];
+    expect(buildReportChains(edges)).toEqual([
+      { strength: "candidate", members: ["c", "d", "e"], edgeOffsets: [1, 2, 4] },
+    ]);
+  });
+
+  it("does not apply the 100-row display limit to report evidence", () => {
+    const edges = Array.from({ length: 101 }, (_, i) =>
+      tEdge(String(i), `a${i}`, `b${i}`, "exact"),
+    );
+    expect(buildReportChains(edges)).toHaveLength(101);
+    expect(buildReportChains(edges)).toContainEqual({
+      strength: "exact", members: ["a100", "b100"], edgeOffsets: [100],
+    });
   });
 });

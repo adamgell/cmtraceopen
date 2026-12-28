@@ -6,6 +6,7 @@ import {
   EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
   projectDiagnosisCoverageGaps,
 } from "./diagnosis-coverage-transport";
+import { buildReportChains } from "../workspaces/event-log/evtx-correlation-chains";
 import type {
   AggregateParseResult,
   FolderListingResult,
@@ -2851,6 +2852,68 @@ export async function diagnoseEventLogAnalysisSession(
   });
 }
 
+export interface EventLogAnalysisReportInput {
+  sessionId: string;
+  revision: number;
+  totalEdges: number;
+  inputOrdinals: number[];
+  scope: {
+    sourceMode: "live" | "files" | "remote";
+    window: [number, number] | null;
+    eventSince?: number;
+    filters: ("channel" | "level" | "eventId" | "search" | "quickFilter" | "recordScope")[];
+  };
+  coverageGaps: EvtxCoverageGap[];
+}
+
+export async function renderEventLogAnalysisReport(
+  input: EventLogAnalysisReportInput,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const { sessionId, revision, totalEdges, inputOrdinals, coverageGaps } = input;
+  const { sourceMode, window, eventSince, filters } = input.scope;
+  if (eventSince !== undefined && !Number.isSafeInteger(eventSince)) {
+    throw new Error("Invalid report event boundary");
+  }
+  if (!Number.isSafeInteger(totalEdges) || totalEdges < 0) {
+    throw new Error("Invalid report edge count");
+  }
+  // A later observation can invalidate a link on an earlier page. The edge
+  // decoder enforces forward progress and validates the continuation offset.
+  const edges: TimelineCorrelationEdge[] = [];
+  while (edges.length < totalEdges) {
+    const page = await queryEventLogAnalysisEdges(sessionId, edges.length, 1_000);
+    signal?.throwIfAborted();
+    if (
+      page.sessionId !== sessionId || page.revision !== revision ||
+      page.totalEdges !== totalEdges || page.offset !== edges.length
+    ) {
+      throw new Error("Analysis changed while preparing the report");
+    }
+    edges.push(...page.edges);
+  }
+  return invokeCommand("evtx_render_analysis_report", {
+    sessionId,
+    revision,
+    inputOrdinals,
+    scope: {
+      sourceMode, window, filters,
+      ...(eventSince === undefined ? {} : { eventSince }),
+      chains: buildReportChains(edges),
+    },
+    coverageGaps: diagnosisCoverageGapsForTransport(coverageGaps),
+  });
+}
+
+export async function writeEventLogMarkdownReport(
+  path: string,
+  contents: string,
+  sourcePaths: readonly string[],
+): Promise<void> {
+  return invokeCommand("evtx_write_markdown_report", { path, contents, sourcePaths });
+}
+
 export async function closeEventLogAnalysisSession(
   sessionId: string,
 ): Promise<void> {
@@ -3773,6 +3836,8 @@ const COMMAND_DECODERS = {
   evtx_query_analysis_gap_sources: decodeEventLogAnalysisGapSourcePage,
   evtx_query_analysis_edges: decodeEventLogAnalysisEdgePage,
   evtx_diagnose_analysis_session: decodeDiagnosisSummary,
+  evtx_render_analysis_report: decodeStringResponse,
+  evtx_write_markdown_report: decodeUnitResponse,
   evtx_close_analysis_session: decodeUnitResponse,
   build_timeline_cmd: decodeTimelineBundle,
   inspect_evidence_bundle: (value, commandName) =>
