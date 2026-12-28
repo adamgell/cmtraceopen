@@ -198,8 +198,8 @@ export interface EvtxColumnSpec {
 /**
  * Every column, in the order a fresh install presents them.
  *
- * Default widths are the mockup widths scaled by 13/12 and rounded (spec 8.7). They apply only
- * where a configuration carries no width override, so a saved width is never replaced.
+ * Default widths are the mockup widths scaled by 13/12 and rounded (spec 8.7).
+ * The Links default also sets its minimum rendered width.
  */
 export const EVTX_COLUMNS: EvtxColumnSpec[] = [
   { id: "level", label: "Level", defaultWidth: 32, defaultVisible: true },
@@ -325,11 +325,13 @@ export function visibleColumns(config: EvtxColumnConfig): EvtxColumnSpec[] {
     .filter((column): column is EvtxColumnSpec => column !== undefined);
 }
 
-/** Width to render `column` at, honouring any override. */
+/** Rendered width shared by the header, row cells and row minimum. */
 export function columnWidth(config: EvtxColumnConfig, column: EvtxColumnSpec): number | null {
   const override = config.widths[column.id];
-  if (override !== undefined) return override;
-  return column.defaultWidth;
+  if (override === undefined) return column.defaultWidth;
+  return column.id === "links" && column.defaultWidth !== null
+    ? Math.max(column.defaultWidth, override)
+    : override;
 }
 
 /** Moves a column one position earlier or later, ignoring moves off either end. */

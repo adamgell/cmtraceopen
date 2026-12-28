@@ -12,9 +12,13 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
 }));
-vi.mock("../../lib/commands", () => ({
+vi.mock("../../lib/commands", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
+  queryEventLogAnalysisEdges: vi.fn(),
+  queryEventLogAnalysisGapSources: vi.fn(),
+  queryEventLogAnalysisTimelineOrigins: vi.fn(),
 }));
 vi.mock("./event-analysis-session", () => ({
   buildEventLogAnalysisSession: mocks.buildAnalysis,

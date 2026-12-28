@@ -60,6 +60,7 @@ import {
   loadGapSources,
   loadLinkedItems,
   modelEdgeTotal,
+  sessionKeyOf,
   type CorrelationLoadDeps,
   type LoadedEdges,
   type LoadedLinkedItems,
@@ -86,35 +87,43 @@ export const CORRELATION_SETTLE_MS = 500;
 /** Decision B on #838 is open: no finding title is joined to a chain. */
 export const NO_FINDINGS: readonly ChainFindingCoverage[] = [];
 
+export function matchesCorrelationPage(
+  status: EventLogAnalysisSessionStatus,
+  page: EventLogAnalysisTimelinePage,
+): boolean {
+  if (
+    !status.finalized || page.sessionId !== status.sessionId || page.revision !== status.revision ||
+    page.offset !== 0 || page.totalItems !== status.totalItems ||
+    page.eventItems !== status.eventItems || page.logItems !== status.logItems ||
+    page.totalUnplaced !== status.totalUnplaced || page.totalEdges !== status.totalEdges ||
+    page.totalCoverageGaps !== status.totalCoverageGaps ||
+    [status.totalItems, status.eventItems, status.logItems, status.totalUnplaced,
+      status.totalEdges, status.totalCoverageGaps].some((count) => knownTotal(count) === null) ||
+    status.totalItems !== status.eventItems + status.logItems ||
+    page.edgesPreview.length > status.totalEdges || page.unplacedPreview.length > status.totalUnplaced ||
+    page.items.length > status.totalItems || (page.items.length === 0 && status.totalItems > 0) ||
+    page.nextOffset !== (page.items.length === status.totalItems ? null : page.items.length)
+  ) return false;
+
+  // The first page must fit the session-wide placed counts, even when more pages follow.
+  const prefixEvents = page.items.filter(({ origin }) => origin.kind === "event").length;
+  return prefixEvents <= status.eventItems && page.items.length - prefixEvents <= status.logItems;
+}
+
 function omittedOriginsAreLogs(
   status: EventLogAnalysisSessionStatus,
   page: EventLogAnalysisTimelinePage,
   scope: ScopeDisclosureInput | null,
 ): boolean {
-  if (
-    !status.finalized || scope === null || scope.visibleCount === null ||
-    page.sessionId !== status.sessionId || page.revision !== status.revision ||
-    page.offset !== 0 || page.totalItems !== status.totalItems ||
-    status.totalItems !== status.eventItems + status.logItems ||
-    page.items.length > status.totalItems ||
-    (page.items.length === 0 && status.totalItems > 0) ||
-    page.nextOffset !== (page.items.length === status.totalItems ? null : page.items.length) ||
-    page.eventItems !== status.eventItems || page.logItems !== status.logItems ||
-    page.totalUnplaced !== status.totalUnplaced || page.unplacedPreview.length >= status.totalUnplaced ||
-    page.totalEdges !== status.totalEdges || page.totalCoverageGaps !== status.totalCoverageGaps
-  ) return false;
+  if (scope === null || scope.visibleCount === null || !matchesCorrelationPage(status, page) ||
+    page.unplacedPreview.length >= status.totalUnplaced) return false;
 
   const archivedLogs = scope.visibleTextCount ?? 0;
-  if ([scope.visibleCount, scope.loadedCount, scope.textLogCount, archivedLogs,
-    status.totalItems, status.eventItems, status.logItems, status.totalUnplaced]
+  if ([scope.visibleCount, scope.loadedCount, scope.textLogCount, archivedLogs]
     .some((count) => knownTotal(count) === null) || scope.visibleCount > scope.loadedCount) return false;
 
-  // The first page must fit the session-wide placed counts, even when more pages follow.
-  const prefixEvents = page.items.filter(({ origin }) => origin.kind === "event").length;
   const unplacedEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
-  return prefixEvents <= status.eventItems &&
-    page.items.length - prefixEvents <= status.logItems &&
-    status.eventItems + unplacedEvents === scope.visibleCount &&
+  return status.eventItems + unplacedEvents === scope.visibleCount &&
     status.logItems + (status.totalUnplaced - unplacedEvents) === scope.textLogCount + archivedLogs;
 }
 
@@ -310,6 +319,8 @@ interface SessionCache {
 }
 
 export interface UseEvtxCorrelationOptions {
+  /** Disable all reads and hide the model while no consumer needs correlation. */
+  enabled?: boolean;
   /** The published session, or null while none is. */
   status: EventLogAnalysisSessionStatus | null;
   /**
@@ -337,12 +348,8 @@ export interface UseEvtxCorrelationOptions {
   deps?: Partial<CorrelationLoadDeps>;
 }
 
-function sessionKeyOf(status: EventLogAnalysisSessionStatus | null): string | null {
-  return status === null ? null : `${status.sessionId}:${status.revision}`;
-}
-
 export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorrelationData {
-  const { status, initialPage, pending, needItems, scope } = options;
+  const { enabled = true, status, initialPage, pending, needItems, scope } = options;
   const settleMs = options.settleMs ?? CORRELATION_SETTLE_MS;
   const depsRef = useRef(options.deps);
   depsRef.current = options.deps;
@@ -361,7 +368,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     initialPage.sessionId === sessionId && initialPage.revision === revision
     ? sessionKeyOf(status)
     : null;
-  const pageTotal = knownTotal(initialPage?.totalUnplaced);
+  const pageTotal = enabled && key !== null ? knownTotal(initialPage?.totalUnplaced) : null;
   const unplacedTotal = initialPage !== null && pageTotal !== null &&
     pageTotal === status?.totalUnplaced && pageTotal >= initialPage.unplacedPreview.length
     ? pageTotal
@@ -374,6 +381,20 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     const stop = () => {
       generationRef.current += 1;
     };
+
+    if (!enabled) {
+      if (key === null || cacheRef.current?.page !== initialPage) cacheRef.current = null;
+      // A failed origin or gap read can reuse edges retained at the byte limit.
+      const cache = cacheRef.current;
+      const gaps = cache?.counts?.gaps;
+      retryRef.current = cache?.edges?.stoppedBy === "error";
+      if (cache && (cache.detail?.scan.stoppedBy === "error" ||
+        gaps?.sourceLoadFailed || gaps?.sourcePageRejected)) {
+        cache.detail = undefined;
+      }
+      setRun(EMPTY_RUN);
+      return stop;
+    }
 
     if (status === null || initialPage === null || key === null) {
       // A gap while the session is rebuilt keeps the last models; the end of data clears them.
@@ -672,7 +693,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     // The same revision can reuse its first page while the status total changes
     // whether that page's unplaced count is corroborated.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, revision, status?.totalUnplaced, initialPage, unplacedTotal, pending, needItems, settleMs, retryNonce]);
+  }, [enabled, sessionId, revision, status?.totalUnplaced, initialPage, unplacedTotal, pending, needItems, settleMs, retryNonce]);
 
   const retry = useCallback(() => {
     retryRef.current = true;
@@ -688,7 +709,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
 
   // Update the displayed revision before commit, even while an interrupted lookup drains.
   const displayed = run.detail ?? run.counts;
-  if (displayed && displayed.builtFor === key) {
+  if (enabled && displayed && displayed.builtFor === key) {
     let updated = displayed;
     if (displayed.scope && scope && !Object.is(displayed.scope.loadedCount, scope.loadedCount)) {
       updated = { ...updated, scope };
@@ -709,6 +730,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
 
   const buildFailure = options.buildFailure;
   return useMemo<EvtxCorrelationData>(() => {
+    if (!enabled) return UNAVAILABLE_CORRELATION;
     if (key === null && buildFailure) {
       return { ...UNAVAILABLE_CORRELATION, stage: "pending", ...buildFailure };
     }
@@ -751,7 +773,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: run.error && run.error.key === key ? run.error.message : null,
       retry,
     };
-  }, [run, key, needItems, retry, pending, buildFailure]);
+  }, [enabled, run, key, needItems, retry, pending, buildFailure]);
 }
 
 const EvtxCorrelationContext = createContext<EvtxCorrelationData>(UNAVAILABLE_CORRELATION);
