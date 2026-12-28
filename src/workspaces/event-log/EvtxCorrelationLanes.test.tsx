@@ -301,7 +301,7 @@ describe("the lanes and markers", () => {
       const plot = exactPlot();
       draw(plot, { sizes: correlationSizes(20) });
       const clocks = Array.from(document.querySelectorAll("[data-axis] > span"), (node) => node.textContent);
-      expect(clocks).toEqual(indices.map((index) => formatClock(plot.ticks[index]!, "utc", true)));
+      expect(clocks).toEqual(indices.map((index) => formatClock(requireFixture(plot.ticks[index]), "utc", true)));
     } finally {
       measured.mockRestore();
     }
@@ -686,6 +686,91 @@ describe("lane geometry at a measured width", () => {
       right: x + size - (parseFloat(style.paddingInlineEnd) || 0),
       top, bottom: top + parseFloat(style.lineHeight),
     };
+  }
+
+  it("keeps a shallow exact stroke clear of the adjacent caption corner", () => {
+    const items = [
+      eventItem(1, T0 + 1_000, "info", "Application"), eventItem(2, T0 + 8_500),
+      eventItem(3, T0 + 5_000, "info", "Application"),
+    ];
+    const chain = chainOf([synthetic("e1", rid(1), rid(2)), synthetic("e2", rid(2), rid(3), "candidate")], items);
+    const plot = buildChainPlot({
+      chain, itemsById: mapOf(items), ...VIEW, window: { startMs: T0, endMs: T0 + 10_000 },
+    });
+    drawAt(plot, 600, correlationSizes(14));
+    expect(document.querySelectorAll("[data-connector]")).toHaveLength(2);
+    const label = screen.getByText("103 · Application", { selector: "[data-marker-label]" });
+    const { left, bottom } = captionBox(label, 600);
+    const path = stroke(plot, "exact", 600);
+    expect(clearance(path, { x: left, y: bottom })).toBeGreaterThanOrEqual(CONNECTOR_STYLES.exact.width / 2);
+  });
+
+  it("keeps the swept candidate clear of the adjacent departure caption", () => {
+    const members = [eventItem(1, T0 + 2_000, "info", "Application"), eventItem(2, T0 + 8_500)];
+    const nearby = [
+      eventItem(3, T0 + 8_000, "info", "Application"),
+      eventItem(4, T0 + 8_500, "info", "Application"),
+    ];
+    const plot = buildChainPlot({
+      chain: chainOf([synthetic("e1", rid(1), rid(2), "candidate")], members),
+      itemsById: mapOf([...members, ...nearby]), nearby, ...VIEW,
+      window: { startMs: T0, endMs: T0 + 10_000 },
+    });
+    drawAt(plot, 400);
+    expect(centre(rid(3))).toEqual({ x: 320, y: centre(rid(1)).y });
+    expect(centre(rid(4)).y).toBeGreaterThan(centre(rid(3)).y);
+    expect(document.querySelectorAll("[data-connector]")).toHaveLength(1);
+    const path = stroke(plot, "candidate");
+    for (const marker of plot.nearby) {
+      expect(clearance(path, centre(marker.id))).toBeGreaterThan(
+        (CORRELATION_MARKER_PX + CONNECTOR_STYLES.candidate.width) / 2,
+      );
+    }
+    // Sweeping past 104 can put the vertical run at x=356, inside 103's caption.
+    expectCaptionClearance(path, [requireFixture(plot.members[0]), ...plot.nearby], CONNECTOR_STYLES.candidate.width);
+  });
+
+  it("keeps the swept exact link clear of the adjacent member ring and captions", () => {
+    const items = [
+      eventItem(1, T0 + 2_000, "info", "Application"), eventItem(2, T0 + 8_500),
+      eventItem(3, T0 + 8_000, "info", "Application"), eventItem(4, T0 + 8_500, "info", "Application"),
+    ];
+    const chain = chainOf([
+      synthetic("e1", rid(1), rid(2)), synthetic("e2", rid(2), rid(4)),
+      synthetic("e3", rid(2), rid(3), "candidate"),
+    ], items);
+    const plot = buildChainPlot({
+      chain, itemsById: mapOf(items), ...VIEW, window: { startMs: T0, endMs: T0 + 10_000 },
+    });
+    drawAt(plot, 400);
+    const path = stroke(plot, "exact");
+    expect(path[0]).toEqual(centre(rid(1)));
+    expect(path[path.length - 1]).toEqual(centre(rid(2)));
+    const neighbour = centre(rid(3));
+    expect(neighbour).toEqual({ x: 320, y: centre(rid(1)).y });
+    expect(centre(rid(4)).y).toBeGreaterThan(neighbour.y);
+    const ring = requireFixture(document.querySelector<HTMLElement>(`button[data-marker="${rid(3)}"][data-role="member"] > span`));
+    expect([ring.style.width, ring.style.height, ring.style.borderRadius]).toEqual(["14px", "14px", "50%"]);
+    expect(ring.style.boxShadow).toContain("0 0 0 3px");
+    const radius = parseFloat(ring.style.width) / 2 + 3;
+    expectCaptionClearance(path, plot.members.filter((marker) => marker.id !== rid(2)), CONNECTOR_STYLES.exact.width);
+    expect(clearance(path, neighbour)).toBeGreaterThan(radius + CONNECTOR_STYLES.exact.width / 2);
+  });
+
+  function expectCaptionClearance(path: Point[], markers: PlotMarker[], strokeWidth: number) {
+    for (const marker of markers) {
+      const label = screen.getByText(marker.entry, { selector: "[data-marker-label]" });
+      const { left, right, top, bottom } = captionBox(label, 400);
+      path.slice(1).forEach((b, i) => {
+        const a = requireFixture(path[i]);
+        // A horizontal turn on the caption boundary still paints half its stroke inside.
+        const gap = Math.max(
+          left - Math.max(a.x, b.x), Math.min(a.x, b.x) - right,
+          top - Math.max(a.y, b.y), Math.min(a.y, b.y) - bottom,
+        );
+        expect(gap, marker.entry).toBeGreaterThanOrEqual(strokeWidth / 2);
+      });
+    }
   }
 
   it("exposes the dashed branch between Application and System beside the longer exact route", () => {

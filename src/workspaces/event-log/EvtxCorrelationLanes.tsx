@@ -350,18 +350,22 @@ function connectorDetour(
   const lower = dy > 0 ? b : a;
   const obstacles = [...centres.values()].filter((p) => p.y >= upper.y && p.y <= lower.y);
   const at = (y: number) => x1 + (y - a.y) * dx / dy;
+  const strokeRadius = CONNECTOR_STYLES[strength].width / 2;
+  const captionSpan = (box: CaptionBox, clearance: number) => ({
+    left: box.left * width + (box.rightAligned ? 0 : box.gutter) - clearance,
+    right: (box.left + box.width) * width - (box.rightAligned ? box.gutter : 0) + clearance,
+  });
   const blocked = obstacles.some((p) => {
     const x = p.x * width - x1;
     const y = p.y - a.y;
     const t = (x * dx + y * dy) / (dx * dx + dy * dy);
     if (t > 0 && t < 1 && Math.hypot(x - t * dx, y - t * dy) < pad) return true;
     if (p.y === lower.y) return false;
-    const { box } = p;
-    const left = box.left * width + (box.rightAligned ? 0 : box.gutter);
-    const right = (box.left + box.width) * width - (box.rightAligned ? box.gutter : 0);
-    const from = at(p.y + pad);
-    const to = at(p.captionBottom);
-    return Math.max(from, to) > left - 2 && Math.min(from, to) < right + 2;
+    // A shallow stroke can clip a corner even when its centreline misses the text.
+    const { left, right } = captionSpan(p.box, Math.max(2, strokeRadius));
+    const from = at(p.y + pad - strokeRadius);
+    const to = at(p.captionBottom + strokeRadius);
+    return Math.max(from, to) > left && Math.min(from, to) < right;
   });
   if (!blocked) return;
 
@@ -370,14 +374,19 @@ function connectorDetour(
   const rightward = upper.box.rightAligned;
   const extra = strength === "candidate" ? 4 : 0;
   const gutter = (upper.box.left + (rightward ? upper.box.width : 0)) * width + (rightward ? extra : -extra);
-  const upperTurn = upper.y + pad;
+  // Keep both strengths on the same track with the widest stroke above the caption.
+  const upperTurn = upper.y + pad - CONNECTOR_STYLES.exact.width / 2;
   const arrival = lower.y - pad;
   const fromX = upper.x * width;
   const toX = lower.x * width;
-  const spans = obstacles.filter((p) => p.y > upper.y && p.y < lower.y).map(({ x, box }) => ({
-    left: Math.min(x * width - pad, box.left * width - 2) - extra,
-    right: Math.max(x * width + pad, (box.left + box.width) * width + 2) + extra,
-  }));
+  const spans = obstacles.filter((p) => p.y < lower.y).map(({ x, y, box }) => {
+    // The vertical run starts below the departure glyphs but passes through their caption row.
+    if (y === upper.y) return captionSpan(box, 2 + extra);
+    return {
+      left: Math.min(x * width - pad, box.left * width - 2) - extra,
+      right: Math.max(x * width + pad, (box.left + box.width) * width + 2) + extra,
+    };
+  });
   for (const run of occupied) {
     if (run.top < arrival && run.bottom > upperTurn) spans.push({ left: run.x - 4, right: run.x + 4 });
   }
@@ -392,7 +401,11 @@ function connectorDetour(
     const merged = occupied.some((run) =>
       run.top === upperTurn && run.fromX !== fromX && overlaps(fromX, x, run.fromX, run.x),
     );
-    if (!fits || merged) return null;
+    // The gap between a member ring and its caption is too narrow for a solid stroke.
+    const crossesMarker = obstacles.some((p) =>
+      p !== upper && p.y === upper.y && overlaps(fromX, x, p.x * width - pad, p.x * width + pad),
+    );
+    if (!fits || merged || crossesMarker) return null;
     // The 8 px gap below the preceding captions has room for two turns 4 px apart.
     const bottom = [arrival - extra, arrival - (4 - extra)].find((y) =>
       !occupied.some((run) => run.bottom === y && overlaps(x, toX, run.x, run.toX)),
