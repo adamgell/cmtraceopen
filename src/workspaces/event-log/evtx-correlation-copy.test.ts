@@ -48,6 +48,7 @@ import {
   middleTruncate,
   shortEntryId,
   spanText,
+  tickLabels,
   whyRows,
 } from "./evtx-correlation-view-model";
 import { buildEvtxVisualTokens } from "./evtx-visual-tokens";
@@ -783,6 +784,7 @@ describe("no string claims an entry is unplaced without proof", () => {
     "middleTruncate",
     "shortEntryId",
     "spanText",
+    "tickLabels",
     "whyRows",
   ]);
   const NOT_STRINGS = new Set([
@@ -894,6 +896,8 @@ describe("no string claims an entry is unplaced without proof", () => {
       ...read.flatMap((item) => [shortEntryId(item, undefined), entryLabel(item, undefined)]),
       shortEntryId(logLine, lane),
       entryLabel(logLine, lane),
+      ...tickLabels(plot.ticks, "utc", { nowMs: T0 }),
+      ...tickLabels(pinned.ticks, "local", { nowMs: T0 }),
       spanText(chain.startMs, chain.endMs, "utc") ?? "",
       spanText(null, null, "utc") ?? "",
       spanText(null, null, "local") ?? "",
