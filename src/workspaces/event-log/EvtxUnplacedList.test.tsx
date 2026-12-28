@@ -69,6 +69,11 @@ const entry = (filePath: string, lineNumber: number, timestamp: number | null = 
     message: `line ${lineNumber} in writer.cpp`,
   }) as unknown as LogEntry;
 
+function requireFixture<T>(value: T | null | undefined, label: string): T {
+  if (value == null) throw new Error(`Missing ${label}`);
+  return value;
+}
+
 type EvtxUnplacedListProps = ComponentProps<typeof EvtxUnplacedList>;
 
 let onReply: ReturnType<typeof vi.fn>;
@@ -82,7 +87,7 @@ function mount(extra: Partial<EvtxUnplacedListProps> = {}, fontSize = 13) {
       !candidate.retiredSource && candidate.filePath === FILE && candidate.lineNumber === line,
     );
     if (ordinal < 0) return logItem(line);
-    return { ...logItem(line), message: entries[ordinal]!.message, logInput: { kind: "entry", ordinal } };
+    return { ...logItem(line), message: requireFixture(entries[ordinal], `log entry ${ordinal}`).message, logInput: { kind: "entry", ordinal } };
   };
   const props: EvtxUnplacedListProps = {
     list: { items: [viewerItem(7), viewerItem(9), eventItem(1)], total: 3 },
@@ -110,6 +115,7 @@ function singleFileViewer(overrides: Record<string, unknown> = {}) {
 }
 
 const openButtons = () => screen.getAllByRole("button", { name: /^Open in Log Viewer: / });
+const openButton = (index: number) => requireFixture(openButtons()[index], `Open in Log Viewer button ${index}`);
 
 beforeEach(() => {
   onReply = vi.fn();
@@ -327,7 +333,7 @@ describe("Copy as text", () => {
   });
 
   it.each([true, false])("does not report a late clipboard result on another chain (success=%s)", async (success) => {
-    let finish!: () => void;
+    let finish: (() => void) | undefined;
     const pending = new Promise<void>((resolve, reject) => {
       finish = () => success ? resolve() : reject(new Error("clipboard denied"));
     });
@@ -336,7 +342,7 @@ describe("Copy as text", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
     expect(writeText).toHaveBeenCalledTimes(1);
     unmount();
-    finish();
+    requireFixture(finish, "clipboard completion")();
     await pending.catch(() => undefined);
     expect(onReply).not.toHaveBeenCalled();
     expect(onFail).not.toHaveBeenCalled();
@@ -378,14 +384,14 @@ describe("Copy as text", () => {
 describe("Escape", () => {
   it("is spent with preventDefault and handed to the view, so the time range is not cleared", () => {
     mount();
-    const notPrevented = fireEvent.keyDown(openButtons()[0]!, { key: "Escape" });
+    const notPrevented = fireEvent.keyDown(openButton(0), { key: "Escape" });
     expect(notPrevented).toBe(false);
     expect(onEscape).toHaveBeenCalledTimes(1);
   });
 
   it("leaves other keys alone", () => {
     mount();
-    expect(fireEvent.keyDown(openButtons()[0]!, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(openButton(0), { key: "Enter" })).toBe(true);
     expect(onEscape).not.toHaveBeenCalled();
   });
 });
@@ -398,7 +404,7 @@ describe("Open in Log Viewer: which rows get a button, and its name", () => {
     expect(buttons).toHaveLength(2);
     expect(buttons[0]).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, line 7");
     expect(buttons[1]).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, line 9");
-    const eventRow = screen.getAllByRole("listitem")[2]!;
+    const eventRow = requireFixture(screen.getAllByRole("listitem")[2], "event row");
     expect(within(eventRow).queryByRole("button")).toBeNull();
   });
 
@@ -457,7 +463,7 @@ describe("Open in Log Viewer: verified input identity", () => {
     };
     singleFileViewer({ openFilePath: rawPath, entries: [input] });
     mount({ list: list(item) });
-    const button = openButtons()[0]!;
+    const button = openButton(0);
     expect(button).not.toHaveAttribute("aria-disabled", "true");
     return button;
   }
@@ -561,7 +567,7 @@ describe("Open in Log Viewer: verified input identity", () => {
     const entries = [entry(FILE, 1, 100), original];
     singleFileViewer({ entries });
     mount({ list: list(linked), messageSource: source });
-    const button = openButtons()[0]!;
+    const button = openButton(0);
     expect(button).not.toHaveAttribute("aria-disabled", "true");
     fireEvent.click(button);
     expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 7, entries });
@@ -577,7 +583,7 @@ describe("Open in Log Viewer: verified input identity", () => {
   ])("refuses an uncertain link for $why", ({ item, messageSource, current }) => {
     singleFileViewer({ entries: [current] });
     mount({ list: list(item), messageSource });
-    const button = openButtons()[0]!;
+    const button = openButton(0);
     expect(button).toHaveAttribute("aria-disabled", "true");
     expect(button).toHaveAttribute("aria-description", expect.stringMatching(/\S/));
     fireEvent.click(button);
@@ -611,7 +617,7 @@ describe("Open in Log Viewer: verified input identity", () => {
   it("disables the outgoing entry while the Log Viewer is loading", () => {
     singleFileViewer({ entries: [original], isLoading: true });
     mount({ list: list(linked), messageSource: source });
-    const button = openButtons()[0]!;
+    const button = openButton(0);
     expect(button).toHaveAttribute("aria-disabled", "true");
     expect(button).toHaveAttribute("aria-description", expect.stringMatching(/loading/i));
     fireEvent.click(button);
@@ -622,7 +628,7 @@ describe("Open in Log Viewer: verified input identity", () => {
   it("refuses the same outgoing entry when loading starts before click", () => {
     singleFileViewer({ entries: [original] });
     mount({ list: list(linked), messageSource: source });
-    const button = openButtons()[0]!;
+    const button = openButton(0);
     expect(button).not.toHaveAttribute("aria-disabled", "true");
     const state = useLogStore.getState();
     const read = vi.spyOn(useLogStore, "getState").mockReturnValue({ ...state, isLoading: true });
@@ -636,7 +642,7 @@ describe("Open in Log Viewer: verified input identity", () => {
   it("rechecks the exact untimed entry when the file and line are reused before click", () => {
     singleFileViewer({ entries: [original] });
     mount({ list: list(linked), messageSource: source });
-    const button = openButtons()[0]!;
+    const button = openButton(0);
     expect(button).not.toHaveAttribute("aria-disabled", "true");
     const state = useLogStore.getState();
     const read = vi.spyOn(useLogStore, "getState").mockReturnValue({ ...state, entries: [replacement] });
@@ -657,7 +663,7 @@ describe("Open in Log Viewer: arming the target", () => {
     if (mode !== "single-file") rows.unshift(entry(sibling, 7));
     singleFileViewer({ sourceOpenMode: mode, openFilePath: mode === "merged" ? sibling : mode === "single-file" ? FILE : null, entries: rows });
     mount();
-    const button = openButtons()[0]!;
+    const button = openButton(0);
     expect(button).not.toHaveAttribute("aria-disabled", "true");
     fireEvent.click(button);
     expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 7, entries: rows });
@@ -667,7 +673,7 @@ describe("Open in Log Viewer: arming the target", () => {
   it("names the exact visible active line", () => {
     singleFileViewer();
     mount();
-    expect(openButtons()[0]).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, line 7");
+    expect(openButton(0)).toHaveAccessibleName("Open in Log Viewer: IntuneManagementExtension.log, line 7");
   });
 
   it.each([
@@ -678,7 +684,7 @@ describe("Open in Log Viewer: arming the target", () => {
   ])("refuses an exact visible active line when $why", ({ mode, rows }) => {
     singleFileViewer({ sourceOpenMode: mode, openFilePath: mode === "aggregate-folder" ? null : FILE, entries: rows });
     mount();
-    const button = openButtons()[0]!;
+    const button = openButton(0);
     expect(button).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(button);
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
@@ -689,7 +695,7 @@ describe("Open in Log Viewer: arming the target", () => {
     mount();
     const entriesBefore = useLogStore.getState().entries;
     expect(useUiStore.getState().activeView).toBe("event-log");
-    fireEvent.click(openButtons()[1]!);
+    fireEvent.click(openButton(1));
     expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 9, entries: entriesBefore });
     expect(useLogStore.getState().pendingScrollTarget?.entries).toBe(entriesBefore);
     expect(useUiStore.getState().activeView).toBe("log");
@@ -705,7 +711,7 @@ describe("Open in Log Viewer: arming the target", () => {
     useUiStore.setState({ enabledWorkspaces: ["event-log"] });
     mount();
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    fireEvent.click(openButtons()[0]!);
+    fireEvent.click(openButton(0));
     expect(useUiStore.getState().activeView).toBe("event-log");
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
     expect(onFail).toHaveBeenCalledWith("Not opened: the Log Viewer is not available here.");
@@ -731,7 +737,7 @@ describe("Open in Log Viewer: arming the target", () => {
   it.each(refused)("is disabled, with its reason, and arms nothing in %s", (_state, store, reason) => {
     singleFileViewer(store);
     mount();
-    const first = openButtons()[0]!;
+    const first = openButton(0);
     expect(first).toHaveAttribute("aria-disabled", "true");
     expect(first.getAttribute("title")).toMatch(reason);
     expect(first.getAttribute("aria-description")).toMatch(reason);
@@ -744,7 +750,7 @@ describe("Open in Log Viewer: arming the target", () => {
   it("is disabled while the correlation data is updating, however the Log Viewer looks", () => {
     singleFileViewer();
     mount({ updating: true });
-    const first = openButtons()[0]!;
+    const first = openButton(0);
     expect(first).toHaveAttribute("aria-disabled", "true");
     expect(first.getAttribute("title")).toMatch(/being updated/);
     fireEvent.click(first);
@@ -754,7 +760,7 @@ describe("Open in Log Viewer: arming the target", () => {
   it("judges the click from the log store as it is NOW, not from what it drew", () => {
     singleFileViewer();
     mount();
-    const first = openButtons()[0]!;
+    const first = openButton(0);
     expect(first).not.toHaveAttribute("aria-disabled", "true");
     // The store changes after the render and before the click (a diff was opened elsewhere).
     const real = useLogStore.getState();
@@ -763,13 +769,13 @@ describe("Open in Log Viewer: arming the target", () => {
     expect(real.pendingScrollTarget).toBeNull();
     expect(useUiStore.getState().activeView).not.toBe("log");
     expect(onFail).toHaveBeenCalledTimes(1);
-    expect(onFail.mock.calls[0]![0]).toMatch(/^Not opened: .*comparison/);
+    expect(requireFixture(onFail.mock.calls[0]?.[0], "first onFail message")).toMatch(/^Not opened: .*comparison/);
   });
 
   it("judges the click from the stored entries, not from a derived list", () => {
     singleFileViewer();
     mount();
-    const first = openButtons()[0]!;
+    const first = openButton(0);
     const real = useLogStore.getState();
     // The line became timed in the store after the render.
     vi.spyOn(useLogStore, "getState").mockReturnValue({
@@ -778,13 +784,13 @@ describe("Open in Log Viewer: arming the target", () => {
     });
     fireEvent.click(first);
     expect(real.pendingScrollTarget).toBeNull();
-    expect(onFail.mock.calls[0]![0]).toMatch(/now has a timestamp/);
+    expect(requireFixture(onFail.mock.calls[0]?.[0], "first onFail message")).toMatch(/now has a timestamp/);
   });
 
   it("refuses a click that arrives while the data is updating, even if the button was drawn enabled", () => {
     singleFileViewer();
     const { rerenderWith } = mount();
-    const first = openButtons()[0]!;
+    const first = openButton(0);
     rerenderWith({ updating: true });
     fireEvent.click(first);
     expect(useLogStore.getState().pendingScrollTarget).toBeNull();
@@ -840,7 +846,7 @@ describe("the text reads at 4.5:1 in all seven themes", () => {
   it.each(themes.map((theme) => [theme.id] as const))("in %s: the chips, the header, the caption and the rows", (themeId) => {
     useUiStore.setState({ themeId: themeId as ThemeId });
     mount();
-    const theme = themes.find((candidate) => candidate.id === themeId)!;
+    const theme = requireFixture(themes.find((candidate) => candidate.id === themeId), `theme ${themeId}`);
     const color = (value: string) => toHex(resolveToken(value, theme));
     const surface = color(tokens.colorNeutralBackground1);
     const pairs: [string, string, string][] = [];
@@ -849,7 +855,7 @@ describe("the text reads at 4.5:1 in all seven themes", () => {
     }
     pairs.push(["header", color(screen.getByRole("heading", { level: 2 }).style.color), surface]);
     pairs.push(["caption", color((screen.getByRole("heading", { level: 2 }).nextElementSibling as HTMLElement).style.color), surface]);
-    const row = screen.getAllByRole("listitem")[0]!;
+    const row = requireFixture(screen.getAllByRole("listitem")[0], "first unplaced row");
     for (const span of Array.from(row.querySelectorAll<HTMLElement>(":scope > span:not([data-chip])"))) {
       pairs.push([`row text ${span.textContent}`, color(span.style.color || row.style.color), surface]);
     }
