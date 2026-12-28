@@ -5,16 +5,17 @@
 //! input always produces byte-identical output, and applying the projection twice is a
 //! no-op.
 //!
-//! Structural attribution fields survive redaction. The Company Portal subsystem namespace
-//! is what proves a record belongs to Company Portal at all, so redacting it would destroy
-//! the evidence chain rather than protect anyone; it identifies Microsoft's own app, not the
-//! customer.
+//! Ordinary rows keep their structural attribution. If a sensitive value crosses fields
+//! or the original row is missing, the export withholds text and attribution while
+//! preserving the timestamp and exact source reference.
 
 use std::sync::OnceLock;
 
 use regex::Regex;
 
+use super::classify::classify_semantics;
 use super::models::*;
+use super::parse::{apply_totals, apply_versions, UNKNOWN_VERSIONS};
 
 pub const REDACTED_EMAIL: &str = "[redacted:email]";
 pub const REDACTED_URL: &str = "[redacted:url]";
@@ -45,17 +46,63 @@ const PRESERVED_NAMESPACE_ROOT: &str = "com.microsoft.CompanyPortal";
 pub fn redacted_export_projection(capture: &PortalConsoleCapture) -> PortalConsoleCapture {
     let mut redacted = capture.clone();
 
+    let explicit_subsystem = capture
+        .layout
+        .as_ref()
+        .or(capture.detection.layout.as_ref())
+        .is_some_and(|layout| layout.columns.contains(&PortalConsoleColumn::Subsystem));
+    let mut masked_starts = Vec::new();
+    let mut masked_ends = Vec::new();
     for record in &mut redacted.records {
+        // An explicit column may have displaced the only inline label.
+        // Without the original frame we cannot prove the remaining text is safe.
+        if record.raw_text.trim().is_empty() || secret_in_metadata(record, explicit_subsystem) {
+            masked_starts.push(record.reference.first_line_number);
+            masked_ends.push(record.reference.last_line_number);
+            mask_record(record);
+            continue;
+        }
+
         record.message.value = redact_text(&record.message.value);
         record.raw_text = redact_text(&record.raw_text);
-        record.source.library = record.source.library.as_deref().map(redact_text);
-        // `process`, `subsystem`, and `category` are structural attribution fields and are
-        // preserved so the filtering decision stays auditable after export.
+        let source = &mut record.source;
+        if source.subsystem.is_none() {
+            source.category = None;
+        }
+        source.process = source.process.as_deref().map(redact_text);
+        source.library = source.library.as_deref().map(redact_text);
+        source.subsystem = source.subsystem.as_deref().map(redact_text);
+        source.category = source.category.as_deref().map(redact_text);
+        if record.semantic.is_some() {
+            record.semantic = classify_semantics(&source.class, source.category.as_deref());
+        }
     }
 
+    // Coverage can duplicate a row or span several rows. Count masked spans that have
+    // started by the last line and exclude those that ended before the first line.
+    masked_starts.sort_unstable();
+    masked_ends.sort_unstable();
     for coverage in &mut redacted.coverage {
-        coverage.raw_text = redact_text(&coverage.raw_text);
-        coverage.detail = redact_text(&coverage.detail);
+        let started = masked_starts.partition_point(|&line| line <= coverage.last_line_number);
+        let ended = masked_ends.partition_point(|&line| line < coverage.first_line_number);
+        // A leading fragment may be the only copy of an incomplete block.
+        if started > ended
+            || incomplete_certificate(&coverage.raw_text)
+            || incomplete_certificate(&coverage.detail)
+        {
+            coverage.raw_text = REDACTED_TOKEN.to_string();
+            coverage.detail = REDACTED_TOKEN.to_string();
+        } else {
+            coverage.raw_text = redact_text(&coverage.raw_text);
+            coverage.detail = redact_text(&coverage.detail);
+        }
+    }
+
+    apply_totals(&mut redacted);
+    // Hiding a conflicting banner must never turn an unknown version into a known one.
+    redacted.versions = UNKNOWN_VERSIONS;
+    if capture.versions.state == PortalConsoleVersionState::Known {
+        apply_versions(&mut redacted);
     }
 
     if let Some(layout) = &mut redacted.layout {
@@ -66,6 +113,72 @@ pub fn redacted_export_projection(capture: &PortalConsoleCapture) -> PortalConso
     }
 
     redacted
+}
+
+fn secret_in_metadata(record: &PortalConsoleRecord, explicit_subsystem: bool) -> bool {
+    let raw = record.raw_text.as_str();
+    let message = record.message.value.as_str();
+    let prefix = if record.parse_state == PortalConsoleParseState::Parsed {
+        // Ordinary message-only secrets keep their field-level redaction.
+        raw.strip_suffix(message).unwrap_or(raw)
+    } else {
+        // Unparsed messages can contain the entire frame, including continuations.
+        // A reconstructed capture may carry a different copy in each field.
+        if message != raw && has_sensitive_label(message) {
+            return true;
+        }
+        raw
+    };
+    let source = &record.source;
+    // Type is a single word and Activity is a hex ID. A bearer label in Type
+    // consumes the following ID even if the raw prefix was discarded.
+    if incomplete_certificate(message)
+        || (record.level.raw.eq_ignore_ascii_case("bearer") && record.activity_id.is_some())
+        || has_sensitive_label(prefix)
+        || source.process.as_deref().is_some_and(|process| {
+            let key = format!("{process}:");
+            has_sensitive_label(&key)
+                || (source.library.is_none()
+                    && (explicit_subsystem || source.subsystem.is_none())
+                    && split_process_value(key, message))
+        })
+        || source.library.as_deref().is_some_and(has_sensitive_label)
+    {
+        return true;
+    }
+
+    // Check the exported fields as well as the raw copy. Only the inline
+    // layout separates the subsystem and category with a colon.
+    let subsystem = source.subsystem.as_deref().unwrap_or_default();
+    let category = source.category.as_deref().unwrap_or_default();
+    if explicit_subsystem {
+        let process = source.process.as_deref().unwrap_or_default();
+        has_sensitive_label(&format!("{subsystem} {category} {process}"))
+    } else {
+        has_sensitive_label(&format!("{subsystem}:{category}"))
+    }
+}
+
+fn mask_record(record: &mut PortalConsoleRecord) {
+    record.raw_text = REDACTED_TOKEN.to_string();
+    record.message.value = REDACTED_TOKEN.to_string();
+    record.thread_id = None;
+    record.activity_id = None;
+    record.pid = None;
+    record.ttl = None;
+    record.level = PortalConsoleLevel {
+        raw: String::new(),
+        normalized: PortalConsoleSeverity::Unknown,
+    };
+    record.source = PortalConsoleSource {
+        process: None,
+        library: None,
+        subsystem: None,
+        category: None,
+        class: PortalConsoleSourceClass::Unattributed,
+        signature: PortalConsoleSourceSignature::None,
+    };
+    record.semantic = None;
 }
 
 /// Apply every redaction rule in a fixed order.
@@ -211,6 +324,15 @@ fn jwt_pattern() -> &'static Regex {
     })
 }
 
+fn has_sensitive_label(text: &str) -> bool {
+    keyed_secret_pattern().is_match(text)
+        || bearer_token_pattern().is_match(text)
+        || certificate_thumbprint_pattern().is_match(text)
+        || certificate_marker_pattern().is_match(text)
+        || tenant_id_pattern().is_match(text)
+        || device_id_pattern().is_match(text)
+}
+
 fn keyed_secret_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -261,21 +383,68 @@ fn guid_pattern() -> &'static Regex {
     })
 }
 
+const CERTIFICATE_LABEL: &str = r"[A-Z ]*CERTIFICATE-----";
+
+fn certificate_marker_pattern() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Regex::new(&format!(r"-----(?:BEGIN|END) {CERTIFICATE_LABEL}"))
+            .expect("certificate marker must compile")
+    })
+}
+
+// A copy can end mid-block or lose the start marker to a parsed column.
+// Only complete, non-overlapping blocks are safe for field-level replacement.
+fn incomplete_certificate(message: &str) -> bool {
+    let mut open = false;
+    for marker in certificate_marker_pattern().find_iter(message) {
+        let starts = marker.as_str().starts_with("-----BEGIN ");
+        if starts == open {
+            return true;
+        }
+        open = starts;
+    }
+    open
+}
+
 fn certificate_block_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"(?s)-----BEGIN [A-Z ]*CERTIFICATE-----.*?-----END [A-Z ]*CERTIFICATE-----")
-            .expect("certificate block pattern must compile")
+        Regex::new(&format!(
+            "(?s)-----BEGIN {CERTIFICATE_LABEL}.*?-----END {CERTIFICATE_LABEL}"
+        ))
+        .expect("certificate block pattern must compile")
     })
 }
+
+const THUMBPRINT_LABEL: &str = r"\b(?:thumbprint|fingerprint|cert[_-]?hash)";
+const THUMBPRINT_VALUE: &str = r#"["']?[0-9a-f]{2}(?::?[0-9a-f]{2}){15,}"#;
 
 fn certificate_thumbprint_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
         Regex::new(&format!(
-            r#"(?i)\b(?:thumbprint|fingerprint|cert[_-]?hash){LABEL_SEPARATOR}["']?[0-9a-f]{{2}}(?::?[0-9a-f]{{2}}){{15,}}"#
+            "(?i){THUMBPRINT_LABEL}{LABEL_SEPARATOR}{THUMBPRINT_VALUE}"
         ))
         .expect("certificate thumbprint pattern must compile")
+    })
+}
+
+fn split_process_value(mut key: String, message: &str) -> bool {
+    let boundary = key.len();
+    // A match needs at most a quote and 16 colon-separated octets (48 chars),
+    // or an opening delimiter and a GUID (37). Never copy a whole log message.
+    key.extend(message.trim_start().chars().take(48));
+    [
+        certificate_thumbprint_pattern(),
+        tenant_id_pattern(),
+        device_id_pattern(),
+    ]
+    .iter()
+    .any(|pattern| {
+        pattern
+            .find_iter(&key)
+            .any(|value| value.start() < boundary && value.end() > boundary)
     })
 }
 

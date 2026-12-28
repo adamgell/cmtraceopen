@@ -112,24 +112,16 @@ fn token_pattern() -> &'static Regex {
 fn subsystem_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^[A-Za-z][A-Za-z0-9\-]*(?:\.[A-Za-z0-9\-]+)+")
+        Regex::new(r"^[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+")
             .expect("subsystem pattern must compile")
     })
 }
 
-/// The Category cell: a bare identifier. See [`subsystem_pattern`] for why this is not `^\S+`.
-///
-/// The corruption this rejects is concrete: with either attribution cell empty, the Category
-/// column swallowed the message body's `Process:` token, so the value carried a trailing
-/// colon that a category can never contain.
-/// The trailing `(?:\s|$)` is what makes this a whole-cell test rather than a prefix test: it
-/// is matched but not captured, so `value` stays clean while `CompanyPortal:` is still
-/// rejected instead of being silently accepted as `CompanyPortal`.
+/// The Category cell is a bare identifier. The shared delimiter check in [`extract_columns`]
+/// prevents a message body's `Process:` token from filling an empty Category cell.
 fn category_pattern() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(r"^(?P<value>[A-Za-z0-9_\-]+)(?:\s|$)").expect("category pattern must compile")
-    })
+    CELL.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+").expect("category pattern must compile"))
 }
 
 fn is_anchor(line: &str) -> bool {
@@ -196,7 +188,7 @@ pub fn detect_console_export(content: &str) -> PortalConsoleDetection {
                 };
             }
             PortalConsoleDetection {
-                outcome: PortalConsoleDetectionOutcome::Supported,
+                outcome: PortalConsoleDetectionOutcome::Experimental,
                 layout: Some(PortalConsoleLayout {
                     layout_id: layout_id.to_string(),
                     header_raw: header_line.to_string(),
@@ -204,7 +196,7 @@ pub fn detect_console_export(content: &str) -> PortalConsoleDetection {
                     decimal_separator: detect_decimal_separator(&body),
                     locale_hint,
                 }),
-                reason: format!("registered Console layout {layout_id}"),
+                reason: format!("experimental Console layout {layout_id}"),
             }
         }
         HeaderResolution::Unregistered { detail } => PortalConsoleDetection {
@@ -308,12 +300,7 @@ pub fn parse_console_export_with_artifact_id(
             records_without_offset: 0,
             detail: "no parsed records".to_string(),
         },
-        versions: PortalConsoleCaptureVersions {
-            state: PortalConsoleVersionState::Unknown,
-            company_portal_version: None,
-            os_version: None,
-            evidence: None,
-        },
+        versions: UNKNOWN_VERSIONS,
         records: Vec::new(),
         coverage: Vec::new(),
         totals: PortalConsoleTotals {
@@ -621,14 +608,9 @@ fn extract_columns(head: &str, layout: &[PortalConsoleColumn]) -> Option<Columns
                 rest = &rest[matched.end()..];
             }
             PortalConsoleColumn::Category => {
-                let captures = category_pattern().captures(rest)?;
-                let value = captures
-                    .name("value")
-                    .expect("category value group must exist");
-                columns.category = Some(value.as_str().to_string());
-                // Advance to the end of the value, not the whole match: the delimiter the
-                // pattern tested for is left for the next column's `trim_start`.
-                rest = &rest[value.end()..];
+                let matched = category_pattern().find(rest)?;
+                columns.category = Some(matched.as_str().to_string());
+                rest = &rest[matched.end()..];
             }
             PortalConsoleColumn::Process => {
                 let matched = token_pattern().find(rest)?;
@@ -644,6 +626,11 @@ fn extract_columns(head: &str, layout: &[PortalConsoleColumn]) -> Option<Columns
                 columns.message = rest.to_string();
                 rest = "";
             }
+        }
+
+        // A token suffix must never become the next column or the message body.
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
         }
 
         if is_last && !rest.is_empty() {
@@ -675,6 +662,10 @@ fn extract_columns(head: &str, layout: &[PortalConsoleColumn]) -> Option<Columns
                 .get_or_insert_with(|| category.as_str().to_string());
         }
         columns.message = captures["text"].to_string();
+    } else if columns.category.is_some() {
+        // V2 needs a process delimiter on the head to prove where Category ends.
+        // A V1 message can be empty or start on a continuation line.
+        return None;
     }
 
     Some(columns)
@@ -756,6 +747,18 @@ fn build_record(
         });
     };
 
+    // The process delimiter alone is not evidence of a complete final row.
+    // A folded message can start on the next line.
+    if may_be_truncated
+        && columns.message.trim().is_empty()
+        && frame
+            .continuations
+            .iter()
+            .all(|line| line.trim().is_empty())
+    {
+        return unparsed(PortalConsoleParseState::Truncated);
+    }
+
     let timestamp = normalize_timestamp(columns.timestamp_text.as_deref(), decimal_separator);
     if timestamp.kind == PortalTimestampKind::Invalid {
         // The column *was* examined and rejected, so this record keeps the real `Invalid`
@@ -769,8 +772,14 @@ fn build_record(
         return record;
     }
 
-    let (class, signature) =
-        classify_source(columns.process.as_deref(), columns.subsystem.as_deref());
+    // Inline metadata can include arbitrary text between '[' and ':'. Use the
+    // same complete namespace as the explicit column for source attribution.
+    let subsystem = columns.subsystem.filter(|name| {
+        subsystem_pattern()
+            .find(name)
+            .is_some_and(|matched| matched.end() == name.len())
+    });
+    let (class, signature) = classify_source(columns.process.as_deref(), subsystem.as_deref());
 
     // Continuations belong to the record message verbatim.
     let mut message = columns.message.clone();
@@ -779,9 +788,9 @@ fn build_record(
         message.push_str(continuation);
     }
 
-    // `apply_versions` assigns `semantic` once the capture-level version state is known,
-    // so None is the correct placeholder here; it is unconditionally overwritten before
-    // the capture is returned to any caller.
+    // A rejected inline namespace cannot establish a boundary for its category.
+    let category = columns.category.filter(|_| subsystem.is_some());
+    let semantic = classify_semantics(&class, category.as_deref());
     PortalConsoleRecord {
         reference,
         timestamp,
@@ -793,8 +802,8 @@ fn build_record(
         source: PortalConsoleSource {
             process: columns.process,
             library: columns.library,
-            subsystem: columns.subsystem,
-            category: columns.category,
+            subsystem,
+            category,
             class,
             signature,
         },
@@ -804,7 +813,7 @@ fn build_record(
         },
         continuation_line_count: frame.continuations.len(),
         parse_state: PortalConsoleParseState::Parsed,
-        semantic: None,
+        semantic,
         raw_text: frame.raw_text.clone(),
     }
 }
@@ -916,34 +925,36 @@ fn normalize_timestamp(
 // Capture-level derivations
 // ---------------------------------------------------------------------------
 
-fn apply_versions(capture: &mut PortalConsoleCapture) {
-    let banner = capture.records.iter().find_map(|record| {
+pub(super) const UNKNOWN_VERSIONS: PortalConsoleCaptureVersions = PortalConsoleCaptureVersions {
+    state: PortalConsoleVersionState::Unknown,
+    company_portal_version: None,
+    os_version: None,
+    evidence: None,
+};
+
+pub(super) fn apply_versions(capture: &mut PortalConsoleCapture) {
+    let mut banners = capture.records.iter().filter_map(|record| {
         parse_version_banner(
             &record.source.class,
             record.source.category.as_deref(),
             &record.message.value,
         )
-        .map(|banner| (banner, record.reference.evidence_ref.clone()))
+        .map(|banner| (banner, &record.reference.evidence_ref))
     });
-
-    if let Some((banner, evidence)) = banner {
-        capture.versions = PortalConsoleCaptureVersions {
-            state: PortalConsoleVersionState::Known,
-            company_portal_version: Some(banner.company_portal_version),
-            os_version: Some(banner.os_version),
-            evidence: Some(evidence),
-        };
+    let Some((first, evidence)) = banners.next() else {
+        return;
+    };
+    // A capture spanning different versions has no single version pair.
+    // Preserve the individual records and leave the capture-level pair unknown.
+    if banners.any(|(banner, _)| banner != first) {
+        return;
     }
-
-    // Semantic confidence is tied to whether a version was actually proven.
-    let versions_known = capture.versions.state == PortalConsoleVersionState::Known;
-    for record in &mut capture.records {
-        record.semantic = classify_semantics(
-            &record.source.class,
-            record.source.category.as_deref(),
-            versions_known,
-        );
-    }
+    capture.versions = PortalConsoleCaptureVersions {
+        state: PortalConsoleVersionState::Known,
+        company_portal_version: Some(first.company_portal_version),
+        os_version: Some(first.os_version),
+        evidence: Some(evidence.clone()),
+    };
 }
 
 fn apply_ordering(capture: &mut PortalConsoleCapture) {
@@ -984,7 +995,7 @@ fn apply_ordering(capture: &mut PortalConsoleCapture) {
     };
 }
 
-fn apply_totals(capture: &mut PortalConsoleCapture) {
+pub(super) fn apply_totals(capture: &mut PortalConsoleCapture) {
     let mut totals = PortalConsoleTotals {
         source_lines: capture.totals.source_lines,
         total_records: capture.records.len(),
