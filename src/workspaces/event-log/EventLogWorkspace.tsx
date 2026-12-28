@@ -34,7 +34,7 @@ import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
-import { groupedLinkedRecordIds } from "./evtx-group-links";
+import { groupedLinkedRecords } from "./evtx-group-links";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
@@ -483,22 +483,22 @@ export function EventLogWorkspace() {
   const currentAnalysis = sameInputs && !timelinePending ? analysis : null;
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
-    ids: ReadonlySet<number>;
+    members: ReadonlySet<EvtxRecord>;
   }>();
   useEffect(() => {
     if (!groupedAnalysis || links?.status === groupedAnalysis.status) return;
     const { snapshot, status, page } = groupedAnalysis;
     let cancelled = false;
-    void groupedLinkedRecordIds(snapshot.records, status, page, () => cancelled)
-      .then((ids) => {
-        if (!cancelled && ids) setLinks({ status, ids });
+    void groupedLinkedRecords(snapshot.records, status, page, () => cancelled)
+      .then((members) => {
+        if (!cancelled && members) setLinks({ status, members });
       })
       .catch(() => {
         // A failed continuation leaves the link index unknown. Never publish a prefix.
       });
     return () => { cancelled = true; };
   }, [groupedAnalysis, links?.status]);
-  const linkedRecordIds = links?.status === groupedAnalysis?.status ? links?.ids : undefined;
+  const linkedRecords = links?.status === groupedAnalysis?.status ? links?.members : undefined;
   const panels = useEvtxLayoutStore((s) => s.panels);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
@@ -814,7 +814,7 @@ export function EventLogWorkspace() {
           key={sourceKey}
           records={visibleRecords}
           nowEpoch={nowEpoch}
-          linkedRecordIds={linkedRecordIds}
+          linkedRecords={linkedRecords}
           onNavigationChange={setGroupedRecords}
         />
       ),

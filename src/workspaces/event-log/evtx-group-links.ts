@@ -89,12 +89,12 @@ async function loadPairs(
   return linkedTimelinePairs(observations);
 }
 
-export async function groupedLinkedRecordIds(
+export async function groupedLinkedRecords(
   records: readonly EvtxRecord[],
   status: EventLogAnalysisSessionStatus,
   first: EventLogAnalysisTimelinePage,
   cancelled: () => boolean,
-): Promise<ReadonlySet<number> | undefined> {
+): Promise<ReadonlySet<EvtxRecord> | undefined> {
   // Unplaced origins are returned only on the first page. They are outside the placed counts.
   if (!status.finalized || !status.totalEdges ||
       first.unplacedPreview.length > status.totalUnplaced ||
@@ -102,7 +102,8 @@ export async function groupedLinkedRecordIds(
       !validPage(first, status, 0) || cancelled()) return undefined;
   const pairs = await loadPairs(status, first, cancelled);
   if (cancelled() || !pairs) return undefined;
-  const linked = new Set<number>();
+  // A live merge can renumber the same records even after publication.
+  const linked = new Set<EvtxRecord>();
   if (!pairs.length) return linked;
 
   const ambiguous = new Set<string>();
@@ -131,10 +132,11 @@ export async function groupedLinkedRecordIds(
       origins.set(id, unique ? null : undefined);
       return;
     }
-    const key = eventKey(mismatchedKeys, origin.source, origin.machine, origin.channel,
-      origin.recordId, origin.recordIdText);
-    const record = key && !ambiguous.has(key) ? byKey.get(key) : undefined;
     const ordinalRecord = soleRecordForOrigin(origin, index);
+    // A verified input row retains the decimal text behind a native digest.
+    const key = eventKey(mismatchedKeys, origin.source, origin.machine, origin.channel,
+      origin.recordId, ordinalRecord?.eventRecordIdText ?? origin.recordIdText);
+    const record = key && !ambiguous.has(key) ? byKey.get(key) : undefined;
     // A verified ordinal can expose a duplicate claim even when the projected key is shared.
     const claim = record ?? ordinalRecord;
     if (claim) {
@@ -178,10 +180,10 @@ export async function groupedLinkedRecordIds(
   for (const record of records) {
     if (record.originKind !== "log") gridCounts.set(record.id, (gridCounts.get(record.id) ?? 0) + 1);
   }
-  function resolve(id: string): number | null | undefined {
+  function resolve(id: string): EvtxRecord | null | undefined {
     const record = origins.get(id);
     if (record == null) return record;
-    return !conflicts.has(record) && gridCounts.get(record.id) === 1 ? record.id : undefined;
+    return !conflicts.has(record) && gridCounts.get(record.id) === 1 ? record : undefined;
   }
   for (const [left, right] of pairs) {
     const a = resolve(left);
