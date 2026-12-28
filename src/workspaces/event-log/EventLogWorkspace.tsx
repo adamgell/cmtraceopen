@@ -35,6 +35,11 @@ import { EvtxViewBar } from "./EvtxViewBar";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
 import { groupedLinkedRecords } from "./evtx-group-links";
+import { sessionKeyOf } from "./evtx-correlation-load";
+import { isWindowsEvent } from "./evtx-insights-data";
+import { linkCountsByRecord } from "./evtx-origin-links";
+import { buildOriginIndex } from "./evtx-origin-record";
+import { matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
@@ -481,6 +486,43 @@ export function EventLogWorkspace() {
     analysis.snapshot.coverageGaps === diagnosisCoverageGaps && analysis.snapshot.logsScoped === logsScoped;
   const groupedAnalysis = activeView === "grouped" && sameInputs ? analysis : null;
   const currentAnalysis = sameInputs && !timelinePending ? analysis : null;
+  const linkAnalysis = useMemo(() => {
+    if (!currentAnalysis) return null;
+    const { status, page, snapshot } = currentAnalysis;
+    if (!matchesCorrelationPage(status, page) ||
+      status.totalItems + status.totalUnplaced !== snapshot.records.length + snapshot.entries.length) return null;
+    return currentAnalysis;
+  }, [currentAnalysis]);
+  const showTableLinks = activeView === "table" && columnOrder.includes("links");
+  const linkScope = useMemo(() => {
+    if (!showTableLinks || !linkAnalysis) return null;
+    const { status, page, snapshot } = linkAnalysis;
+    const eventCount = (rows: readonly EvtxRecord[]) => sourceMode === "live"
+      ? rows.length : rows.reduce((n, row) => n + Number(isWindowsEvent(row)), 0);
+    const visibleCount = eventCount(snapshot.records);
+    const previewEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
+    const unseen = visibleCount - status.eventItems - previewEvents;
+    if (!visibleCount || unseen < 0 || unseen > status.totalUnplaced - page.unplacedPreview.length) return null;
+    return {
+      visibleCount, visibleTextCount: snapshot.records.length - visibleCount,
+      loadedCount: eventCount(records), textLogCount: snapshot.entries.length,
+      ...(snapshot.logsScoped ? { textLogsScoped: true as const } : {}),
+    };
+  }, [linkAnalysis, records, showTableLinks, sourceMode]);
+  const linkData = useEvtxCorrelation({
+    enabled: linkScope !== null, needItems: true, scope: linkScope, pending: timelinePending,
+    status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
+    inputRecords: linkAnalysis?.snapshot.records,
+  });
+  const tableLinks = useMemo(() => {
+    if (!linkScope || !linkAnalysis || linkData.stage !== "ready" || linkData.updating || !linkData.hasItems ||
+      linkData.builtFor !== sessionKeyOf(linkAnalysis.status) ||
+      linkData.inputRecords !== linkAnalysis.snapshot.records) return undefined;
+    return linkCountsByRecord(linkData.linkPartners, linkData.origins, buildOriginIndex(records, linkData.inputRecords), {
+      records, edgeInputComplete: linkData.edges.complete, scanComplete: linkData.scan.state === "complete",
+      gaps: linkData.gaps,
+    });
+  }, [linkAnalysis, linkData, linkScope, records]);
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
     members: ReadonlySet<EvtxRecord>;
@@ -738,6 +780,7 @@ export function EventLogWorkspace() {
       <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
         <EvtxTimeline
           nowEpoch={nowEpoch}
+          linkCounts={tableLinks}
           selectionRecords={activeView === "timeline" ? contextRecords : undefined}
         />
       </div>

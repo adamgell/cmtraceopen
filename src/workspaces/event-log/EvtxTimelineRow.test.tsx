@@ -27,6 +27,7 @@ import {
   resolveEvtxRowVisualState,
   shortChannelName,
 } from "./EvtxTimelineRow";
+import type { RecordLinkStatus } from "./evtx-origin-links";
 import { requireElement, requireSelector } from "./evtx-test-dom";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { EvtxLevel, EvtxRecord } from "./types";
@@ -366,11 +367,15 @@ function highlightRecord(level: EvtxLevel): EvtxRecord {
   });
 }
 
+function exactLinks(count: number): RecordLinkStatus {
+  return { kind: "linked", count, atLeast: false };
+}
+
 function renderFullRow(level: EvtxLevel, isSelected: boolean) {
   return renderRow({
     record: highlightRecord(level),
     isSelected,
-    linkCount: 3,
+    linkStatus: exactLinks(3),
     channelIndex: 2,
     quickFilter: HIGHLIGHT_FILTER,
     quickFilterMatch: true,
@@ -1110,7 +1115,7 @@ describe("EvtxTimelineRow channel cell (spec 8.7)", () => {
 describe("EvtxTimelineRow links cell (spec 8.7)", () => {
   const links = () => cell(/^Links:/);
 
-  it("is empty when no count was supplied, and does not claim zero", () => {
+  it("is empty when no status was supplied, and does not claim zero", () => {
     renderRow();
     expect(links()).toBeEmptyDOMElement();
     expect(links()).toHaveAttribute("data-evtx-links-cell", "empty");
@@ -1118,21 +1123,41 @@ describe("EvtxTimelineRow links cell (spec 8.7)", () => {
     expect(links()).not.toHaveAttribute("title");
   });
 
+  it("leaves a confirmed absence of links empty", () => {
+    renderRow({ linkStatus: { kind: "none" } });
+    expect(links()).toBeEmptyDOMElement();
+    expect(links()).toHaveAttribute("data-evtx-links-cell", "empty");
+    expect(links()).toHaveAccessibleName("Links: Empty");
+    expect(links()).not.toHaveAttribute("title");
+  });
+
+  it("shows and announces an unknown link count", () => {
+    renderRow({ linkStatus: { kind: "unknown" } });
+    expect(links().textContent).toBe("?");
+    expect(links()).toHaveAccessibleName(/^Links: .*unknown\b/i);
+  });
+
+  it("shows and announces a partial link count as a lower bound", () => {
+    renderRow({ linkStatus: { kind: "linked", count: 3, atLeast: true } });
+    expect(links().textContent).toBe("3+");
+    expect(links()).toHaveAccessibleName(/^Links: at least 3\b/i);
+  });
+
   it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
     "is empty for a count of %s, which is no link",
-    (linkCount) => {
-      renderRow({ linkCount });
+    (count) => {
+      renderRow({ linkStatus: exactLinks(count) });
       expect(links()).toBeEmptyDOMElement();
       expect(links()).toHaveAttribute("data-evtx-links-cell", "empty");
     },
   );
 
   it("shows a link icon and the count in 600 weight at the small size", () => {
-    renderRow({ linkCount: 3 });
-    expect(links()).toHaveTextContent("3");
+    renderRow({ linkStatus: exactLinks(3) });
+    expect(links().textContent).toBe("3");
     expect(links()).toHaveAttribute("data-evtx-links-cell", "count");
     expect(links()).toHaveAccessibleName("Links: 3");
-    expect(links()).toHaveAttribute("title", "3 linked events");
+    expect(links()).toHaveAttribute("title", "3 linked entries");
     expect(links().querySelector("svg")).not.toBeNull();
     const style = styleOf(links());
     expect(style.fontWeight).toBe("600");
@@ -1149,24 +1174,24 @@ describe("EvtxTimelineRow links cell (spec 8.7)", () => {
     // The small size the Timeline used to pass floored at 9, below section 7.1's caption floor,
     // so the links cell derives its own from the font size.
     const metrics = getLogListMetrics(fontSize);
-    renderRow({ linkCount: 3, fontSize: metrics.fontSize });
+    renderRow({ linkStatus: exactLinks(3), fontSize: metrics.fontSize });
     expect(styleOf(links()).fontSize).toBe(expected);
   });
 
-  it("says one linked event in the singular", () => {
-    renderRow({ linkCount: 1 });
-    expect(links()).toHaveAttribute("title", "1 linked event");
+  it("says one linked entry in the singular", () => {
+    renderRow({ linkStatus: exactLinks(1) });
+    expect(links()).toHaveAttribute("title", "1 linked entry");
   });
 
   it("is link-colored on a plain row and takes the row's text color on tinted and selected rows", () => {
-    renderRow({ record: levelRecord("Information"), linkCount: 2 });
+    renderRow({ record: levelRecord("Information"), linkStatus: exactLinks(2) });
     expect(styleOf(links()).color).toBe(tokens.colorBrandForegroundLink);
     cleanup();
-    renderRow({ record: levelRecord("Information"), linkCount: 2, isSelected: true });
+    renderRow({ record: levelRecord("Information"), linkStatus: exactLinks(2), isSelected: true });
     expect(styleOf(links()).color).toBe(tokens.colorPaletteBlueForeground2);
     cleanup();
     setTheme("classic-cmtrace");
-    renderRow({ record: levelRecord("Error"), linkCount: 2 });
+    renderRow({ record: levelRecord("Error"), linkStatus: exactLinks(2) });
     expect(styleOf(links()).color).toBe(
       asStyle(buildEvtxVisualTokens(CLASSIC[0][1]).levels.Error.rowText),
     );
@@ -1177,7 +1202,7 @@ describe("EvtxTimelineRow links cell (spec 8.7)", () => {
       order: ["level", "timestamp", "eventId", "channel", "provider", "message"],
       widths: { level: 40, timestamp: 165 },
     });
-    renderRow({ columnConfig: config, columns: visibleColumns(config), linkCount: 3 });
+    renderRow({ columnConfig: config, columns: visibleColumns(config), linkStatus: exactLinks(3) });
     expect(screen.queryByRole("gridcell", { name: /^Links:/ })).toBeNull();
     expect(styleOf(cell(/^Event Time:/)).width).toBe("165px");
   });
@@ -1281,13 +1306,57 @@ describe("EvtxTimelineHeader (spec 8.7)", () => {
     expect(headerCell("links")).toHaveAttribute("title", "Links");
   });
 
+  it.each([255, 24999])("keeps %i+ inside a narrow Links column before Description", (count) => {
+    const config = sanitizeColumnConfig({ order: ["links", "message"], widths: { links: 24 } });
+    const columns = visibleColumns(config);
+    renderHeader({ columnConfig: config, fontSize: 20 });
+    renderRow({
+      columnConfig: config, columns, fontSize: 20,
+      linkStatus: { kind: "linked", count, atLeast: true },
+    });
+    const links = cell(/^Links:/);
+    expect(links.textContent).toBe(`${count}+`);
+    expect(links).toHaveAccessibleName(`Links: At least ${count}`);
+    expect(links).toHaveAttribute("title", `At least ${count} linked entries`);
+    expect(evtxRowMinWidth(config, columns)).toBe(28 + 44 + 10 + 120);
+    for (const element of [headerCell("links"), links]) {
+      expect(styleOf(element).width).toBe("44px");
+      expect(styleOf(element).flexShrink).toBe("0");
+    }
+    expect(styleOf(headerCell("message")).minWidth).toBe("120px");
+    expect(cell(/^Description:/).style.minWidth).toBe("120px");
+    expect(links.querySelector("svg")).toBeNull();
+    expect(["hidden", "clip"]).toContain(links.style.overflow);
+    expect(links.style.whiteSpace).toBe("nowrap");
+    const size = parseFloat(links.style.fontSize);
+    expect(size).toBeGreaterThanOrEqual(10);
+    expect(size).toBeLessThanOrEqual(count === 24999 ? 12 : 17);
+  });
+
+  it("keeps the link icon and normal count size when the full lower bound fits", () => {
+    const config = sanitizeColumnConfig({ order: ["links", "message"], widths: { links: 120 } });
+    renderHeader({ columnConfig: config, fontSize: 20 });
+    renderRow({
+      columnConfig: config, columns: visibleColumns(config), fontSize: 20,
+      linkStatus: { kind: "linked", count: 24999, atLeast: true },
+    });
+    const links = cell(/^Links:/);
+    expect(styleOf(headerCell("links")).width).toBe("120px");
+    expect(links.style.width).toBe("120px");
+    expect(links.style.fontSize).toBe("17px");
+    expect(links.querySelector("svg")).not.toBeNull();
+    expect(links.textContent).toBe("24999+");
+    expect(links).toHaveAccessibleName("Links: At least 24999");
+    expect(links).toHaveAttribute("title", "At least 24999 linked entries");
+  });
+
   it("puts every column at the same width and x as its row cell", () => {
     const config = sanitizeColumnConfig({
       order: ["level", "timestamp", "eventId", "channel", "provider", "message", "links"],
       widths: { channel: 133 },
     });
     renderHeader({ columnConfig: config });
-    renderRow({ columnConfig: config, columns: visibleColumns(config), linkCount: 2 });
+    renderRow({ columnConfig: config, columns: visibleColumns(config), linkStatus: exactLinks(2) });
     const rowStyle = styleOf(screen.getByRole("row", { selected: false }));
     // Same left inset (4 px slot + 12 px padding) and the same right padding.
     expect(parseFloat(styleOf(header()).paddingLeft)).toBe(parseFloat(rowStyle.paddingLeft));

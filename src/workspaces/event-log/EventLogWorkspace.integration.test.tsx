@@ -18,10 +18,13 @@ const mocks = vi.hoisted(() => ({
   rail: vi.fn(),
 }));
 
-vi.mock("../../lib/commands", () => ({
+vi.mock("../../lib/commands", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
   queryEventLogAnalysisEdges: mocks.queryEdges,
+  queryEventLogAnalysisGapSources: vi.fn(),
+  queryEventLogAnalysisTimelineOrigins: vi.fn(),
 }));
 vi.mock("./event-analysis-session", () => ({
   buildEventLogAnalysisSession: mocks.buildAnalysis,
