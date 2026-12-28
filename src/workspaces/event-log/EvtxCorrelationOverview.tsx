@@ -50,7 +50,7 @@ import {
   undrawnNote,
   type BandDrag,
 } from "./evtx-correlation-overview";
-import { axisTicks, tickLabels, type TimeWindow } from "./evtx-correlation-view-model";
+import { CORRELATION_MIN_WINDOW_MS, axisTicks, tickLabels, type TimeWindow } from "./evtx-correlation-view-model";
 import { useRailTextColors } from "./evtx-rail-text";
 import { EvtxCorrelationTicks } from "./EvtxCorrelationTicks";
 import type { EvtxTimeZoneMode } from "./evtx-time";
@@ -77,7 +77,6 @@ const useStyles = makeStyles({
     borderRadius: "6px",
     border: `1px solid ${tokens.colorNeutralStroke2}`,
     backgroundColor: tokens.colorNeutralBackground1,
-    touchAction: "none",
     userSelect: "none",
     outlineStyle: "none",
     ":focus-visible": {
@@ -185,6 +184,7 @@ export function EvtxCorrelationOverview({
     if (legal.startMs !== current.startMs || legal.endMs !== current.endMs) change(legal);
   }, [domainStart, domainEnd, selectedId, hasBand]);
 
+  const canZoom = hasBand && domain !== null && domain.endMs - domain.startMs > CORRELATION_MIN_WINDOW_MS;
   const captionHeight = sizes.label + 4;
   const axisHeight = sizes.tick + 6;
   const caption = (
@@ -206,7 +206,7 @@ export function EvtxCorrelationOverview({
     >
       <span style={{ fontWeight: 600 }}>{OVERVIEW_CAPTION}</span>
       {/* The dot stays with the hint, so it never starts a wrapped line. */}
-      {domain !== null && hasBand && <span style={{ whiteSpace: "nowrap" }}>{`${OVERVIEW_HINT} ·`}</span>}
+      {canZoom && <span style={{ whiteSpace: "nowrap" }}>{`${OVERVIEW_HINT} ·`}</span>}
       <span>{OVERVIEW_EXTENT_NOTE}</span>
     </div>
   );
@@ -233,7 +233,7 @@ export function EvtxCorrelationOverview({
     );
   }
 
-  const fractions = bandWindow === null ? null : bandFractions(bandWindow, domain);
+  const fractions = canZoom ? bandFractions(bandWindow, domain) : null;
   const bandStyle =
     fractions === null
       ? null
@@ -312,15 +312,24 @@ export function EvtxCorrelationOverview({
   const rowTop = (row: number) => BOX_PADDING_PX + row * (OVERVIEW_BAR_HEIGHT_PX + BAR_ROW_GAP_PX);
   const note = undrawnNote(undrawn);
 
+  const spans = bars.length === 1 ? "Span of 1 row" : `Spans of ${bars.length.toLocaleString()} rows`;
   const sliderProps =
-    bandWindow === null
+    !canZoom
       ? ({
           role: "img",
-          "aria-label": `${bars.length === 1 ? "Span of 1 row" : `Spans of ${bars.length.toLocaleString()} rows`}. The selected row has no loaded timeline position, so there is no zoom window.`,
+          "aria-label": bandWindow === null
+            ? `${spans}. The selected row has no loaded timeline position, so there is no zoom window.`
+            : `${spans}. The lane plot shows the full range.`,
         } as const)
       : ({
           role: "slider",
           tabIndex: 0,
+          onPointerDown,
+          onPointerMove: updateGesture,
+          onPointerUp: updateGesture,
+          onPointerCancel: cancelGesture,
+          onLostPointerCapture: cancelGesture,
+          onKeyDown,
           "aria-label": "Zoom window of the lane plot",
           "aria-orientation": "horizontal",
           "aria-valuemin": domain.startMs,
@@ -331,20 +340,14 @@ export function EvtxCorrelationOverview({
         } as const);
 
   return (
-    <div ref={ref} data-testid="correlation-overview">
+    <div key={sliderProps.role} ref={ref} data-testid="correlation-overview">
       {caption}
       <div
         ref={boxRef}
         data-testid="overview-box"
         className={styles.box}
-        style={{ height: `${OVERVIEW_BOX_HEIGHT_PX}px` }}
+        style={{ height: `${OVERVIEW_BOX_HEIGHT_PX}px`, touchAction: canZoom ? "none" : undefined }}
         {...sliderProps}
-        onPointerDown={onPointerDown}
-        onPointerMove={updateGesture}
-        onPointerUp={updateGesture}
-        onPointerCancel={cancelGesture}
-        onLostPointerCapture={cancelGesture}
-        onKeyDown={onKeyDown}
       >
         {bandStyle !== null && (
           <div

@@ -361,6 +361,32 @@ describe("the right edge of a 24-hour overview", () => {
 });
 
 describe("the slider", () => {
+  it("keeps a 10 s domain visible without offering an impossible adjustment", () => {
+    const rows = [chain("A", "exact", 5, 5)];
+    expect(overviewDomain(rows)).toEqual(win(0, 10));
+    const { box } = mount({ chains: rows, window: win(0, 10) });
+    expect(box.querySelector('[data-bar="A"]')).toBeVisible();
+    expect(screen.getByTestId("overview-axis")).toBeVisible();
+    expect(screen.getByTestId("overview-caption")).not.toHaveTextContent(/drag the band to zoom|·/);
+    expect(screen.queryByRole("slider")).toBeNull();
+    expect(box).not.toHaveAttribute("tabindex", "0");
+    expect(box).not.toHaveAccessibleName(/no loaded timeline position/i);
+    expect(box.querySelector("[data-part]")).toBeNull();
+    for (const wash of layer("wash")) expect(getComputedStyle(wash).cursor).not.toBe("grab");
+    down(box, LEFT + WIDTH / 2);
+    up(box, LEFT + WIDTH / 2 + 40);
+    expect(key(box, "ArrowRight")).toBe(true);
+    expect(onWindowChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps a 10 s band adjustable in a wider domain", () => {
+    mount({ window: win(0, 10) });
+    const slider = screen.getByRole("slider", { name: "Zoom window of the lane plot" });
+    expect(screen.getByTestId("overview-caption")).toHaveTextContent("drag the band to zoom");
+    expect(key(slider, "ArrowRight")).toBe(false);
+    expect(lastWindow()).toEqual(win(1, 11));
+  });
+
   it("is one named slider whose value text is the band's two ends and width", () => {
     const window = win(0, 300);
     mount({ window });
