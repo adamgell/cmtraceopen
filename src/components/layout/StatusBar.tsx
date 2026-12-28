@@ -342,6 +342,7 @@ export function StatusBar() {
   const activeView = useUiStore((s) => s.activeView);
   const showDetails = useUiStore((s) => s.showDetails);
   const showInfoPane = useUiStore((s) => s.showInfoPane);
+  const showSponsorLink = useUiStore((s) => s.showSponsorLink);
   const openTabs = useUiStore((s) => s.openTabs);
   const activeTabIndex = useUiStore((s) => s.activeTabIndex);
 
@@ -1049,27 +1050,29 @@ export function StatusBar() {
           </div>
         </>
       </WorkspaceStatusBarContent>
-      <Link
-        href="https://github.com/sponsors/adamgell"
-        target="_blank"
-        rel="noopener noreferrer"
-        title="Sponsor @adamgell on GitHub"
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          gap: "4px",
-          flexShrink: 0,
-          borderInlineStart: "1px solid currentColor",
-          paddingInlineStart: "10px",
-          color: foreground,
-          fontSize: "12px",
-          fontWeight: tokens.fontWeightSemibold,
-        }}
-      >
-        <Heart16Filled aria-hidden="true" />
-        Sponsor on GitHub
-        <Open12Regular aria-hidden="true" />
-      </Link>
+      {showSponsorLink && (
+        <Link
+          href="https://github.com/sponsors/adamgell"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Sponsor @adamgell on GitHub"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "4px",
+            flexShrink: 0,
+            borderInlineStart: "1px solid currentColor",
+            paddingInlineStart: "10px",
+            color: foreground,
+            fontSize: "12px",
+            fontWeight: tokens.fontWeightSemibold,
+          }}
+        >
+          <Heart16Filled aria-hidden="true" />
+          Sponsor on GitHub
+          <Open12Regular aria-hidden="true" />
+        </Link>
+      )}
     </div>
   );
 }

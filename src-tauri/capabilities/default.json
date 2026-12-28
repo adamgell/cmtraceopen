@@ -17,6 +17,10 @@
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text",
     "os:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://github.com/sponsors/adamgell" }]
+    },
     "updater:default",
     "process:allow-restart",
     "window-state:default"

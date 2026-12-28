@@ -1,4 +1,5 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
+import capability from "../../../src-tauri/capabilities/default.json";
 import { useDsregcmdStore } from "../../workspaces/dsregcmd/dsregcmd-store";
 import { buildDiagnostic } from "../../workspaces/dsregcmd/dsregcmd-test-builders";
 import {
@@ -283,9 +284,22 @@ describe("status bar chrome", () => {
     const link = screen.getByRole("link", { name: "Sponsor on GitHub" });
     expect(screen.getByTestId("global-status-bar")).toContainElement(link);
     expect(link).toHaveAttribute("href", "https://github.com/sponsors/adamgell");
+    const openerPermissions = capability.permissions.filter((permission) =>
+      (typeof permission === "string" ? permission : permission.identifier).startsWith("opener:"),
+    );
+    expect(openerPermissions).toEqual([
+      { identifier: "opener:allow-open-url", allow: [{ url: link.getAttribute("href") }] },
+    ]);
     expect(link).toHaveAttribute("target", "_blank");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
     expect(link.querySelector('svg:not([aria-hidden="true"])')).toBeNull();
+  });
+
+  it("removes the sponsor link when the preference is off", () => {
+    useUiStore.setState({ showSponsorLink: false });
+    render(<StatusBar />);
+
+    expect(screen.queryByRole("link", { name: "Sponsor on GitHub" })).toBeNull();
   });
 
   it("renders 24px tall on the brand background with no top border", () => {
