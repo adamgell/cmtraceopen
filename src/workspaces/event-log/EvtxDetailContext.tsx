@@ -1,6 +1,9 @@
 import { useMemo, type CSSProperties } from "react";
 import { tokens } from "@fluentui/react-components";
 import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
+import { useUiStore } from "../../stores/ui-store";
+import { correlationSizes } from "./EvtxCorrelationLanes";
+import { EvtxKindChip } from "./EvtxKindChip";
 import { sessionKeyOf } from "./evtx-correlation-load";
 import {
   bindDetailContext,
@@ -8,8 +11,12 @@ import {
   detailContextWidening,
 } from "./evtx-detail-context-model";
 import { hasUsableTimestamp } from "./evtx-filter";
+import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
 import { useRailTextColors } from "./evtx-rail-text";
+import { useEvtxStore } from "./evtx-store";
+import { formatClock, timeZoneLabel } from "./evtx-time";
+import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
 import { originLabel } from "./unified-timeline";
 import { useEvtxCorrelationWindow } from "./useEvtxCorrelationWindow";
@@ -28,6 +35,7 @@ interface EvtxDetailContextProps {
 const displayable = () => true;
 const widening = detailContextWidening(displayable);
 const heading = "Context ±5 min";
+const ellipsis: CSSProperties = { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
 
 function relativeTime(ms: number): string {
   const sign = ms > 0 ? "+" : "";
@@ -37,6 +45,9 @@ function relativeTime(ms: number): string {
 export function EvtxDetailContext({ status, loaded, submitted, selection, headingStyle }: EvtxDetailContextProps) {
   const visible = useEvtxLayoutStore((s) => s.panels.insights && s.railTab === "details");
   const text = useRailTextColors();
+  const visuals = useEvtxVisualTokens();
+  const sizes = correlationSizes(useUiStore((s) => s.logListFontSize));
+  const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const centerMs = hasUsableTimestamp(selection) ? selection.timestampEpoch : null;
   const active = useMemo(
     () => visible && status !== null && centerMs !== null && submitted.includes(selection),
@@ -53,6 +64,8 @@ export function EvtxDetailContext({ status, loaded, submitted, selection, headin
   );
   if (!active || centerMs === null) return null;
 
+  const zone = timeZoneLabel(timeZoneMode, centerMs);
+  const offsetChanges = context?.rows.some((row) => timeZoneLabel(timeZoneMode, row.timestampMs) !== zone);
   let notice: string | null = null;
   if (!context) notice = "Reading context…";
   else if (window?.error) {
@@ -64,38 +77,53 @@ export function EvtxDetailContext({ status, loaded, submitted, selection, headin
 
   return (
     <section aria-label={heading} style={{ flexShrink: 0, minWidth: 0, color: text.primary }}>
-      <div style={headingStyle}>{heading}</div>
+      <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", columnGap: "6px" }}>
+        <div style={headingStyle}>{heading}</div>
+        <span style={{ marginLeft: "auto", fontSize: sizes.label, color: text.secondary }}>
+          events + text logs{!offsetChanges && ` · ${zone}`}
+        </span>
+      </div>
       {notice && <div style={{ color: text.secondary }}>{notice}</div>}
       {context && context.rows.length > 0 && (
-        <ol style={{ listStyle: "none", padding: 0, margin: 0 }}>
+        <ol style={{
+          listStyle: "none", padding: 0, margin: 0, overflow: "hidden", lineHeight: 1.4,
+          backgroundColor: tokens.colorNeutralBackground1,
+          border: `1px solid ${tokens.colorNeutralStroke2}`, borderRadius: "6px",
+        }}>
           {context.rows.map((item, index) => {
             const current = item === context.selected;
+            const secondary = current ? visuals.selection.foreground : text.cardSecondary;
+            const source = originLabel(item.origin);
             return (
               <li
                 key={index}
                 aria-current={current || undefined}
                 style={{
                   padding: "4px 8px",
-                  borderInlineStart: `3px solid ${current ? tokens.colorBrandStroke1 : "transparent"}`,
-                  backgroundColor: current ? tokens.colorNeutralBackground3 : undefined,
-                  overflowWrap: "anywhere",
+                  backgroundColor: current ? visuals.selection.background : undefined,
+                  color: current ? visuals.selection.foreground : text.primary,
+                  boxShadow: current ? `inset 3px 0 0 ${visuals.selection.border}` : undefined,
                 }}
               >
-                <div style={{ fontWeight: current ? 600 : 400 }}>
-                  <span style={{ fontVariantNumeric: "tabular-nums" }}>
-                    {relativeTime(item.timestampMs - centerMs)}
-                  </span>{" · "}
+                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                   <span style={{
-                    border: "1px solid currentColor", borderRadius: "3px", padding: "0 3px",
-                    fontSize: "max(10px, 0.85em)", fontWeight: 600,
+                    width: "8ch", minWidth: "52px", flexShrink: 0, color: secondary,
+                    fontFamily: tokens.fontFamilyNumeric, fontVariantNumeric: "tabular-nums", fontSize: sizes.label,
                   }}>
-                    {item.origin.kind === "event" ? "EVT" : "LOG"}
-                  </span>{" "}
-                  {originLabel(item.origin)}
-                  {current && " · Selected"}
+                    {formatClock(item.timestampMs, timeZoneMode, true)}
+                  </span>
+                  <EvtxKindChip chip={chipForOriginKind(item.origin.kind)} />
+                  <span title={item.message} style={{ ...ellipsis, fontSize: Math.max(10, sizes.lane) }}>
+                    {item.message || "Message unavailable"}
+                  </span>
                 </div>
-                <div title={item.message} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {item.message || "Message unavailable"}
+                <div style={{ display: "flex", gap: "6px", fontSize: sizes.label, color: secondary }}>
+                  <span style={{ flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
+                    {relativeTime(item.timestampMs - centerMs)}
+                  </span>
+                  {offsetChanges && <span style={{ flexShrink: 0 }}>{timeZoneLabel(timeZoneMode, item.timestampMs)}</span>}
+                  <span title={source} style={ellipsis}>{source}</span>
+                  {current && <strong style={{ flexShrink: 0 }}>Selected</strong>}
                 </div>
               </li>
             );

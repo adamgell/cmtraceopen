@@ -3,6 +3,8 @@ import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DiagnosisFinding, EvtxRecord } from "./types";
+import type { TimelineItem } from "./unified-timeline";
+import { formatClock } from "./evtx-time";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -287,7 +289,7 @@ describe("EvtxDetailPane rail layout", () => {
     const { T0, eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
     const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
     const status = { sessionId: "00000000-0000-4000-8000-000000000968", revision: 2, totalItems: 14 };
-    const offsets = [-5000, -2000, -1600, -1200, -800, -400, 0, 0, 400, 800, 1200, 1600, 2000, 5000];
+    const offsets = [-5000, -2000, -1600, -1200, -800, -400, 0, 0, 400, 800, 1200, 1600, 5000];
     // The two center occurrences share a stable ID. Only the second is selected.
     const timed = offsets.map((offset, id) => ({
       ...recordFor(id === 7 ? 7 : id + 1), id, timestampEpoch: T0 + offset, message: `message ${id + 1}`,
@@ -295,11 +297,19 @@ describe("EvtxDetailPane rail layout", () => {
     const untimed = { ...recordFor(15), id: timed.length, timestampEpoch: null };
     const loaded = [...timed, untimed];
     const submitted = [untimed, ...timed];
-    const items = timed.map((row) => {
+    const items: TimelineItem[] = timed.map((row) => {
       const item = eventItem(row.eventRecordId, row.timestampEpoch, "info", row.message);
       if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
       return { ...item, origin: { ...item.origin, inputOrdinal: submitted.indexOf(row) } };
     });
+    // Separate log input from the AgentExecutor exemplar in evtx-detail-context-model.test.ts.
+    const file = "C:\\Logs\\AgentExecutor.log";
+    items.splice(12, 0, {
+      timestampMs: T0 + 2_000, severity: "info", message: "Starting Powershell Execution",
+      origin: { kind: "log", file, source: file, component: "AgentExecutor", line: 19,
+        recordId: 19, machine: null, bundle: null },
+    });
+    const { themeId, logListFontSize } = useUiStore.getState();
     useEvtxStore.setState({ records: loaded, selectedRecordId: 7 });
     useEvtxLayoutStore.getState().setPanel("insights", false);
     const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
@@ -331,11 +341,57 @@ describe("EvtxDetailPane rail layout", () => {
       const context = screen.getByRole("region", { name: "Context ±5 min" });
       const rows = within(context).getAllByRole("listitem");
       expect(rows).toHaveLength(12);
-      rows.forEach((row, i) => expect(row).toHaveTextContent(timed[i + 1].message));
-      expect(within(context).getByRole("listitem", { current: true })).toBe(rows[6]);
-      expect(rows[6]).toBeVisible();
+      const selected = within(context).getByRole("listitem", { current: true });
+      expect(selected).toBe(rows[6]);
+      expect(selected).toBeVisible();
       expect(context).not.toHaveTextContent(/partial|incomplete|may be missing/i);
+      const chip = within(selected).getByRole("img", { name: "Windows event" });
+      expect(chip).toHaveAttribute("data-chip", "EVT");
+      expect(chip).toHaveTextContent("EVT");
+      const log = within(rows[11]).getByRole("img", { name: "Text log line" });
+      expect(log).toHaveAttribute("data-chip", "LOG");
+      expect(log).toHaveTextContent("LOG");
+      rows.forEach((row, i) => {
+        const item = items[i + 1];
+        expect(within(row).getByText(formatClock(item.timestampMs, "utc", true))).toBeVisible();
+        expect(within(row).getByText(item.message)).toHaveStyle({ whiteSpace: "nowrap", textOverflow: "ellipsis" });
+      });
+      for (const theme of getAllThemes()) {
+        act(() => useUiStore.setState({ themeId: theme.id }));
+        const visuals = buildEvtxVisualTokens(theme);
+        expect(selected.style.backgroundColor).toBe(visuals.selection.background);
+        expect(selected.style.color).toBe(visuals.selection.foreground);
+        expect(selected.style.boxShadow).toBe(`inset 3px 0 0 ${visuals.selection.border}`);
+        expect(chip.style.outlineStyle).toBe("solid");
+        expect(chip.style.outlineWidth).toBe("1px");
+        expect(chip.style.outlineOffset).toBe("-1px");
+        expect(chip.style.outlineColor).toBe(visuals.markOutline("selected"));
+        expect(contrastRatio(
+          resolveToken(chip.style.outlineColor, theme),
+          resolveToken(selected.style.backgroundColor, theme),
+        ), theme.id).toBeGreaterThanOrEqual(3);
+      }
+      act(() => useUiStore.setState({ logListFontSize: 11 }));
+      expect.soft(within(selected).getByText("message 8")).toHaveStyle({ fontSize: "10px" });
+
+      // Simulate a local clock rollback between the selected event and the log.
+      const offset = vi.spyOn(Date.prototype, "getTimezoneOffset").mockImplementation(function (this: Date) {
+        return this.getTime() < T0 + 1_000 ? 240 : 300;
+      });
+      try {
+        act(() => useEvtxStore.setState({ timeZoneMode: "local" }));
+        expect.soft(selected).toHaveTextContent("UTC-04:00");
+        expect.soft(rows[11]).toHaveTextContent("UTC-05:00");
+        await settle();
+        expect(query).toHaveBeenCalledTimes(1);
+      } finally {
+        offset.mockRestore();
+      }
     } finally {
+      act(() => {
+        useEvtxStore.setState({ timeZoneMode: "utc" });
+        useUiStore.setState({ themeId, logListFontSize });
+      });
       query.mockRestore();
       vi.useRealTimers();
     }
