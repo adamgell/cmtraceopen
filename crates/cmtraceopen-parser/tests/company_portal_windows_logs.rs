@@ -588,6 +588,83 @@ const UNKNOWN_VERSION: &str =
     include_str!("fixtures/intune/portal/windows/logs/v13-4-2/unknown-app-version/Log_1.log");
 
 #[test]
+fn portal_logs_public_selection_agrees_with_versions_beyond_the_sample() {
+    let validated = SEVERITY_LEVELS.lines().next().unwrap().trim_end();
+    let unknown = UNKNOWN_VERSION.lines().next().unwrap().trim_end();
+    for (last, support, confidence, provenance) in [
+        (
+            validated,
+            CompanyPortalGrammarSupport::Validated,
+            CompanyPortalConfidence::Medium,
+            ParserProvenance::Dedicated,
+        ),
+        (
+            unknown,
+            CompanyPortalGrammarSupport::Experimental,
+            CompanyPortalConfidence::Low,
+            ParserProvenance::Heuristic,
+        ),
+    ] {
+        let mut rows = [validated; 21];
+        rows[20] = last;
+        let content = rows.join("\n");
+        let (result, selection) = parse_fixture("Log_1.log", &content);
+        let local =
+            parse_log_document_preserving_local_values(&local_state_path("Log_1.log"), &content);
+
+        assert_eq!(selection.parser, ParserKind::CompanyPortal);
+        assert_eq!(result.parse_errors, 0);
+        assert_eq!(result.entries.len(), rows.len());
+        assert_eq!(local.records.len(), rows.len());
+        for (record, row) in local.records.iter().zip(rows) {
+            assert_eq!(record.raw_text, row);
+        }
+        let (tail, _) = parse_fixture("Log_1.log", last);
+        assert_eq!(result.entries[20].message, tail.entries[0].message);
+        assert_eq!(local.grammar_support, support);
+        assert_eq!(local.confidence, confidence);
+        assert_eq!(result.parser_selection.provenance, provenance);
+        assert_eq!(selection.provenance, provenance);
+    }
+}
+
+#[test]
+fn portal_logs_unobserved_version_spellings_are_experimental() {
+    let row = SEVERITY_LEVELS.lines().next().unwrap();
+    for spelling in ["012-0-0", "12-00-0", "12-0-00"] {
+        let content = row.replace("12-0-0", spelling);
+        let (result, selection) = parse_fixture("Log_1.log", &content);
+        let local = parse_log_document_preserving_local_values("Log_1.log", &content);
+        let version = local.records[0].app_version.as_ref().unwrap();
+        assert_eq!(version.raw_text, spelling);
+        assert_eq!(version.triple.major, 12);
+        assert_eq!(result.parse_errors, 0);
+        assert_eq!(version.support, CompanyPortalGrammarSupport::Experimental);
+        assert_eq!(local.confidence, CompanyPortalConfidence::Low);
+        assert_eq!(selection.provenance, ParserProvenance::Heuristic);
+    }
+}
+
+#[test]
+fn portal_logs_blank_required_fields_do_not_validate_a_record() {
+    let row = SEVERITY_LEVELS.lines().next().unwrap();
+    for column in ["INFO", "Event", "None"] {
+        let malformed = row.replacen(column, "\t", 1);
+        let content = format!("{row}\n{malformed}");
+        let (result, selection) = parse_fixture("Log_1.log", &content);
+        let local = parse_log_document_preserving_local_values("Log_1.log", &content);
+        assert_eq!(selection.parser, ParserKind::CompanyPortal);
+        assert_eq!(result.parse_errors, 1, "{column}");
+        assert_eq!(
+            local.records[1].parse_state,
+            CompanyPortalParseState::Malformed
+        );
+        assert_eq!(local.records[1].raw_text, malformed);
+        assert!(local.records[1].app_version.is_none());
+    }
+}
+
+#[test]
 fn portal_logs_unknown_app_version_downgrades_instead_of_guessing() {
     let (result, selection) = parse_fixture("Log_1.log", UNKNOWN_VERSION);
 
