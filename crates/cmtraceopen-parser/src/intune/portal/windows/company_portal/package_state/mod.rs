@@ -30,7 +30,7 @@ use serde_json::{Map, Value};
 /// and [`derive_package_state_findings`] reports
 /// [`PackageStateFindingKind::UnsupportedSchema`].
 pub fn parse_package_state_capture(json: &str) -> Result<PackageStateCapture, PackageStateError> {
-    let document: Value = serde_json::from_str(json)
+    let mut document: Value = serde_json::from_str(json)
         .map_err(|error| PackageStateError::InvalidJson(error.to_string()))?;
 
     let object = document
@@ -57,6 +57,15 @@ pub fn parse_package_state_capture(json: &str) -> Result<PackageStateCapture, Pa
             packages: Vec::new(),
             raw_document: Some(canonical_json(document)),
         });
+    }
+
+    // Incomplete commands can report coverage without returning package rows.
+    if !object.contains_key("packages")
+        && document["capture"]["commandStatus"]
+            .as_str()
+            .is_some_and(|status| status != "completed")
+    {
+        document["packages"] = Value::Array(Vec::new());
     }
 
     let mut capture: PackageStateCapture =
