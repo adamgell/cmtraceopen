@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 99493b952a10e16516ec83411d67ba8faf9b83fd
+          ref: 47073775732d8e8f2f6d1fcabee2c02cc4260ff2
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
