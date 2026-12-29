@@ -70,6 +70,7 @@ function archivedCenterItem(
   let candidate: TimelineItem | null = null;
   for (const item of window.items) {
     const { origin } = item;
+    if (origin.kind === "event" && origin.inputOrdinal === ordinal) return null;
     if (item.timestampMs !== window.centerMs || origin.kind !== "log") continue;
     const record = archiveRecordForEvidence(
       { archiveRecordIndex: ordinal, entryId: origin.recordId, lineNumber: origin.line },

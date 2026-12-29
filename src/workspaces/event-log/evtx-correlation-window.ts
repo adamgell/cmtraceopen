@@ -350,15 +350,16 @@ async function readCorrelationWindow(
   const result = (
     stoppedBy: WindowStopReason | null,
     error: string | null,
+    continuationFailed = false,
   ): WindowRead => {
     if (pending) {
       items.push(...pending.items);
-    } else if (prior && error === null && (stoppedBy === "callLimit" || stoppedBy === "budget")) {
+    } else if (prior && (continuationFailed || stoppedBy === "callLimit" || stoppedBy === "budget")) {
       // The prefix and prior probe share absolute offsets. Append only the contiguous unread suffix.
       const overlap = first.offset + items.length - prior.offset;
       if (overlap >= 0 && overlap < prior.items.length) {
         items.push(...prior.items.slice(overlap));
-        if (items.length === windowItems) stoppedBy = null;
+        if (error === null && items.length === windowItems) stoppedBy = null;
       }
     }
     const complete = stoppedBy === null && error === null && items.length === windowItems;
@@ -449,7 +450,7 @@ async function readCorrelationWindow(
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
       if (error instanceof InvalidCommandResponseError) return dropped(messageOf(error), calls);
-      return result("error", messageOf(error));
+      return result("error", messageOf(error), true);
     }
     const problem = replyProblem(page, status, at);
     if (problem !== null) return dropped(problem, calls);
