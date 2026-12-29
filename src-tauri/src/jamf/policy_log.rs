@@ -73,7 +73,7 @@ fn reference_year_for(path: &Path) -> i16 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| Timestamp::from_second(d.as_secs().try_into().ok()?).ok())
         .unwrap_or_else(Timestamp::now)
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .year()
 }
 

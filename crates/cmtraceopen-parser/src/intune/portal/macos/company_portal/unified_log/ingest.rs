@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use jiff::{civil::DateTime, Zoned};
+use jiff::{civil::DateTime, ZonedDateTime};
 use serde_json::{Map, Value};
 
 use super::models::*;
@@ -749,7 +749,7 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
             "%Y-%m-%d %H:%M:%S%.f%:z",
             "%Y-%m-%dT%H:%M:%S%.f%:z",
         ] {
-            if let Some(parsed) = Zoned::strptime(format, parsing_text.as_ref())
+            if let Some(parsed) = ZonedDateTime::strptime(format, parsing_text.as_ref())
                 .ok()
                 .filter(|parsed| parsed.offset().seconds().unsigned_abs() < 24 * 60 * 60)
             {
@@ -781,7 +781,7 @@ pub fn normalize_timestamp(raw: &str) -> PortalTimestamp {
     }
 }
 
-fn from_offset_datetime(raw: &str, parsed: Zoned) -> PortalTimestamp {
+fn from_offset_datetime(raw: &str, parsed: ZonedDateTime) -> PortalTimestamp {
     // The accepted offset is the rightmost marker, even without a date/time separator.
     let leap_second = raw
         .trim()

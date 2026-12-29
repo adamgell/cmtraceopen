@@ -519,7 +519,7 @@ impl TailReader {
                 std::mem::size_of_val(&info) as u32,
             )
         };
-        result.is_ok() && (info.DeletePending || info.NumberOfLinks == 0)
+        result.is_ok() && (info.DeletePending != 0 || info.NumberOfLinks == 0)
     }
 
     #[cfg(windows)]

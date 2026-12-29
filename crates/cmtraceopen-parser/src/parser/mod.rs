@@ -714,7 +714,7 @@ mod tests {
         // sorting, elapsed) in agreement (#657).
         let rendered = jiff::Timestamp::from_millisecond(millis)
             .expect("local instant")
-            .to_zoned(jiff::tz::TimeZone::system());
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
         assert_eq!(rendered.datetime(), naive);
 
         // The zone this instant actually sits in decides whether the two
