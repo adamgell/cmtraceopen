@@ -19,17 +19,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c6916fc27e0587f98654f91218067c4330abed1c
+          ref: 995113c2c7ed9811346a3cc40317566bab32a1fe
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
           toolchain: '1.98.1'
           components: rustfmt
       - name: Portal integration tests
-        run: cargo test --locked -p cmtraceopen-parser --test company_portal_macos_logs
+        run: cargo test --locked -p cmtraceopen-parser --test company_portal_windows_package_state
       - name: Portal unit tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p cmtraceopen-parser --lib intune::portal::macos::company_portal::logs
+        run: cargo test --locked -p cmtraceopen-parser --lib intune::portal::windows::company_portal::package_state
       - name: Check formatting
         if: ${{ !cancelled() }}
         run: cargo fmt --all -- --check
