@@ -688,6 +688,32 @@ fn exact_chains(timeline: &UnifiedTimeline) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn session_report_enrollment_chains_label_the_key_without_its_value() {
+    let guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let session = finalized_session((1..=2).map(|id| {
+        let mut row = mdm_success_record(id);
+        row.event_data = vec![EvtxField {
+            name: "EnrollmentId".into(),
+            value: guid.into(),
+        }];
+        row.raw_xml = format!(
+            r#"<Event><EventData><Data Name="EnrollmentId">{guid}</Data></EventData></Event>"#
+        );
+        row
+    }).collect());
+    let chains = exact_chains(session.finalized_timeline().unwrap());
+    assert_eq!(chains.len(), 1);
+    let diagnosis = session.diagnosis_snapshot().unwrap().summarize(vec![]);
+    assert!(!serde_json::to_string(&diagnosis)
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains(guid));
+    let report = chain_scope(&session, chains.into()).unwrap();
+    assert!(report.contains("Enrollment ID"));
+    assert!(!report.to_ascii_lowercase().contains(guid));
+}
+
+#[test]
 fn session_report_chain_uses_all_edges_without_emitting_identifiers() {
     let session = finalized_session(correlated_records(203));
     let timeline = session.finalized_timeline().unwrap();

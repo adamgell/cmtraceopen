@@ -130,6 +130,10 @@ export interface CorrelationChain {
   endMs: number | null;
   /** D19. From resolved members only. Null when none is resolved. */
   title: string | null;
+  /** The original title came from an event with known or conflicting enrollment IDs. */
+  titleEnrollmentSensitive?: true;
+  /** Masking evidence from every occurrence, including duplicates omitted from the view. */
+  copyEnrollment?: { ids: string[]; conflicted: boolean };
 }
 
 /** One reduced exact or candidate pair: the unit the links index counts partners from. */
@@ -412,7 +416,7 @@ function itemLabel(item: TimelineItem): string {
 function derivedTitle(
   memberIds: readonly string[],
   itemsById: ReadonlyMap<string, TimelineItem>,
-): string | null {
+): Pick<CorrelationChain, "title" | "titleEnrollmentSensitive"> {
   let bestId: string | null = null;
   let best: TimelineItem | null = null;
   for (const id of memberIds) {
@@ -436,9 +440,15 @@ function derivedTitle(
       bestId = id;
     }
   }
-  if (best === null) return null;
+  if (best === null) return { title: null };
   const head = messageHead(best.message);
-  return head === "" ? itemLabel(best) : `${itemLabel(best)} · ${head}`;
+  if (head === "") return { title: itemLabel(best) };
+  const title = `${itemLabel(best)} · ${head}`;
+  const { origin } = best;
+  if (origin.kind === "event" && (origin.enrollmentId || origin.identityConflicts?.includes("enrollmentId"))) {
+    return { title, titleEnrollmentSensitive: true };
+  }
+  return { title };
 }
 
 /**
@@ -554,6 +564,9 @@ function toRow(
         ) || compareStrings(a, b),
     );
   const unresolved = all.filter((member) => !itemsById.has(member));
+  const findingTitle = resolved.length > 0 && isLinking(strength)
+    ? coveringFindingTitle(all, findings)
+    : null;
   return {
     id,
     strength,
@@ -581,12 +594,7 @@ function toRow(
       gapId,
     ),
     ...span(resolved, itemsById),
-    // Only a chain may borrow a finding's title; an ambiguous or blocked item is not a conclusion.
-    title:
-      resolved.length === 0
-        ? null
-        : (isLinking(strength) ? coveringFindingTitle(all, findings) : null) ??
-          derivedTitle(resolved, itemsById),
+    ...(findingTitle === null ? derivedTitle(resolved, itemsById) : { title: findingTitle }),
   };
 }
 
@@ -685,6 +693,18 @@ export function buildReportChains(edges: readonly TimelineCorrelationEdge[]) {
 export function buildCorrelationChains(
   input: CorrelationChainInput,
 ): CorrelationChainModel {
+  // A duplicate can replace either a known value or an unresolved conflict.
+  const enrollmentByOrigin = new Map<string, (string | null)[]>();
+  for (const { origin } of input.items) {
+    if (origin.kind !== "event") continue;
+    const conflicted = origin.identityConflicts?.includes("enrollmentId");
+    if (!origin.enrollmentId && !conflicted) continue;
+    const id = timelineOriginId(origin);
+    const values = enrollmentByOrigin.get(id) ?? [];
+    if (origin.enrollmentId) values.push(origin.enrollmentId);
+    if (conflicted) values.push(null);
+    enrollmentByOrigin.set(id, values);
+  }
   const itemsById = itemsByOriginId(input.items);
   const { components, links, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges);
   const rows: CorrelationChain[] = [];
@@ -733,6 +753,16 @@ export function buildCorrelationChains(
   for (const row of rows) counts[row.strength] += 1;
 
   const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
+  if (enrollmentByOrigin.size > 0) {
+    for (const chain of chains) {
+      const values = chain.memberIds.flatMap((id) => enrollmentByOrigin.get(id) ?? []);
+      if (values.length === 0) continue;
+      chain.copyEnrollment = {
+        ids: uniqueSortedStrings(values.filter((value): value is string => value !== null)),
+        conflicted: values.includes(null),
+      };
+    }
+  }
   const totalIsValid =
     Number.isSafeInteger(input.totalTimelineEdges) &&
     input.totalTimelineEdges >= 0;
