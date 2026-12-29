@@ -2,12 +2,9 @@
 // re-exported here so existing references to the models, the derivation
 // helpers and the diagnostic-rule helpers keep resolving unchanged.
 //
-// The unprojected half of that lane is *not* reachable from here: the crate's
-// `parser::parse_dsregcmd` and `rules::analyze_facts` are crate-internal, and
-// the unprojected analysis is only obtainable through
-// `analyze_text_preserving_local_values`, which is crate-internal too. This
-// crate publishes through `analyze_text_with_evidence` (projected) and
-// `redacted_status_text` (ADR-004 revision 1, Ruling 1).
+// The desktop receives projected analysis through `analyze_text_with_evidence`.
+// The parser's unprojected analysis remains internal to the parser crate.
+// The workspace holds the original status text separately for Full export.
 //
 // `registry` stays in src-tauri because it reads `.reg` hive files from disk
 // (native-only).
@@ -23,7 +20,7 @@ pub mod connectivity;
 pub mod event_logs;
 
 pub use cmtraceopen_parser::dsregcmd::{
-    redacted_status_text, DsregcmdActiveEvidence, DsregcmdAnalysisResult, DsregcmdBundleEvidence,
+    DsregcmdActiveEvidence, DsregcmdAnalysisResult, DsregcmdBundleEvidence,
     DsregcmdConnectivityResult, DsregcmdDerived, DsregcmdDiagnosticInsight,
     DsregcmdEnrollmentEntry, DsregcmdEnrollmentEvidence, DsregcmdEvidenceSource, DsregcmdFacts,
     DsregcmdJoinType, DsregcmdOsVersionEvidence, DsregcmdPolicyEvidenceValue,

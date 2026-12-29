@@ -10,13 +10,11 @@ import {
   tokens,
 } from "@fluentui/react-components";
 
-export type ExportPrivacy = "masked" | "full";
-
 export interface ExportPrivacyRequest {
   title: string;
   returnFocusTo: HTMLElement | null;
   onCancel: () => void;
-  onChoose: (privacy: ExportPrivacy) => void;
+  onConfirm: () => void;
 }
 
 export function ExportPrivacyDialog({ request }: { request: ExportPrivacyRequest | null }) {
@@ -41,7 +39,6 @@ export function ExportPrivacyDialog({ request }: { request: ExportPrivacyRequest
           <DialogTitle>{request?.title}</DialogTitle>
           <DialogContent>
             <div id={noticeId}>
-              Masked hides recognized identifiers.{" "}
               <strong>Full includes unmasked identifiers.</strong>{" "}
               The full export may also contain secrets. Share it only with authorized recipients.
             </div>
@@ -57,10 +54,7 @@ export function ExportPrivacyDialog({ request }: { request: ExportPrivacyRequest
             }}
           >
             <Button ref={cancelRef} onClick={request?.onCancel}>Cancel</Button>
-            <div style={{ display: "flex", marginInlineStart: "auto", gap: tokens.spacingHorizontalS }}>
-              <Button onClick={request ? () => request.onChoose("masked") : undefined}>Masked</Button>
-              <Button onClick={request ? () => request.onChoose("full") : undefined}>Full</Button>
-            </div>
+            <Button style={{ marginInlineStart: "auto" }} onClick={() => request?.onConfirm()}>Full</Button>
           </DialogActions>
         </DialogBody>
       </DialogSurface>

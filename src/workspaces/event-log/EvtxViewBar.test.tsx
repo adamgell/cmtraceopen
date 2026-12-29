@@ -324,7 +324,7 @@ describe("EvtxViewBar", () => {
     };
     const exportJson = async () => {
       const dialog = await openPrivacy("JSON");
-      fireEvent.click(within(dialog).getByRole("button", { name: "Masked" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Full" }));
       await waitFor(() => expect(dialog).not.toBeInTheDocument());
     };
 
@@ -334,25 +334,43 @@ describe("EvtxViewBar", () => {
       exportMock.stream.mockReset();
     });
 
+    it.each(EVTX_EXPORT_FORMATS)("requires explicit Full confirmation for $label after dismissal", async ({ label, value }) => {
+      exportMock.stream.mockResolvedValue({ records: 1, bytes: 10 });
+      render(<EvtxViewBar nowEpoch={0} />);
+      const first = await openPrivacy(label);
+      fireEvent.click(within(first).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.getByTitle(EXPORT_BUTTON_TITLE)).toHaveFocus());
+      const dialog = await openPrivacy(label);
+      expect(save).not.toHaveBeenCalled();
+      expect(exportMock.stream).not.toHaveBeenCalled();
+      expect.soft(within(dialog).queryByRole("button", { name: "Masked" })).toBeNull();
+      await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(exportMock.stream).toHaveBeenCalledTimes(1);
+      expect(exportMock.stream).toHaveBeenCalledWith(expect.objectContaining({
+        records: [RECORD], format: value, privacy: "full",
+      }));
+    });
+
     it.each(EVTX_EXPORT_FORMATS)("asks before every $label save", async ({ label, value, extension }) => {
       const destination = `/tmp/events.${extension}`;
       vi.mocked(save).mockResolvedValue(destination);
       exportMock.stream.mockResolvedValue({ records: 1, bytes: 10 });
       render(<EvtxViewBar nowEpoch={0} />);
-      for (const [index, choice] of ["Full", "Masked"].entries()) {
+      for (let index = 0; index < 2; index++) {
         const dialog = await openPrivacy(label);
         expect(save).toHaveBeenCalledTimes(index);
         expect(exportMock.stream).toHaveBeenCalledTimes(index);
         expect(dialog).toHaveAccessibleDescription(/Full includes unmasked identifiers.*may also contain secrets/i);
         const actions = within(dialog);
         await waitFor(() => expect(actions.getByRole("button", { name: "Cancel" })).toHaveFocus());
-        expect(actions.getByRole("button", { name: "Masked" })).toBeVisible();
+        expect(actions.queryByRole("button", { name: "Masked" })).toBeNull();
         expect(actions.getByRole("button", { name: "Full" })).toBeVisible();
-        await act(async () => { fireEvent.click(actions.getByRole("button", { name: choice })); });
+        await act(async () => { fireEvent.click(actions.getByRole("button", { name: "Full" })); });
         expect(save).toHaveBeenCalledTimes(index + 1);
         expect(exportMock.stream).toHaveBeenCalledTimes(index + 1);
         expect(exportMock.stream).toHaveBeenLastCalledWith(expect.objectContaining({
-          records: [RECORD], format: value, destination, privacy: choice.toLowerCase(),
+          records: [RECORD], format: value, destination, privacy: "full",
         }));
         await waitFor(() => expect(dialog).not.toBeInTheDocument());
         expect(requireSelector("[data-evtx-export-status]")).toHaveTextContent("Exported 1 event (10 bytes)");
@@ -438,7 +456,7 @@ describe("EvtxViewBar", () => {
       await exportJson();
       await waitFor(() => expect(exportMock.stream).toHaveBeenCalledTimes(1));
       expect(exportMock.stream).toHaveBeenCalledWith(expect.objectContaining({
-        records: [replacement], privacy: "masked", destination: "/tmp/events.json",
+        records: [replacement], privacy: "full", destination: "/tmp/events.json",
       }));
     });
 
@@ -887,7 +905,7 @@ describe("EVTX subset menu entry", () => {
     await openExportMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: "JSON" }));
     const privacy = await screen.findByRole("dialog", { name: "Export JSON" });
-    fireEvent.click(within(privacy).getByRole("button", { name: "Masked" }));
+    fireEvent.click(within(privacy).getByRole("button", { name: "Full" }));
     await screen.findByText(/Export failed: boom/);
     expect(document.querySelector("[data-evtx-export-error]")).not.toBeNull();
 
