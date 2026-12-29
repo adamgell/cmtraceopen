@@ -106,6 +106,8 @@ export interface LoadedCorrelationWindow {
   hasUnreadGap?: true;
   /** A complete point or a retained probe verifies every entry at the center timestamp. */
   centerComplete?: true;
+  /** Off-center event claims from this widening read can veto selection even after their rows are discarded. */
+  offCenterEventOrdinals?: ReadonlySet<number>;
   /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
   stoppedBy: WindowStopReason | null;
@@ -153,6 +155,11 @@ export async function loadCorrelationWindow(
   let calls = 0;
   let retainedBytes = 0;
   const probes: ProbeState = { seenEvents: 0, seenLogs: 0, totalItems: widening.expectedTotalItems };
+  const withProgress = (read: LoadedCorrelationWindow): LoadedCorrelationWindow => ({
+    ...read, calls, retainedBytes,
+    ...(read.items.length > 0 && probes.offCenterEventOrdinals
+      ? { offCenterEventOrdinals: probes.offCenterEventOrdinals } : {}),
+  });
   let lastComplete: LoadedCorrelationWindow | undefined;
   for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
     const window = await readCorrelationWindow({
@@ -160,9 +167,9 @@ export async function loadCorrelationWindow(
     }, probes);
     calls += window.calls;
     retainedBytes += window.retainedBytes;
-    const result = { ...window, calls, retainedBytes };
+    const result = withProgress(window);
     if (lastComplete && window.requestFailed) {
-      return { ...lastComplete, calls, retainedBytes, stoppedBy: "error", error: window.error };
+      return { ...withProgress(lastComplete), stoppedBy: "error", error: window.error };
     }
     // A validated wider prefix can split a tie or omit centered rows even after passing the center.
     if (lastComplete && !window.complete && window.windowItems !== null && window.stoppedBy !== null) {
@@ -172,7 +179,7 @@ export async function loadCorrelationWindow(
         if (item.timestampMs >= lastComplete.startMs) covered += 1;
       }
       if (covered < lastComplete.items.length) {
-        return { ...lastComplete, calls, retainedBytes, stoppedBy: window.stoppedBy, error: window.error };
+        return { ...withProgress(lastComplete), stoppedBy: window.stoppedBy, error: window.error };
       }
     }
     if (!window.complete) {
@@ -191,6 +198,7 @@ export async function loadCorrelationWindow(
 interface ProbeState {
   seenEvents: number;
   seenLogs: number;
+  offCenterEventOrdinals?: Set<number>;
   counts?: Pick<EventLogAnalysisTimelinePage, "eventItems" | "logItems">;
   totalItems?: number;
   centerOffset?: number;
@@ -327,8 +335,12 @@ async function readCorrelationWindow(
         }
       }
       if (expected === undefined) {
-        if (item.origin.kind === "event") observed.seenEvents += 1;
-        else observed.seenLogs += 1;
+        if (item.origin.kind === "event") {
+          observed.seenEvents += 1;
+          if (probes && item.timestampMs !== centerMs && item.origin.inputOrdinal !== undefined) {
+            (probes.offCenterEventOrdinals ??= new Set()).add(item.origin.inputOrdinal);
+          }
+        } else observed.seenLogs += 1;
       }
       previous = item.timestampMs;
     }
@@ -350,15 +362,16 @@ async function readCorrelationWindow(
   const result = (
     stoppedBy: WindowStopReason | null,
     error: string | null,
+    continuationFailed = false,
   ): WindowRead => {
     if (pending) {
       items.push(...pending.items);
-    } else if (prior && error === null && (stoppedBy === "callLimit" || stoppedBy === "budget")) {
+    } else if (prior && (continuationFailed || stoppedBy === "callLimit" || stoppedBy === "budget")) {
       // The prefix and prior probe share absolute offsets. Append only the contiguous unread suffix.
       const overlap = first.offset + items.length - prior.offset;
       if (overlap >= 0 && overlap < prior.items.length) {
         items.push(...prior.items.slice(overlap));
-        if (items.length === windowItems) stoppedBy = null;
+        if (error === null && items.length === windowItems) stoppedBy = null;
       }
     }
     const complete = stoppedBy === null && error === null && items.length === windowItems;
@@ -449,7 +462,7 @@ async function readCorrelationWindow(
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
       if (error instanceof InvalidCommandResponseError) return dropped(messageOf(error), calls);
-      return result("error", messageOf(error));
+      return result("error", messageOf(error), true);
     }
     const problem = replyProblem(page, status, at);
     if (problem !== null) return dropped(problem, calls);

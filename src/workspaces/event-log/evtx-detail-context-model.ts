@@ -70,6 +70,7 @@ function archivedCenterItem(
   let candidate: TimelineItem | null = null;
   for (const item of window.items) {
     const { origin } = item;
+    if (origin.kind === "event" && origin.inputOrdinal === ordinal) return null;
     if (item.timestampMs !== window.centerMs || origin.kind !== "log") continue;
     const record = archiveRecordForEvidence(
       { archiveRecordIndex: ordinal, entryId: origin.recordId, lineNumber: origin.line },
@@ -107,7 +108,8 @@ export function bindDetailContext(
   const last = window.items[window.items.length - 1];
   const passedCenter = !window.hasUnreadGap && last && last.timestampMs > window.centerMs;
   let candidate: TimelineItem | null = null;
-  if ((window.complete || window.centerComplete || passedCenter) && submitted.lastIndexOf(selectedRecord) === ordinal) {
+  if ((window.complete || window.centerComplete || passedCenter) &&
+    submitted.lastIndexOf(selectedRecord) === ordinal && !window.offCenterEventOrdinals?.has(ordinal)) {
     if (selectedRecord.originKind === "log") {
       candidate = archivedCenterItem(window, submitted, ordinal);
     } else {
