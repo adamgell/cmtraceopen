@@ -2567,7 +2567,8 @@ mod tests {
         // Built from a real Error, as the live sites build theirs, so the Win32 code extraction
         // that decides accessDenied runs in a test rather than only in code no test reaches.
         use super::super::models::EvtxCoverageGapKind;
-        use windows::core::{Error, HRESULT};
+        use windows::core::Error;
+        use windows::Win32::Foundation::WIN32_ERROR;
 
         for (code, unqueried_kind, stopped_kind) in [
             (
@@ -2586,7 +2587,7 @@ mod tests {
                 EvtxCoverageGapKind::Record,
             ),
         ] {
-            let error = Error::from_hresult(HRESULT::from_win32(code));
+            let error = Error::from_hresult(WIN32_ERROR(code).to_hresult());
 
             let failure = super::super::live::channel_query_error(
                 &error,
