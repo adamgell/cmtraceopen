@@ -25,6 +25,13 @@ import {
   loadCorrelationWindow,
   type CorrelationWindowDeps,
 } from "./evtx-correlation-window";
+import { eventItem, recordFor } from "./evtx-correlation-test-fixtures";
+import {
+  DETAIL_CONTEXT_HALF_WIDTH_MS,
+  bindDetailContext,
+  detailContextWidening,
+  rankDetailContext,
+} from "./evtx-detail-context-model";
 import { EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT } from "./evtx-timeline-paging";
 import type { TimelineItem } from "./unified-timeline";
 
@@ -418,6 +425,68 @@ describe("what it asks for", () => {
     }
   });
 
+  it.each([
+    { probe: "narrow window", limit: 13, before: Array<number>(26).fill(CENTER - 1), after: [], claimant: 0 },
+    { probe: "skipped page", limit: 26, before: Array.from({ length: 51 }, (_, i) => CENTER - 51 + i),
+      after: [CENTER + 1], claimant: 64 },
+  ])("honors off-center ordinal claims when a $probe proves the nearest rows", async ({ limit, before, after, claimant }) => {
+    const timestamps = [...before, ...Array<number>(13).fill(CENTER), ...after];
+    const submitted = timestamps.map((timestampEpoch, i) => ({ ...recordFor(i + 1), timestampEpoch }));
+    const target = before.length + 12;
+    const visible = () => true;
+    for (const conflict of [false, true]) {
+      const engine = new FakeEngine({ timestamps });
+      timestamps.forEach((time, i) => {
+        const item = eventItem(i + 1, time);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        const inputOrdinal = conflict && i === claimant ? target : i;
+        engine.items[i] = { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+      const window = await engine.load({
+        halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, widening: detailContextWidening(visible), maxCalls: 2, limit,
+      });
+      expect(engine.pageCalls).toEqual(limit === 13 ? [] : [{ offset: 39, limit }]);
+      const ties = engine.items.slice(before.length, target + 1);
+      expect(window).toMatchObject({ calls: 2, halfWidthMs: 0, complete: true, error: null, items: ties });
+      expect(bindDetailContext(window, window.sessionKey, submitted, submitted, submitted[target] ?? null, visible)).toEqual({
+        rows: conflict ? ties.slice(0, 12) : [...ties.slice(0, 11), ties[12]],
+        nearestProven: true, selected: conflict ? null : ties[12],
+      });
+    }
+  });
+
+  it.each([12, 11])("checks the sixth center-only window with %i displayable rows", async (count) => {
+    const engine = new FakeEngine({
+      timestamps: [...Array<number>(6_000).fill(CENTER - 1), ...Array<number>(12).fill(CENTER)],
+    });
+    let pointAttempt = 0;
+    engine.tamperWindow.set(1, (reply) => {
+      pointAttempt = engine.windowCalls.length + engine.pageCalls.length;
+      return reply;
+    });
+    const displayable = (item: TimelineItem) =>
+      item.timestampMs === CENTER && (count === 12 || item !== engine.items[6_000]);
+    const widening = detailContextWidening(displayable);
+    const loaded = await engine.load({ halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, widening });
+
+    expect(pointAttempt).toBe(6);
+    expect(engine.windowCalls[1]).toEqual({ startMs: CENTER, endMs: CENTER, limit: 1_000 });
+    expect(engine.windowCalls.length + engine.pageCalls.length).toBe(6);
+    expect(loaded).toMatchObject({ calls: 6, retainedBytes: 6 * engine.bytesPerReply, error: null });
+    if (count === 12) {
+      expect(loaded).toMatchObject({
+        halfWidthMs: 0, startMs: CENTER, endMs: CENTER, centerComplete: true,
+        complete: true, windowItems: 12, omittedItems: 0, stoppedBy: null,
+      });
+      expect(loaded.hasUnreadGap).toBeUndefined();
+      expect(loaded.items).toEqual(engine.items.slice(6_000));
+    }
+    expect(widening.hasEnough(loaded)).toBe(count === 12);
+    expect(rankDetailContext(loaded, displayable, null)).toEqual({
+      rows: engine.items.slice(-count), nearestProven: count === 12,
+    });
+  });
+
   it.each([12, 1])("keeps %i center rows and enough adjacent ties for Details within six attempts", async (atCenter) => {
     const engine = new FakeEngine({
       timestamps: [
@@ -427,12 +496,30 @@ describe("what it asks for", () => {
         ...Array<number>(12 - atCenter).fill(CENTER + 2),
       ],
     });
-    const loaded = await engine.load({
-      halfWidthMs: 300_000,
-      widening: { narrowHalfWidthsMs: [5_000, 30_000, 120_000], hasEnough: (w) => w.items.length >= 12 },
-    });
+    const visible = () => true;
+    const widening = detailContextWidening(visible);
+    const loaded = await engine.load({ halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, widening });
 
     expect(engine.windowCalls.length + engine.pageCalls.length).toBeLessThanOrEqual(6);
+    expect(loaded.calls).toBe(6);
+    expect(loaded.retainedBytes).toBe(6 * engine.bytesPerReply);
+    if (atCenter === 12) {
+      expect(loaded).toMatchObject({
+        halfWidthMs: 0, startMs: CENTER, endMs: CENTER, centerComplete: true,
+        complete: true, windowItems: 12, omittedItems: 0, stoppedBy: null, error: null,
+      });
+      expect(loaded.hasUnreadGap).toBeUndefined();
+      expect(loaded.items).toEqual(engine.items.slice(5_999));
+      expect(widening.hasEnough(loaded)).toBe(true);
+      expect(rankDetailContext(loaded, visible, null)).toEqual({ rows: loaded.items, nearestProven: true });
+      const eleven = (item: TimelineItem) => item !== loaded.items[0];
+      expect(detailContextWidening(eleven).hasEnough(loaded)).toBe(false);
+      expect(rankDetailContext(loaded, eleven, null).nearestProven).toBe(false);
+    } else {
+      expect(loaded).toMatchObject({ complete: false, centerComplete: true, hasUnreadGap: true });
+      expect(widening.hasEnough(loaded)).toBe(false);
+      expect(rankDetailContext(loaded, visible, null).nearestProven).toBe(false);
+    }
     expect(loaded.error).toBeNull();
     const centeredIds = (items: TimelineItem[]) => items.filter((item) => item.timestampMs === CENTER).map(idOf);
     expect(centeredIds(loaded.items)).toEqual(centeredIds(engine.items));
@@ -441,6 +528,32 @@ describe("what it asks for", () => {
     expect(new Set(loaded.items.map(idOf)).size).toBe(loaded.items.length);
     const earlier = loaded.items.filter((item) => item.timestampMs === CENTER - 1);
     expect(earlier.length).toBeGreaterThanOrEqual(12 - atCenter);
+  });
+
+  it.each([
+    { frontier: 7, proven: true },
+    { frontier: 6, proven: false },
+  ])("proves the nearest twelve only strictly inside a contiguous prefix ending at +$frontier ms", async ({ frontier, proven }) => {
+    const offsets = [-9, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, frontier, frontier];
+    const engine = new FakeEngine({ timestamps: offsets.map((offset) => CENTER + offset) });
+    // The last observed row bounds the unread tail even when it is hidden from Details.
+    const displayable = (item: TimelineItem) => item !== engine.items[13];
+    const widening = detailContextWidening(displayable);
+    const loaded = await engine.load({
+      halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, widening, limit: 14, maxCalls: 1,
+    });
+    expect(loaded).toMatchObject({
+      complete: false, calls: 1, stoppedBy: "callLimit", error: null,
+      windowItems: 15, omittedItems: 1, items: engine.items.slice(0, 14),
+    });
+    expect(loaded.hasUnreadGap).toBeUndefined();
+    expect(rankDetailContext(loaded, displayable, null)).toEqual({
+      rows: engine.items.slice(1, 13), nearestProven: proven,
+    });
+    expect(widening.hasEnough(loaded)).toBe(proven);
+    const failed = { ...loaded, stoppedBy: "error" as const, error: "continuation failed" };
+    expect(widening.hasEnough(failed)).toBe(false);
+    expect(rankDetailContext(failed, displayable, null).nearestProven).toBe(false);
   });
 
   it("joins 5,000 preceding rows to the center without a seventh read", async () => {
@@ -470,6 +583,40 @@ describe("what it asks for", () => {
     expect(window).toMatchObject({
       halfWidthMs: 75_000, complete: false, windowItems: 3, omittedItems: 1,
       stoppedBy: "callLimit", calls: 2, retainedBytes: 2_000, error: null,
+    });
+  });
+
+  it.each([
+    { gap: 0, tail: 0 },
+    { gap: 0, tail: 1 },
+    { gap: 1, tail: 0 },
+  ])("keeps contiguous Details rows after a failed final page (gap $gap, tail $tail)", async ({ gap, tail }) => {
+    const engine = new FakeEngine({
+      timestamps: [
+        ...Array.from({ length: 2_000 + gap }, (_, i) => CENTER - 122_000 - gap + i),
+        CENTER, ...Array<number>(tail).fill(CENTER + 120_001),
+      ],
+    });
+    engine.tamperPage.set(1, new Error("last page down"));
+    const visible = () => true;
+    const widening = detailContextWidening(visible);
+    const loaded = await engine.load({ halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, widening });
+
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000, 120_000, 300_000]);
+    expect(engine.pageCalls).toEqual([
+      { offset: 1_000, limit: 1_000 }, { offset: 2_000, limit: 1 + gap + tail },
+    ]);
+    expect(engine.sleeps).toEqual([]);
+    expect(loaded).toMatchObject({
+      calls: 6, retainedBytes: 5 * engine.bytesPerReply, stoppedBy: "error", error: "last page down",
+      halfWidthMs: gap ? 120_000 : DETAIL_CONTEXT_HALF_WIDTH_MS, complete: gap === 1,
+      windowItems: gap ? 1 : 2_001 + tail, omittedItems: tail,
+    });
+    const kept = gap ? engine.items.slice(-1) : engine.items.slice(0, 2_001);
+    expect(loaded.items.map(idOf)).toEqual(kept.map(idOf));
+    expect(loaded.hasUnreadGap).toBeUndefined();
+    expect(rankDetailContext(loaded, visible, null)).toEqual({
+      rows: kept.slice(-12), nearestProven: false,
     });
   });
 
@@ -1095,9 +1242,11 @@ describe("a reply for a session that is not the one asked about", () => {
   it("leaves the center tie incomplete when the last byte-cut page holds only 12 of its 13 rows", async () => {
     const engine = denseCenterEngine();
     engine.tamperPage.set(4, ({ offset }) => engine.page(offset, 24));
-    const loaded = await engine.load({
-      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
-    });
+    const visible = () => true;
+    const widening = detailContextWidening(visible);
+    const loaded = await engine.load({ halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, widening });
+    expect(widening.hasEnough(loaded)).toBe(false);
+    expect(rankDetailContext(loaded, visible, null).nearestProven).toBe(false);
     expect(engine.pageCalls[4]?.offset).toBe(5_988);
     expect(loaded.items.filter((item) => item.timestampMs === CENTER)).toEqual(engine.items.slice(6_000, 6_012));
     expect(loaded).toMatchObject({ calls: 6, complete: false, stoppedBy: "callLimit", error: null });

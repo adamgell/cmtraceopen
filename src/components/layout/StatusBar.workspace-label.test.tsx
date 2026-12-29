@@ -1,4 +1,5 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useDsregcmdStore } from "../../workspaces/dsregcmd/dsregcmd-store";
 import { buildDiagnostic } from "../../workspaces/dsregcmd/dsregcmd-test-builders";
 import {
@@ -275,6 +276,111 @@ describe("status bar chrome", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it("links to GitHub Sponsors with a native browser anchor", () => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    render(<StatusBar />);
+
+    const link = screen.getByRole("link", { name: "Sponsor on GitHub" });
+    expect(link).toBeInstanceOf(HTMLAnchorElement);
+    expect(screen.getByTestId("global-status-bar")).toContainElement(link);
+    expect(link).toHaveAttribute("href", "https://github.com/sponsors/adamgell");
+    expect(link.tabIndex).toBe(0);
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(link.querySelector('svg:not([aria-hidden="true"])')).toBeNull();
+  });
+
+  it("exposes a focusable desktop link without a navigable anchor", () => {
+    vi.mocked(isTauri).mockReturnValue(true);
+    render(<StatusBar />);
+    const link = screen.getByRole("link", { name: "Sponsor on GitHub" });
+    expect(link).toBeInstanceOf(HTMLButtonElement);
+    expect(link.closest("a")).toBeNull();
+    expect(link).not.toHaveAttribute("href");
+    expect(link).not.toHaveAttribute("target");
+    expect(link.tabIndex).toBe(0);
+    link.focus();
+    expect(link).toHaveFocus();
+  });
+
+  it("opens once on middle-click and never on right-click", async () => {
+    vi.mocked(isTauri).mockReturnValue(true);
+    const ipc = vi.mocked(invoke).mockReset().mockResolvedValue(undefined);
+    render(<StatusBar />);
+    const link = screen.getByRole("link", { name: "Sponsor on GitHub" });
+    const auxiliary = (button: number) => new MouseEvent("auxclick", { bubbles: true, cancelable: true, button });
+    fireEvent.contextMenu(link, { button: 2 });
+    fireEvent(link, auxiliary(2));
+    expect(ipc).not.toHaveBeenCalled();
+    await act(async () => { expect(fireEvent(link, auxiliary(1))).toBe(false); });
+    expect(ipc.mock.calls).toEqual([["open_sponsor_page", undefined]]);
+  });
+
+  it.each(["allowed", "denied"])("prevents webview navigation when sponsor opening is %s", async (outcome) => {
+    vi.mocked(isTauri).mockReturnValue(true);
+    const ipc = vi.mocked(invoke).mockReset();
+    if (outcome === "denied") ipc.mockRejectedValueOnce(new Error("Opening denied"));
+    else ipc.mockResolvedValueOnce(undefined);
+    render(<StatusBar />);
+    const link = screen.getByRole("link", { name: "Sponsor on GitHub" });
+    expect(ipc).not.toHaveBeenCalled();
+    await act(async () => {
+      expect(fireEvent.click(link)).toBe(false);
+    });
+    expect(ipc.mock.calls).toEqual([["open_sponsor_page", undefined]]);
+    expect(screen.getByRole("link", { name: "Sponsor on GitHub" })).toBe(link);
+    const failure = "Could not open GitHub Sponsors.";
+    if (outcome === "denied") {
+      expect(screen.getByRole("alert")).toHaveTextContent(failure);
+      expect(document.body.innerHTML).not.toMatch(/Opening denied|open_sponsor_page/);
+      ipc.mockResolvedValueOnce(undefined);
+      await act(async () => { expect(fireEvent.click(link)).toBe(false); });
+      expect(ipc.mock.calls).toEqual([["open_sponsor_page", undefined], ["open_sponsor_page", undefined]]);
+    }
+    expect(screen.queryByText(failure)).toBeNull();
+  });
+
+  it("expires sponsor feedback after six seconds and clears its timer on retry or disable", async () => {
+    vi.mocked(isTauri).mockReturnValue(true);
+    const ipc = vi.mocked(invoke).mockReset().mockResolvedValue(undefined);
+    render(<StatusBar />);
+    const link = screen.getByRole("link", { name: "Sponsor on GitHub" });
+    const deny = async () => {
+      ipc.mockRejectedValueOnce(new Error("Opening denied"));
+      await act(async () => { fireEvent.click(link); });
+      expect(screen.getByRole("alert")).toHaveTextContent("Could not open GitHub Sponsors.");
+    };
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await deny();
+      act(() => { vi.advanceTimersByTime(5999); });
+      expect(screen.getByRole("alert")).toBeVisible();
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      await deny();
+      await act(async () => { fireEvent.click(link); });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+
+      await deny();
+      act(() => useUiStore.getState().setShowSponsorLink(false));
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])("removes the sponsor link immediately when disabled (desktop=%s)", (desktop) => {
+    vi.mocked(isTauri).mockReturnValue(desktop);
+    render(<StatusBar />);
+    expect(screen.getByRole("link", { name: "Sponsor on GitHub" })).toBeVisible();
+    act(() => useUiStore.getState().setShowSponsorLink(false));
+    expect(screen.queryByRole("link", { name: "Sponsor on GitHub" })).toBeNull();
   });
 
   it("renders 24px tall on the brand background with no top border", () => {

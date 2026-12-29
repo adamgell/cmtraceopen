@@ -15,13 +15,19 @@ const mocks = vi.hoisted(() => ({
   closeAnalysis: vi.fn(),
   queryTimeline: vi.fn(),
   queryEdges: vi.fn(),
+  report: vi.fn(),
+  viewBar: vi.fn(),
   rail: vi.fn(),
 }));
 
-vi.mock("../../lib/commands", () => ({
+vi.mock("../../lib/commands", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
   queryEventLogAnalysisEdges: mocks.queryEdges,
+  renderEventLogAnalysisReport: mocks.report,
+  queryEventLogAnalysisGapSources: vi.fn(),
+  queryEventLogAnalysisTimelineOrigins: vi.fn(),
 }));
 vi.mock("./event-analysis-session", () => ({
   buildEventLogAnalysisSession: mocks.buildAnalysis,
@@ -33,7 +39,7 @@ vi.mock("./event-analysis-session", () => ({
 vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
 vi.mock("./ChannelPicker", () => ({ ChannelPicker: () => null }));
 vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
-vi.mock("./EvtxViewBar", () => ({ EvtxViewBar: () => null }));
+vi.mock("./EvtxViewBar", () => ({ EvtxViewBar: (props: unknown) => mocks.viewBar(props) ?? null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({ EvtxTimeline: () => null }));
 vi.mock("./EvtxInsightsRail", () => ({
@@ -352,6 +358,144 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     }
   });
 
+  it.each(["replacement", "reload", "wrong revision", "file channels", "refused open", "extra Windows event", "extra text log"] as const)("offers Markdown only for the current published analysis (%s)", async (mode) => {
+    vi.useFakeTimers();
+    mocks.viewBar.mockReset();
+    mocks.report.mockReset().mockResolvedValue("# Event Logs report");
+    const report = () => mocks.viewBar.mock.lastCall?.[0]?.renderReport as ((signal?: AbortSignal) => Promise<string>) | undefined;
+    const signal = new AbortController().signal;
+    const gap = { source: "Security", kind: "accessDenied" as const, reason: "Access is denied (5)" };
+    const visible: EvtxRecord[] = [
+      { ...RECORD, id: 45 },
+      { ...RECORD, id: 46, originKind: "log" },
+      { ...RECORD, id: 47, eventRecordId: 102 },
+    ];
+    seed([{ ...RECORD, id: 44, channel: "Security" }, ...visible]);
+    // File opens clear the live read set. Security is still present in the file and filtered out.
+    if (mode === "file channels") useEvtxStore.setState({ loadedChannels: new Set<string>() });
+    useEvtxStore.setState({ filterSearch: "Example event", coverageDetails: [gap] });
+    useEvtxStore.getState().setTimeRange({ startMs: 0, endMs: 2 });
+    const result = analysisResult("report-session", 2);
+    const eventItems = mode === "extra Windows event" ? 3 : mode === "extra text log" ? 1 : 2;
+    const status = { ...result.status, revision: 7, eventItems, logItems: 3 - eventItems, totalItems: 3, totalEdges: 1 };
+    mocks.buildAnalysis.mockResolvedValueOnce({
+      ...result, status,
+      initialPage: {
+        ...result.initialPage, ...status, revision: mode === "wrong revision" ? 6 : 7, nextOffset: 1,
+        items: [{ timestampMs: 1, severity: "info", message: RECORD.message,
+          origin: { kind: "event", inputOrdinal: 2, recordId: 102, source: RECORD.sourceLabel,
+            machine: RECORD.computer, channel: RECORD.channel, provider: RECORD.provider, eventId: RECORD.eventId } }],
+      },
+    });
+    render(<EventLogWorkspace />);
+    expect(report()).toBeUndefined();
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(mocks.buildAnalysis).toHaveBeenCalledWith(expect.objectContaining({ records: visible, coverageGaps: [gap] }));
+    expect(mocks.report).not.toHaveBeenCalled();
+    if (mode === "wrong revision" || mode === "extra Windows event" || mode === "extra text log") {
+      expect.soft(report()).toBeUndefined();
+      expect(mocks.rail.mock.lastCall?.[0]?.contextStatus).toBeNull();
+      return;
+    }
+    expect(mocks.rail.mock.lastCall?.[0]?.contextStatus).toBe(status);
+    const renderReport = report();
+    expect(renderReport).toBeTypeOf("function");
+    await expect(renderReport?.(signal)).resolves.toBe("# Event Logs report");
+    expect(mocks.report.mock.calls[0][1]).toBe(signal);
+    expect(mocks.report.mock.calls).toEqual([[{
+      sessionId: status.sessionId, revision: 7, totalEdges: 1, inputOrdinals: [0, 2],
+      scope: { sourceMode: "files", window: [0, 1], filters: ["channel", "search"] },
+      coverageGaps: [gap],
+    }, signal]]);
+    if (mode === "refused open") {
+      // A failed preflight advances the generation without replacing the source or session.
+      act(() => { useEvtxStore.getState().beginSourceOpen().finish(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+      expect(mocks.closeAnalysis).not.toHaveBeenCalled();
+      await expect(renderReport?.()).rejects.toThrow(/analysis changed/i);
+      expect(mocks.report).toHaveBeenCalledTimes(1);
+      const renewed = report();
+      expect(renewed).toBeTypeOf("function");
+      expect(renewed).not.toBe(renderReport);
+      await expect(renewed?.(signal)).resolves.toBe("# Event Logs report");
+      expect(mocks.report).toHaveBeenCalledTimes(2);
+      expect(mocks.report.mock.calls[1]).toEqual(mocks.report.mock.calls[0]);
+      return;
+    }
+    mocks.viewBar.mockClear();
+    act(() => {
+      if (mode === "reload") {
+        useEvtxStore.setState((state) => ({ isLoading: true, loadGeneration: state.loadGeneration + 1 }));
+      } else {
+        useEvtxStore.setState({ records: visible.map((row) => ({ ...row })) });
+      }
+    });
+    expect(mocks.viewBar).toHaveBeenCalled();
+    expect(mocks.viewBar.mock.calls.every(([props]) => props.renderReport === undefined)).toBe(true);
+  });
+
+  it("keeps a log-only report eligible when the unplaced preview omits a line", async () => {
+    vi.useFakeTimers();
+    mocks.viewBar.mockReset();
+    mocks.report.mockReset().mockResolvedValue("# Event Logs report");
+    seed([{ ...RECORD, channel: "Security" }]); // Only Application is selected.
+    const entries = Array.from({ length: 101 }, (_, i) => ({ ...textLog(LOG_A, i + 1), timestamp: null }));
+    useLogStore.setState({ entries });
+    const result = analysisResult("unplaced-logs", 0);
+    const status = { ...result.status, totalUnplaced: entries.length };
+    const unplacedPreview = entries.slice(0, 100).map((entry, ordinal) => ({
+      reason: "missingTimestamp", message: entry.message, logInput: { kind: "entry", ordinal },
+      origin: { kind: "log", file: LOG_A, source: LOG_A, line: entry.lineNumber,
+        recordId: entry.id, component: null, machine: null, bundle: null },
+    }));
+    mocks.buildAnalysis.mockResolvedValueOnce({
+      ...result, status, initialPage: { ...result.initialPage, totalUnplaced: entries.length, unplacedPreview },
+    });
+    render(<EventLogWorkspace />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(mocks.buildAnalysis).toHaveBeenCalledWith(expect.objectContaining({ records: [], entries }));
+    expect(mocks.rail.mock.lastCall?.[0]?.contextStatus).toBe(status);
+    const report = mocks.viewBar.mock.lastCall?.[0]?.renderReport as (() => Promise<string>) | undefined;
+    await expect(report?.()).resolves.toBe("# Event Logs report");
+    expect(mocks.report.mock.lastCall?.[0]).toMatchObject({ sessionId: status.sessionId, inputOrdinals: [] });
+    expect(mocks.queryTimeline).not.toHaveBeenCalled();
+  });
+
+  it.each([["live", true], ["remote", true], ["live", false]] as const)(
+    "reports a deselected partial channel only when it retained events (%s, retained %s)",
+    async (sourceMode, retained) => {
+      vi.useFakeTimers();
+      mocks.viewBar.mockReset();
+      mocks.report.mockReset().mockResolvedValue("# Event Logs report");
+      const shown = { ...RECORD, sourceLabel: "Live" };
+      const partial = { ...shown, id: 2, eventRecordId: 102, channel: "Security" };
+      // A stopped channel may retain records without ever joining the completed read set.
+      useEvtxStore.setState({
+        sourceMode: "live", remoteMachine: sourceMode === "remote" ? RECORD.computer : null,
+        records: retained ? [partial, shown] : [shown], timeWindow: "all",
+        channels: ["Application", "Security"].map((name) => ({ name, eventCount: 1, sourceType: "live" as const })),
+        selectedChannels: new Set(["Application"]), loadedChannels: new Set(["Application"]),
+      });
+      const result = analysisResult();
+      mocks.buildAnalysis.mockResolvedValueOnce({
+        ...result, initialPage: { ...result.initialPage, items: [{
+          timestampMs: 1, severity: "info", message: shown.message,
+          origin: { kind: "event", inputOrdinal: 0, recordId: shown.eventRecordId, source: shown.sourceLabel,
+            machine: shown.computer, channel: shown.channel, provider: shown.provider, eventId: shown.eventId },
+        }] },
+      });
+      render(<EventLogWorkspace />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      expect(mocks.buildAnalysis).toHaveBeenCalledWith(expect.objectContaining({ records: [shown] }));
+      const renderReport = mocks.viewBar.mock.lastCall?.[0]?.renderReport as (() => Promise<string>) | undefined;
+      await expect(renderReport?.()).resolves.toBe("# Event Logs report");
+      expect(mocks.report.mock.lastCall?.[0]).toMatchObject({
+        inputOrdinals: [0], scope: { sourceMode, filters: retained ? ["channel"] : [] },
+      });
+    },
+  );
+
   it("passes the currently visible snapshot to one analysis session", async () => {
     seed([RECORD]);
     render(<EventLogWorkspace />);
@@ -364,6 +508,35 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       cancelled: expect.any(Function),
     });
   });
+
+  it.each(["current", "wrong revision", "wrong count"] as const)(
+    "offers Details context only for the validated analysis in submitted order (%s)",
+    async (mode) => {
+      const later = { ...RECORD, id: 2, eventRecordId: 102, timestampEpoch: 2 };
+      seed([{ ...RECORD, id: 3, channel: "Security" }, later, RECORD]);
+      const result = analysisResult("details", mode === "wrong count" ? 3 : 2);
+      mocks.buildAnalysis.mockResolvedValueOnce({
+        ...result, initialPage: { ...result.initialPage, nextOffset: 1,
+          revision: mode === "wrong revision" ? 2 : result.status.revision,
+          items: [{ timestampMs: 1, severity: "info", message: RECORD.message,
+            origin: { kind: "event", inputOrdinal: 1, recordId: RECORD.eventRecordId, source: RECORD.sourceLabel,
+              machine: RECORD.computer, channel: RECORD.channel, provider: RECORD.provider, eventId: RECORD.eventId } }],
+        },
+      });
+      const rail = () => mocks.rail.mock.lastCall?.[0];
+      render(<EventLogWorkspace />);
+      expect(rail()?.contextStatus ?? null).toBeNull();
+      await waitFor(() => expect(rail()?.summary).toBe(result.diagnosis));
+      const submitted = mocks.buildAnalysis.mock.calls[0][0].records;
+      expect(submitted).toEqual([later, RECORD]);
+      expect(rail().records).toBe(submitted);
+      expect(rail().contextStatus ?? null).toBe(mode === "current" ? result.status : null);
+      mocks.rail.mockClear();
+      act(() => useEvtxStore.setState({ records: [{ ...later }, { ...RECORD }] }));
+      expect(mocks.rail).toHaveBeenCalled();
+      expect(mocks.rail.mock.calls.every(([props]) => props.contextStatus == null)).toBe(true);
+    },
+  );
 
   it("retires a diagnosis on the first render with an identical replacement row", async () => {
     const first = analysisResult("first");

@@ -99,7 +99,7 @@ const CONSOLE_HEADER: &str =
 const CONSOLE_RECORD_PREFIX: &str = "0x1a2b3    Default     0x0                  312    0    \
      CompanyPortal: (Diagnostics) [com.microsoft.CompanyPortal:Diagnostics] ";
 
-/// Build a supported Console export carrying one Company Portal record per entry of
+/// Build a synthetic Console export carrying one Company Portal record per entry of
 /// `messages`, then return the concatenated *redacted* message and raw text.
 ///
 /// One message per record matters for the secret rules, whose value deliberately runs to the
@@ -117,8 +117,8 @@ fn redacted_console_text(messages: &[&str]) -> String {
     let capture = parse_console_export(&export);
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported,
-        "helper fixture must parse as a supported export"
+        PortalConsoleDetectionOutcome::Experimental,
+        "helper fixture must parse as an experimental export"
     );
     assert_eq!(
         capture.totals.company_portal_records,
@@ -135,16 +135,16 @@ fn redacted_console_text(messages: &[&str]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Item 1 - supported Console plain-text export
+// Item 1 - experimental Console plain-text export
 // ---------------------------------------------------------------------------
 
 #[test]
-fn item01_supported_export_is_detected_and_fully_parsed() {
+fn item01_experimental_export_is_detected_and_fully_parsed() {
     let capture = parse_console_export(SUPPORTED_BASELINE);
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     assert_eq!(capture.schema_version, PORTAL_IOS_CONSOLE_SCHEMA_VERSION);
 
@@ -440,6 +440,120 @@ Timestamp                       Thread     Type        Activity             PID 
 // ---------------------------------------------------------------------------
 
 #[test]
+fn item06_v1_continuation_after_ttl_keeps_time_without_inferring_a_process() {
+    let row = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    let tail = "  CompanyPortal: text on the next line";
+    for end in ["", "\n"] {
+        let head = prefix.trim_end();
+        let input = format!("{CONSOLE_HEADER}\n{head}\n{tail}{end}");
+        let capture = parse_console_export(&input);
+        let record = record_at(&capture, 0);
+        assert_eq!(record.parse_state, PortalConsoleParseState::Parsed);
+        assert!(record.timestamp.normalized_utc.is_some());
+        assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+        assert_eq!(record.source.process, None);
+        assert_eq!(record.continuation_line_count, 1);
+        assert_eq!(message_of(record), format!("\n{tail}"));
+        assert_eq!(record.raw_text, format!("{head}\n{tail}"));
+        assert!(capture.coverage.is_empty());
+    }
+}
+
+#[test]
+fn item06_terminated_v1_row_without_text_keeps_its_timestamp() {
+    let row = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    let head = prefix.trim_end();
+    let capture = parse_console_export(&format!("{CONSOLE_HEADER}\n{head}\n"));
+    let record = record_at(&capture, 0);
+    assert_eq!(record.parse_state, PortalConsoleParseState::Parsed);
+    assert!(record.timestamp.normalized_utc.is_some());
+    assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(message_of(record), "");
+    assert_eq!(record.raw_text, head);
+}
+
+#[test]
+fn item06_v2_continuation_cannot_supply_a_missing_head_delimiter() {
+    let (prefix, _) = V2_EMPTY_CATEGORY.split_once("CompanyPortal:").unwrap();
+    let input = format!("{V2_HEADER}\n{prefix}Enrollment\n  CompanyPortal: next line\n");
+    let capture = parse_console_export(&input);
+    let record = record_at(&capture, 0);
+    assert_eq!(record.parse_state, PortalConsoleParseState::Malformed);
+    assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(record.continuation_line_count, 1);
+}
+
+#[test]
+fn item06_final_row_ending_at_ttl_has_no_source_and_visible_coverage() {
+    let mut lines = SUPPORTED_BASELINE.lines();
+    let header = lines.next().unwrap();
+    let first = lines.next().unwrap();
+    let (prefix, _) = lines.next().unwrap().split_once("CompanyPortal:").unwrap();
+    let last = prefix.trim_end();
+    assert!(last.ends_with("    0"));
+    let capture = parse_console_export(&format!("{header}\n{first}\n{last}"));
+    assert_eq!(
+        record_at(&capture, 0).parse_state,
+        PortalConsoleParseState::Parsed
+    );
+    let partial = record_at(&capture, 1);
+    assert_eq!(partial.raw_text, last);
+    assert_eq!(partial.source.class, PortalConsoleSourceClass::Unattributed);
+    assert!(capture.coverage.iter().any(|entry| {
+        entry.raw_text == last
+            && matches!(
+                entry.kind,
+                PortalConsoleCoverageKind::TruncatedTrailing
+                    | PortalConsoleCoverageKind::MalformedRecord
+            )
+    }));
+}
+
+#[test]
+fn item06_final_process_prefix_without_a_body_is_unattributed() {
+    let mut lines = SUPPORTED_BASELINE.lines();
+    let header = lines.next().unwrap();
+    let first = lines.next().unwrap();
+    let (prefix, _) = lines.next().unwrap().split_once("CompanyPortal:").unwrap();
+    for suffix in ["", " ", "   "] {
+        let last = format!("{prefix}CompanyPortal:{suffix}");
+        let capture = parse_console_export(&format!("{header}\n{first}\n{last}"));
+        let partial = record_at(&capture, 1);
+        assert_eq!(partial.raw_text, last);
+        assert_eq!(partial.source.class, PortalConsoleSourceClass::Unattributed);
+        assert_eq!(partial.source.signature, PortalConsoleSourceSignature::None);
+        assert!(partial.semantic.is_none());
+        assert_eq!(capture.totals.company_portal_records, 1);
+        assert_eq!(capture.totals.other_process_records, 0);
+    }
+
+    // A continuation can supply the missing payload.
+    let tail = MULTILINE_PAYLOAD.lines().nth(3).unwrap();
+    let input = format!("{header}\n{first}\n{prefix}CompanyPortal: \n{tail}");
+    let capture = parse_console_export(&input);
+    let folded = record_at(&capture, 1);
+    assert_eq!(folded.source.class, PortalConsoleSourceClass::CompanyPortal);
+    assert_eq!(folded.continuation_line_count, 1);
+    assert!(message_of(folded).ends_with(tail));
+}
+
+#[test]
+fn item06_bare_v1_message_preserves_text_without_inferring_a_process() {
+    let row = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let (prefix, body) = row.split_once("CompanyPortal:").unwrap();
+    let (_, text) = body.split_once("] ").unwrap();
+    let capture = parse_console_export(&format!("{CONSOLE_HEADER}\n{prefix}{text}\n"));
+    let record = record_at(&capture, 0);
+    assert_eq!(record.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(message_of(record), text);
+    assert_eq!(record.source.process, None);
+    assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(capture.totals.other_process_records, 0);
+}
+
+#[test]
 fn item06_copy_boundaries_become_visible_coverage() {
     let capture = parse_console_export(TRUNCATED_BOUNDARIES);
 
@@ -589,7 +703,7 @@ fn item08_localized_header_and_comma_decimals_resolve_to_the_v1_layout() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     let layout = capture.layout.as_ref().expect("layout must be resolved");
     assert_eq!(layout.layout_id, "console-plaintext-v1");
@@ -619,7 +733,7 @@ fn item08_explicit_subsystem_columns_resolve_to_the_v2_layout() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     let layout = capture.layout.as_ref().expect("layout must be resolved");
     assert_eq!(layout.layout_id, "console-plaintext-v2-subsystem-columns");
@@ -646,9 +760,9 @@ fn item08_explicit_subsystem_columns_resolve_to_the_v2_layout() {
     );
 }
 
-/// The shipped v2 fixture row, and the same row with exactly one attribution cell blanked.
-/// Every other byte and column offset is identical, so these differ from a good row only in
-/// the way a real empty cell would.
+/// Synthetic v2 rows replace one attribution value with spaces, leaving later offsets intact.
+/// These cases test rejection of shifted values. A macOS export is still needed to establish
+/// how Console renders an empty cell.
 const V2_HEADER: &str = "Timestamp                       Thread     Type        Activity             PID    TTL  Subsystem                    Category";
 const V2_EMPTY_SUBSYSTEM: &str = "2024-03-15 13:00:00.000001-0700 0x4001     Default     0x0                  312    0                                 Enrollment  CompanyPortal: (Enrollment) Profile installation requested";
 const V2_EMPTY_CATEGORY: &str = "2024-03-15 13:00:00.000001-0700 0x4001     Default     0x0                  312    0    com.microsoft.CompanyPortal              CompanyPortal: (Enrollment) Profile installation requested";
@@ -663,9 +777,21 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
     //
     // The parser cannot delimit these cells (see the overflow test below for why fixed-width
     // slicing is not available), so the honest outcome is a visible parse failure.
+    let bare_banner = V2_EMPTY_CATEGORY.replace(
+        "CompanyPortal: (Enrollment) Profile installation requested",
+        "Diagnostics Company Portal 5.2403.1 (2403001) starting on iOS 17.4",
+    );
+    let lookalike = V2_EMPTY_CATEGORY
+        .replace(
+            "com.microsoft.CompanyPortal",
+            "com.microsoft.CompanyPortal_other",
+        )
+        .replace("CompanyPortal:", "profiled:");
     for (name, row) in [
         ("empty subsystem", V2_EMPTY_SUBSYSTEM),
         ("empty category", V2_EMPTY_CATEGORY),
+        ("no delimited process before banner", bare_banner.as_str()),
+        ("subsystem suffix mistaken for category", lookalike.as_str()),
     ] {
         let export = format!("{V2_HEADER}\n{row}\n");
         let capture = parse_console_export(&export);
@@ -677,6 +803,10 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
             "{name}: an undelimitable cell must fail closed, not parse to shifted values"
         );
         // Nothing is guessed and nothing is attributed.
+        assert_eq!(capture.versions.state, PortalConsoleVersionState::Unknown);
+        assert_eq!(capture.versions.company_portal_version, None);
+        assert_eq!(capture.versions.os_version, None);
+        assert_eq!(capture.versions.evidence, None);
         assert_eq!(record.source.subsystem, None, "{name}");
         assert_eq!(record.source.category, None, "{name}");
         assert_eq!(
@@ -695,6 +825,38 @@ fn item08_an_empty_v2_attribution_cell_fails_closed_instead_of_shifting_columns(
                 .any(|entry| entry.kind == PortalConsoleCoverageKind::MalformedRecord),
             "{name}: the malformed record must be visible in coverage"
         );
+    }
+}
+
+#[test]
+fn item08_typed_columns_require_a_delimiter_before_the_next_value() {
+    let v1 = SUPPORTED_BASELINE.lines().nth(2).unwrap();
+    let v2 = SUBSYSTEM_COLUMNS.lines().nth(1).unwrap();
+    for (header, row, separated, joined) in [
+        (CONSOLE_HEADER, v1, "-0700 0x1a2b3", "-07000x1a2b3"),
+        (CONSOLE_HEADER, v1, "0x1a2b3    Info", "0x1a2b3Info"),
+        (CONSOLE_HEADER, v1, "Info        0x0", "Info0x0"),
+        (CONSOLE_HEADER, v1, "0    CompanyPortal:", "0CompanyPortal:"),
+        (V2_HEADER, v2, "0    com.microsoft", "0com.microsoft"),
+        (
+            V2_HEADER,
+            v2,
+            "Enrollment  CompanyPortal:",
+            "EnrollmentCompanyPortal:",
+        ),
+    ] {
+        let joined_row = row.replacen(separated, joined, 1);
+        assert_ne!(joined_row, row, "missing fixture anchor {separated:?}");
+        let capture = parse_console_export(&format!("{header}\n{joined_row}\n"));
+        let record = record_at(&capture, 0);
+        assert_eq!(
+            record.parse_state,
+            PortalConsoleParseState::Malformed,
+            "{joined}"
+        );
+        assert_eq!(record.source.class, PortalConsoleSourceClass::Unattributed);
+        assert_eq!(record.raw_text, joined_row);
+        assert_eq!(capture.totals.company_portal_records, 0);
     }
 }
 
@@ -731,7 +893,7 @@ fn item09_missing_timezone_is_a_state_not_an_error_and_never_defaults_to_utc() {
 
     assert_eq!(
         capture.detection.outcome,
-        PortalConsoleDetectionOutcome::Supported
+        PortalConsoleDetectionOutcome::Experimental
     );
     assert_eq!(capture.totals.total_records, 3);
     assert_eq!(capture.totals.malformed_records, 0);
@@ -888,7 +1050,57 @@ Timestamp                       Thread     Type        Activity             PID 
 // ---------------------------------------------------------------------------
 
 #[test]
-fn item10_version_banner_is_recovered_and_lifts_semantic_confidence() {
+fn synthetic_layouts_and_banners_cannot_establish_product_support() {
+    for input in [
+        SUPPORTED_BASELINE,
+        LOCALE_VARIANT,
+        SUBSYSTEM_COLUMNS,
+        KNOWN_APP_VERSION,
+    ] {
+        let capture = parse_console_export(input);
+        assert!(!capture.records.is_empty());
+        let projected = redacted_export_projection(&capture);
+        for value in [&capture, &projected] {
+            let wire = serde_json::to_value(value).unwrap();
+            assert_eq!(wire["detection"]["outcome"], "experimental");
+            assert_eq!(wire["schemaVersion"], 2);
+            assert!(value.detection.reason.contains("experimental"));
+            assert!(value
+                .records
+                .iter()
+                .filter_map(|record| record.semantic.as_ref())
+                .all(|fact| fact.confidence == PortalConsoleConfidence::Low));
+        }
+    }
+}
+
+#[test]
+fn conflicting_version_banners_cannot_select_a_capture_version_by_file_order() {
+    let lines: Vec<_> = KNOWN_APP_VERSION.lines().collect();
+    let banner = lines[1];
+    for other in [
+        banner.replace("5.2403.1", "8.9999.9"),
+        banner.replace("iOS 17.4", "iPadOS 18.0"),
+    ] {
+        for (first, second) in [(banner, other.as_str()), (other.as_str(), banner)] {
+            let capture = parse_console_export(&format!("{}\n{first}\n{second}\n", lines[0]));
+            assert_eq!(capture.records.len(), 2);
+            assert_eq!(capture.versions.state, PortalConsoleVersionState::Unknown);
+            assert!(capture.versions.company_portal_version.is_none());
+            assert!(capture.versions.os_version.is_none());
+            assert!(capture.versions.evidence.is_none());
+        }
+    }
+    let repeated = parse_console_export(&format!("{}\n{banner}\n{banner}\n", lines[0]));
+    assert_eq!(repeated.versions.state, PortalConsoleVersionState::Known);
+    assert_eq!(
+        repeated.versions.evidence.unwrap().evidence_id,
+        "ios-console-record-000000"
+    );
+}
+
+#[test]
+fn item10_version_banner_is_recovered_without_validating_semantics() {
     let capture = parse_console_export(KNOWN_APP_VERSION);
 
     assert_eq!(capture.versions.state, PortalConsoleVersionState::Known);
@@ -912,7 +1124,7 @@ fn item10_version_banner_is_recovered_and_lifts_semantic_confidence() {
         .semantic
         .as_ref()
         .expect("enrollment record must carry semantic evidence");
-    assert_eq!(semantic.confidence, PortalConsoleConfidence::High);
+    assert_eq!(semantic.confidence, PortalConsoleConfidence::Low);
 }
 
 #[test]
@@ -937,6 +1149,40 @@ fn item10_unknown_version_degrades_to_low_confidence_without_inventing_one() {
         PortalConsoleSemanticCategory::EnrollmentProfile
     );
     assert_eq!(semantic.confidence, PortalConsoleConfidence::Low);
+}
+
+#[test]
+fn malformed_inline_subsystems_cannot_establish_or_contradict_a_version() {
+    let mut lines = KNOWN_APP_VERSION.lines();
+    let header = lines.next().unwrap();
+    let original = lines.next().unwrap();
+    for suffix in [
+        ".",
+        "..Beta",
+        ".Beta.",
+        ".Beta!",
+        ".Beta User",
+        ".-",
+        ".-Beta",
+        ".Beta-",
+    ] {
+        let unrelated = original
+            .replacen("CompanyPortal:", "other:", 1)
+            .replace(
+                "CompanyPortal:Diagnostics",
+                &format!("CompanyPortal{suffix}:Diagnostics"),
+            )
+            .replace("5.2403.1", "8.9999.9");
+        let capture = parse_console_export(&format!("{header}\n{unrelated}\n"));
+        assert_eq!(capture.records.len(), 1);
+        assert_eq!(capture.totals.company_portal_records, 0, "{suffix}");
+        assert_eq!(capture.versions.state, PortalConsoleVersionState::Unknown);
+        let mixed = parse_console_export(&format!("{header}\n{unrelated}\n{original}\n"));
+        assert_eq!(
+            mixed.versions.company_portal_version.as_deref(),
+            Some("5.2403.1")
+        );
+    }
 }
 
 #[test]
@@ -1020,6 +1266,28 @@ fn item11_header_with_no_records_is_rejected() {
 }
 
 #[test]
+fn unknown_header_titles_cannot_publish_private_data_in_detection_reasons() {
+    let private_title = "case-owner@example.invalid";
+    let input = UNREGISTERED_HEADER.replace("Fabricated", private_title);
+    let capture = parse_console_export(&input);
+    assert_eq!(
+        capture.detection.outcome,
+        PortalConsoleDetectionOutcome::UnsupportedLayout
+    );
+    assert!(capture
+        .coverage
+        .iter()
+        .any(|row| row.raw_text.contains(private_title)));
+    let projected = redacted_export_projection(&capture);
+    let wire = serde_json::to_string(&projected).unwrap();
+    assert!(!wire.contains(private_title));
+    assert!(projected
+        .detection
+        .reason
+        .contains("unrecognized Console header column"));
+}
+
+#[test]
 fn item11_unregistered_header_fails_conservatively_without_guessing_columns() {
     let capture = parse_console_export(UNREGISTERED_HEADER);
 
@@ -1027,7 +1295,10 @@ fn item11_unregistered_header_fails_conservatively_without_guessing_columns() {
         capture.detection.outcome,
         PortalConsoleDetectionOutcome::UnsupportedLayout
     );
-    assert!(capture.detection.reason.contains("Fabricated"));
+    assert_eq!(
+        capture.detection.reason,
+        "unrecognized Console header column title"
+    );
     assert_eq!(capture.layout, None);
 
     // Records are still framed and preserved, but no column is interpreted and nothing is
@@ -1182,6 +1453,548 @@ fn item12_redaction_covers_every_sensitive_class() {
             "redacted export never produced {token}"
         );
     }
+}
+
+#[test]
+fn item12_redacted_source_metadata_cannot_carry_keyed_secrets() {
+    let banner = KNOWN_APP_VERSION.lines().nth(1).unwrap();
+    let mut export = format!("{CONSOLE_HEADER}\n{banner}\n");
+    for (anchor, replacement) in [
+        (
+            "[com.microsoft.CompanyPortal:Diagnostics]",
+            "[com.microsoft.CompanyPortal.Beta password=private-sentinel:Diagnostics]",
+        ),
+        (":Diagnostics]", ":Diagnostics password=category-sentinel]"),
+        ("CompanyPortal: (", "password=process-sentinel: ("),
+        (
+            "[com.microsoft.CompanyPortal:Diagnostics]",
+            "[com.microsoft.CompanyPortal.Beta password:split-sentinel:Diagnostics]",
+        ),
+        (":Diagnostics]", ":Diagnostics password:colon-sentinel]"),
+        (":Diagnostics]", ".password:namespace-sentinel]"),
+        ("CompanyPortal: (", "password: body-sentinel ("),
+        (
+            "CompanyPortal: (Diagnostics) [com.microsoft.CompanyPortal:Diagnostics]",
+            "password: (library-marker) [com.microsoft.CompanyPortal:inline-marker]",
+        ),
+    ] {
+        let row = banner.replacen(anchor, replacement, 1);
+        assert_ne!(row, banner);
+        export.push_str(&row);
+        export.push('\n');
+    }
+    let projected = redacted_export_projection(&parse_console_export(&export));
+    assert_eq!(projected.records.len(), 9);
+    assert_eq!(
+        record_at(&projected, 0).source.subsystem.as_deref(),
+        Some("com.microsoft.CompanyPortal")
+    );
+    let wire = serde_json::to_string(&projected).unwrap();
+    let leaked: Vec<_> = [
+        "private-sentinel",
+        "category-sentinel",
+        "process-sentinel",
+        "split-sentinel",
+        "colon-sentinel",
+        "namespace-sentinel",
+        "body-sentinel",
+        "library-marker",
+        "inline-marker",
+    ]
+    .into_iter()
+    .filter(|sentinel| wire.contains(*sentinel))
+    .collect();
+    assert!(leaked.is_empty(), "redacted export leaked {leaked:?}");
+}
+
+#[test]
+fn item12_split_secret_labels_mask_the_entire_exported_row() {
+    let banner = KNOWN_APP_VERSION.lines().nth(1).unwrap();
+    let process = banner.replace(
+        "CompanyPortal: (Diagnostics) [com.microsoft.CompanyPortal:Diagnostics]",
+        "password: (library-marker) [com.microsoft.CompanyPortal:inline-marker]",
+    );
+    let subsystem = banner.replace(":Diagnostics]", ".password:Diagnostics]");
+    let neighbor = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let malformed = record_at(&parse_console_export(MALFORMED_RECORDS), 2)
+        .raw_text
+        .replace("non-numeric PID column", "password: coverage-marker");
+    let export = format!("{CONSOLE_HEADER}\n{process}\n{subsystem}\n{neighbor}\n{malformed}\n");
+    let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+    let original = capture.clone();
+    let first = record_at(&capture, 0);
+    assert_eq!(first.source.library.as_deref(), Some("library-marker"));
+    assert_eq!(first.source.category.as_deref(), Some("inline-marker"));
+    let second = record_at(&capture, 1);
+    assert_eq!(
+        second.source.subsystem.as_deref(),
+        Some("com.microsoft.CompanyPortal.password")
+    );
+    assert!(second.semantic.is_some());
+    assert_eq!(capture.versions.state, PortalConsoleVersionState::Known);
+    assert_eq!(capture.coverage.len(), 1);
+    assert!(capture.coverage[0].raw_text.contains("coverage-marker"));
+
+    let projected = redacted_export_projection(&capture);
+    assert_eq!(capture, original);
+    let wire = serde_json::to_string(&projected).unwrap();
+    for marker in [
+        "library-marker",
+        "inline-marker",
+        "coverage-marker",
+        "5.2403.1",
+        "iOS 17.4",
+    ] {
+        assert!(!wire.contains(marker), "export leaked {marker}");
+    }
+
+    assert_eq!(projected.records.len(), 4);
+    for index in 0..2 {
+        let before = record_at(&capture, index);
+        let after = record_at(&projected, index);
+        assert_eq!(after.reference, before.reference);
+        assert_eq!(after.timestamp, before.timestamp);
+        assert_eq!(after.parse_state, before.parse_state);
+        assert_eq!(after.raw_text, REDACTED_TOKEN);
+        assert_eq!(message_of(after), REDACTED_TOKEN);
+        assert_eq!(after.source.process, None);
+        assert_eq!(after.source.library, None);
+        assert_eq!(after.source.subsystem, None);
+        assert_eq!(after.source.category, None);
+        assert_eq!(after.source.class, PortalConsoleSourceClass::Unattributed);
+        assert_eq!(after.source.signature, PortalConsoleSourceSignature::None);
+        assert_eq!(after.semantic, None);
+    }
+    assert_eq!(record_at(&projected, 2), record_at(&capture, 2));
+    assert_eq!(
+        projected.company_portal_records(),
+        vec![record_at(&capture, 2)]
+    );
+    assert_eq!(projected.totals.total_records, 4);
+    assert_eq!(projected.totals.company_portal_records, 1);
+    assert_eq!(projected.totals.other_process_records, 0);
+    assert_eq!(projected.totals.unattributed_records, 3);
+    assert_eq!(projected.totals.malformed_records, 1);
+    assert_eq!(projected.versions.state, PortalConsoleVersionState::Unknown);
+    assert_eq!(projected.versions.company_portal_version, None);
+    assert_eq!(projected.versions.os_version, None);
+    assert_eq!(projected.versions.evidence, None);
+    assert_eq!(projected.coverage.len(), 1);
+    let gap = &projected.coverage[0];
+    assert_eq!(gap.kind, PortalConsoleCoverageKind::MalformedRecord);
+    assert_eq!(gap.first_line_number, capture.coverage[0].first_line_number);
+    assert_eq!(gap.last_line_number, capture.coverage[0].last_line_number);
+    assert_eq!(gap.raw_text, record_at(&projected, 3).raw_text);
+    assert_eq!(redacted_export_projection(&projected), projected);
+}
+
+#[test]
+fn item12_v2_explicit_subsystem_does_not_imply_a_colon() {
+    let subsystem = "com.microsoft.CompanyPortal.token";
+    for (fixture, inline) in [(SUPPORTED_BASELINE, true), (SUBSYSTEM_COLUMNS, false)] {
+        let export = fixture.replacen("com.microsoft.CompanyPortal", subsystem, 1);
+        let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+        let before = record_at(&capture, 0);
+        assert_eq!(before.source.subsystem.as_deref(), Some(subsystem));
+        assert_eq!(before.source.category.as_deref(), Some("Enrollment"));
+        assert_eq!(before.source.class, PortalConsoleSourceClass::CompanyPortal);
+
+        let projected = redacted_export_projection(&capture);
+        let after = record_at(&projected, 0);
+        assert_eq!(after.reference, before.reference);
+        assert_eq!(after.timestamp, before.timestamp);
+        if inline {
+            assert_eq!(after.source.class, PortalConsoleSourceClass::Unattributed);
+            assert!(after.raw_text == REDACTED_TOKEN);
+            assert!(message_of(after) == REDACTED_TOKEN);
+            assert!(after.semantic.is_none());
+        } else {
+            assert!(after == before, "whitespace-delimited V2 row was altered");
+        }
+        assert!(redacted_export_projection(&projected) == projected);
+    }
+}
+
+#[test]
+fn item12_v2_reconstructed_split_label_masks_overlapping_coverage() {
+    let neighbor = SUBSYSTEM_COLUMNS.lines().nth(1).unwrap();
+    let split = neighbor
+        .replacen(
+            "Enrollment  CompanyPortal:",
+            "password  =process-marker:",
+            1,
+        )
+        .replacen("(Enrollment)", "(library-marker)", 1);
+    let export = format!("{V2_HEADER}\n{split}\n{neighbor}\n");
+    let mut capture = parse_console_export_with_artifact_id(&export, "case-4711");
+    capture.records[0].raw_text.clear();
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(first.source.category.as_deref(), Some("password"));
+    assert!(first.source.process.as_deref() == Some("=process-marker"));
+    assert!(first.source.library.as_deref() == Some("library-marker"));
+
+    // A reconstructed coverage entry can repeat individual values without the label.
+    let mut gap = parse_console_export(MALFORMED_RECORDS).coverage[0].clone();
+    gap.first_line_number = first.reference.first_line_number;
+    gap.last_line_number = record_at(&capture, 1).reference.last_line_number;
+    gap.raw_text = first.source.process.clone().unwrap();
+    gap.detail = first.source.library.clone().unwrap();
+    capture.coverage.push(gap);
+
+    let original = capture.clone();
+    let projected = redacted_export_projection(&capture);
+    assert!(
+        capture == original,
+        "projection changed the imported capture"
+    );
+    let before = record_at(&capture, 0);
+    let after = record_at(&projected, 0);
+    assert_eq!(after.reference, before.reference);
+    assert_eq!(after.timestamp, before.timestamp);
+    assert_eq!(after.source.class, PortalConsoleSourceClass::Unattributed);
+    assert!(after.raw_text == REDACTED_TOKEN);
+    assert!(message_of(after) == REDACTED_TOKEN);
+    assert!(record_at(&projected, 1) == record_at(&capture, 1));
+    assert_eq!(projected.totals.company_portal_records, 1);
+    assert_eq!(projected.totals.unattributed_records, 1);
+    assert_eq!(projected.coverage.len(), 1);
+    let gap = &projected.coverage[0];
+    assert_eq!(gap.kind, capture.coverage[0].kind);
+    assert_eq!(gap.first_line_number, capture.coverage[0].first_line_number);
+    assert_eq!(gap.last_line_number, capture.coverage[0].last_line_number);
+    assert!(gap.raw_text == REDACTED_TOKEN && gap.detail == REDACTED_TOKEN);
+    let wire = serde_json::to_string(&projected).unwrap();
+    assert!(
+        !wire.contains("process-marker") && !wire.contains("library-marker"),
+        "split field values escaped through the exported capture"
+    );
+    assert!(redacted_export_projection(&projected) == projected);
+}
+
+#[test]
+fn item12_whole_row_v2_bearer_value_in_process() {
+    let export =
+        SUBSYSTEM_COLUMNS.replacen("Enrollment  CompanyPortal:", "Bearer  process-marker:", 1);
+    let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(first.source.category.as_deref(), Some("Bearer"));
+    assert!(first.source.process.as_deref() == Some("process-marker"));
+    assert_eq!(
+        first.source.signature,
+        PortalConsoleSourceSignature::SubsystemNamespace
+    );
+    assert_first_row_masked(&capture, "process-marker");
+}
+
+#[test]
+fn item12_whole_row_inline_thumbprint_in_category() {
+    // First sixteen octets of the PRIVACY_PAYLOAD thumbprint without separators.
+    let thumbprint = "AABBCCDDEEFF00112233445566778899";
+    let export =
+        SUPPORTED_BASELINE.replacen(":Enrollment]", &format!(".thumbprint:{thumbprint}]"), 1);
+    let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(
+        first.source.subsystem.as_deref(),
+        Some("com.microsoft.CompanyPortal.thumbprint")
+    );
+    assert!(first.source.category.as_deref() == Some(thumbprint));
+    assert_eq!(first.source.class, PortalConsoleSourceClass::CompanyPortal);
+    assert_first_row_masked(&capture, thumbprint);
+}
+
+#[test]
+fn item12_process_message_certificate_value_masks_the_row() {
+    let thumbprint = "AABBCCDDEEFF00112233445566778899";
+    let row = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    // The process separator consumes one space. Further spaces belong to the message.
+    for (process, padding) in [
+        ("thumbprint", ""),
+        ("thumbprint", "  "),
+        ("fingerprint", " "),
+        ("certHash", ""),
+        ("cert_hash", "  "),
+        ("cert-hash", " "),
+    ] {
+        let message = format!("{padding}{thumbprint}");
+        let replacement = format!("{prefix}{process}: {message}");
+        let export = SUPPORTED_BASELINE.replacen(row, &replacement, 1);
+        let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+        let first = record_at(&capture, 0);
+        assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+        assert_eq!(first.source.process.as_deref(), Some(process));
+        assert!(first.source.library.is_none());
+        assert!(first.source.subsystem.is_none());
+        assert!(first.source.category.is_none());
+        assert!(message_of(first) == message, "unexpected process boundary");
+        assert_first_row_masked(&capture, thumbprint);
+    }
+}
+
+#[test]
+fn item12_leading_certificate_fragment_is_not_shared_as_coverage() {
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let export =
+        SUPPORTED_BASELINE.replacen('\n', &format!("\n{marker}\n-----END CERTIFICATE-----\n"), 1);
+    let capture = parse_console_export(&export);
+    let before = &capture.coverage[0];
+    assert_eq!(before.kind, PortalConsoleCoverageKind::TruncatedLeading);
+    assert!(before.raw_text.contains(marker));
+    let projected = redacted_export_projection(&capture);
+    assert!(!serde_json::to_string(&projected).unwrap().contains(marker));
+    let after = &projected.coverage[0];
+    assert_eq!(after.kind, before.kind);
+    assert_eq!(after.first_line_number, before.first_line_number);
+    assert_eq!(after.last_line_number, before.last_line_number);
+    assert!(after.raw_text == REDACTED_TOKEN);
+    assert!(record_at(&projected, 0) == record_at(&capture, 0));
+    assert!(redacted_export_projection(&projected) == projected);
+}
+
+#[test]
+fn item12_missing_original_row_withholds_message_and_attribution_without_a_label() {
+    let mut capture = parse_console_export_with_artifact_id(SUPPORTED_BASELINE, "case-4711");
+    let row = &mut capture.records[0];
+    assert_eq!(row.source.class, PortalConsoleSourceClass::CompanyPortal);
+    assert_eq!(row.message.value, "Beginning device enrollment flow");
+    row.raw_text.clear();
+    assert_first_row_masked(&capture, "Beginning device enrollment flow");
+}
+
+#[test]
+fn item12_missing_raw_text_cannot_hide_a_cut_off_inline_certificate() {
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let prefix = SUBSYSTEM_COLUMNS
+        .split_once("Profile installation requested")
+        .unwrap()
+        .0;
+    let export =
+        format!("{prefix}[com.microsoft.CompanyPortal:-----BEGIN CERTIFICATE-----] {marker}");
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.source.category.as_deref(), Some("Enrollment"));
+    assert!(message_of(first).ends_with(marker));
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_certificate_end_in_reconstructed_message_masks_the_row() {
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let export = SUBSYSTEM_COLUMNS.replacen(
+        "Profile installation requested",
+        &format!(
+            "[com.microsoft.CompanyPortal:-----BEGIN CERTIFICATE-----] {marker}\n-----END CERTIFICATE-----"
+        ),
+        1,
+    );
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.source.category.as_deref(), Some("Enrollment"));
+    assert!(message_of(first).starts_with(marker));
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_certificate_cut_off_before_its_end_masks_the_row() {
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let mut lines = SUPPORTED_BASELINE.lines();
+    let header = lines.next().unwrap();
+    let (prefix, _) = lines.next().unwrap().split_once("CompanyPortal:").unwrap();
+    let export = format!("{header}\n{prefix}CompanyPortal: -----BEGIN CERTIFICATE-----\n{marker}");
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert!(message_of(first).ends_with(marker));
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_certificate_opener_in_library_masks_the_row() {
+    let row = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    let marker = "MIIBsyntheticCertificateBodyForFixtureUseOnly";
+    let opener = "-----BEGIN CERTIFICATE-----";
+    let replacement =
+        format!("{prefix}CompanyPortal: ({opener}) {marker}\n-----END CERTIFICATE-----");
+    let export = SUPPORTED_BASELINE.replacen(row, &replacement, 1);
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(first.source.library.as_deref(), Some(opener));
+    assert!(message_of(first).starts_with(marker));
+    assert_eq!(first.continuation_line_count, 1);
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_bearer_in_type_masks_activity_even_without_raw_text() {
+    let row = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let marker = "0xcafe1234";
+    let replacement = row
+        .replacen("Default", "Bearer", 1)
+        .replacen("0x0", marker, 1);
+    let export = SUPPORTED_BASELINE.replacen(row, &replacement, 1);
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+    assert_eq!(first.level.raw, "Bearer");
+    assert_eq!(first.activity_id.as_deref(), Some(marker));
+    assert_first_row_masked(&capture, marker);
+}
+
+#[test]
+fn item12_device_id_split_across_inline_subsystem_and_category_masks_the_row() {
+    let guid = "1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f9";
+    let category = format!("{guid}_tail");
+    let export = SUPPORTED_BASELINE.replacen(
+        "com.microsoft.CompanyPortal:Enrollment]",
+        &format!("com.microsoft.CompanyPortal.deviceId:{category}]"),
+        1,
+    );
+    let capture = parse_console_export(&export);
+    let first = record_at(&capture, 0);
+    assert_eq!(first.source.category.as_deref(), Some(category.as_str()));
+    assert_first_row_masked(&capture, guid);
+}
+
+#[test]
+fn item12_process_message_device_and_tenant_ids_mask_the_row() {
+    let row = SUPPORTED_BASELINE.lines().nth(1).unwrap();
+    let (prefix, _) = row.split_once("CompanyPortal:").unwrap();
+    for (process, guid) in [
+        ("deviceId", "1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f9"),
+        ("tenantId", "8f3c2a10-4b5d-4e6f-9a70-1c2d3e4f5a6b"),
+    ] {
+        // The underscore prevents the generic GUID rule from matching the message alone.
+        let message = format!("{guid}_tail");
+        let replacement = format!("{prefix}{process}: {message}");
+        let export = SUPPORTED_BASELINE.replacen(row, &replacement, 1);
+        let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+        let first = record_at(&capture, 0);
+        assert_eq!(first.parse_state, PortalConsoleParseState::Parsed);
+        assert_eq!(first.source.process.as_deref(), Some(process));
+        assert!(first.source.library.is_none());
+        assert!(first.source.subsystem.is_none());
+        assert!(first.source.category.is_none());
+        assert!(message_of(first) == message, "unexpected process boundary");
+        assert_first_row_masked(&capture, guid);
+    }
+}
+
+#[test]
+fn item12_process_message_ordinary_thumbprint_keeps_attribution() {
+    let thumbprint = "AABBCCDDEEFF00112233445566778899";
+    let message = format!("thumbprint: {thumbprint}");
+    let export = SUPPORTED_BASELINE.replacen("Beginning device enrollment flow", &message, 1);
+    let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+    let before = record_at(&capture, 0);
+    assert_eq!(before.source.process.as_deref(), Some("CompanyPortal"));
+    assert!(message_of(before) == message);
+
+    let projected = redacted_export_projection(&capture);
+    let after = record_at(&projected, 0);
+    assert_eq!(after.source, before.source);
+    assert_eq!(after.semantic, before.semantic);
+    assert_eq!(after.reference, before.reference);
+    assert_eq!(after.timestamp, before.timestamp);
+    assert_eq!(projected.totals, capture.totals);
+    assert!(message_of(after) == REDACTED_CERTIFICATE);
+    assert!(
+        after.raw_text
+            == before
+                .raw_text
+                .replace(message.as_str(), REDACTED_CERTIFICATE)
+    );
+    assert!(!serde_json::to_string(&projected)
+        .unwrap()
+        .contains(thumbprint));
+    assert!(redacted_export_projection(&projected) == projected);
+}
+
+#[test]
+fn item12_whole_row_malformed_password_with_private_continuation() {
+    let mut lines = MULTILINE_PAYLOAD.lines();
+    let header = lines.next().unwrap();
+    let neighbor = lines.next().unwrap();
+    let head = lines
+        .next()
+        .unwrap()
+        .replacen("2024-03-15", "2024-13-15", 1)
+        .replacen("CompanyPortal: (", "password: (", 1);
+    let continuation = lines.next().unwrap().replace(
+        "CompanyPortalKit.EnrollmentError.profileRejected",
+        "continuation-marker",
+    );
+    let export = format!("{header}\n{head}\n{continuation}\n{neighbor}\n");
+    let capture = parse_console_export_with_artifact_id(&export, "case-4711");
+    let first = record_at(&capture, 0);
+    assert_eq!(first.parse_state, PortalConsoleParseState::Malformed);
+    assert_eq!(first.timestamp.kind, PortalTimestampKind::Invalid);
+    assert!(first.timestamp.raw_text.starts_with("2024-13-15"));
+    assert_eq!(first.continuation_line_count, 1);
+    assert_eq!(first.reference.first_line_number, 2);
+    assert_eq!(first.reference.last_line_number, 3);
+    assert!(first.source.process.is_none());
+    assert!(first.raw_text.contains("password: (Enrollment)"));
+    assert!(first.raw_text.ends_with("\n\tcontinuation-marker"));
+    assert!(message_of(first) == first.raw_text);
+    assert_eq!(capture.coverage.len(), 1);
+    let gap = &capture.coverage[0];
+    assert_eq!(gap.kind, PortalConsoleCoverageKind::MalformedRecord);
+    assert_eq!(gap.first_line_number, first.reference.first_line_number);
+    assert_eq!(gap.last_line_number, first.reference.last_line_number);
+    assert!(gap.raw_text == first.raw_text);
+    assert_first_row_masked(&capture, "continuation-marker");
+}
+
+fn assert_first_row_masked(capture: &PortalConsoleCapture, marker: &str) {
+    let original = capture.clone();
+    let projected = redacted_export_projection(capture);
+    assert!(capture == &original, "projection changed the import");
+    let wire = serde_json::to_string(&projected).unwrap();
+    assert!(
+        !wire.contains(marker),
+        "sensitive value survived projection"
+    );
+    assert_eq!(projected.records.len(), capture.records.len());
+    let before = record_at(capture, 0);
+    let after = record_at(&projected, 0);
+    assert_eq!(after.reference, before.reference);
+    assert_eq!(after.timestamp, before.timestamp);
+    assert_eq!(after.parse_state, before.parse_state);
+    assert_eq!(
+        after.continuation_line_count,
+        before.continuation_line_count
+    );
+    assert!(after.raw_text == REDACTED_TOKEN);
+    assert!(message_of(after) == REDACTED_TOKEN);
+    assert!(after.thread_id.is_none() && after.activity_id.is_none());
+    assert!(after.pid.is_none() && after.ttl.is_none());
+    assert!(after.level.raw.is_empty());
+    assert_eq!(after.level.normalized, PortalConsoleSeverity::Unknown);
+    assert!(after.source.process.is_none() && after.source.library.is_none());
+    assert!(after.source.subsystem.is_none() && after.source.category.is_none());
+    assert_eq!(after.source.class, PortalConsoleSourceClass::Unattributed);
+    assert_eq!(after.source.signature, PortalConsoleSourceSignature::None);
+    assert!(after.semantic.is_none());
+    assert!(projected.records.get(1) == capture.records.get(1));
+    assert_eq!(projected.coverage.len(), capture.coverage.len());
+    for (gap, masked) in capture.coverage.iter().zip(&projected.coverage) {
+        assert_eq!(masked.kind, gap.kind);
+        assert_eq!(masked.first_line_number, gap.first_line_number);
+        assert_eq!(masked.last_line_number, gap.last_line_number);
+        assert!(masked.raw_text == REDACTED_TOKEN && masked.detail == REDACTED_TOKEN);
+    }
+    if before.parse_state == PortalConsoleParseState::Parsed {
+        let mut reconstructed = capture.clone();
+        reconstructed.records[0].raw_text.clear();
+        assert!(redacted_export_projection(&reconstructed) == projected);
+    }
+    assert!(redacted_export_projection(&projected) == projected);
 }
 
 #[test]

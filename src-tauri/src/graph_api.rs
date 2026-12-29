@@ -862,8 +862,9 @@ mod windows_impl {
 
                     let token = response
                         .Token()
-                        .map_err(|e| AppError::Internal(format!("WAM token extract: {e}")))?
-                        .to_string();
+                        .map_err(|e| AppError::Internal(format!("WAM token extract: {e}")))?;
+                    let token =
+                        String::try_from(token).map_err(|_| WamAcquisitionFailure::Failed)?;
 
                     if token.is_empty() {
                         return Err(AppError::Internal(
@@ -878,13 +879,13 @@ mod windows_impl {
                         .WebAccount()
                         .ok()
                         .and_then(|acct| acct.UserName().ok())
-                        .map(|s| s.to_string());
+                        .map(|s| s.to_string_lossy());
 
                     let tenant = response
                         .Properties()
                         .ok()
                         .and_then(|props| props.Lookup(&HSTRING::from("TenantId")).ok())
-                        .map(|s| s.to_string());
+                        .map(|s| s.to_string_lossy());
 
                     let status = project_graph_auth_status(
                         &token,
@@ -911,7 +912,7 @@ mod windows_impl {
                         .and_then(|error| error.ErrorCode().ok());
                     let error_message = provider_error
                         .and_then(|error| error.ErrorMessage().ok())
-                        .map(|message| message.to_string());
+                        .and_then(|message| String::try_from(message).ok());
                     Err(wam_provider_status_failure(error_code, error_message))
                 }
                 _ => Err(WamAcquisitionFailure::Failed),

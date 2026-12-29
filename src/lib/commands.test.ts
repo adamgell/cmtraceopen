@@ -39,6 +39,8 @@ import {
   openWindowsDefaultApps,
   registerLogFileHandler,
   diagnoseEventLogAnalysisSession,
+  renderEventLogAnalysisReport,
+  writeEventLogMarkdownReport,
   EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
   createEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
@@ -171,7 +173,7 @@ describe("DsRegCmd shareable export IPC response validation", () => {
 });
 
 describe("event export session IPC response validation", () => {
-  it("decodes bounded export session status and final statistics", async () => {
+  it.each(["masked", "full"] as const)("sends %s privacy and decodes bounded export session status and final statistics", async (privacy) => {
     vi.mocked(invoke)
       .mockResolvedValueOnce({
         sessionId: "export-1",
@@ -196,8 +198,16 @@ describe("event export session IPC response validation", () => {
         "C:/exports/events.json",
         ["C:/logs/source.evtx"],
         2,
+        privacy,
       ),
     ).resolves.toMatchObject({ sessionId: "export-1", expectedRecords: 2 });
+    expect(invoke).toHaveBeenCalledWith("evtx_create_export_session", {
+      format: "json",
+      destination: "C:/exports/events.json",
+      sourcePaths: ["C:/logs/source.evtx"],
+      expectedRecords: 2,
+      privacy,
+    });
     await expect(
       appendEventLogExportChunk("export-1", 0, "e30K"),
     ).resolves.toMatchObject({ nextSequence: 1, receivedRecords: 2 });
@@ -229,7 +239,7 @@ describe("event export session IPC response validation", () => {
     vi.mocked(invoke).mockResolvedValue(response);
 
     await expect(
-      createEventLogExportSession("json", "C:/events.json", [], 0),
+      createEventLogExportSession("json", "C:/events.json", [], 0, "masked"),
     ).rejects.toThrow(
       "Command 'evtx_create_export_session' returned an invalid response.",
     );
@@ -2091,6 +2101,95 @@ const malformedDiagnosisCases: Array<
   ],
 ];
 
+describe("event-log analysis report IPC boundary", () => {
+  const scope = {
+    sourceMode: "live" as const,
+    window: [0, 1000] as [number, number],
+    filters: ["level" as const],
+  };
+  const request = {
+    sessionId: "analysis-session",
+    revision: 7,
+    totalEdges: 0,
+    inputOrdinals: [1, 101],
+    scope,
+    coverageGaps: [] as EvtxCoverageGap[],
+  };
+
+  it("sends the event lower bound and record scope without raw filter text", async () => {
+    const input = {
+      ...request,
+      scope: { ...scope, eventSince: 250, filters: ["recordScope" as const, "search" as const],
+        searchText: "private query", machine: "PRIVATEHOST" },
+    };
+    vi.mocked(invoke).mockResolvedValueOnce("# Event Logs report");
+    await renderEventLogAnalysisReport(input);
+    expect(vi.mocked(invoke).mock.calls).toStrictEqual([["evtx_render_analysis_report", {
+      sessionId: request.sessionId, revision: request.revision, inputOrdinals: request.inputOrdinals,
+      scope: { sourceMode: "live", window: [0, 1000], eventSince: 250,
+        filters: ["recordScope", "search"], chains: [] },
+      coverageGaps: [],
+    }]]);
+  });
+
+  it("writes Markdown through the command protecting the loaded source paths", async () => {
+    const path = "C:/logs/report.md";
+    const contents = "# Event Logs report";
+    const sourcePaths = ["C:/logs/source.evtx", "C:/Logs/protected.evtx"];
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+    await expect(writeEventLogMarkdownReport(path, contents, sourcePaths)).resolves.toBeUndefined();
+    expect(vi.mocked(invoke).mock.calls).toStrictEqual([[
+      "evtx_write_markdown_report", { path, contents, sourcePaths },
+    ]]);
+  });
+
+  it("rejects an invalid Markdown write acknowledgement", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(false);
+    await expect(writeEventLogMarkdownReport("C:/logs/report.md", "# Event Logs report", []))
+      .rejects.toThrow("Command 'evtx_write_markdown_report' returned an invalid response.");
+  });
+
+  it("sends only explicit report fields and the same bounded coverage as diagnosis", async () => {
+    const coverageGaps: EvtxCoverageGap[] = [{
+      source: "Application",
+      kind: "provider",
+      reason: "x".repeat(EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT + 100),
+    }];
+    const input = {
+      ...request,
+      coverageGaps,
+      findings: ["# forged"],
+      scope: { ...scope, machine: "PRIVATEHOST", searchText: "private query", chains: [{ members: ["PRIVATE"] }] },
+    };
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(makeValidDiagnosisSummary())
+      .mockResolvedValueOnce("# Event Logs report");
+    await diagnoseEventLogAnalysisSession(request.sessionId, coverageGaps);
+    const bounded = (vi.mocked(invoke).mock.calls[0][1] as {
+      coverageGaps: EvtxCoverageGap[];
+    }).coverageGaps;
+    expect(bounded).not.toEqual(coverageGaps);
+    await expect(renderEventLogAnalysisReport(input)).resolves.toBe("# Event Logs report");
+    expect(vi.mocked(invoke).mock.calls[1]).toStrictEqual([
+      "evtx_render_analysis_report",
+      {
+        sessionId: "analysis-session",
+        revision: 7,
+        inputOrdinals: [1, 101],
+        scope: { sourceMode: "live", window: [0, 1000], filters: ["level"], chains: [] },
+        coverageGaps: bounded,
+      },
+    ]);
+  });
+
+  it.each([null, 42, { markdown: "# forged" }])("rejects a non-string native report reply %j", async (reply) => {
+    vi.mocked(invoke).mockResolvedValueOnce(reply);
+    await expect(renderEventLogAnalysisReport(request)).rejects.toThrow(
+      "Command 'evtx_render_analysis_report' returned an invalid response.",
+    );
+  });
+});
+
 describe("event-log analysis diagnosis IPC boundary", () => {
   it("passes ordinary coverage gaps through without changing them", async () => {
     const coverageGaps: EvtxCoverageGap[] = [
@@ -3358,6 +3457,76 @@ describe("event-log analysis window and edge IPC boundary", () => {
     edges: [edge("edge-2"), edge("edge-3")],
     serializedBytes: 1_024,
   };
+
+  const reportInput = {
+    sessionId: edgeReply.sessionId,
+    revision: 4,
+    totalEdges: 2,
+    inputOrdinals: [0, 1],
+    scope: { sourceMode: "live" as const, window: null, filters: [] },
+    coverageGaps: [],
+  };
+  const first = { ...edgeReply, offset: 0, nextOffset: 1, totalEdges: 2, edges: [edge("first")] };
+  const last = {
+    ...first, offset: 1, nextOffset: null,
+    edges: [{ ...edge("veto"), strength: "ambiguous", confidence: "unknown" }],
+  };
+
+  it.each([0, 2])("skips every report command when already cancelled with %i edges", async (totalEdges) => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(renderEventLogAnalysisReport({ ...reportInput, totalEdges }, controller.signal))
+      .rejects.toMatchObject({ name: "AbortError" });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 2])("stops at the pending first report page when cancelled with %i edges", async (totalEdges) => {
+    const controller = new AbortController();
+    const page = { ...first, totalEdges, nextOffset: totalEdges === 1 ? null : 1 };
+    let finish!: (value: typeof page) => void;
+    const pending = new Promise<typeof page>((resolve) => { finish = resolve; });
+    vi.mocked(invoke).mockResolvedValueOnce(pending);
+    const report = renderEventLogAnalysisReport({ ...reportInput, totalEdges }, controller.signal);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    controller.abort();
+    finish(page);
+    await expect(report).rejects.toMatchObject({ name: "AbortError" });
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual([
+      "evtx_query_analysis_edges",
+    ]);
+  });
+
+  it("waits for the final veto before sending report chains", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(first).mockResolvedValueOnce(last).mockResolvedValueOnce("report");
+    await renderEventLogAnalysisReport(reportInput);
+    expect(invoke).toHaveBeenNthCalledWith(3, "evtx_render_analysis_report",
+      expect.objectContaining({ scope: { ...reportInput.scope, chains: [] } }));
+  });
+
+  it("sends the member IDs and both evidence references across report pages", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({ ...last, edges: [edge("second")] }).mockResolvedValueOnce("report");
+    await renderEventLogAnalysisReport(reportInput);
+    expect(invoke).toHaveBeenNthCalledWith(3, "evtx_render_analysis_report",
+      expect.objectContaining({
+        scope: { ...reportInput.scope, chains: [
+          { strength: "exact", members: [edge("a").fromId, edge("a").toId], edgeOffsets: [0, 1] },
+        ] },
+      }));
+  });
+
+  it.each([
+    { revision: 5 },
+    { sessionId: "foreign" },
+    { offset: 0, nextOffset: 1 },
+    { totalEdges: 3, nextOffset: 2 },
+  ])("rejects mismatched report edge pages %j", async (change) => {
+    vi.mocked(invoke).mockResolvedValueOnce(first).mockResolvedValueOnce({ ...last, ...change });
+    await expect(renderEventLogAnalysisReport(reportInput)).rejects.toThrow();
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual([
+      "evtx_query_analysis_edges", "evtx_query_analysis_edges",
+    ]);
+  });
 
   it("invokes the window command with camelCase arguments and accepts an inclusive-bound reply", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(windowReply);

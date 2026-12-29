@@ -308,7 +308,7 @@ describe("loadAnalysisEdges", () => {
       isCancelled: never, deps: session.deps(),
     });
     expect(loaded.edges.length).toBe(0);
-    expect(loaded).toMatchObject({ complete: false, totalEdges: 1 });
+    expect(loaded).toMatchObject({ complete: false, totalEdges: 1, stoppedBy: "budget" });
     expect(loaded.error).toMatch(/budget|limit/i);
     expect(session.edgeCalls).toEqual([]);
   });
@@ -337,7 +337,7 @@ describe("loadAnalysisEdges", () => {
     });
     expect(session.edgeCalls.map(({ offset }) => offset)).toEqual([1, 2, 3]);
     expect(loaded.edges).toEqual(session.edges.slice(0, kept));
-    expect(loaded).toMatchObject({ totalEdges: total, complete: kept === total });
+    expect(loaded).toMatchObject({ totalEdges: total, complete: kept === total, stoppedBy: overBy ? "budget" : null });
     expect(loaded.error).toEqual(overBy ? expect.stringMatching(/budget|limit/i) : null);
   });
 
@@ -350,7 +350,7 @@ describe("loadAnalysisEdges", () => {
       deps: session.deps(),
     });
     expect(session.edgeCalls).toEqual([]);
-    expect(loaded).toMatchObject({ totalEdges: 4, complete: true, error: null });
+    expect(loaded).toMatchObject({ totalEdges: 4, complete: true, stoppedBy: null, error: null });
     expect(loaded.edges).toEqual(session.edges);
   });
 
@@ -362,7 +362,7 @@ describe("loadAnalysisEdges", () => {
       isCancelled: never,
       deps: session.deps(),
     });
-    expect(loaded).toEqual({ edges: [], totalEdges: 0, complete: true, error: null });
+    expect(loaded).toEqual({ edges: [], totalEdges: 0, complete: true, stoppedBy: null, error: null });
   });
 
   it("treats a missing session as unknown, with no total and no call", async () => {
@@ -378,7 +378,7 @@ describe("loadAnalysisEdges", () => {
         isCancelled: never,
         deps: session.deps(),
       });
-      expect(loaded).toEqual({ edges: [], totalEdges: null, complete: false, error: null });
+      expect(loaded).toEqual({ edges: [], totalEdges: null, complete: false, stoppedBy: null, error: null });
       // The model reads that as an incomplete input, not as a complete empty one.
       const model = buildCorrelationChains({
         items: [],
@@ -399,7 +399,7 @@ describe("loadAnalysisEdges", () => {
       isCancelled: never,
       deps: session.deps(),
     });
-    expect(loaded).toEqual({ edges: [], totalEdges: null, complete: false, error: null });
+    expect(loaded).toEqual({ edges: [], totalEdges: null, complete: false, stoppedBy: null, error: null });
   });
 
   it("reads a total that is not a count as unknown and never as complete or as 0", async () => {
@@ -412,6 +412,7 @@ describe("loadAnalysisEdges", () => {
         deps: session.deps(),
       });
       expect(loaded.totalEdges, String(bad)).toBeNull();
+      expect(loaded.stoppedBy, String(bad)).toBeNull();
       expect(loaded.complete, String(bad)).toBe(false);
       expect(session.edgeCalls).toEqual([]);
       const model = buildCorrelationChains({
@@ -443,7 +444,7 @@ describe("loadAnalysisEdges", () => {
       { offset: 2100, limit: CORRELATION_EDGE_PAGE_SIZE },
     ]);
     expect(loaded.edges).toEqual(session.edges);
-    expect(loaded).toMatchObject({ complete: true, totalEdges: session.edges.length, error: null });
+    expect(loaded).toMatchObject({ complete: true, totalEdges: session.edges.length, stoppedBy: null, error: null });
   });
 
   it("pages from 0 when the preview came back empty but the session counts edges", async () => {
@@ -508,7 +509,7 @@ describe("loadAnalysisEdges", () => {
     it("completes when the pages agree even if the session header counts only the preview", async () => {
       const session = new FakeSession({ itemCount: 8, edgeCount: 4, previewEdges: 1 });
       const loaded = await load(session, { ...session.status(), totalEdges: 1 });
-      expect(loaded).toEqual({ edges: session.edges, totalEdges: 4, complete: true, error: null });
+      expect(loaded).toEqual({ edges: session.edges, totalEdges: 4, complete: true, stoppedBy: null, error: null });
       expect(session.edgeCalls.map(({ offset }) => offset)).toEqual([1]);
     });
   });
@@ -554,7 +555,7 @@ describe("loadAnalysisEdges", () => {
     });
     expect(session.sleeps).toEqual([100, 200]);
     expect(session.edgeCalls).toHaveLength(3);
-    expect(loaded).toMatchObject({ complete: true, error: null });
+    expect(loaded).toMatchObject({ complete: true, stoppedBy: null, error: null });
   });
 
   it("gives up after the retry limit, returns what it has, and says why", async () => {
@@ -570,7 +571,7 @@ describe("loadAnalysisEdges", () => {
     });
     expect(session.edgeCalls).toHaveLength(EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT + 1);
     expect(loaded.edges).toHaveLength(10);
-    expect(loaded).toMatchObject({ complete: false, error: "gone", totalEdges: 50 });
+    expect(loaded).toMatchObject({ complete: false, stoppedBy: "error", error: "gone", totalEdges: 50 });
   });
 
   it("feeds the model so a short preview reads as paged and bounded, and a full load as complete", async () => {

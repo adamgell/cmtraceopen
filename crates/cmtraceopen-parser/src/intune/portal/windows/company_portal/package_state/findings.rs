@@ -5,7 +5,7 @@
 //! enumerated the relevant scope: a missing row under a failed, denied, capped,
 //! timed-out, or never-queried scope is coverage, not evidence of absence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -258,6 +258,28 @@ fn push_coverage_findings(capture: &PackageStateCapture, findings: &mut Vec<Pack
                 "capture.commandStatus",
             )],
         });
+    } else if capture.capture.error.is_some()
+        || matches!(capture.capture.source, PackageCaptureSource::Unknown(_))
+    {
+        let (field, message) = if capture.capture.error.is_some() {
+            (
+                "capture.error",
+                "The adapter reported both command completion and a capture error.",
+            )
+        } else {
+            ("capture.source", "The package capture source is unknown.")
+        };
+        findings.push(PackageStateFinding {
+            id: format!("package-state/incomplete-query/{field}"),
+            kind: PackageStateFindingKind::IncompleteQuery,
+            severity: PackageStateFindingSeverity::Warning,
+            confidence: PackageStateFindingConfidence::High,
+            message: message.to_string(),
+            evidence: vec![
+                PackageStateEvidenceRef::capture_field("capture.commandStatus"),
+                PackageStateEvidenceRef::capture_field(field),
+            ],
+        });
     }
 
     for coverage in &capture.capture.scope_coverage {
@@ -424,7 +446,10 @@ fn push_absence_findings(
     expected: &[ExpectedPackageFact],
     findings: &mut Vec<PackageStateFinding>,
 ) {
-    if capture.capture.command_status != PackageCaptureCommandStatus::Completed {
+    if capture.capture.command_status != PackageCaptureCommandStatus::Completed
+        || capture.capture.source != PackageCaptureSource::Json
+        || capture.capture.error.is_some()
+    {
         return;
     }
     let complete_scopes = capture.capture.complete_scopes();
@@ -442,22 +467,37 @@ fn push_absence_findings(
     }
 
     for app in apps {
-        let rows = capture.rows_for_app(&app);
-
-        // A row carrying no scope attribution cannot be placed. Claiming it
-        // absent from a scope it might belong to would over-claim, so this app
-        // stays silent until the adapter attributes every row it returned.
-        if rows.iter().any(|(_, row)| row.scopes.is_empty()) {
-            continue;
+        // Only directly labeled rows establish identities for this app.
+        // A conflicting label can block absence without reclassifying a row.
+        let mut full_names = BTreeSet::new();
+        let mut family_names = BTreeSet::new();
+        for row in capture.packages.iter().filter(|row| row.app == app) {
+            if !row.full_name.trim().is_empty() {
+                full_names.insert(row.full_name.to_ascii_lowercase());
+            }
+            if !row.family_name.trim().is_empty() {
+                family_names.insert(row.family_name.to_ascii_lowercase());
+            }
         }
 
         for scope in &complete_scopes {
-            // Absence is decided per scope, not per app. A registration in one
-            // completely enumerated scope proves nothing about another: an app
-            // present only in currentUser really is absent from allUsers, and
-            // that is a deployment signal worth reporting rather than a reason
-            // to stay quiet.
-            if rows.iter().any(|(_, row)| row.scopes.contains(scope)) {
+            // A matching row with uncertain scope can belong to any scope.
+            let possible_registration = capture.packages.iter().any(|row| {
+                let possible_app = row.app == app
+                    || matches!(row.app, PortalApp::Unknown(_))
+                    || full_names.contains(&row.full_name.to_ascii_lowercase())
+                    || family_names.contains(&row.family_name.to_ascii_lowercase());
+                if !possible_app {
+                    return false;
+                }
+                if row.scopes.is_empty() {
+                    return true;
+                }
+                row.scopes
+                    .iter()
+                    .any(|s| s == scope || matches!(s, PackageScope::Unknown(_)))
+            });
+            if possible_registration {
                 continue;
             }
             findings.push(PackageStateFinding {

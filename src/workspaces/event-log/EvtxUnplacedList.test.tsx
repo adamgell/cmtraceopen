@@ -265,6 +265,53 @@ describe("what it shows", () => {
     expect(screen.queryByRole("button", show)).toBeNull();
   });
 
+  it("expands the exact projected event over 8 MiB only for a verified session occurrence", () => {
+    const { origin } = eventItem(1);
+    if (origin.kind !== "event") throw new Error("Expected the Windows event fixture");
+    const first = {
+      id: 1, eventRecordId: origin.recordId, eventRecordIdText: origin.recordIdText,
+      timestamp: "", timestampEpoch: null, provider: origin.provider, channel: origin.channel,
+      eventId: origin.eventId, level: "Information" as const, computer: origin.machine ?? "",
+      sourceLabel: origin.source, message: "Enrollment failed", eventData: [], rawXml: "",
+    };
+    // Three UTF-8 bytes per scalar put the success beyond the transport limit.
+    const message = `${first.message}\n${"\u754c".repeat(3 * 1024 * 1024)}\nEnrollment succeeded`;
+    const records = [first, { ...first, id: 2, message }];
+    const messageSource = { key: "session:1", records, entries: [] };
+    const preview: UnplacedItem = {
+      ...eventItem(1), message: "Message omitted by the analysis transport limit", messageProjected: true,
+    };
+    const items = [1, 0].map((inputOrdinal) => ({ ...preview, origin: { ...origin, inputOrdinal } }));
+    const { container, rerenderWith } = mount({ list: { items, total: 2 }, messageSource });
+    const show = { name: "Show full message" };
+    const full = { name: "Full message" };
+    const rows = screen.getAllByRole("listitem");
+    const secondSubmitted = requireFixture(rows[0], "second submitted event");
+    const firstSubmitted = requireFixture(rows[1], "first submitted event");
+    expect(container.innerHTML.length).toBeLessThan(64 * 1024);
+    fireEvent.click(within(firstSubmitted).getByRole("button", show));
+    fireEvent.click(within(secondSubmitted).getByRole("button", show));
+    expect(screen.queryAllByRole("region", full).length).toBe(2);
+    expect(within(firstSubmitted).queryByRole("region", full)?.textContent === first.message).toBe(true);
+    expect(within(secondSubmitted).queryByRole("region", full)?.textContent === message).toBe(true);
+
+    rerenderWith({ messageSource: { ...messageSource, key: "session:2" } });
+    expect(screen.queryAllByRole("region", full).length).toBe(0);
+    expect(container.textContent?.includes("Enrollment succeeded")).toBe(false);
+    const duplicate = [0, 0].map((inputOrdinal) => ({ ...preview, origin: { ...origin, inputOrdinal } }));
+    rerenderWith({ list: { items: duplicate, total: 2 } });
+    expect(screen.getAllByText(preview.message)).toHaveLength(2);
+    expect(screen.queryAllByRole("button", show)).toHaveLength(0);
+    expect(screen.queryAllByRole("region", full)).toHaveLength(0);
+    expect(container.textContent?.includes(first.message)).toBe(false);
+    rerenderWith({ list: { items: [preview], total: 1 } });
+    expect(screen.queryByRole("button", show)).toBeNull();
+    expect(container.textContent?.includes(first.message)).toBe(false);
+    rerenderWith({ updating: true });
+    expect(screen.queryByRole("button", show)).toBeNull();
+    expect(container.textContent?.includes(first.message)).toBe(false);
+  });
+
   it("uses the spec's sentence for a complete list of log lines", () => {
     mount({ list: { items: [logItem(7), logItem(9)], total: 2 } });
     expect(
@@ -479,6 +526,69 @@ describe("Open in Log Viewer: verified input identity", () => {
       cleanup();
       useEvtxStore.getState().reset();
       useEvtxLayoutStore.setState(sanitizeLayout(undefined));
+    });
+
+    it("withholds archive navigation and expansion when an event claims its record position", () => {
+      const event = eventItem(1);
+      const { origin } = event;
+      if (origin.kind !== "event") throw new Error("Expected the Windows event fixture");
+      const input = {
+        ...target, id: other.id, originKind: "event" as const, eventRecordId: origin.recordId,
+        eventRecordIdText: origin.recordIdText, eventId: origin.eventId, provider: origin.provider,
+        channel: origin.channel, computer: origin.machine ?? "", sourceLabel: origin.source, message: "Event original",
+      };
+      const preview = { message: "Message omitted by the analysis transport limit", messageProjected: true };
+      const items = [
+        { ...cited, ...preview },
+        { ...event, ...preview, origin: { ...origin, inputOrdinal: 1 } },
+      ];
+      const records = [input, target];
+      useEvtxStore.setState({ records });
+      const { container } = mount({
+        list: { items, total: 2 }, messageSource: { key: "session:1", records, entries: [] },
+      });
+      expect(screen.getAllByText(preview.message)).toHaveLength(2);
+      expect.soft(screen.queryAllByRole("button", show)).toHaveLength(0);
+      expect.soft(screen.queryAllByRole("button", { name: "Show full message" })).toHaveLength(0);
+      expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+      expect(container.textContent).not.toContain(target.message);
+      expect(container.textContent).not.toContain(input.message);
+    });
+
+    it("withdraws archive actions for a duplicate ordinal and restores distinct same-line inputs", () => {
+      const prefix = "m".repeat(8189);
+      const first = { ...target, id: other.id, message: `${prefix} first original` };
+      const second = { ...target, message: `${prefix} second original` };
+      const preview = (ordinal: number): UnplacedItem => ({
+        ...cited, origin: { ...cited.origin }, logInput: { kind: "record", ordinal }, message: `${prefix}…`,
+      });
+      const distinct = { items: [preview(1), preview(0)], total: 2 };
+      const expand = { name: "Show full message" };
+      const full = { name: "Full message" };
+      useEvtxStore.setState({ records: [second, first] });
+      const { rerenderWith } = mount({
+        list: distinct, messageSource: { ...messageSource, records: [first, second] },
+      });
+      fireEvent.click(requireFixture(screen.getAllByRole("button", expand)[0], "second archive expansion"));
+      expect(screen.getByRole("region", full).textContent === second.message).toBe(true);
+
+      rerenderWith({ list: { items: [preview(1), preview(1)], total: 2 } });
+      expect(screen.getAllByRole("listitem")).toHaveLength(2);
+      expect({
+        navigation: screen.queryAllByRole("button", show).length,
+        expansion: screen.queryAllByRole("button", { name: /^(Show|Hide) full message$/ }).length,
+        originals: screen.queryAllByRole("region", full).length,
+      }).toEqual({ navigation: 0, expansion: 0, originals: 0 });
+
+      rerenderWith({ list: distinct });
+      const rows = screen.getAllByRole("listitem");
+      for (const [index, record] of [second, first].entries()) {
+        const row = within(requireFixture(rows[index], `restored archive row ${index}`));
+        fireEvent.click(row.getByRole("button", expand));
+        expect(row.getByRole("region", full).textContent === record.message).toBe(true);
+        fireEvent.click(row.getByRole("button", show));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(record.id);
+      }
     });
 
     it("opens the exact submitted row in Details even when the preview equals the full message", () => {
@@ -844,6 +954,29 @@ describe("Open in Log Viewer: verified input identity", () => {
     expect(screen.getByRole("button", viewer)).not.toHaveAttribute("aria-disabled", "true");
   });
 
+  it("blocks duplicate entry claims while allowing a separately verified viewer line", () => {
+    const entries = [original, entry(FILE, 9)];
+    singleFileViewer({ entries });
+    const duplicate: UnplacedItem = {
+      ...linked, origin: { ...linked.origin }, logInput: { kind: "entry", ordinal: 0 },
+    };
+    const valid: UnplacedItem = { ...logItem(9), logInput: { kind: "entry", ordinal: 1 } };
+    mount({ list: { items: [linked, duplicate, valid], total: 3 } });
+    expect(openButtons()).toHaveLength(3);
+    for (const index of [0, 1]) {
+      const button = openButton(index);
+      expect.soft(button.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(button);
+      expect.soft(useLogStore.getState().pendingScrollTarget).toBeNull();
+      expect.soft(useUiStore.getState().activeView).toBe("event-log");
+    }
+    const separate = openButton(2);
+    expect(separate).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(separate);
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 9, entries });
+    expect(useUiStore.getState().activeView).toBe("log");
+  });
+
   it("opens the verified entry when its input ordinal differs from its viewer index", () => {
     const entries = [entry(FILE, 1, 100), original];
     singleFileViewer({ entries });
@@ -1138,6 +1271,16 @@ describe("the text reads at 4.5:1 in all seven themes", () => {
     const theme = requireFixture(themes.find((candidate) => candidate.id === themeId), `theme ${themeId}`);
     const color = (value: string) => toHex(resolveToken(value, theme));
     const surface = color(tokens.colorNeutralBackground1);
+    const list = within(screen.getByRole("list", { name: "Unplaced entries" }));
+    const event = list.getByRole("img", { name: "Windows event" });
+    expect(event).toBeVisible();
+    expect(event).toHaveTextContent("EVT");
+    expect(event.style.outlineStyle).toBe("solid");
+    expect(event.style.outlineWidth).toBe("1px");
+    const selected = color(tokens.colorPaletteBlueBackground2);
+    expect(color(event.style.backgroundColor)).toBe(selected);
+    expect(contrastRatio(color(event.style.outlineColor), selected)).toBeGreaterThanOrEqual(3);
+    expect(list.getAllByRole("img", { name: "Text log line" })).toHaveLength(2);
     const pairs: [string, string, string][] = [];
     for (const chip of document.querySelectorAll<HTMLElement>("[data-chip]")) {
       pairs.push([`${chip.dataset.chip} chip`, color(chip.style.color), color(chip.style.backgroundColor)]);

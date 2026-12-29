@@ -48,6 +48,7 @@ import {
   middleTruncate,
   shortEntryId,
   spanText,
+  tickLabels,
   whyRows,
 } from "./evtx-correlation-view-model";
 import { buildEvtxVisualTokens } from "./evtx-visual-tokens";
@@ -460,6 +461,38 @@ describe("chainCopyText", () => {
     eventItem(2, T0 + 6_000, "error", "Auto MDM Enroll: Failed\nstatus 0x80192ee7", 76),
   ];
 
+  it.each([
+    { fixture: "exactPair", loaded: items, before: 0 },
+    { fixture: "exactPair", loaded: items, before: 43 },
+    { fixture: "exactPair", loaded: items, before: 105 },
+    { fixture: "group3", loaded: [...items, eventItem(3, T0 + 7_000)], before: 0 },
+  ])("keeps enrollment GUIDs on screen and out of copied $fixture text ($before)", ({ fixture, loaded, before }) => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    loaded = loaded.map((item) => ({
+      ...item,
+      message: before && item.severity === "error"
+        ? `${"x".repeat(before)}${guid.toUpperCase()} done`
+        : `${item.message} {${guid.toUpperCase()}}`,
+    }));
+    const timelineEdges = fixtureEdges(fixture).map((edge) => ({
+      ...edge,
+      key: { kind: "enrollmentId" as const, value: guid },
+      evidence: edge.evidence.map((row) => ({ ...row, field: "enrollmentId", value: guid })),
+    }));
+    const model = buildCorrelationChains({
+      items: loaded, timelineEdges, totalTimelineEdges: timelineEdges.length, findings: [],
+    });
+    const chain = requireFixture(model.chains[0]);
+    const text = chainCopyText(copyInput(chain, loaded));
+    expect(keyHeader(chain.keys)?.value).toBe(guid);
+    expect(whyRows(chain, mapOf(loaded)).map((row) => row.value)).toEqual(loaded.map(() => guid));
+    expect(text).toContain("Key: enrollmentId");
+    expect(text).toContain("enrollmentId =");
+    expect(text.toLowerCase()).not.toContain(guid);
+    if (before === 43) expect(chainTitle(chain).toLowerCase()).toContain(guid.slice(0, 8));
+    expect(text.toLowerCase()).not.toContain(guid.slice(0, 8));
+  });
+
   it("distinguishes the repeated local hour in correlation labels and copy while preserving UTC", () => {
     const start = Date.UTC(2026, 10, 1, 5, 30);
     const end = Date.UTC(2026, 10, 1, 6, 30);
@@ -560,6 +593,100 @@ describe("chainCopyText", () => {
     expect(text).toContain("Why these are linked\nOne ActivityId value matches across 2 entries on one machine.");
     expect(text).toContain("  72 · System: activityId = x");
     expect(text).toContain("  76 · System: activityId = x");
+  });
+
+  it.each([0, 43, 105])("withholds a conflicted enrollment GUID repeated by a linked peer (padding %i)", (padding) => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const first = eventItem(1, T0, "info", `EnrollmentId: ${guid}`, 72);
+    if (first.origin.kind !== "event") throw new Error("Expected an event");
+    first.origin.enrollmentId = null;
+    first.origin.identityConflicts = ["enrollmentId"];
+    const message = `status 0x80192ee7 ${"x".repeat(padding)}${guid.toUpperCase()} done`;
+    const peer = eventItem(2, T0 + 6_000, "error", message, 76);
+    const pair = [first, peer];
+    const chain = chainFor("exactPair", pair);
+    const text = chainCopyText(copyInput(chain, pair));
+    expect(first.message).toBe(`EnrollmentId: ${guid}`);
+    expect(peer.message).toBe(message);
+    if (padding < 105) expect(chainTitle(chain)).toContain("AAAAAAAA");
+    expect(text).not.toMatch(/aaaaaaaa|bbbb-cccc|dddd-eeee/i);
+    const row = requireFixture(text.split("\n").find((line) => line.startsWith("  2. ")));
+    expect(row).toContain("status 0x80192ee7");
+    expect(text).toContain("Key: activityId x");
+    expect(text).toContain("72 · System: activityId = x");
+    expect(text).toContain("76 · System: activityId = x");
+  });
+
+  it("withholds conflicting enrollment GUIDs while retaining independent ActivityId evidence", () => {
+    const first = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const second = "11111111-2222-3333-4444-555555555555";
+    const conflicted = eventItem(2, T0 + 6_000, "error", `${first} ${second}`, 76);
+    if (conflicted.origin.kind !== "event") throw new Error("Expected an event");
+    conflicted.origin.identityConflicts = ["enrollmentId"];
+    conflicted.origin.enrollmentId = null;
+    const pair = [requireFixture(items[0]), conflicted];
+    const chain = chainFor("exactPair", pair);
+    const text = chainCopyText(copyInput(chain, pair));
+    expect(chainTitle(chain)).toContain(`${first} ${second}`);
+    expect(conflicted.message).toBe(`${first} ${second}`);
+    expect(text).toContain("Key: activityId x");
+    expect(text).toContain("72 · System: activityId = x");
+    expect(text).toContain("76 · System: activityId = x");
+    expect(text.toLowerCase()).not.toContain(first);
+    expect(text).not.toContain(second);
+  });
+
+  it.each([false, true])("masks an overlapping enrollment GUID in Sequence (both protected: %s)", (both) => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const prefix = "12345678-1234-4321-8765-abcd";
+    const unrelated = "11111111-2222-3333-4444-555555555555";
+    const joined = prefix + guid.toUpperCase();
+    const message = `status 42 (${joined}), retry ${unrelated}.`;
+    const first = eventItem(1, T0, "info", message, 72);
+    const second = eventItem(2, T0 + 6_000, "error", "Failed", 76);
+    if (first.origin.kind !== "event" || second.origin.kind !== "event") throw new Error("Expected events");
+    first.origin.enrollmentId = guid;
+    if (both) second.origin.enrollmentId = joined.slice(0, 36).toLowerCase();
+    const pair = [first, second];
+    const text = chainCopyText(copyInput(chainFor("exactPair", pair), pair));
+    const row = requireFixture(text.split("\n").find((line) => line.startsWith("  1. ")));
+    expect(first.message).toBe(message);
+    expect(text.toLowerCase()).not.toContain(guid);
+    expect(row).toContain("[redacted]");
+    expect(row.replaceAll("[redacted]", "")).toContain(
+      `[System]  status 42 (${both ? "" : prefix}), retry ${unrelated}.`,
+    );
+  });
+
+  it("keeps overlapping enrollment GUID fragments out of a clipped preview", () => {
+    const padding = "x".repeat(90);
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const joined = "12345678-1234-4321-8765-abcd" + guid.toUpperCase();
+    const message = `${padding}${joined} PRIVATE`;
+    const first = eventItem(1, T0, "info", message, 72);
+    const second = eventItem(2, T0 + 6_000, "error", "Failed", 76);
+    if (first.origin.kind !== "event" || second.origin.kind !== "event") throw new Error("Expected events");
+    first.origin.enrollmentId = joined.slice(0, 36).toLowerCase();
+    second.origin.enrollmentId = guid;
+    const pair = [first, second];
+    const text = chainCopyText(copyInput(chainFor("exactPair", pair), pair));
+    const row = requireFixture(text.split("\n").find((line) => line.startsWith("  1. ")));
+    expect(first.message).toBe(message);
+    expect(row).toContain(`[System]  ${padding}`);
+    expect(row).toMatch(/…$/);
+    expect(text).not.toMatch(/12345678|4321-8765|aaaaaaaa|bbbb-cccc|dddd-eeee|PRIVATE/i);
+  });
+
+  it("keeps the original preview limit when masking an enrollment GUID", () => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const first = eventItem(1, T0, "info", `${guid} ${"x".repeat(103)}PRIVATE`, 72);
+    if (first.origin.kind !== "event") throw new Error("Expected an event");
+    first.origin.enrollmentId = guid;
+    const pair = [first, requireFixture(items[1])];
+    const text = chainCopyText(copyInput(chainFor("exactPair", pair), pair));
+    expect(text.toLowerCase()).not.toContain(guid.slice(0, 8));
+    expect(text).not.toContain("PRIVATE");
+    expect(text).toContain(`[redacted] ${"x".repeat(102)}…`);
   });
 
   it("copies only the visible 140 code points of each message, keeping boundary emoji intact", () => {
@@ -689,6 +816,118 @@ describe("chainCopyText", () => {
     expect(rows[1]).not.toMatch(/\bprojected\b/i);
   });
 
+  it.each([true, false])("withholds the original enrollment title when a duplicate retains the conflict: %s", (retainsConflict) => {
+    const first = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const second = "11111111-2222-3333-4444-555555555555";
+    const original = eventItem(2, T0 + 6_000, "error", `${first} ${second}`, 76);
+    const later = eventItem(2, T0 + 9_000, retainsConflict ? "info" : "error", "Later observation", 76);
+    if (original.origin.kind !== "event" || later.origin.kind !== "event") throw new Error("Expected events");
+    original.origin.identityConflicts = ["enrollmentId"];
+    if (retainsConflict) later.origin.identityConflicts = ["enrollmentId"];
+    const loaded = [requireFixture(items[0]), original, later];
+    const chain = chainFor("exactPair", loaded);
+    const input = copyInput(chain, loaded);
+    expect(input.itemsById.get(rid(2))).toBe(later);
+    const winner = chainSequence(chain, input.itemsById).entries.find((entry) => entry.highestSeverity);
+    expect(winner?.id).toBe(rid(retainsConflict ? 1 : 2));
+    const text = chainCopyText(input);
+    expect(chainTitle(chain)).toContain(`${first} ${second}`);
+    expect(text).toContain("Key: activityId x");
+    expect(text).toContain("72 · System: activityId = x");
+    expect(text).toContain("76 · System: activityId = x");
+    expect(text.toLowerCase()).not.toContain(first);
+    expect(text).not.toContain(second);
+  });
+
+  it("protects a peer when a duplicate replaces an enrollment conflict with a different valid ID", () => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const peer = eventItem(1, T0, "info", `Retry ${guid.toUpperCase()}`, 72);
+    const original = eventItem(2, T0 + 6_000, "error", `EnrollmentId: ${guid}`, 76);
+    const later = eventItem(2, T0 + 9_000, "error", "Later observation", 76);
+    if (original.origin.kind !== "event" || later.origin.kind !== "event") throw new Error("Expected events");
+    original.origin.enrollmentId = null;
+    original.origin.identityConflicts = ["enrollmentId"];
+    later.origin.enrollmentId = "11111111-2222-3333-4444-555555555555";
+    const control = [peer, later];
+    expect(chainCopyText(copyInput(chainFor("exactPair", control), control))).toContain(peer.message);
+    const loaded = [peer, original, later];
+    const input = copyInput(chainFor("exactPair", loaded), loaded);
+    expect(input.itemsById.get(rid(2))).toBe(later);
+    expect(chainTitle(input.chain)).toContain(guid);
+    expect(chainCopyText(input).toLowerCase()).not.toContain(guid);
+    expect(peer.message).toBe(`Retry ${guid.toUpperCase()}`);
+  });
+
+  it.each([
+    { conflict: false, folded: false },
+    { conflict: true, folded: false },
+    { conflict: false, folded: true },
+    { conflict: true, folded: true },
+  ])("masks a peer fallback enrollment prefix (conflict: $conflict, folded: $folded)", ({ conflict, folded }) => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const padding = folded ? `${"x".repeat(58)}😀 \t  x` : "x".repeat(64);
+    expect(Array.from(padding)).toHaveLength(64);
+    // Native fallback fields over 80 scalars retain 77 followed by three plain dots.
+    const payload = Array.from(padding + guid.toUpperCase()).slice(0, 77).join("");
+    const diagnostic = "ErrorCode: 0x80070005; Status: Loading data...";
+    const message = `Payload: ${payload}...; ${diagnostic}${folded ? "; Retry: pending" : ""}`;
+    expect(message.length > 140).toBe(folded);
+    const peer = eventItem(1, T0, "info", message, 72);
+    const source = eventItem(2, T0 + 6_000, "error", "Auto MDM Enroll: Failed", 76);
+    if (source.origin.kind !== "event") throw new Error("Expected an event");
+    source.origin.enrollmentId = conflict ? null : guid;
+    if (conflict) source.origin.identityConflicts = ["enrollmentId"];
+    const pair = [peer, source];
+    const text = chainCopyText(copyInput(chainFor("exactPair", pair), pair));
+    const row = requireFixture(text.split("\n").find((line) => line.startsWith("  1. ")));
+    expect(peer.message).toBe(message);
+    expect(payload).toBe(`${padding}AAAAAAAA-BBBB`);
+    expect(text).not.toMatch(/aaaaaaaa|bbbb/i);
+    const displayedPadding = folded ? padding.replace(/\s+/g, " ") : padding;
+    expect(row).toContain(`Payload: ${displayedPadding}[redacted]`);
+    expect(row).toContain(`; ${diagnostic}`);
+    if (folded) {
+      expect(row).toMatch(/…$/);
+      expect(row).not.toContain("pending");
+    }
+    expect(text).toContain("Key: activityId x");
+  });
+
+  it.each(["message", "channel"])("protects a peer enrollment fragment in a natively compacted %s", (field) => {
+    const guid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    const peer = eventItem(1, T0, "info", "status 0x80192ee7", 72);
+    const conflicted = eventItem(2, T0 + 6_000, "error", `EnrollmentId: ${guid}`, 76);
+    if (peer.origin.kind !== "event" || conflicted.origin.kind !== "event") throw new Error("Expected events");
+    conflicted.origin.enrollmentId = null;
+    conflicted.origin.identityConflicts = ["enrollmentId"];
+    // Native timeline.rs compacts messages and channel identities with different suffixes.
+    if (field === "message") {
+      const original = `${peer.message.padEnd(8139)}${guid}. continued with diagnostics`;
+      peer.message = `${original.slice(0, 8152)}...[8203 bytes; digest=6754ed212b5bff3b]`;
+    } else {
+      const channel = `${"Channel/".padEnd(212, "x")}${guid}/Operational`;
+      const stableId = rid(1).replace("channel6:System", `channel${channel.length}:${channel}`);
+      peer.origin.channel = `${channel.slice(0, 225)}…[truncated:efaaaeae8618dc9f]`;
+      peer.origin.stableId = `${stableId.slice(0, 185)}...[313 bytes; digest=ebb58f8c7e1c18e4]`;
+    }
+    const preview = field === "message" ? peer.message : peer.origin.channel;
+    expect(new TextEncoder().encode(preview)).toHaveLength(field === "message" ? 8192 : 256);
+    expect(preview).toContain(guid.slice(0, 13));
+    const fromId = peer.origin.stableId;
+    const edge = requireFixture(fixtureEdges("exactPair")[0]);
+    const timelineEdges = [{
+      ...edge, fromId,
+      id: edge.id.replace(`${rid(1).length}:${rid(1)}`, `${fromId.length}:${fromId}`),
+      evidence: edge.evidence.map((row) => row.originId === rid(1) ? { ...row, originId: fromId } : row),
+    }];
+    const pair = [peer, conflicted];
+    const model = buildCorrelationChains({ items: pair, timelineEdges, totalTimelineEdges: 1, findings: [] });
+    const chain = requireFixture(model.chains[0]);
+    expect(chain.memberIds).toContain(fromId);
+    expect(chainCopyText(copyInput(chain, pair))).not.toMatch(/aaaaaaaa|bbbb-cccc/i);
+    expect(field === "message" ? peer.message : peer.origin.channel).toBe(preview);
+  });
+
   it("copies the loaded span when a duplicate origin moves past the last member", () => {
     const loaded = [...items, { ...requireFixture(items[0]), timestampMs: T0 + 9_000 }];
     const text = chainCopyText(copyInput(chainFor("exactPair", loaded), loaded));
@@ -783,6 +1022,7 @@ describe("no string claims an entry is unplaced without proof", () => {
     "middleTruncate",
     "shortEntryId",
     "spanText",
+    "tickLabels",
     "whyRows",
   ]);
   const NOT_STRINGS = new Set([
@@ -894,6 +1134,8 @@ describe("no string claims an entry is unplaced without proof", () => {
       ...read.flatMap((item) => [shortEntryId(item, undefined), entryLabel(item, undefined)]),
       shortEntryId(logLine, lane),
       entryLabel(logLine, lane),
+      ...tickLabels(plot.ticks, "utc", { nowMs: T0 }),
+      ...tickLabels(pinned.ticks, "local", { nowMs: T0 }),
       spanText(chain.startMs, chain.endMs, "utc") ?? "",
       spanText(null, null, "utc") ?? "",
       spanText(null, null, "local") ?? "",

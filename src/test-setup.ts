@@ -20,6 +20,7 @@ Object.defineProperty(window, "localStorage", { value: storageMock, writable: tr
 // Mock Tauri IPC bridge
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
+  isTauri: vi.fn(() => false),
 }));
 
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({

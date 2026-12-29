@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactElement,
 } from "react";
 import { Button, Textarea, tokens } from "@fluentui/react-components";
 import { ArrowLeft16Regular } from "@fluentui/react-icons";
@@ -20,6 +21,7 @@ import { useDsregcmdDerived } from "./use-dsregcmd-derived";
 import { DsregcmdEmptySourceActions } from "./DsregcmdToolbarAction";
 import { DsregcmdEventLogSurface } from "./DsregcmdEventLogSurface";
 import { redactDsregcmdStatusText, writeTextOutputFile } from "../../lib/commands";
+import { ExportPrivacyDialog, type ExportPrivacy } from "../../components/dialogs/ExportPrivacyDialog";
 import {
   formatBool,
   formatConfidenceLabel,
@@ -58,7 +60,12 @@ export function DsregcmdWorkspace() {
     tone: "success" | "error";
     message: string;
   } | null>(null);
-  const [showRawInput, setShowRawInput] = useState(false);
+  const [statusExport, setStatusExport] = useState<{
+    action: "copy" | "save";
+    trigger: HTMLElement | null;
+  } | null>(null);
+  const [revealedRevision, setRevealedRevision] = useState<number | null>(null);
+  const showRawInput = revealedRevision === resultRevision;
   const showNotReported = useDsregcmdStore((s) => s.showNotReported);
   const setShowNotReported = useDsregcmdStore((s) => s.setShowNotReported);
   const activeTab = useDsregcmdStore((s) => s.activeTab);
@@ -119,6 +126,10 @@ export function DsregcmdWorkspace() {
 
   const hasResult = result !== null;
   const showEventLogs = activeTab === "event-logs" && !!result?.eventLogAnalysis;
+
+  useLayoutEffect(() => {
+    if (!hasResult || showEventLogs) setRevealedRevision(null);
+  }, [hasResult, showEventLogs]);
 
   // Scroll-spy: the current nav item follows the first section whose top sits
   // in the upper band of the scroll container.
@@ -228,6 +239,7 @@ export function DsregcmdWorkspace() {
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
   useLayoutEffect(() => {
+    setStatusExport(null);
     setExportStatus(null);
   }, [result, resultRevision]);
 
@@ -280,28 +292,53 @@ export function DsregcmdWorkspace() {
     }
   };
 
-  const handleCopyStatus = async () => {
+  const requestStatusExport = (action: "copy" | "save", trigger: HTMLElement | null) => {
+    if (!result || !isCurrentAnalysis()) return;
     if (!rawInput.trim()) {
-      setExportError("No dsregcmd status text is available to copy.");
+      setExportError(`No dsregcmd status text is available to ${action}.`);
       return;
+    }
+    setExportStatus(null);
+    setStatusExport({ action, trigger });
+  };
+
+  const exportStatusText = async (privacy: ExportPrivacy) => {
+    setStatusExport(null);
+    if (!statusExport || !result || !isCurrentAnalysis()) return;
+    const { action } = statusExport;
+
+    let contents: string;
+    if (privacy === "full") {
+      contents = rawInput;
+    } else {
+      try {
+        contents = await redactDsregcmdStatusText(rawInput);
+        if (!isCurrentAnalysis()) return;
+        if (!contents?.trim()) {
+          setExportError("No masked dsregcmd status text was returned. Nothing was exported.");
+          return;
+        }
+      } catch {
+        setExportError("Could not mask dsregcmd status text. Nothing was exported.");
+        return;
+      }
     }
 
     try {
-      // The capture text is the analyzer's input, so it is the one value the
-      // workspace holds unprojected. The projection is asked for rather than
-      // applied here: masking at this call site is the per-lane hygiene rule
-      // issue #556 rejects.
-      const redacted = await redactDsregcmdStatusText(rawInput);
-      if (!isCurrentAnalysis()) return;
-      await writeText(redacted);
-      setExportSuccess("Copied dsregcmd status text to the clipboard.");
-    } catch (error) {
-      console.error("[dsregcmd] failed to copy raw status", { error });
-      setExportError(
-        error instanceof Error
-          ? error.message
-          : "Could not copy dsregcmd status text to the clipboard.",
-      );
+      if (action === "copy") {
+        await writeText(contents);
+        setExportSuccess(`Copied ${privacy} dsregcmd status text to the clipboard.`);
+        return;
+      }
+      const destination = await save({
+        defaultPath: `dsregcmd-status-${privacy}.txt`,
+        filters: [{ name: "Text", extensions: ["txt"] }],
+      });
+      if (!destination || !isCurrentAnalysis()) return;
+      await writeTextOutputFile(destination, contents);
+      setExportSuccess(`Saved ${privacy} dsregcmd status text.`);
+    } catch {
+      setExportError(`Could not ${action} ${privacy} dsregcmd status text.`);
     }
   };
 
@@ -341,8 +378,20 @@ export function DsregcmdWorkspace() {
     }
   };
 
+  const withPrivacyDialog = (content: ReactElement) => (
+    <>
+      {content}
+      <ExportPrivacyDialog request={hasResult && statusExport ? {
+        title: statusExport.action === "copy" ? "Copy status text" : "Save status text",
+        returnFocusTo: statusExport.trigger,
+        onCancel: () => setStatusExport(null),
+        onChoose: (privacy) => void exportStatusText(privacy),
+      } : null} />
+    </>
+  );
+
   if (!result && isAnalyzing) {
-    return (
+    return withPrivacyDialog(
       <EmptyWorkspace
         title="Analyzing dsregcmd source"
         body={
@@ -354,7 +403,7 @@ export function DsregcmdWorkspace() {
   }
 
   if (!result && analysisState.phase === "error") {
-    return (
+    return withPrivacyDialog(
       <EmptyWorkspace
         title="dsregcmd analysis failed"
         body={
@@ -366,7 +415,7 @@ export function DsregcmdWorkspace() {
   }
 
   if (!result) {
-    return (
+    return withPrivacyDialog(
       <EmptyWorkspace
         title="No dsregcmd source loaded"
         body="Use the toolbar actions to analyze dsregcmd /status output. Open a bundle root, its evidence folder, or its command-output folder, or run a live capture that stages dsregcmd and registry evidence together."
@@ -386,7 +435,7 @@ export function DsregcmdWorkspace() {
     confidence: result.derived.captureConfidence,
     reason: result.derived.captureConfidenceReason,
   };
-  return (
+  return withPrivacyDialog(
     <div
       style={{
         display: "flex",
@@ -451,10 +500,10 @@ export function DsregcmdWorkspace() {
             warningCount={warningCount}
             onCopySummary={handleCopySummary}
             onCopyJson={handleCopyJson}
-            onCopyStatus={handleCopyStatus}
+            onStatusExport={requestStatusExport}
             onSaveExport={handleSaveExport}
             onShowRawInput={() => {
-              setShowRawInput(true);
+              setRevealedRevision(resultRevision);
               navigateToSection("export");
             }}
           />
@@ -765,7 +814,7 @@ export function DsregcmdWorkspace() {
             </Button>
             <Button
               appearance="secondary"
-              onClick={() => void handleCopyStatus()}
+              onClick={(event) => requestStatusExport("copy", event.currentTarget)}
             >
               Copy status text
             </Button>
@@ -783,13 +832,19 @@ export function DsregcmdWorkspace() {
             </Button>
             <Button
               appearance="secondary"
+              onClick={(event) => requestStatusExport("save", event.currentTarget)}
+            >
+              Save status text...
+            </Button>
+            <Button
+              appearance="secondary"
               onClick={() => void handleSaveExport("summary")}
             >
               Save summary...
             </Button>
             <Button
               appearance={showRawInput ? "primary" : "secondary"}
-              onClick={() => setShowRawInput((value) => !value)}
+              onClick={() => setRevealedRevision(showRawInput ? null : resultRevision)}
             >
               {showRawInput ? "Hide raw input" : "Show raw input"}
             </Button>

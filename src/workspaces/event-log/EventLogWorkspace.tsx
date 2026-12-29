@@ -13,12 +13,13 @@ import { Button, ProgressBar, Spinner, tokens } from "@fluentui/react-components
 import {
   closeEventLogAnalysisSession,
   queryEventLogAnalysisTimeline,
+  renderEventLogAnalysisReport,
   type EventLogAnalysisSessionStatus,
   type EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
-import { cancelActiveLoad, sourceKeyOf, useEvtxStore } from "./evtx-store";
-import { useLogStore } from "../../stores/log-store";
+import { cancelActiveLoad, retainedTailChannels, sourceKeyOf, useEvtxStore, type EvtxSourceMode } from "./evtx-store";
+import { useAnalysisLogEntries } from "./use-analysis-log-entries";
 import { useUiStore } from "../../stores/ui-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import type { LogEntry } from "../../types/log";
@@ -32,9 +33,15 @@ import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { EvtxViewBar } from "./EvtxViewBar";
+import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
 import { groupedLinkedRecords } from "./evtx-group-links";
+import { sessionKeyOf } from "./evtx-correlation-load";
+import { isWindowsEvent } from "./evtx-insights-data";
+import { linkCountsByRecord } from "./evtx-origin-links";
+import { buildOriginIndex } from "./evtx-origin-record";
+import { matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
@@ -51,11 +58,9 @@ import {
 import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
-  selectAnalysisLogEntries,
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
-import { scopeLogEntries } from "./unified-timeline";
 import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
@@ -245,6 +250,10 @@ function useClearTimeRangeOnEscape(): void {
   }, []);
 }
 
+function countWindowsEvents(rows: readonly EvtxRecord[], sourceMode: EvtxSourceMode): number {
+  return sourceMode === "live" ? rows.length : rows.reduce((n, row) => n + Number(isWindowsEvent(row)), 0);
+}
+
 function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
   return (
     left === right ||
@@ -269,59 +278,20 @@ function useStableRecordMembership<T>(records: T[]): T[] {
 export function EventLogWorkspace() {
   useClearTimeRangeOnEscape();
   const sourceMode = useEvtxStore((s) => s.sourceMode);
+  const remoteMachine = useEvtxStore((s) => s.remoteMachine);
   const timeWindow = useEvtxStore((s) => s.timeWindow);
   const isLoading = useEvtxStore((s) => s.isLoading);
   const loadError = useEvtxStore((s) => s.loadError);
   const clearError = useEvtxStore((s) => s.deferredClearError);
-  const logEntries = useLogStore((s) => s.entries);
-  const activeLogSource = useLogStore((s) => s.activeSource);
-  const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
-  // A text-log load moves `activeSource` and `entries` in separate steps (a folder load moves the
-  // source before it parses), so scoping the entries mid-load can drop logs that are about to be
-  // replaced. No session is built from that state.
-  const logStoreLoading = useLogStore((s) => s.isLoading);
-  const currentPlatform = useUiStore((s) => s.currentPlatform);
-  const scopedLogEntries = useMemo(
-    () =>
-      scopeLogEntries(
-        logEntries,
-        activeLogSource,
-        logSourceOpenMode,
-        currentPlatform,
-      ),
-    [logEntries, activeLogSource, logSourceOpenMode, currentPlatform],
-  );
+  const {
+    scopedLogEntries, analysisLogEntries, sourceScoped, untimedLogCount, logStoreLoading,
+    filterSearch, quickFilter, timeRange, timeZoneMode, columnOrder,
+  } = useAnalysisLogEntries();
   const records = useEvtxStore((s) => s.records);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
   const filterLevels = useEvtxStore((s) => s.filterLevels);
   const filterEventIds = useEvtxStore((s) => s.filterEventIds);
-  const filterSearch = useEvtxStore((s) => s.filterSearch);
-  const quickFilter = useEvtxStore((s) => s.quickFilter);
-  const timeRange = useEvtxStore((s) => s.timeRange);
   const recordScope = useEvtxStore((s) => s.recordScope);
-  const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
-  const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  const { entries: filteredEntries, sourceScoped } = useMemo(
-    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
-    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
-  );
-  const { analysisLogEntries, untimedLogCount } = useMemo(() => {
-    if (timeRange === null || filteredEntries.length === 0) {
-      return { analysisLogEntries: filteredEntries, untimedLogCount: 0 };
-    }
-    const analysisLogEntries: LogEntry[] = [];
-    let untimedLogCount = 0;
-    for (const entry of filteredEntries) {
-      // A merge timestamp can come from a neighbouring line. Only the line's own clock places it.
-      const { timestamp } = entry;
-      if (timestamp === null || !Number.isFinite(timestamp)) {
-        untimedLogCount += 1;
-      } else if (timestamp >= timeRange.startMs && timestamp < timeRange.endMs) {
-        analysisLogEntries.push(entry);
-      }
-    }
-    return { analysisLogEntries, untimedLogCount };
-  }, [filteredEntries, timeRange]);
   const analysisEntries = useStableRecordMembership(analysisLogEntries);
   // Even if every line matches, a source or time filter changes the diagnosis scope.
   const logsScoped = analysisEntries.length > 0 && (sourceScoped || timeRange !== null);
@@ -481,6 +451,82 @@ export function EventLogWorkspace() {
     analysis.snapshot.coverageGaps === diagnosisCoverageGaps && analysis.snapshot.logsScoped === logsScoped;
   const groupedAnalysis = activeView === "grouped" && sameInputs ? analysis : null;
   const currentAnalysis = sameInputs && !timelinePending ? analysis : null;
+  const linkAnalysis = useMemo(() => {
+    if (!currentAnalysis) return null;
+    const { status, page, snapshot } = currentAnalysis;
+    if (!matchesCorrelationPage(status, page) ||
+      status.totalItems + status.totalUnplaced !== snapshot.records.length + snapshot.entries.length) return null;
+    // A matching total can still substitute a Windows event for a text log.
+    // Any remaining Windows events must fit the unseen part of the unplaced list.
+    const visibleCount = countWindowsEvents(snapshot.records, sourceMode);
+    const previewEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
+    const unseen = visibleCount - status.eventItems - previewEvents;
+    if (unseen < 0 || unseen > status.totalUnplaced - page.unplacedPreview.length) return null;
+    return { ...currentAnalysis, visibleCount };
+  }, [currentAnalysis, sourceMode]);
+  const reportChannels = useMemo(() => {
+    if (isLoading || sourceMode === null) return [];
+    // A stopped read can retain rows without marking their channel as loaded.
+    return sourceMode === "live"
+      ? retainedTailChannels({ loadedChannels, records })
+      : channels.map(({ name }) => name);
+  }, [isLoading, sourceMode, loadedChannels, records, channels]);
+  const renderReport = useMemo(() => {
+    if (!linkAnalysis || sourceMode === null) return undefined;
+    const { snapshot, status } = linkAnalysis;
+    const scope = eventLogReportScope(
+      sourceMode === "live" && remoteMachine !== null ? "remote" : sourceMode,
+      visibleInput,
+      reportChannels,
+    );
+    if (!scope) return undefined;
+    // A refused open advances the generation but leaves the published session intact.
+    const checkCurrent = () => {
+      if (analysisPumpRef.current.publishedSessionId !== status.sessionId ||
+        useEvtxStore.getState().loadGeneration !== loadGeneration) {
+        throw new Error("Analysis changed while preparing the report");
+      }
+    };
+    return async (signal?: AbortSignal) => {
+      checkCurrent();
+      // Archived text rows occupy positions in the submitted input, even when skipped here.
+      const inputOrdinals: number[] = [];
+      snapshot.records.forEach((row, index) => {
+        if (isWindowsEvent(row)) inputOrdinals.push(index);
+      });
+      const markdown = await renderEventLogAnalysisReport({
+        sessionId: status.sessionId, revision: status.revision, totalEdges: status.totalEdges,
+        inputOrdinals, scope, coverageGaps: snapshot.coverageGaps,
+      }, signal);
+      checkCurrent();
+      return markdown;
+    };
+  }, [linkAnalysis, sourceMode, remoteMachine, loadGeneration, visibleInput, reportChannels]);
+  const showTableLinks = activeView === "table" && columnOrder.includes("links");
+  const linkScope = useMemo(() => {
+    if (!showTableLinks || !linkAnalysis) return null;
+    const { snapshot, visibleCount } = linkAnalysis;
+    if (!visibleCount) return null;
+    return {
+      visibleCount, visibleTextCount: snapshot.records.length - visibleCount,
+      loadedCount: countWindowsEvents(records, sourceMode), textLogCount: snapshot.entries.length,
+      ...(snapshot.logsScoped ? { textLogsScoped: true as const } : {}),
+    };
+  }, [linkAnalysis, records, showTableLinks, sourceMode]);
+  const linkData = useEvtxCorrelation({
+    enabled: linkScope !== null, needItems: true, scope: linkScope, pending: timelinePending,
+    status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
+    inputRecords: linkAnalysis?.snapshot.records,
+  });
+  const tableLinks = useMemo(() => {
+    if (!linkScope || !linkAnalysis || linkData.stage !== "ready" || linkData.updating || !linkData.hasItems ||
+      linkData.builtFor !== sessionKeyOf(linkAnalysis.status) ||
+      linkData.inputRecords !== linkAnalysis.snapshot.records) return undefined;
+    return linkCountsByRecord(linkData.linkPartners, linkData.origins, buildOriginIndex(records, linkData.inputRecords), {
+      records, edgeInputComplete: linkData.edges.complete, scanComplete: linkData.scan.state === "complete",
+      gaps: linkData.gaps,
+    });
+  }, [linkAnalysis, linkData, linkScope, records]);
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
     members: ReadonlySet<EvtxRecord>;
@@ -692,7 +738,6 @@ export function EventLogWorkspace() {
   // when the operator is most likely to widen a filter. The store records which source a completed
   // load belonged to, in the same tick the load ends, so a replayed change that starts reading
   // straight away cannot be rendered before it is known that the first load finished.
-  const remoteMachine = useEvtxStore((s) => s.remoteMachine);
   const sourcePaths = useEvtxStore((s) => s.sourcePaths);
   const completedSourceKey = useEvtxStore((s) => s.completedSourceKey);
   const sourceKey = sourceKeyOf({ sourceMode, remoteMachine, sourcePaths });
@@ -738,6 +783,7 @@ export function EventLogWorkspace() {
       <div style={{ flex: "2 1 0", minHeight: 0, overflow: "hidden" }}>
         <EvtxTimeline
           nowEpoch={nowEpoch}
+          linkCounts={tableLinks}
           selectionRecords={activeView === "timeline" ? contextRecords : undefined}
         />
       </div>
@@ -909,7 +955,7 @@ export function EventLogWorkspace() {
       )}
       {isLoading && <ProgressBar style={{ width: "100%", flexShrink: 0 }} />}
       <EvtxViewStrip />
-      <EvtxViewBar nowEpoch={nowEpoch} />
+      <EvtxViewBar nowEpoch={nowEpoch} renderReport={renderReport} />
       <EvtxFilterBar nowEpoch={nowEpoch} />
       <EvtxFilterChips
         visibleCount={visibleRecords.length}
@@ -1052,6 +1098,7 @@ export function EventLogWorkspace() {
           {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
+              contextStatus={linkAnalysis?.status ?? null}
               summary={currentAnalysis?.diagnosis ?? null}
               records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}

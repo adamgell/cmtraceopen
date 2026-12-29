@@ -4337,7 +4337,7 @@ mod portable_tests {
 #[cfg(target_os = "windows")]
 mod tests {
     use super::*;
-    use windows::core::HRESULT;
+    use windows::Win32::Foundation::WIN32_ERROR;
 
     #[test]
     fn live_query_application() {
@@ -4387,12 +4387,13 @@ mod tests {
     fn native_error_codes_keep_the_api_stage_that_produced_them() {
         for code in [2, 15002] {
             let failure =
-                publisher_metadata_failure(&Error::from_hresult(HRESULT::from_win32(code)));
+                publisher_metadata_failure(&Error::from_hresult(WIN32_ERROR(code).to_hresult()));
             assert_eq!(failure.stage, ProviderMessageStage::OpenPublisherMetadata);
             assert_eq!(failure.error_code, code);
         }
         for code in [2, 15027] {
-            let failure = event_message_failure(&Error::from_hresult(HRESULT::from_win32(code)));
+            let failure =
+                event_message_failure(&Error::from_hresult(WIN32_ERROR(code).to_hresult()));
             assert_eq!(failure.stage, ProviderMessageStage::FormatMessage);
             assert_eq!(failure.error_code, code);
         }

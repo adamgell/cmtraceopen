@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { useRef, type CSSProperties } from "react";
 import {
   Button,
   Menu,
@@ -55,7 +55,7 @@ interface DsregcmdVerdictProps {
   warningCount: number;
   onCopySummary: () => void;
   onCopyJson: () => void;
-  onCopyStatus: () => void;
+  onStatusExport: (action: "copy" | "save", trigger: HTMLElement | null) => void;
   onSaveExport: (kind: "json" | "summary") => void;
   onShowRawInput: () => void;
 }
@@ -74,8 +74,9 @@ const chipIcons = {
 
 export function DsregcmdVerdict({
   result, stage, confidence, errorCount, warningCount,
-  onCopySummary, onCopyJson, onCopyStatus, onSaveExport, onShowRawInput,
+  onCopySummary, onCopyJson, onStatusExport, onSaveExport, onShowRawInput,
 }: DsregcmdVerdictProps) {
+  const exportButton = useRef<HTMLButtonElement>(null);
   const themeId = useUiStore((s) => s.themeId);
   const fontSize = getLogListMetrics(useUiStore((s) => s.logListFontSize)).fontSize;
   const { fluentTheme, severityPalette } = getThemeById(themeId);
@@ -223,15 +224,16 @@ export function DsregcmdVerdict({
           </Button>
           <Menu positioning="below-end">
             <MenuTrigger disableButtonEnhancement>
-              <MenuButton appearance="secondary" size="small" icon={<ArrowDownload16Regular />}>
+              <MenuButton ref={exportButton} appearance="secondary" size="small" icon={<ArrowDownload16Regular />}>
                 Export
               </MenuButton>
             </MenuTrigger>
             <MenuPopover>
               <MenuList>
                 <MenuItem onClick={onCopyJson}>Copy JSON</MenuItem>
-                <MenuItem onClick={onCopyStatus}>Copy status text</MenuItem>
+                <MenuItem onClick={() => onStatusExport("copy", exportButton.current)}>Copy status text</MenuItem>
                 <MenuItem onClick={() => onSaveExport("json")}>Save JSON...</MenuItem>
+                <MenuItem onClick={() => onStatusExport("save", exportButton.current)}>Save status text...</MenuItem>
                 <MenuItem onClick={() => onSaveExport("summary")}>Save summary...</MenuItem>
                 <MenuItem onClick={onShowRawInput}>Show raw input</MenuItem>
               </MenuList>

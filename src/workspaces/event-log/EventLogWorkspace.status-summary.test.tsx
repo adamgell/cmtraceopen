@@ -4,8 +4,12 @@
  * read, and cleared on unmount. It also names the analysis session on screen for the correlation
  * counts. The last tests render the real grid beside the real StatusBar.
  */
-import { act, cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+
+const table = vi.hoisted(() => ({
+  visibleRows: 0, edges: vi.fn(), sources: vi.fn(), origins: vi.fn(), timeline: vi.fn(),
+}));
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
@@ -13,17 +17,21 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("../../lib/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: vi.fn().mockResolvedValue(undefined),
-  queryEventLogAnalysisTimeline: vi.fn(),
+  queryEventLogAnalysisTimeline: table.timeline,
+  queryEventLogAnalysisEdges: table.edges,
+  queryEventLogAnalysisGapSources: table.sources,
+  queryEventLogAnalysisTimelineOrigins: table.origins,
 }));
-vi.mock("./event-analysis-session", () => ({
+vi.mock("./event-analysis-session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./event-analysis-session")>()),
   buildEventLogAnalysisSession: vi.fn(() => new Promise(() => undefined)),
   EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
-// jsdom has no layout, so the real virtualizer would render no rows. The grid's own row count
-// (its aria-label) does not depend on it, which is all these tests read.
+// jsdom has no layout. Only the Links test needs actual rows in the viewport.
 vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: () => ({
-    getVirtualItems: () => [],
+  useVirtualizer: ({ count }: { count: number }) => ({
+    getVirtualItems: () => Array.from({ length: Math.min(count, table.visibleRows) },
+      (_, index) => ({ index, key: index, start: index * 24, size: 24 })),
     getTotalSize: () => 0,
     measureElement: () => undefined,
     resizeItem: () => undefined,
@@ -44,6 +52,8 @@ import { EventLogWorkspace } from "./EventLogWorkspace";
 import { buildEventLogAnalysisSession } from "./event-analysis-session";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { selectVisibleRecords } from "./evtx-filter";
+import { defaultColumnConfig } from "./evtx-columns";
+import { eventItem, fixtureEdges, recordFor, rid } from "./evtx-correlation-test-fixtures";
 import { useEvtxStore } from "./evtx-store";
 import {
   summarizeEvtxCorrelationStatus,
@@ -426,7 +436,7 @@ describe("EventLogWorkspace status summary", () => {
         correlations: [],
         events: [],
         overview: {
-          outcome: "noFindings",
+          outcome: "noFindings" as const,
           headline: "No issues found",
           findingCount: 0,
           actionableFindingCount: 0,
@@ -438,8 +448,80 @@ describe("EventLogWorkspace status summary", () => {
       },
     });
 
+    it("binds Table Links to paged gap sources and retires counts on refresh", async () => {
+      vi.useFakeTimers();
+      table.visibleRows = 4;
+      onTestFinished(() => { table.visibleRows = 0; vi.useRealTimers(); });
+      const records = [1, 2, 3, 4].map(recordFor);
+      const items = records.map((record, inputOrdinal) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText } };
+      });
+      const columns = defaultColumnConfig();
+      loadFiles(records);
+      useEvtxStore.setState({
+        channels: [{ name: "System", eventCount: records.length, sourceType: "live" }],
+        loadedChannels: new Set(["System"]), sourceMode: "live", selectedRecordId: 3,
+        columnConfig: { ...columns, order: columns.order.filter((id) => id !== "links") },
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000960", 1);
+      const edges = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 4, eventItems: 4, totalEdges: edges.length, totalCoverageGaps: 101 };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, items, unplacedPreview: [], edgesPreview: [],
+          coverageGapsPreview: Array(100).fill({ source: rid(1), reason: "first gap" }),
+          coverageGapSources: { sources: [{ source: rid(1) }], totalSources: 2 },
+        },
+      });
+      table.edges.mockReset().mockResolvedValue({ ...status, offset: 0, nextOffset: null, edges, serializedBytes: 512 });
+      table.sources.mockReset().mockResolvedValue({ ...status, offset: 1, totalSources: 2, sources: [{ source: rid(3) }] });
+      table.origins.mockClear();
+      table.timeline.mockClear();
+      const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+      render(<EventLogWorkspace />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      await settle();
+      const grid = () => within(screen.getByRole("grid", { name: /^Event log timeline/ }));
+      const row = (n: number) => grid().getByRole("row", { name: new RegExp(`message ${n}`) });
+      const links = (n: number) => within(row(n)).getByRole("gridcell", { name: /^Links:/ });
+      expect(row(3)).toHaveAttribute("aria-selected", "true");
+      expect(grid().queryByRole("columnheader", { name: "Links" })).toBeNull();
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+      for (const query of [table.edges, table.sources, table.origins, table.timeline]) expect(query).not.toHaveBeenCalled();
+
+      const hiddenColumns = useEvtxStore.getState().columnConfig;
+      const expectLoadedLinks = () => {
+        expect(links(3)).toHaveTextContent(/^\?$/);
+        expect(links(4)).toBeEmptyDOMElement();
+        expect(links(1)).toHaveTextContent(/^1\+$/);
+        expect(links(1)).toHaveAccessibleName(/at least 1/i);
+        expect(links(2)).toHaveTextContent(/^1$/);
+        expect(table.sources).toHaveBeenCalledExactlyOnceWith(status.sessionId, status.revision, 1);
+        expect(table.edges).toHaveBeenCalledTimes(1);
+        expect(table.origins).not.toHaveBeenCalled();
+        expect(table.timeline).not.toHaveBeenCalled();
+        expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+      };
+      act(() => useEvtxStore.setState({ columnConfig: columns }));
+      await settle();
+      expectLoadedLinks();
+
+      act(() => useEvtxStore.setState({ columnConfig: hiddenColumns }));
+      await settle();
+      expect(grid().queryByRole("columnheader", { name: "Links" })).toBeNull();
+      act(() => useEvtxStore.setState({ columnConfig: columns }));
+      await settle();
+      expectLoadedLinks();
+
+      act(() => useEvtxStore.setState({ records: [...records, recordFor(5)] }));
+      expect(links(2)).toHaveTextContent(/^\?$/);
+      expect(links(4)).toHaveTextContent(/^\?$/);
+    });
+
     const waitForAnalysis = () =>
-      vi.waitFor(() => {
+      waitFor(() => {
         const { analysis } = correlation();
         if (analysis === null) throw new Error("Expected an active correlation analysis session");
         return analysis;
@@ -476,7 +558,7 @@ describe("EventLogWorkspace status summary", () => {
       );
       render(<EventLogWorkspace />);
 
-      await vi.waitFor(() => expect(correlation().analysis).not.toBeNull());
+      await waitFor(() => expect(correlation().analysis).not.toBeNull());
       expect(correlation().analysis).toEqual({
         generation: useEvtxStore.getState().loadGeneration,
         sessionId: "session-7",
@@ -491,7 +573,7 @@ describe("EventLogWorkspace status summary", () => {
       );
       render(<EventLogWorkspace />);
       const snapshotGeneration = useEvtxStore.getState().loadGeneration;
-      await vi.waitFor(() => expect(buildEventLogAnalysisSession).toHaveBeenCalled());
+      await waitFor(() => expect(buildEventLogAnalysisSession).toHaveBeenCalled());
 
       // An open that fails early bumps the generation while the build is still running.
       act(() => {

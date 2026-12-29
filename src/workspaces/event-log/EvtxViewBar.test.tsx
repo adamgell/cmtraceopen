@@ -15,6 +15,7 @@ import { EVTX_EXPORT_FORMATS } from "./evtx-export";
 import { defaultColumnConfig } from "./evtx-columns";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
+import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { EvtxRecord } from "./types";
 
@@ -273,14 +274,17 @@ describe("EvtxViewBar", () => {
     const items = await screen.findAllByRole("menuitem");
     expect(items.map((item) => item.textContent)).toEqual([
       ...EVTX_EXPORT_FORMATS.map((format) => format.label),
+      "Markdown report",
       "EVTX subset\u2026",
     ]);
     // Set off from the report formats by a divider that sits between them and the new item.
     const divider = requireSelector(".fui-MenuDivider");
     const follows = (a: Element, b: Element) =>
       Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(follows(items[EVTX_EXPORT_FORMATS.length - 1], divider)).toBe(true);
-    expect(follows(divider, items[EVTX_EXPORT_FORMATS.length])).toBe(true);
+    const report = screen.getByRole("menuitem", { name: "Markdown report" });
+    expect(report).toHaveAttribute("aria-disabled", "true");
+    expect(follows(report, divider)).toBe(true);
+    expect(follows(divider, screen.getByRole("menuitem", { name: /EVTX subset/ }))).toBe(true);
   });
 
   it("reorders a column and resets columns inside the Columns popover, with icon arrows", async () => {
@@ -310,17 +314,221 @@ describe("EvtxViewBar", () => {
   });
 
   describe("export reporting", () => {
+    const selectFormat = async (name: string) => {
+      await openExportMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+    };
+    const openPrivacy = async (label: string) => {
+      await selectFormat(label);
+      return screen.findByRole("dialog", { name: `Export ${label}` });
+    };
     const exportJson = async () => {
-      fireEvent.click(
-        screen.getByTitle("Export the events currently shown, using the same filters as the list"),
-      );
-      fireEvent.click(await screen.findByRole("menuitem", { name: "JSON" }));
+      const dialog = await openPrivacy("JSON");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Masked" }));
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
     };
 
     beforeEach(() => {
       seedChannels();
       vi.mocked(save).mockReset().mockResolvedValue("/tmp/events.json");
       exportMock.stream.mockReset();
+    });
+
+    it.each(EVTX_EXPORT_FORMATS)("asks before every $label save", async ({ label, value, extension }) => {
+      const destination = `/tmp/events.${extension}`;
+      vi.mocked(save).mockResolvedValue(destination);
+      exportMock.stream.mockResolvedValue({ records: 1, bytes: 10 });
+      render(<EvtxViewBar nowEpoch={0} />);
+      for (const [index, choice] of ["Full", "Masked"].entries()) {
+        const dialog = await openPrivacy(label);
+        expect(save).toHaveBeenCalledTimes(index);
+        expect(exportMock.stream).toHaveBeenCalledTimes(index);
+        expect(dialog).toHaveAccessibleDescription(/Full includes unmasked identifiers.*may also contain secrets/i);
+        const actions = within(dialog);
+        await waitFor(() => expect(actions.getByRole("button", { name: "Cancel" })).toHaveFocus());
+        expect(actions.getByRole("button", { name: "Masked" })).toBeVisible();
+        expect(actions.getByRole("button", { name: "Full" })).toBeVisible();
+        await act(async () => { fireEvent.click(actions.getByRole("button", { name: choice })); });
+        expect(save).toHaveBeenCalledTimes(index + 1);
+        expect(exportMock.stream).toHaveBeenCalledTimes(index + 1);
+        expect(exportMock.stream).toHaveBeenLastCalledWith(expect.objectContaining({
+          records: [RECORD], format: value, destination, privacy: choice.toLowerCase(),
+        }));
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
+        expect(requireSelector("[data-evtx-export-status]")).toHaveTextContent("Exported 1 event (10 bytes)");
+      }
+    });
+
+    it.each(["Cancel", "Escape"])("dismisses the privacy choice with %s before saving", async (action) => {
+      render(<EvtxViewBar nowEpoch={0} />);
+      const dialog = await openPrivacy("CSV");
+      const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+      if (action === "Escape") fireEvent.keyDown(cancel, { key: "Escape", code: "Escape" });
+      else fireEvent.click(cancel);
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      await waitFor(() => expect(screen.getByTitle(EXPORT_BUTTON_TITLE)).toHaveFocus());
+      expect(save).not.toHaveBeenCalled();
+      expect(exportMock.stream).not.toHaveBeenCalled();
+    });
+
+    it.each(["load", "records", "source", "filter"])("retires a pending choice after a %s change", async (change) => {
+      render(<EvtxViewBar nowEpoch={0} />);
+      const dialog = await openPrivacy("CSV");
+      const full = within(dialog).getByRole("button", { name: "Full" });
+      act(() => {
+        if (change === "load") useEvtxStore.setState((s) => ({ loadGeneration: s.loadGeneration + 1 }));
+        if (change === "records") useEvtxStore.setState({ records: [{ ...RECORD, id: 2 }] });
+        if (change === "source") useEvtxStore.setState({ sourcePaths: ["sample.evtx"] });
+        if (change === "filter") useEvtxStore.setState({ filterLevels: new Set(["Error"]) });
+      });
+      await act(async () => { fireEvent.click(full); });
+      expect(save).not.toHaveBeenCalled();
+      expect(exportMock.stream).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { stage: "dialog", expires: true },
+      { stage: "picker", expires: true },
+      { stage: "dialog", expires: false },
+      { stage: "picker", expires: false },
+    ])("rechecks the last hour when the clock advances during the $stage (expires $expires)", async ({ stage, expires }) => {
+      const nowEpoch = Date.parse("2026-08-18T13:00:00.000Z");
+      const timestampEpoch = nowEpoch - 60 * 60 * 1000 + (expires ? 1 : 30_001);
+      const record = { ...RECORD, timestampEpoch, timestamp: new Date(timestampEpoch).toISOString() };
+      useEvtxStore.setState({ sourceMode: "live", timeWindow: "1h", records: [record] });
+      let finish!: (path: string) => void;
+      vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => { finish = resolve; }));
+      exportMock.stream.mockResolvedValue({ records: 1, bytes: 10 });
+      const { rerender } = render(<EvtxViewBar nowEpoch={nowEpoch} />);
+      const advanceClock = async () => {
+        await act(async () => {
+          useEvtxStore.setState({ records: [record] });
+          rerender(<EvtxViewBar nowEpoch={nowEpoch + 30_000} />);
+        });
+      };
+      const dialog = await openPrivacy("JSON");
+      const full = within(dialog).getByRole("button", { name: "Full" });
+      if (stage === "dialog") await advanceClock();
+      await act(async () => { fireEvent.click(full); });
+      expect(save).toHaveBeenCalledTimes(stage === "dialog" && expires ? 0 : 1);
+      if (stage === "picker") await advanceClock();
+      expect(exportMock.stream).not.toHaveBeenCalled();
+      await act(async () => { finish("/tmp/events.json"); });
+      expect(exportMock.stream).toHaveBeenCalledTimes(expires ? 0 : 1);
+      if (!expires) {
+        const request = exportMock.stream.mock.calls[0][0];
+        expect(request.privacy).toBe("full");
+        expect(request.records).toHaveLength(1);
+        expect(request.records[0]).toBe(record);
+      }
+    });
+
+    it("drops a Full choice when records change while the save picker is open", async () => {
+      let finish!: (path: string) => void;
+      vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => { finish = resolve; }));
+      exportMock.stream.mockResolvedValue({ records: 1, bytes: 10 });
+      render(<EvtxViewBar nowEpoch={0} />);
+      const dialog = await openPrivacy("JSON");
+      await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      const replacement = { ...RECORD, id: 2, eventRecordId: 102 };
+      act(() => useEvtxStore.setState({ records: [replacement] }));
+      await act(async () => { finish("/tmp/stale.json"); });
+      expect(exportMock.stream).not.toHaveBeenCalled();
+      await exportJson();
+      await waitFor(() => expect(exportMock.stream).toHaveBeenCalledTimes(1));
+      expect(exportMock.stream).toHaveBeenCalledWith(expect.objectContaining({
+        records: [replacement], privacy: "masked", destination: "/tmp/events.json",
+      }));
+    });
+
+    describe("Markdown report", () => {
+      const path = "/tmp/chosen-report.md";
+      const contents = "# Event report\n";
+      const choose = async () => {
+        await openExportMenu();
+        const item = screen.getByRole("menuitem", { name: "Markdown report" });
+        expect(item).not.toHaveAttribute("aria-disabled", "true");
+        await act(async () => { fireEvent.click(item); });
+      };
+
+      beforeEach(() => {
+        vi.mocked(save).mockResolvedValue(path);
+        vi.mocked(invoke).mockReset().mockResolvedValue(null);
+      });
+
+      it("writes only the rendered report to the chosen Markdown path", async ({ onTestFinished }) => {
+        const filePath = "/tmp/current.md";
+        const retiredSource = { path: "/tmp/retired.md", identity: "old" };
+        const inactivePath = "/tmp/inactive.md";
+        const { entries } = useLogStore.getState();
+        const { openTab, openTabs, activeTabIndex, showInfoPane } = useUiStore.getState();
+        onTestFinished(() => {
+          useLogStore.setState({ entries });
+          useUiStore.setState({ openTabs, activeTabIndex, showInfoPane });
+        });
+        useUiStore.setState({ openTabs: [], activeTabIndex: -1 });
+        openTab(inactivePath, "inactive.md");
+        openTab(filePath, "current.md");
+        useLogStore.setState({ entries: [{
+          id: 1, lineNumber: 1, message: "earlier capture", filePath, retiredSource,
+          component: null, timestamp: null, timestampDisplay: null, severity: "Info",
+          thread: null, threadDisplay: null, sourceFile: null, format: "Plain", timezoneOffset: null,
+        }] });
+        const renderReport = vi.fn().mockResolvedValue(contents);
+        render(<EvtxViewBar nowEpoch={0} renderReport={renderReport} />);
+        await choose();
+        expect(save).toHaveBeenCalledWith({
+          defaultPath: "events.md",
+          filters: [{ name: "Markdown report", extensions: ["md"] }],
+        });
+        expect.soft(renderReport.mock.calls).toEqual([[expect.any(AbortSignal)]]);
+        expect(invoke).toHaveBeenCalledWith("evtx_write_markdown_report", {
+          path, contents, sourcePaths: [RECORD.sourceLabel, filePath, retiredSource.path, inactivePath],
+        });
+        expect(exportMock.stream).not.toHaveBeenCalled();
+      });
+
+      it("aborts the active renderer on Cancel export and discards its late result", async () => {
+        let finish!: (value: string) => void;
+        const pending = new Promise<string>((resolve) => { finish = resolve; });
+        const renderReport = vi.fn().mockResolvedValue(pending);
+        render(<EvtxViewBar nowEpoch={0} renderReport={renderReport} />);
+        await choose();
+        const signal = renderReport.mock.calls[0]?.[0] as AbortSignal | undefined;
+        expect.soft(signal?.aborted).toBe(false);
+        fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
+        expect.soft(signal?.aborted).toBe(true);
+        await act(async () => { finish(contents); });
+        expect(invoke).not.toHaveBeenCalled();
+        expect(requireSelector("[data-evtx-export-announcement]")).toHaveTextContent("Export cancelled");
+      });
+
+      it("skips rendering and writing when the save dialog is cancelled", async () => {
+        vi.mocked(save).mockResolvedValueOnce(null);
+        const renderReport = vi.fn().mockResolvedValue(contents);
+        render(<EvtxViewBar nowEpoch={0} renderReport={renderReport} />);
+        await choose();
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(renderReport).not.toHaveBeenCalled();
+        expect(invoke).not.toHaveBeenCalled();
+      });
+
+      it.each(["dialog", "rendering"])("drops a stale report during %s", async (stage) => {
+        let finish!: (value: string) => void;
+        const pending = new Promise<string>((resolve) => { finish = resolve; });
+        if (stage === "dialog") vi.mocked(save).mockReturnValueOnce(pending);
+        const renderReport = vi.fn().mockResolvedValue(stage === "rendering" ? pending : contents);
+        const { rerender } = render(<EvtxViewBar nowEpoch={0} renderReport={renderReport} />);
+        await choose();
+        expect(save).toHaveBeenCalledTimes(1);
+        const replacement = vi.fn().mockResolvedValue(contents);
+        rerender(<EvtxViewBar nowEpoch={0} renderReport={replacement} />);
+        await act(async () => { finish(stage === "dialog" ? path : contents); });
+        expect(renderReport).toHaveBeenCalledTimes(stage === "dialog" ? 0 : 1);
+        expect(replacement).not.toHaveBeenCalled();
+        expect(invoke).not.toHaveBeenCalled();
+      });
     });
 
     describe("with a transient time range or record scope", () => {
@@ -340,6 +548,33 @@ describe("EvtxViewBar", () => {
 
       beforeEach(() => {
         exportMock.stream.mockResolvedValue({ records: 0, bytes: 0 });
+      });
+
+      it.each(["dialog", "picker"])("keeps the same selection after a duplicate-only update during the %s", async (stage) => {
+        const records = seedFour();
+        useEvtxStore.getState().setTimeRange({ startMs: 2000, endMs: 4000 });
+        exportMock.stream.mockResolvedValue({ records: 2, bytes: 10 });
+        let finish!: (path: string) => void;
+        vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => { finish = resolve; }));
+        const repeatRecords = async () => {
+          await act(async () => { useEvtxStore.setState({ records: [...records] }); });
+        };
+        render(<EvtxViewBar nowEpoch={0} />);
+        const dialog = await openPrivacy("JSON");
+        if (stage === "dialog") await repeatRecords();
+        expect(dialog).toBeInTheDocument();
+        expect(save).not.toHaveBeenCalled();
+        await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+        expect(save).toHaveBeenCalledTimes(1);
+        if (stage === "picker") await repeatRecords();
+        expect(exportMock.stream).not.toHaveBeenCalled();
+        await act(async () => { finish("/tmp/events.json"); });
+        expect(exportMock.stream).toHaveBeenCalledTimes(1);
+        const request = exportMock.stream.mock.calls[0][0];
+        expect(request.privacy).toBe("full");
+        expect(request.records).toHaveLength(2);
+        expect(request.records[0]).toBe(records[1]);
+        expect(request.records[1]).toBe(records[2]);
       });
 
       it("exports only the events in the time range, which is half open", async () => {
@@ -416,9 +651,11 @@ describe("EvtxViewBar", () => {
       useEvtxStore.setState({ records: [] });
       render(<EvtxViewBar nowEpoch={0} />);
       const { heard, stop } = heardAnnouncements();
-      await exportJson();
+      await selectFormat("JSON");
       await waitFor(() => expect(heard).toEqual(["Nothing to export"]));
-      await exportJson();
+      expect(screen.queryByRole("dialog", { name: "Export JSON" })).toBeNull();
+      expect(save).not.toHaveBeenCalled();
+      await selectFormat("JSON");
       await waitFor(() => expect(heard).toEqual(["Nothing to export", "Nothing to export"]));
       stop();
       cleanup();
@@ -443,7 +680,7 @@ describe("EvtxViewBar", () => {
         return { records: 1, bytes: 1 };
       });
       await exportJson();
-      await waitFor(() => expect(second.heard).toContain("Exported 1 events (1 bytes)"));
+      await waitFor(() => expect(second.heard).toContain("Exported 1 event (1 byte)"));
       expect(second.heard.filter((text) => text === "Export started")).toHaveLength(2);
       second.stop();
     });
@@ -466,8 +703,8 @@ describe("EvtxViewBar", () => {
       exportMock.stream.mockRejectedValueOnce(new Error("third"));
       await exportJson();
       await screen.findByRole("alert");
-      useEvtxStore.setState({ records: [] });
-      await exportJson();
+      act(() => useEvtxStore.setState({ records: [] }));
+      await selectFormat("JSON");
       await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     });
 
@@ -536,7 +773,7 @@ describe("EVTX subset menu entry", () => {
     render(<EvtxViewBar nowEpoch={0} />);
     const items = await openExportMenu();
     expect(items.map((item) => item.textContent)).toEqual(
-      EVTX_EXPORT_FORMATS.map((format) => format.label),
+      [...EVTX_EXPORT_FORMATS.map((format) => format.label), "Markdown report"],
     );
     expect(screen.queryByRole("menuitem", { name: /EVTX subset/ })).toBeNull();
     expect(document.querySelector(".fui-MenuDivider")).toBeNull();
@@ -649,6 +886,8 @@ describe("EVTX subset menu entry", () => {
     vi.mocked(save).mockReset().mockResolvedValue("/tmp/events.json");
     await openExportMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: "JSON" }));
+    const privacy = await screen.findByRole("dialog", { name: "Export JSON" });
+    fireEvent.click(within(privacy).getByRole("button", { name: "Masked" }));
     await screen.findByText(/Export failed: boom/);
     expect(document.querySelector("[data-evtx-export-error]")).not.toBeNull();
 

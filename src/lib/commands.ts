@@ -2,10 +2,12 @@ import { isFirewallTimelineError } from "./timeline-errors";
 import { isFirewallCoverage, isFirewallDecoding, isFirewallRecord } from "./firewall";
 import type { FirewallControlToken } from "../types/log";
 import { invoke } from "@tauri-apps/api/core";
+import type { ExportPrivacy } from "../components/dialogs/ExportPrivacyDialog";
 import {
   EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
   projectDiagnosisCoverageGaps,
 } from "./diagnosis-coverage-transport";
+import { buildReportChains } from "../workspaces/event-log/evtx-correlation-chains";
 import type {
   AggregateParseResult,
   FolderListingResult,
@@ -2150,12 +2152,14 @@ export async function createEventLogExportSession(
   destination: string,
   sourcePaths: string[],
   expectedRecords: number,
+  privacy: ExportPrivacy,
 ): Promise<EventLogExportSessionStatus> {
   return invokeCommand("evtx_create_export_session", {
     format,
     destination,
     sourcePaths,
     expectedRecords,
+    privacy,
   });
 }
 
@@ -2187,6 +2191,8 @@ export interface EventLogAnalysisRecordInput {
   record: EvtxRecord;
   originalSerializedBytes: number | null;
   messageOmitted?: true;
+  /** XML-confirmed hint that can only weaken a projected enrollment match. */
+  projectedEnrollmentId?: string;
 }
 
 export interface EventLogAnalysisLogEntryInput {
@@ -2852,6 +2858,68 @@ export async function diagnoseEventLogAnalysisSession(
   });
 }
 
+export interface EventLogAnalysisReportInput {
+  sessionId: string;
+  revision: number;
+  totalEdges: number;
+  inputOrdinals: number[];
+  scope: {
+    sourceMode: "live" | "files" | "remote";
+    window: [number, number] | null;
+    eventSince?: number;
+    filters: ("channel" | "level" | "eventId" | "search" | "quickFilter" | "recordScope")[];
+  };
+  coverageGaps: EvtxCoverageGap[];
+}
+
+export async function renderEventLogAnalysisReport(
+  input: EventLogAnalysisReportInput,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const { sessionId, revision, totalEdges, inputOrdinals, coverageGaps } = input;
+  const { sourceMode, window, eventSince, filters } = input.scope;
+  if (eventSince !== undefined && !Number.isSafeInteger(eventSince)) {
+    throw new Error("Invalid report event boundary");
+  }
+  if (!Number.isSafeInteger(totalEdges) || totalEdges < 0) {
+    throw new Error("Invalid report edge count");
+  }
+  // A later observation can invalidate a link on an earlier page. The edge
+  // decoder enforces forward progress and validates the continuation offset.
+  const edges: TimelineCorrelationEdge[] = [];
+  while (edges.length < totalEdges) {
+    const page = await queryEventLogAnalysisEdges(sessionId, edges.length, 1_000);
+    signal?.throwIfAborted();
+    if (
+      page.sessionId !== sessionId || page.revision !== revision ||
+      page.totalEdges !== totalEdges || page.offset !== edges.length
+    ) {
+      throw new Error("Analysis changed while preparing the report");
+    }
+    edges.push(...page.edges);
+  }
+  return invokeCommand("evtx_render_analysis_report", {
+    sessionId,
+    revision,
+    inputOrdinals,
+    scope: {
+      sourceMode, window, filters,
+      ...(eventSince === undefined ? {} : { eventSince }),
+      chains: buildReportChains(edges),
+    },
+    coverageGaps: diagnosisCoverageGapsForTransport(coverageGaps),
+  });
+}
+
+export async function writeEventLogMarkdownReport(
+  path: string,
+  contents: string,
+  sourcePaths: readonly string[],
+): Promise<void> {
+  return invokeCommand("evtx_write_markdown_report", { path, contents, sourcePaths });
+}
+
 export async function closeEventLogAnalysisSession(
   sessionId: string,
 ): Promise<void> {
@@ -3237,6 +3305,10 @@ export async function registerLogFileHandler(): Promise<void> {
 
 export async function openWindowsDefaultApps(): Promise<void> {
   return invokeCommand("open_windows_default_apps");
+}
+
+export async function openSponsorPage(): Promise<void> {
+  return invokeCommand("open_sponsor_page");
 }
 
 export async function setFileAssociationPromptSuppressed(
@@ -3798,6 +3870,8 @@ const COMMAND_DECODERS = {
   evtx_query_analysis_gap_sources: decodeEventLogAnalysisGapSourcePage,
   evtx_query_analysis_edges: decodeEventLogAnalysisEdgePage,
   evtx_diagnose_analysis_session: decodeDiagnosisSummary,
+  evtx_render_analysis_report: decodeStringResponse,
+  evtx_write_markdown_report: decodeUnitResponse,
   evtx_close_analysis_session: decodeUnitResponse,
   build_timeline_cmd: decodeTimelineBundle,
   inspect_evidence_bundle: (value, commandName) =>
@@ -3995,6 +4069,7 @@ const COMMAND_DECODERS = {
     }),
   register_log_file_handler: decodeUnitResponse,
   open_windows_default_apps: decodeUnitResponse,
+  open_sponsor_page: decodeUnitResponse,
   set_file_association_prompt_suppressed: decodeUnitResponse,
   get_system_date_time_preferences: (value, commandName) =>
     decodeRecordResponse<SystemDateTimePreferences>(value, commandName, {

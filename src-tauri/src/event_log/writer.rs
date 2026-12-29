@@ -1,9 +1,9 @@
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use super::export::{self, ExportFormat};
+use super::export::{self, ExportFormat, ExportPrivacy};
 use super::models::EvtxRecord;
 use quick_xml::XmlVersion;
 
@@ -568,6 +568,7 @@ where
         format,
         records.into_iter().map(Ok::<R, io::Error>),
         mapped_columns,
+        ExportPrivacy::Masked,
         |_, _| Ok(()),
     )
 }
@@ -594,8 +595,33 @@ where
         format,
         records.into_iter().map(Ok::<R, io::Error>),
         mapped_columns,
+        ExportPrivacy::Masked,
         validate_raw_xml_record,
     )
+}
+
+fn project_record(
+    record: &EvtxRecord,
+    format: ExportFormat,
+    privacy: ExportPrivacy,
+) -> io::Result<Cow<'_, EvtxRecord>> {
+    match privacy {
+        ExportPrivacy::Masked => Ok(Cow::Owned(export::redact_record(record))),
+        ExportPrivacy::Full => {
+            // Oversized XML skips validation because the masked projection replaces it.
+            if record.raw_xml.len() > MAX_RAW_XML_BYTES
+                && matches!(
+                    format,
+                    ExportFormat::Json | ExportFormat::Xml | ExportFormat::RawXml
+                )
+            {
+                return Err(invalid_raw_xml(format!(
+                    "raw XML exceeds the {MAX_RAW_XML_BYTES}-byte limit for full export"
+                )));
+            }
+            Ok(Cow::Borrowed(record))
+        }
+    }
 }
 
 fn write_record_stream_inner<W, I, R, V>(
@@ -603,6 +629,7 @@ fn write_record_stream_inner<W, I, R, V>(
     format: ExportFormat,
     records: I,
     mapped_columns: &[String],
+    privacy: ExportPrivacy,
     mut validate: V,
 ) -> io::Result<ExportStats>
 where
@@ -630,10 +657,10 @@ where
             )?;
             for item in records {
                 let item = item?;
-                let redacted = export::redact_record(item.borrow());
+                let record = project_record(item.borrow(), format, privacy)?;
                 write_delimited_row(
                     &mut writer,
-                    export::row_of(&redacted, mapped_columns).into_iter(),
+                    export::row_of(&record, mapped_columns).into_iter(),
                     delimiter,
                 )?;
                 count = count.saturating_add(1);
@@ -649,8 +676,8 @@ where
                     writer.write_all(b",")?;
                 }
                 first = false;
-                serde_json::to_writer(&mut writer, &export::redact_record(item.borrow()))
-                    .map_err(io_other)?;
+                let record = project_record(item.borrow(), format, privacy)?;
+                serde_json::to_writer(&mut writer, record.as_ref()).map_err(io_other)?;
                 count = count.saturating_add(1);
             }
             writer.write_all(b"]")?;
@@ -660,9 +687,9 @@ where
             for item in records {
                 let item = item?;
                 validate(item.borrow(), format)?;
-                let redacted = export::redact_record(item.borrow());
+                let record = project_record(item.borrow(), format, privacy)?;
                 writer
-                    .write_all(export::strip_xml_declaration(redacted.raw_xml.trim()).as_bytes())?;
+                    .write_all(export::strip_xml_declaration(record.raw_xml.trim()).as_bytes())?;
                 writer.write_all(b"\n")?;
                 count = count.saturating_add(1);
             }
@@ -672,8 +699,8 @@ where
             for item in records {
                 let item = item?;
                 validate(item.borrow(), format)?;
-                let redacted = export::redact_record(item.borrow());
-                writer.write_all(redacted.raw_xml.trim().as_bytes())?;
+                let record = project_record(item.borrow(), format, privacy)?;
+                writer.write_all(record.raw_xml.trim().as_bytes())?;
                 writer.write_all(b"\n")?;
                 count = count.saturating_add(1);
             }
@@ -693,10 +720,10 @@ where
             writer.write_all(b"</thead><tbody>\n")?;
             for item in records {
                 let item = item?;
-                let redacted = export::redact_record(item.borrow());
+                let record = project_record(item.borrow(), format, privacy)?;
                 write_html_row(
                     &mut writer,
-                    export::row_of(&redacted, mapped_columns).into_iter(),
+                    export::row_of(&record, mapped_columns).into_iter(),
                     false,
                 )?;
                 count = count.saturating_add(1);
@@ -777,6 +804,58 @@ pub fn reject_source_destination(
     Ok(())
 }
 
+pub(crate) fn write_markdown_report(
+    path: &Path,
+    contents: &str,
+    source_paths: &[String],
+) -> Result<(), String> {
+    let validate = || {
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            return Err("The report destination must be a .md file".to_owned());
+        }
+        #[cfg(windows)]
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains(':'))
+        {
+            return Err("The report destination cannot be a file stream".to_owned());
+        }
+        reject_source_destination(source_paths, Some(path))
+    };
+    validate()?;
+    write_to_staged_destination(
+        path,
+        |file| {
+            file.write_all(contents.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("cannot write Markdown report: {error}"))?;
+            Ok(ExportStats {
+                bytes: contents.len() as u64,
+                records: 0,
+            })
+        },
+        validate,
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn evtx_write_markdown_report(
+    path: String,
+    contents: String,
+    source_paths: Vec<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        write_markdown_report(Path::new(&path), &contents, &source_paths)
+    })
+    .await
+    .map_err(|_| "Markdown report write task failed".to_owned())?
+}
+
 /// Writes records to an already-open sink.
 pub fn write_records<W: Write + ?Sized>(
     writer: &mut W,
@@ -844,6 +923,7 @@ where
         format,
         records,
         mapped_columns,
+        ExportPrivacy::Masked,
         validate_raw_xml_record,
     )
     .map_err(|error| error.to_string())
@@ -918,6 +998,7 @@ pub(crate) fn write_fallible_record_stream_to_destination_with_commit_check<I, R
     format: ExportFormat,
     destination: &Path,
     mapped_columns: &[String],
+    privacy: ExportPrivacy,
     before_publish: C,
 ) -> Result<ExportStats, String>
 where
@@ -928,8 +1009,15 @@ where
     write_to_staged_destination(
         destination,
         |file| {
-            write_fallible_record_stream_to_writer(file, records, format, mapped_columns)
-                .map_err(|error| format!("cannot write {}: {error}", destination.display()))
+            write_record_stream_inner(
+                file,
+                format,
+                records,
+                mapped_columns,
+                privacy,
+                validate_raw_xml_record,
+            )
+            .map_err(|error| format!("cannot write {}: {error}", destination.display()))
         },
         before_publish,
     )

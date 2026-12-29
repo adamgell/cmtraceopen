@@ -1,7 +1,10 @@
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { contrastRatio } from "../../lib/color-contrast";
 import { getLogListMetrics } from "../../lib/log-accessibility";
+import { getAllThemes, type ThemeId } from "../../lib/themes";
+import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import { useUiStore } from "../../stores/ui-store";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { deferred } from "../../test-utils/deferred";
@@ -381,6 +384,26 @@ describe("UnifiedTimelineView", () => {
     },
   );
 
+  it.each(getAllThemes())("keeps the named EVT chip distinct on the selected surface in $id", (theme) => {
+    const { themeId } = useUiStore.getState();
+    useUiStore.setState({ themeId: theme.id as ThemeId });
+    const view = render(<UnifiedTimelineView {...timelineSessionProps(timeline)} />);
+    try {
+      const entries = screen.getByRole("region", { name: "Unified timeline entries" });
+      const event = within(entries).getByRole("img", { name: "Windows event" });
+      expect(event).toBeVisible();
+      expect(event).toHaveTextContent("EVT");
+      expect(event.style.outlineStyle).toBe("solid");
+      expect(event.style.outlineWidth).toBe("1px");
+      const selected = resolveToken(buildEvtxVisualTokens(theme).selection.background, theme);
+      expect(resolveToken(event.style.backgroundColor, theme)).toBe(selected);
+      expect(contrastRatio(resolveToken(event.style.outlineColor, theme), selected)).toBeGreaterThanOrEqual(3);
+    } finally {
+      view.unmount();
+      useUiStore.setState({ themeId });
+    }
+  });
+
   it("renders source and machine provenance while exposing unplaced coverage", () => {
     render(<UnifiedTimelineView {...timelineSessionProps(timeline)} />);
     expect(screen.getByText(/HOST-A · capture\.evtx/)).toBeInTheDocument();
@@ -529,6 +552,135 @@ describe("UnifiedTimelineView", () => {
           recordId: 19, component: null, machine: null, bundle: null } };
       return { ...source(entry), inputRecords: [record, archive], inputEntries: [log] };
     }
+
+    it("withdraws an open untimed original when a later visible page claims its record position", async () => {
+      const placed = timeline.items[0];
+      if (placed.origin.kind !== "event") throw new Error("Expected the placed event fixture");
+      const distantOffset = (EVENT_LOG_TIMELINE_CACHE_RADIUS + 1) * EVENT_LOG_TIMELINE_PAGE_SIZE;
+      virtualWindow.size = 2;
+      const props = timelineSessionProps({ ...timeline,
+        items: [{ ...placed, origin: { ...placed.origin, inputOrdinal: 1 } }],
+        unplaced: [projected],
+      }, distantOffset + 1);
+      const request = deferred<ReturnType<typeof timelinePage>>();
+      const next = timelinePage(props.status, 1);
+      next.items = next.items.slice(0, 1);
+      next.nextOffset = 2;
+      next.items[0].origin = { ...placed.origin, inputOrdinal: 0, recordId: 1235,
+        stableId: placed.origin.stableId.replace("record1234", "record1235") };
+      const distant = timelinePage(props.status, distantOffset);
+      distant.items[0].origin = { ...placed.origin, inputOrdinal: distantOffset + 1,
+        recordId: 1234 + distantOffset,
+        stableId: placed.origin.stableId.replace("record1234", `record${1234 + distantOffset}`) };
+      props.loadPage.mockReturnValueOnce(request.promise).mockResolvedValueOnce(distant)
+        .mockReturnValue(deferred<ReturnType<typeof timelinePage>>().promise);
+      const timed = { ...record, id: 2, timestampEpoch: placed.timestampMs, message: placed.message,
+        provider: placed.origin.provider, channel: placed.origin.channel, eventId: placed.origin.eventId,
+        computer: placed.origin.machine ?? "" };
+      const inputRecords = [record, timed, ...Array.from({ length: distantOffset }, (_, index) => ({
+        ...timed, id: index + 3, eventRecordId: 1235 + index, eventRecordIdText: String(1235 + index),
+        timestampEpoch: index + 2, message: `Paged event ${index + 2}`,
+      }))];
+      const { container, rerender } = render(<UnifiedTimelineView {...props} inputRecords={inputRecords} />);
+      expect(props.loadPage).toHaveBeenCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(record.message);
+
+      await act(async () => {
+        request.resolve(next);
+        await request.promise;
+      });
+      const expectWithheld = () => {
+        expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+        expect(screen.queryByRole("button", { name: /full message/i })).toBeNull();
+        expect(screen.getByText(projected.message)).toBeVisible();
+        expect(container.textContent).not.toContain(record.message);
+      };
+      expect(await screen.findByText(next.items[0].message)).toBeVisible();
+      expectWithheld();
+
+      virtualWindow.start = distantOffset;
+      rerender(<UnifiedTimelineView {...props} inputRecords={inputRecords} />);
+      expect(await screen.findByText(distant.items[0].message)).toBeVisible();
+      expect(props.loadPage).toHaveBeenLastCalledWith(distantOffset, EVENT_LOG_TIMELINE_PAGE_SIZE);
+      expectWithheld();
+
+      virtualWindow.start = 1;
+      virtualWindow.size = 1;
+      rerender(<UnifiedTimelineView {...props} inputRecords={inputRecords} />);
+      await waitFor(() => expect(props.loadPage).toHaveBeenCalledTimes(3));
+      expect(props.loadPage).toHaveBeenLastCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
+      expectWithheld();
+
+      virtualWindow.start = 0;
+      const fresh = { ...props.initialPage, items: [...props.initialPage.items],
+        unplacedPreview: [{ ...projected, origin: { ...projected.origin } }] };
+      rerender(<UnifiedTimelineView {...props} initialPage={fresh} inputRecords={inputRecords} />);
+      expect(screen.getByText(placed.message)).toBeVisible();
+      expectWithheld();
+
+      const status = { ...props.status, revision: props.status.revision + 1, totalItems: 1, eventItems: 1 };
+      rerender(<UnifiedTimelineView {...props} status={status} initialPage={{ ...fresh, ...status, nextOffset: null }}
+        inputRecords={[record, timed]} />);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(record.message);
+    });
+
+    it("withholds untimed event text when a placed event claims its record position", () => {
+      const placed = timeline.items[0];
+      if (placed.origin.kind !== "event") throw new Error("Expected the placed event fixture");
+      const standalone = logSnapshot({ kind: "entry", ordinal: 0 }).initialPage.unplacedPreview[0];
+      const props = timelineSessionProps({ ...timeline,
+        items: [{ ...placed, origin: { ...placed.origin, inputOrdinal: 0 } }],
+        unplaced: [projected, standalone],
+      });
+      const timed = { ...record, id: 2, timestampEpoch: placed.timestampMs, message: placed.message,
+        provider: placed.origin.provider, channel: placed.origin.channel, eventId: placed.origin.eventId,
+        computer: placed.origin.machine ?? "" };
+      const { container } = render(
+        <UnifiedTimelineView {...props} inputRecords={[record, timed]} inputEntries={[log]} />,
+      );
+      expect(screen.getByText(placed.message)).toBeVisible();
+      expect(screen.getAllByText(projected.message)).toHaveLength(2);
+      expect(screen.queryAllByRole("button", action)).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(log.message);
+      expect(screen.getByText(projected.message)).toBeVisible();
+      expect(container.textContent).not.toContain(record.message);
+    });
+
+    it.each(["event", "archive"] as const)("withholds event text when another %s claims its record position", (kind) => {
+      const rival = kind === "event"
+        ? { ...projected, origin: { ...projected.origin } }
+        : logSnapshot({ kind: "record", ordinal: 0 }).initialPage.unplacedPreview[0];
+      const standalone = logSnapshot({ kind: "entry", ordinal: 0 }).initialPage.unplacedPreview[0];
+      const second = kind === "event" ? { ...record, id: 2, message: "Second event original" } : archive;
+      const props = timelineSessionProps({ ...timeline, items: [], unplaced: [projected, rival, standalone] });
+      const { container } = render(
+        <UnifiedTimelineView {...props} inputRecords={[record, second]} inputEntries={[log]} />,
+      );
+      expect(screen.getAllByText(projected.message)).toHaveLength(3);
+      expect(screen.queryAllByRole("button", action)).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(log.message);
+      expect(screen.getAllByText(projected.message)).toHaveLength(2);
+      expect(container.textContent).not.toContain(record.message);
+      expect(container.textContent).not.toContain(second.message);
+    });
+
+    it.each(["record", "entry"] as const)("withholds duplicate %s claims without blocking the other input kind", (kind) => {
+      const preview = (inputKind: "record" | "entry") =>
+        logSnapshot({ kind: inputKind, ordinal: 0 }).initialPage.unplacedPreview[0];
+      const other = kind === "record" ? "entry" : "record";
+      const props = timelineSessionProps({ ...timeline, items: [],
+        unplaced: [preview(kind), preview(kind), preview(other)] });
+      render(<UnifiedTimelineView {...props} inputRecords={[archive, record]} inputEntries={[log]} />);
+      expect(screen.getAllByText(projected.message)).toHaveLength(3);
+      expect(screen.queryAllByRole("button", action).length).toBe(1);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent)
+        .toBe(other === "record" ? archive.message : log.message);
+    });
 
     it("restores focus only on unmount using the latest callback", () => {
       const { initialPage, inputEntries } = logSnapshot({ kind: "entry", ordinal: 0 });
@@ -1000,6 +1152,17 @@ describe("UnifiedTimelineView", () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  it.each([
+    { logItems: 1, eventItems: 2, logs: "1 log line", events: "2 events" },
+    { logItems: 2, eventItems: 1, logs: "2 log lines", events: "1 event" },
+    { logItems: 0, eventItems: 0, logs: "0 log lines", events: "0 events" },
+  ])("labels finalized counts as $logs and $events", ({ logItems, eventItems, logs, events }) => {
+    const { status } = timelineSessionProps({ ...timeline, items: [], unplaced: [] }, logItems + eventItems);
+    render(<UnifiedTimelineView status={{ ...status, logItems, eventItems }} />);
+    expect(screen.getByText(logs)).toBeVisible();
+    expect(screen.getByText(events)).toBeVisible();
   });
 
   it("virtualizes a 100,000-item backend timeline from a bounded first page", () => {

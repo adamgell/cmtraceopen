@@ -37,7 +37,10 @@ mod tests {
     #[test]
     fn converts_using_the_host_offset() {
         let naive = date(2026, 4, 29).at(13, 23, 4, 0);
-        let expected = naive.to_zoned(TimeZone::system()).unwrap().timestamp();
+        let expected = naive
+            .to_zoned_datetime(TimeZone::system())
+            .unwrap()
+            .timestamp();
         assert_eq!(local_naive_to_utc(naive), Some(expected));
     }
 

@@ -26,6 +26,7 @@ fn unplaced_service_preview_redacts_complete_addresses_and_marks_transport_omiss
             serde_json::to_vec(&event).unwrap().len() + 8 * 1024 * 1024 + "<Event></Event>".len();
         event.message = sent.to_owned();
         EventLogAnalysisRecordInput {
+            projected_enrollment_id: None,
             record: event,
             original_serialized_bytes: Some(original_bytes as u64),
             message_omitted: sent != original,
@@ -102,6 +103,7 @@ fn omitted_mdm_message_does_not_claim_the_source_lacked_status() {
         .append_inputs(
             vec![
                 EventLogAnalysisRecordInput {
+                    projected_enrollment_id: None,
                     record: omitted,
                     original_serialized_bytes: Some(12 * 1024 * 1024),
                     message_omitted: true,
@@ -266,6 +268,7 @@ fn projected_mdm_prose_stays_visible_without_diagnosing_omitted_status() {
         .append_inputs(
             vec![
                 EventLogAnalysisRecordInput {
+                    projected_enrollment_id: None,
                     record: projected,
                     original_serialized_bytes: Some(original_bytes as u64),
                     message_omitted: false,
@@ -321,6 +324,7 @@ fn omitted_mdm_message_excludes_surviving_status_from_diagnosis() {
         .append_inputs(
             vec![
                 EventLogAnalysisRecordInput {
+                    projected_enrollment_id: None,
                     record: omitted,
                     original_serialized_bytes: Some(12 * 1024 * 1024),
                     message_omitted: true,
@@ -649,6 +653,135 @@ fn neutral_timeline_labels_survive_an_unrelated_numeric_machine() {
     assert_eq!(before.correlations, after.correlations);
 }
 
+const ENROLLMENT_GUID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+fn enrollment_record(id: u64) -> EvtxRecord {
+    let mut row = mdm_success_record(id);
+    row.event_data = vec![EvtxField {
+        name: "EnrollmentId".into(),
+        value: ENROLLMENT_GUID.into(),
+    }];
+    row.raw_xml = format!(
+        r#"<Event><EventData><Data Name="EnrollmentId">{ENROLLMENT_GUID}</Data></EventData></Event>"#
+    );
+    row
+}
+
+#[test]
+fn enrollment_missing_computer_cannot_borrow_the_display_host() {
+    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength::Exact;
+
+    let first = enrollment_record(1);
+    let mut second = enrollment_record(2);
+    assert_eq!(first.computer, "TESTHOST");
+    assert_eq!(second.computer, first.computer);
+    second.computer_missing = true;
+    let timeline = finalized_session(vec![first, second]).timeline.unwrap();
+    assert_eq!(timeline.items.len(), 2);
+    assert!(timeline.edges.iter().all(|edge| edge.strength != Exact));
+}
+
+#[test]
+fn enrollment_malformed_record_id_weakens_the_known_pair() {
+    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength::{Ambiguous, Exact};
+
+    let mut rows = vec![enrollment_record(1), enrollment_record(2)];
+    let control = finalized_session(rows.clone()).timeline.unwrap();
+    assert_eq!(control.edges.len(), 1);
+    let pair = &control.edges[0];
+    assert_eq!(pair.strength, Exact);
+    assert_eq!(pair.key.value, ENROLLMENT_GUID);
+
+    let mut malformed = enrollment_record(3);
+    malformed.event_record_id_text = Some("not-decimal".into());
+    rows.push(malformed);
+    let timeline = finalized_session(rows).timeline.unwrap();
+    assert_eq!(timeline.items.len(), 3);
+    assert_eq!(timeline.edges.len(), 1);
+    let affected = &timeline.edges[0];
+    assert_eq!(affected.from_id, pair.from_id);
+    assert_eq!(affected.to_id, pair.to_id);
+    assert_eq!(affected.key, pair.key);
+    assert_eq!(affected.strength, Ambiguous);
+}
+
+#[test]
+fn projected_enrollment_hint_only_weakens_the_matching_timeline_pair() {
+    use cmtraceopen_parser::unified_timeline::TimelineCorrelationStrength::{Ambiguous, Exact};
+
+    let guid = ENROLLMENT_GUID;
+    let run = |complete: u64, hint: Option<&str>| {
+        let mut inputs = Vec::new();
+        for id in 1..=complete {
+            inputs.push(EventLogAnalysisRecordInput::complete(enrollment_record(id)));
+        }
+        let mut projected = mdm_success_record(3);
+        projected.event_record_id = 0;
+        projected.event_record_id_text = None;
+        // Fallback fields are independent of the XML-confirmed peer hint.
+        projected.event_data.push(EvtxField {
+            name: "EnrollmentId".into(),
+            value: guid.into(),
+        });
+        inputs.push(EventLogAnalysisRecordInput {
+            projected_enrollment_id: hint.map(str::to_owned),
+            record: projected,
+            original_serialized_bytes: Some(12 * 1024 * 1024),
+            message_omitted: false,
+        });
+        let mut session = EventLogAnalysisSession::new("test-session".into());
+        session.append_inputs(inputs, Vec::new()).unwrap();
+        session.finalize().unwrap();
+        session
+    };
+
+    let matching = Some(guid);
+    let affected = run(2, matching);
+    let edges = &affected.timeline.as_ref().unwrap().edges;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].strength, Ambiguous);
+    assert!(edges[0]
+        .coverage
+        .gap
+        .as_ref()
+        .unwrap()
+        .reason
+        .contains("transport projection"));
+    assert_eq!(
+        affected.diagnosis_snapshot().unwrap().event_projection,
+        run(2, None).diagnosis_snapshot().unwrap().event_projection
+    );
+    assert!(run(1, matching).timeline.unwrap().edges.is_empty());
+    for hint in [None, Some("11111111-2222-3333-4444-555555555555")] {
+        let timeline = run(2, hint).timeline.unwrap();
+        assert_eq!(timeline.edges.len(), 1);
+        assert_eq!(timeline.edges[0].strength, Exact);
+    }
+}
+
+#[test]
+fn invalid_projected_enrollment_hints_are_rejected_before_append() {
+    let mut input = EventLogAnalysisRecordInput::complete(enrollment_record(1));
+    input.projected_enrollment_id = Some(ENROLLMENT_GUID.into());
+    let reject = |input: &EventLogAnalysisRecordInput| {
+        let err = validate_analysis_chunk(std::slice::from_ref(input), &[]).unwrap_err();
+        assert_eq!(err, "invalid projected enrollment hint");
+    };
+    reject(&input);
+    input.original_serialized_bytes = Some(12 * 1024 * 1024);
+    input.record.origin_kind = EvtxOriginKind::Log;
+    reject(&input);
+    input.record.origin_kind = EvtxOriginKind::Event;
+    for id in [
+        "00000000-0000-0000-0000-000000000000",
+        "invalid",
+        "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+    ] {
+        input.projected_enrollment_id = Some(id.into());
+        reject(&input);
+    }
+}
+
 #[test]
 fn zero_record_warning_counts_its_source_only_once() {
     let mut event = mdm_success_record(0);
@@ -738,4 +871,71 @@ fn reused_record_number_keeps_both_activity_references_across_chunks() {
         summary.evidence
     });
     assert_eq!(forward_refs, reversed_refs);
+}
+
+#[test]
+fn session_owner_blocks_foreign_lookup_and_close_without_refreshing_access() {
+    let owner = ("main".to_owned(), "events".to_owned());
+    let registry = Mutex::new(EventLogAnalysisSessionRegistry::new());
+    let session = shared_session("owned");
+    let inserted = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    insert_analysis_session(
+        &mut registry.lock().unwrap(),
+        "owned".into(),
+        session.clone(),
+        owner.clone(),
+        inserted,
+    )
+    .unwrap();
+    for foreign in [
+        ("other".to_owned(), "events".to_owned()),
+        ("main".to_owned(), "sibling".to_owned()),
+    ] {
+        let denied = find_session_in(&registry, "owned", &foreign)
+            .err()
+            .expect("foreign lookup");
+        let absent = find_session_in(&registry, "absent", &foreign)
+            .err()
+            .expect("missing lookup");
+        assert_eq!(denied, absent);
+        assert_eq!(
+            close_session_in(&registry, "owned", &foreign),
+            close_session_in(&registry, "absent", &foreign),
+        );
+        assert_eq!(registry.lock().unwrap()["owned"].last_access, inserted);
+    }
+    let found = find_session_in(&registry, "owned", &owner).unwrap();
+    assert!(Arc::ptr_eq(&found, &session));
+    assert!(registry.lock().unwrap()["owned"].last_access > inserted);
+    close_session_in(&registry, "owned", &owner).unwrap();
+    assert!(find_session_in(&registry, "owned", &owner).is_err());
+}
+
+#[test]
+fn session_owner_retirement_respects_webview_and_window_boundaries() {
+    let mut registry = EventLogAnalysisSessionRegistry::new();
+    for (id, window, webview) in [
+        ("first", "main", "events"),
+        ("second", "main", "events"),
+        ("sibling", "main", "other"),
+        ("separate", "other", "events"),
+    ] {
+        insert_analysis_session(
+            &mut registry,
+            id.into(),
+            shared_session(id),
+            (window.into(), webview.into()),
+            Instant::now(),
+        )
+        .unwrap();
+    }
+    retire_analysis_sessions(&mut registry, "main", Some("events"));
+    assert_eq!(registry.len(), 2);
+    assert!(registry.contains_key("sibling"));
+    assert!(registry.contains_key("separate"));
+    retire_analysis_sessions(&mut registry, "main", None);
+    assert_eq!(registry.len(), 1);
+    assert!(registry.contains_key("separate"));
+    retire_analysis_sessions(&mut registry, "other", None);
+    assert!(registry.is_empty());
 }

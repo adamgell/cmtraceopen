@@ -1,16 +1,42 @@
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
-import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT } from "./event-analysis-session";
+import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, isAnalysisRecordProjected } from "./event-analysis-session";
+import { bundleOfSource } from "./evtx-collector-bundle";
 import {
   buildEvidenceIndex,
   hasExactTimelineIdentity,
   isWindowsEvent,
   timelineRecordIdentity,
 } from "./evtx-insights-data";
-import { provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
+import { normalizedProvenance, provenanceAgrees, timelineTextMatches } from "./evtx-origin-text";
 import type { EvtxRecord } from "./types";
 import type { TimelineOrigin } from "./unified-timeline";
 
 type EventOrigin = Extract<TimelineOrigin, { kind: "event" }>;
+
+export function archivedIdentityMatches(origin: Extract<TimelineOrigin, { kind: "log" }>, record: EvtxRecord): boolean {
+  const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
+  const file = boundUtf8WithDigest(record.sourceLabel, limit);
+  if (origin.file !== file || origin.source !== file) return false;
+
+  const compact = (value: string | null, foldAscii = false) =>
+    value === null ? null : boundUtf8WithDigest(value, limit, foldAscii);
+  const bundle = bundleOfSource(record.sourceLabel);
+  const machine = normalizedProvenance(record.computer);
+  const boundedComputer = boundUtf8WithDigest(record.computer, limit, true);
+
+  // Rust derives provenance from the received record before compacting the log origin.
+  const nativeMatches = origin.bundle === compact(bundle)
+    && origin.component === compact(normalizedProvenance(record.provider))
+    && origin.machine === (machine === record.computer ? boundedComputer : compact(machine, true));
+  // Transport projection bounds the source and folds provider and computer digests first.
+  const projectedMatches = origin.bundle === (file === record.sourceLabel ? bundle : bundleOfSource(file))
+    && origin.component === normalizedProvenance(boundUtf8WithDigest(record.provider, limit, true))
+    && origin.machine === normalizedProvenance(boundedComputer);
+
+  // Measuring the complete record is only necessary when projection changes the verdict.
+  if (nativeMatches === projectedMatches) return nativeMatches;
+  return isAnalysisRecordProjected(record) ? projectedMatches : nativeMatches;
+}
 
 export type OriginResolution =
   | { kind: "notEvent" }

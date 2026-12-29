@@ -7,8 +7,8 @@
  * show/hide chooser plus reset and reorder, and Export keeps its single-flight guard and abort.
  */
 import {
-  useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -54,7 +54,10 @@ import {
   type FluentIcon,
 } from "@fluentui/react-icons";
 import { save } from "@tauri-apps/plugin-dialog";
+import { ExportPrivacyDialog, type ExportPrivacy, type ExportPrivacyRequest } from "../../components/dialogs/ExportPrivacyDialog";
+import { writeEventLogMarkdownReport } from "../../lib/commands";
 import { getLogListMetrics } from "../../lib/log-accessibility";
+import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import {
   availableColumns,
@@ -84,7 +87,7 @@ import {
   type EvtxPanelId,
   type EvtxViewId,
 } from "./evtx-layout-store";
-import { useEvtxStore } from "./evtx-store";
+import { comparisonInputsChanged, useEvtxStore } from "./evtx-store";
 import { streamEventLogExport } from "./event-export-session";
 import type { EvtxRecord } from "./types";
 
@@ -179,8 +182,7 @@ const SUBSET_TITLE =
 const SUBSET_REMOTE_REASON = "Not available for remote sources.";
 
 /**
- * The records the list shows, in the order it shows them. Every export reads this, so a file can
- * never quietly differ from the view.
+ * Raw exports and EVTX subsets use the records the list shows, in the order it shows them.
  */
 function visibleRecordsInListOrder(
   state: ReturnType<typeof useEvtxStore.getState>,
@@ -206,12 +208,24 @@ function visibleRecordsInListOrder(
   );
 }
 
+// Duplicate-only tail updates can publish a new array with the same records in order.
+function exportRecordsChanged(next: readonly EvtxRecord[], previous: readonly EvtxRecord[]): boolean {
+  if (next === previous) return false;
+  if (next.length !== previous.length) return true;
+  for (let index = 0; index < next.length; index++) {
+    if (next[index] !== previous[index]) return true;
+  }
+  return false;
+}
+
 interface EvtxViewBarProps {
   /** The workspace clock snapshot, so an export selects the same records the list shows. */
   nowEpoch: number;
+  /** Available only for the workspace's current finalized analysis. */
+  renderReport?: (signal: AbortSignal) => Promise<string>;
 }
 
-export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
+export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
   const styles = useStyles();
   const activeText = useEvtxActiveTextColor();
   const logListFontSize = useUiStore((s) => s.logListFontSize);
@@ -293,12 +307,13 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
   const [exportError, setExportError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const exportAbortRef = useRef<AbortController | null>(null);
-  // The save dialog is awaited before the export session exists, so the abort controller cannot be
-  // the guard: it stays null while the operator is choosing a file, and two selections made before
-  // the first dialog resolves would both pass a check against it. This ref is set synchronously
-  // before the dialog opens and cleared in `finally`, so it covers the dialog and the session
-  // together, and a thrown dialog error cannot leave it set.
+  const [privacyDialog, setPrivacyDialog] = useState<ExportPrivacyRequest | null>(null);
+  // Claim the export synchronously across the privacy choice, native picker and writer.
   const exportPendingRef = useRef(false);
+  const [reportStage, setReportStage] = useState<"dialog" | "rendering" | "writing" | null>(null);
+  const reportAbortRef = useRef<AbortController | null>(null);
+  // Retire the request on every committed renderer change, even if the old renderer returns.
+  useLayoutEffect(() => () => reportAbortRef.current?.abort(), [renderReport]);
 
   // EVTX subset (spec 8.17). Windows only, and not for a remote source until remote export is
   // verified. Capture the plan once so filtering or tail updates cannot change the selection.
@@ -315,6 +330,7 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
     setExportError(null);
   };
   const openSubsetDialog = () => {
+    if (exportPendingRef.current) return;
     clearExportFeedback();
     const state = useEvtxStore.getState();
     const visible = visibleRecordsInListOrder(state, nowEpoch);
@@ -359,12 +375,11 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
     // The menu item that opened the dialog is gone, so focus would otherwise fall to the page.
     requestAnimationFrame(() => exportTriggerRef.current?.focus());
   };
-  useEffect(
-    () => () => {
-      exportAbortRef.current?.abort();
-    },
-    [],
-  );
+  useLayoutEffect(() => () => exportAbortRef.current?.abort(), []);
+  const workspaceClockRef = useRef(nowEpoch);
+  useLayoutEffect(() => {
+    workspaceClockRef.current = nowEpoch;
+  }, [nowEpoch]);
 
   // Exports what is on screen, using the same predicate the list uses, so the file cannot quietly
   // differ from the view.
@@ -378,23 +393,60 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
       announce("Nothing to export");
       return;
     }
-    // Claimed before the dialog opens: this is the whole point of the ref, since everything after
-    // it is asynchronous and a second selection can arrive while the operator is still choosing.
     exportPendingRef.current = true;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    const { signal } = controller;
+    // Observe every change, including a reload or filter change reversed in the same render.
+    const stopWatching = useEvtxStore.subscribe((next, previous) => {
+      if (
+        exportRecordsChanged(next.records, previous.records) ||
+        next.loadGeneration !== previous.loadGeneration ||
+        next.sortField !== previous.sortField ||
+        next.sortDirection !== previous.sortDirection ||
+        comparisonInputsChanged(next, previous)
+      ) controller.abort();
+    });
+    // A duplicate-only refresh can advance a relative window without changing the source rows.
+    let checkedEpoch = nowEpoch;
+    const clockChangedSelection = () => {
+      const currentEpoch = workspaceClockRef.current;
+      if (state.timeWindow === "all" || currentEpoch === checkedEpoch) return false;
+      checkedEpoch = currentEpoch;
+      const visible = visibleRecordsInListOrder(useEvtxStore.getState(), currentEpoch);
+      return exportRecordsChanged(visible, exportRecords);
+    };
+    let streaming = false;
     try {
+      const privacy = await new Promise<ExportPrivacy | null>((resolve) => {
+        signal.onabort = () => {
+          stopWatching();
+          resolve(null);
+        };
+        setPrivacyDialog({
+          title: `Export ${format.label}`,
+          returnFocusTo: exportTriggerRef.current,
+          onCancel: () => resolve(null),
+          onChoose: resolve,
+        });
+      });
+      setPrivacyDialog(null);
+      if (!privacy || signal.aborted || clockChangedSelection()) return;
       const destination = await save({
         defaultPath: `events.${format.extension}`,
         filters: [{ name: format.label, extensions: [format.extension] }],
       });
-      if (!destination) return;
-      const controller = new AbortController();
-      exportAbortRef.current = controller;
+      if (!destination || signal.aborted || clockChangedSelection()) return;
+      signal.onabort = null;
+      stopWatching();
+      streaming = true;
       setIsExporting(true);
       announce("Export started");
       setExportState(`Exporting 0 of ${exportRecords.length.toLocaleString()} events...`);
       const result = await streamEventLogExport({
         records: exportRecords,
         format: format.value,
+        privacy,
         destination,
         sourcePaths: state.sourcePaths,
         signal: controller.signal,
@@ -404,10 +456,13 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
           );
         },
       });
-      const done = `Exported ${result.records.toLocaleString()} events (${result.bytes.toLocaleString()} bytes)`;
+      const done =
+        `Exported ${result.records.toLocaleString()} ${result.records === 1 ? "event" : "events"} ` +
+        `(${result.bytes.toLocaleString()} ${result.bytes === 1 ? "byte" : "bytes"})`;
       setExportState(done);
       announce(done);
     } catch (error) {
+      if (!streaming && signal.aborted) return;
       if (error instanceof Error && error.name === "AbortError") {
         setExportState("Export cancelled");
         announce("Export cancelled");
@@ -420,9 +475,67 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
         );
       }
     } finally {
+      if (!streaming) stopWatching();
       exportPendingRef.current = false;
       exportAbortRef.current = null;
       setIsExporting(false);
+    }
+  };
+
+  const exportReport = async () => {
+    if (!renderReport || exportPendingRef.current) return;
+    exportPendingRef.current = true;
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
+    clearExportFeedback();
+    setReportStage("dialog");
+    try {
+      const path = await save({
+        defaultPath: "events.md",
+        filters: [{ name: "Markdown report", extensions: ["md"] }],
+      });
+      if (!path) return;
+      controller.signal.throwIfAborted();
+      setReportStage("rendering");
+      announce("Export started");
+      setExportState("Preparing Markdown report...");
+      const contents = await renderReport(controller.signal);
+      controller.signal.throwIfAborted();
+
+      // Protect loaded evidence even when a filter hid it or the source list omitted its file.
+      const state = useEvtxStore.getState();
+      const sourcePaths = new Set(state.sourcePaths);
+      if (state.sourceMode !== "live") {
+        for (const { sourceLabel } of state.records) if (sourceLabel) sourcePaths.add(sourceLabel);
+      }
+      for (const { filePath, retiredSource } of useLogStore.getState().entries) {
+        if (filePath) sourcePaths.add(filePath);
+        if (retiredSource?.path) sourcePaths.add(retiredSource.path);
+      }
+      for (const { filePath } of useUiStore.getState().openTabs) {
+        if (filePath) sourcePaths.add(filePath);
+      }
+
+      // Once the native write starts it cannot be cancelled.
+      reportAbortRef.current = null;
+      setReportStage("writing");
+      setExportState("Saving Markdown report...");
+      await writeEventLogMarkdownReport(path, contents, [...sourcePaths]);
+      setExportState("Markdown report saved");
+      announce("Markdown report saved");
+    } catch (error) {
+      if (controller.signal.aborted) {
+        setExportState("Export cancelled");
+        announce("Export cancelled");
+      } else {
+        setExportState(null);
+        announce("");
+        setExportError(`Export failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } finally {
+      reportAbortRef.current = null;
+      exportPendingRef.current = false;
+      setReportStage(null);
     }
   };
 
@@ -564,11 +677,11 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
         >
           {exportState}
         </div>
-        {isExporting && (
+        {(isExporting || reportStage === "rendering") && (
           <Button
             size="small"
             appearance="subtle"
-            onClick={() => exportAbortRef.current?.abort()}
+            onClick={() => (reportAbortRef.current ?? exportAbortRef.current)?.abort()}
           >
             Cancel export
           </Button>
@@ -745,7 +858,7 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
               ref={exportTriggerRef}
               size="small"
               appearance="outline"
-              disabled={isExporting}
+              disabled={isExporting || reportStage !== null}
               title={EXPORT_TITLE}
               style={small}
             >
@@ -759,6 +872,9 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
                   {format.label}
                 </MenuItem>
               ))}
+              <MenuItem disabled={!renderReport} onClick={() => void exportReport()}>
+                Markdown report
+              </MenuItem>
               {subsetSupported && (
                 <>
                   <MenuDivider />
@@ -824,6 +940,7 @@ export function EvtxViewBar({ nowEpoch }: EvtxViewBarProps) {
       )}
       {/* The dialog already announces the outcome. Keep the toast and report export region quiet. */}
       <Toaster toasterId={subsetToasterId} announce={() => undefined} />
+      <ExportPrivacyDialog request={privacyDialog} />
       {subsetPlan !== null && (
         <EvtxExportSubsetDialog
           plan={subsetPlan}

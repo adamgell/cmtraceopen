@@ -182,6 +182,7 @@ export interface UiState {
   logDetailsFontSize: number;
   fontFamily: string | null;
   themeId: ThemeId;
+  showSponsorLink: boolean;
   columnWidths: Record<string, number>;
   columnOrder: ColumnId[] | null;
   sidebarCollapsed: boolean;
@@ -248,6 +249,7 @@ export interface UiState {
   setFontFamily: (family: string | null) => void;
   resetFontFamily: () => void;
   setThemeId: (id: ThemeId) => void;
+  setShowSponsorLink: (show: boolean) => void;
   resetLogAccessibilityPreferences: () => void;
   setFocusedErrorCode: (
     code: {
@@ -446,6 +448,7 @@ export const useUiStore = create<UiState>()(
       logDetailsFontSize: DEFAULT_LOG_DETAILS_FONT_SIZE,
       fontFamily: null,
       themeId: DEFAULT_THEME_ID,
+      showSponsorLink: true,
       columnWidths: {},
       columnOrder: null,
       sidebarCollapsed: false,
@@ -645,6 +648,7 @@ export const useUiStore = create<UiState>()(
       setFontFamily: (family) => set({ fontFamily: family }),
       resetFontFamily: () => set({ fontFamily: null }),
       setThemeId: (id) => set({ themeId: id }),
+      setShowSponsorLink: (show) => set({ showSponsorLink: show }),
       resetLogAccessibilityPreferences: () =>
         set({
           logListFontSize: DEFAULT_LOG_LIST_FONT_SIZE,
@@ -652,6 +656,7 @@ export const useUiStore = create<UiState>()(
           logDetailsFontSize: DEFAULT_LOG_DETAILS_FONT_SIZE,
           fontFamily: null,
           themeId: DEFAULT_THEME_ID,
+          showSponsorLink: true,
         }),
       setFocusedErrorCode: (code) => set({ focusedErrorCode: code }),
       setLookupErrorCode: (code) => set({ lookupErrorCode: code }),
@@ -898,6 +903,7 @@ export const useUiStore = create<UiState>()(
         logDetailsFontSize: state.logDetailsFontSize,
         fontFamily: state.fontFamily,
         themeId: state.themeId,
+        showSponsorLink: state.showSponsorLink,
         columnWidths: state.columnWidths,
         columnOrder: state.columnOrder,
         sidebarCollapsed: state.sidebarCollapsed,

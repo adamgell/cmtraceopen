@@ -18,6 +18,7 @@ import {
   type ReactNode,
 } from "react";
 import { Tab, TabList, tokens } from "@fluentui/react-components";
+import type { DetailContextStatus } from "./EvtxDetailContext";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
 import { EventDiagnosisPanel, displayedFindings } from "./EventDiagnosisPanel";
@@ -39,6 +40,8 @@ import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 
 interface EvtxInsightsRailProps {
+  /** Validated timeline session for the submitted records, in their original order. */
+  contextStatus?: DetailContextStatus | null;
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
@@ -109,6 +112,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 }
 
 export function EvtxInsightsRail({
+  contextStatus = null,
   summary,
   records,
   navigationRecords = records,
@@ -355,6 +359,7 @@ export function EvtxInsightsRail({
             onRequestFindingFocus={(finding) => {
               focusRequest.current = { findings, index: findings.indexOf(finding) };
             }}
+            contextStatus={shown && !updating ? contextStatus : null}
             submittedRecords={updating ? NO_RECORDS : shown?.records}
           />
         </div>

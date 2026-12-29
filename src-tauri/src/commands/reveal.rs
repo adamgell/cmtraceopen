@@ -62,3 +62,25 @@ pub async fn reveal_in_file_manager(path: String) -> Result<(), String> {
 
     Ok(())
 }
+
+const SPONSOR_URL: &str = "https://github.com/sponsors/adamgell";
+
+fn sponsor_destination(label: &str) -> Result<&'static str, String> {
+    match label {
+        "main" => Ok(SPONSOR_URL),
+        _ => Err("Only the main window can open the Sponsor page.".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn open_sponsor_page(window: tauri::WebviewWindow) -> Result<(), String> {
+    let destination = sponsor_destination(window.label())?;
+    match tauri::async_runtime::spawn_blocking(move || open::that_detached(destination)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err("Could not open the Sponsor page.".into()),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/reveal_sponsor.rs"]
+mod tests;

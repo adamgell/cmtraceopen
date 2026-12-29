@@ -265,6 +265,63 @@ describe("paged correlation gap sources", () => {
 });
 
 describe("structural correlation coverage", () => {
+  it.each(["entry", "record"] as const)("checks Table links and scope when an untimed %s log cites position zero", async (kind) => {
+    const totals = { totalUnplaced: 1, totalEdges: 1 };
+    const { props, records } = session(2, 0, {
+      ...totals, edgesPreview: [synthetic("pair", rid(1), rid(2))],
+      unplacedPreview: [{
+        reason: "missingTimestamp", message: "Processing request 1",
+        origin: { kind: "log", file: "a.log", source: "a.log", line: 1,
+          recordId: 1, component: null, machine: null, bundle: null },
+        logInput: { kind, ordinal: 0 },
+      }],
+      coverageGapSources: { sources: [], totalSources: 0 },
+    });
+    const input = { ...props, inputRecords: records, status: { ...props.status, ...totals } };
+    const { result } = renderHook(() => useEvtxCorrelation(input));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const { edges, scan, origins, linkPartners, gaps, inputRecords } = result.current;
+    const originIndex = buildOriginIndex(records, inputRecords);
+    const index = linkCountsByRecord(linkPartners, origins, originIndex, {
+      records, edgeInputComplete: edges.complete, scanComplete: scan.state === "complete", gaps,
+    });
+    const scope = scopeForChain(
+      { memberIds: [rid(1), rid(2)], unresolvedMemberIds: [] }, origins, originIndex,
+      { edgeInputComplete: edges.complete },
+    );
+    const linked = { kind: "linked", count: 1, atLeast: false };
+    const disputed = kind === "record";
+    expect.soft(records.map((record) => recordLinkStatus(index, record))).toEqual([
+      disputed ? { kind: "unknown" } : linked, linked,
+    ]);
+    expect.soft(scope.records).toEqual(disputed ? records.slice(1) : records);
+    if (disputed) expect(scope.counts).toMatchObject({ unresolved: 1 });
+  });
+
+  it("withholds a Table count when an unlinked event claims a linked event's submitted position", async () => {
+    const edgesPreview = [synthetic("contested", rid(1), rid(2)), synthetic("independent", rid(4), rid(5))];
+    const { props, records } = session(6, 0, {
+      items: [sessionItem(1, 0), sessionItem(2, 1), sessionItem(3, 0),
+        sessionItem(4, 3), sessionItem(5, 4), sessionItem(6, 5)],
+      totalEdges: edgesPreview.length, edgesPreview,
+      coverageGapSources: { sources: [], totalSources: 0 },
+    });
+    const input = { ...props, inputRecords: records, status: { ...props.status, totalEdges: edgesPreview.length } };
+    const { result } = renderHook(() => useEvtxCorrelation(input));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const { edges, scan, origins, linkPartners, gaps, inputRecords } = result.current;
+    expect(edges.complete).toBe(true);
+    expect(scan.state).toBe("complete");
+    const index = linkCountsByRecord(linkPartners, origins, buildOriginIndex(records, inputRecords), {
+      records, edgeInputComplete: edges.complete, scanComplete: scan.state === "complete", gaps,
+    });
+    const statuses = records.map((record) => recordLinkStatus(index, record));
+    const linked = { kind: "linked", count: 1, atLeast: false };
+    expect(statuses[1]).toEqual(linked);
+    expect(statuses.slice(3)).toEqual([linked, linked, { kind: "none" }]);
+    expect(statuses[0]).toEqual({ kind: "unknown" });
+  });
+
   it.each([
     [false, 2, 2], [true, 2, 2], [false, 1, 2], [true, 1, 2], [false, 1, 1],
   ] as const)("keeps record links unknown before all origins are read (needItems=%s, page=%i, status=%i)", async (needItems, totalUnplaced, statusTotal) => {
