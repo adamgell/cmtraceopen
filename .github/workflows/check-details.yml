@@ -16,6 +16,19 @@ jobs:
         with:
           ref: feb3a207d8c8b74ab2018d66ccaab7f356713bbd
           persist-credentials: false
+      - name: Assemble and verify the combined source tree
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin \
+            7d4555e3be093c60dcbd47bcd8100a11b4fe2eda \
+            b1a7178e22dd23f372f865a3fdaa6a68c0431382
+          git diff --binary 7d4555e3be093c60dcbd47bcd8100a11b4fe2eda b1a7178e22dd23f372f865a3fdaa6a68c0431382 -- src | git apply --index --3way
+          [[ "$(git write-tree)" == 4ae1df1d068f51e5e2e515b8448da8e220489fff ]]
+          git diff --cached --check
+          git diff --exit-code --
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22'
@@ -28,6 +41,6 @@ jobs:
       - name: Check e2e TypeScript
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.e2e.json
-      - name: Check analysis log sources
+      - name: Check Event Logs and export privacy
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/ChannelPicker.add-log-source.test.tsx src/workspaces/event-log/ChannelPicker.test.tsx src/workspaces/event-log/EventLogWorkspace.membership.test.tsx src/workspaces/event-log/EventLogWorkspace.test.tsx src/workspaces/event-log/evtx-filter.test.ts src/workspaces/event-log/evtx-channel-stats.test.ts src/workspaces/event-log/event-analysis-session.test.ts
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log src/components/dialogs/ExportPrivacyDialog.test.tsx
