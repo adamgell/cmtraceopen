@@ -1,0 +1,30 @@
+name: Verify issue fixes
+
+on:
+  push:
+    branches: [codex/check-details-843]
+    paths: [.github/workflows/check-details.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 415788e10a2cad4b72e9adc370c38f6ed59fc198
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install dependencies
+        id: install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check TypeScript
+        run: node node_modules/typescript/bin/tsc --noEmit
+      - name: Check Details and archive identity
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/evtx-detail-context-model.test.ts src/workspaces/event-log/evtx-origin-record.test.ts src/workspaces/event-log/EvtxDetailPane.test.tsx src/workspaces/event-log/EvtxUnplacedList.test.tsx
