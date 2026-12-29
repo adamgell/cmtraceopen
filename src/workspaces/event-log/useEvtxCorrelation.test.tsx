@@ -880,6 +880,31 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(scope.records).not.toContain(records[2]);
   });
 
+  it("reports a repeated preview ID in counts while preserving both distinct ordinal matches", async () => {
+    const { buildOriginIndex } = await import("./evtx-origin-record");
+    const { scopeForChain } = await import("./evtx-origin-scope");
+    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1]] });
+    session.items[2] = itemAt(1);
+    const records = session.items.map(({ origin, timestampMs }, index) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = index;
+      return { ...recordFor(origin.recordId), id: index + 1, computer: "HOST",
+        eventId: origin.eventId, timestampEpoch: timestampMs };
+    });
+    const props = session.props({ needItems: false, inputRecords: records });
+    const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
+    await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+    expect(session.originCalls).toHaveLength(0);
+    expect.soft(result.current.duplicateOriginIds).toEqual(new Set(["item-1"]));
+    rerender({ ...props, needItems: true });
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    const data = result.current;
+    expect(data.duplicateOriginIds).toEqual(new Set(["item-1"]));
+    const scope = scopeForChain(requireFixture(data.model?.chains[0]), data.origins,
+      buildOriginIndex(records, data.inputRecords), { edgeInputComplete: data.edges.complete });
+    expect(scope.references).toEqual([[records[0]], records.slice(1)]);
+  });
+
   it("keeps both legitimate matches after retrying a split origin already in the preview", async () => {
     const { buildOriginIndex } = await import("./evtx-origin-record");
     const { scopeForChain } = await import("./evtx-origin-scope");

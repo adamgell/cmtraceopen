@@ -464,8 +464,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       if (disputedRows.size > (current.unplacedList.disputedRows?.size ?? 0)) {
         current = { ...current, unplacedList: { ...current.unplacedList, disputedRows } };
       }
-      if (cache.disputedOriginIds.size > (current.duplicateOriginIds?.size ?? 0)) {
-        current = { ...current, duplicateOriginIds: new Set(cache.disputedOriginIds) };
+      const known = current.duplicateOriginIds;
+      if ([...disputedIds].some((id) => !known?.has(id))) {
+        current = { ...current, duplicateOriginIds: new Set([...(known ?? []), ...disputedIds]) };
       }
       cache.counts = current;
     };
@@ -531,10 +532,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     }));
 
     // Record conflicting positions before a shorter retry can replace this preview.
+    let previewDuplicates: ReadonlySet<string> | undefined;
     if (matchesCorrelationPage(status, initialPage)) {
       const conflicts = conflictingOriginIds(
         initialPage.items, preview, [], undefined, cache.disputedOrdinals,
       );
+      previewDuplicates = conflicts.duplicateOriginIds;
       rememberDisputes(conflicts);
       if (conflicts.disputedRows.size) unplacedList.disputedRows = conflicts.disputedRows;
     }
@@ -579,6 +582,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             ? new TextEncoder().encode(JSON.stringify(first.sources)).length
             : 0;
           const fits = sourceBytes <= loadedEdges.remainingBytes;
+          const countsIds = new Set(previewDuplicates);
+          for (const id of cache.disputedOriginIds) countsIds.add(id);
           counts = {
             builtFor: sessionKey,
             model,
@@ -586,7 +591,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             itemsById: NO_ITEMS,
             // An unscanned placed origin may share an ID with a previewed unplaced origin.
             origins: null,
-            ...(cache.disputedOriginIds.size ? { duplicateOriginIds: new Set(cache.disputedOriginIds) } : {}),
+            ...(countsIds.size ? { duplicateOriginIds: countsIds } : {}),
             inputRecords: options.inputRecords ?? NO_INPUT_RECORDS,
             edges: edgeState(loadedEdges),
             gaps: fits ? gaps : UNKNOWN_CORRELATION_GAPS,
