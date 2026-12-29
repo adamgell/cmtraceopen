@@ -5,7 +5,7 @@ import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem, type TimelineOrigin, type UnplacedItem } from "./unified-timeline";
 
 type EventOrigin = Extract<TimelineOrigin, { kind: "event" }>;
-type LookupOrigin = TimelineOrigin | EventOrigin[];
+type LookupOrigin = TimelineOrigin | EventOrigin[] | { kind: "disputed"; claims: readonly EventOrigin[] };
 type OriginIndex = ReturnType<typeof buildOriginIndex>;
 export type OriginLookup = ReadonlyMap<string, LookupOrigin> | null;
 
@@ -41,7 +41,10 @@ export function originLookup(
 
 /** A contradictory slot or a hidden competing copy cannot establish a unique match. */
 export function resolveLookupOrigin(origin: LookupOrigin, index: OriginIndex): OriginResolution {
-  if (!Array.isArray(origin)) return resolveOriginRecords(origin, index);
+  if (!Array.isArray(origin)) {
+    if (origin.kind === "disputed") return { kind: "unresolvedInput" };
+    return resolveOriginRecords(origin, index);
+  }
   let records: Set<EvtxRecord> | undefined;
   let hiddenInput = false;
   for (const candidate of origin) {

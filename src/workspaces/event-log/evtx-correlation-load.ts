@@ -355,15 +355,16 @@ export interface LoadedLinkedItems {
   error: string | null;
 }
 
-/** Reject repeated origin IDs and every owner of a contested submitted event position. */
+/** Details rejects repeats. A record join is disputed when distinct event IDs claim one position. */
 export function conflictingOriginIds(
   placed: readonly TimelineItem[],
   unplaced: readonly Pick<TimelineItem, "origin">[] = [],
   preview: readonly TimelineItem[] = [],
-): Set<string> {
+) {
   const seen = new Set<string>();
   const owners = new Map<number, string>();
   const conflicts = new Set<string>();
+  const disputedIds = new Set<string>();
   function visit({ origin }: Pick<TimelineItem, "origin">) {
     const id = timelineOriginId(origin);
     if (seen.has(id)) conflicts.add(id);
@@ -374,6 +375,10 @@ export function conflictingOriginIds(
     else {
       conflicts.add(prior);
       conflicts.add(id);
+      if (prior !== id) {
+        disputedIds.add(prior);
+        disputedIds.add(id);
+      }
     }
   }
   placed.forEach(visit);
@@ -381,7 +386,7 @@ export function conflictingOriginIds(
   // Filter before visiting so repeats among the remaining preview rows still count.
   preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visit);
   unplaced.forEach(visit);
-  return conflicts;
+  return { duplicateOriginIds: conflicts, disputedIds };
 }
 
 /** The IDs already match. Check the record join independently of projected display text. */

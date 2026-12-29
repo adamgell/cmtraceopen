@@ -817,7 +817,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
       const origin = item.origin.kind === "event" ? origins?.get(marker.id) : item.origin;
-      if (origin === undefined || Array.isArray(origin)) {
+      if (origin === undefined || Array.isArray(origin) || origin.kind === "disputed") {
         reply("This entry cannot be matched to a unique origin, so no record is selected.");
         return;
       }

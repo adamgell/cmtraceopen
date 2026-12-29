@@ -30,7 +30,7 @@ export function detailLinks(
     !data.hasItems || !data.edges.complete || !model?.edgeInputComplete || data.scan.state !== "complete" ||
     !data.unplaced.unplacedListComplete || !origins || !duplicateOriginIds || gapsClearCompleteness(gaps)) return links;
 
-  const repeated = conflictingOriginIds(window.items);
+  const { duplicateOriginIds: repeated } = conflictingOriginIds(window.items);
   const index = buildOriginIndex(loaded, submitted);
   const verified = (item: TimelineItem) => {
     const id = timelineOriginId(item.origin);

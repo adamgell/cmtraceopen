@@ -648,7 +648,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         for (const { origin } of resolvedItems) {
           unplaced.unplacedIds.delete(timelineOriginId(origin));
         }
-        const duplicateOriginIds = conflictingOriginIds(resolvedItems, resolvedUnplaced, initialPage.items);
+        const { duplicateOriginIds, disputedIds } = conflictingOriginIds(
+          resolvedItems, initialPage.unplacedPreview, initialPage.items,
+        );
         const origins = originLookup(resolvedItems, resolvedUnplaced);
         const unambiguousItems = resolvedItems.filter(
           ({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))),
@@ -659,6 +661,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         ]);
         const itemsById = itemsByOriginId(unambiguousItems);
         for (const [id, item] of itemsById) origins.set(id, item.origin);
+        // Keep the display model intact and restrict only the join to submitted records.
+        for (const id of disputedIds) {
+          const origin = origins.get(id);
+          const claims = Array.isArray(origin) ? origin : origin?.kind === "event" ? [origin] : null;
+          if (claims) origins.set(id, { kind: "disputed", claims });
+        }
         const detail: ModelState = {
           builtFor: sessionKey,
           model: full,
