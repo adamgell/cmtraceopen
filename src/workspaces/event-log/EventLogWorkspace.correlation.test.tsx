@@ -689,6 +689,77 @@ describe("the scope of a session published after a hidden event arrived during i
     }
   });
 
+  it.each(["record", "entry"] as const)("checks chain scope when an untimed %s log claims event one's position", async (kind) => {
+    const { EvtxTimeline } = await import("./EvtxTimeline");
+    const { recordLinkStatus } = await import("./evtx-origin-links");
+    const first = { ...recordFor(1), timestampEpoch: null };
+    const second = recordFor(2);
+    const entry = { ...logEntry(7), timestamp: null, component: null };
+    const archive = {
+      ...recordFor(7), originKind: "log" as const, timestampEpoch: null, message: entry.message,
+      channel: entry.filePath, sourceLabel: entry.filePath, provider: "", computer: "", eventId: 0,
+    };
+    const disputed = kind === "record";
+    const records = disputed ? [first, second, archive] : [first, second];
+    const entries = disputed ? [] : [entry];
+    const { columnConfig } = useEvtxStore.getState();
+    useEvtxStore.setState({
+      records, selectedChannels: new Set(["System", entry.filePath]), loadedChannels: new Set(["System", entry.filePath]),
+      columnConfig: { ...columnConfig, order: ["links", ...columnConfig.order.filter((id) => id !== "links")] },
+    });
+    useLogStore.setState({ entries });
+    const reply = scopedResult(`mixed-${kind}`, { records, entries });
+    requireFixture(reply.initialPage.unplacedPreview[1]).logInput = { kind, ordinal: 0 };
+    mocks.buildAnalysis.mockResolvedValueOnce(reply);
+    render(<EventLogWorkspace />);
+    const links = () => vi.mocked(EvtxTimeline).mock.lastCall?.[0]?.linkCounts;
+    await waitFor(() => expect(links()?.counts.get(second)).toBe(1));
+    const result = requireFixture(links());
+    const linked = { kind: "linked", count: 1, atLeast: false };
+    expect.soft(recordLinkStatus(result, first)).toEqual(disputed ? { kind: "unknown" } : linked);
+    expect(recordLinkStatus(result, second)).toEqual(linked);
+
+    fireEvent.click(tab("Correlation"));
+    const filter = await screen.findByRole("button", { name: "Filter table to chain" });
+    await waitFor(() => expect(filter).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(filter);
+    const scope = requireFixture(useEvtxStore.getState().recordScope);
+    expect.soft(scope.records).toEqual(new Set(disputed ? [second] : [first, second]));
+    expect(scope.counts.unresolved ?? 0).toBe(disputed ? 1 : 0);
+  });
+
+  it.each([4, 1])("withholds the untimed message when placed event %i also claims its position", async (n) => {
+    const first = { ...recordFor(1), timestampEpoch: null };
+    const independent = { ...recordFor(3), timestampEpoch: null };
+    const records = [first, recordFor(2), independent, { ...recordFor(n), id: 4 }];
+    useEvtxStore.setState({ records });
+    const reply = scopedResult(`placed-claim-${n}`, { records, entries: [] });
+    const claimant = requireFixture(reply.initialPage.items.find(({ origin }) => timelineOriginId(origin) === rid(n)));
+    Object.assign(claimant.origin, { inputOrdinal: 0 });
+    for (const row of reply.initialPage.unplacedPreview) {
+      row.messageProjected = true;
+      row.message = "Message omitted by the analysis transport limit";
+    }
+    mocks.buildAnalysis.mockResolvedValueOnce(reply);
+    render(<EventLogWorkspace />);
+    fireEvent.click(tab("Correlation"));
+    if (n === 1) {
+      await screen.findByRole("figure", { name: /^Lane plot for / });
+      fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(2);
+      fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
+      expect.soft(useEvtxStore.getState().selectedRecordId).toBe(2);
+    }
+    fireEvent.click(await screen.findByRole("option", { name: /^Not placed/ }));
+    const list = await screen.findByRole("list", { name: "Unplaced entries" });
+    const [contested, other] = within(list).getAllByRole("listitem");
+    const show = { name: "Show full message" };
+    const row = within(requireFixture(other));
+    fireEvent.click(await row.findByRole("button", show));
+    expect(row.getByRole("region", { name: "Full message" })).toHaveTextContent(independent.message);
+    expect(within(requireFixture(contested)).queryByRole("button", show)).toBeNull();
+  });
+
   it("expands reversed unplaced Windows twins by submitted ordinal through the workspace", async () => {
     const first = { ...recordFor(1), timestampEpoch: null, message: "Enrollment failed" };
     const message = `${first.message}\n${"界".repeat(3 * 1024 * 1024)}\nEnrollment succeeded`;
