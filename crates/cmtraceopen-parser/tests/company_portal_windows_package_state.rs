@@ -589,7 +589,9 @@ fn absence_scopes(document: &serde_json::Value) -> Vec<PackageScope> {
 
 #[test]
 fn package_state_missing_or_contradictory_capture_evidence_is_unassessable() {
-    use PackageStateFindingKind::{IncompleteQuery, MalformedCapture, PackageAbsentFromCapturedScope};
+    use PackageStateFindingKind::{
+        IncompleteQuery, MalformedCapture, PackageAbsentFromCapturedScope,
+    };
 
     let mut missing_packages = package_document(ABSENT_AFTER_COMPLETE_CAPTURE);
     let mut missing_source = missing_packages.clone();
@@ -610,7 +612,10 @@ fn package_state_missing_or_contradictory_capture_evidence_is_unassessable() {
         ("completed with error", failed),
     ] {
         let findings = parse_package_state_findings(&document.to_string(), &[]);
-        assert!(of_kind(&findings, PackageAbsentFromCapturedScope).is_empty(), "{case}");
+        assert!(
+            of_kind(&findings, PackageAbsentFromCapturedScope).is_empty(),
+            "{case}"
+        );
         assert!(
             findings
                 .iter()
@@ -634,7 +639,26 @@ fn package_state_absence_requires_json_provenance_and_a_recognized_scope() {
     }
     let mut unknown = empty;
     unknown["capture"]["scopeCoverage"][0]["scope"] = "futureScope".into();
+    let saved = serde_json::to_value(parse(&unknown.to_string())).expect("capture");
+    assert_eq!(saved["capture"]["scopeCoverage"][0]["scope"], "futureScope");
     assert!(absence_scopes(&unknown).is_empty());
+}
+
+fn assert_installed_registration_round_trip(document: &serde_json::Value) {
+    let capture = parse(&document.to_string());
+    let serialized = serde_json::to_string(&capture).expect("serialize registration");
+    let saved = package_document(&serialized);
+    let row = &document["packages"][0];
+    let restored = &saved["packages"][0];
+    assert_eq!(restored["fullName"], row["fullName"]);
+    assert_eq!(restored["scopes"], row["scopes"]);
+    if let Some(app) = row.get("app") {
+        assert_eq!(&restored["app"], app);
+    }
+    let findings = parse_package_state_findings(&serialized, &[]);
+    let installed = of_kind(&findings, PackageStateFindingKind::PackageInstalled);
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].evidence[0].package_index, Some(0));
 }
 
 #[test]
@@ -648,6 +672,7 @@ fn package_state_uncertain_registration_scope_cannot_prove_absence() {
         serde_json::json!(["currentUser", "futureScope"]),
     ] {
         document["packages"][0]["scopes"] = scopes;
+        assert_installed_registration_round_trip(&document);
         assert!(absence_scopes(&document).is_empty());
     }
 }
@@ -659,9 +684,16 @@ fn package_state_unclassified_registration_cannot_prove_company_portal_absence()
         .as_object_mut()
         .expect("package")
         .remove("app");
+    assert_installed_registration_round_trip(&document);
     assert!(absence_scopes(&document).is_empty());
     document["packages"][0]["app"] = "futureApp".into();
+    assert_installed_registration_round_trip(&document);
     assert!(absence_scopes(&document).is_empty());
+
+    let mut independent = document.clone();
+    independent["capture"]["scopeCoverage"][1] =
+        serde_json::json!({"scope": "allUsers", "status": "complete", "detail": null});
+    assert_eq!(absence_scopes(&independent), vec![PackageScope::AllUsers]);
 
     let both = parse(INSTALLED_BOTH);
     let authenticator = both.rows_for_app(&PortalApp::Authenticator)[0].1;
