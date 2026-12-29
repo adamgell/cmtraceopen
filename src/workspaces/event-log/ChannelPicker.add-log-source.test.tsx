@@ -138,6 +138,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  useEvtxStore.setState({ timeRange: null, filterSearch: "", filterSearchDraft: null });
   vi.unstubAllGlobals();
   clearAllTabSnapshots();
 });
@@ -180,6 +181,36 @@ describe("adding a text log from the channel pane", () => {
       "3 entries",
       "1 entry",
     ]);
+  });
+
+  it("counts only entries inside the brush and updates a rejected add's status when cleared", async () => {
+    render(<ChannelPicker />);
+    await add("Add log file\u2026", [IME, MSI, CBS]);
+    const pane = within(section());
+    const { setTimeRange } = useEvtxStore.getState();
+    act(() => { setTimeRange({ startMs: 1_002, endMs: 1_003 }); });
+    await add("Add log file\u2026", ["C:\\exports\\Policy.reg"]);
+
+    expect(pane.getByRole("alert")).toHaveTextContent("Policy.reg is a registry file");
+    expect.soft(pane.getByRole("status")).toHaveTextContent("2 text logs are now correlated.");
+    expect.soft(pane.queryByTitle(MSI)).not.toBeInTheDocument();
+    expect.soft(pane.getByTitle(IME)).toHaveTextContent("1 entry");
+    expect.soft(pane.getByTitle(CBS)).toHaveTextContent("1 entry");
+
+    act(() => { setTimeRange(null); });
+    expect(pane.getByRole("status")).toHaveTextContent("3 text logs are now correlated.");
+    expect(pane.getByTitle(IME)).toHaveTextContent("3 entries");
+    expect(pane.getByTitle(MSI)).toHaveTextContent("1 entry");
+    expect(pane.getByTitle(CBS)).toHaveTextContent("2 entries");
+  });
+
+  it("lists only logs matched by the applied source query", async () => {
+    render(<ChannelPicker />);
+    await add("Add log file\u2026", [IME, CBS]);
+    const pane = within(section());
+    act(() => useEvtxStore.getState().setFilterSearch("source:cbs.log"));
+    expect(pane.getByTitle(CBS)).toHaveTextContent("2 entries");
+    expect(pane.queryByTitle(IME)).not.toBeInTheDocument();
   });
 
   it("announces the failed add and still lists the earlier correlated log", async () => {
