@@ -553,6 +553,39 @@ describe("UnifiedTimelineView", () => {
       return { ...source(entry), inputRecords: [record, archive], inputEntries: [log] };
     }
 
+    it("withdraws an open untimed original when a later visible page claims its record position", async () => {
+      const placed = timeline.items[0];
+      if (placed.origin.kind !== "event") throw new Error("Expected the placed event fixture");
+      const props = timelineSessionProps({ ...timeline,
+        items: [{ ...placed, origin: { ...placed.origin, inputOrdinal: 1 } }],
+        unplaced: [projected],
+      }, 2);
+      const request = deferred<ReturnType<typeof timelinePage>>();
+      const next = timelinePage(props.status, 1);
+      next.items[0].origin = { ...placed.origin, inputOrdinal: 0, recordId: 1235,
+        stableId: placed.origin.stableId.replace("record1234", "record1235") };
+      props.loadPage.mockReturnValue(request.promise);
+      const timed = { ...record, id: 2, timestampEpoch: placed.timestampMs, message: placed.message,
+        provider: placed.origin.provider, channel: placed.origin.channel, eventId: placed.origin.eventId,
+        computer: placed.origin.machine ?? "" };
+      const later = { ...timed, id: 3, eventRecordId: 1235, eventRecordIdText: "1235",
+        timestampEpoch: next.items[0].timestampMs, message: next.items[0].message };
+      const { container } = render(<UnifiedTimelineView {...props} inputRecords={[record, timed, later]} />);
+      expect(props.loadPage).toHaveBeenCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(record.message);
+
+      await act(async () => {
+        request.resolve(next);
+        await request.promise;
+      });
+      expect(await screen.findByText(next.items[0].message)).toBeVisible();
+      expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /full message/i })).toBeNull();
+      expect(screen.getByText(projected.message)).toBeVisible();
+      expect(container.textContent).not.toContain(record.message);
+    });
+
     it("withholds untimed event text when a placed event claims its record position", () => {
       const placed = timeline.items[0];
       if (placed.origin.kind !== "event") throw new Error("Expected the placed event fixture");
