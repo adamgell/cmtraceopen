@@ -445,10 +445,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       edges: LoadedEdges,
       items: readonly TimelineItem[],
       maskingInputs: readonly Pick<TimelineItem, "origin">[] = items,
+      pendingEnrollment?: LoadedLinkedItems["pendingEnrollment"],
     ) =>
       buildCorrelationChains({
         items,
         maskingInputs,
+        pendingEnrollment,
         timelineEdges: edges.edges,
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
@@ -658,7 +660,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         // Pending and ambiguous occurrences can still identify sensitive text on a placed peer.
         const full = build(loadedEdges, unambiguousItems, [
           ...linked.items, ...initialPage.items, ...initialPage.unplacedPreview,
-        ]);
+        ], linked.pendingEnrollment);
         const itemsById = itemsByOriginId(unambiguousItems);
         for (const [id, item] of itemsById) origins.set(id, item.origin);
         // Keep the display model intact and restrict only the join to submitted records.

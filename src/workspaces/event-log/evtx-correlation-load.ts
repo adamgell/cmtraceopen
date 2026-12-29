@@ -349,6 +349,8 @@ export interface LoadedLinkedItems {
   pendingIds: string[];
   /** Positions observed in validated but unretained event rows can only veto joins. */
   pendingOrdinals: ReadonlySet<number>;
+  /** Masking only. A null value means the pending event has no single bounded enrollment GUID. */
+  pendingEnrollment: ReadonlyMap<string, string | null>;
   complete: boolean;
   checkedIds: number;
   totalIds: number;
@@ -446,12 +448,24 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   let retainedBytes = 0;
 
   const pendingOrdinals = new Set<number>();
+  const pendingEnrollment = new Map<string, string | null>();
   function notePending(rows: readonly TimelineItem[], start = 0) {
     for (let i = start; i < rows.length; i++) {
       const origin = rows[i]?.origin;
-      if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
-        pendingOrdinals.add(origin.inputOrdinal);
-      }
+      if (origin?.kind !== "event") continue;
+      if (origin.inputOrdinal !== undefined) pendingOrdinals.add(origin.inputOrdinal);
+
+      const { stableId, enrollmentId, identityConflicts } = origin;
+      const conflicted = identityConflicts?.includes("enrollmentId");
+      if (!enrollmentId && !conflicted) continue;
+      // Retain at most one GUID per requested ID, even across an unfinished duplicate group.
+      const value = enrollmentId && enrollmentId.length <= 38
+        ? enrollmentId.trim().replace(/^\{|\}$/g, "").toLowerCase()
+        : "";
+      const previous = pendingEnrollment.get(stableId);
+      const known = !conflicted && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value) &&
+        (previous === undefined || previous === value);
+      pendingEnrollment.set(stableId, known ? value : null);
     }
   }
 
@@ -463,7 +477,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     notePending(items, retainedItems);
     return {
       items: retainedItems === items.length ? items : items.slice(0, retainedItems),
-      notFoundIds, complete, pendingIds: ids.slice(checkedIds), pendingOrdinals,
+      notFoundIds, complete, pendingIds: ids.slice(checkedIds), pendingOrdinals, pendingEnrollment,
       checkedIds, totalIds: ids.length, retainedBytes, stoppedBy, error,
     };
   };

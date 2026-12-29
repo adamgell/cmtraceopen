@@ -84,6 +84,8 @@ export interface CorrelationChainInput {
   items: readonly TimelineItem[];
   /** All loaded occurrences for masking only, including rows without a verified position. */
   maskingInputs?: readonly Pick<TimelineItem, "origin">[];
+  /** Enrollment evidence from validated pending rows discarded by the item loader. */
+  pendingEnrollment?: ReadonlyMap<string, string | null>;
   /**
    * The edges that were loaded. The backend reply carries a bounded preview (at most 100 edges
    * within a byte budget), so this can be a prefix of the session's edges.
@@ -729,6 +731,9 @@ export function buildCorrelationChains(
 ): CorrelationChainModel {
   // A duplicate can replace either a known value or an unresolved conflict.
   const enrollmentByOrigin = new Map<string, (string | null)[]>();
+  for (const [id, value] of input.pendingEnrollment ?? []) {
+    enrollmentByOrigin.set(id, [value]);
+  }
   for (const { origin } of input.maskingInputs ?? input.items) {
     if (origin.kind !== "event") continue;
     const conflicted = origin.identityConflicts?.includes("enrollmentId");
