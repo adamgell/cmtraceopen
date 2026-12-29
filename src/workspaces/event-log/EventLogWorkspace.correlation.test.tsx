@@ -52,7 +52,7 @@ vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
 vi.mock("./ChannelPicker", () => ({ ChannelPicker: () => null }));
 vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
-vi.mock("./EvtxTimeline", () => ({ EvtxTimeline: () => null }));
+vi.mock("./EvtxTimeline", () => ({ EvtxTimeline: vi.fn(() => null) }));
 vi.mock("./EvtxInsightsRail", () => ({
   EvtxInsightsRail: (props: unknown) => mocks.rail(props) ?? null,
 }));
@@ -1220,6 +1220,48 @@ describe("the Correlation view in the workspace", () => {
     expect(screen.getByTestId("correlation-notices")).toHaveTextContent(
       "Links and strengths are computed over the 2 events visible.",
     );
+  });
+
+  it("withholds a linked record when an unlinked first-page event claims its submitted position", async () => {
+    const { EvtxTimeline } = await import("./EvtxTimeline");
+    const first = recordFor(1);
+    const second = recordFor(2);
+    const other = recordFor(3);
+    const hidden = { ...first, id: 8, level: "Warning" as const };
+    const records = [second, first, other];
+    const { columnConfig } = useEvtxStore.getState();
+    useEvtxStore.setState({
+      records: [hidden, ...records], filterLevels: new Set(["Information"]),
+      columnConfig: { ...columnConfig, order: ["links", ...columnConfig.order.filter((id) => id !== "links")] },
+    });
+    const reply = scopedResult("contested-position", { records, entries: [] });
+    const claimant = requireFixture(reply.initialPage.items.find(({ origin }) => timelineOriginId(origin) === rid(3)));
+    Object.assign(claimant.origin, { inputOrdinal: 1 });
+    mocks.buildAnalysis.mockResolvedValueOnce(reply);
+    render(<EventLogWorkspace />);
+    const { recordLinkStatus } = await import("./evtx-origin-links");
+    const links = () => vi.mocked(EvtxTimeline).mock.lastCall?.[0]?.linkCounts;
+    await waitFor(() => expect(links()?.counts.get(second)).toBe(1));
+    const result = requireFixture(links());
+    expect(mocks.buildAnalysis.mock.calls[0]![0].records).toEqual(records);
+    expect.soft(recordLinkStatus(result, first)).toEqual({ kind: "unknown" });
+    expect(result.counts.has(hidden)).toBe(false);
+
+    fireEvent.click(tab("Correlation"));
+    await screen.findByRole("figure", { name: /^Lane plot for / });
+    const filter = screen.getByRole("button", { name: "Filter table to chain" });
+    await waitFor(() => expect(filter).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(2)}"]`)));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(second.id);
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBe(second.id);
+    fireEvent.click(filter);
+    const scope = useEvtxStore.getState().recordScope;
+    expect(scope?.kind).toBe("chain");
+    expect(scope?.records.has(second)).toBe(true);
+    expect(scope?.records.has(hidden)).toBe(false);
+    expect(scope?.records.has(other)).toBe(false);
+    expect(scope?.records.has(first)).toBe(false);
   });
 
   it("keeps a hidden twin out of the chain using the session input order", async () => {
