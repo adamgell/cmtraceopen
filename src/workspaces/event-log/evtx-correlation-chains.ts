@@ -82,6 +82,10 @@ export interface ChainFindingCoverage {
 export interface CorrelationChainInput {
   /** Placed timeline items, used for titles, spans and member order. */
   items: readonly TimelineItem[];
+  /** All loaded occurrences for masking only, including rows without a verified position. */
+  maskingInputs?: readonly Pick<TimelineItem, "origin">[];
+  /** Masking evidence from validated lookups of this first page, including earlier attempts. */
+  enrollmentMasks?: ReadonlyMap<string, string | null>;
   /**
    * The edges that were loaded. The backend reply carries a bounded preview (at most 100 edges
    * within a byte budget), so this can be a prefix of the session's edges.
@@ -134,8 +138,12 @@ export interface CorrelationChain {
   title: string | null;
   /** The original title came from an event with known or conflicting enrollment IDs. */
   titleEnrollmentSensitive?: true;
+  /** Source and UTF-16 offset of a genuine message-head cut, excluding the added dots. */
+  titleCut?: { id: string; offset: number; ambiguous?: true };
   /** Masking evidence from every occurrence, including duplicates omitted from the view. */
   copyEnrollment?: { ids: string[]; conflicted: boolean };
+  /** Shared masking evidence only. Never contributes timeline keys or chain members. */
+  revisionEnrollmentIds?: ReadonlySet<string>;
 }
 
 /** One reduced exact or candidate pair: the unit the links index counts partners from. */
@@ -148,6 +156,8 @@ export interface CorrelationLinkedPair {
 }
 
 export interface CorrelationChainModel {
+  /** Members affected by a directly observed enrollment conflict, before the display limit. */
+  enrollmentConflictMembers?: ReadonlySet<string>;
   /** Ordered rows, capped at `CORRELATION_CHAIN_RENDER_LIMIT`. */
   chains: CorrelationChain[];
   /** Rows before the 100-row render cap. This is NOT about edges that were never loaded. */
@@ -420,7 +430,7 @@ class DisjointSet {
   }
 }
 
-function messageHead(message: string): string {
+function messageHead(message: string): { head: string; cut?: number } {
   const line =
     message
       .split(/\r?\n/)
@@ -428,9 +438,9 @@ function messageHead(message: string): string {
       .find((part) => part !== "") ?? "";
   // Count code points, not UTF-16 units, so a cut never lands inside a surrogate pair.
   const points = Array.from(line);
-  return points.length > TITLE_HEAD_LIMIT
-    ? `${points.slice(0, TITLE_HEAD_LIMIT - 3).join("")}...`
-    : line;
+  if (points.length <= TITLE_HEAD_LIMIT) return { head: line };
+  const prefix = points.slice(0, TITLE_HEAD_LIMIT - 3).join("");
+  return { head: `${prefix}...`, cut: message.indexOf(line) + prefix.length };
 }
 
 /**
@@ -447,7 +457,7 @@ function itemLabel(item: TimelineItem): string {
 function derivedTitle(
   memberIds: readonly string[],
   itemsById: ReadonlyMap<string, TimelineItem>,
-): Pick<CorrelationChain, "title" | "titleEnrollmentSensitive"> {
+): Pick<CorrelationChain, "title" | "titleEnrollmentSensitive" | "titleCut"> {
   let bestId: string | null = null;
   let best: TimelineItem | null = null;
   for (const id of memberIds) {
@@ -471,15 +481,15 @@ function derivedTitle(
       bestId = id;
     }
   }
-  if (best === null) return { title: null };
-  const head = messageHead(best.message);
+  if (best === null || bestId === null) return { title: null };
+  const { head, cut } = messageHead(best.message);
   if (head === "") return { title: itemLabel(best) };
   const title = `${itemLabel(best)} · ${head}`;
   const { origin } = best;
   if (origin.kind === "event" && (origin.enrollmentId || origin.identityConflicts?.includes("enrollmentId"))) {
     return { title, titleEnrollmentSensitive: true };
   }
-  return { title };
+  return cut === undefined ? { title } : { title, titleCut: { id: bestId, offset: cut } };
 }
 
 /**
@@ -647,11 +657,15 @@ export function linkedTimelinePairs(observations: readonly Relation[]): [string,
   return pairs;
 }
 
-export function itemsByOriginId(items: readonly TimelineItem[]): Map<string, TimelineItem> {
+export function itemsByOriginId(
+  items: readonly TimelineItem[],
+  differingMessages?: Set<string>,
+): Map<string, TimelineItem> {
   const itemsById = new Map<string, TimelineItem>();
   for (const item of items) {
     const id = timelineOriginId(item.origin);
     const existing = itemsById.get(id);
+    if (existing !== undefined && existing.message !== item.message) differingMessages?.add(id);
     itemsById.set(id, existing === undefined ? item : preferItem(existing, item));
   }
   return itemsById;
@@ -727,7 +741,10 @@ export function buildCorrelationChains(
 ): CorrelationChainModel {
   // A duplicate can replace either a known value or an unresolved conflict.
   const enrollmentByOrigin = new Map<string, (string | null)[]>();
-  for (const { origin } of input.items) {
+  for (const [id, value] of input.enrollmentMasks ?? []) {
+    enrollmentByOrigin.set(id, [value]);
+  }
+  for (const { origin } of input.maskingInputs ?? input.items) {
     if (origin.kind !== "event") continue;
     const conflicted = origin.identityConflicts?.includes("enrollmentId");
     if (!origin.enrollmentId && !conflicted) continue;
@@ -737,7 +754,8 @@ export function buildCorrelationChains(
     if (conflicted) values.push(null);
     enrollmentByOrigin.set(id, values);
   }
-  const itemsById = itemsByOriginId(input.items);
+  const differingMessages = new Set<string>();
+  const itemsById = itemsByOriginId(input.items, differingMessages);
   const { components, links, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges);
   const rows: CorrelationChain[] = [];
   for (const componentRelations of components.values()) {
@@ -785,9 +803,18 @@ export function buildCorrelationChains(
   for (const row of rows) counts[row.strength] += 1;
 
   const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
+  for (const chain of chains) {
+    if (chain.titleCut && differingMessages.has(chain.titleCut.id)) chain.titleCut.ambiguous = true;
+  }
+  const affected = new Set<string>();
   if (enrollmentByOrigin.size > 0) {
-    for (const chain of chains) {
-      const values = chain.memberIds.flatMap((id) => enrollmentByOrigin.get(id) ?? []);
+    for (const [index, chain] of rows.entries()) {
+      const members = [...chain.memberIds, ...chain.unresolvedMemberIds];
+      const values = members.flatMap((id) => enrollmentByOrigin.get(id) ?? []);
+      if (values.includes(null)) {
+        for (const id of members) affected.add(id);
+      }
+      if (index >= chains.length) continue;
       if (values.length === 0) continue;
       chain.copyEnrollment = {
         ids: uniqueSortedStrings(values.filter((value): value is string => value !== null)),
@@ -800,6 +827,7 @@ export function buildCorrelationChains(
     input.totalTimelineEdges >= 0;
   return {
     chains,
+    ...(affected.size ? { enrollmentConflictMembers: affected } : {}),
     totalCount: rows.length,
     omittedCount: rows.length - chains.length,
     edgeInputComplete:

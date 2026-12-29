@@ -55,6 +55,8 @@ import {
   CorrelationLoadCancelled,
   DEFAULT_CORRELATION_LOAD_DEPS,
   edgeEndpointIds,
+  enrollmentGuid,
+  rememberEnrollment,
   knownTotal,
   loadAnalysisEdges,
   loadGapSources,
@@ -309,7 +311,11 @@ const EMPTY_RUN: RunState = {
 
 /** What a session has already given, so toggling `needItems` does not reload the edges. */
 interface SessionCache {
+  key: string;
   page: EventLogAnalysisTimelinePage;
+  /** Masking evidence survives a shorter retry even when its earlier rows are released. */
+  enrollmentMasks: Map<string, string | null>;
+  revisionEnrollment: { ids: Set<string>; affected: Set<string> };
   edges?: LoadedEdges & { remainingBytes: number };
   counts?: ModelState & { sourceBytes: number };
   items?: LoadedLinkedItems;
@@ -358,6 +364,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   const [retryNonce, setRetryNonce] = useState(0);
   const generationRef = useRef(0);
   const cacheRef = useRef<SessionCache | null>(null);
+  const masksRef = useRef<Pick<SessionCache, "key" | "enrollmentMasks" | "revisionEnrollment"> | null>(null);
   // Outstanding replies can retain pages across a gap or a replacement first page.
   const loadsRef = useRef(new Map<string, Promise<void>>());
   const retryRef = useRef(false);
@@ -382,8 +389,14 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       generationRef.current += 1;
     };
 
+    // A pending gap can temporarily hide both the status and the first page.
+    const publishedKey = sessionKeyOf(status);
+    if ((publishedKey !== null || !pending) && masksRef.current?.key !== publishedKey) {
+      masksRef.current = null;
+    }
+
     if (!enabled) {
-      if (key === null || cacheRef.current?.page !== initialPage) cacheRef.current = null;
+      if (key === null || cacheRef.current?.key !== key || cacheRef.current.page !== initialPage) cacheRef.current = null;
       // A failed origin or gap read can reuse edges retained at the byte limit.
       const cache = cacheRef.current;
       const gaps = cache?.counts?.gaps;
@@ -407,7 +420,14 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       return stop;
     }
 
-    if (cacheRef.current?.page !== initialPage) cacheRef.current = { page: initialPage };
+    if (cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) {
+      if (masksRef.current?.key !== key) {
+        masksRef.current = {
+          key, enrollmentMasks: new Map(), revisionEnrollment: { ids: new Set(), affected: new Set() },
+        };
+      }
+      cacheRef.current = { ...masksRef.current, page: initialPage };
+    }
     const cache = cacheRef.current;
     if (retryRef.current) {
       retryRef.current = false;
@@ -436,13 +456,32 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       complete: loaded.complete,
       error: loaded.error,
     });
-    const build = (edges: LoadedEdges, items: readonly TimelineItem[]) =>
-      buildCorrelationChains({
+    const build = (
+      edges: LoadedEdges,
+      items: readonly TimelineItem[],
+      maskingInputs: readonly Pick<TimelineItem, "origin">[] = items,
+    ) => {
+      const model = buildCorrelationChains({
         items,
+        maskingInputs,
+        enrollmentMasks: cache.enrollmentMasks,
         timelineEdges: edges.edges,
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
       });
+      const { ids, affected } = cache.revisionEnrollment;
+      for (const id of model.enrollmentConflictMembers ?? []) affected.add(id);
+      // A shorter retry can leave the same GUID in a surviving key, title or evidence row.
+      // Retained masks never contribute a member or a link to the new model.
+      for (const chain of model.chains) {
+        if (ids.size) chain.revisionEnrollmentIds = ids;
+        if (affected.size && (chain.memberIds.some((id) => affected.has(id)) ||
+            chain.unresolvedMemberIds.some((id) => affected.has(id)))) {
+          chain.copyEnrollment = { ids: chain.copyEnrollment?.ids ?? [], conflicted: true };
+        }
+      }
+      return model;
+    };
     // From this run's own page and status, so the evidence belongs to the model it is stored with.
     const preview = initialPage.unplacedPreview;
     const unplacedList: UnplacedListInput = { items: preview, total: unplacedTotal };
@@ -488,6 +527,25 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: null,
     }));
 
+    // Remember the first page before the settle delay. A replacement page
+    // for this revision may omit an origin whose edge arrives later.
+    const enrollmentIds = cache.revisionEnrollment.ids;
+    const validPreview = matchesCorrelationPage(status, initialPage);
+    let accepted: Readonly<LoadedEdges["edges"]> = [];
+    const rememberEdges = (rows: typeof accepted) => {
+      for (const { key } of rows) {
+        if (key.kind !== "enrollmentId") continue;
+        const id = enrollmentGuid(key.value);
+        if (id) enrollmentIds.add(id);
+      }
+    };
+    if (validPreview) {
+      const evidence = { enrollmentMasks: cache.enrollmentMasks, enrollmentIds };
+      rememberEnrollment(initialPage.items, evidence);
+      rememberEnrollment(initialPage.unplacedPreview, evidence);
+      accepted = cache.edges?.edges ?? initialPage.edgesPreview;
+      rememberEdges(accepted);
+    }
     const loads = loadsRef.current;
     const previousLoad = loads.get(sessionKey);
     const load = (async () => {
@@ -511,7 +569,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             if (cancelled()) return;
           }
           const budget = { remaining: EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT };
-          const loaded = await loadAnalysisEdges({ status, initialPage, isCancelled: cancelled, deps, budget });
+          const loaded = await loadAnalysisEdges({
+            status, initialPage, isCancelled: cancelled, deps, budget,
+            onValidatedPage: validPreview ? rememberEdges : undefined,
+            onAccepted: validPreview ? (rows) => { accepted = rows; } : undefined,
+          });
           if (cancelled()) return;
           edges = { ...loaded, remainingBytes: budget.remaining };
           cache.edges = edges;
@@ -597,6 +659,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             status,
             initialPage,
             wantedIds,
+            enrollmentMasks: cache.enrollmentMasks,
+            enrollmentIds: cache.revisionEnrollment.ids,
             byteBudget: available - counts.sourceBytes,
             isCancelled: cancelled,
             onProgress: (progress) => update({
@@ -642,7 +706,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         const unambiguousItems = resolvedItems.filter(
           ({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))),
         );
-        const full = build(loadedEdges, unambiguousItems);
+        // The lookup already recorded every validated occurrence, including discarded rows.
+        const full = build(loadedEdges, unambiguousItems, [
+          ...initialPage.items, ...initialPage.unplacedPreview,
+        ]);
         const itemsById = itemsByOriginId(unambiguousItems);
         for (const [id, item] of itemsById) origins.set(id, item.origin);
         markDisputedOrigins(origins, resolvedItems, initialPage.items, initialPage.unplacedPreview, linked.pendingOrdinals);
@@ -682,6 +749,16 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           nextScan: null,
           error: { key: sessionKey, message: error instanceof Error ? error.message : String(error) },
         });
+      } finally {
+        // The next load waits for this one. Preserve conflict membership even
+        // when cancellation prevented the counts or detail model from publishing.
+        if (cancelled() && accepted.length && Array.from(cache.enrollmentMasks.values()).includes(null)) {
+          const model = buildCorrelationChains({
+            items: [], enrollmentMasks: cache.enrollmentMasks,
+            timelineEdges: accepted, totalTimelineEdges: accepted.length, findings: NO_FINDINGS,
+          });
+          for (const id of model.enrollmentConflictMembers ?? []) cache.revisionEnrollment.affected.add(id);
+        }
       }
     })();
     loads.set(sessionKey, load);

@@ -239,6 +239,10 @@ export async function loadGapSources(
 }
 
 export interface LoadEdgesInput {
+  /** Inspect each validated continuation for masking before applying the retention budget. */
+  onValidatedPage?: (edges: readonly TimelineCorrelationEdge[]) => void;
+  /** The retained prefix used to resolve conflicts if a later read is cancelled. */
+  onAccepted?: (edges: readonly TimelineCorrelationEdge[]) => void;
   budget?: RetentionBudget;
   /** Null while no session is published. */
   status: EventLogAnalysisSessionStatus | null;
@@ -311,9 +315,11 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     if (page.totalEdges !== total) {
       return result("The event-log analysis returned an inconsistent edge count.");
     }
+    input.onValidatedPage?.(page.edges);
     if (page.serializedBytes > budget.remaining) return result(budgetError, "budget");
     budget.remaining -= page.serializedBytes;
     edges.push(...page.edges);
+    input.onAccepted?.(edges);
     if (page.nextOffset === null) break;
     if (page.nextOffset <= offset) {
       return result("The event-log analysis returned a page that makes no progress.");
@@ -335,6 +341,9 @@ export interface LoadLinkedItemsInput {
   wantedIds: ReadonlySet<string>;
   isCancelled: () => boolean;
   onProgress?: (progress: LinkedItemsProgress) => void;
+  /** Accumulate validated masking evidence within one revision. Null marks a conflict. */
+  enrollmentMasks?: Map<string, string | null>;
+  enrollmentIds?: Set<string>;
   /** Most serialized bytes to retain. Defaults to the timeline cache bound. */
   byteBudget?: number;
   deps?: Partial<CorrelationLoadDeps>;
@@ -392,6 +401,29 @@ function originReplyCoversPreview(
   return true;
 }
 
+export function enrollmentGuid(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const bare = raw.trim().replace(/^\{|\}$/g, "").toLowerCase();
+  return bare.length === 36 && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(bare) ? bare : null;
+}
+
+export function rememberEnrollment(
+  rows: readonly Pick<TimelineItem, "origin">[],
+  { enrollmentMasks, enrollmentIds }: Pick<LoadLinkedItemsInput, "enrollmentMasks" | "enrollmentIds">,
+) {
+  if (!enrollmentMasks) return;
+  for (const { origin } of rows) {
+    if (origin.kind !== "event") continue;
+    const { stableId, enrollmentId, identityConflicts } = origin;
+    const conflicted = identityConflicts?.includes("enrollmentId");
+    if (!enrollmentId && !conflicted) continue;
+    const value = enrollmentGuid(enrollmentId);
+    if (value) enrollmentIds?.add(value);
+    const previous = enrollmentMasks.get(stableId);
+    enrollmentMasks.set(stableId, !conflicted && (previous === undefined || previous === value) ? value : null);
+  }
+}
+
 export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<LoadedLinkedItems> {
   const { status, initialPage, wantedIds, isCancelled } = input;
   if (isCancelled()) throw new CorrelationLoadCancelled();
@@ -412,6 +444,8 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     }
   }
 
+  const noteEnrollment = (rows: readonly Pick<TimelineItem, "origin">[]) => rememberEnrollment(rows, input);
+
   const result = (
     stoppedBy: LoadedLinkedItems["stoppedBy"] = null,
     error: string | null = null,
@@ -428,6 +462,12 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     return result(null, null, false);
   }
   if (ids.length === 0) return result();
+
+  // A shorter retry may omit a preview occurrence that the lookup never reached.
+  if (initialPage.offset === 0) {
+    noteEnrollment(initialPage.items);
+    noteEnrollment(initialPage.unplacedPreview);
+  }
 
   const byteBudget = input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT;
   const absorb = (
@@ -514,6 +554,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
       ) {
         return result("error", "The event-log analysis returned an invalid origin lookup.");
       }
+      noteEnrollment(page.items);
       if (retainedBytes + page.serializedBytes > byteBudget) {
         notePending(page.items);
         return result("budget");

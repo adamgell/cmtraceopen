@@ -126,6 +126,7 @@ const PROVEN = { scanComplete: true, unplacedListComplete: true, unplacedIds: ne
 
 function copyInput(chain: CorrelationChain, items: TimelineItem[], overrides: Partial<ChainCopyInput> = {}): ChainCopyInput {
   return {
+    privacy: "masked",
     chain,
     itemsById: mapOf(items),
     timeZoneMode: "utc",
@@ -547,6 +548,74 @@ describe("chainCopyText", () => {
     expect(text.toLowerCase()).not.toContain(guid.slice(0, 8));
   });
 
+  it.each(["literal dots", "clipped text", "clipped enrollment"] as const)("handles a title ending in three dots with revision enrollment evidence (%s)", (kind) => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const message = kind === "literal dots" ? "Waiting for service..."
+      : kind === "clipped text" ? "Waiting for service ".repeat(5)
+      : `${"x".repeat(64)}${guid.toUpperCase()} done`;
+    const pair = [requireFixture(items[0]), eventItem(2, T0 + 6_000, "error", message, 76)];
+    const chain = chainFor("exactPair", pair);
+    chain.revisionEnrollmentIds = new Set([guid]);
+    const title = chainTitle(chain);
+    expect(title).toBe(`76 · ${kind === "literal dots" ? message : message.slice(0, 77) + "..."}`);
+    const full = chainCopyText(copyInput(chain, pair, { privacy: "full" }));
+    const masked = chainCopyText(copyInput(chain, pair));
+    expect(full.split("\n")[0]).toBe(`Exact: ${title}`);
+    if (kind === "clipped enrollment") {
+      expect(title).toContain(guid.slice(0, 13).toUpperCase());
+      expect(masked.toLowerCase()).not.toContain(guid.slice(0, 8));
+    } else {
+      expect(masked.split("\n")[0]).toBe(`Exact: ${title}`);
+    }
+  });
+
+  it.each(["GUID", "word", "missing winner"] as const)("checks a one-character title cut after astral text (%s)", (kind) => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const prefix = `😀${"x".repeat(74)} `;
+    const message = `\n  ${prefix}${kind === "word" ? "Awaiting service" : guid.toUpperCase()}`;
+    const pair = [requireFixture(items[0]), eventItem(2, T0 + 6_000, "error", message, 76)];
+    const chain = chainFor("exactPair", pair);
+    chain.revisionEnrollmentIds = new Set([guid]);
+    const loaded = kind === "missing winner" ? pair.slice(0, 1) : pair;
+    const header = `Exact: 76 · ${prefix}A...`;
+    expect(chainCopyText(copyInput(chain, loaded, { privacy: "full" })).split("\n")[0]).toBe(header);
+    const masked = chainCopyText(copyInput(chain, loaded)).split("\n")[0];
+    if (kind === "word") expect(masked).toBe(header);
+    else expect(masked).toBe("Exact: [redacted]");
+  });
+
+  it("copies Full enrollment evidence from the loaded chain without expanding its preview", () => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const prefix = guid.padEnd(138, "x");
+    const loaded = [
+      eventItem(1, T0, "info", `${prefix}😀PRIVATE`, 72),
+      eventItem(2, T0 + 6_000, "error", `Failed {${guid.toUpperCase()}}`, 76),
+    ];
+    const timelineEdges = fixtureEdges("exactPair").map((edge) => ({
+      ...edge,
+      key: { kind: "enrollmentId" as const, value: guid },
+      evidence: edge.evidence.map((row) => ({ ...row, field: "enrollmentId", value: guid })),
+    }));
+    const model = buildCorrelationChains({
+      items: loaded, timelineEdges, totalTimelineEdges: timelineEdges.length, findings: [],
+    });
+    const chain = requireFixture(model.chains[0]);
+    const gaps = classifyCoverageGaps([{ source: rid(2) }], 1);
+    const full = chainCopyText(copyInput(chain, loaded, { privacy: "full", gaps }));
+    const masked = chainCopyText(copyInput(chain, loaded, { privacy: "masked", gaps }));
+    expect(full.split("\n")[0]).toBe(`Exact: ${chainTitle(chain)}`);
+    expect(full).toContain(`Key: enrollmentId ${guid}`);
+    expect(full).toContain(`[System]  ${prefix}😀…\n`);
+    expect(full).toContain(`[System]  Failed {${guid.toUpperCase()}}`);
+    expect(full).toContain(`72 · System: enrollmentId = ${guid}`);
+    expect(full).toContain(`76 · System: enrollmentId = ${guid}`);
+    expect(masked.toLowerCase()).not.toContain(guid.slice(0, 8));
+    for (const text of [full, masked]) {
+      expect(text).not.toContain("PRIVATE");
+      expect(text).toContain("A coverage gap affects an entry in this chain, so some links may be missing.");
+    }
+  });
+
   it("distinguishes the repeated local hour in correlation labels and copy while preserving UTC", () => {
     const start = Date.UTC(2026, 10, 1, 5, 30);
     const end = Date.UTC(2026, 10, 1, 6, 30);
@@ -683,6 +752,11 @@ describe("chainCopyText", () => {
     const text = chainCopyText(copyInput(chain, pair));
     expect(chainTitle(chain)).toContain(`${first} ${second}`);
     expect(conflicted.message).toBe(`${first} ${second}`);
+    const full = chainCopyText(copyInput(chain, pair, { privacy: "full" }));
+    expect(full.split("\n")[0]).toBe(`Exact: ${chainTitle(chain)}`);
+    expect(full).toContain(`[System]  ${first} ${second}\n`);
+    expect(full).toContain("Key: activityId x");
+    expect(full).toContain("76 · System: activityId = x");
     expect(text).toContain("Key: activityId x");
     expect(text).toContain("72 · System: activityId = x");
     expect(text).toContain("76 · System: activityId = x");
@@ -868,6 +942,24 @@ describe("chainCopyText", () => {
     expect(rows[0]).toContain(requireFixture(items[0]).message);
     expect(rows[0]).toMatch(/\bprojected\b/i);
     expect(rows[1]).not.toMatch(/\bprojected\b/i);
+  });
+
+  it.each([false, true])("protects a clipped enrollment title when a later duplicate replaces its source (same visible head: %s)", (sameHead) => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const peer = eventItem(1, T0, "info", "Auto MDM Enroll: started", 72);
+    if (peer.origin.kind !== "event") throw new Error("Expected an event");
+    peer.origin.enrollmentId = guid;
+    const original = eventItem(2, T0 + 6_000, "error", `${"x".repeat(64)}${guid.toUpperCase()}`, 76);
+    const head = original.message.slice(0, 77);
+    const later = eventItem(2, T0 + 9_000, "error", sameHead ? head.padEnd(original.message.length, "x") : "Later observation", 76);
+    const loaded = [peer, original, later];
+    const input = copyInput(chainFor("exactPair", loaded), loaded);
+    expect(input.itemsById.get(rid(2))).toBe(later);
+    expect(chainTitle(input.chain)).toBe(`76 · ${head}...`);
+    const full = chainCopyText({ ...input, privacy: "full" });
+    expect(full.split("\n")[0]).toBe(`Exact: 76 · ${head}...`);
+    expect(full).toContain(later.message);
+    expect(chainCopyText(input).split("\n")[0]).toBe("Exact: [redacted]");
   });
 
   it.each([true, false])("withholds the original enrollment title when a duplicate retains the conflict: %s", (retainsConflict) => {

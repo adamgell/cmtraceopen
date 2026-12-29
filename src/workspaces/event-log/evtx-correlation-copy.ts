@@ -10,11 +10,8 @@
  * unless `isProvenUnplaced` proves it (the scan finished and the id is on a complete unplaced
  * list). Anything else says "no loaded position", which is true whatever the reason.
  */
-import {
-  chainKeyEvidence,
-  type CorrelationChain,
-  type CorrelationChainStrength,
-} from "./evtx-correlation-chains";
+import type { ExportPrivacy } from "../../components/dialogs/ExportPrivacyDialog";
+import { chainKeyEvidence, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
 import { gapsClearCompleteness, type CorrelationGaps } from "./evtx-correlation-gaps";
 import {
   chainSequence,
@@ -277,6 +274,7 @@ export function whyStatement(
 // ---- copy as text -------------------------------------------------------------------------------
 
 export interface ChainCopyInput {
+  privacy: ExportPrivacy;
   chain: CorrelationChain;
   itemsById: ReadonlyMap<string, TimelineItem>;
   timeZoneMode: EvtxTimeZoneMode;
@@ -393,35 +391,55 @@ function indented(line: string): string {
 export function chainCopyText(input: ChainCopyInput): string {
   const { chain, itemsById, timeZoneMode } = input;
   const sequence = chainSequence(chain, itemsById);
-  const enrollmentIds = new Set<string>();
+  const enrollmentIds = new Set<string>(input.privacy === "full" ? undefined : chain.revisionEnrollmentIds);
   const remember = (id: string) => enrollmentIds.add(id.trim().replace(/^\{|\}$/g, "").toLowerCase());
-  for (const key of chain.keys) {
-    if (key.kind === "enrollmentId") remember(key.value);
-  }
   const enrollmentConflicts = new Set<string>();
-  let titleConflicted = false;
-  for (const id of chain.copyEnrollment?.ids ?? []) remember(id);
-  for (const entry of sequence.entries) {
-    const origin = itemsById.get(entry.id)?.origin;
-    if (origin?.kind !== "event") continue;
-    if (origin.enrollmentId) remember(origin.enrollmentId);
-    // Conflicting values are unavailable for individual masking.
-    if (origin.identityConflicts?.includes("enrollmentId")) {
-      enrollmentConflicts.add(entry.id);
-      if (entry.highestSeverity) titleConflicted = true;
+  let maskTitle = false;
+  let maskAllGuids = false;
+  if (input.privacy !== "full") {
+    maskTitle = chain.titleEnrollmentSensitive === true;
+    for (const key of chain.keys) {
+      if (key.kind === "enrollmentId") remember(key.value);
     }
+    for (const id of chain.copyEnrollment?.ids ?? []) remember(id);
+    for (const entry of sequence.entries) {
+      const origin = itemsById.get(entry.id)?.origin;
+      if (origin?.kind !== "event") continue;
+      if (origin.enrollmentId) remember(origin.enrollmentId);
+      // Conflicting values are unavailable for individual masking.
+      if (origin.identityConflicts?.includes("enrollmentId")) {
+        enrollmentConflicts.add(entry.id);
+        if (entry.highestSeverity) maskTitle = true;
+      }
+    }
+    // A peer can repeat an enrollment value absent from the conflicting origin.
+    maskAllGuids = enrollmentConflicts.size > 0 || chain.copyEnrollment?.conflicted === true;
   }
-  // A peer can repeat an enrollment value absent from the conflicting origin.
-  const maskAllGuids = enrollmentConflicts.size > 0 || chain.copyEnrollment?.conflicted === true;
   const maskEnrollment = (text: string) => maskRanges(text, enrollmentRanges(text, enrollmentIds, maskAllGuids));
 
   const lines: string[] = [];
-  // A derived title may already end partway through an enrollment GUID.
-  const title = chainTitle(chain);
-  const copiedTitle = chain.titleEnrollmentSensitive || titleConflicted ||
-    ((maskAllGuids || enrollmentIds.size > 0) && title.endsWith("..."))
-    ? "[redacted]"
-    : title;
+  // Check the original boundary so even one visible GUID character is protected.
+  if (!maskTitle && chain.titleCut && (maskAllGuids || enrollmentIds.size > 0)) {
+    const { id, offset } = chain.titleCut;
+    const source = itemsById.get(id)?.message;
+    // A duplicate can share the visible head but differ beyond the cut.
+    if (source === undefined || chain.titleCut.ambiguous) {
+      maskTitle = true;
+    } else {
+      // Include the longest native digest suffix as in the Sequence preview.
+      const radius = 35 + 56;
+      const from = Math.max(0, offset - radius);
+      const window = source.slice(from, offset + radius);
+      const cut = offset - from;
+      const fallbackCuts = new Set<number>();
+      for (let i = 0; i < window.length; i++) {
+        if (window[i] === "." && isFallbackCut(source, from + i)) fallbackCuts.add(i);
+      }
+      maskTitle = enrollmentRanges(window, enrollmentIds, maskAllGuids, fallbackCuts)
+        .some(({ start, end }) => start < cut && end > cut);
+    }
+  }
+  const copiedTitle = maskTitle ? "[redacted]" : chainTitle(chain);
   lines.push(`${STRENGTH_LABELS[chain.strength]}: ${copiedTitle}`);
   const evidence = chainKeyEvidence(chain);
   if (evidence.keys.length > 0) {
