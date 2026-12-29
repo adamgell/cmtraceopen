@@ -10,7 +10,7 @@ import { bundleOfSource } from "./evtx-collector-bundle";
 import { archiveRecordForEvidence } from "./evtx-insights-data";
 import { archivedIdentityMatches, type buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
-import { isEventOrigin, type UnifiedTimeline } from "./unified-timeline";
+import { isEventOrigin, type UnplacedItem } from "./unified-timeline";
 
 // Match diagnosis_display_text_prefix when a scalar boundary splits a masking token.
 function summaryCut(value: string, prefix: string) {
@@ -60,8 +60,27 @@ function clippedMessage(record: EvtxRecord): (() => string) | null {
   ).join("; ");
 }
 
+/** Check the entire received preview before either view limits the rows on display. */
+export function conflictingLogInputs(rows: readonly UnplacedItem[]): ReadonlySet<UnplacedItem> {
+  const first = new Map<string, UnplacedItem>();
+  const conflicts = new Set<UnplacedItem>();
+  for (const row of rows) {
+    const { logInput } = row;
+    if (row.origin.kind !== "log" || !logInput) continue;
+    const key = `${logInput.kind}:${logInput.ordinal}`;
+    const previous = first.get(key);
+    if (previous) {
+      conflicts.add(previous);
+      conflicts.add(row);
+    } else {
+      first.set(key, row);
+    }
+  }
+  return conflicts;
+}
+
 interface MessageInput {
-  row: UnifiedTimeline["unplaced"][number];
+  row: UnplacedItem;
   records: ReturnType<typeof buildOriginIndex> | undefined;
   entries: readonly LogEntry[] | undefined;
 }

@@ -25,7 +25,7 @@ import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import type { CorrelationSizes } from "./EvtxCorrelationLanes";
-import { FullMessage, standaloneLogEntry } from "./EvtxFullMessage";
+import { conflictingLogInputs, FullMessage, standaloneLogEntry } from "./EvtxFullMessage";
 import { buildOriginIndex } from "./evtx-origin-record";
 import { showArchiveRecord } from "./evtx-select-record";
 import { useArchiveActionKey, ARCHIVE_NO_MATCH, ARCHIVE_OPEN_FAILED } from "./useArchiveAction";
@@ -105,6 +105,7 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
   const inputRecords = source?.records;
   const records = useMemo(() => inputRecords && buildOriginIndex(inputRecords, inputRecords), [inputRecords]);
   const { cardSecondary } = useRailTextColors();
+  const conflicts = useMemo(() => conflictingLogInputs(list?.items ?? []), [list]);
   const view = useMemo(() => describeUnplaced(list), [list]);
   const copyRequest = useRef(0);
   useLayoutEffect(() => () => {
@@ -118,12 +119,12 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
   const inputEntries = source?.entries;
   const viewerRows = useMemo(() => view.rows.map((row, index) => {
     const item = list?.items[index];
-    const input = item && standaloneLogEntry(item, inputEntries);
+    const input = item && !conflicts.has(item) && standaloneLogEntry(item, inputEntries);
     // The engine may compact the path. Only the verified active input supplies its full spelling.
     return input && !input.retiredSource && input.filePath !== row.file
       ? { ...row, file: input.filePath }
       : row;
-  }), [view.rows, list, inputEntries]);
+  }), [view.rows, list, inputEntries, conflicts]);
   const viewer = useMemo(
     () => logViewerLines(openFilePath, sourceOpenMode, entries, viewerRows),
     [openFilePath, sourceOpenMode, entries, viewerRows],
@@ -142,7 +143,7 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
       };
     }
     if (!result.enabled) return result;
-    const input = item && standaloneLogEntry(item, source?.entries);
+    const input = item && !conflicts.has(item) && standaloneLogEntry(item, source?.entries);
     if (input && current.lines.get(file)?.get(line)?.entry === input) {
       return loading
         ? { ...result, enabled: false, reason: "Wait until the Log Viewer finishes loading." }
@@ -303,8 +304,8 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
                 <FullMessage
                   sourceKey={source?.key}
                   row={item}
-                  records={records}
-                  entries={source?.entries}
+                  records={conflicts.has(item) ? undefined : records}
+                  entries={conflicts.has(item) ? undefined : inputEntries}
                   renderActions={renderActions}
                   preview={preview}
                   onFocusedUnmount={onEscape}

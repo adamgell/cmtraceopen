@@ -553,6 +553,20 @@ describe("UnifiedTimelineView", () => {
       return { ...source(entry), inputRecords: [record, archive], inputEntries: [log] };
     }
 
+    it.each(["record", "entry"] as const)("withholds duplicate %s claims without blocking the other input kind", (kind) => {
+      const preview = (inputKind: "record" | "entry") =>
+        logSnapshot({ kind: inputKind, ordinal: 0 }).initialPage.unplacedPreview[0];
+      const other = kind === "record" ? "entry" : "record";
+      const props = timelineSessionProps({ ...timeline, items: [],
+        unplaced: [preview(kind), preview(kind), preview(other)] });
+      render(<UnifiedTimelineView {...props} inputRecords={[archive, record]} inputEntries={[log]} />);
+      expect(screen.getAllByText(projected.message)).toHaveLength(3);
+      expect(screen.queryAllByRole("button", action).length).toBe(1);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent)
+        .toBe(other === "record" ? archive.message : log.message);
+    });
+
     it("restores focus only on unmount using the latest callback", () => {
       const { initialPage, inputEntries } = logSnapshot({ kind: "entry", ordinal: 0 });
       const restores: string[] = [];
