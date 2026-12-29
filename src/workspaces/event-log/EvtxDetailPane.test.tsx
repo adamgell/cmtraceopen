@@ -275,7 +275,7 @@ describe("EvtxDetailPane rail layout", () => {
 
   beforeEach(() => {
     invoke.mockReset();
-    invoke.mockResolvedValue([]);
+    invoke.mockImplementation(async (command: string) => (command === "load_markers" ? null : []));
     useEvtxStore.getState().reset();
     useEvtxStore.setState({ records: [FULL], selectedRecordId: FULL.id, timeZoneMode: "utc" });
     useEvtxLayoutStore.setState(sanitizeLayout({ railTab: "details" }));
@@ -419,11 +419,12 @@ describe("EvtxDetailPane rail layout", () => {
       }),
     );
     vi.useFakeTimers();
+    let view: ReturnType<typeof render> | undefined;
     try {
       useEvtxStore.setState({ records, selectedRecordId: records[0].id });
       layout.setActiveView("table");
       selection.selectChain("previous-chain");
-      render(<>
+      view = render(<>
         <EvtxViewBar nowEpoch={records[1].timestampEpoch} />
         <EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />
       </>);
@@ -452,6 +453,7 @@ describe("EvtxDetailPane rail layout", () => {
       expect(useEvtxCorrelationStore.getState()).toMatchObject({ selectedChainId: "previous-chain", unplacedOpen: false });
       expect(useEvtxStore.getState().selectedRecordId).toBe(records[0].id);
     } finally {
+      view?.unmount();
       act(() => {
         useEvtxStore.setState(previous);
         useEvtxLayoutStore.setState(layout);

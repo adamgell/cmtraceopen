@@ -1,10 +1,12 @@
 import { useMemo, type CSSProperties } from "react";
-import { tokens } from "@fluentui/react-components";
+import { Link, tokens } from "@fluentui/react-components";
+import { ArrowRight12Regular } from "@fluentui/react-icons";
 import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
 import { useUiStore } from "../../stores/ui-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { sessionKeyOf } from "./evtx-correlation-load";
+import { openCorrelationView } from "./evtx-correlation-store";
 import {
   bindDetailContext,
   DETAIL_CONTEXT_HALF_WIDTH_MS,
@@ -12,7 +14,7 @@ import {
 } from "./evtx-detail-context-model";
 import { hasUsableTimestamp } from "./evtx-filter";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
-import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import { formatClock, timeZoneLabel } from "./evtx-time";
@@ -130,6 +132,26 @@ export function EvtxDetailContext({ status, loaded, submitted, selection, headin
           })}
         </ol>
       )}
+      <div style={{ padding: "6px 10px 8px" }}>
+        <Link
+          as="button"
+          type="button"
+          aria-description="Switches the main view to Correlation."
+          onClick={() => {
+            openCorrelationView();
+            document.getElementById(evtxViewTabId("correlation"))?.focus();
+          }}
+          style={{
+            fontSize: Math.max(10, sizes.lane),
+            fontWeight: 600,
+            color: tokens.colorBrandForegroundLink,
+            fontFamily: "inherit",
+          }}
+        >
+          Open full correlation timeline{" "}
+          <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
+        </Link>
+      </div>
     </section>
   );
 }
