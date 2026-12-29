@@ -44,6 +44,6 @@ jobs:
       - name: Check e2e TypeScript
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.e2e.json
-      - name: Check direct correlation links in Details
+      - name: Check Event Logs and export privacy
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EventLogWorkspace.correlation.test.tsx src/workspaces/event-log/EvtxDetailPane.test.tsx src/workspaces/event-log/evtx-correlation-chains.test.ts src/workspaces/event-log/useEvtxCorrelation.test.tsx
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log src/components/dialogs/ExportPrivacyDialog.test.tsx
