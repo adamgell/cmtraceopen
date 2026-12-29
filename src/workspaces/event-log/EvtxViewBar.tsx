@@ -54,7 +54,7 @@ import {
   type FluentIcon,
 } from "@fluentui/react-icons";
 import { save } from "@tauri-apps/plugin-dialog";
-import { ExportPrivacyDialog, type ExportPrivacy, type ExportPrivacyRequest } from "../../components/dialogs/ExportPrivacyDialog";
+import { ExportPrivacyDialog, type ExportPrivacyRequest } from "../../components/dialogs/ExportPrivacyDialog";
 import { writeEventLogMarkdownReport } from "../../lib/commands";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useLogStore } from "../../stores/log-store";
@@ -308,7 +308,7 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
   const [isExporting, setIsExporting] = useState(false);
   const exportAbortRef = useRef<AbortController | null>(null);
   const [privacyDialog, setPrivacyDialog] = useState<ExportPrivacyRequest | null>(null);
-  // Claim the export synchronously across the privacy choice, native picker and writer.
+  // Claim the export synchronously across confirmation, native picker and writer.
   const exportPendingRef = useRef(false);
   const [reportStage, setReportStage] = useState<"dialog" | "rendering" | "writing" | null>(null);
   const reportAbortRef = useRef<AbortController | null>(null);
@@ -418,20 +418,20 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
     };
     let streaming = false;
     try {
-      const privacy = await new Promise<ExportPrivacy | null>((resolve) => {
+      const confirmed = await new Promise<boolean>((resolve) => {
         signal.onabort = () => {
           stopWatching();
-          resolve(null);
+          resolve(false);
         };
         setPrivacyDialog({
           title: `Export ${format.label}`,
           returnFocusTo: exportTriggerRef.current,
-          onCancel: () => resolve(null),
-          onChoose: resolve,
+          onCancel: () => resolve(false),
+          onConfirm: () => resolve(true),
         });
       });
       setPrivacyDialog(null);
-      if (!privacy || signal.aborted || clockChangedSelection()) return;
+      if (!confirmed || signal.aborted || clockChangedSelection()) return;
       const destination = await save({
         defaultPath: `events.${format.extension}`,
         filters: [{ name: format.label, extensions: [format.extension] }],
@@ -446,7 +446,7 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
       const result = await streamEventLogExport({
         records: exportRecords,
         format: format.value,
-        privacy,
+        privacy: "full",
         destination,
         sourcePaths: state.sourcePaths,
         signal: controller.signal,

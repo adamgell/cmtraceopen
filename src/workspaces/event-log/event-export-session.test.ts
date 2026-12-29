@@ -63,7 +63,16 @@ function transport(overrides: Partial<EventLogExportTransport> = {}): EventLogEx
 }
 
 describe("event export session", () => {
-  it.each(["masked", "full"] as const)("creates, appends, and finalizes a %s session", async (privacy) => {
+  it.each(["masked", undefined])("rejects unconfirmed export before staging (%s)", async (privacy) => {
+    const backend = transport();
+    await expect(streamEventLogExport({
+      records: [record(1)], format: "json", destination: "C:/exports/events.json",
+      sourcePaths: [], privacy: privacy as never,
+    }, backend)).rejects.toThrow();
+    expect(backend.create).not.toHaveBeenCalled();
+  });
+
+  it("creates, appends, and finalizes a confirmed full session", async () => {
     const backend = transport();
     const records = Array.from(
       { length: MAX_EXPORT_CHUNK_RECORDS + 1 },
@@ -77,7 +86,7 @@ describe("event export session", () => {
           format: "json",
           destination: "C:/exports/events.json",
           sourcePaths: ["C:/logs/source.evtx"],
-          privacy,
+          privacy: "full",
         },
         backend
       )
@@ -89,7 +98,7 @@ describe("event export session", () => {
 
     expect(backend.create).toHaveBeenCalledOnce();
     expect(backend.create).toHaveBeenCalledWith(
-      "json", "C:/exports/events.json", ["C:/logs/source.evtx"], records.length, privacy,
+      "json", "C:/exports/events.json", ["C:/logs/source.evtx"], records.length, "full",
     );
     expect(backend.append).toHaveBeenCalledTimes(2);
     expect(backend.finalize).toHaveBeenCalledWith("export-1");
@@ -108,7 +117,7 @@ describe("event export session", () => {
           format: "json",
           destination: "C:/exports/events.json",
           sourcePaths: [],
-          privacy: "masked",
+          privacy: "full",
         },
         backend
       )
@@ -133,7 +142,7 @@ describe("event export session", () => {
           format: "json",
           destination: "C:/exports/events.json",
           sourcePaths: [],
-          privacy: "masked",
+          privacy: "full",
         },
         backend
       )
@@ -159,7 +168,7 @@ describe("event export session", () => {
           format: "json",
           destination: "C:/exports/events.json",
           sourcePaths: [],
-          privacy: "masked",
+          privacy: "full",
         },
         backend
       )
@@ -181,7 +190,7 @@ describe("event export session", () => {
         format: "json",
         destination: "C:/exports/events.json",
         sourcePaths: [],
-        privacy: "masked",
+        privacy: "full",
         signal: controller.signal,
       },
       backend,
@@ -213,7 +222,7 @@ describe("event export session", () => {
         format: "json",
         destination: "C:/exports/events.json",
         sourcePaths: [],
-        privacy: "masked",
+        privacy: "full",
         signal: controller.signal,
       },
       backend,

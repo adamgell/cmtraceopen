@@ -123,7 +123,12 @@ beforeEach(() => {
 });
 
 describe("event export session IPC response validation", () => {
-  it.each(["masked", "full"] as const)("sends %s privacy and decodes bounded export session status and final statistics", async (privacy) => {
+  it.each(["masked", undefined])("rejects unconfirmed export before IPC (%s)", async (privacy) => {
+    await expect(createEventLogExportSession("json", "C:/events.json", [], 1, privacy as never)).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("sends confirmed full exports and decodes bounded session status and statistics", async () => {
     vi.mocked(invoke)
       .mockResolvedValueOnce({
         sessionId: "export-1",
@@ -148,7 +153,7 @@ describe("event export session IPC response validation", () => {
         "C:/exports/events.json",
         ["C:/logs/source.evtx"],
         2,
-        privacy,
+        "full",
       ),
     ).resolves.toMatchObject({ sessionId: "export-1", expectedRecords: 2 });
     expect(invoke).toHaveBeenCalledWith("evtx_create_export_session", {
@@ -156,7 +161,7 @@ describe("event export session IPC response validation", () => {
       destination: "C:/exports/events.json",
       sourcePaths: ["C:/logs/source.evtx"],
       expectedRecords: 2,
-      privacy,
+      privacy: "full",
     });
     await expect(
       appendEventLogExportChunk("export-1", 0, "e30K"),
@@ -189,7 +194,7 @@ describe("event export session IPC response validation", () => {
     vi.mocked(invoke).mockResolvedValue(response);
 
     await expect(
-      createEventLogExportSession("json", "C:/events.json", [], 0, "masked"),
+      createEventLogExportSession("json", "C:/events.json", [], 0, "full"),
     ).rejects.toThrow(
       "Command 'evtx_create_export_session' returned an invalid response.",
     );
