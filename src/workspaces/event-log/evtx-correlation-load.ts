@@ -335,6 +335,8 @@ export interface LoadLinkedItemsInput {
   wantedIds: ReadonlySet<string>;
   isCancelled: () => boolean;
   onProgress?: (progress: LinkedItemsProgress) => void;
+  /** Accumulate masking evidence across lookups of this first page. Null marks a conflict. */
+  enrollmentMasks?: Map<string, string | null>;
   /** Most serialized bytes to retain. Defaults to the timeline cache bound. */
   byteBudget?: number;
   deps?: Partial<CorrelationLoadDeps>;
@@ -349,8 +351,6 @@ export interface LoadedLinkedItems {
   pendingIds: string[];
   /** Positions observed in validated but unretained event rows can only veto joins. */
   pendingOrdinals: ReadonlySet<number>;
-  /** Masking only. A null value means the pending event has no single bounded enrollment GUID. */
-  pendingEnrollment: ReadonlyMap<string, string | null>;
   complete: boolean;
   checkedIds: number;
   totalIds: number;
@@ -448,24 +448,31 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   let retainedBytes = 0;
 
   const pendingOrdinals = new Set<number>();
-  const pendingEnrollment = new Map<string, string | null>();
   function notePending(rows: readonly TimelineItem[], start = 0) {
     for (let i = start; i < rows.length; i++) {
       const origin = rows[i]?.origin;
-      if (origin?.kind !== "event") continue;
-      if (origin.inputOrdinal !== undefined) pendingOrdinals.add(origin.inputOrdinal);
+      if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
+        pendingOrdinals.add(origin.inputOrdinal);
+      }
+    }
+  }
 
+  function noteEnrollment(rows: readonly TimelineItem[]) {
+    const masks = input.enrollmentMasks;
+    if (!masks) return;
+    for (const { origin } of rows) {
+      if (origin.kind !== "event") continue;
       const { stableId, enrollmentId, identityConflicts } = origin;
       const conflicted = identityConflicts?.includes("enrollmentId");
       if (!enrollmentId && !conflicted) continue;
-      // Retain at most one GUID per requested ID, even across an unfinished duplicate group.
+      // One bounded GUID per requested event ID across duplicates and retries.
       const value = enrollmentId && enrollmentId.length <= 38
         ? enrollmentId.trim().replace(/^\{|\}$/g, "").toLowerCase()
         : "";
-      const previous = pendingEnrollment.get(stableId);
+      const previous = masks.get(stableId);
       const known = !conflicted && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value) &&
         (previous === undefined || previous === value);
-      pendingEnrollment.set(stableId, known ? value : null);
+      masks.set(stableId, known ? value : null);
     }
   }
 
@@ -477,7 +484,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     notePending(items, retainedItems);
     return {
       items: retainedItems === items.length ? items : items.slice(0, retainedItems),
-      notFoundIds, complete, pendingIds: ids.slice(checkedIds), pendingOrdinals, pendingEnrollment,
+      notFoundIds, complete, pendingIds: ids.slice(checkedIds), pendingOrdinals,
       checkedIds, totalIds: ids.length, retainedBytes, stoppedBy, error,
     };
   };
@@ -503,6 +510,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   if (initialPage.offset === 0 && initialPage.nextOffset === null &&
       initialPage.items.length === status.totalItems) {
     const rows = initialPage.items.filter(({ origin }) => wantedIds.has(timelineOriginId(origin)));
+    noteEnrollment(rows);
     const found = new Set(rows.map(({ origin }) => timelineOriginId(origin)));
     const missing = ids.filter((id) => !found.has(id));
     const bytes = new TextEncoder().encode(JSON.stringify({ items: rows, notFoundIds: missing })).length;
@@ -571,6 +579,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
       ) {
         return result("error", "The event-log analysis returned an invalid origin lookup.");
       }
+      noteEnrollment(page.items);
       if (retainedBytes + page.serializedBytes > byteBudget) {
         notePending(page.items);
         return result("budget");

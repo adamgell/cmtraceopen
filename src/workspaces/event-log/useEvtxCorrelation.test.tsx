@@ -762,7 +762,9 @@ describe("items (the Correlation view and the Chains tab)", () => {
         },
       },
     });
-    const { result } = renderHook(() => useEvtxCorrelation(props));
+    const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), {
+      initialProps: props,
+    });
     await waitFor(() => expect(result.current.scan.state).toBe("incomplete"));
     const expectProtected = (error: string | null) => {
       const { itemsById, origins, gaps, scan, unplaced } = result.current;
@@ -788,6 +790,19 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(attempts).toBe(2);
       expectProtected("peer page down on retry");
     }
+
+    const next = new FakeSession({ id: session.id, revision: session.revision + 1, itemCount: 3, pairs: [[0, 1], [1, 2]] });
+    requireFixture(next.items[1]).message = message;
+    rerender(next.props({ needItems: true }));
+    await waitFor(() => expect(result.current).toMatchObject({
+      builtFor: `${next.id}:${next.revision}`, scan: { state: "complete" },
+    }));
+    const { itemsById, gaps, scan, unplaced } = result.current;
+    const model = requireFixture(result.current.model);
+    expect(chainCopyText({
+      chain: requireFixture(model.chains[0]), itemsById, timeZoneMode: "utc", scope: null,
+      edgeInput: model, gaps, scan, unplaced, privacy: "masked",
+    })).toContain(message);
   });
 
   it("withholds a completed record disputed by a pending occurrence outside the preview", async () => {

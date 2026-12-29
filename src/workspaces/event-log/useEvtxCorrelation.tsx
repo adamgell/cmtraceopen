@@ -314,7 +314,10 @@ const EMPTY_RUN: RunState = {
 
 /** What a session has already given, so toggling `needItems` does not reload the edges. */
 interface SessionCache {
+  key: string;
   page: EventLogAnalysisTimelinePage;
+  /** Masking evidence survives a shorter retry even when its earlier rows are released. */
+  enrollmentMasks: Map<string, string | null>;
   edges?: LoadedEdges & { remainingBytes: number };
   counts?: ModelState & { sourceBytes: number };
   items?: LoadedLinkedItems;
@@ -412,7 +415,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       return stop;
     }
 
-    if (cacheRef.current?.page !== initialPage) cacheRef.current = { page: initialPage };
+    if (cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) {
+      cacheRef.current = { key, page: initialPage, enrollmentMasks: new Map() };
+    }
     const cache = cacheRef.current;
     if (retryRef.current) {
       retryRef.current = false;
@@ -445,12 +450,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       edges: LoadedEdges,
       items: readonly TimelineItem[],
       maskingInputs: readonly Pick<TimelineItem, "origin">[] = items,
-      pendingEnrollment?: LoadedLinkedItems["pendingEnrollment"],
     ) =>
       buildCorrelationChains({
         items,
         maskingInputs,
-        pendingEnrollment,
+        enrollmentMasks: cache.enrollmentMasks,
         timelineEdges: edges.edges,
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
@@ -609,6 +613,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             status,
             initialPage,
             wantedIds,
+            enrollmentMasks: cache.enrollmentMasks,
             byteBudget: available - counts.sourceBytes,
             isCancelled: cancelled,
             onProgress: (progress) => update({
@@ -657,10 +662,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         const unambiguousItems = resolvedItems.filter(
           ({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))),
         );
-        // Pending and ambiguous occurrences can still identify sensitive text on a placed peer.
+        // The lookup already recorded every validated occurrence, including discarded rows.
         const full = build(loadedEdges, unambiguousItems, [
-          ...linked.items, ...initialPage.items, ...initialPage.unplacedPreview,
-        ], linked.pendingEnrollment);
+          ...initialPage.items, ...initialPage.unplacedPreview,
+        ]);
         const itemsById = itemsByOriginId(unambiguousItems);
         for (const [id, item] of itemsById) origins.set(id, item.origin);
         // Keep the display model intact and restrict only the join to submitted records.
