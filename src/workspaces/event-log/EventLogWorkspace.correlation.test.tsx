@@ -54,10 +54,7 @@ vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
 vi.mock("./EvtxTimeline", () => ({ EvtxTimeline: () => null }));
 vi.mock("./EvtxInsightsRail", () => ({
-  EvtxInsightsRail: (props: unknown) => {
-    mocks.rail(props);
-    return null;
-  },
+  EvtxInsightsRail: (props: unknown) => mocks.rail(props) ?? null,
 }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 vi.mock("./EvtxGroupedView", () => ({
@@ -226,6 +223,73 @@ describe("what the workspace gives the shared hook", () => {
     expect(requireFixture(published[0]).initialPage).toBe(built.initialPage);
     expect(requireFixture(published[0]).status).toBe(built.status);
     expect(lastHookCall().pending).toBe(false);
+  });
+
+  it("marks only direct Exact and Candidate peers in the selected event's Details context", async () => {
+    const { EvtxInsightsRail } = await vi.importActual<typeof import("./EvtxInsightsRail")>("./EvtxInsightsRail");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const core = await import("@tauri-apps/api/core");
+    const layout = useEvtxLayoutStore.getState();
+    const previous = useEvtxStore.getState();
+    const records = Array.from({ length: 6 }, (_, i) => recordFor(i + 1));
+    const { status, initialPage } = scopedResult("00000000-0000-4000-8000-000000000843", { records, entries: [] });
+    initialPage.edgesPreview = [
+      ...EDGES,
+      synthetic("direct", rid(2), rid(3), "candidate"),
+      synthetic("transitive", rid(3), rid(4)),
+      synthetic("ambiguous", rid(2), rid(5), "ambiguous"),
+    ];
+    status.totalEdges = initialPage.totalEdges = initialPage.edgesPreview.length;
+    mocks.buildAnalysis.mockResolvedValueOnce({ status, initialPage, diagnosis: {
+      findings: [], evidence: [], coverageGaps: [], correlations: [], events: [],
+      overview: { outcome: "noFindings", headline: "No findings", findingCount: 0, actionableFindingCount: 0,
+        coverageGapCount: 0, evidenceCount: 0, correlationCount: 0, errorTokenEventCount: 0 },
+    } });
+    mocks.rail.mockImplementation((props: Parameters<typeof EvtxInsightsRail>[0]) => <EvtxInsightsRail {...props} />);
+    const invoke = vi.spyOn(core, "invoke").mockImplementation(async (command) => command === "load_markers" ? null : []);
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => {
+        const centerMs = (startMs + endMs) / 2;
+        const items = initialPage.items
+          .filter(({ timestampMs }) => startMs <= timestampMs && timestampMs <= endMs)
+          .map((item) => ({ ...item, origin: { ...item.origin } }));
+        return {
+          sessionId, revision: status.revision, startMs, endMs, items, nextOffset: null,
+          offset: initialPage.items.filter(({ timestampMs }) => timestampMs < startMs).length,
+          totalItems: status.totalItems, windowItems: items.length,
+          windowItemsBeforeCenter: items.filter(({ timestampMs }) => timestampMs < centerMs).length,
+          omittedItems: 0, serializedBytes: 4_096,
+        };
+      },
+    );
+    try {
+      useEvtxStore.setState({ records, selectedRecordId: 2 });
+      layout.setPanel("insights", true);
+      layout.setRailTab("details");
+      render(<EventLogWorkspace />);
+      const context = within(await screen.findByRole("region", { name: "Context ±5 min" }));
+      const selected = await context.findByRole("listitem", { current: true });
+      expect(selected).toHaveTextContent("message 2");
+      const rows = context.getAllByRole("listitem");
+      expect(rows).toHaveLength(6);
+      expect(selected).toBe(rows[1]);
+      expect(await within(requireFixture(rows[0])).findByRole("img", { name: "Exact link to selected event" })).toBeVisible();
+      expect(within(requireFixture(rows[2])).getByRole("img", { name: "Candidate link to selected event" })).toBeVisible();
+      // The selection, a transitive peer, an ambiguous peer and a time-only neighbor retain just their kind chips.
+      for (const index of [1, 3, 4, 5]) {
+        const row = within(requireFixture(rows[index]));
+        expect(row.getAllByRole("img")).toEqual([row.getByRole("img", { name: "Windows event" })]);
+      }
+      expect(useEvtxStore.getState().selectedRecordId).toBe(2);
+      expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    } finally {
+      cleanup();
+      query.mockRestore();
+      invoke.mockRestore();
+      mocks.rail.mockReset();
+      useEvtxStore.setState(previous);
+      useEvtxLayoutStore.setState(layout);
+    }
   });
 
   it("asks for items only in Correlation when the table Links column is hidden", async () => {
