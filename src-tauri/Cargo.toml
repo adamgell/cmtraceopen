@@ -61,6 +61,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-os = "2"
+open = { version = "=5.4.5", features = ["shellexecute-on-windows"] }
 # Release feeds use raw NSIS/AppImage packages and macOS tar.gz archives.
 # Keep TLS and proxy support without the unused legacy ZIP extraction path.
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
