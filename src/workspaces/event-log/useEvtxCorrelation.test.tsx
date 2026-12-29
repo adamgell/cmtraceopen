@@ -728,6 +728,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     const initialPage = session.page(0, 2);
     const pageBytes = 8 * 1024 * 1024;
     const previewBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
+    let attempts = 0;
     const deps = session.deps();
     const edgePage = requireFixture(deps.queryEdgePage);
     const props = session.props({
@@ -738,10 +739,22 @@ describe("items (the Correlation view and the Chains tab)", () => {
         queryOriginItems: async (sessionId, revision, originIds, offset, occurrenceOffset) => {
           expect(originIds).toEqual(["item-0", "item-1", "item-2"]);
           const page = { sessionId, revision, offset, occurrenceOffset, notFoundIds: [] };
-          if (offset === 0) return {
-            ...page, items: session.items.slice(0, interrupted ? 3 : 2), nextOffset: 2,
-            nextOccurrenceOffset: interrupted ? 1 : 0, omittedBy: "bytes", serializedBytes: pageBytes,
-          };
+          expect([sessionId, revision]).toEqual([session.id, session.revision]);
+          if (offset === 0) {
+            attempts++;
+            return {
+              ...page, items: session.items.slice(0, 2), nextOffset: 2,
+              nextOccurrenceOffset: 0, omittedBy: "bytes", serializedBytes: pageBytes,
+            };
+          }
+          if (interrupted && occurrenceOffset === 0) {
+            expect(offset).toBe(2);
+            if (attempts > 1) throw new Error("peer page down on retry");
+            return {
+              ...page, items: session.items.slice(2, 3), nextOffset: 2,
+              nextOccurrenceOffset: 1, omittedBy: "bytes", serializedBytes: pageBytes / 2,
+            };
+          }
           expect([offset, occurrenceOffset]).toEqual([2, interrupted ? 1 : 0]);
           if (interrupted) throw new Error("duplicate continuation down");
           return { ...page, items: session.items.slice(2), nextOffset: null, nextOccurrenceOffset: 0,
@@ -751,21 +764,30 @@ describe("items (the Correlation view and the Chains tab)", () => {
     });
     const { result } = renderHook(() => useEvtxCorrelation(props));
     await waitFor(() => expect(result.current.scan.state).toBe("incomplete"));
-    const { itemsById, origins, gaps, scan, unplaced } = result.current;
-    expect(scan).toMatchObject({ stoppedBy: stop, error: interrupted ? "duplicate continuation down" : null,
-      progress: { checkedIds: 2, totalIds: 3, retainedItems: 2 } });
-    expect(itemsById.has("item-2")).toBe(false);
-    expect(requireFixture(origins).has("item-2")).toBe(false);
-    const model = requireFixture(result.current.model);
-    const chain = requireFixture(model.chains[0]);
-    expect(chain.memberIds).toContain("item-1");
-    expect(chain.unresolvedMemberIds).toEqual(["item-2"]);
-    const input = { chain, itemsById, timeZoneMode: "utc" as const, scope: null, edgeInput: model, gaps, scan, unplaced };
-    const full = chainCopyText({ ...input, privacy: "full" });
-    const masked = chainCopyText({ ...input, privacy: "masked" });
-    expect(full).toContain(message);
-    expect(masked.toLowerCase()).not.toContain(guid);
-    expect(masked).toContain("Result 0x80070005 for [redacted]");
+    const expectProtected = (error: string | null) => {
+      const { itemsById, origins, gaps, scan, unplaced } = result.current;
+      expect(scan).toMatchObject({ state: "incomplete", stoppedBy: stop, error,
+        progress: { checkedIds: 2, totalIds: 3, retainedItems: 2 } });
+      expect(itemsById.has("item-2")).toBe(false);
+      expect(requireFixture(origins).has("item-2")).toBe(false);
+      const model = requireFixture(result.current.model);
+      const chain = requireFixture(model.chains[0]);
+      expect(chain.memberIds).toContain("item-1");
+      expect(chain.unresolvedMemberIds).toEqual(["item-2"]);
+      const input = { chain, itemsById, timeZoneMode: "utc" as const, scope: null, edgeInput: model, gaps, scan, unplaced };
+      const full = chainCopyText({ ...input, privacy: "full" });
+      const masked = chainCopyText({ ...input, privacy: "masked" });
+      expect(full).toContain(message);
+      expect(masked.toLowerCase()).not.toContain(guid);
+      expect(masked).toContain("Result 0x80070005 for [redacted]");
+    };
+    expectProtected(interrupted ? "duplicate continuation down" : null);
+    if (interrupted) {
+      act(() => result.current.retry());
+      await waitFor(() => expect(result.current.scan.error).toBe("peer page down on retry"));
+      expect(attempts).toBe(2);
+      expectProtected("peer page down on retry");
+    }
   });
 
   it("withholds a completed record disputed by a pending occurrence outside the preview", async () => {
