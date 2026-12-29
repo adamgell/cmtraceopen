@@ -4,8 +4,9 @@
 use super::classify::classify_component;
 use super::detect::detect_company_portal_macos_log;
 use super::grammar::{
-    activity_id, app_version_support, decode_log_bytes, looks_like_record_start, parse_record_head,
-    severity_from_letter, split_physical_lines, version_banner, PortalRecordHead,
+    activity_id, declares_version, decode_log_bytes, is_company_portal_process,
+    looks_like_record_start, parse_record_head, severity_from_letter, split_physical_lines,
+    version_banner, PortalRecordHead,
 };
 use super::models::*;
 use super::rotation::rotation_member_from_path;
@@ -44,7 +45,7 @@ struct PendingRecord {
 
 /// Parse already-decoded Company Portal macOS log text.
 ///
-/// Records are produced only when detection confirms the artifact is a direct
+/// Records are produced only when detection classifies the artifact as a direct
 /// Company Portal app log. For any other source kind the result carries the
 /// detection verdict and an `UnsupportedSourceKind` coverage note, and no
 /// records are invented. That note is added to whatever coverage was already
@@ -97,7 +98,7 @@ fn parse_with_notes(
     // makes the two public APIs agree instead of disagreeing by one record.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
-    let detection = detect_company_portal_macos_log(text, Some(&source.file_path));
+    let mut detection = detect_company_portal_macos_log(text, Some(&source.file_path));
     let lines = split_physical_lines(text);
     let total_lines = lines.len() as u32;
     let rotation = rotation_member_from_path(&source.file_path);
@@ -152,11 +153,8 @@ fn parse_with_notes(
     let mut pending: Option<PendingRecord> = None;
     let mut blank_lines: u32 = 0;
     let mut continuation_line_count: u32 = 0;
-    let mut app_version = PortalAppVersion {
-        raw_text: None,
-        support: PortalVersionSupport::NotDeclared,
-        source_line: None,
-    };
+    let mut first_banner: Option<(Option<String>, u32)> = None;
+    let mut conflict_line = None;
 
     for (index, line) in lines.iter().enumerate() {
         let line_number = (index + 1) as u32;
@@ -169,13 +167,14 @@ fn parse_with_notes(
                 &mut continuation_line_count,
                 source,
             );
-            if app_version.raw_text.is_none() {
-                if let Some(raw) = version_banner(&head.message) {
-                    app_version = PortalAppVersion {
-                        support: app_version_support(&raw),
-                        raw_text: Some(raw),
-                        source_line: Some(line_number),
-                    };
+            if is_company_portal_process(&head.process) && declares_version(&head.message) {
+                let raw = version_banner(&head.message);
+                match &first_banner {
+                    None => first_banner = Some((raw, line_number)),
+                    Some((first, _)) if first != &raw => {
+                        conflict_line.get_or_insert(line_number);
+                    }
+                    _ => {}
                 }
             }
             pending = Some(PendingRecord {
@@ -246,26 +245,48 @@ fn parse_with_notes(
         }
     }
 
-    match app_version.support {
-        PortalVersionSupport::Unknown => notes.push(PortalCoverageNote {
+    let app_version = if let Some((raw, first_line)) = first_banner {
+        if !detection
+            .signatures
+            .contains(&PortalSignature::VersionBanner)
+        {
+            detection.signatures.push(PortalSignature::VersionBanner);
+            detection.signatures.sort_unstable();
+        }
+        let confidence = if detection.confidence == PortalDetectionConfidence::Low {
+            "low"
+        } else {
+            "probable"
+        };
+        let reason = if conflict_line.is_some() {
+            format!("conflicting Company Portal version banners beginning on line {first_line}")
+        } else if raw.is_none() {
+            "incomplete or malformed Company Portal version declaration".to_string()
+        } else {
+            "unverified Company Portal version".to_string()
+        };
+        notes.push(PortalCoverageNote {
             kind: PortalCoverageKind::UnknownAppVersion,
-            line_number: app_version.source_line,
-            // Names the confidence this parse was actually given. `Low` means
-            // the record structure is mostly unusable, which is a different
-            // finding and sends the reader after the wrong problem.
-            detail: format!(
-                "app version {} is outside the fixture-validated families {:?}; records parsed and detection is probable rather than confirmed",
-                app_version.raw_text.clone().unwrap_or_default(),
-                VALIDATED_APP_VERSION_FAMILIES
-            ),
-        }),
-        PortalVersionSupport::NotDeclared => notes.push(PortalCoverageNote {
+            line_number: Some(conflict_line.unwrap_or(first_line)),
+            detail: format!("{reason}. Detection confidence is {confidence}."),
+        });
+        PortalAppVersion {
+            raw_text: raw.filter(|_| conflict_line.is_none()),
+            support: PortalVersionSupport::Unknown,
+            source_line: conflict_line.is_none().then_some(first_line),
+        }
+    } else {
+        notes.push(PortalCoverageNote {
             kind: PortalCoverageKind::MissingVersionBanner,
             line_number: None,
             detail: "artifact declares no Company Portal version banner".to_string(),
-        }),
-        PortalVersionSupport::Validated => {}
-    }
+        });
+        PortalAppVersion {
+            raw_text: None,
+            support: PortalVersionSupport::NotDeclared,
+            source_line: None,
+        }
+    };
 
     if detection.confidence == PortalDetectionConfidence::Low {
         notes.push(PortalCoverageNote {
@@ -365,7 +386,11 @@ fn close_record(
                 activity_id: activity_id(&head.message).map(PortalClassifiedString::sensitive),
                 message: PortalClassifiedString::sensitive(message),
                 raw_text: PortalClassifiedString::sensitive(raw_text),
-                category: classify_component(Some(head.component.as_str())),
+                category: if is_company_portal_process(&head.process) {
+                    classify_component(Some(head.component.as_str()))
+                } else {
+                    PortalEvidenceCategory::Generic
+                },
                 evidence_ref: evidence_ref(source, record_index),
             }
         }

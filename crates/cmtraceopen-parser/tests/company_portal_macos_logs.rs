@@ -105,12 +105,15 @@ fn basic_information_warning_and_error_records_parse() {
         parse.detection.source_kind,
         PortalSourceKind::CompanyPortalMacosAppLog
     );
+    assert_eq!(parse.app_version.raw_text.as_deref(), Some("5.2504.0"));
+    assert_eq!(parse.app_version.source_line, Some(1));
+    assert_eq!(parse.app_version.support, PortalVersionSupport::Unknown);
     assert_eq!(
         parse.detection.confidence,
-        PortalDetectionConfidence::Confirmed
+        PortalDetectionConfidence::Probable
     );
-    assert_eq!(parse.app_version.raw_text.as_deref(), Some("5.2504.0"));
-    assert_eq!(parse.app_version.support, PortalVersionSupport::Validated);
+    assert!(has_note(&parse, PortalCoverageKind::UnknownAppVersion));
+    assert!(!has_note(&parse, PortalCoverageKind::MissingVersionBanner));
     assert_eq!(parse.records.len(), 6);
     assert_eq!(parse.coverage.parsed_record_count, 6);
     assert_full_line_coverage(&parse);
@@ -233,6 +236,553 @@ fn advanced_logging_certificate_and_network_records_are_redacted() {
         PortalRedactionKind::Mac,
     ] {
         assert!(kinds.contains(&kind), "no placeholder issued for {kind:?}");
+    }
+}
+
+#[test]
+fn export_masks_sensitive_process_and_component_fields() {
+    let email = "adele.vance@contoso.example";
+    let ip = "203.0.113.47";
+    let text = format!(
+        "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | {email} | start\n\
+         2026-05-12 08:14:22:002 | {ip} | I | 7 | NetworkService | done"
+    );
+    let parse = parse_scenario(&text, "rotation", "CompanyPortal-2.log");
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.records[0].component.as_deref(), Some(email));
+    assert_eq!(parse.records[1].process.as_deref(), Some(ip));
+    assert_eq!(
+        export.rotation.file_name.as_deref(),
+        Some("CompanyPortal-2.log")
+    );
+    assert_eq!(export.rotation.rotation_index, Some(2));
+    assert_eq!(export.records.len(), 2);
+    let json = serde_json::to_string(&export).unwrap();
+    assert!(!json.contains(email) && !json.contains(ip));
+}
+
+#[test]
+fn rejected_export_masks_detached_rotation_filename() {
+    let name = "adele.vance@contoso.example-2.log";
+    let parse = parse_scenario(OTHER_PROCESS, "negative", name);
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.rotation.file_name.as_deref(), Some(name));
+    assert_eq!(
+        export.detection.confidence,
+        PortalDetectionConfidence::Rejected
+    );
+    assert_ne!(export.rotation.file_name, parse.rotation.file_name);
+    assert!(!serde_json::to_string(&export)
+        .unwrap()
+        .contains("adele.vance@contoso.example"));
+}
+
+#[test]
+fn rejected_export_hides_the_filename_after_a_space_in_the_path() {
+    let path = "/Users/test/Desktop/Case Notes/Alex-Wren.log";
+    let parse = parse_company_portal_macos_log(OTHER_PROCESS, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.file_path, path);
+    assert_eq!(parse.source_artifact_id, path);
+    assert_eq!(parse.rotation.file_name.as_deref(), Some("Alex-Wren.log"));
+    assert_eq!(
+        export.detection.confidence,
+        PortalDetectionConfidence::Rejected
+    );
+    assert!(export.records.is_empty());
+    assert!(!serde_json::to_string(&export)
+        .unwrap()
+        .contains("Alex-Wren"));
+}
+
+#[test]
+fn repeated_source_path_reuses_the_same_token_in_record_text() {
+    let path = "/Users/test/203.0.113.47/CompanyPortal.log";
+    let text =
+        format!("2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | Opened {path}");
+    let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.file_path, path);
+    assert_eq!(parse.source_artifact_id, path);
+    assert_eq!(parse.records[0].message.value, format!("Opened {path}"));
+    assert_eq!(parse.records[0].raw_text.value, text);
+    assert!(!serde_json::to_string(&export)
+        .unwrap()
+        .contains("203.0.113.47"));
+    assert!(export.file_path.contains("[redacted:path:"));
+    assert_eq!(export.source_artifact_id, export.file_path);
+    assert_eq!(
+        export.records[0].message,
+        format!("Opened {}", export.file_path)
+    );
+    assert_eq!(
+        export.records[0].raw_text,
+        text.replace(path, &export.file_path)
+    );
+}
+
+#[test]
+fn repeated_spaced_source_path_keeps_its_token_and_nearby_diagnostics() {
+    let path = "/Users/test/Desktop/Case Notes/Alex-Wren.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let message =
+        format!("Checked /Users/test/Desktop/Case status 204. Opened {path} retry pending");
+    let text = format!("{head}{message}");
+    let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.file_path, path);
+    assert_eq!(parse.records[0].message.value, message);
+    assert_eq!(parse.records[0].raw_text.value, text);
+    assert!(!serde_json::to_string(&export)
+        .unwrap()
+        .contains("Alex-Wren"));
+    assert!(export.file_path.contains("[redacted:path:"));
+    assert_eq!(export.source_artifact_id, export.file_path);
+    let record = &export.records[0];
+    let (checked, opened) = record
+        .message
+        .strip_prefix("Checked ")
+        .unwrap()
+        .split_once(" status 204. Opened ")
+        .unwrap();
+    assert!(checked.contains("[redacted:path:"));
+    assert_ne!(checked, export.file_path);
+    assert_eq!(opened, format!("{} retry pending", export.file_path));
+    assert_eq!(record.raw_text, format!("{head}{}", record.message));
+}
+
+#[test]
+fn comma_adjacent_path_keeps_the_spaced_source_masked() {
+    let path = "/Users/test/Desktop/Case Notes/Alex-Wren.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let message = format!("Checked /Users/test/Desktop/Case,{path} retry pending");
+    let text = format!("{head}{message}");
+    let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert!(!serde_json::to_string(&export)
+        .unwrap()
+        .contains("Alex-Wren"));
+    assert_eq!(
+        export.file_path,
+        "/Users/[redacted:user:001]/[redacted:path:001]"
+    );
+    assert_eq!(export.source_artifact_id, export.file_path);
+    let expected = format!(
+        "Checked /Users/[redacted:user:001]/[redacted:path:002],{} retry pending",
+        export.file_path
+    );
+    assert_eq!(export.records[0].message, expected);
+    assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+}
+
+#[test]
+fn comma_adjacent_url_keeps_the_spaced_source_masked() {
+    let path = "/Users/test/Desktop/Case Notes/Alex-Wren.log";
+    let url = "https://example.invalid/log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let text = format!("{head}Checked {url},{path} retry pending");
+    let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    let json = serde_json::to_string(&export).unwrap();
+    assert!(!json.contains("Alex-Wren"));
+    assert!(!json.contains(url));
+    assert_eq!(
+        export.file_path,
+        "/Users/[redacted:user:001]/[redacted:path:001]"
+    );
+    assert_eq!(export.source_artifact_id, export.file_path);
+    let expected = format!(
+        "Checked [redacted:url:001],{} retry pending",
+        export.file_path
+    );
+    assert_eq!(export.records[0].message, expected);
+    assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+}
+
+#[test]
+fn overlapping_url_and_password_mask_the_spaced_source_and_tail() {
+    let path = "/Users/test/Desktop/Case Notes/Alex-Wren.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    for (value, masked) in [
+        (
+            format!("https://example.invalid/log?file={path}&detail=synthetic-tail"),
+            "[redacted:url:001]",
+        ),
+        (
+            format!("password=\"synthetic-prefix{path}synthetic-tail\""),
+            "password=[redacted:token:001]",
+        ),
+    ] {
+        let text = format!("{head}Checked {value} retry pending");
+        let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+        let export = redacted_export_projection(&parse);
+        let json = serde_json::to_string(&export).unwrap();
+        for secret in [
+            "Alex-Wren",
+            "example.invalid",
+            "synthetic-prefix",
+            "synthetic-tail",
+        ] {
+            assert!(!json.contains(secret), "export leaked {secret}");
+        }
+        let expected = format!("Checked {masked} retry pending");
+        assert_eq!(export.records[0].message, expected);
+        assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+    }
+}
+
+#[test]
+fn overlapping_url_masks_a_distinct_spaced_source_artifact_id() {
+    let path = "/Users/test/Export Copy/CompanyPortal.log";
+    let artifact = "/Users/test/Case Notes/Alex-Wren.log";
+    let source = PortalLogSource::new(path).with_source_artifact_id(artifact);
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let message = format!(
+        "Checked https://example.invalid/log?file={artifact}&detail=synthetic-tail retry pending"
+    );
+    let text = format!("{head}{message}");
+    let parse = parse_company_portal_macos_log(&text, &source);
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.file_path, path);
+    assert_eq!(parse.source_artifact_id, artifact);
+    assert_eq!(parse.records[0].message.value, message);
+    assert_eq!(parse.records[0].raw_text.value, text);
+    assert_ne!(export.file_path, export.source_artifact_id);
+    let json = serde_json::to_string(&export).unwrap();
+    for secret in [
+        "Export Copy",
+        "Alex-Wren",
+        "example.invalid",
+        "synthetic-tail",
+    ] {
+        assert!(!json.contains(secret), "export leaked {secret}");
+    }
+    let expected = "Checked [redacted:url:001] retry pending";
+    assert_eq!(export.records[0].message, expected);
+    assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+}
+
+#[test]
+fn rejected_export_masks_a_spaced_mounted_home_path() {
+    let path = "/Volumes/Data/Users/test/Case Notes/Alex-Wren.log";
+    let parse = parse_company_portal_macos_log(OTHER_PROCESS, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.file_path, path);
+    assert_eq!(parse.source_artifact_id, path);
+    assert_eq!(parse.rotation.file_name.as_deref(), Some("Alex-Wren.log"));
+    assert_eq!(
+        export.detection.confidence,
+        PortalDetectionConfidence::Rejected
+    );
+    assert!(export.records.is_empty());
+    assert_eq!(export.file_path, export.source_artifact_id);
+    assert!(export.file_path.contains("[redacted:path:"));
+    let json = serde_json::to_string(&export).unwrap();
+    for secret in ["/Users/test", "Notes", "Alex-Wren"] {
+        assert!(!json.contains(secret), "export leaked {secret}");
+    }
+}
+
+#[test]
+fn overlapping_url_masks_an_apostrophe_in_the_known_source() {
+    let path = "/Users/test/O'Neil/Alex-Wren.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let message = format!(
+        "Checked https://example.invalid/log?file={path}&detail=synthetic-tail retry pending"
+    );
+    let text = format!("{head}{message}");
+    let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.file_path, path);
+    assert_eq!(parse.source_artifact_id, path);
+    assert_eq!(parse.records[0].message.value, message);
+    assert_eq!(parse.records[0].raw_text.value, text);
+    let json = serde_json::to_string(&export).unwrap();
+    for secret in ["O'Neil", "Alex-Wren", "example.invalid", "synthetic-tail"] {
+        assert!(!json.contains(secret), "export leaked {secret}");
+    }
+    let expected = "Checked [redacted:url:001] retry pending";
+    assert_eq!(export.records[0].message, expected);
+    assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+}
+
+#[test]
+fn nested_tokens_and_urls_mask_complete_delimited_query_tails() {
+    let path = "/Users/test/O'Neil/Alex-Wren.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    for (outer, query, separator) in [
+        ("", "token", ','),
+        ("", "token", ';'),
+        ("token=", "file", ','),
+        ("token=", "file", ';'),
+    ] {
+        let url = format!(
+            "https://example.invalid/log?{query}={path}&choices=a{separator}b&detail=synthetic-tail"
+        );
+        let message = format!("Checked {outer}{url} retry pending");
+        let text = format!("{head}{message}");
+        let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+        let export = redacted_export_projection(&parse);
+        assert_eq!(parse.file_path, path);
+        assert_eq!(parse.records[0].message.value, message);
+        assert_eq!(parse.records[0].raw_text.value, text);
+        let json = serde_json::to_string(&export).unwrap();
+        for secret in [
+            "example.invalid",
+            "O'Neil",
+            "Alex-Wren",
+            "choices=",
+            "synthetic-tail",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "export leaked {secret} in {message}"
+            );
+        }
+        let record = &export.records[0];
+        assert!(
+            export.placeholders.iter().any(|placeholder| {
+                matches!(
+                    placeholder.kind,
+                    PortalRedactionKind::Url | PortalRedactionKind::Token
+                ) && record.message == format!("Checked {outer}{} retry pending", placeholder.token)
+            }),
+            "unexpected projection for {message}: {}",
+            record.message
+        );
+        assert_eq!(record.raw_text, format!("{head}{}", record.message));
+    }
+}
+
+#[test]
+fn quoted_query_password_and_following_url_tail_are_masked() {
+    let path = "/Users/test/CompanyPortal.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    for outer in ["", "token="] {
+        let url = format!(
+            "https://example.invalid/log?file={path}&password='synthetic-secret'&detail=synthetic-tail"
+        );
+        let message = format!("Checked {outer}{url} retry pending");
+        let text = format!("{head}{message}");
+        let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+        let export = redacted_export_projection(&parse);
+        assert_eq!(parse.records[0].message.value, message);
+        assert_eq!(parse.records[0].raw_text.value, text);
+        let json = serde_json::to_string(&export).unwrap();
+        for secret in ["example.invalid", "synthetic-secret", "synthetic-tail"] {
+            assert!(
+                !json.contains(secret),
+                "export leaked {secret} in {message}"
+            );
+        }
+        let record = &export.records[0];
+        assert!(export.placeholders.iter().any(|placeholder| {
+            matches!(
+                placeholder.kind,
+                PortalRedactionKind::Url | PortalRedactionKind::Token
+            ) && record.message == format!("Checked {outer}{} retry pending", placeholder.token)
+        }));
+        assert_eq!(record.raw_text, format!("{head}{}", record.message));
+    }
+}
+
+#[test]
+fn empty_url_token_preserves_the_following_status_diagnostic() {
+    let path = "/Users/test/CompanyPortal.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let text = format!(
+        "{head}Checked https://example.invalid/log?file={path}&token= status=204 retry pending"
+    );
+    let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.records[0].raw_text.value, text);
+    let expected = "Checked [redacted:url:001] status=204 retry pending";
+    assert_eq!(export.records[0].message, expected);
+    assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+}
+
+#[test]
+fn comma_after_a_known_source_keeps_the_following_url_independent() {
+    let path = "/Users/test/CompanyPortal.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let text = format!("{head}Checked {path},https://example.invalid/log retry pending");
+    let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.records[0].raw_text.value, text);
+    assert!(export.file_path.contains("[redacted:path:"));
+    assert_eq!(export.file_path, export.source_artifact_id);
+    let expected = format!(
+        "Checked {},[redacted:url:001] retry pending",
+        export.file_path
+    );
+    assert_eq!(export.records[0].message, expected);
+    assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+}
+
+#[test]
+fn longer_mounted_and_spaced_paths_mask_their_private_suffixes() {
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    for (path, suffix) in [
+        (
+            "/Volumes/Data/Users/test/Case Notes/Private-Report.log",
+            ".Alex-Wren",
+        ),
+        (
+            "/Volumes/Data/Users/test/Private-Report.log",
+            "/private-tail",
+        ),
+        ("/Users/test/Case Notes/Private-Report.log", "/private-tail"),
+        ("/Users/test/CompanyPortal.log", ".192.0.2.1.Alex-Wren"),
+        ("/Users/test/CompanyPortal.log", ".[private-tail].Alex-Wren"),
+    ] {
+        let message = format!(
+            "Checked {path},https://example.invalid/log opened {path}{suffix} retry pending"
+        );
+        let text = format!("{head}{message}");
+        let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+        let export = redacted_export_projection(&parse);
+        assert_eq!(parse.file_path, path);
+        assert_eq!(parse.records[0].message.value, message);
+        assert_eq!(parse.records[0].raw_text.value, text);
+        let json = serde_json::to_string(&export).unwrap();
+        for secret in [
+            "Private-Report",
+            "Alex-Wren",
+            "private-tail",
+            "192.0.2.1",
+            "example.invalid",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "export leaked {secret} in {message}"
+            );
+        }
+        let record = &export.records[0];
+        let prefix = format!("Checked {},[redacted:url:001] opened ", export.file_path);
+        let longer = record
+            .message
+            .strip_prefix(prefix.as_str())
+            .unwrap()
+            .strip_suffix(" retry pending")
+            .unwrap();
+        assert!(longer.contains("[redacted:path:"));
+        assert_ne!(longer, export.file_path);
+        assert_eq!(record.raw_text, format!("{head}{}", record.message));
+    }
+}
+
+#[test]
+fn url_query_apostrophes_preserve_only_the_surrounding_quotes() {
+    let path = "/Users/test/Case Notes/Private-Report.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    for (quote, owner, separator) in [
+        ("'", "synthetic-owner", " "),
+        ("", "O'Neil", " "),
+        ("'", "O'Neil", " "),
+        ("", "O'%C3%89tienne", " "),
+        ("'", "O'%C3%89tienne", " "),
+        ("", "O'-Wren", " "),
+        ("'", "O'-Wren", " "),
+        ("", "O',private-owner", " "),
+        ("'", "O'%C3%89tienne", ","),
+        ("'", "O'%C3%89tienne", ";"),
+    ] {
+        let url =
+            format!("https://example.invalid/log?file={path}&owner={owner}&detail=synthetic-tail");
+        let message = format!("Checked {quote}{url}{quote}{separator}status=204 retry pending");
+        let text = format!("{head}{message}");
+        let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+        let export = redacted_export_projection(&parse);
+        assert_eq!(parse.records[0].message.value, message);
+        assert_eq!(parse.records[0].raw_text.value, text);
+        let json = serde_json::to_string(&export).unwrap();
+        for secret in [
+            "example.invalid",
+            "Private-Report",
+            "Neil",
+            "%C3%89tienne",
+            "-Wren",
+            "private-owner",
+            "synthetic-tail",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "export leaked {secret} in {message}"
+            );
+        }
+        let expected =
+            format!("Checked {quote}[redacted:url:001]{quote}{separator}status=204 retry pending");
+        assert_eq!(export.records[0].message, expected);
+        assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+    }
+}
+
+#[test]
+fn quoted_url_keeps_adjacent_quoted_status_outside_the_mask() {
+    let path = "/Users/test/Case Notes/Private-Report.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let url = format!(
+        "https://example.invalid/log?file={path}&owner=O'%C3%89tienne&tag='private',private-continuation&detail=synthetic-tail"
+    );
+    for separator in [" ", ",", ";"] {
+        let message = format!("Checked '{url}'{separator}status='204' retry pending");
+        let text = format!("{head}{message}");
+        let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+        let export = redacted_export_projection(&parse);
+        assert_eq!(parse.records[0].message.value, message);
+        assert_eq!(parse.records[0].raw_text.value, text);
+        let json = serde_json::to_string(&export).unwrap();
+        for secret in ["Private-Report", "%C3%89tienne", "private-continuation", "synthetic-tail"] {
+            assert!(!json.contains(secret), "export leaked {secret} in {message}");
+        }
+        let expected = format!("Checked '[redacted:url:001]'{separator}status='204' retry pending");
+        assert_eq!(export.records[0].message, expected);
+        assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+    }
+}
+
+#[test]
+fn quoted_password_masks_the_spaced_suffix_after_the_known_source() {
+    let path = "/Users/test/Case Notes/Alex-Wren.log";
+    let head = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7 | NetworkService | ";
+    let message =
+        format!(r#"Checked password="synthetic-prefix{path} synthetic-tail" retry pending"#);
+    let text = format!("{head}{message}");
+    let parse = parse_company_portal_macos_log(&text, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.file_path, path);
+    assert_eq!(parse.source_artifact_id, path);
+    assert_eq!(parse.records[0].message.value, message);
+    assert_eq!(parse.records[0].raw_text.value, text);
+    let json = serde_json::to_string(&export).unwrap();
+    for secret in ["Alex-Wren", "synthetic-prefix", "synthetic-tail"] {
+        assert!(!json.contains(secret), "export leaked {secret}");
+    }
+    let expected = "Checked password=[redacted:token:001] retry pending";
+    assert_eq!(export.records[0].message, expected);
+    assert_eq!(export.records[0].raw_text, format!("{head}{expected}"));
+}
+
+#[test]
+fn rejected_export_masks_a_credential_in_the_mounted_volume_name() {
+    let path = "/Volumes/password=synthetic-secret/Users/test/Case Notes/CompanyPortal.log";
+    let parse = parse_company_portal_macos_log(OTHER_PROCESS, &PortalLogSource::new(path));
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.file_path, path);
+    assert_eq!(parse.source_artifact_id, path);
+    assert_eq!(
+        parse.rotation.file_name.as_deref(),
+        Some("CompanyPortal.log")
+    );
+    assert_eq!(
+        export.detection.confidence,
+        PortalDetectionConfidence::Rejected
+    );
+    assert!(export.records.is_empty());
+    assert_eq!(export.file_path, export.source_artifact_id);
+    let json = serde_json::to_string(&export).unwrap();
+    for secret in ["synthetic-secret", "/Users/test", "Case Notes"] {
+        assert!(!json.contains(secret), "export leaked {secret}");
     }
 }
 
@@ -530,6 +1080,26 @@ fn bom_encoding_variants_decode_to_the_same_records() {
 // -- matrix item 8: unknown app version -------------------------------------
 
 #[test]
+fn unknown_version_note_respects_low_structural_confidence() {
+    let banner = UNKNOWN_VERSION.lines().next().expect("version banner");
+    let malformed = TRUNCATED.lines().nth(2).expect("truncated record");
+    let text = format!("{banner}\n{malformed}");
+    let parse = parse_scenario(&text, "version-banner", "CompanyPortal.log");
+
+    assert_eq!(parse.coverage.parsed_record_count, 1);
+    assert_eq!(parse.coverage.malformed_record_count, 1);
+    assert_eq!(parse.detection.confidence, PortalDetectionConfidence::Low);
+    assert!(has_note(&parse, PortalCoverageKind::LowConfidenceStructure));
+    let note = parse
+        .coverage
+        .notes
+        .iter()
+        .find(|note| note.kind == PortalCoverageKind::UnknownAppVersion)
+        .expect("unknown-version coverage");
+    assert!(!note.detail.to_ascii_lowercase().contains("probable"));
+}
+
+#[test]
 fn unknown_app_version_downgrades_confidence_without_losing_records() {
     let parse = parse_scenario(UNKNOWN_VERSION, "version-banner", "CompanyPortal.log");
 
@@ -583,6 +1153,183 @@ fn unknown_app_version_downgrades_confidence_without_losing_records() {
     );
 }
 
+#[test]
+fn foreign_process_cannot_supply_portal_version_or_activity_category() {
+    let foreign = "2026-05-12 08:14:20:104 | IntuneMdmAgent | I | 261510 | NetworkService | Company Portal version 5.2504.0";
+    let portal = UNKNOWN_VERSION.lines().next().expect("Portal banner");
+    let text = format!("{foreign}\n{portal}");
+    let parse = parse_scenario(&text, "version-banner", "CompanyPortal.log");
+    assert_eq!(parse.records.len(), 2);
+    assert_lossless(&parse, &text);
+    assert_eq!(parse.records[0].process.as_deref(), Some("IntuneMdmAgent"));
+    assert_eq!(parse.records[0].category, PortalEvidenceCategory::Generic);
+    assert_eq!(parse.app_version.raw_text.as_deref(), Some("9.9-preview.1"));
+    assert_eq!(parse.app_version.source_line, Some(2));
+}
+
+#[test]
+fn first_portal_head_after_an_agent_only_sample_preserves_the_mixed_log() {
+    let prefix = "2026-05-12 08:14:20:104 | IntuneMdmAgent | I | 261510 | NetworkService | Company Portal version 5.2504.0\n"
+        .repeat(DETECTION_SAMPLE_LINES);
+    let banner = UNKNOWN_VERSION.lines().next().expect("Portal banner");
+    let text = format!("{prefix}{banner}");
+    let parse = parse_scenario(&text, "version-banner", "CompanyPortal.log");
+    let line = DETECTION_SAMPLE_LINES as u32 + 1;
+    assert_eq!(
+        parse.detection.source_kind,
+        PortalSourceKind::CompanyPortalMacosAppLog
+    );
+    assert_eq!(
+        parse.detection.confidence,
+        PortalDetectionConfidence::Probable
+    );
+    assert_eq!(parse.coverage.parsed_record_count, line);
+    assert_eq!(parse.records.len(), DETECTION_SAMPLE_LINES + 1);
+    assert_full_line_coverage(&parse);
+    assert_lossless(&parse, &text);
+    assert!(parse.records[..DETECTION_SAMPLE_LINES]
+        .iter()
+        .all(|record| {
+            record.process.as_deref() == Some("IntuneMdmAgent")
+                && record.category == PortalEvidenceCategory::Generic
+        }));
+    assert_eq!(parse.app_version.raw_text.as_deref(), Some("9.9-preview.1"));
+    assert_eq!(parse.app_version.source_line, Some(line));
+}
+
+#[test]
+fn malformed_start_and_continuations_do_not_hide_the_first_valid_portal_head() {
+    let truncated = "2026-05-12 08:14:22:001 | CompanyPortal | I | 7";
+    let padding = "    continuation payload\n".repeat(DETECTION_SAMPLE_LINES - 1);
+    let prefix = format!("{truncated}\n{padding}");
+    let head = "2026-05-12 08:14:23:001 | CompanyPortal | I | 7 | NetworkService | retry pending";
+    let text = format!("{prefix}{head}");
+    for (negative, kind) in [
+        (prefix, PortalSourceKind::Unrecognized),
+        (
+            format!("{DIAGNOSTIC_REPORT}\n{text}"),
+            PortalSourceKind::CompanyPortalDiagnosticReport,
+        ),
+        (
+            format!("{UNIFIED_LOG}\n{text}"),
+            PortalSourceKind::MacosUnifiedLogExport,
+        ),
+    ] {
+        let parse = parse_scenario(&negative, "rotation", "CompanyPortal.log");
+        assert_eq!(parse.detection.source_kind, kind);
+        assert_eq!(
+            parse.detection.confidence,
+            PortalDetectionConfidence::Rejected
+        );
+        assert!(parse.records.is_empty());
+    }
+
+    let parse = parse_scenario(&text, "rotation", "CompanyPortal.log");
+    assert_eq!(
+        parse.detection.source_kind,
+        PortalSourceKind::CompanyPortalMacosAppLog
+    );
+    assert_eq!(parse.detection.confidence, PortalDetectionConfidence::Low);
+    assert_eq!(parse.coverage.malformed_record_count, 1);
+    assert_eq!(parse.coverage.parsed_record_count, 1);
+    assert_eq!(parse.records.len(), 2);
+    assert_eq!(parse.records[0].state, PortalRecordState::Malformed);
+    assert_eq!(parse.records[0].line_span, DETECTION_SAMPLE_LINES as u32);
+    assert_eq!(parse.records[1].state, PortalRecordState::Parsed);
+    assert_eq!(
+        parse.records[1].line_number,
+        DETECTION_SAMPLE_LINES as u32 + 1
+    );
+    assert_eq!(parse.records[1].raw_text.value, head);
+    assert_full_line_coverage(&parse);
+    assert_lossless(&parse, &text);
+}
+
+#[test]
+fn late_portal_banner_limits_confidence_after_detection() {
+    let prefix = "2026-05-12 08:14:20:104 | CompanyPortal | I | 261510 | SignInViewModel | Sign-in state refreshed\n"
+        .repeat(DETECTION_SAMPLE_LINES);
+    let banner = UNKNOWN_VERSION.lines().next().expect("Portal banner");
+    let text = format!("{prefix}{banner}");
+    let parse = parse_scenario(&text, "version-banner", "CompanyPortal.log");
+    let line = DETECTION_SAMPLE_LINES as u32 + 1;
+    assert_eq!(parse.coverage.parsed_record_count, line);
+    assert_eq!(parse.app_version.raw_text.as_deref(), Some("9.9-preview.1"));
+    assert_eq!(parse.app_version.source_line, Some(line));
+    assert_eq!(parse.app_version.support, PortalVersionSupport::Unknown);
+    assert_eq!(
+        parse.detection.confidence,
+        PortalDetectionConfidence::Probable
+    );
+    assert!(parse.coverage.notes.iter().any(|note| {
+        note.kind == PortalCoverageKind::UnknownAppVersion && note.line_number == Some(line)
+    }));
+}
+
+#[test]
+fn contradictory_portal_banners_leave_no_single_source_version() {
+    let first = UNKNOWN_VERSION.lines().next().expect("Portal banner");
+    let second = first.replace("9.9-preview.1", "5.2504.0");
+    let text = format!("{first}\n{second}\n{first}");
+    let parse = parse_scenario(&text, "version-banner", "CompanyPortal.log");
+    assert_eq!(parse.coverage.parsed_record_count, 3);
+    assert_full_line_coverage(&parse);
+    assert_lossless(&parse, &text);
+    assert!(parse.app_version.raw_text.is_none());
+    assert!(parse.app_version.source_line.is_none());
+    assert!(!has_note(&parse, PortalCoverageKind::MissingVersionBanner));
+    assert!(parse.coverage.notes.iter().any(|note| {
+        note.line_number == Some(2) && note.detail.to_ascii_lowercase().contains("conflict")
+    }));
+}
+
+#[test]
+fn malformed_email_shaped_banner_never_exports_a_version_fragment() {
+    let text = UNKNOWN_VERSION.replace("9.9-preview.1", "7.adele@example.invalid");
+    let parse = parse_scenario(&text, "version-banner", "CompanyPortal.log");
+    let export = redacted_export_projection(&parse);
+    assert_lossless(&parse, &text);
+    assert!(!serde_json::to_string(&export).unwrap().contains("7.adele"));
+    assert!(export.app_version.raw_text.is_none());
+    assert!(parse.app_version.raw_text.is_none());
+    assert_eq!(parse.app_version.support, PortalVersionSupport::Unknown);
+    assert_eq!(
+        parse.detection.confidence,
+        PortalDetectionConfidence::Probable
+    );
+    assert!(!has_note(&parse, PortalCoverageKind::MissingVersionBanner));
+    assert!(parse.coverage.notes.iter().any(|note| {
+        note.kind == PortalCoverageKind::UnknownAppVersion && note.line_number == Some(1)
+    }));
+}
+
+#[test]
+fn ip_shaped_version_is_masked_throughout_the_export() {
+    let ip = "203.0.113.47";
+    let text = UNKNOWN_VERSION.replace("9.9-preview.1", ip);
+    let parse = parse_scenario(&text, "version-banner", "CompanyPortal.log");
+    let export = redacted_export_projection(&parse);
+    assert_eq!(parse.app_version.raw_text.as_deref(), Some(ip));
+    assert_lossless(&parse, &text);
+    assert!(export.coverage.notes.iter().any(|note| {
+        note.kind == PortalCoverageKind::UnknownAppVersion && note.line_number == Some(1)
+    }));
+    assert!(!serde_json::to_string(&export).unwrap().contains(ip));
+    assert!(export
+        .app_version
+        .raw_text
+        .as_deref()
+        .is_some_and(|value| value.starts_with("[redacted:ip:")));
+    let control = parse_scenario(BASIC, "basic-records", "CompanyPortal.log");
+    assert_eq!(
+        redacted_export_projection(&control)
+            .app_version
+            .raw_text
+            .as_deref(),
+        Some("5.2504.0")
+    );
+}
+
 // -- matrix item 9: direct app log vs saved diagnostic report ----------------
 
 #[test]
@@ -616,6 +1363,46 @@ fn saved_diagnostic_report_is_a_different_source_kind() {
         .detection
         .signatures
         .contains(&PortalSignature::CompanyPortalProcessToken));
+}
+
+#[test]
+fn generic_report_fields_do_not_identify_company_portal() {
+    for label in ["Report ID:", "Included files:"] {
+        let field = DIAGNOSTIC_REPORT
+            .lines()
+            .find(|line| line.starts_with(label))
+            .unwrap();
+        let parse = parse_scenario(field, "diagnostic-report", "DiagnosticReportSummary.txt");
+        assert_eq!(parse.detection.source_kind, PortalSourceKind::Unrecognized);
+        assert_eq!(
+            parse.detection.confidence,
+            PortalDetectionConfidence::Rejected
+        );
+        assert!(!parse
+            .detection
+            .signatures
+            .contains(&PortalSignature::DiagnosticReportHeader));
+        assert!(parse.records.is_empty());
+        assert!(has_note(&parse, PortalCoverageKind::UnsupportedSourceKind));
+    }
+}
+
+#[test]
+fn generic_report_fields_allow_reanchoring_at_rotated_records() {
+    for label in ["Report ID:", "Included files:"] {
+        let padding = "\n".repeat(DETECTION_SAMPLE_LINES);
+        let text = format!("{label}{padding}{ROTATION_PREVIOUS}");
+        let parse = parse_scenario(&text, "rotation", "CompanyPortal-1.log");
+        assert_eq!(
+            parse.detection.source_kind,
+            PortalSourceKind::CompanyPortalMacosAppLog
+        );
+        assert_eq!(parse.coverage.parsed_record_count, 3);
+        assert!(has_note(&parse, PortalCoverageKind::UnframedLeadingText));
+        assert!(!has_note(&parse, PortalCoverageKind::UnsupportedSourceKind));
+        assert_full_line_coverage(&parse);
+        assert_lossless(&parse, &text);
+    }
 }
 
 // -- matrix item 10: direct app log vs unified-log export --------------------
@@ -763,7 +1550,7 @@ fn path_hint_never_decides_the_source_kind() {
     );
     assert_eq!(
         wrong_folder.detection.confidence,
-        PortalDetectionConfidence::Confirmed
+        PortalDetectionConfidence::Probable
     );
 }
 
@@ -848,25 +1635,72 @@ fn text_api_tolerates_a_leading_bom_like_the_bytes_api() {
     );
 }
 
-/// `Confirmed` does not mean "a version banner was validated". Rotated members
-/// carry no banner and must not be demoted for it.
 #[test]
-fn confirmed_confidence_does_not_require_a_version_banner() {
-    let no_banner = "2026-05-12 08:14:20:104 | CompanyPortal | I | 261510 | SignInViewModel | Sign-in state refreshed\n\
-                     2026-05-12 08:14:21:200 | CompanyPortal | W | 261510 | NetworkService | Retrying request\n";
-    let parse = parse_company_portal_macos_log(
-        no_banner,
-        &PortalLogSource::new(log_path("rotation", "CompanyPortal-3.log")),
-    );
+fn only_a_portal_process_can_supply_the_app_version() {
+    let other = BASIC
+        .lines()
+        .next()
+        .unwrap()
+        .replace("| CompanyPortal |", "| IntuneMdmAgent |")
+        .replace("5.2504.0", "9.9.9");
+    let mixed = format!("{other}\n{BASIC}");
+    let parse = parse_scenario(&mixed, "basic-records", "CompanyPortal.log");
+    assert_lossless(&parse, &mixed);
+    assert_eq!(parse.app_version.raw_text.as_deref(), Some("5.2504.0"));
+    assert_eq!(parse.app_version.source_line, Some(2));
+    let note = parse
+        .coverage
+        .notes
+        .iter()
+        .find(|note| note.kind == PortalCoverageKind::UnknownAppVersion)
+        .unwrap();
+    assert_eq!(note.line_number, Some(2));
+
+    let (_, rest) = BASIC.split_once('\n').unwrap();
+    let no_banner = format!("{other}\n{rest}");
+    let parse = parse_scenario(&no_banner, "basic-records", "CompanyPortal.log");
+    assert_lossless(&parse, &no_banner);
+    assert_eq!(parse.app_version.support, PortalVersionSupport::NotDeclared);
+    assert_eq!(parse.app_version.raw_text, None);
+    assert_eq!(parse.app_version.source_line, None);
+    assert!(has_note(&parse, PortalCoverageKind::MissingVersionBanner));
+}
+
+#[test]
+fn missing_version_banner_keeps_records_and_reports_not_declared() {
+    let no_banner = BASIC.split_once('\n').unwrap().1;
+    let parse = parse_scenario(no_banner, "rotation", "CompanyPortal-3.log");
 
     assert_eq!(
         parse.detection.confidence,
-        PortalDetectionConfidence::Confirmed
+        PortalDetectionConfidence::Probable
     );
-    // The absence of a banner is reported separately, so a consumer that needs a
-    // declared version can still tell.
     assert_eq!(parse.app_version.support, PortalVersionSupport::NotDeclared);
     assert!(parse.app_version.raw_text.is_none());
+    assert!(parse.app_version.source_line.is_none());
+    assert!(has_note(&parse, PortalCoverageKind::MissingVersionBanner));
+    assert!(!has_note(&parse, PortalCoverageKind::UnknownAppVersion));
+    assert_eq!(parse.coverage.parsed_record_count, 5);
+    assert_lossless(&parse, no_banner);
+}
+
+#[test]
+fn unverified_version_cannot_overstate_low_structure_confidence() {
+    let input = TRUNCATED.replace(
+        "Device action requested: renameDevice",
+        "Company Portal version 9.9-preview.1",
+    );
+    let parse = parse_scenario(&input, "truncated-record", "CompanyPortal.log");
+    assert_eq!(parse.detection.confidence, PortalDetectionConfidence::Low);
+    let note = parse
+        .coverage
+        .notes
+        .iter()
+        .find(|note| note.kind == PortalCoverageKind::UnknownAppVersion)
+        .unwrap();
+    assert!(note.detail.contains("low"), "{}", note.detail);
+    assert!(!note.detail.contains("probable"), "{}", note.detail);
+    assert!(has_note(&parse, PortalCoverageKind::LowConfidenceStructure));
 }
 
 /// `F` is the one severity letter where this module deliberately diverges from

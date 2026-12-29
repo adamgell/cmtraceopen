@@ -11,7 +11,7 @@
 //! produces byte-identical output. Original values are never carried into the
 //! export, not even in the placeholder index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -28,9 +28,11 @@ fn certificate_subject_re() -> &'static Regex {
 fn labeled_secret_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(
-            r#"(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|auth[_-]?token|token|password|passwd|pwd|client[_-]?secret|secret|api[_-]?key)\s*[:=]\s*("?[^\s"',;]+"?)"#,
-        )
+        Regex::new(concat!(
+            r"(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|",
+            r"auth[_-]?token|token|password|passwd|pwd|client[_-]?secret|secret|api[_-]?key)\s*[:=]\s*",
+            r#"("(?:\\[^\r\n]|[^"\r\n\\])*"|'(?:\\[^\r\n]|[^'\r\n\\])*'|["']?[^\s"',;]+)"#,
+        ))
         .expect("labeled secret pattern must compile")
     })
 }
@@ -56,7 +58,10 @@ fn serial_re() -> &'static Regex {
 fn url_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r#"(?i)\bhttps?://[^\s<>"']+"#).expect("url pattern must compile")
+        Regex::new(
+            r#"(?i)\bhttps?://(?:'*(?:[^\s<>"'=]|=(?:"(?:\\[^\r\n]|[^"\r\n\\])*"|'(?:\\[^\r\n]|[^'\r\n\\])*')?))+"#,
+        )
+        .expect("url pattern must compile")
     })
 }
 
@@ -121,14 +126,51 @@ fn ipv6_address_re() -> &'static Regex {
 fn user_path_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"(?i)/Users/(?P<user>[^/\s]+)(?P<rest>(?:/[^\s]*)?)")
+        Regex::new(r"(?i)/Users/(?P<path>[^/\s]+(?:/[^\s]*)?)")
             .expect("user path pattern must compile")
     })
+}
+
+/// Split only a direct home path or a home on a named mounted volume.
+fn source_home(value: &str) -> Option<(&str, &str)> {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    let home = CELL
+        .get_or_init(|| {
+            Regex::new(r"(?i)^(?:/Volumes/[^/\r\n]+)?(/Users/)")
+                .expect("source home pattern must compile")
+        })
+        .captures(value)?
+        .get(1)?;
+    Some((&value[..home.start()], &value[home.end()..]))
+}
+
+/// The file and artifact can supply distinct paths, including overlapping spans.
+fn source_spans(text: &str, sources: &BTreeSet<String>) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    for source in sources.iter().filter(|source| source.len() <= text.len()) {
+        spans.extend(
+            text.match_indices(source.as_str())
+                .map(|(start, matched)| start..start + matched.len()),
+        );
+    }
+    if sources.len() > 1 {
+        spans.sort_unstable_by_key(|span| span.start);
+        spans.dedup_by(|next, previous| {
+            if next.start >= previous.end {
+                return false;
+            }
+            previous.end = previous.end.max(next.end);
+            true
+        });
+    }
+    spans
 }
 
 /// Issues stable placeholder tokens and tracks how often each was used.
 #[derive(Debug, Default)]
 struct Redactor {
+    known_sources: BTreeSet<String>,
+    whole_paths: BTreeSet<String>,
     tokens: BTreeMap<(&'static str, String), String>,
     counters: BTreeMap<&'static str, u32>,
     placeholders: BTreeMap<(PortalRedactionKind, String), PortalPlaceholder>,
@@ -160,6 +202,98 @@ impl Redactor {
         token
     }
 
+    // Preserve byte offsets while hiding delimiters inside exact known home paths.
+    fn overlap_scan(
+        text: &str,
+        sources: &[std::ops::Range<usize>],
+        kind: PortalRedactionKind,
+    ) -> Option<String> {
+        let mut scan = None;
+        for span in sources {
+            let start = span.start;
+            let end = span.end;
+            let bytes = scan.get_or_insert_with(|| text.as_bytes().to_vec());
+            // A comma separates independent values only when no URL tail follows the path.
+            let tail = &text[end..];
+            if kind == PortalRedactionKind::Url
+                && text[..start].ends_with(',')
+                && (tail.is_empty()
+                    || tail.starts_with(char::is_whitespace)
+                    || tail.starts_with(['<', '>', '"', '\'']))
+            {
+                bytes[start - 1] = b' ';
+            }
+            bytes[start..end].fill(b'/');
+        }
+        scan.map(|bytes| String::from_utf8(bytes).expect("whole UTF-8 spans replaced with ASCII"))
+    }
+
+    /// Resolve overlapping credentials and URLs before either can hide the other's bounds.
+    fn replace_secrets_and_urls(&mut self, text: &str) -> String {
+        let sources = source_spans(text, &self.known_sources);
+        let mut secret_scan = Self::overlap_scan(text, &sources, PortalRedactionKind::Token);
+        let url_scan = Self::overlap_scan(text, &sources, PortalRedactionKind::Url);
+        let url_text = url_scan.as_deref().unwrap_or(text);
+        let mut bounded_urls = None;
+        // An empty URL assignment cannot take its value from the next diagnostic field.
+        for url in url_re().find_iter(url_text) {
+            if url.as_str().ends_with(['=', ':'])
+                && text[url.end()..].starts_with(char::is_whitespace)
+            {
+                secret_scan
+                    .get_or_insert_with(|| text.to_owned())
+                    .replace_range(url.end() - 1..url.end(), "/");
+            }
+            if !url_text[..url.start()].ends_with('\'') || url_text[url.end()..].starts_with('\'') {
+                continue;
+            }
+            let Some((body, after)) = url.as_str().rsplit_once('\'') else {
+                continue;
+            };
+            let quote = url.start() + body.len();
+            // A quoted query value consumes its own closing quote. A wrapper stays outside.
+            if after.starts_with([',', ';'])
+                && url_re()
+                    .find_at(&url_text[..=quote], url.start())
+                    .is_some_and(|inner| inner.end() == quote)
+            {
+                bounded_urls
+                    .get_or_insert_with(|| url_text.to_owned())
+                    .replace_range(quote..quote + 1, " ");
+            }
+        }
+        let mut secrets = labeled_secret_re()
+            .captures_iter(secret_scan.as_deref().unwrap_or(text))
+            .filter_map(|caps| caps.get(1))
+            .map(|value| (value, PortalRedactionKind::Token))
+            .peekable();
+        let mut urls = url_re()
+            .find_iter(bounded_urls.as_deref().unwrap_or(url_text))
+            .map(|value| (value, PortalRedactionKind::Url))
+            .peekable();
+
+        // Both iterators are ordered. The outer value owns the token, with secrets first on ties.
+        let mut matches = std::iter::from_fn(|| match (secrets.peek(), urls.peek()) {
+            (Some((secret, _)), Some((url, _))) if url.start() < secret.start() => urls.next(),
+            (Some(_), _) => secrets.next(),
+            _ => urls.next(),
+        })
+        .peekable();
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        while let Some((first, kind)) = matches.next() {
+            let mut end = first.end();
+            while let Some((next, _)) = matches.next_if(|(next, _)| next.start() < end) {
+                end = end.max(next.end());
+            }
+            out.push_str(&text[last..first.start()]);
+            out.push_str(&self.token_for(kind, &text[first.start()..end]));
+            last = end;
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+
     /// Replace capture group `group` of every match with a placeholder token.
     fn replace_group(
         &mut self,
@@ -174,7 +308,7 @@ impl Redactor {
             let Some(target) = caps.get(group) else {
                 continue;
             };
-            let token = self.token_for(kind, target.as_str());
+            let token = self.token_for(kind, &text[target.range()]);
             out.push_str(&text[last..target.start()]);
             out.push_str(&token);
             last = target.end();
@@ -183,26 +317,85 @@ impl Redactor {
         out
     }
 
+    fn append_user_path(&mut self, out: &mut String, path: &str) {
+        let (user, rest) = path.split_at(path.find('/').unwrap_or(path.len()));
+        out.push_str("/Users/");
+        out.push_str(&self.token_for(PortalRedactionKind::UserName, user));
+        if !rest.is_empty() {
+            out.push('/');
+            out.push_str(&self.token_for(PortalRedactionKind::Path, rest));
+        }
+    }
+
+    fn append_source_path(&mut self, out: &mut String, value: &str) {
+        if let Some((mount, path)) = source_home(value) {
+            if !mount.is_empty() {
+                out.push_str("/Volumes/");
+                out.push_str(&self.token_for(PortalRedactionKind::Path, mount));
+            }
+            self.append_user_path(out, path);
+        } else {
+            // An earlier rule can consume the home root inside a volume name.
+            out.push_str(&self.token_for(PortalRedactionKind::Path, value));
+        }
+    }
+
+    fn redact_source(&mut self, value: &str) -> String {
+        if source_home(value).is_none() {
+            return self.redact(value);
+        }
+        let value = self.redact_before_paths(value, true);
+        let mut out = String::new();
+        self.append_source_path(&mut out, &value);
+        self.whole_paths.insert(value);
+        out
+    }
+
     fn replace_user_paths(&mut self, text: &str) -> String {
-        let pattern = user_path_re();
         let mut out = String::with_capacity(text.len());
         let mut last = 0usize;
-        for caps in pattern.captures_iter(text) {
-            let whole = caps.get(0).expect("group 0 always matches");
-            let user = caps.name("user").map(|m| m.as_str()).unwrap_or_default();
-            let rest = caps.name("rest").map(|m| m.as_str()).unwrap_or_default();
+        let mut spans = source_spans(text, &self.whole_paths).into_iter().peekable();
+        while let Some(mut span) = spans.next() {
+            // A known path can be the prefix of a longer filename or a child path.
+            let limit = spans.peek().map_or(text.len(), |next| next.start);
+            let tail = &text[span.end..limit];
+            // Bracketed filename segments can also contain earlier redaction tokens.
+            let mut depth = 0usize;
+            let end = tail
+                .find(|ch: char| {
+                    match ch {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' if depth == 0 => return true,
+                        ')' | ']' | '}' => depth -= 1,
+                        _ => {}
+                    }
+                    ch.is_whitespace() || (depth == 0 && ",;|<>\"".contains(ch))
+                })
+                .unwrap_or(tail.len());
+            span.end += tail[..end]
+                .trim_end_matches(['.', ':', '!', '?', '\''])
+                .len();
+            let before = &text[last..span.start];
+            let free_text = before.trim_end_matches(',');
+            self.append_free_text_paths(&mut out, free_text);
+            out.push_str(&before[free_text.len()..]);
+            last = span.end;
+            self.append_source_path(&mut out, &text[span]);
+        }
+        self.append_free_text_paths(&mut out, &text[last..]);
+        out
+    }
 
+    fn append_free_text_paths(&mut self, out: &mut String, text: &str) {
+        let mut last = 0usize;
+        for caps in user_path_re().captures_iter(text) {
+            let whole = caps.get(0).expect("group 0 always matches");
+            let path = caps.name("path").expect("user path capture is required");
             out.push_str(&text[last..whole.start()]);
-            out.push_str("/Users/");
-            out.push_str(&self.token_for(PortalRedactionKind::UserName, user));
-            if !rest.is_empty() {
-                out.push('/');
-                out.push_str(&self.token_for(PortalRedactionKind::Path, rest));
-            }
+            self.append_user_path(out, path.as_str());
             last = whole.end();
         }
         out.push_str(&text[last..]);
-        out
     }
 
     fn replace_ipv6_addresses(&mut self, text: &str) -> String {
@@ -226,6 +419,12 @@ impl Redactor {
     }
 
     /// Apply every redaction rule, in a fixed order.
+    fn redact(&mut self, text: &str) -> String {
+        let text = self.redact_before_paths(text, false);
+        self.replace_user_paths(&text)
+    }
+
+    /// Apply the rules shared by source paths and free text before path matching.
     ///
     /// Certificate subjects go first and are deliberately over-broad (`CN=` to
     /// end of line) so no RDN component survives. URLs are redacted whole, which
@@ -234,23 +433,24 @@ impl Redactor {
     /// Network addresses run after URLs so a host embedded in a URL is already
     /// gone, and in IPv4 then MAC then IPv6 order so an IPv4-mapped IPv6 address
     /// cannot leak its dotted tail and a MAC cannot be mistaken for an IPv6 run.
-    fn redact(&mut self, text: &str) -> String {
+    fn redact_before_paths(&mut self, text: &str, remember_source: bool) -> String {
         let text = self.replace_group(
             text,
             certificate_subject_re(),
             PortalRedactionKind::Certificate,
             0,
         );
-        let text = self.replace_group(&text, labeled_secret_re(), PortalRedactionKind::Token, 1);
+        if remember_source {
+            self.known_sources.insert(text.clone());
+        }
+        let text = self.replace_secrets_and_urls(&text);
         let text = self.replace_group(&text, thumbprint_re(), PortalRedactionKind::Certificate, 1);
         let text = self.replace_group(&text, serial_re(), PortalRedactionKind::Serial, 1);
-        let text = self.replace_group(&text, url_re(), PortalRedactionKind::Url, 0);
         let text = self.replace_group(&text, email_re(), PortalRedactionKind::Email, 0);
         let text = self.replace_group(&text, guid_re(), PortalRedactionKind::Guid, 0);
         let text = self.replace_group(&text, ipv4_address_re(), PortalRedactionKind::Ip, 0);
         let text = self.replace_group(&text, mac_address_re(), PortalRedactionKind::Mac, 0);
-        let text = self.replace_ipv6_addresses(&text);
-        self.replace_user_paths(&text)
+        self.replace_ipv6_addresses(&text)
     }
 
     fn into_placeholders(self) -> Vec<PortalPlaceholder> {
@@ -270,8 +470,8 @@ fn binds_to_identifier(ch: char) -> bool {
 pub fn redacted_export_projection(parse: &PortalLogParse) -> PortalRedactedExport {
     let mut redactor = Redactor::default();
 
-    let file_path = redactor.redact(&parse.file_path);
-    let source_artifact_id = redactor.redact(&parse.source_artifact_id);
+    let file_path = redactor.redact_source(&parse.file_path);
+    let source_artifact_id = redactor.redact_source(&parse.source_artifact_id);
 
     let records = parse
         .records
@@ -284,8 +484,14 @@ pub fn redacted_export_projection(parse: &PortalLogParse) -> PortalRedactedExpor
             timestamp: record.timestamp.clone(),
             severity_letter: record.severity_letter.clone(),
             severity: record.severity,
-            process: record.process.clone(),
-            component: record.component.clone(),
+            process: record
+                .process
+                .as_deref()
+                .map(|value| redactor.redact(value)),
+            component: record
+                .component
+                .as_deref()
+                .map(|value| redactor.redact(value)),
             thread_id: record.thread_id,
             activity_id: record
                 .activity_id
@@ -304,12 +510,28 @@ pub fn redacted_export_projection(parse: &PortalLogParse) -> PortalRedactedExpor
         file_path,
         encoding: parse.encoding,
         rotation: PortalRotationMember {
-            file_name: parse.rotation.file_name.clone(),
+            file_name: if parse.rotation.rotation_index.is_some() {
+                parse.rotation.file_name.clone()
+            } else {
+                parse
+                    .rotation
+                    .file_name
+                    .as_deref()
+                    .map(|name| redactor.token_for(PortalRedactionKind::Path, name))
+            },
             rotation_index: parse.rotation.rotation_index,
             is_current: parse.rotation.is_current,
         },
         detection: parse.detection.clone(),
-        app_version: parse.app_version.clone(),
+        app_version: PortalAppVersion {
+            raw_text: parse
+                .app_version
+                .raw_text
+                .as_deref()
+                .map(|value| redactor.redact(value)),
+            support: parse.app_version.support,
+            source_line: parse.app_version.source_line,
+        },
         coverage: parse.coverage.clone(),
         records,
         placeholders: redactor.into_placeholders(),

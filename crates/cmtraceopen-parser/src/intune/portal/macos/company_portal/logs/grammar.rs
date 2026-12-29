@@ -16,10 +16,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::models::{
-    PortalDecodedText, PortalEncoding, PortalVersionSupport, COMPANY_PORTAL_PROCESS_TOKENS,
-    VALIDATED_APP_VERSION_FAMILIES,
-};
+use super::models::{PortalDecodedText, PortalEncoding, COMPANY_PORTAL_PROCESS_TOKENS};
 use crate::models::log_entry::Severity;
 
 /// Full record grammar. Groups: y, mo, d, h, mi, s, ms, process, severity,
@@ -49,13 +46,18 @@ fn record_start_probe_re() -> &'static Regex {
     })
 }
 
-/// Version banner, anchored at the start of a structural message field.
+/// Match the declaration even when its value is missing or malformed. Only
+/// capture a version when the entire whitespace-delimited token matches.
 fn version_banner_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"^Company Portal version ([0-9][0-9A-Za-z.\-+]*)")
+        Regex::new(r"^Company Portal version(?:\s+([0-9][0-9A-Za-z.\-+]*)(?:\s|$)|\s|$)")
             .expect("Company Portal version banner pattern must compile")
     })
+}
+
+pub(super) fn declares_version(message: &str) -> bool {
+    version_banner_re().is_match(message)
 }
 
 /// Activity correlation id, anchored at the start of a structural message field.
@@ -190,18 +192,6 @@ pub fn activity_id(message: &str) -> Option<String> {
         .captures(message)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str().to_string())
-}
-
-/// Whether a declared app version belongs to a fixture-validated family.
-pub fn app_version_support(raw_version: &str) -> PortalVersionSupport {
-    if VALIDATED_APP_VERSION_FAMILIES
-        .iter()
-        .any(|family| raw_version.starts_with(family))
-    {
-        PortalVersionSupport::Validated
-    } else {
-        PortalVersionSupport::Unknown
-    }
 }
 
 /// Split decoded text into physical lines, tolerating CRLF and a trailing
