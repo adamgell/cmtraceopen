@@ -131,20 +131,6 @@ fn load_bundle_evidence(bundle_path: &str) -> crate::dsregcmd::DsregcmdBundleEvi
     }
 }
 
-/// Project raw `dsregcmd /status` text for an egress path that holds the
-/// capture itself rather than an analysis of it.
-///
-/// The workspace's "copy status text" clipboard path is the one place this lane
-/// publishes the capture text, and the frontend has to hold that text to display
-/// it and to hand it back for analysis, so it cannot be handed a projected copy
-/// to publish instead. Masking at the clipboard call site would be the per-lane
-/// hygiene rule issue #556 rejects; the workspace asks for the projection here
-/// instead, and the projection itself is the crate's.
-#[tauri::command]
-pub fn redact_dsregcmd_status_text(input: String) -> String {
-    crate::dsregcmd::redacted_status_text(&input)
-}
-
 /// How many simulated I/O stages have started.
 ///
 /// A count is what makes a responsiveness assertion about *the moment*: a task
@@ -538,23 +524,10 @@ const ARTIFACT_SCHEDULED_TASKS: &str = "evidence/scheduled-tasks/enterprise-mgmt
 
 /// Stage the live capture into its bundle.
 ///
-/// The bundle is this lane's working store, not its export: it lives under the
-/// OS temp root (`create_capture_bundle_root`), and every file in it is an input
-/// the analyzer reads back — the captured `dsregcmd /status` text through
-/// `load_dsregcmd_source`, the connectivity, SCP and event-log evidence through
-/// `load_bundle_evidence`, and the same command output again through the ESP
-/// lane's bundle reader. It is written as captured for exactly that reason:
-/// masking it here would change what those readers conclude rather than what
-/// anyone publishes (a projected `User Identity` cannot fire
-/// `builtin-admin-cannot-join`, a projected SCP domain cannot be compared with
-/// the tenant the capture reports, and a projected device id changes the ESP
-/// identity fingerprint). The projection belongs at the boundary that publishes
-/// a value, which for this lane is `analyze_text_with_evidence` and
-/// `redacted_status_text`. The folder is not private, though: its path is handed
-/// to the frontend, the sidebar renders it, and a support engineer can open or
-/// archive it — so any path that hands this bundle, or a file in it, to a user
-/// or another machine must project that content first, and the residual gap is
-/// recorded in the pull request rather than implied away here.
+/// The analyzer and ESP bundle readers use the original capture to evaluate
+/// join rules and match related evidence. The sidebar exposes this folder,
+/// which can contain sensitive data. Analysis results are projected separately.
+/// Users confirm Full before copying or saving the original status text.
 #[cfg(target_os = "windows")]
 fn stage_live_capture_bundle(stdout: &str) -> Result<LiveCaptureBundle, crate::error::AppError> {
     stage_reserved_capture_bundle(create_capture_bundle_root()?, stdout, collect_live_evidence)

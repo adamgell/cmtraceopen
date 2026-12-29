@@ -2087,10 +2087,10 @@ describe("EventLogWorkspace fixtures", () => {
     });
 
     render(<EvtxViewBar nowEpoch={nowEpoch} />);
-    await selectExportFormat("JSON", "Masked");
+    await selectExportFormat("JSON");
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(
       "evtx_create_export_session",
-      expect.objectContaining({ format: "json", destination: "/tmp/events.json", expectedRecords: 1, privacy: "masked" }),
+      expect.objectContaining({ format: "json", destination: "/tmp/events.json", expectedRecords: 1, privacy: "full" }),
     ));
 
     await waitFor(() =>
@@ -3103,14 +3103,14 @@ describe("EventLogWorkspace fixtures", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: label }));
   }
 
-  async function selectExportFormat(label: string, choice: "Masked" | "Full" | "Cancel" = "Masked") {
+  async function selectExportFormat(label: string, choice: "Full" | "Cancel" = "Full") {
     const priorSaves = vi.mocked(save).mock.calls.length;
     await chooseFormatOnly(label);
     expect(save).toHaveBeenCalledTimes(priorSaves);
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveAccessibleDescription(/Full includes unmasked identifiers.*secrets/i);
     const button = (name: string) => within(dialog).getByRole("button", { name });
-    expect(button("Masked")).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "Masked" })).toBeNull();
     expect(button("Full")).toBeVisible();
     await waitFor(() => expect(button("Cancel")).toHaveFocus());
     expect(save).toHaveBeenCalledTimes(priorSaves);
@@ -3134,7 +3134,7 @@ describe("EventLogWorkspace fixtures", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(save).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalledWith("evtx_create_export_session", expect.anything());
-    await selectExportFormat(label, "Masked");
+    await selectExportFormat(label);
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
   });
 
@@ -3175,7 +3175,7 @@ describe("EventLogWorkspace fixtures", () => {
     await selectExportFormat("JSON", "Full");
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
 
-    await selectExportFormat("JSON", "Masked");
+    await selectExportFormat("JSON");
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
   });

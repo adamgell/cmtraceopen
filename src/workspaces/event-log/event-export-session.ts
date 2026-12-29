@@ -11,7 +11,6 @@ import {
   type EvtxExportFormatValue,
 } from "./evtx-export";
 import type { EvtxRecord } from "./types";
-import type { ExportPrivacy } from "../../components/dialogs/ExportPrivacyDialog";
 
 export interface EventLogExportTransport {
   create(
@@ -19,7 +18,7 @@ export interface EventLogExportTransport {
     destination: string,
     sourcePaths: string[],
     expectedRecords: number,
-    privacy: ExportPrivacy,
+    privacy: "full",
   ): Promise<EventLogExportSessionStatus>;
   append(
     sessionId: string,
@@ -42,7 +41,7 @@ export interface EventLogExportRequest {
   format: EvtxExportFormatValue;
   destination: string;
   sourcePaths: string[];
-  privacy: ExportPrivacy;
+  privacy: "full";
   signal?: AbortSignal;
   onProgress?: (receivedRecords: number, expectedRecords: number) => void;
 }
@@ -82,6 +81,8 @@ export async function streamEventLogExport(
   transport: EventLogExportTransport = defaultTransport,
 ): Promise<EventLogExportResult> {
   throwIfCancelled(request.signal);
+  const privacy = request.privacy;
+  if (privacy !== "full") throw new Error("Full export confirmation is required.");
   const expectedRecords = request.records.length;
   let sessionId: string | null = null;
   let completed = false;
@@ -100,7 +101,7 @@ export async function streamEventLogExport(
       request.destination,
       request.sourcePaths,
       expectedRecords,
-      request.privacy,
+      privacy,
     );
     sessionId = created.sessionId;
     assertStatus(created, sessionId, 0, 0, 0, expectedRecords);

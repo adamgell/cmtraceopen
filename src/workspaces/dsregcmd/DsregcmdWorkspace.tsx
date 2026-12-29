@@ -20,8 +20,8 @@ import {
 import { useDsregcmdDerived } from "./use-dsregcmd-derived";
 import { DsregcmdEmptySourceActions } from "./DsregcmdToolbarAction";
 import { DsregcmdEventLogSurface } from "./DsregcmdEventLogSurface";
-import { redactDsregcmdStatusText, writeTextOutputFile } from "../../lib/commands";
-import { ExportPrivacyDialog, type ExportPrivacy } from "../../components/dialogs/ExportPrivacyDialog";
+import { writeTextOutputFile } from "../../lib/commands";
+import { ExportPrivacyDialog } from "../../components/dialogs/ExportPrivacyDialog";
 import {
   formatBool,
   formatConfidenceLabel,
@@ -302,43 +302,26 @@ export function DsregcmdWorkspace() {
     setStatusExport({ action, trigger });
   };
 
-  const exportStatusText = async (privacy: ExportPrivacy) => {
+  const exportStatusText = async () => {
     setStatusExport(null);
     if (!statusExport || !result || !isCurrentAnalysis()) return;
     const { action } = statusExport;
 
-    let contents: string;
-    if (privacy === "full") {
-      contents = rawInput;
-    } else {
-      try {
-        contents = await redactDsregcmdStatusText(rawInput);
-        if (!isCurrentAnalysis()) return;
-        if (!contents?.trim()) {
-          setExportError("No masked dsregcmd status text was returned. Nothing was exported.");
-          return;
-        }
-      } catch {
-        setExportError("Could not mask dsregcmd status text. Nothing was exported.");
-        return;
-      }
-    }
-
     try {
       if (action === "copy") {
-        await writeText(contents);
-        setExportSuccess(`Copied ${privacy} dsregcmd status text to the clipboard.`);
+        await writeText(rawInput);
+        setExportSuccess("Copied full dsregcmd status text to the clipboard.");
         return;
       }
       const destination = await save({
-        defaultPath: `dsregcmd-status-${privacy}.txt`,
+        defaultPath: "dsregcmd-status-full.txt",
         filters: [{ name: "Text", extensions: ["txt"] }],
       });
       if (!destination || !isCurrentAnalysis()) return;
-      await writeTextOutputFile(destination, contents);
-      setExportSuccess(`Saved ${privacy} dsregcmd status text.`);
+      await writeTextOutputFile(destination, rawInput);
+      setExportSuccess("Saved full dsregcmd status text.");
     } catch {
-      setExportError(`Could not ${action} ${privacy} dsregcmd status text.`);
+      setExportError(`Could not ${action} full dsregcmd status text.`);
     }
   };
 
@@ -385,7 +368,7 @@ export function DsregcmdWorkspace() {
         title: statusExport.action === "copy" ? "Copy status text" : "Save status text",
         returnFocusTo: statusExport.trigger,
         onCancel: () => setStatusExport(null),
-        onChoose: (privacy) => void exportStatusText(privacy),
+        onConfirm: () => void exportStatusText(),
       } : null} />
     </>
   );

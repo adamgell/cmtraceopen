@@ -17,7 +17,7 @@ function CopyHost() {
         title: "Copy chain as text",
         returnFocusTo: trigger,
         onCancel: close,
-        onChoose: close,
+        onConfirm: close,
       } : null} />
     </FluentProvider>
   );
@@ -25,7 +25,22 @@ function CopyHost() {
 
 afterEach(cleanup);
 
-it.each(["Escape", "Cancel", "Masked", "Full"])("restores background accessibility after %s", async (action) => {
+it("requires explicit Full confirmation and warns about identifiers and secrets", async () => {
+  render(<CopyHost />);
+  const trigger = screen.getByRole("button", { name: "Copy as text" });
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Copy chain as text" });
+  expect(dialog).toHaveAccessibleDescription(/unmasked identifiers.*secrets/i);
+  const actions = within(dialog);
+  await waitFor(() => expect(actions.getByRole("button", { name: "Cancel" })).toHaveFocus());
+  expect.soft(actions.getAllByRole("button")).toHaveLength(2);
+  expect.soft(actions.queryByRole("button", { name: /masked/i })).toBeNull();
+  expect.soft(dialog).not.toHaveTextContent(/\bMasked\b/i);
+  fireEvent.click(actions.getByRole("button", { name: "Full" }));
+  await waitFor(() => expect(trigger).toHaveFocus());
+});
+
+it.each(["Escape", "Cancel", "Full"])("restores background accessibility after %s", async (action) => {
   const { container: unrelated } = render(<span>Decoration</span>);
   unrelated.setAttribute("aria-hidden", "true");
   render(<CopyHost />);
