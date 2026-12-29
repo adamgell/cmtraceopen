@@ -11,6 +11,7 @@ import {
   type EvtxExportFormatValue,
 } from "./evtx-export";
 import type { EvtxRecord } from "./types";
+import type { ExportPrivacy } from "../../components/dialogs/ExportPrivacyDialog";
 
 export interface EventLogExportTransport {
   create(
@@ -18,6 +19,7 @@ export interface EventLogExportTransport {
     destination: string,
     sourcePaths: string[],
     expectedRecords: number,
+    privacy: ExportPrivacy,
   ): Promise<EventLogExportSessionStatus>;
   append(
     sessionId: string,
@@ -40,6 +42,7 @@ export interface EventLogExportRequest {
   format: EvtxExportFormatValue;
   destination: string;
   sourcePaths: string[];
+  privacy: ExportPrivacy;
   signal?: AbortSignal;
   onProgress?: (receivedRecords: number, expectedRecords: number) => void;
 }
@@ -97,6 +100,7 @@ export async function streamEventLogExport(
       request.destination,
       request.sourcePaths,
       expectedRecords,
+      request.privacy,
     );
     sessionId = created.sessionId;
     assertStatus(created, sessionId, 0, 0, 0, expectedRecords);
