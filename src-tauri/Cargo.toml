@@ -73,7 +73,7 @@ serde_json = "1"
 percent-encoding = "2"
 base64 = "0.23"
 regex = "1"
-jiff = { version = "0.2.35", features = ["serde", "js"] }
+jiff = { version = "1.1.1", features = ["serde", "js"] }
 encoding_rs = "0.8"
 log = "0.4"
 thiserror = "2"
@@ -111,7 +111,7 @@ plist = { version = "1", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.56"
-windows = { version = "=0.62.2", features = [
+windows = { version = "=0.101.0", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_NetManagement",
     "Win32_Security_Cryptography",
@@ -138,11 +138,8 @@ windows = { version = "=0.62.2", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
 ] }
-# Pinned: windows-future 0.100 is built against windows-core 0.100, while the
-# `windows` crate above is pinned to 0.62.2. Mixing the two gives IAsyncOperation
-# a windows-core trait bound that does not match, breaking graph_api. Aligning
-# the whole windows family to the 0.100 line is a deliberate migration.
-windows-future = "=0.3.2"
+# Match windows 0.101.0 so Graph IAsyncOperation uses the same windows-core traits.
+windows-future = "=0.101.0"
 # ureq 3.3 uses the 2024 edition and requires Rust 1.85, within the desktop floor.
 ureq = "=3.3.0"
 

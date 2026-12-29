@@ -125,12 +125,14 @@ pub fn clock_has_leap_second(clock: &str) -> bool {
 }
 
 /// Parse a timestamp and retain its source offset for local calendar comparisons.
-pub fn parse_rfc3339_zoned(input: &str) -> Result<jiff::Zoned, &'static str> {
+pub fn parse_rfc3339_zoned(input: &str) -> Result<jiff::ZonedDateTime, &'static str> {
     parse_rfc3339_zoned_with_leap(input).map(|(zoned, _)| zoned)
 }
 
 /// Parse a timestamp with its source offset and its recorded leap marker.
-pub fn parse_rfc3339_zoned_with_leap(input: &str) -> Result<(jiff::Zoned, bool), &'static str> {
+pub fn parse_rfc3339_zoned_with_leap(
+    input: &str,
+) -> Result<(jiff::ZonedDateTime, bool), &'static str> {
     let (instant, leap) = parse_rfc3339_with_leap(input)?;
     let offset = if input.ends_with(['Z', 'z']) {
         Offset::UTC
@@ -147,7 +149,7 @@ pub fn parse_rfc3339_zoned_with_leap(input: &str) -> Result<(jiff::Zoned, bool),
         })
         .map_err(|_| "invalid offset")?
     };
-    Ok((instant.to_zoned(offset.to_time_zone()), leap))
+    Ok((instant.to_zoned_datetime(offset.to_time_zone()), leap))
 }
 
 /// Whole milliseconds since the Unix epoch, rounded down for pre-epoch evidence.

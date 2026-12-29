@@ -13,7 +13,7 @@ use cmtraceopen_parser::intune::enrollment::windows::esp::{
 use cmtraceopen_parser::timestamp::{
     instant_order_key, parse_rfc3339, parse_rfc3339_zoned, utc_string_with_leap,
 };
-use jiff::{civil::DateTime, tz::Offset, Zoned};
+use jiff::{civil::DateTime, tz::Offset, ZonedDateTime};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -1425,7 +1425,7 @@ fn process_leap_second(raw: &str) -> bool {
     seconds == Some("60")
 }
 
-fn process_utc_seconds(timestamp: &Zoned, raw: &str) -> String {
+fn process_utc_seconds(timestamp: &ZonedDateTime, raw: &str) -> String {
     if process_leap_second(raw) {
         timestamp
             .timestamp()
@@ -1465,7 +1465,7 @@ fn process_timestamp(raw: &str) -> EspTimestamp {
     }
 }
 
-fn parse_wmi_datetime(raw: &str) -> Option<Zoned> {
+fn parse_wmi_datetime(raw: &str) -> Option<ZonedDateTime> {
     if raw.len() < 25 {
         return None;
     }
@@ -1477,7 +1477,7 @@ fn parse_wmi_datetime(raw: &str) -> Option<Zoned> {
     };
     let offset_minutes = raw.get(22..25)?.parse::<i32>().ok()? * sign;
     let offset = Offset::from_seconds(offset_minutes * 60).ok()?;
-    naive.to_zoned(offset.to_time_zone()).ok()
+    naive.to_zoned_datetime(offset.to_time_zone()).ok()
 }
 
 fn process_context(index: usize, observed_at_utc: &str) -> EspObservationContext {
