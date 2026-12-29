@@ -1,0 +1,36 @@
+name: Verify issue fixes
+
+on:
+  push:
+    branches: [codex/check-projection-965]
+    paths: [.github/workflows/check-correlation.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: eda9ee15660c893d840329ad11f787d866a2e273
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install dependencies
+        id: install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check TypeScript
+        run: node node_modules/typescript/bin/tsc --noEmit
+      - name: Check workspace correlation
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EventLogWorkspace.correlation.test.tsx
+      - name: Check Correlation view
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EvtxCorrelationView.test.tsx
+      - name: Check Correlation copy
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/evtx-correlation-copy.test.ts
