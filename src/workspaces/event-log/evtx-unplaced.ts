@@ -36,6 +36,8 @@ import {
 /** The engine's unplaced list as the first reply gave it (`UnplacedListData` in useEvtxCorrelation). */
 export interface UnplacedListInput {
   items: readonly UnplacedItem[];
+  /** Untimed rows whose submitted record position is also claimed by a placed event. */
+  disputedRows?: ReadonlySet<UnplacedItem>;
   /** The same reply's own count, or null when it was not a trusted count. */
   total: number | null;
 }
