@@ -6,8 +6,14 @@ import { stubGroupedViewport } from "./evtx-test-dom";
 
 import { deferred } from "../../test-utils/deferred";
 
+import { recordFor, scopedPage } from "./evtx-correlation-test-fixtures";
+
+const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => undefined),
+  listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return Promise.resolve(() => undefined);
+  }),
 }));
 
 const mocks = vi.hoisted(() => ({
@@ -24,16 +30,20 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
-  queryEventLogAnalysisEdges: mocks.queryEdges,
   renderEventLogAnalysisReport: mocks.report,
-  queryEventLogAnalysisGapSources: vi.fn(),
   queryEventLogAnalysisTimelineOrigins: vi.fn(),
+  queryEventLogAnalysisGapSources: vi.fn(),
+  queryEventLogAnalysisEdges: mocks.queryEdges,
+  startEventLogTail: async ({ requestId, channel }: { requestId: string; channel: string }) => ({
+    requestId, channel, mode: "subscription", active: true, nextSequence: 0, coverageGaps: [],
+  }),
+  stopEventLogTail: async (requestId: string, channel: string) => ({
+    requestId, channel, mode: "subscription", active: false, nextSequence: 1, coverageGaps: [],
+  }),
 }));
-vi.mock("./event-analysis-session", () => ({
+vi.mock("./event-analysis-session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./event-analysis-session")>()),
   buildEventLogAnalysisSession: mocks.buildAnalysis,
-  EVENT_LOG_ANALYSIS_PAGE_SIZE: 1_000,
-  EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT: 256,
-  EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
 
 vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
@@ -107,6 +117,16 @@ function analysisResult(sessionId = "session-1", eventItems = 1) {
   };
 }
 
+function scopedAnalysisResult(input: Parameters<typeof scopedPage>[0]) {
+  const result = analysisResult(`logs-${mocks.buildAnalysis.mock.calls.length}`);
+  const { totals, items, unplacedPreview } = scopedPage(input);
+  return {
+    ...result,
+    status: { ...result.status, ...totals },
+    initialPage: { ...result.initialPage, ...totals, items, unplacedPreview },
+  };
+}
+
 function seed(records: EvtxRecord[], isLoading = false): void {
   useEvtxStore.setState({
     records,
@@ -153,6 +173,9 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
   it.each([
     ["exactPair", "source filtered", 2],
     ["exactPair", "complete", 2],
+    ["exactPair", "matching input", 2],
+    ["exactPair", "wrong input", 0],
+    ["exactPair", "missing input", 0],
     ["secondaryPair", "complete", 2],
     ["gappedPair", "complete", 0],
     ["exactPair", "partial", 0],
@@ -218,10 +241,13 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     const status = { ...result.status, totalEdges: mode === "partial" ? 2 : 1,
       totalCoverageGaps: coverageGaps.length,
       totalUnplaced: mode === "impossible event count" ? 100 : records.length - placed + logs.length };
-    const items = records.map(r => ({
+    const items = records.map((r, position) => ({
       timestampMs: r.timestampEpoch, severity: "info", message: r.message,
       origin: {
         kind: "event", source: r.sourceLabel, machine: r.computer || null, channel: r.channel,
+        ...(mode === "matching input" ? { inputOrdinal: position } : {}),
+        ...(position === 0 && mode === "wrong input" ? { inputOrdinal: 1 } : {}),
+        ...(position === 0 && mode === "missing input" ? { inputOrdinal: records.length } : {}),
         stableId: `source4:Live|machine${r.computer.length}:${r.computer}|channel6:System|record${r.eventRecordId}`,
         recordId: r.eventRecordId, eventId: r.eventId, provider: r.provider, processId: null, bundle: null,
       },
@@ -257,7 +283,8 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
 
   it.each([
     ["complete", 8], ["veto", 6], ["wrong revision", 0], ["superseded", 0],
-    ["endpoint conflict", 6], ["filtered prepend", 6],
+    ["endpoint conflict", 6],
+    ["hidden prepend", 8], ["filtered prepend", 6],
   ] as const)("marks Linked after all grouped pages settle (%s)", async (mode, expected) => {
     vi.useFakeTimers();
     onTestFinished(stubGroupedViewport(500));
@@ -299,6 +326,14 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     const edges = Array.from({ length: 101 }, (_, i) => pair(i));
     if (mode === "veto" || mode === "filtered prepend") edges.push(pair(99, true));
     if (mode === "filtered prepend") useEvtxStore.getState().showLoadedEventId(42);
+    if (mode === "hidden prepend") {
+      const startMs = Date.parse(RECORD.timestamp);
+      useEvtxStore.getState().setTimeRange({ startMs, endMs: startMs + records.length });
+    }
+    if (mode === "hidden prepend" || mode === "filtered prepend") {
+      await useEvtxStore.getState().startLiveTail();
+      onTestFinished(() => useEvtxStore.getState().stopLiveTail());
+    }
     const result = analysisResult("paged", records.length);
     const status = { ...result.status, totalEdges: edges.length };
     const page = { ...result.initialPage, ...status };
@@ -322,6 +357,24 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(150); });
     expect(screen.getAllByTestId("evtx-grouped-item-message")).toHaveLength(8);
     expect(screen.queryByText("Linked")).toBeNull();
+    if (mode === "hidden prepend") {
+      const { tailRequestId, tailCoverageGaps } = useEvtxStore.getState();
+      const emit = listeners.get("evtx-tail-batch");
+      if (!tailRequestId || !emit) throw new Error("Expected a live System watch");
+      const calls = mocks.queryEdges.mock.calls.length;
+      expect(calls).toBeGreaterThan(0);
+      act(() => emit({ payload: {
+        requestId: tailRequestId, channel: "System", mode: "subscription", sequence: 0,
+        records: [{ ...recordFor(1_003), timestampEpoch: Date.parse(RECORD.timestamp) - 1 }], coverageGaps: [],
+      } }));
+      const state = useEvtxStore.getState();
+      expect(state.records[0].eventRecordId).toBe(1_003);
+      expect(state.records[1]).toBe(records[0]);
+      expect(records[0].id).toBe(1);
+      expect.soft(state.tailCoverageGaps).toBe(tailCoverageGaps);
+      expect.soft(mocks.closeAnalysis).not.toHaveBeenCalled();
+      expect.soft(mocks.queryEdges).toHaveBeenCalledTimes(calls);
+    }
     if (mode === "superseded") {
       act(() => { useEvtxStore.setState({ records: records.map(r => ({ ...r, computer: "TEST-PC" })) }); });
     }
@@ -335,15 +388,21 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       expect(badges()).toEqual(expectedRows);
       mocks.queryTimeline.mockClear();
       mocks.queryEdges.mockClear();
-      act(() => {
-        const at = records[0].timestampEpoch - 1;
-        const hidden = { ...records[0], eventId: 43, eventRecordId: records.length + 1,
-          timestampEpoch: at, timestamp: new Date(at).toISOString() };
-        const merged = [hidden, ...records];
-        // Live merges renumber the same objects. Record 1000 now has record 1001's old ID.
-        merged.forEach((record, id) => { record.id = id; });
-        useEvtxStore.setState({ records: merged });
-      });
+      const { tailRequestId } = useEvtxStore.getState();
+      const emit = listeners.get("evtx-tail-batch");
+      if (!tailRequestId || !emit) throw new Error("Expected a live System watch");
+      const oldLinkedId = records[1_000].id;
+      const at = records[0].timestampEpoch - 1;
+      const hidden = { ...records[0], eventId: 43, eventRecordId: records.length + 1,
+        timestampEpoch: at, timestamp: new Date(at).toISOString() };
+      act(() => emit({ payload: {
+        requestId: tailRequestId, channel: "System", mode: "subscription", sequence: 0,
+        records: [hidden], coverageGaps: [],
+      } }));
+      const state = useEvtxStore.getState();
+      expect(state.records[0].eventRecordId).toBe(1_003);
+      expect(state.records[1_000]).toBe(records[999]);
+      expect(state.records[1_000].id).toBe(oldLinkedId);
       await act(async () => { await vi.advanceTimersByTimeAsync(150); });
       expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
       expect(mocks.closeAnalysis).not.toHaveBeenCalled();
@@ -572,9 +631,14 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
   });
 
   describe("the text logs the session is given", () => {
+    beforeEach(() => {
+      mocks.buildAnalysis.mockImplementation(async (input) => scopedAnalysisResult(input));
+    });
+
     const logEntry = (n: number) => textLog(LOG_A, n);
     const lastRailProps = () =>
-      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as { scopeLogCount?: number };
+      mocks.rail.mock.calls[mocks.rail.mock.calls.length - 1]?.[0] as { scope: { textLogCount: number } | null };
+    const expectLogCount = (count: number) => waitFor(() => expect(lastRailProps().scope?.textLogCount).toBe(count));
 
     it("reports only the active file's analysis entries to the rail", async () => {
       seed([RECORD]);
@@ -587,14 +651,14 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
       expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(active);
-      expect(lastRailProps().scopeLogCount).toBe(active.length);
+      await expectLogCount(active.length);
     });
 
     it("tells it none when the session holds no text log", async () => {
       seed([RECORD]);
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
-      expect(lastRailProps().scopeLogCount).toBe(0);
+      await expectLogCount(0);
     });
 
     it("keeps merged logs, including untimed lines, through event-only criteria", async () => {
@@ -605,7 +669,7 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       render(<EventLogWorkspace />);
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
       expect(mocks.buildAnalysis.mock.calls[0][0]).toMatchObject({ records: [RECORD], entries });
-      expect(lastRailProps().scopeLogCount).toBe(2);
+      await expectLogCount(2);
     });
 
     it("clips only the active file to [start, end) using real timestamps and restores it on clear", async () => {
@@ -626,23 +690,20 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
       expect(mocks.buildAnalysis.mock.calls[0][0].records).toEqual([RECORD]);
       expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual([start, epoch]);
-      expect(lastRailProps().scopeLogCount).toBe(2);
+      await expectLogCount(2);
 
       act(() => { useEvtxStore.getState().setTimeRange(null); });
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2));
       expect(mocks.buildAnalysis.mock.calls[1][0].entries).toEqual(active);
-      expect(lastRailProps().scopeLogCount).toBe(active.length);
+      await expectLogCount(active.length);
     });
 
     it("keeps the source query scoped when clearing the transient time range", async () => {
       const { EvtxInsightsRail } = await vi.importActual<typeof import("./EvtxInsightsRail")>("./EvtxInsightsRail");
       mocks.rail.mockImplementation((props) => <EvtxInsightsRail {...props} />);
-      mocks.buildAnalysis.mockImplementation(async ({ entries }: { entries: LogEntry[] }) => {
-        const result = analysisResult(`logs-${entries.length}`, 0);
+      mocks.buildAnalysis.mockImplementation(async (input) => {
         return {
-          ...result,
-          status: { ...result.status, logItems: entries.length, totalItems: entries.length },
-          initialPage: { ...result.initialPage, logItems: entries.length, totalItems: entries.length },
+          ...scopedAnalysisResult(input),
           diagnosis: {
             findings: [], evidence: [], coverageGaps: [], correlations: [], events: [],
             overview: {
@@ -707,12 +768,13 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       const view = render(<EventLogWorkspace />);
       const remove = view.getByRole("button", { name: /^Remove Time: brushed/ });
       expect(remove).toBeEnabled();
-      expect(lastRailProps().scopeLogCount).toBe(0);
+      expect(lastRailProps().scope).toBeNull();
+      expect(mocks.buildAnalysis).not.toHaveBeenCalled();
       fireEvent.click(remove);
       expect(useEvtxStore.getState().timeRange).toBeNull();
       await waitFor(() => expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1));
       expect(mocks.buildAnalysis.mock.calls[0][0].entries).toEqual(entries);
-      expect(lastRailProps().scopeLogCount).toBe(entries.length);
+      await expectLogCount(entries.length);
     });
   });
 
@@ -957,6 +1019,7 @@ describe("EventLogWorkspace text-log wiring", () => {
   });
 
   it("updates analysis source membership with unchanged events and preserves acquisition gaps", async () => {
+    mocks.buildAnalysis.mockImplementation(async (input) => scopedAnalysisResult(input));
     vi.useFakeTimers();
     seed([RECORD]);
     const app = textLog("C:/logs/AppIntent.log", 1);
@@ -971,7 +1034,7 @@ describe("EventLogWorkspace text-log wiring", () => {
         expect.objectContaining({ entries, records, coverageGaps: [gap] }),
       );
       expect.soft(mocks.rail).toHaveBeenLastCalledWith(
-        expect.objectContaining({ scopeLogCount: entries.length }),
+        expect.objectContaining({ scope: expect.objectContaining({ textLogCount: entries.length }) }),
       );
     };
     setFilterSearch("id:42");

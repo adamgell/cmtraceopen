@@ -10,10 +10,8 @@
  * unless `isProvenUnplaced` proves it (the scan finished and the id is on a complete unplaced
  * list). Anything else says "no loaded position", which is true whatever the reason.
  */
-import type {
-  CorrelationChain,
-  CorrelationChainStrength,
-} from "./evtx-correlation-chains";
+import type { ExportPrivacy } from "../../components/dialogs/ExportPrivacyDialog";
+import { chainKeyEvidence, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
 import { gapsClearCompleteness, type CorrelationGaps } from "./evtx-correlation-gaps";
 import {
   chainSequence,
@@ -220,7 +218,8 @@ export function plotOmissionNotice(input: {
 // ---- why ----------------------------------------------------------------------------------------
 
 /** An ambiguous or coverage blocked row is not a link, so it is never headed as one. */
-export function whyHeading(strength: CorrelationChainStrength): string {
+export function whyHeading(strength: CorrelationChainStrength, partial = false): string {
+  if (partial) return "Link evidence";
   return strength === "exact" || strength === "candidate"
     ? "Why these are linked"
     : "Why this is not a link";
@@ -230,15 +229,23 @@ const GAP_REASONS_SHOWN = 3;
 
 /** One plain sentence generated from the row's keys, strength and gaps. */
 export function whyStatement(
-  chain: Pick<CorrelationChain, "strength" | "keys" | "memberCount" | "coverageGaps">,
+  chain: Pick<CorrelationChain, "strength" | "keys" | "memberCount" | "coverageGaps" | "edges">,
+  { keys, partial } = chainKeyEvidence(chain),
 ): string {
   const entries = entriesText(chain.memberCount);
-  const only = chain.keys.length === 1 ? chain.keys[0] : undefined;
+  if (partial !== null) {
+    if (partial.backed === 0) {
+      const link = chain.strength === "candidate" ? "a candidate link" : "an exact link";
+      return `The loaded evidence does not establish ${link} between these ${entries}.`;
+    }
+    return `Loaded evidence supports ${count(partial.backed)} of ${count(partial.total)} pairs.`;
+  }
+  const only = keys.length === 1 ? keys[0] : undefined;
   switch (chain.strength) {
     case "exact":
       return only !== undefined
         ? `One ${keyKindLabel(only.kind)} value matches across ${entries} on one machine.`
-        : `${count(chain.keys.length)} identifier values link these ${entries}.`;
+        : `${count(keys.length)} identifier values link these ${entries}.`;
     case "candidate": {
       if (chain.memberCount !== 2) {
         return `At least one pair in this chain of ${entries} has a candidate link. The chain remains unconfirmed.`;
@@ -267,6 +274,7 @@ export function whyStatement(
 // ---- copy as text -------------------------------------------------------------------------------
 
 export interface ChainCopyInput {
+  privacy: ExportPrivacy;
   chain: CorrelationChain;
   itemsById: ReadonlyMap<string, TimelineItem>;
   timeZoneMode: EvtxTimeZoneMode;
@@ -385,36 +393,41 @@ export function chainCopyText(input: ChainCopyInput): string {
   const sequence = chainSequence(chain, itemsById);
   const enrollmentIds = new Set<string>();
   const remember = (id: string) => enrollmentIds.add(id.trim().replace(/^\{|\}$/g, "").toLowerCase());
-  for (const key of chain.keys) {
-    if (key.kind === "enrollmentId") remember(key.value);
-  }
   const enrollmentConflicts = new Set<string>();
-  let titleConflicted = false;
-  for (const id of chain.copyEnrollment?.ids ?? []) remember(id);
-  for (const entry of sequence.entries) {
-    const origin = itemsById.get(entry.id)?.origin;
-    if (origin?.kind !== "event") continue;
-    if (origin.enrollmentId) remember(origin.enrollmentId);
-    // Conflicting values are unavailable for individual masking.
-    if (origin.identityConflicts?.includes("enrollmentId")) {
-      enrollmentConflicts.add(entry.id);
-      if (entry.highestSeverity) titleConflicted = true;
+  let maskTitle = false;
+  let maskAllGuids = false;
+  if (input.privacy !== "full") {
+    maskTitle = chain.titleEnrollmentSensitive === true;
+    for (const key of chain.keys) {
+      if (key.kind === "enrollmentId") remember(key.value);
     }
+    for (const id of chain.copyEnrollment?.ids ?? []) remember(id);
+    for (const entry of sequence.entries) {
+      const origin = itemsById.get(entry.id)?.origin;
+      if (origin?.kind !== "event") continue;
+      if (origin.enrollmentId) remember(origin.enrollmentId);
+      // Conflicting values are unavailable for individual masking.
+      if (origin.identityConflicts?.includes("enrollmentId")) {
+        enrollmentConflicts.add(entry.id);
+        if (entry.highestSeverity) maskTitle = true;
+      }
+    }
+    // A peer can repeat an enrollment value absent from the conflicting origin.
+    maskAllGuids = enrollmentConflicts.size > 0 || chain.copyEnrollment?.conflicted === true;
   }
-  // A peer can repeat an enrollment value absent from the conflicting origin.
-  const maskAllGuids = enrollmentConflicts.size > 0 || chain.copyEnrollment?.conflicted === true;
   const maskEnrollment = (text: string) => maskRanges(text, enrollmentRanges(text, enrollmentIds, maskAllGuids));
 
   const lines: string[] = [];
   // A derived title may already end partway through an enrollment GUID.
   const title = chainTitle(chain);
-  const copiedTitle = chain.titleEnrollmentSensitive || titleConflicted ||
+  const copiedTitle = maskTitle ||
     ((maskAllGuids || enrollmentIds.size > 0) && title.endsWith("..."))
     ? "[redacted]"
     : title;
   lines.push(`${STRENGTH_LABELS[chain.strength]}: ${copiedTitle}`);
-  if (chain.keys.length > 0) {
-    lines.push(`Key: ${chain.keys.map((key) => `${key.kind} ${key.value}`).join("; ")}`);
+  const evidence = chainKeyEvidence(chain);
+  if (evidence.keys.length > 0) {
+    lines.push(`Key: ${evidence.keys.map((key) => `${key.kind} ${key.value}`).join("; ")}`);
   }
   const startMs = sequence.entries[0]?.timestampMs;
   const endMs = sequence.entries[sequence.entries.length - 1]?.timestampMs;
@@ -480,7 +493,7 @@ export function chainCopyText(input: ChainCopyInput): string {
     if (ids.length > 0) lines.push(`  ${heading} ${count(ids.length)}`);
   }
 
-  lines.push("", whyHeading(chain.strength), whyStatement(chain));
+  lines.push("", whyHeading(chain.strength, evidence.partial !== null), whyStatement(chain, evidence));
   const rows = whyRows(chain, itemsById, input.unplaced);
   if (rows.length === 0) lines.push("  No evidence row was loaded for this row.");
   for (const row of rows) lines.push(`  ${row.entry}: ${row.field} = ${row.value}`);

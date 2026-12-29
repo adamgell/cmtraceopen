@@ -126,6 +126,7 @@ const PROVEN = { scanComplete: true, unplacedListComplete: true, unplacedIds: ne
 
 function copyInput(chain: CorrelationChain, items: TimelineItem[], overrides: Partial<ChainCopyInput> = {}): ChainCopyInput {
   return {
+    privacy: "masked",
     chain,
     itemsById: mapOf(items),
     timeZoneMode: "utc",
@@ -407,33 +408,50 @@ describe("whyHeading and whyStatement", () => {
     const statement = whyStatement({
       strength: "coverageBlocked",
       keys: [],
+      edges: [],
       memberCount: 2,
       coverageGaps: ["a", "b", "c", "d", "e"].map((reason) => ({ source: "s", reason })),
     });
     expect(statement).toBe("A coverage gap stops a link between these 2 entries: a; b; c; and 2 more.");
   });
 
-  it("does not promise rows for every connector when only one pair has evidence", () => {
+  it.each(["both pairs", "one pair"])("limits the copied explanation to evidence for %s", (supported) => {
     const three = [...items, eventItem(3, T0 + 7_000)];
     const edge = requireFixture(fixtureEdges("exactPair")[0]);
     const model = buildCorrelationChains({
       items: three, totalTimelineEdges: 2, findings: [],
       timelineEdges: [edge, {
         ...edge, id: `${edge.id}-next`, fromId: rid(2), toId: rid(3),
-        key: { kind: "sessionId", value: "y" }, evidence: [],
+        key: { kind: "sessionId", value: "y" },
+        evidence: supported === "both pairs"
+          ? [rid(2), rid(3)].map((originId) => ({ originId, field: "sessionId", value: "y" }))
+          : [],
       }],
     });
     const text = chainCopyText(copyInput(requireFixture(model.chains[0]), three));
-    expect(text).toContain("2 identifier values link these 3 entries");
     expect(text).toContain("activityId = x");
     expect(text).not.toMatch(/(?:each|every) connector is backed by/i);
+    if (supported === "both pairs") {
+      expect(text).toContain("2 identifier values link these 3 entries");
+      expect(text).toContain("sessionId = y");
+    } else {
+      expect.soft(text.split("\n")).toContain("Key: activityId x");
+      expect.soft(text).not.toMatch(/sessionId|Why these are linked|matches across 3 entries|identifier values link these 3 entries/i);
+      expect.soft(text).toContain("Loaded evidence supports 1 of 2 pairs.");
+    }
   });
 
   it("does not infer a secondary identifier from candidate strength", () => {
-    const statement = whyStatement({
-      strength: "candidate", keys: [{ kind: "sessionId", value: "y" }],
-      memberCount: 2, coverageGaps: [],
+    const edge = requireFixture(fixtureEdges("exactPair")[0]);
+    const model = buildCorrelationChains({
+      items, totalTimelineEdges: 1, findings: [],
+      timelineEdges: [{
+        ...edge, strength: "candidate", key: { kind: "sessionId", value: "y" },
+        evidence: edge.evidence.map((row) => ({ ...row, field: "sessionId", value: "y" })),
+      }],
     });
+    const statement = whyStatement(requireFixture(model.chains[0]));
+    expect(statement).toContain("An identifier matches across 2 entries.");
     expect(statement).toMatch(/candidate link/i);
     expect(statement).not.toMatch(/secondary identifier/i);
   });
@@ -491,6 +509,38 @@ describe("chainCopyText", () => {
     expect(text.toLowerCase()).not.toContain(guid);
     if (before === 43) expect(chainTitle(chain).toLowerCase()).toContain(guid.slice(0, 8));
     expect(text.toLowerCase()).not.toContain(guid.slice(0, 8));
+  });
+
+  it("copies Full enrollment evidence from the loaded chain without expanding its preview", () => {
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const prefix = guid.padEnd(138, "x");
+    const loaded = [
+      eventItem(1, T0, "info", `${prefix}😀PRIVATE`, 72),
+      eventItem(2, T0 + 6_000, "error", `Failed {${guid.toUpperCase()}}`, 76),
+    ];
+    const timelineEdges = fixtureEdges("exactPair").map((edge) => ({
+      ...edge,
+      key: { kind: "enrollmentId" as const, value: guid },
+      evidence: edge.evidence.map((row) => ({ ...row, field: "enrollmentId", value: guid })),
+    }));
+    const model = buildCorrelationChains({
+      items: loaded, timelineEdges, totalTimelineEdges: timelineEdges.length, findings: [],
+    });
+    const chain = requireFixture(model.chains[0]);
+    const gaps = classifyCoverageGaps([{ source: rid(2) }], 1);
+    const full = chainCopyText(copyInput(chain, loaded, { privacy: "full", gaps }));
+    const masked = chainCopyText(copyInput(chain, loaded, { privacy: "masked", gaps }));
+    expect(full.split("\n")[0]).toBe(`Exact: ${chainTitle(chain)}`);
+    expect(full).toContain(`Key: enrollmentId ${guid}`);
+    expect(full).toContain(`[System]  ${prefix}😀…\n`);
+    expect(full).toContain(`[System]  Failed {${guid.toUpperCase()}}`);
+    expect(full).toContain(`72 · System: enrollmentId = ${guid}`);
+    expect(full).toContain(`76 · System: enrollmentId = ${guid}`);
+    expect(masked.toLowerCase()).not.toContain(guid.slice(0, 8));
+    for (const text of [full, masked]) {
+      expect(text).not.toContain("PRIVATE");
+      expect(text).toContain("A coverage gap affects an entry in this chain, so some links may be missing.");
+    }
   });
 
   it("distinguishes the repeated local hour in correlation labels and copy while preserving UTC", () => {
@@ -629,6 +679,11 @@ describe("chainCopyText", () => {
     const text = chainCopyText(copyInput(chain, pair));
     expect(chainTitle(chain)).toContain(`${first} ${second}`);
     expect(conflicted.message).toBe(`${first} ${second}`);
+    const full = chainCopyText(copyInput(chain, pair, { privacy: "full" }));
+    expect(full.split("\n")[0]).toBe(`Exact: ${chainTitle(chain)}`);
+    expect(full).toContain(`[System]  ${first} ${second}\n`);
+    expect(full).toContain("Key: activityId x");
+    expect(full).toContain("76 · System: activityId = x");
     expect(text).toContain("Key: activityId x");
     expect(text).toContain("72 · System: activityId = x");
     expect(text).toContain("76 · System: activityId = x");
