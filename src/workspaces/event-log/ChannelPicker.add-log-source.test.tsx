@@ -239,6 +239,36 @@ describe("adding a text log from the channel pane", () => {
     expect.soft(pane.queryByTitle(retired)?.textContent).toContain("1 entry");
   });
 
+  it("does not count a rotated file as an open tab included in the merge", () => {
+    const { openTabs, activeTabIndex } = useUiStore.getState();
+    const tabs = ["app.log", "b.log", "app.log.1"].map((fileName) => ({
+      id: fileName, fileName, filePath: `c:/LOGS/${fileName}`, fileKind: "log" as const,
+      scrollPosition: 0, selectedLineId: null, sourceContext: null,
+    }));
+    const active = "C:\\Logs\\app.log";
+    const retired = `${active}.1`;
+    useLogStore.setState({
+      sourceOpenMode: "merged",
+      entries: [
+        { ...entry(active, 1), retiredSource: { path: retired, identity: "test-archive" } },
+        entry(active, 2), entry("C:\\Logs\\b.log", 3),
+      ],
+    });
+    try {
+      useUiStore.setState({ openTabs: tabs, activeTabIndex: 0 });
+      render(<ChannelPicker />);
+      const pane = within(section());
+      expect(pane.getByTitle(retired)).toHaveTextContent("1 entry");
+      expect.soft(pane.getByText(/^Correlating:/)).toHaveTextContent("Correlating: selected logs only");
+
+      act(() => useUiStore.setState({ openTabs: tabs.slice(0, 2) }));
+      expect(pane.getByText(/^Correlating:/)).toHaveTextContent("Correlating: all open logs");
+      expect(pane.getByTitle(retired)).toHaveTextContent("1 entry");
+    } finally {
+      act(() => useUiStore.setState({ openTabs, activeTabIndex }));
+    }
+  });
+
   it("announces the failed add and still lists the earlier correlated log", async () => {
     render(<ChannelPicker />);
     await add("Add log file\u2026", [IME]);
