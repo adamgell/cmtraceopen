@@ -73,6 +73,19 @@ describe("Details binding to session inputs", () => {
       expect(bind(window, row, (item) => item !== log)).toEqual(unbiased);
     });
 
+    it.each(["tied", "hidden", "off-center"] as const)(
+      "withholds archive selection when a %s event claims its submitted position", async (mode) => {
+        const peers = others.slice(0, 11);
+        const conflict = { ...occurrence(twins.length), timestampMs: mode === "off-center" ? center + 1 : center };
+        const items = mode === "off-center" ? [...peers, log, conflict] : [...peers, conflict, log];
+        const displayable = (item: TimelineItem) => mode !== "hidden" || item !== conflict;
+        const { window } = await read(items, displayable);
+        expect(bind(window, row, displayable)).toEqual({
+          rows: [...peers, mode === "tied" ? conflict : log], nearestProven: true, selected: null,
+        });
+      },
+    );
+
     it.each([false, true])("counts duplicate log origins before filtering (hidden duplicate: %s)", async (hidden) => {
       const duplicate = { ...log, origin: { ...logOrigin } };
       const displayable = (item: TimelineItem) => !hidden || item !== duplicate;

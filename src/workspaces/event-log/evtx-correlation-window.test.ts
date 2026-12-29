@@ -554,6 +554,40 @@ describe("what it asks for", () => {
     });
   });
 
+  it.each([
+    { gap: 0, tail: 0 },
+    { gap: 0, tail: 1 },
+    { gap: 1, tail: 0 },
+  ])("keeps contiguous Details rows after a failed final page (gap $gap, tail $tail)", async ({ gap, tail }) => {
+    const engine = new FakeEngine({
+      timestamps: [
+        ...Array.from({ length: 2_000 + gap }, (_, i) => CENTER - 122_000 - gap + i),
+        CENTER, ...Array<number>(tail).fill(CENTER + 120_001),
+      ],
+    });
+    engine.tamperPage.set(1, new Error("last page down"));
+    const visible = () => true;
+    const widening = detailContextWidening(visible);
+    const loaded = await engine.load({ halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, widening });
+
+    expect(engine.windowCalls.map(({ endMs }) => endMs - CENTER)).toEqual([5_000, 30_000, 120_000, 300_000]);
+    expect(engine.pageCalls).toEqual([
+      { offset: 1_000, limit: 1_000 }, { offset: 2_000, limit: 1 + gap + tail },
+    ]);
+    expect(engine.sleeps).toEqual([]);
+    expect(loaded).toMatchObject({
+      calls: 6, retainedBytes: 5 * engine.bytesPerReply, stoppedBy: "error", error: "last page down",
+      halfWidthMs: gap ? 120_000 : DETAIL_CONTEXT_HALF_WIDTH_MS, complete: gap === 1,
+      windowItems: gap ? 1 : 2_001 + tail, omittedItems: tail,
+    });
+    const kept = gap ? engine.items.slice(-1) : engine.items.slice(0, 2_001);
+    expect(loaded.items.map(idOf)).toEqual(kept.map(idOf));
+    expect(loaded.hasUnreadGap).toBeUndefined();
+    expect(rankDetailContext(loaded, visible, null)).toEqual({
+      rows: kept.slice(-12), nearestProven: false,
+    });
+  });
+
   it("joins a wider prefix ending immediately before the complete centered probe", async () => {
     const engine = new FakeEngine({ timestamps: [CENTER - 10_000, CENTER, CENTER + 1_000], replyCap: 1 });
     const window = await engine.load({
