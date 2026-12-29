@@ -298,6 +298,12 @@ describe("what it shows", () => {
     rerenderWith({ messageSource: { ...messageSource, key: "session:2" } });
     expect(screen.queryAllByRole("region", full).length).toBe(0);
     expect(container.textContent?.includes("Enrollment succeeded")).toBe(false);
+    const duplicate = [0, 0].map((inputOrdinal) => ({ ...preview, origin: { ...origin, inputOrdinal } }));
+    rerenderWith({ list: { items: duplicate, total: 2 } });
+    expect(screen.getAllByText(preview.message)).toHaveLength(2);
+    expect(screen.queryAllByRole("button", show)).toHaveLength(0);
+    expect(screen.queryAllByRole("region", full)).toHaveLength(0);
+    expect(container.textContent?.includes(first.message)).toBe(false);
     rerenderWith({ list: { items: [preview], total: 1 } });
     expect(screen.queryByRole("button", show)).toBeNull();
     expect(container.textContent?.includes(first.message)).toBe(false);
@@ -520,6 +526,33 @@ describe("Open in Log Viewer: verified input identity", () => {
       cleanup();
       useEvtxStore.getState().reset();
       useEvtxLayoutStore.setState(sanitizeLayout(undefined));
+    });
+
+    it("withholds archive navigation and expansion when an event claims its record position", () => {
+      const event = eventItem(1);
+      const { origin } = event;
+      if (origin.kind !== "event") throw new Error("Expected the Windows event fixture");
+      const input = {
+        ...target, id: other.id, originKind: "event" as const, eventRecordId: origin.recordId,
+        eventRecordIdText: origin.recordIdText, eventId: origin.eventId, provider: origin.provider,
+        channel: origin.channel, computer: origin.machine ?? "", sourceLabel: origin.source, message: "Event original",
+      };
+      const preview = { message: "Message omitted by the analysis transport limit", messageProjected: true };
+      const items = [
+        { ...cited, ...preview },
+        { ...event, ...preview, origin: { ...origin, inputOrdinal: 1 } },
+      ];
+      const records = [input, target];
+      useEvtxStore.setState({ records });
+      const { container } = mount({
+        list: { items, total: 2 }, messageSource: { key: "session:1", records, entries: [] },
+      });
+      expect(screen.getAllByText(preview.message)).toHaveLength(2);
+      expect.soft(screen.queryAllByRole("button", show)).toHaveLength(0);
+      expect.soft(screen.queryAllByRole("button", { name: "Show full message" })).toHaveLength(0);
+      expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+      expect(container.textContent).not.toContain(target.message);
+      expect(container.textContent).not.toContain(input.message);
     });
 
     it("withdraws archive actions for a duplicate ordinal and restores distinct same-line inputs", () => {
