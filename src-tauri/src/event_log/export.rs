@@ -22,6 +22,15 @@ use std::sync::OnceLock;
 use super::models::{canonical_event_record_id_text, EvtxRecord};
 use super::writer::{MAX_RAW_XML_BYTES, OVERSIZED_RAW_XML_MARKER};
 
+/// Desktop export privacy. Only an explicit Full choice publishes original values.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportPrivacy {
+    #[default]
+    Masked,
+    Full,
+}
+
 /// A supported export format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,13 +39,13 @@ pub enum ExportFormat {
     Csv,
     /// Tab-separated, one row per event, with a header line.
     Tsv,
-    /// A JSON array of the redacted normalized records.
+    /// A JSON array of normalized records.
     Json,
-    /// Redacted provider event XML concatenated under a single root.
+    /// Provider event XML concatenated under a single root.
     Xml,
-    /// An escaped HTML table of the redacted normalized fields.
+    /// An escaped HTML table of normalized fields.
     Html,
-    /// Redacted provider event XML without an added document root.
+    /// Provider event XML without an added document root.
     RawXml,
 }
 
@@ -395,7 +404,11 @@ pub(crate) struct MappedColumnAccumulator {
 }
 
 impl MappedColumnAccumulator {
-    pub(crate) fn observe(&mut self, record: &EvtxRecord) -> Result<(), String> {
+    pub(crate) fn observe(
+        &mut self,
+        record: &EvtxRecord,
+        privacy: ExportPrivacy,
+    ) -> Result<(), String> {
         if record.mapped.len() > MAX_MAPPED_ENTRIES_PER_RECORD {
             return Err(format!(
                 "mapped-column entries per record exceed {MAX_MAPPED_ENTRIES_PER_RECORD}"
@@ -403,7 +416,10 @@ impl MappedColumnAccumulator {
         }
         for column in &record.mapped {
             validate_mapped_property(&column.property)?;
-            let property = redact_mapped_property(&column.property);
+            let property = match privacy {
+                ExportPrivacy::Masked => redact_mapped_property(&column.property),
+                ExportPrivacy::Full => column.property.clone(),
+            };
             validate_mapped_property(&property)?;
             if self.seen.contains(&property) {
                 continue;
@@ -438,7 +454,7 @@ where
 {
     let mut accumulator = MappedColumnAccumulator::default();
     for item in records {
-        accumulator.observe(item.borrow())?;
+        accumulator.observe(item.borrow(), ExportPrivacy::Masked)?;
     }
     Ok(accumulator.into_columns())
 }
