@@ -760,6 +760,34 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(within(requireFixture(contested)).queryByRole("button", show)).toBeNull();
   });
 
+  it("leaves an untimed event unresolved when two copies claim the same submitted position", async () => {
+    const first = { ...recordFor(1), timestampEpoch: null, message: "Enrollment failed" };
+    const twin = { ...first, id: 3, message: "Enrollment succeeded" };
+    const second = recordFor(2);
+    const records = [first, second, twin];
+    useEvtxStore.setState({ records });
+    const reply = scopedResult("duplicate-untimed-position", { records, entries: [] });
+    for (const row of reply.initialPage.unplacedPreview) {
+      Object.assign(row.origin, { inputOrdinal: 0 });
+      row.messageProjected = true;
+      row.message = "Message omitted by the analysis transport limit";
+    }
+    mocks.buildAnalysis.mockResolvedValueOnce(reply);
+    render(<EventLogWorkspace />);
+    fireEvent.click(tab("Correlation"));
+    fireEvent.click(await screen.findByRole("option", { name: /^Not placed/ }));
+    const list = await screen.findByRole("list", { name: "Unplaced entries" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(list).queryAllByRole("button", { name: "Show full message" })).toHaveLength(0);
+    fireEvent.click(screen.getByRole("option", { name: /Exact/ }));
+    const filter = await screen.findByRole("button", { name: "Filter table to chain" });
+    await waitFor(() => expect(filter).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(filter);
+    const scope = requireFixture(useEvtxStore.getState().recordScope);
+    expect.soft(scope.records).toEqual(new Set([second]));
+    expect(scope.counts.unresolved).toBe(1);
+  });
+
   it("expands reversed unplaced Windows twins by submitted ordinal through the workspace", async () => {
     const first = { ...recordFor(1), timestampEpoch: null, message: "Enrollment failed" };
     const message = `${first.message}\n${"界".repeat(3 * 1024 * 1024)}\nEnrollment succeeded`;

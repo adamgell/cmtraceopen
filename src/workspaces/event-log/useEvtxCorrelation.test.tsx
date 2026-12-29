@@ -710,6 +710,51 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1200", "item-5"]);
   });
 
+  it("keeps an untimed row disputed during and after a shorter origin retry", async () => {
+    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1], [1, 2]], unplacedCount: 2 });
+    session.items.forEach(({ origin }, i) => Object.assign(origin, { inputOrdinal: i === 1 ? 3 : i }));
+    const initialPage = session.page(0, 1);
+    initialPage.unplacedPreview.forEach((row, i) => {
+      Object.assign(row.origin, { inputOrdinal: 3 + i });
+      row.messageProjected = true;
+      row.message = "Message omitted by the analysis transport limit";
+    });
+    const contested = requireFixture(initialPage.unplacedPreview[0]);
+    const independent = requireFixture(initialPage.unplacedPreview[1]);
+    let nextOffset = 2;
+    const props = session.props({
+      needItems: true, initialPage,
+      deps: {
+        ...session.deps(),
+        queryOriginItems: async (sessionId, revision, _ids, offset, occurrenceOffset) => {
+          if (offset !== 0) throw new Error(`lookup stopped at ${offset}`);
+          return {
+            sessionId, revision, offset, occurrenceOffset, items: session.items.slice(0, nextOffset),
+            nextOffset, nextOccurrenceOffset: 0, omittedBy: "bytes",
+            notFoundIds: [], serializedBytes: 100 * nextOffset,
+          };
+        },
+      },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    const checkRows = () => {
+      const list = requireFixture(result.current.unplacedList);
+      expect(list.items).toEqual([contested, independent]);
+      expect.soft(list.disputedRows?.has(contested)).toBe(true);
+      expect.soft(list.disputedRows?.has(independent) ?? false).toBe(false);
+    };
+    await waitFor(() => expect(result.current.scan.error).toBe("lookup stopped at 2"));
+    checkRows();
+    nextOffset = 1;
+    session.sleepGate = gate();
+    act(() => result.current.retry());
+    expect(result.current.hasItems).toBe(false);
+    checkRows();
+    act(() => session.sleepGate?.open());
+    await waitFor(() => expect(result.current.scan.error).toBe("lookup stopped at 1"));
+    checkRows();
+  });
+
   it("withholds a completed record disputed by a pending occurrence outside the preview", async () => {
     const { buildOriginIndex } = await import("./evtx-origin-record");
     const { scopeForChain } = await import("./evtx-origin-scope");
