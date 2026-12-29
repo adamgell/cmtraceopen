@@ -192,6 +192,61 @@ fn package_state_absence_requires_complete_scope_coverage() {
 }
 
 #[test]
+fn package_state_conflicting_coverage_blocks_only_the_disputed_scope() {
+    let mut input: serde_json::Value =
+        serde_json::from_str(ABSENT_AFTER_COMPLETE_CAPTURE).expect("valid fixture");
+    for status in ["denied", "partial", "failed", "notQueried", "future"] {
+        for (first, second) in [("complete", status), (status, "complete")] {
+            input["capture"]["scopeCoverage"] = serde_json::json!([
+                { "scope": "allUsers", "status": first },
+                { "scope": "allUsers", "status": second },
+                { "scope": "currentUser", "status": "complete" }
+            ]);
+            let capture = parse(&input.to_string());
+            let findings = derive_package_state_findings(&capture, &[]);
+            let gaps = of_kind(&findings, PackageStateFindingKind::IncompleteQuery);
+            assert_eq!(gaps.len(), 1);
+            assert!(gaps[0].id.ends_with(&format!("scope/allUsers/{status}")));
+
+            let absences = of_kind(
+                &findings,
+                PackageStateFindingKind::PackageAbsentFromCapturedScope,
+            );
+            assert_eq!(absences.len(), 1, "{first} then {second}");
+            let scope = &absences[0].evidence[0].scope;
+            assert_eq!(scope, &Some(PackageScope::CurrentUser));
+            let metadata = &capture.capture;
+            assert_eq!(metadata.complete_scopes(), vec![PackageScope::CurrentUser]);
+            assert!(metadata.coverage_for(&PackageScope::AllUsers).is_none());
+        }
+    }
+}
+
+#[test]
+fn package_state_repeated_complete_coverage_proves_one_absence() {
+    let mut capture = parse(ABSENT_AFTER_COMPLETE_CAPTURE);
+    let coverage = &mut capture.capture.scope_coverage;
+    coverage.push(coverage[0].clone());
+
+    let findings = derive_package_state_findings(&capture, &[]);
+    assert_eq!(findings.len(), 1);
+    let absence = &findings[0];
+    assert_eq!(
+        absence.kind,
+        PackageStateFindingKind::PackageAbsentFromCapturedScope
+    );
+    assert_eq!(absence.confidence, PackageStateFindingConfidence::High);
+    assert_eq!(absence.evidence.len(), 2);
+    assert_eq!(absence.evidence[0].scope, Some(PackageScope::AllUsers));
+    assert_eq!(
+        absence.evidence[1].capture_field.as_deref(),
+        Some("capture.commandStatus")
+    );
+    let scopes = capture.capture.complete_scopes();
+    assert_eq!(scopes, vec![PackageScope::AllUsers]);
+}
+
+#[test]
 fn package_state_absence_is_not_claimed_when_the_scope_was_denied() {
     let capture = parse(ACCESS_DENIED);
     assert!(capture.packages.is_empty());
@@ -515,6 +570,104 @@ fn package_state_rejects_documents_without_a_usable_schema_version() {
             .expect_err("packages must be an array"),
         PackageStateError::InvalidBody { version: 1, .. }
     ));
+}
+
+fn package_document(json: &str) -> serde_json::Value {
+    serde_json::from_str(json).expect("valid fixture JSON")
+}
+
+fn absence_scopes(document: &serde_json::Value) -> Vec<PackageScope> {
+    let findings = parse_package_state_findings(&document.to_string(), &[]);
+    of_kind(
+        &findings,
+        PackageStateFindingKind::PackageAbsentFromCapturedScope,
+    )
+    .into_iter()
+    .map(|finding| finding.evidence[0].scope.clone().expect("absence scope"))
+    .collect()
+}
+
+#[test]
+fn package_state_missing_or_contradictory_capture_evidence_is_unassessable() {
+    use PackageStateFindingKind::{IncompleteQuery, MalformedCapture, PackageAbsentFromCapturedScope};
+
+    let mut missing_packages = package_document(ABSENT_AFTER_COMPLETE_CAPTURE);
+    let mut missing_source = missing_packages.clone();
+    let mut failed = missing_packages.clone();
+    missing_packages
+        .as_object_mut()
+        .expect("document")
+        .remove("packages");
+    missing_source["capture"]
+        .as_object_mut()
+        .expect("capture")
+        .remove("source");
+    failed["capture"]["error"] = serde_json::json!({"message": "synthetic-private-detail"});
+
+    for (case, document) in [
+        ("missing packages", missing_packages),
+        ("missing source", missing_source),
+        ("completed with error", failed),
+    ] {
+        let findings = parse_package_state_findings(&document.to_string(), &[]);
+        assert!(of_kind(&findings, PackageAbsentFromCapturedScope).is_empty(), "{case}");
+        assert!(
+            findings
+                .iter()
+                .any(|f| matches!(f.kind, MalformedCapture | IncompleteQuery)),
+            "{case}"
+        );
+        assert!(!serde_json::to_string(&findings)
+            .expect("findings")
+            .contains("synthetic-private-detail"));
+    }
+}
+
+#[test]
+fn package_state_absence_requires_json_provenance_and_a_recognized_scope() {
+    let empty = package_document(ABSENT_AFTER_COMPLETE_CAPTURE);
+    assert_eq!(absence_scopes(&empty), vec![PackageScope::AllUsers]);
+    for source in ["legacyFormatList", "futureAdapter"] {
+        let mut document = empty.clone();
+        document["capture"]["source"] = source.into();
+        assert!(absence_scopes(&document).is_empty(), "{source}");
+    }
+    let mut unknown = empty;
+    unknown["capture"]["scopeCoverage"][0]["scope"] = "futureScope".into();
+    assert!(absence_scopes(&unknown).is_empty());
+}
+
+#[test]
+fn package_state_uncertain_registration_scope_cannot_prove_absence() {
+    let mut document = package_document(PER_USER_ONLY);
+    document["capture"]["scopeCoverage"][1] =
+        serde_json::json!({"scope": "allUsers", "status": "complete", "detail": null});
+    assert_eq!(absence_scopes(&document), vec![PackageScope::AllUsers]);
+    for scopes in [
+        serde_json::json!(["futureScope"]),
+        serde_json::json!(["currentUser", "futureScope"]),
+    ] {
+        document["packages"][0]["scopes"] = scopes;
+        assert!(absence_scopes(&document).is_empty());
+    }
+}
+
+#[test]
+fn package_state_unclassified_registration_cannot_prove_company_portal_absence() {
+    let mut document = package_document(PER_USER_ONLY);
+    document["packages"][0]
+        .as_object_mut()
+        .expect("package")
+        .remove("app");
+    assert!(absence_scopes(&document).is_empty());
+    document["packages"][0]["app"] = "futureApp".into();
+    assert!(absence_scopes(&document).is_empty());
+
+    let both = parse(INSTALLED_BOTH);
+    let authenticator = both.rows_for_app(&PortalApp::Authenticator)[0].1;
+    document["packages"] = serde_json::json!([authenticator]);
+    document["packages"][0]["scopes"] = serde_json::json!(["currentUser"]);
+    assert_eq!(absence_scopes(&document), vec![PackageScope::CurrentUser]);
 }
 
 // ---------------------------------------------------------------------------
