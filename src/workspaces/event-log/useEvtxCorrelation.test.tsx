@@ -710,6 +710,64 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1200", "item-5"]);
   });
 
+  it.each([
+    ["error", "known"], ["error", "conflict"], ["budget", "known"], ["budget", "conflict"],
+  ] as const)("protects enrollment text from a discarded peer after %s with %s evidence", async (stop, evidence) => {
+    const { chainCopyText } = await import("./evtx-correlation-copy");
+    const interrupted = stop === "error";
+    const session = new FakeSession({ itemCount: interrupted ? 4 : 3, pairs: [[0, 1], [1, 2]], previewEdges: 1 });
+    if (interrupted) session.items[3] = itemAt(2);
+    const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const message = `Result 0x80070005 for ${guid}`;
+    requireFixture(session.items[1]).message = message;
+    const peer = requireFixture(session.items[2]).origin;
+    if (peer.kind !== "event") throw new Error("Expected an event fixture");
+    if (evidence === "known") peer.enrollmentId = guid;
+    else peer.identityConflicts = ["enrollmentId"];
+
+    const initialPage = session.page(0, 2);
+    const pageBytes = 8 * 1024 * 1024;
+    const previewBytes = new TextEncoder().encode(JSON.stringify(initialPage.edgesPreview)).length;
+    const deps = session.deps();
+    const edgePage = requireFixture(deps.queryEdgePage);
+    const props = session.props({
+      needItems: true, initialPage,
+      deps: {
+        ...deps,
+        queryEdgePage: async (...args) => ({ ...await edgePage(...args), serializedBytes: pageBytes }),
+        queryOriginItems: async (sessionId, revision, originIds, offset, occurrenceOffset) => {
+          expect(originIds).toEqual(["item-0", "item-1", "item-2"]);
+          const page = { sessionId, revision, offset, occurrenceOffset, notFoundIds: [] };
+          if (offset === 0) return {
+            ...page, items: session.items.slice(0, interrupted ? 3 : 2), nextOffset: 2,
+            nextOccurrenceOffset: interrupted ? 1 : 0, omittedBy: "bytes", serializedBytes: pageBytes,
+          };
+          expect([offset, occurrenceOffset]).toEqual([2, interrupted ? 1 : 0]);
+          if (interrupted) throw new Error("duplicate continuation down");
+          return { ...page, items: session.items.slice(2), nextOffset: null, nextOccurrenceOffset: 0,
+            omittedBy: null, serializedBytes: pageBytes - previewBytes + 1 };
+        },
+      },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.scan.state).toBe("incomplete"));
+    const { itemsById, origins, gaps, scan, unplaced } = result.current;
+    expect(scan).toMatchObject({ stoppedBy: stop, error: interrupted ? "duplicate continuation down" : null,
+      progress: { checkedIds: 2, totalIds: 3, retainedItems: 2 } });
+    expect(itemsById.has("item-2")).toBe(false);
+    expect(requireFixture(origins).has("item-2")).toBe(false);
+    const model = requireFixture(result.current.model);
+    const chain = requireFixture(model.chains[0]);
+    expect(chain.memberIds).toContain("item-1");
+    expect(chain.unresolvedMemberIds).toEqual(["item-2"]);
+    const input = { chain, itemsById, timeZoneMode: "utc" as const, scope: null, edgeInput: model, gaps, scan, unplaced };
+    const full = chainCopyText({ ...input, privacy: "full" });
+    const masked = chainCopyText({ ...input, privacy: "masked" });
+    expect(full).toContain(message);
+    expect(masked.toLowerCase()).not.toContain(guid);
+    expect(masked).toContain("Result 0x80070005 for [redacted]");
+  });
+
   it("withholds a completed record disputed by a pending occurrence outside the preview", async () => {
     const { buildOriginIndex } = await import("./evtx-origin-record");
     const { scopeForChain } = await import("./evtx-origin-scope");
