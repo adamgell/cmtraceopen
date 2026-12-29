@@ -132,6 +132,8 @@ export interface CorrelationChain {
   title: string | null;
   /** The original title came from an event with known or conflicting enrollment IDs. */
   titleEnrollmentSensitive?: true;
+  /** Masking evidence from every occurrence, including duplicates omitted from the view. */
+  copyEnrollment?: { ids: string[]; conflicted: boolean };
 }
 
 /** One reduced exact or candidate pair: the unit the links index counts partners from. */
@@ -691,6 +693,18 @@ export function buildReportChains(edges: readonly TimelineCorrelationEdge[]) {
 export function buildCorrelationChains(
   input: CorrelationChainInput,
 ): CorrelationChainModel {
+  // A duplicate can replace either a known value or an unresolved conflict.
+  const enrollmentByOrigin = new Map<string, (string | null)[]>();
+  for (const { origin } of input.items) {
+    if (origin.kind !== "event") continue;
+    const conflicted = origin.identityConflicts?.includes("enrollmentId");
+    if (!origin.enrollmentId && !conflicted) continue;
+    const id = timelineOriginId(origin);
+    const values = enrollmentByOrigin.get(id) ?? [];
+    if (origin.enrollmentId) values.push(origin.enrollmentId);
+    if (conflicted) values.push(null);
+    enrollmentByOrigin.set(id, values);
+  }
   const itemsById = itemsByOriginId(input.items);
   const { components, links, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges);
   const rows: CorrelationChain[] = [];
@@ -739,6 +753,16 @@ export function buildCorrelationChains(
   for (const row of rows) counts[row.strength] += 1;
 
   const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
+  if (enrollmentByOrigin.size > 0) {
+    for (const chain of chains) {
+      const values = chain.memberIds.flatMap((id) => enrollmentByOrigin.get(id) ?? []);
+      if (values.length === 0) continue;
+      chain.copyEnrollment = {
+        ids: uniqueSortedStrings(values.filter((value): value is string => value !== null)),
+        conflicted: values.includes(null),
+      };
+    }
+  }
   const totalIsValid =
     Number.isSafeInteger(input.totalTimelineEdges) &&
     input.totalTimelineEdges >= 0;

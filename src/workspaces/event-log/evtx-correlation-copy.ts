@@ -279,31 +279,96 @@ export interface ChainCopyInput {
 
 const MESSAGE_HEAD_CHARS = 140;
 
-/** Keep short multiline messages intact. Longer previews match the Sequence row. */
-function copiedMessage(message: string, enrollmentIds: ReadonlySet<string>): string {
-  if (message.length <= MESSAGE_HEAD_CHARS) return message;
-  const oneLine = message.replace(/\s+/g, " ").trim();
-  let count = 0;
-  let prefixEnd = 0;
-  for (const point of oneLine) {
-    count += 1;
-    if (count > MESSAGE_HEAD_CHARS) {
-      // Only a GUID straddling the original cut can escape the final mask.
-      if (enrollmentIds.size > 0) {
-        const guidLength = 36;
-        for (let start = prefixEnd - guidLength + 1; start < prefixEnd; start += 1) {
-          const guid = oneLine.slice(start, start + guidLength);
-          if (guid.length === guidLength && enrollmentIds.has(guid.toLowerCase())) {
-            prefixEnd = start;
-            break;
-          }
-        }
-      }
-      return `${oneLine.slice(0, prefixEnd)}…`;
+function enrollmentRanges(
+  text: string,
+  enrollmentIds: ReadonlySet<string>,
+  maskAllGuids: boolean,
+  fallbackCuts?: ReadonlySet<number>,
+) {
+  const ranges: { start: number; end: number }[] = [];
+  if (!maskAllGuids && enrollmentIds.size === 0) return ranges;
+  // Native text and identity compaction can leave only a prefix before the digest.
+  // Look ahead so a candidate never consumes another overlapping start.
+  const candidates = /(?=([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})|([0-9a-f-]{1,35})(\.\.\.\[\d{1,20} bytes; digest=[0-9a-f]{16}\]|…\[truncated:[0-9a-f]{16}\]|\.\.\.))/gi;
+  for (const match of text.matchAll(candidates)) {
+    const guid = (match[1] ?? match[2])?.toLowerCase();
+    if (!guid) continue;
+    if (match[1]) {
+      if (!maskAllGuids && !enrollmentIds.has(guid)) continue;
+    } else {
+      if (match[3] === "..." && !fallbackCuts?.has(match.index + guid.length)) continue;
+      if (!"xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx".startsWith(guid.replace(/[0-9a-f]/g, "x"))) continue;
+      if (!maskAllGuids && !Array.from(enrollmentIds).some((id) => id.startsWith(guid))) continue;
     }
-    if (count < MESSAGE_HEAD_CHARS) prefixEnd += point.length;
+    const start = match.index;
+    const end = start + guid.length + (match[3]?.length ?? 0);
+    const previous = ranges[ranges.length - 1];
+    if (previous && start < previous.end) previous.end = Math.max(previous.end, end);
+    else ranges.push({ start, end });
   }
-  return oneLine;
+  return ranges;
+}
+
+function maskRanges(text: string, ranges: readonly { start: number; end: number }[]): string {
+  if (ranges.length === 0) return text;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const { start, end } of ranges) {
+    if (start >= text.length) break;
+    parts.push(text.slice(cursor, start));
+    // A preview ending inside a protected range stops before its first character.
+    if (end > text.length) return parts.join("");
+    parts.push("[redacted]");
+    cursor = end;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join("");
+}
+
+function isFallbackCut(message: string, offset: number): boolean {
+  if (!message.startsWith("...", offset)) return false;
+  if (offset + 3 !== message.length && !message.startsWith("; ", offset + 3)) return false;
+  // Native fallback fields retain 77 scalars after ': ', each at most two UTF-16 units.
+  const scalars = Array.from(message.slice(Math.max(0, offset - (2 + 77 * 2)), offset));
+  const valueStart = scalars.length - 77;
+  return scalars[valueStart - 2] === ":" && scalars[valueStart - 1] === " ";
+}
+
+/** Keep short multiline messages intact. Longer previews match the Sequence row. */
+function copiedMessage(message: string, enrollmentIds: ReadonlySet<string>, maskAllGuids: boolean): string {
+  const fold = message.length > MESSAGE_HEAD_CHARS;
+  const protect = maskAllGuids || enrollmentIds.size > 0;
+  if (!fold && (!protect || !message.includes("..."))) return message;
+  // Look past the cut by at most a GUID prefix and the longest native digest suffix.
+  const limit = MESSAGE_HEAD_CHARS + (protect ? 35 + 56 : 1);
+  const points: string[] = [];
+  const fallbackCuts = new Set<number>();
+  let original = 0;
+  let displayed = 0;
+  let space = false;
+  for (const point of message) {
+    const start = original;
+    original += point.length;
+    if (fold && /\s/.test(point)) {
+      space = points.length > 0;
+      continue;
+    }
+    if (space) {
+      points.push(" ");
+      displayed += 1;
+    }
+    space = false;
+    if (protect && point === "." && isFallbackCut(message, start)) fallbackCuts.add(displayed);
+    points.push(point);
+    displayed += point.length;
+    if (points.length >= limit) break;
+  }
+  const preview = points.join("");
+  const clipped = points.length > MESSAGE_HEAD_CHARS;
+  if (!clipped && fallbackCuts.size === 0) return preview;
+  const ranges = enrollmentRanges(preview, enrollmentIds, maskAllGuids, fallbackCuts);
+  const head = clipped ? points.slice(0, MESSAGE_HEAD_CHARS - 1).join("") : preview;
+  return maskRanges(head, ranges) + (clipped ? "…" : "");
 }
 
 function indented(line: string): string {
@@ -325,6 +390,7 @@ export function chainCopyText(input: ChainCopyInput): string {
   }
   const enrollmentConflicts = new Set<string>();
   let titleConflicted = false;
+  for (const id of chain.copyEnrollment?.ids ?? []) remember(id);
   for (const entry of sequence.entries) {
     const origin = itemsById.get(entry.id)?.origin;
     if (origin?.kind !== "event") continue;
@@ -335,18 +401,15 @@ export function chainCopyText(input: ChainCopyInput): string {
       if (entry.highestSeverity) titleConflicted = true;
     }
   }
-  const maskEnrollment = (text: string) => {
-    if (enrollmentIds.size === 0) return text;
-    return text.replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, (guid) =>
-      enrollmentIds.has(guid.toLowerCase()) ? "[redacted]" : guid,
-    );
-  };
+  // A peer can repeat an enrollment value absent from the conflicting origin.
+  const maskAllGuids = enrollmentConflicts.size > 0 || chain.copyEnrollment?.conflicted === true;
+  const maskEnrollment = (text: string) => maskRanges(text, enrollmentRanges(text, enrollmentIds, maskAllGuids));
 
   const lines: string[] = [];
   // A derived title may already end partway through an enrollment GUID.
   const title = chainTitle(chain);
   const copiedTitle = chain.titleEnrollmentSensitive || titleConflicted ||
-    (enrollmentIds.size > 0 && title.endsWith("..."))
+    ((maskAllGuids || enrollmentIds.size > 0) && title.endsWith("..."))
     ? "[redacted]"
     : title;
   lines.push(`${STRENGTH_LABELS[chain.strength]}: ${copiedTitle}`);
@@ -401,7 +464,7 @@ export function chainCopyText(input: ChainCopyInput): string {
     const projection = itemsById.get(entry.id)?.messageProjected ? "  [projected message]" : "";
     const message = enrollmentConflicts.has(entry.id)
       ? "[redacted]"
-      : copiedMessage(entry.message, enrollmentIds);
+      : copiedMessage(entry.message, enrollmentIds, maskAllGuids);
     lines.push(
       `  ${entry.index + 1}. ${when}  ${entry.level}${projection}  ${entry.entry}  [${entry.laneLabel}]  ${message}`,
     );

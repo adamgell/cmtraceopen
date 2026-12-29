@@ -24,7 +24,7 @@ pub fn parse_event_xml(xml: &str) -> Result<EventNode, String> {
 }
 
 fn parse_event_document(xml: &str) -> Result<(EventNode, bool), String> {
-    let mut has_doctype = false;
+    let mut disqualifies_enrollment = false;
     let mut reader = Reader::from_str(xml);
     // Text is not trimmed globally. Trimming would strip meaningful spaces from field values, and
     // because entity references arrive as separate events, "a &amp; b" would be reassembled from
@@ -59,10 +59,14 @@ fn parse_event_document(xml: &str) -> Result<(EventNode, bool), String> {
                 // lines and file paths.
                 let name = reference.into_inner();
                 let raw = format!("&{name};");
-                let resolved = quick_xml::escape::unescape(&raw)
-                    .map(|value| value.into_owned())
-                    .unwrap_or(raw);
-                push_text(&mut stack, &resolved)?;
+                match quick_xml::escape::unescape(&raw) {
+                    Ok(value) => push_text(&mut stack, &value)?,
+                    Err(_) => {
+                        // Preserve the literal for display while withholding enrollment evidence.
+                        disqualifies_enrollment = true;
+                        push_text(&mut stack, &raw)?;
+                    }
+                }
             }
             Ok(XmlEvent::CData(data)) => {
                 let value = data.into_inner();
@@ -81,7 +85,7 @@ fn parse_event_document(xml: &str) -> Result<(EventNode, bool), String> {
                 }
                 close(&mut stack, &mut root, node)?;
             }
-            Ok(XmlEvent::DocType(_)) => has_doctype = true,
+            Ok(XmlEvent::DocType(_)) => disqualifies_enrollment = true,
             Ok(XmlEvent::Eof) => break,
             Ok(_) => {}
             Err(error) => return Err(format!("malformed event XML: {error}")),
@@ -92,7 +96,7 @@ fn parse_event_document(xml: &str) -> Result<(EventNode, bool), String> {
     if !stack.is_empty() {
         return Err("event XML ended before all elements were closed".to_string());
     }
-    root.map(|node| (node, has_doctype))
+    root.map(|node| (node, disqualifies_enrollment))
         .ok_or_else(|| "event XML contained no elements".to_string())
 }
 
@@ -356,7 +360,7 @@ pub(super) fn extract_enrollment_id(
     if raw_xml.is_empty() || (first.is_none() && !CANDIDATE.is_match(raw_xml)) {
         return None;
     }
-    let Ok((root, has_doctype)) = parse_event_document(raw_xml) else {
+    let Ok((root, disqualifies_enrollment)) = parse_event_document(raw_xml) else {
         if first.is_some() {
             conflicts.push("enrollmentId".into());
         }
@@ -378,7 +382,7 @@ pub(super) fn extract_enrollment_id(
         })
         .peekable();
     direct.peek()?;
-    if has_doctype {
+    if disqualifies_enrollment {
         conflicts.push("enrollmentId".into());
         return None;
     }

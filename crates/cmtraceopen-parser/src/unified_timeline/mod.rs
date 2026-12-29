@@ -353,6 +353,8 @@ pub enum TimelineCorrelationKeyKind {
     ProcessStart,
     SessionId,
     DeviceId,
+    /// A nonzero enrollment GUID. An exact link requires a unique counterpart
+    /// on the same known machine.
     EnrollmentId,
     UserId,
     Secondary,

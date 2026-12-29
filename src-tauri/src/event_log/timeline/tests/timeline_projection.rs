@@ -659,6 +659,31 @@ fn enrollment_id_requires_matching_direct_event_data() {
             .iter()
             .any(|gap| gap.reason.contains("enrollmentId")));
     }
+    let with_payload = |value: &str| {
+        event(
+            2,
+            format!(r#"<EventData>{data}<Data Name="Payload">{value}</Data></EventData>"#),
+        )
+    };
+    let escaped = with_payload("A &amp;missing; B");
+    let undeclared = with_payload("A &missing; B");
+    assert_eq!(escaped.event_data[1].value, "A &missing; B");
+    assert_eq!(undeclared.event_data[1].value, "A &missing; B");
+    let valid = build(&[], &[first.clone(), escaped]);
+    assert_eq!(valid.edges.len(), 1);
+    assert_eq!(valid.edges[0].strength, TimelineCorrelationStrength::Exact);
+    assert!(build(&[], &[first.clone(), undeclared.clone()])
+        .edges
+        .is_empty());
+    assert!(matches!(
+        origin_of(&undeclared, 0),
+        TimelineOrigin::Event {
+            enrollment_id: None,
+            identity_conflicts,
+            ..
+        } if identity_conflicts.iter().any(|field| field == "enrollmentId")
+    ));
+
     let mut declared = event(
         2,
         format!(
