@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d950b53909085daf4ea6c5c90dddc40dde2ec1a2
+          ref: 76d8b090fb89715b54f5d075a39574192b2bbd9e
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
@@ -25,6 +25,6 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Check TypeScript
         run: node node_modules/typescript/bin/tsc --noEmit
-      - name: Check submitted event positions
+      - name: Check unplaced log navigation
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/useEvtxCorrelation.coverage.test.tsx src/workspaces/event-log/useEvtxCorrelation.test.tsx src/workspaces/event-log/evtx-correlation-load.test.ts src/workspaces/event-log/evtx-origin-links.test.ts src/workspaces/event-log/evtx-origin-scope.test.ts src/workspaces/event-log/evtx-origin-record.test.ts src/workspaces/event-log/evtx-detail-context-model.test.ts src/workspaces/event-log/EventLogWorkspace.test.tsx src/workspaces/event-log/EventLogWorkspace.correlation.test.tsx src/workspaces/event-log/EvtxUnplacedList.test.tsx src/workspaces/event-log/evtx-correlation-copy.test.ts src/workspaces/event-log/evtx-correlation-chains.test.ts
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EvtxUnplacedList.test.tsx src/workspaces/event-log/UnifiedTimelineView.test.tsx src/workspaces/event-log/evtx-unplaced.test.ts src/workspaces/event-log/EvtxInsightsRail.test.tsx
