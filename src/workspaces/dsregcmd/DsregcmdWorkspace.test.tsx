@@ -615,6 +615,46 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
   });
 
+  it.each(["replacement", "identical capture", "beginAnalysis", "Event Logs"])(
+    "requires a fresh raw input reveal after %s", (transition) => {
+      const result = analysisResult();
+      const context = sourceContext("capture");
+      const store = useDsregcmdStore.getState();
+      const first = "Synthetic raw capture A";
+      store.setResults(first, result, context);
+      const revision = useDsregcmdStore.getState().resultRevision;
+      render(<DsregcmdWorkspace />);
+      const reveal = () => fireEvent.click(screen.getByRole("button", { name: "Show raw input" }));
+      reveal();
+      expect(screen.getByDisplayValue(first)).toBeVisible();
+
+      const current = transition === "replacement" || transition === "beginAnalysis"
+        ? "Synthetic raw capture B" : first;
+      if (transition === "Event Logs") {
+        act(() => store.setActiveTab("event-logs"));
+        expect(screen.queryByDisplayValue(first)).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Back to analysis" }));
+      } else {
+        if (transition === "beginAnalysis") {
+          const source = context.source;
+          assert.isNotNull(source);
+          act(() => store.beginAnalysis(source));
+          expect(screen.queryByDisplayValue(first)).toBeNull();
+        }
+        act(() => store.setResults(current, result, context));
+        expect(useDsregcmdStore.getState().resultRevision).toBeGreaterThan(revision);
+      }
+
+      expect(screen.queryByDisplayValue(current)).toBeNull();
+      expect(screen.queryByDisplayValue(first)).toBeNull();
+      reveal();
+      expect(screen.getByDisplayValue(current)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Hide raw input" }));
+      expect(screen.queryByDisplayValue(current)).toBeNull();
+      expect(screen.getByRole("button", { name: "Show raw input" })).toBeVisible();
+    },
+  );
+
   it("DSREG-006 shows export controls for JSON, status, summary, and raw input", () => {
     seedReady();
     render(<DsregcmdWorkspace />);

@@ -64,7 +64,8 @@ export function DsregcmdWorkspace() {
     action: "copy" | "save";
     trigger: HTMLElement | null;
   } | null>(null);
-  const [showRawInput, setShowRawInput] = useState(false);
+  const [revealedRevision, setRevealedRevision] = useState<number | null>(null);
+  const showRawInput = revealedRevision === resultRevision;
   const showNotReported = useDsregcmdStore((s) => s.showNotReported);
   const setShowNotReported = useDsregcmdStore((s) => s.setShowNotReported);
   const activeTab = useDsregcmdStore((s) => s.activeTab);
@@ -125,6 +126,10 @@ export function DsregcmdWorkspace() {
 
   const hasResult = result !== null;
   const showEventLogs = activeTab === "event-logs" && !!result?.eventLogAnalysis;
+
+  useLayoutEffect(() => {
+    if (!hasResult || showEventLogs) setRevealedRevision(null);
+  }, [hasResult, showEventLogs]);
 
   // Scroll-spy: the current nav item follows the first section whose top sits
   // in the upper band of the scroll container.
@@ -498,7 +503,7 @@ export function DsregcmdWorkspace() {
             onStatusExport={requestStatusExport}
             onSaveExport={handleSaveExport}
             onShowRawInput={() => {
-              setShowRawInput(true);
+              setRevealedRevision(resultRevision);
               navigateToSection("export");
             }}
           />
@@ -839,7 +844,7 @@ export function DsregcmdWorkspace() {
             </Button>
             <Button
               appearance={showRawInput ? "primary" : "secondary"}
-              onClick={() => setShowRawInput((value) => !value)}
+              onClick={() => setRevealedRevision(showRawInput ? null : resultRevision)}
             >
               {showRawInput ? "Hide raw input" : "Show raw input"}
             </Button>
