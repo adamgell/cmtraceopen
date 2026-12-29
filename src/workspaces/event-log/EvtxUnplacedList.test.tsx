@@ -522,6 +522,42 @@ describe("Open in Log Viewer: verified input identity", () => {
       useEvtxLayoutStore.setState(sanitizeLayout(undefined));
     });
 
+    it("withdraws archive actions for a duplicate ordinal and restores distinct same-line inputs", () => {
+      const prefix = "m".repeat(8189);
+      const first = { ...target, id: other.id, message: `${prefix} first original` };
+      const second = { ...target, message: `${prefix} second original` };
+      const preview = (ordinal: number): UnplacedItem => ({
+        ...cited, origin: { ...cited.origin }, logInput: { kind: "record", ordinal }, message: `${prefix}…`,
+      });
+      const distinct = { items: [preview(1), preview(0)], total: 2 };
+      const expand = { name: "Show full message" };
+      const full = { name: "Full message" };
+      useEvtxStore.setState({ records: [second, first] });
+      const { rerenderWith } = mount({
+        list: distinct, messageSource: { ...messageSource, records: [first, second] },
+      });
+      fireEvent.click(requireFixture(screen.getAllByRole("button", expand)[0], "second archive expansion"));
+      expect(screen.getByRole("region", full).textContent === second.message).toBe(true);
+
+      rerenderWith({ list: { items: [preview(1), preview(1)], total: 2 } });
+      expect(screen.getAllByRole("listitem")).toHaveLength(2);
+      expect({
+        navigation: screen.queryAllByRole("button", show).length,
+        expansion: screen.queryAllByRole("button", { name: /^(Show|Hide) full message$/ }).length,
+        originals: screen.queryAllByRole("region", full).length,
+      }).toEqual({ navigation: 0, expansion: 0, originals: 0 });
+
+      rerenderWith({ list: distinct });
+      const rows = screen.getAllByRole("listitem");
+      for (const [index, record] of [second, first].entries()) {
+        const row = within(requireFixture(rows[index], `restored archive row ${index}`));
+        fireEvent.click(row.getByRole("button", expand));
+        expect(row.getByRole("region", full).textContent === record.message).toBe(true);
+        fireEvent.click(row.getByRole("button", show));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(record.id);
+      }
+    });
+
     it("opens the exact submitted row in Details even when the preview equals the full message", () => {
       mount({ list: list(cited), messageSource });
       expect(screen.queryByRole("button", { name: "Show full message" })).toBeNull();
@@ -883,6 +919,29 @@ describe("Open in Log Viewer: verified input identity", () => {
     rerenderWith({ list: withDigest(compact) });
     expect(screen.getByRole("button", show)).toBeVisible();
     expect(screen.getByRole("button", viewer)).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("blocks duplicate entry claims while allowing a separately verified viewer line", () => {
+    const entries = [original, entry(FILE, 9)];
+    singleFileViewer({ entries });
+    const duplicate: UnplacedItem = {
+      ...linked, origin: { ...linked.origin }, logInput: { kind: "entry", ordinal: 0 },
+    };
+    const valid: UnplacedItem = { ...logItem(9), logInput: { kind: "entry", ordinal: 1 } };
+    mount({ list: { items: [linked, duplicate, valid], total: 3 } });
+    expect(openButtons()).toHaveLength(3);
+    for (const index of [0, 1]) {
+      const button = openButton(index);
+      expect.soft(button.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(button);
+      expect.soft(useLogStore.getState().pendingScrollTarget).toBeNull();
+      expect.soft(useUiStore.getState().activeView).toBe("event-log");
+    }
+    const separate = openButton(2);
+    expect(separate).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(separate);
+    expect(useLogStore.getState().pendingScrollTarget).toEqual({ filePath: FILE, lineNumber: 9, entries });
+    expect(useUiStore.getState().activeView).toBe("log");
   });
 
   it("opens the verified entry when its input ordinal differs from its viewer index", () => {
