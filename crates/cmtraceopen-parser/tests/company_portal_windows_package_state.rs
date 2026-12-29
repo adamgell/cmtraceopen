@@ -702,6 +702,73 @@ fn package_state_unclassified_registration_cannot_prove_company_portal_absence()
     assert_eq!(absence_scopes(&document), vec![PackageScope::CurrentUser]);
 }
 
+#[test]
+fn package_state_failed_capture_preserves_coverage_when_packages_are_omitted() {
+    for source in [ACCESS_DENIED, COMMAND_FAILURE] {
+        let capture = parse(source);
+        let mut document = package_document(source);
+        document
+            .as_object_mut()
+            .expect("document")
+            .remove("packages");
+        let findings = parse_package_state_findings(&document.to_string(), &[]);
+        assert_eq!(findings, derive_package_state_findings(&capture, &[]));
+        assert_eq!(
+            kinds(&findings),
+            vec![
+                PackageStateFindingKind::IncompleteQuery;
+                capture.capture.scope_coverage.len() + 1
+            ]
+        );
+        let messages = findings
+            .iter()
+            .map(|finding| finding.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = capture.capture.error.expect("adapter error");
+        assert!(messages.contains(error.code.as_deref().expect("error code")));
+        assert!(!messages.contains(error.message.as_str()));
+        for coverage in capture.capture.scope_coverage {
+            if let Some(detail) = coverage.detail {
+                assert!(!messages.contains(detail.as_str()));
+            }
+        }
+    }
+}
+
+#[test]
+fn package_state_conflicting_app_labels_on_shared_package_identity_veto_absence() {
+    let mut document = package_document(PER_USER_ONLY);
+    document["capture"]["scopeCoverage"][1] =
+        serde_json::json!({"scope": "allUsers", "status": "complete", "detail": null});
+    let both = parse(INSTALLED_BOTH);
+    let authenticator = both.rows_for_app(&PortalApp::Authenticator)[0].1;
+    let portal = parse(PER_USER_ONLY).packages.remove(0);
+    document["packages"] = serde_json::json!([portal, authenticator]);
+    assert_eq!(absence_scopes(&document), vec![PackageScope::AllUsers]);
+
+    let mut shared = portal.clone();
+    shared.app = PortalApp::Authenticator;
+    shared.scopes = vec![PackageScope::AllUsers];
+    shared.family_name.make_ascii_uppercase();
+    shared.full_name.make_ascii_uppercase();
+    let mut full_only = shared.clone();
+    full_only.family_name.clone_from(&authenticator.family_name);
+    let mut family_only = shared.clone();
+    family_only.version = "11.2.402.0".into();
+    family_only.full_name = "Microsoft.CompanyPortal_11.2.402.0_x64__8wekyb3d8bbwe".into();
+
+    for rival in [full_only, family_only, shared] {
+        document["packages"][1] = serde_json::to_value(rival).expect("registration");
+        let findings = parse_package_state_findings(&document.to_string(), &[]);
+        assert_eq!(
+            of_kind(&findings, PackageStateFindingKind::PackageInstalled).len(),
+            2
+        );
+        assert!(absence_scopes(&document).is_empty());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture 10: unknown future schema
 // ---------------------------------------------------------------------------
