@@ -24,9 +24,12 @@ jobs:
           set -euo pipefail
           git fetch --no-tags --depth=1 origin \
             9646df42101bce698232f83c94128249ae8c1a68 \
-            eb3a902db3601302253b30cc9dd0754d363344fa
+            eb3a902db3601302253b30cc9dd0754d363344fa \
+            7d308a5eff85a55f957562b79b597ad9a276c09d \
+            9750e794562b8aa2cf2afe70ee09db31d27e7db6
           git diff --binary 9646df42101bce698232f83c94128249ae8c1a68 eb3a902db3601302253b30cc9dd0754d363344fa -- src | git apply --index
-          [[ "$(git write-tree)" == 8379ac11bc7603ef81699823f5068e26b211e7b4 ]]
+          git diff --binary 7d308a5eff85a55f957562b79b597ad9a276c09d 9750e794562b8aa2cf2afe70ee09db31d27e7db6 -- src | git apply --index --3way
+          [[ "$(git write-tree)" == c67f17a382325583b4c759f3614c7cdd1ad50ba7 ]]
           git diff --cached --check
           git diff --exit-code --
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -41,6 +44,6 @@ jobs:
       - name: Check e2e TypeScript
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.e2e.json
-      - name: Check Details and archive identity
+      - name: Check direct correlation links in Details
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/evtx-detail-context-model.test.ts src/workspaces/event-log/evtx-origin-record.test.ts src/workspaces/event-log/EvtxDetailPane.test.tsx src/workspaces/event-log/EvtxUnplacedList.test.tsx
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EventLogWorkspace.correlation.test.tsx src/workspaces/event-log/EvtxDetailPane.test.tsx src/workspaces/event-log/evtx-correlation-chains.test.ts src/workspaces/event-log/useEvtxCorrelation.test.tsx
