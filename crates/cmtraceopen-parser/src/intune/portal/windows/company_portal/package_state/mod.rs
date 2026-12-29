@@ -61,9 +61,8 @@ pub fn parse_package_state_capture(json: &str) -> Result<PackageStateCapture, Pa
 
     // Incomplete commands can report coverage without returning package rows.
     if !object.contains_key("packages")
-        && document["capture"]["commandStatus"]
-            .as_str()
-            .is_some_and(|status| status != "completed")
+        && document["capture"].is_object()
+        && document["capture"]["commandStatus"] != "completed"
     {
         document["packages"] = Value::Array(Vec::new());
     }
