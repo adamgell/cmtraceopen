@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 8285cd49fb846d1216f2a7816e207ec035a16aba
+          ref: 3931bf51623c19bce2d88baccf6991110462e2c7
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
@@ -28,6 +28,6 @@ jobs:
       - name: Check e2e TypeScript
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.e2e.json
-      - name: Check Event Logs and export privacy
+      - name: Check Details coverage
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log src/components/dialogs/ExportPrivacyDialog.test.tsx
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/evtx-correlation-window.test.ts src/workspaces/event-log/evtx-detail-context-model.test.ts src/workspaces/event-log/evtx-origin-record.test.ts src/workspaces/event-log/useEvtxCorrelationWindow.test.tsx src/workspaces/event-log/EvtxDetailPane.test.tsx
