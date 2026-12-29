@@ -704,9 +704,19 @@ fn package_state_unclassified_registration_cannot_prove_company_portal_absence()
 
 #[test]
 fn package_state_failed_capture_preserves_coverage_when_packages_are_omitted() {
-    for source in [ACCESS_DENIED, COMMAND_FAILURE] {
-        let capture = parse(source);
+    for (source, status) in [
+        (ACCESS_DENIED, None),
+        (COMMAND_FAILURE, None),
+        (COMMAND_FAILURE, Some("capped")),
+        (COMMAND_FAILURE, Some("timedOut")),
+        (COMMAND_FAILURE, Some("notRun")),
+        (COMMAND_FAILURE, Some("futureStatus")),
+    ] {
         let mut document = package_document(source);
+        if let Some(status) = status {
+            document["capture"]["commandStatus"] = status.into();
+        }
+        let capture = parse(&document.to_string());
         document
             .as_object_mut()
             .expect("document")
