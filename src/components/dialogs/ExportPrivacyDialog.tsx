@@ -12,31 +12,33 @@ import {
 
 export type ExportPrivacy = "masked" | "full";
 
-interface ExportPrivacyDialogProps {
+export interface ExportPrivacyRequest {
   title: string;
   returnFocusTo: HTMLElement | null;
   onCancel: () => void;
   onChoose: (privacy: ExportPrivacy) => void;
 }
 
-export function ExportPrivacyDialog({
-  title, returnFocusTo, onCancel, onChoose,
-}: ExportPrivacyDialogProps) {
+export function ExportPrivacyDialog({ request }: { request: ExportPrivacyRequest | null }) {
   const noticeId = useId();
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const open = request !== null;
+  const returnFocusTo = request?.returnFocusTo;
 
   useEffect(() => {
+    if (!open) return;
     cancelRef.current?.focus();
     return () => {
       returnFocusTo?.focus({ preventScroll: true });
     };
-  }, [returnFocusTo]);
+  }, [open, returnFocusTo]);
 
+  // Keep Fluent's modal manager mounted while it restores background accessibility.
   return (
-    <Dialog open onOpenChange={(_, data) => { if (!data.open) onCancel(); }}>
+    <Dialog open={open} onOpenChange={(_, data) => { if (!data.open) request?.onCancel(); }}>
       <DialogSurface aria-describedby={noticeId} style={{ maxWidth: "460px" }}>
         <DialogBody>
-          <DialogTitle>{title}</DialogTitle>
+          <DialogTitle>{request?.title}</DialogTitle>
           <DialogContent>
             <div id={noticeId}>
               Masked hides recognized identifiers.{" "}
@@ -54,10 +56,10 @@ export function ExportPrivacyDialog({
               gap: tokens.spacingHorizontalS,
             }}
           >
-            <Button ref={cancelRef} onClick={onCancel}>Cancel</Button>
+            <Button ref={cancelRef} onClick={request?.onCancel}>Cancel</Button>
             <div style={{ display: "flex", marginInlineStart: "auto", gap: tokens.spacingHorizontalS }}>
-              <Button onClick={() => onChoose("masked")}>Masked</Button>
-              <Button onClick={() => onChoose("full")}>Full</Button>
+              <Button onClick={request ? () => request.onChoose("masked") : undefined}>Masked</Button>
+              <Button onClick={request ? () => request.onChoose("full") : undefined}>Full</Button>
             </div>
           </DialogActions>
         </DialogBody>

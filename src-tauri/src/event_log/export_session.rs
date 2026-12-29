@@ -2,8 +2,8 @@
 //!
 //! The WebView sends bounded base64 envelopes containing one ordered NDJSON byte stream. Records
 //! may cross envelope boundaries, so neither total export size nor one unusually large event can
-//! turn back into a monolithic IPC call. The unredacted spool is an anonymous delete-on-close file;
-//! only the existing redacting writer publishes a named destination.
+//! turn back into a monolithic IPC call. The unredacted spool is an anonymous delete-on-close file.
+//! The writer publishes the destination using the privacy choice fixed at session creation.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde::Serialize;
 
-use super::export::{ExportFormat, MappedColumnAccumulator};
+use super::export::{ExportFormat, ExportPrivacy, MappedColumnAccumulator};
 use super::models::EvtxRecord;
 use super::writer::{self, ExportStats};
 use crate::state::app_state::AppState;
@@ -57,6 +57,7 @@ enum ExportSessionState {
 struct EventLogExportSession {
     id: String,
     format: ExportFormat,
+    privacy: ExportPrivacy,
     destination: PathBuf,
     destination_identity: PathBuf,
     protected_sources: Vec<String>,
@@ -89,6 +90,7 @@ impl EventLogExportSession {
         destination: PathBuf,
         protected_sources: Vec<String>,
         expected_records: u64,
+        privacy: ExportPrivacy,
     ) -> Result<Self, String> {
         if destination.as_os_str().is_empty() || destination == Path::new("-") {
             return Err("event-log GUI export requires a destination file".to_string());
@@ -99,6 +101,7 @@ impl EventLogExportSession {
         Ok(Self {
             id,
             format,
+            privacy,
             destination,
             destination_identity,
             protected_sources,
@@ -264,7 +267,7 @@ impl EventLogExportSession {
                         "output path cannot overwrite an opened source or manifest".to_string()
                     );
                 }
-                mapped.observe(&record)?;
+                mapped.observe(&record, self.privacy)?;
                 parsed_records = parsed_records
                     .checked_add(1)
                     .ok_or_else(|| "event-log export parsed record count overflowed".to_string())?;
@@ -304,6 +307,7 @@ impl EventLogExportSession {
                 self.format,
                 &destination,
                 &mapped_columns,
+                self.privacy,
                 // Revalidated at publication time, not only when this session was created. The first
                 // pass checks the sources it read, but nothing there can know what the destination
                 // resolves to by the moment the staged file replaces it: a link, an alias or a later
@@ -397,10 +401,8 @@ impl<R> CancelReader<R> {
 impl<R: Read> Read for CancelReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "event-log export was cancelled",
-            ));
+            // The JSON byte iterator retries Interrupted while cancellation stays set.
+            return Err(io::Error::other("event-log export was cancelled"));
         }
         self.inner.read(buffer)
     }
@@ -559,13 +561,23 @@ pub async fn evtx_create_export_session(
     destination: String,
     source_paths: Vec<String>,
     expected_records: u64,
+    privacy: ExportPrivacy,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogExportSessionStatus, String> {
     let id = uuid::Uuid::new_v4().to_string();
     let destination = PathBuf::from(destination);
     let session = tokio::task::spawn_blocking({
         let id = id.clone();
-        move || EventLogExportSession::new(id, format, destination, source_paths, expected_records)
+        move || {
+            EventLogExportSession::new(
+                id,
+                format,
+                destination,
+                source_paths,
+                expected_records,
+                privacy,
+            )
+        }
     })
     .await
     .map_err(|error| format!("export session creation task failed: {error}"))??;
@@ -655,6 +667,8 @@ pub fn evtx_close_export_session(
 
 #[cfg(test)]
 mod tests {
+    mod privacy;
+
     use super::*;
     use crate::event_log::maps::MappedColumn;
     use crate::event_log::models::{EvtxField, EvtxLevel, EvtxOriginKind};
@@ -723,6 +737,7 @@ mod tests {
             destination.to_path_buf(),
             Vec::new(),
             expected_records,
+            ExportPrivacy::Masked,
         )
         .unwrap()
     }

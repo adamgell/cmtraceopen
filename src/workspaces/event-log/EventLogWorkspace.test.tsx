@@ -2061,12 +2061,11 @@ describe("EventLogWorkspace fixtures", () => {
     });
 
     render(<EvtxViewBar nowEpoch={nowEpoch} />);
-    fireEvent.click(
-      screen.getByTitle(
-        "Export the events currently shown, using the same filters as the list",
-      ),
-    );
-    fireEvent.click(screen.getByText("JSON"));
+    await selectExportFormat("JSON", "Masked");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_create_export_session",
+      expect.objectContaining({ format: "json", destination: "/tmp/events.json", expectedRecords: 1, privacy: "masked" }),
+    ));
 
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(
@@ -2147,12 +2146,11 @@ describe("EventLogWorkspace fixtures", () => {
     });
 
     render(<EvtxViewBar nowEpoch={Date.now()} />);
-    fireEvent.click(
-      screen.getByTitle(
-        "Export the events currently shown, using the same filters as the list",
-      ),
-    );
-    fireEvent.click(screen.getByText("JSON"));
+    await selectExportFormat("JSON", "Full");
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+      "evtx_create_export_session",
+      expect.objectContaining({ format: "json", destination: "/tmp/events.json", expectedRecords: expected.length, privacy: "full" }),
+    ));
 
     // The visible status; the same text is also announced through a hidden live region.
     await waitFor(() =>
@@ -3072,15 +3070,27 @@ describe("EventLogWorkspace fixtures", () => {
     expect(virtualizerState.scrollToIndex).not.toHaveBeenCalled();
   });
 
-  // The export control has two asynchronous phases before an abort controller exists: the save
-  // dialog, and the session the dialog's answer unlocks. These tests drive the real control so the
-  // guard is judged by what an operator can make happen, not by reading the ref.
-  const selectExportFormat = async (label: string) => {
+  async function chooseFormatOnly(label: string) {
     fireEvent.click(
       screen.getByTitle("Export the events currently shown, using the same filters as the list"),
     );
     fireEvent.click(await screen.findByRole("menuitem", { name: label }));
-  };
+  }
+
+  async function selectExportFormat(label: string, choice: "Masked" | "Full" | "Cancel" = "Masked") {
+    const priorSaves = vi.mocked(save).mock.calls.length;
+    await chooseFormatOnly(label);
+    expect(save).toHaveBeenCalledTimes(priorSaves);
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAccessibleDescription(/Full includes unmasked identifiers.*secrets/i);
+    const button = (name: string) => within(dialog).getByRole("button", { name });
+    expect(button("Masked")).toBeVisible();
+    expect(button("Full")).toBeVisible();
+    await waitFor(() => expect(button("Cancel")).toHaveFocus());
+    expect(save).toHaveBeenCalledTimes(priorSaves);
+    expect(invoke).not.toHaveBeenCalledWith("evtx_create_export_session", expect.anything());
+    await act(async () => { fireEvent.click(button(choice)); });
+  }
 
   // The shared dialog mock is not reset between tests in this file, and these tests judge the guard
   // by how many dialogs were opened, so each one starts from a clean history.
@@ -3090,6 +3100,30 @@ describe("EventLogWorkspace fixtures", () => {
     return dialog;
   };
 
+  it.each(["CSV", "TSV", "JSON", "Event XML", "HTML", "Raw Event XML"])("cancels %s before the native picker", async (label) => {
+    seedEventLog();
+    dialogMock().mockResolvedValue(null);
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
+    await selectExportFormat(label, "Cancel");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(save).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("evtx_create_export_session", expect.anything());
+    await selectExportFormat(label, "Masked");
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+  });
+
+  it("skips privacy and the picker when no events match", async () => {
+    seedEventLog();
+    useEvtxStore.setState({ filterSearch: "no-matching-event" });
+    dialogMock().mockResolvedValue(null);
+    render(<EvtxViewBar nowEpoch={Date.now()} />);
+    await chooseFormatOnly("JSON");
+    expect(exportStatus()).toHaveTextContent("Nothing to export");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(save).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("evtx_create_export_session", expect.anything());
+  });
+
   it("opens one save dialog when a second export is asked for before the first resolves", async () => {
     seedEventLog();
     const dialog = Promise.withResolvers<string | null>();
@@ -3097,8 +3131,9 @@ describe("EventLogWorkspace fixtures", () => {
     render(<EvtxViewBar nowEpoch={Date.now()} />);
 
     await selectExportFormat("JSON");
-    await selectExportFormat("JSON");
+    await chooseFormatOnly("JSON");
 
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(save).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -3111,10 +3146,10 @@ describe("EventLogWorkspace fixtures", () => {
     dialogMock().mockResolvedValue(null);
     render(<EvtxViewBar nowEpoch={Date.now()} />);
 
-    await selectExportFormat("JSON");
+    await selectExportFormat("JSON", "Full");
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
 
-    await selectExportFormat("JSON");
+    await selectExportFormat("JSON", "Masked");
 
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
   });
