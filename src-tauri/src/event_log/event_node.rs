@@ -20,6 +20,11 @@ use quick_xml::{Reader, XmlVersion};
 /// unexpected in shape yields whatever tree it describes, so a provider emitting something unusual
 /// degrades to unmapped columns rather than to a failed query.
 pub fn parse_event_xml(xml: &str) -> Result<EventNode, String> {
+    parse_event_document(xml).map(|(root, _)| root)
+}
+
+fn parse_event_document(xml: &str) -> Result<(EventNode, bool), String> {
+    let mut disqualifies_enrollment = false;
     let mut reader = Reader::from_str(xml);
     // Text is not trimmed globally. Trimming would strip meaningful spaces from field values, and
     // because entity references arrive as separate events, "a &amp; b" would be reassembled from
@@ -54,10 +59,14 @@ pub fn parse_event_xml(xml: &str) -> Result<EventNode, String> {
                 // lines and file paths.
                 let name = reference.into_inner();
                 let raw = format!("&{name};");
-                let resolved = quick_xml::escape::unescape(&raw)
-                    .map(|value| value.into_owned())
-                    .unwrap_or(raw);
-                push_text(&mut stack, &resolved)?;
+                match quick_xml::escape::unescape(&raw) {
+                    Ok(value) => push_text(&mut stack, &value)?,
+                    Err(_) => {
+                        // Preserve the literal for display while withholding enrollment evidence.
+                        disqualifies_enrollment = true;
+                        push_text(&mut stack, &raw)?;
+                    }
+                }
             }
             Ok(XmlEvent::CData(data)) => {
                 let value = data.into_inner();
@@ -76,6 +85,7 @@ pub fn parse_event_xml(xml: &str) -> Result<EventNode, String> {
                 }
                 close(&mut stack, &mut root, node)?;
             }
+            Ok(XmlEvent::DocType(_)) => disqualifies_enrollment = true,
             Ok(XmlEvent::Eof) => break,
             Ok(_) => {}
             Err(error) => return Err(format!("malformed event XML: {error}")),
@@ -86,7 +96,8 @@ pub fn parse_event_xml(xml: &str) -> Result<EventNode, String> {
     if !stack.is_empty() {
         return Err("event XML ended before all elements were closed".to_string());
     }
-    root.ok_or_else(|| "event XML contained no elements".to_string())
+    root.map(|node| (node, disqualifies_enrollment))
+        .ok_or_else(|| "event XML contained no elements".to_string())
 }
 
 fn push_text(stack: &mut [EventNode], value: &str) -> Result<(), String> {
@@ -325,6 +336,74 @@ pub fn extract_event_data(root: &EventNode) -> EventFields {
     }
 
     EventFields { fields, insertions }
+}
+
+/// Flattened fields also include UserData and nested elements. Only a direct
+/// EventData/Data field can establish enrollment identity on the timeline.
+pub(super) fn extract_enrollment_id(
+    fields: &[EvtxField],
+    raw_xml: &str,
+    conflicts: &mut Vec<String>,
+) -> Option<String> {
+    use cmtraceopen_parser::unified_timeline::normalized_enrollment_id;
+
+    let mut named = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("EnrollmentId"));
+    let first = named.next();
+    // Display fields omit empty values. An empty direct XML field still needs
+    // coverage. Avoid building the XML tree if the name cannot be present.
+    static CANDIDATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i-u:enrollmentid)|\bName\s*=\s*["'][^"']*&#"#)
+            .expect("enrollment XML candidate")
+    });
+    if raw_xml.is_empty() || (first.is_none() && !CANDIDATE.is_match(raw_xml)) {
+        return None;
+    }
+    let Ok((root, disqualifies_enrollment)) = parse_event_document(raw_xml) else {
+        if first.is_some() {
+            conflicts.push("enrollmentId".into());
+        }
+        return None;
+    };
+    if root.name != "Event" {
+        return None;
+    }
+    let mut direct = root
+        .children
+        .iter()
+        .filter(|node| node.name == "EventData")
+        .flat_map(|node| &node.children)
+        .filter(|node| {
+            node.name == "Data"
+                && node
+                    .attribute("Name")
+                    .is_some_and(|name| name.eq_ignore_ascii_case("EnrollmentId"))
+        })
+        .peekable();
+    direct.peek()?;
+    if disqualifies_enrollment {
+        conflicts.push("enrollmentId".into());
+        return None;
+    }
+    let Some(id) = first.and_then(|field| normalized_enrollment_id(&field.value)) else {
+        conflicts.push("enrollmentId".into());
+        return None;
+    };
+    if direct.any(|node| {
+        !node.children.is_empty()
+            || node
+                .text
+                .as_deref()
+                .and_then(normalized_enrollment_id)
+                .as_ref()
+                != Some(&id)
+    }) || named.any(|field| normalized_enrollment_id(&field.value).as_ref() != Some(&id))
+    {
+        conflicts.push("enrollmentId".into());
+        return None;
+    }
+    Some(id)
 }
 
 /// Explicit identity values promoted from provider event data.

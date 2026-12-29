@@ -4004,7 +4004,13 @@ fn redact_correlation(edge: &mut CorrelationEdge, machines: &MachineReplacements
     }
     for evidence in &mut edge.evidence {
         evidence.origin_id = project(&evidence.origin_id);
-        let field_label = match evidence.field.to_ascii_lowercase().as_str() {
+        let field = evidence.field.to_ascii_lowercase();
+        evidence.field = redact_identifier(&evidence.field, machines);
+        let field_label = match field.as_str() {
+            "enrollmentid" => {
+                evidence.value = "[redacted]".to_owned();
+                continue;
+            }
             "deviceid" => Some("DeviceId"),
             "userid" => Some("UserId"),
             "sessionid" => Some("SessionId"),
@@ -4015,7 +4021,6 @@ fn redact_correlation(edge: &mut CorrelationEdge, machines: &MachineReplacements
             "userprincipalname" => Some("UserPrincipalName"),
             _ => None,
         };
-        evidence.field = redact_identifier(&evidence.field, machines);
         let value = redact_identifier(&evidence.value, machines);
         evidence.value = field_label
             .map(|label| redact_labeled_value(label, &value))

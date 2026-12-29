@@ -261,6 +261,7 @@ fn diagnosis_input_record_index_counts_records_across_appends_and_skips() {
     session
         .append_inputs(
             vec![EventLogAnalysisRecordInput {
+                projected_enrollment_id: None,
                 record: projected,
                 original_serialized_bytes: Some(12 * 1024 * 1024),
                 message_omitted: false,

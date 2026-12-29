@@ -184,8 +184,23 @@ fn compact_timeline_origin(origin: &mut TimelineOrigin) -> bool {
                 changed |= value.as_mut().is_some_and(compact_timeline_identity);
             }
             if identity_conflicts.len() > MAX_TIMELINE_IDENTITY_CONFLICTS {
-                identity_conflicts.truncate(MAX_TIMELINE_IDENTITY_CONFLICTS);
-                changed = true;
+                // Enrollment conflicts govern clipboard masking even after compaction.
+                // Preserve one of each marker outside the ordinary four-field budget.
+                let original_len = identity_conflicts.len();
+                let mut enrollment = false;
+                let mut projected = false;
+                let mut reused = false;
+                let mut source_conflicts = 0;
+                identity_conflicts.retain(|field| match field.as_str() {
+                    "enrollmentId" => !std::mem::replace(&mut enrollment, true),
+                    TRANSPORT_PROJECTED_EVENT => !std::mem::replace(&mut projected, true),
+                    REUSED_EVENT_RECORD_ID => !std::mem::replace(&mut reused, true),
+                    _ => {
+                        source_conflicts += 1;
+                        source_conflicts <= MAX_TIMELINE_IDENTITY_CONFLICTS
+                    }
+                });
+                changed |= identity_conflicts.len() != original_len;
             }
             for conflict in identity_conflicts {
                 changed |= compact_timeline_identity(conflict);
@@ -484,6 +499,11 @@ fn origin_of(record: &EvtxRecord, input_ordinal: usize) -> TimelineOrigin {
     }
 
     let mut identity_conflicts = identity_conflicts_for(record);
+    let enrollment_id = super::event_node::extract_enrollment_id(
+        &record.event_data,
+        &record.raw_xml,
+        &mut identity_conflicts,
+    );
     let observation_digest = match observation_digest(record) {
         Ok(digest) => Some(digest),
         Err(_) => {
@@ -497,7 +517,11 @@ fn origin_of(record: &EvtxRecord, input_ordinal: usize) -> TimelineOrigin {
         input_ordinal: Some(input_ordinal),
         source: record.source_label.clone(),
         hidden_windows_case: false,
-        machine: machine_of(&record.computer),
+        machine: if record.computer_missing {
+            None
+        } else {
+            machine_of(&record.computer)
+        },
         bundle: bundle_from_source(&record.source_label),
         channel: record.channel.clone(),
         provider: record.provider.clone(),
@@ -507,6 +531,7 @@ fn origin_of(record: &EvtxRecord, input_ordinal: usize) -> TimelineOrigin {
         related_activity_id: normalized_identity(record.related_activity_id.as_deref()),
         session_id: record.session_id.clone(),
         device_id: record.device_id.clone(),
+        enrollment_id,
         user_id: record.user_id.clone().or_else(|| record.user_sid.clone()),
         process_start_time: record.process_start_time.clone(),
         identity_conflicts,
@@ -734,6 +759,7 @@ fn carries_meaningful_correlation_identity(origin: &TimelineOrigin) -> bool {
             related_activity_id,
             session_id,
             device_id,
+            enrollment_id,
             user_id,
             process_start_time,
             identity_conflicts,
@@ -743,6 +769,7 @@ fn carries_meaningful_correlation_identity(origin: &TimelineOrigin) -> bool {
                 || related_activity_id.is_some()
                 || session_id.is_some()
                 || device_id.is_some()
+                || enrollment_id.is_some()
                 || user_id.is_some()
                 || process_start_time.is_some()
                 || identity_conflicts
@@ -1119,7 +1146,7 @@ impl TimelineBuilder {
     }
 
     pub(crate) fn push_event_record(&mut self, record: &EvtxRecord) {
-        self.push_analysis_record(record, false, false);
+        self.push_analysis_record(record, false, false, None);
     }
 
     /// Returns the zero-based position in the submitted records, before timeline sorting.
@@ -1128,17 +1155,29 @@ impl TimelineBuilder {
         record: &EvtxRecord,
         projected: bool,
         message_omitted: bool,
+        projected_enrollment_id: Option<&str>,
     ) -> usize {
+        use cmtraceopen_parser::unified_timeline::normalize_machine_identity;
+
         let input_record_index = self.input_record_count;
         let mut origin = origin_of(record, input_record_index);
         self.input_record_count += 1;
-        let projected = projected || is_transport_projected(&origin);
+        let needs_projection = projected || is_transport_projected(&origin);
         let transport_projected = match &mut origin {
             TimelineOrigin::Event {
-                identity_conflicts, ..
-            } if projected => {
-                // Only source conflicts consume the four-field budget.
+                identity_conflicts,
+                enrollment_id,
+                machine,
+                ..
+            } if needs_projection => {
+                // Keep the projection marker separate from source conflicts.
                 identity_conflicts.retain(|field| field != TRANSPORT_PROJECTED_EVENT);
+                // Projected peers only challenge uniqueness on a known machine.
+                if projected {
+                    *enrollment_id = projected_enrollment_id
+                        .filter(|_| normalize_machine_identity(machine.as_deref()).is_some())
+                        .map(str::to_owned);
+                }
                 true
             }
             _ => false,

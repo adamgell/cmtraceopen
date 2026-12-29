@@ -2190,6 +2190,8 @@ export interface EventLogAnalysisRecordInput {
   record: EvtxRecord;
   originalSerializedBytes: number | null;
   messageOmitted?: true;
+  /** XML-confirmed hint that can only weaken a projected enrollment match. */
+  projectedEnrollmentId?: string;
 }
 
 export interface EventLogAnalysisLogEntryInput {

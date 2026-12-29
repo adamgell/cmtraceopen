@@ -194,6 +194,90 @@ describe("buildEventLogAnalysisSession", () => {
     expect(retired.filePath).toBe(live.filePath);
   });
 
+  it.each([
+    "",
+    '<UserData><p:parsererror xmlns:p="urn:example:provider"/></UserData>',
+  ])("keeps a confirmed enrollment peer separate from projected fallback fields (%s)", async (userData) => {
+    const guid = "12345678-1234-4321-8765-abcdefabcdef";
+    const value = "a".repeat(100);
+    const fields = [
+      { name: "EnrollmentId", value: guid },
+      { name: "Note", value },
+    ];
+    const rawXml = `<Event><EventData><Data Name="EnrollmentId">${guid}</Data>` +
+      `<Data Name="Note">${value}</Data></EventData>${userData}<!--${"x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT)}--></Event>`;
+    const record: EvtxRecord = {
+      id: 1, eventRecordId: 101, timestamp: "2026-08-18T12:00:00Z",
+      timestampEpoch: 1_755_523_200_000, provider: "Example Provider",
+      channel: "Application", eventId: 42, level: "Information",
+      computer: "TEST-PC", message: `EnrollmentId: ${guid}; Note: ${value.slice(0, 77)}...`,
+      eventData: fields, rawXml, sourceLabel: "sample.evtx", originKind: "event",
+    };
+    await buildEventLogAnalysisSession({
+      records: [record, { ...record, id: 2, eventRecordId: 102, computerMissing: true }],
+      entries: [], coverageGaps: [],
+    });
+    const [first, missing] = mocks.append.mock.calls[0][1];
+    expect(first.record.eventData).toEqual(fields);
+    expect(first.record.rawXml).toBe("");
+    expect(first.projectedEnrollmentId).toBe(guid);
+    expect(missing.record.computerMissing).toBe(true);
+    expect(missing.projectedEnrollmentId).toBeUndefined();
+  });
+
+  it("retains only a canonical EnrollmentId hint on a projected event", async () => {
+    const guid = "12345678-1234-4321-8765-abcdefabcdef";
+    const eventData = [
+      { name: "Payload", value: "<!DOCTYPE html>" },
+      { name: "EnrollmentId", value: `{${guid.toUpperCase()}}` },
+      { name: "DeviceId", value: guid },
+    ];
+    const data = `<Data Name="EnrollmentID">${guid}</Data>`;
+    const payload = `<Data Name="Payload"><![CDATA[<!DOCTYPE html>]]></Data>`;
+    const rawXml = `<Event><EventData>${data}${payload}</EventData></Event>`;
+    const excluded = [
+      `<!DOCTYPE Event>${rawXml}`,
+      `<Event><UserData><Wrapper><EnrollmentId>${guid}</EnrollmentId></Wrapper></UserData></Event>`,
+      `<Event><EventData><Wrapper>${data}</Wrapper></EventData></Event>`,
+      `<Event><EventData><Data Name="EnrollmentId"><Value>${guid}</Value></Data></EventData></Event>`,
+      rawXml.replace(guid, "11111111-2222-3333-4444-555555555555"),
+      `${rawXml}<Broken>`,
+      "",
+    ];
+    const record: EvtxRecord = {
+      id: 1, eventRecordId: 101, timestamp: "2026-08-18T12:00:00Z",
+      timestampEpoch: 1_755_523_200_000, provider: "Example Provider",
+      channel: "Application", eventId: 42, level: "Information",
+      computer: "TEST-PC", message: "x".repeat(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT),
+      eventData, rawXml,
+      sourceLabel: "sample.evtx", originKind: "event",
+    };
+    const records = [
+      record,
+      ...excluded.map((xml, index) => ({
+        ...record, id: index + 3, eventRecordId: index + 103, rawXml: xml,
+      })),
+      { ...record, id: 2, eventRecordId: 102, eventData: [
+        { name: "EnrollmentId", value: `${guid} extra` },
+        { name: "OtherEnrollmentId", value: guid },
+      ] },
+    ];
+    await buildEventLogAnalysisSession({ records, entries: [], coverageGaps: [] });
+
+    const outbound = mocks.append.mock.calls[0][1];
+    expect(outbound).toHaveLength(records.length);
+    expect(outbound[0].originalSerializedBytes).toBeGreaterThan(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT);
+    expect(outbound[0].record.rawXml).toBe("");
+    expect(outbound[0].record.eventData).toEqual([]);
+    expect(outbound[0].projectedEnrollmentId).toBe(guid);
+    for (const input of outbound.slice(1)) {
+      expect(input.projectedEnrollmentId, 'unexpected evidence for ' + input.record.id).toBeUndefined();
+      expect(input.record.eventData, `record ${input.record.id}`).toEqual([]);
+    }
+    expect(records.map((row) => row.rawXml)).toEqual([rawXml, ...excluded, rawXml]);
+    expect(record.eventData[1].value).toBe(`{${guid.toUpperCase()}}`);
+  });
+
   it.each(["", ".", " "])("projects one oversized ordinary event without mutating the source record, session suffix %j", async (suffix) => {
     const oversizedMessage = `Example event message ${"🙂".repeat(
       Math.ceil(EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT / 4) + 1_024,
