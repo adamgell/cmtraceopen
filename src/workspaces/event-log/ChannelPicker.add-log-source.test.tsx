@@ -213,6 +213,32 @@ describe("adding a text log from the channel pane", () => {
     expect(pane.queryByTitle(IME)).not.toBeInTheDocument();
   });
 
+  it("counts the retired file separately from its active log before and after clearing a source query", async () => {
+    const active = "C:\\Logs\\app.log";
+    const retired = `${active}.1`;
+    useLogStore.setState({
+      sourceOpenMode: "merged",
+      entries: [
+        { ...entry(active, 1), retiredSource: { path: retired, identity: "test-archive" } },
+        entry(active, 2),
+      ],
+    });
+    const { setFilterSearch } = useEvtxStore.getState();
+    setFilterSearch("source:app.log.1");
+    render(<ChannelPicker />);
+    await add("Add log file\u2026", ["C:\\exports\\Policy.reg"]);
+    const pane = within(section());
+    expect(pane.getByRole("status")).toHaveTextContent("1 text log is now correlated.");
+    expect.soft(pane.queryByTitle(active)).not.toBeInTheDocument();
+    expect.soft(pane.queryByText("app.log.1")).toBeInTheDocument();
+    expect.soft(pane.queryByTitle(retired)?.textContent).toContain("1 entry");
+
+    act(() => setFilterSearch(""));
+    expect.soft(pane.getByRole("status")).toHaveTextContent("2 text logs are now correlated.");
+    expect.soft(pane.queryByTitle(active)?.textContent).toContain("1 entry");
+    expect.soft(pane.queryByTitle(retired)?.textContent).toContain("1 entry");
+  });
+
   it("announces the failed add and still lists the earlier correlated log", async () => {
     render(<ChannelPicker />);
     await add("Add log file\u2026", [IME]);
