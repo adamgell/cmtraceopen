@@ -710,6 +710,52 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1200", "item-5"]);
   });
 
+  it("withholds a completed record disputed by a pending occurrence outside the preview", async () => {
+    const { buildOriginIndex } = await import("./evtx-origin-record");
+    const { scopeForChain } = await import("./evtx-origin-scope");
+    const session = new FakeSession({ itemCount: 4, pairs: [[0, 1], [1, 2]] });
+    session.items[3] = itemAt(2);
+    const records = session.items.map(({ origin, timestampMs }, index) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = index === 2 ? 0 : index;
+      return { ...recordFor(origin.recordId), id: index + 1, computer: "HOST",
+        eventId: origin.eventId, timestampEpoch: timestampMs };
+    });
+    const props = session.props({
+      needItems: true, inputRecords: records, initialPage: session.page(0, 2),
+      deps: {
+        ...session.deps(),
+        queryOriginItems: async (sessionId, revision, originIds, offset, occurrenceOffset) => {
+          expect(originIds).toEqual(["item-0", "item-1", "item-2"]);
+          if (offset === 2) {
+            expect(occurrenceOffset).toBe(1);
+            throw new Error("duplicate continuation down");
+          }
+          return {
+            sessionId, revision, offset, occurrenceOffset, items: session.items.slice(0, 3),
+            nextOffset: 2, nextOccurrenceOffset: 1, omittedBy: "rows",
+            notFoundIds: [], serializedBytes: 300,
+          };
+        },
+      },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.scan.state).toBe("incomplete"));
+    const data = result.current;
+    expect(data.scan).toMatchObject({
+      progress: { checkedIds: 2, totalIds: 3, retainedItems: 2 },
+      stoppedBy: "error", error: "duplicate continuation down",
+    });
+    expect(data.itemsById.has("item-2")).toBe(false);
+    expect(requireFixture(data.origins).has("item-2")).toBe(false);
+    const chain = requireFixture(data.model?.chains[0]);
+    expect(chain.unresolvedMemberIds).toEqual(["item-2"]);
+    const scope = scopeForChain(chain, data.origins, buildOriginIndex(records, data.inputRecords), {
+      edgeInputComplete: data.edges.complete,
+    });
+    expect(scope.records).toEqual([records[1]]);
+  });
+
   it("withholds a partially read duplicate origin when the continuation fails", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], unplacedCount: 1 });
     const completed = requireFixture(session.items[5]);
@@ -1163,6 +1209,13 @@ describe("items (the Correlation view and the Chains tab)", () => {
         itemCount: 6, pairs: [[0, 1], [2, 3]], previewEdges: 1,
         gaps: [fanOut("item-4")], totalCoverageGaps: 2,
       });
+      const { buildOriginIndex } = await import("./evtx-origin-record");
+      const { scopeForChain } = await import("./evtx-origin-scope");
+      const records = session.items.map(({ origin, timestampMs }, index) => {
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        origin.inputOrdinal = overBy === 1 && index === 2 ? 0 : index;
+        return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
+      });
       const initialPage = session.page(0, 1);
       const sources = [{ source: "item-5" }];
       const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
@@ -1173,7 +1226,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       const edgePage = requireFixture(deps.queryEdgePage);
       const originPage = requireFixture(deps.queryOriginItems);
       const props = session.props({
-        needItems: true, initialPage,
+        needItems: true, initialPage, inputRecords: records,
         deps: {
           ...deps,
           queryEdgePage: async (...args) => ({ ...await edgePage(...args), serializedBytes: pageBytes }),
@@ -1207,6 +1260,13 @@ describe("items (the Correlation view and the Chains tab)", () => {
         expect([...result.current.itemsById.keys()].sort()).toEqual(["item-0", "item-1"]);
         expect(result.current.model?.chains.flatMap((chain) => chain.unresolvedMemberIds).sort())
           .toEqual(["item-2", "item-3"]);
+        const data = result.current;
+        expect([...requireFixture(data.origins).keys()].sort()).toEqual(["item-0", "item-1"]);
+        const first = requireFixture(data.model?.chains.find((chain) => chain.memberIds.includes("item-0")));
+        const scope = scopeForChain(first, data.origins, buildOriginIndex(records, data.inputRecords), {
+          edgeInputComplete: data.edges.complete,
+        });
+        expect.soft(scope.records).toEqual([records[1]]);
       };
       expectPartial();
       const calls = session.originCalls.length;
