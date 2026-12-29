@@ -10,6 +10,7 @@
  * never a channel with zero events; a number is shown only for a channel that was actually read;
  * a partial read is never reported as complete.
  */
+import type { LogEntry } from "../../types/log";
 import {
   buildChannelTree,
   isEvtxFileName,
@@ -661,16 +662,18 @@ function basename(path: string): string {
 /**
  * The text logs handed to the analysis session, one row per file with its parsed entry count.
  *
- * The grouping key is the entry's `filePath`, the log file itself. It is not the entry's
- * `sourceFile`, which the session records as the origin `source` and which, for a CCM log, is the
- * code file the line names (`file=` in the line), so it would split one log into many labels.
- * The count is parsed entries: one entry can span several physical lines.
+ * Group by the path submitted for analysis. A rotated entry keeps its logical filePath
+ * while retiredSource identifies its physical file. A CCM sourceFile names the code file.
+ * One parsed entry can span several physical lines.
  */
 export function summarizeLogSources(
-  entries: readonly { filePath: string }[]
+  entries: readonly Pick<LogEntry, "filePath" | "retiredSource">[]
 ): LogSourceSummary[] {
   const counts = new Map<string, number>();
-  for (const entry of entries) counts.set(entry.filePath, (counts.get(entry.filePath) ?? 0) + 1);
+  for (const entry of entries) {
+    const path = entry.retiredSource?.path ?? entry.filePath;
+    counts.set(path, (counts.get(path) ?? 0) + 1);
+  }
   return [...counts]
     .map(([path, count]) => ({
       path,
