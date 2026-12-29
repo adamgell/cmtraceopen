@@ -703,6 +703,46 @@ fn package_state_unclassified_registration_cannot_prove_company_portal_absence()
 }
 
 #[test]
+fn package_state_missing_status_and_packages_preserve_denied_coverage() {
+    let mut document = package_document(ACCESS_DENIED);
+    document["capture"]
+        .as_object_mut()
+        .expect("capture")
+        .remove("commandStatus");
+    let expected = parse_package_state_findings(&document.to_string(), &[]);
+    document
+        .as_object_mut()
+        .expect("document")
+        .remove("packages");
+    let capture = parse(&document.to_string());
+    assert_eq!(
+        capture.capture.command_status,
+        PackageCaptureCommandStatus::NotRun
+    );
+    let findings = derive_package_state_findings(&capture, &[]);
+    assert_eq!(findings, expected);
+    assert!(absence_scopes(&document).is_empty());
+    let incomplete = of_kind(&findings, PackageStateFindingKind::IncompleteQuery);
+    assert!(incomplete.iter().any(|finding| {
+        finding.id.ends_with("scope/allUsers/denied")
+            && finding.evidence[0].scope == Some(PackageScope::AllUsers)
+    }));
+    let code = document["capture"]["error"]["code"].as_str().expect("code");
+    assert!(incomplete.iter().any(|finding| {
+        finding.id.ends_with("command/notRun") && finding.message.contains(code)
+    }));
+
+    for invalid in [serde_json::Value::Null, serde_json::json!(42)] {
+        document["capture"]["commandStatus"] = invalid;
+        let findings = parse_package_state_findings(&document.to_string(), &[]);
+        assert_eq!(
+            kinds(&findings),
+            vec![PackageStateFindingKind::MalformedCapture]
+        );
+    }
+}
+
+#[test]
 fn package_state_failed_capture_preserves_coverage_when_packages_are_omitted() {
     for (source, status) in [
         (ACCESS_DENIED, None),
