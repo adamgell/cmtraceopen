@@ -108,7 +108,8 @@ export function bindDetailContext(
   const last = window.items[window.items.length - 1];
   const passedCenter = !window.hasUnreadGap && last && last.timestampMs > window.centerMs;
   let candidate: TimelineItem | null = null;
-  if ((window.complete || window.centerComplete || passedCenter) && submitted.lastIndexOf(selectedRecord) === ordinal) {
+  if ((window.complete || window.centerComplete || passedCenter) &&
+    submitted.lastIndexOf(selectedRecord) === ordinal && !window.offCenterEventOrdinals?.has(ordinal)) {
     if (selectedRecord.originKind === "log") {
       candidate = archivedCenterItem(window, submitted, ordinal);
     } else {
