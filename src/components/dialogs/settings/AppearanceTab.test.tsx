@@ -68,6 +68,26 @@ describe("AppearanceTab", () => {
     ).toBeVisible();
   });
 
+  it("saves the sponsor link preference and restores it with Reset Defaults", async () => {
+    useUiStore.setState(useUiStore.getInitialState(), true);
+    render(<AppearanceTab />);
+    await screen.findByRole("button", { name: "Consolas" });
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Show GitHub Sponsors link in the status bar",
+    });
+    expect(checkbox).toBeChecked();
+
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    const raw = localStorage.getItem("cmtraceopen-ui-preferences");
+    if (raw === null) throw new Error("Expected UI preferences to be saved after hiding the sponsor link");
+    const saved = JSON.parse(raw);
+    expect(saved.state.showSponsorLink).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset Defaults" }));
+    expect(checkbox).toBeChecked();
+  });
+
   it("applies theme, font, and Reset Defaults through the store", async () => {
     render(<AppearanceTab />);
 

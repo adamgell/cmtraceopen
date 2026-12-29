@@ -434,6 +434,7 @@ pub fn run() {
             commands::markers::save_markers,
             commands::markers::delete_markers,
             commands::reveal::reveal_in_file_manager,
+            commands::reveal::open_sponsor_page,
             #[cfg(feature = "dsregcmd")]
             commands::dsregcmd::analyze_dsregcmd,
             #[cfg(feature = "dsregcmd")]

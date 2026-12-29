@@ -3282,6 +3282,10 @@ export async function openWindowsDefaultApps(): Promise<void> {
   return invokeCommand("open_windows_default_apps");
 }
 
+export async function openSponsorPage(): Promise<void> {
+  return invokeCommand("open_sponsor_page");
+}
+
 export async function setFileAssociationPromptSuppressed(
   suppressed: boolean,
 ): Promise<void> {
@@ -4035,6 +4039,7 @@ const COMMAND_DECODERS = {
     }),
   register_log_file_handler: decodeUnitResponse,
   open_windows_default_apps: decodeUnitResponse,
+  open_sponsor_page: decodeUnitResponse,
   set_file_association_prompt_suppressed: decodeUnitResponse,
   get_system_date_time_preferences: (value, commandName) =>
     decodeRecordResponse<SystemDateTimePreferences>(value, commandName, {
