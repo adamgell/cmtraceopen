@@ -1,0 +1,59 @@
+name: Verify native data
+
+on:
+  push:
+    branches: [codex/check-native-data-1195]
+    paths: [.github/workflows/verify-native-data.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c41862cd5ab05eaa166602c811469ca055d9b814
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+        with:
+          toolchain: '1.98.1'
+          components: rustfmt
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check formatting and native contracts
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked -p cmtrace-open --lib event_log::parser::tests::file_identity
+          cargo test --locked -p cmtrace-open --test security_dependencies
+      - name: Capture and verify synthetic replies
+        run: |
+          node e2e/fixtures/capture-dsregcmd-replies.mjs
+          node e2e/fixtures/capture-event-log-replies.mjs
+          node e2e/fixtures/capture-dsregcmd-replies.mjs --check
+          node e2e/fixtures/capture-event-log-replies.mjs --check
+          files=(e2e/fixtures/dsregcmd-engine.json e2e/fixtures/event-log-engine*replies.json)
+          [[ ${#files[@]} -eq 7 ]]
+          git diff --cached --quiet --
+          expected=$(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
+          changed=$(git diff --no-renames --name-only -- | LC_ALL=C sort)
+          [[ "$changed" == "$expected" ]]
+          git diff --binary -- "${files[@]}" > "$RUNNER_TEMP/engine-data.patch"
+          [[ -s "$RUNNER_TEMP/engine-data.patch" ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-replies
+          path: ${{ runner.temp }}/engine-data.patch
+          if-no-files-found: error
+          retention-days: 1
