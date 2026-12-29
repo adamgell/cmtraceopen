@@ -641,6 +641,52 @@ describe("the scope of a session published after a hidden event arrived during i
     expect(full === target.message).toBe(true);
     expect(full?.endsWith("Archive completed")).toBe(true);
     expect(full?.includes("Hidden archive")).toBe(false);
+
+    const show = { name: /^Show in table: .+, line 7$/ };
+    const viewer = within(row).getByRole("button", { name: "Open in Log Viewer: Agent.log, line 7" });
+    expect(viewer.getAttribute("aria-disabled")).toBe("true");
+    const layout = useEvtxLayoutStore.getState();
+    const before = useEvtxStore.getState();
+    const reveal = (button: HTMLElement, sequence: number) => {
+      expect(button.getAttribute("aria-disabled")).not.toBe("true");
+      act(() => button.focus());
+      fireEvent.click(button);
+      const state = useEvtxStore.getState();
+      expect(state.selectedRecordId).toBe(42);
+      expect(state.records.find((record) => record.id === state.selectedRecordId) === target).toBe(true);
+      expect(state.revealSequence).toBe(sequence);
+      expect(useEvtxLayoutStore.getState()).toMatchObject({
+        activeView: "table", railTab: "details", panels: { insights: true },
+      });
+      const table = tab("Table");
+      expect(table).toHaveAttribute("aria-selected", "true");
+      expect(table).toHaveFocus();
+    };
+    try {
+      reveal(within(row).getByRole("button", show), before.revealSequence + 1);
+      fireEvent.click(tab("Correlation"));
+      act(() => {
+        layout.setRailTab("insights");
+        layout.setPanel("insights", false);
+      });
+      reveal(await screen.findByRole("button", show), before.revealSequence + 2);
+
+      fireEvent.click(tab("Correlation"));
+      const stale = await screen.findByRole("button", show);
+      act(() => useEvtxStore.getState().setSelectedRecordId(1));
+      // Change the real table filter after the control rendered and before its click handler runs.
+      stale.addEventListener("click", () => useEvtxStore.setState({ filterLevels: new Set(["Warning"]) }),
+        { capture: true, once: true });
+      fireEvent.click(stale);
+      expect([...useEvtxStore.getState().filterLevels]).toEqual(["Warning"]);
+      expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+      expect(useEvtxStore.getState().revealSequence).toBe(before.revealSequence + 2);
+      expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
+    } finally {
+      cleanup();
+      useEvtxStore.setState(before);
+      useEvtxLayoutStore.setState(layout);
+    }
   });
 
   it("expands reversed unplaced Windows twins by submitted ordinal through the workspace", async () => {
