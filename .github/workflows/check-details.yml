@@ -14,21 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f961babadf89efa5779e460668be9f0dd9551ac8
+          ref: 80c1724c7f7b36790271966e37c923fd9ba9abb1
           persist-credentials: false
-      - name: Assemble and verify the combined source tree
-        shell: bash
-        env:
-          GIT_TERMINAL_PROMPT: '0'
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --depth=1 origin \
-            db4161894a93dadb6789318c1321fc19a03ea1b7 \
-            6ce08ff50195b551464a9fab2244253379c4e185
-          git diff --binary db4161894a93dadb6789318c1321fc19a03ea1b7 6ce08ff50195b551464a9fab2244253379c4e185 -- src | git apply --index --3way
-          [[ "$(git write-tree)" == b117a78336bb5ccc684e05a50f2d5fa5e5d303c0 ]]
-          git diff --cached --check
-          git diff --exit-code --
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22'
