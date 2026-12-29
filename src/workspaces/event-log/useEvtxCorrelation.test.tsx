@@ -711,8 +711,11 @@ describe("items (the Correlation view and the Chains tab)", () => {
   });
 
   it.each([
-    ["error", "known"], ["error", "conflict"], ["budget", "known"], ["budget", "conflict"],
-  ] as const)("protects enrollment text from a discarded peer after %s with %s evidence", async (stop, evidence) => {
+    ["error", "known", "retry"], ["error", "conflict", "retry"],
+    ["error", "known", "pending gap"], ["error", "conflict", "pending gap"],
+    ["error", "known", "fresh page"], ["error", "conflict", "fresh page"],
+    ["budget", "known", "no retry"], ["budget", "conflict", "no retry"],
+  ] as const)("protects enrollment text from a discarded peer after %s with %s evidence (%s)", async (stop, evidence, change) => {
     const { chainCopyText } = await import("./evtx-correlation-copy");
     const interrupted = stop === "error";
     const session = new FakeSession({ itemCount: interrupted ? 4 : 3, pairs: [[0, 1], [1, 2]], previewEdges: 1 });
@@ -785,9 +788,18 @@ describe("items (the Correlation view and the Chains tab)", () => {
     };
     expectProtected(interrupted ? "duplicate continuation down" : null);
     if (interrupted) {
-      act(() => result.current.retry());
+      if (change === "pending gap") {
+        rerender({ ...props, initialPage: null, pending: true });
+        expect(result.current.stage).toBe("pending");
+        rerender(props);
+      } else if (change === "fresh page") {
+        rerender({ ...props, initialPage: session.page(0, 2) });
+      } else {
+        act(() => result.current.retry());
+      }
       await waitFor(() => expect(result.current.scan.error).toBe("peer page down on retry"));
       expect(attempts).toBe(2);
+      expect(result.current.builtFor).toBe(`${session.id}:${session.revision}`);
       expectProtected("peer page down on retry");
     }
 
