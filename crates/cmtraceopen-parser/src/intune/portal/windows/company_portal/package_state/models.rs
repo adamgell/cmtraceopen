@@ -220,7 +220,7 @@ impl Default for PackageStateCaptureMetadata {
             windows_build: None,
             power_shell_version: None,
             locale: None,
-            source: PackageCaptureSource::Json,
+            source: PackageCaptureSource::Unknown(String::new()),
             scope_coverage: Vec::new(),
             error: None,
         }
@@ -228,20 +228,31 @@ impl Default for PackageStateCaptureMetadata {
 }
 
 impl PackageStateCaptureMetadata {
-    /// Coverage entry for one scope, if the adapter reported that scope.
+    /// A scope has one usable status only when all reports agree.
     pub fn coverage_for(&self, scope: &PackageScope) -> Option<&PackageScopeCoverage> {
-        self.scope_coverage
+        let mut entries = self
+            .scope_coverage
             .iter()
-            .find(|coverage| &coverage.scope == scope)
+            .filter(|coverage| &coverage.scope == scope);
+        let first = entries.next()?;
+        entries
+            .all(|coverage| coverage.status == first.status)
+            .then_some(first)
     }
 
-    /// Scopes the adapter proved it fully enumerated.
+    /// Check each recognized scope once, regardless of how many names the adapter sent.
     pub fn complete_scopes(&self) -> Vec<PackageScope> {
-        self.scope_coverage
-            .iter()
-            .filter(|coverage| coverage.status == PackageScopeCoverageStatus::Complete)
-            .map(|coverage| coverage.scope.clone())
-            .collect()
+        [
+            PackageScope::CurrentUser,
+            PackageScope::AllUsers,
+            PackageScope::Provisioned,
+        ]
+        .into_iter()
+        .filter(|scope| {
+            self.coverage_for(scope)
+                .is_some_and(|entry| entry.status == PackageScopeCoverageStatus::Complete)
+        })
+        .collect()
     }
 }
 
@@ -313,7 +324,7 @@ impl Default for PackageRow {
             user_registration_count: None,
             user_identifier: None,
             install_location: None,
-            app: PortalApp::Other,
+            app: PortalApp::Unknown(String::new()),
             raw: None,
         }
     }
@@ -341,9 +352,10 @@ pub(super) const KNOWN_PACKAGE_ROW_FIELDS: &[&str] = &[
 
 /// A complete package-state capture.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct PackageStateCapture {
     pub schema_version: u32,
+    #[serde(default)]
     pub capture: PackageStateCaptureMetadata,
     pub packages: Vec<PackageRow>,
     /// Whole source document, retained only when the schema version is newer
