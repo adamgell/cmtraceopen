@@ -5,14 +5,12 @@ import type { LogEntry } from "../../types/log";
 import {
   EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT,
   isAnalysisEntryProjected,
-  isAnalysisRecordProjected,
 } from "./event-analysis-session";
 import { bundleOfSource } from "./evtx-collector-bundle";
 import { archiveRecordForEvidence } from "./evtx-insights-data";
-import { type buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
-import { normalizedProvenance } from "./evtx-origin-text";
+import { archivedIdentityMatches, type buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
-import { isEventOrigin, type TimelineOrigin, type UnifiedTimeline } from "./unified-timeline";
+import { isEventOrigin, type UnifiedTimeline } from "./unified-timeline";
 
 // Match diagnosis_display_text_prefix when a scalar boundary splits a masking token.
 function summaryCut(value: string, prefix: string) {
@@ -66,31 +64,6 @@ interface MessageInput {
   row: UnifiedTimeline["unplaced"][number];
   records: ReturnType<typeof buildOriginIndex> | undefined;
   entries: readonly LogEntry[] | undefined;
-}
-
-function archivedIdentityMatches(origin: Extract<TimelineOrigin, { kind: "log" }>, record: EvtxRecord): boolean {
-  const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
-  const file = boundUtf8WithDigest(record.sourceLabel, limit);
-  if (origin.file !== file || origin.source !== file) return false;
-
-  const compact = (value: string | null, foldAscii = false) =>
-    value === null ? null : boundUtf8WithDigest(value, limit, foldAscii);
-  const bundle = bundleOfSource(record.sourceLabel);
-  const machine = normalizedProvenance(record.computer);
-  const boundedComputer = boundUtf8WithDigest(record.computer, limit, true);
-
-  // Rust derives provenance from the received record before compacting the log origin.
-  const nativeMatches = origin.bundle === compact(bundle)
-    && origin.component === compact(normalizedProvenance(record.provider))
-    && origin.machine === (machine === record.computer ? boundedComputer : compact(machine, true));
-  // Transport projection bounds the source and folds provider and computer digests first.
-  const projectedMatches = origin.bundle === (file === record.sourceLabel ? bundle : bundleOfSource(file))
-    && origin.component === normalizedProvenance(boundUtf8WithDigest(record.provider, limit, true))
-    && origin.machine === normalizedProvenance(boundedComputer);
-
-  // Measuring the complete record is only necessary when projection changes the verdict.
-  if (nativeMatches === projectedMatches) return nativeMatches;
-  return isAnalysisRecordProjected(record) ? projectedMatches : nativeMatches;
 }
 
 function localMessage({ row, records, entries }: MessageInput, archive: EvtxRecord | null): (() => string) | null {

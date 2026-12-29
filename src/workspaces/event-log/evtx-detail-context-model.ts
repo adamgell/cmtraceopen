@@ -3,7 +3,8 @@ import {
   type CorrelationWindowWidening,
   type LoadedCorrelationWindow,
 } from "./evtx-correlation-window";
-import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
+import { archiveRecordForEvidence } from "./evtx-insights-data";
+import { archivedIdentityMatches, buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
 import type { TimelineItem } from "./unified-timeline";
 
@@ -61,6 +62,33 @@ export function rankDetailContext(
   return { rows, nearestProven: coversNearest(window, rows) };
 }
 
+function archivedCenterItem(
+  window: LoadedCorrelationWindow,
+  submitted: readonly EvtxRecord[],
+  ordinal: number,
+): TimelineItem | null {
+  let candidate: TimelineItem | null = null;
+  for (const item of window.items) {
+    const { origin } = item;
+    if (item.timestampMs !== window.centerMs || origin.kind !== "log") continue;
+    const record = archiveRecordForEvidence(
+      { archiveRecordIndex: ordinal, entryId: origin.recordId, lineNumber: origin.line },
+      submitted,
+    );
+    if (!record || !archivedIdentityMatches(origin, record)) continue;
+    if (candidate) return null;
+    candidate = item;
+  }
+
+  // Timed log origins carry no ordinal. A second submitted owner makes the match ambiguous.
+  const origin = candidate?.origin;
+  if (origin?.kind !== "log") return null;
+  const duplicate = submitted.some((record, index) => index !== ordinal && record.originKind === "log" &&
+    record.timestampEpoch === window.centerMs && record.eventRecordId === origin.recordId &&
+    archivedIdentityMatches(origin, record));
+  return duplicate ? null : candidate;
+}
+
 export function bindDetailContext(
   window: LoadedCorrelationWindow | null,
   sessionKey: string | null,
@@ -78,13 +106,17 @@ export function bindDetailContext(
   // An ordered, contiguous prefix past the center includes every item tied at that instant.
   const last = window.items[window.items.length - 1];
   const passedCenter = !window.hasUnreadGap && last && last.timestampMs > window.centerMs;
-  // Count ordinal claims before provenance or visibility can hide a conflict.
-  const claims = (window.complete || window.centerComplete || passedCenter) &&
-    submitted.lastIndexOf(selectedRecord) === ordinal
-    ? window.items.filter(({ origin }) => origin.kind === "event" && origin.inputOrdinal === ordinal)
-    : [];
-  const candidate = claims.length === 1 ? claims[0] : null;
-  const selected = candidate && candidate.timestampMs === window.centerMs &&
-    soleRecordForOrigin(candidate.origin, index) === selectedRecord && displayable(candidate) ? candidate : null;
+  let candidate: TimelineItem | null = null;
+  if ((window.complete || window.centerComplete || passedCenter) && submitted.lastIndexOf(selectedRecord) === ordinal) {
+    if (selectedRecord.originKind === "log") {
+      candidate = archivedCenterItem(window, submitted, ordinal);
+    } else {
+      // Count ordinal claims before provenance or visibility can hide a conflict.
+      const claims = window.items.filter(({ origin }) => origin.kind === "event" && origin.inputOrdinal === ordinal);
+      if (claims.length === 1 && claims[0].timestampMs === window.centerMs &&
+        soleRecordForOrigin(claims[0].origin, index) === selectedRecord) candidate = claims[0];
+    }
+  }
+  const selected = candidate && displayable(candidate) ? candidate : null;
   return { ...rankDetailContext(window, displayable, selected), selected };
 }

@@ -48,6 +48,69 @@ describe("Details binding to session inputs", () => {
   const others = twins.map((_, ordinal) => occurrence(ordinal));
   const target = occurrence(submitted.length - 1);
 
+  describe("archived text at the selected instant", () => {
+    const bundle = "CMTRACE-20260822-120000-HOST-fedcba9876543210fedcba9876543210";
+    const file = `${bundle}/evidence/Logs/AgentExecutor.log`;
+    const row = { ...archived, eventRecordId: 19, eventRecordIdText: "00019", sourceLabel: file,
+      provider: " AgentExecutor ", computer: " DESKTOP-01 ", message: "Starting Powershell Execution" };
+    const logOrigin = { kind: "log" as const, file, source: file, component: "AgentExecutor",
+      line: 19, recordId: 19, machine: "DESKTOP-01", bundle };
+    const log: TimelineItem = { timestampMs: center, severity: "info", message: row.message, origin: logOrigin };
+    const unbiased = { rows: others, nearestProven: true, selected: null };
+
+    function bind(window: Awaited<ReturnType<typeof read>>["window"], input = row,
+      displayable: (item: TimelineItem) => boolean = visible, extra: (typeof row)[] = []) {
+      return bindDetailContext(window, window.sessionKey, [input, ...twins, ...extra],
+        [...twins, input, ...extra], input, displayable);
+    }
+
+    it("keeps the verified source line in a thirteen-way tie despite its different grid ID", async () => {
+      const { window } = await read([...others, log]);
+      const result = bind(window);
+      expect(result?.selected).toBe(log);
+      expect(result?.rows).toEqual([...others.slice(0, 11), log]);
+      expect(result?.nearestProven).toBe(true);
+      expect(bind(window, row, (item) => item !== log)).toEqual(unbiased);
+    });
+
+    it.each([false, true])("counts duplicate log origins before filtering (hidden duplicate: %s)", async (hidden) => {
+      const duplicate = { ...log, origin: { ...logOrigin } };
+      const displayable = (item: TimelineItem) => !hidden || item !== duplicate;
+      const { window } = await read([...others, log, duplicate], displayable);
+      expect(bind(window, row, displayable)).toEqual(unbiased);
+    });
+
+    it("rejects a standalone source, different instant or mismatched archive provenance", async () => {
+      const mismatches = [
+        { source: "writer.cpp" }, { file: "Other.log" }, { component: "Other" }, { machine: null },
+        { bundle: null }, { line: row.id }, { recordId: row.id },
+      ];
+      const candidates: TimelineItem[] = mismatches.map((fields) => ({ ...log, origin: { ...logOrigin, ...fields } }));
+      candidates.push({ ...log, timestampMs: center + 1 });
+      for (const candidate of candidates) {
+        const { window } = await read([...others, candidate]);
+        expect(bind(window)).toEqual(unbiased);
+      }
+    });
+
+    it("rejects malformed or conflicting decimal identities and duplicate archive inputs", async () => {
+      const { window } = await read([...others, log]);
+      for (const eventRecordIdText of ["19.0", "41"]) {
+        expect(bind(window, { ...row, eventRecordIdText })).toEqual(unbiased);
+      }
+      for (const duplicate of [row, { ...row, id: 43 }]) {
+        expect(bind(window, row, visible, [duplicate])).toEqual(unbiased);
+      }
+    });
+
+    it("gives no preference to an archive occurrence in an incomplete center tie", async () => {
+      const { window } = await read([...others, log]);
+      const partial = { ...window, complete: false, stoppedBy: "callLimit" as const,
+        windowItems: window.items.length + 1, omittedItems: 1 };
+      expect(bind(partial)).toEqual({ ...unbiased, nearestProven: false });
+    });
+  });
+
   it("verifies a center tie crossed by a contiguous prefix but not across an unread gap", async () => {
     const all = [...others, target, eventItem(43, center + 1), eventItem(44, center + 2)];
     const window = await loadCorrelationWindow({
