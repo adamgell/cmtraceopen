@@ -407,6 +407,7 @@ describe("whyHeading and whyStatement", () => {
     const statement = whyStatement({
       strength: "coverageBlocked",
       keys: [],
+      edges: [],
       memberCount: 2,
       coverageGaps: ["a", "b", "c", "d", "e"].map((reason) => ({ source: "s", reason })),
     });
@@ -423,16 +424,69 @@ describe("whyHeading and whyStatement", () => {
         key: { kind: "sessionId", value: "y" }, evidence: [],
       }],
     });
-    const text = chainCopyText(copyInput(requireFixture(model.chains[0]), three));
-    expect(text).toContain("2 identifier values link these 3 entries");
+    const chain = requireFixture(model.chains[0]);
+    const text = chainCopyText(copyInput(chain, three));
+    expect.soft(text.split("\n")).toContain("Key: activityId x");
+    expect.soft(text).not.toMatch(/sessionId|2 identifier values link/i);
+    expect.soft(viewModelExports.memberLinkSummary(chain).has(rid(3))).toBe(false);
     expect(text).toContain("activityId = x");
     expect(text).not.toMatch(/(?:each|every) connector is backed by/i);
   });
 
+  it.each([
+    { from: 1, to: 2, kind: "activityId", peer: "relatedActivityId", label: "ActivityId" },
+    { from: 2, to: 1, kind: "relatedActivityId", peer: "activityId", label: "RelatedActivityId" },
+  ] as const)("keeps $kind on the observation supported by its peer", ({ from, to, kind, peer, label }) => {
+    const edge = requireFixture(fixtureEdges("exactPair")[0]);
+    const { value } = edge.key;
+    const observed = { ...edge, fromId: rid(from), toId: rid(to), key: { kind, value },
+      evidence: [{ originId: rid(to), field: peer, value }] };
+    const empty = { ...edge, id: "reverse", fromId: rid(to), toId: rid(from), key: { kind: peer, value }, evidence: [] };
+    const timelineEdges = from === 1 ? [observed, empty] : [empty, observed];
+    const model = buildCorrelationChains({ items, timelineEdges, totalTimelineEdges: 2, findings: [] });
+    const chain = requireFixture(model.chains[0]);
+    expect(chain.keys).toEqual(expect.arrayContaining([observed.key, empty.key]));
+    // Keep both raw keys available for masking, even when only one can explain the link.
+    expect(requireFixture(chain.edges[0]).keys).toEqual(expect.arrayContaining([observed.key, empty.key]));
+    const summary = viewModelExports.memberLinkSummary(chain);
+    for (const id of [rid(1), rid(2)]) {
+      expect.soft(summary.get(id)).toEqual({ exact: 1, candidate: 0, kinds: [kind] });
+    }
+    const text = chainCopyText(copyInput(chain, items));
+    const explanation = `One ${label} value matches across 2 entries on one machine.`;
+    expect.soft(whyStatement(chain)).toBe(explanation);
+    expect.soft(text).toContain(explanation);
+    expect.soft(text.split("\n")).toContain(`Key: ${kind} ${value}`);
+    expect(text).toContain(`${peer} = ${value}`);
+  });
+
+  it("uses an unsupported enrollment key only to mask the copied message", () => {
+    const value = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const loaded = [eventItem(1, T0), eventItem(2, T0 + 1_000, "info", `retry ${value}`)];
+    const edge = requireFixture(fixtureEdges("exactPair")[0]);
+    const model = buildCorrelationChains({
+      items: loaded, totalTimelineEdges: 1, findings: [],
+      timelineEdges: [{ ...edge, key: { kind: "enrollmentId", value }, evidence: [] }],
+    });
+    const chain = requireFixture(model.chains[0]);
+    expect(chain.keys).toEqual([{ kind: "enrollmentId", value }]);
+    expect.soft(viewModelExports.memberLinkSummary(chain).size).toBe(0);
+    expect.soft(whyStatement(chain)).not.toMatch(/matches across|identifier values link/i);
+    const text = chainCopyText(copyInput(chain, loaded));
+    expect.soft(text).not.toMatch(/^Key:|Why these are linked|matches across/m);
+    expect(text).toContain("No evidence row was loaded");
+    expect(text).toContain("retry [redacted]");
+    expect(text).not.toContain(value);
+  });
+
   it("does not infer a secondary identifier from candidate strength", () => {
+    const key = { kind: "sessionId", value: "y" } as const;
     const statement = whyStatement({
-      strength: "candidate", keys: [{ kind: "sessionId", value: "y" }],
-      memberCount: 2, coverageGaps: [],
+      strength: "candidate", keys: [key], memberCount: 2, coverageGaps: [],
+      edges: [{
+        left: rid(1), right: rid(2), strength: "candidate", keys: [key], candidateIds: [],
+        evidence: [{ originId: rid(1), field: key.kind, value: key.value }],
+      }],
     });
     expect(statement).toMatch(/candidate link/i);
     expect(statement).not.toMatch(/secondary identifier/i);
