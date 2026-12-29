@@ -102,6 +102,8 @@ export interface CorrelationChainEdge {
   right: string | null;
   /** The reduced label of this pair, after every observation of it was combined. */
   strength: CorrelationChainStrength;
+  /** Present when some linking observations contributed keys without evidence. */
+  supportedKeys?: TimelineCorrelationKey[];
   keys: TimelineCorrelationKey[];
   candidateIds: string[];
   /** Rows validated against their own observation before pair reduction. */
@@ -269,6 +271,31 @@ export function evidenceForEdge(edge: CorrelationChainEdge): CorrelationEvidence
   );
 }
 
+/** A reduced pair can carry keys from observations that supplied no matching evidence. */
+export function supportedKeysForEdge(edge: CorrelationChainEdge): TimelineCorrelationKey[] {
+  const supported = new Set(evidenceForEdge(edge).map(({ field, value }) => evidenceKey(field, value)));
+  return (edge.supportedKeys ?? edge.keys).filter(({ kind, value }) => supported.has(evidenceKey(kind, value)));
+}
+
+/** Count each reduced pair once, even when several keys support that pair. */
+export function chainKeyEvidence(
+  chain: Pick<CorrelationChain, "strength" | "keys" | "edges">,
+) {
+  if (!isLinking(chain.strength)) return { keys: chain.keys, partial: null };
+  const supported = new Set<string>();
+  let backed = 0;
+  for (const edge of chain.edges) {
+    const keys = supportedKeysForEdge(edge);
+    if (keys.length === 0) continue;
+    backed += 1;
+    for (const key of keys) supported.add(relationKeyId(key));
+  }
+  return {
+    keys: chain.keys.filter((key) => supported.has(relationKeyId(key))),
+    partial: backed > 0 && backed === chain.edges.length ? null : { backed, total: chain.edges.length },
+  };
+}
+
 function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
   const gap = edge.coverage.gap;
   const relation: Relation = {
@@ -328,6 +355,10 @@ function combine(relations: readonly Relation[]): Relation {
     right: first.right,
     strength,
     candidateIds: uniqueSortedStrings(relations.flatMap((r) => r.candidateIds)),
+    // Each observation's evidence was validated against its own key before reduction.
+    ...(isLinking(strength) && relations.some((r) => r.evidence.length === 0)
+      ? { supportedKeys: uniqueSorted(relations.flatMap((r) => r.evidence.length ? r.keys : []), relationKeyId) }
+      : {}),
     keys: uniqueSorted(
       relations.flatMap((r) => r.keys),
       relationKeyId,
@@ -578,6 +609,7 @@ function toRow(
       right: relation.right,
       strength: relation.strength,
       keys: relation.keys,
+      ...(relation.supportedKeys && { supportedKeys: relation.supportedKeys }),
       candidateIds: relation.candidateIds,
       evidence: relation.evidence,
     })),

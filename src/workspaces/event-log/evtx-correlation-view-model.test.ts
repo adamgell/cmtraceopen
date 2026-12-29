@@ -1221,13 +1221,18 @@ describe("reconcileSelection", () => {
 
 describe("memberLinkSummary", () => {
   it("counts distinct exact and candidate partners and ignores edges that are not links", () => {
+    const edge = (left: string, right: string, strength: CorrelationChainEdge["strength"],
+      key: TimelineCorrelationEdge["key"]): CorrelationChainEdge => ({
+      left, right, strength, keys: [key], candidateIds: [],
+      evidence: [left, right].map((originId) => ({ originId, field: key.kind, value: key.value })),
+    });
     const summary = memberLinkSummary({
       edges: [
-        { left: "a", right: "b", strength: "exact", keys: [{ kind: "activityId", value: "x" }] },
-        { left: "a", right: "c", strength: "candidate", keys: [{ kind: "secondary", value: "s" }] },
-        { left: "a", right: "d", strength: "ambiguous", keys: [{ kind: "userId", value: "u" }] },
-        { left: "b", right: "a", strength: "exact", keys: [{ kind: "activityId", value: "x" }] },
-        { left: "e", right: null, strength: "exact", keys: [] },
+        edge("a", "b", "exact", { kind: "activityId", value: "x" }),
+        edge("a", "c", "candidate", { kind: "secondary", value: "s" }),
+        edge("a", "d", "ambiguous", { kind: "userId", value: "u" }),
+        edge("b", "a", "exact", { kind: "activityId", value: "x" }),
+        { left: "e", right: null, strength: "exact", keys: [], candidateIds: [], evidence: [] },
       ],
     });
     expect(summary.get("a")).toEqual({ exact: 1, candidate: 1, kinds: ["activityId", "secondary"] });
