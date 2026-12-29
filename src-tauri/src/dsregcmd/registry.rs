@@ -256,6 +256,10 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
         regex::Regex::new(r"(?i)^[0-9a-f]{2}(?:,\s*[0-9a-f]{2})*(?:,\s*\\)?$")
             .expect("valid registry hex row")
     });
+    static GUID_EDGES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[\[\]\p{Cf}]*[0-9A-Fa-f].*[0-9A-Fa-f][\[\]\p{Cf}]*$")
+            .expect("valid damaged GUID boundaries")
+    });
     let mut continuing_hex = false;
     let mut saw_key = false;
     let mut enrollment_key = false;
@@ -365,10 +369,8 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             // Count digits only to detect damage. Never use a repaired name
             // as an enrollment identity.
             let digits = segment.bytes().filter(u8::is_ascii_hexdigit).count();
-            let unwrapped = segment.trim_matches(['[', ']']);
-            let hex = |ch: char| ch.is_ascii_hexdigit();
             if segment.contains(['{', '}'])
-                || (digits == 32 && unwrapped.starts_with(hex) && unwrapped.ends_with(hex))
+                || (digits == 32 && GUID_EDGES.is_match(segment))
                 || (digits == 31
                     && segment.chars().filter(|c| !matches!(c, '[' | ']')).count() <= 32)
                 || segment
