@@ -2,6 +2,7 @@ import { isFirewallTimelineError } from "./timeline-errors";
 import { isFirewallCoverage, isFirewallDecoding, isFirewallRecord } from "./firewall";
 import type { FirewallControlToken } from "../types/log";
 import { invoke } from "@tauri-apps/api/core";
+import type { ExportPrivacy } from "../components/dialogs/ExportPrivacyDialog";
 import {
   EVENT_LOG_DIAGNOSIS_COVERAGE_FIELD_BYTE_LIMIT,
   projectDiagnosisCoverageGaps,
@@ -2150,12 +2151,14 @@ export async function createEventLogExportSession(
   destination: string,
   sourcePaths: string[],
   expectedRecords: number,
+  privacy: ExportPrivacy,
 ): Promise<EventLogExportSessionStatus> {
   return invokeCommand("evtx_create_export_session", {
     format,
     destination,
     sourcePaths,
     expectedRecords,
+    privacy,
   });
 }
 
