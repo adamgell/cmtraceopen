@@ -672,7 +672,9 @@ fn address_guard_refuses_password_tail_after_closing_bracket() {
     check_address_disagreement(
         ADDRESS_CAPTURE,
         Some("pat@LAB"),
-        Some(&format!("Password=pat@LAB]violet-private\n{ADDRESS_CODE}\n")),
+        Some(&format!(
+            "Password=pat@LAB]violet-private\n{ADDRESS_CODE}\n"
+        )),
         &["pat", "lab", "violet", "private"],
     );
 }
