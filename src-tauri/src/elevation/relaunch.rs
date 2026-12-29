@@ -408,7 +408,7 @@ fn launch_elevated_native(request: &RelaunchRequest) -> Result<(), ElevationLaun
     use std::iter::once;
     use std::os::windows::ffi::OsStrExt;
 
-    use windows::core::{HRESULT, PCWSTR};
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -442,7 +442,7 @@ fn launch_elevated_native(request: &RelaunchRequest) -> Result<(), ElevationLaun
     };
 
     if let Err(error) = unsafe { ShellExecuteExW(&mut execute) } {
-        if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+        if error.code() == ERROR_CANCELLED.to_hresult() {
             return Err(ElevationLaunchError::Cancelled);
         }
         return Err(ElevationLaunchError::Failed(error.to_string()));

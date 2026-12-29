@@ -18,7 +18,7 @@
 
 use std::sync::OnceLock;
 
-use jiff::{civil::DateTime, Zoned};
+use jiff::{civil::DateTime, ZonedDateTime};
 use regex::Regex;
 
 use super::classify::{classify_semantics, classify_source, parse_version_banner};
@@ -878,7 +878,7 @@ fn normalize_timestamp(
     match &offset {
         Some(offset_text) => {
             let combined = format!("{naive_text}{offset_text}");
-            match Zoned::strptime("%Y-%m-%d %H:%M:%S%.f%z", &combined) {
+            match ZonedDateTime::strptime("%Y-%m-%d %H:%M:%S%.f%z", &combined) {
                 Ok(parsed) if parsed.offset().seconds().unsigned_abs() < 24 * 60 * 60 => {
                     let kind = if parsed.offset().seconds() == 0 {
                         PortalTimestampKind::Utc
