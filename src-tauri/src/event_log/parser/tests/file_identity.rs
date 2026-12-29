@@ -1,7 +1,13 @@
 use super::*;
 
+const UNIX_EPOCH_FILETIME: evtx::FileTime = evtx::FileTime(116_444_736_000_000_000);
+
 #[test]
 fn readable_provider_gaps_follow_the_xml_event_record_id() {
+    assert_eq!(
+        UNIX_EPOCH_FILETIME.to_timestamp(),
+        Some(evtx::Timestamp::UNIX_EPOCH)
+    );
     use crate::event_log::provider_db::{write_provider_database, CapturedProviderMetadata};
     use cmtraceopen_parser::provider::{ProviderEvent, ProviderMetadata};
 
@@ -38,6 +44,7 @@ fn readable_provider_gaps_follow_the_xml_event_record_id() {
         let input = std::iter::once(Ok(evtx::SerializedEvtxRecord {
             event_record_id: 7,
             timestamp: evtx::Timestamp::UNIX_EPOCH,
+            filetime: UNIX_EPOCH_FILETIME,
             data: format!("<Event><System><Provider Name='Channel-Gap'/><EventID>42</EventID><Version>0</Version>{id}<Channel>Channel-Gap/Operational</Channel></System><EventData><Data Name='Value'>raw evidence</Data></EventData></Event>"),
             recovered: false,
         }));
@@ -79,6 +86,7 @@ fn file_batch_separates_header_numbers_from_system_event_record_ids() {
         Ok(evtx::SerializedEvtxRecord {
             event_record_id: header,
             timestamp: evtx::Timestamp::UNIX_EPOCH,
+            filetime: UNIX_EPOCH_FILETIME,
             data: format!("<Event><System>{id}</System></Event>"),
             recovered: false,
         })
@@ -137,6 +145,7 @@ fn unreadable_file_records_keep_header_locations_without_system_ids() {
     let record = |header, xml: &str| evtx::SerializedEvtxRecord {
         event_record_id: header,
         timestamp: evtx::Timestamp::UNIX_EPOCH,
+        filetime: UNIX_EPOCH_FILETIME,
         data: xml.to_owned(),
         recovered: false,
     };
