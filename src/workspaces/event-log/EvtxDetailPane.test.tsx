@@ -397,6 +397,71 @@ describe("EvtxDetailPane rail layout", () => {
     }
   });
 
+  it("opens the full correlation timeline from Details with Enter without linking nearby events", async () => {
+    const { EvtxViewBar } = await import("./EvtxViewBar");
+    const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+    const { eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const records = [recordFor(1), recordFor(2)];
+    const items = records.map((record, inputOrdinal) => {
+      const item = eventItem(record.eventRecordId, record.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal } };
+    });
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: 2 };
+    const previous = useEvtxStore.getState();
+    const layout = useEvtxLayoutStore.getState();
+    const selection = useEvtxCorrelationStore.getState();
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => ({
+        ...status, sessionId, startMs, endMs, items, offset: 0, nextOffset: null,
+        windowItems: 2, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 1_024,
+      }),
+    );
+    vi.useFakeTimers();
+    try {
+      useEvtxStore.setState({ records, selectedRecordId: records[0].id });
+      layout.setActiveView("table");
+      selection.selectChain("previous-chain");
+      render(<>
+        <EvtxViewBar nowEpoch={records[1].timestampEpoch} />
+        <EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />
+      </>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+      const rows = context.getAllByRole("listitem");
+      expect(rows).toHaveLength(2);
+      expect(context.getByRole("listitem", { current: true })).toBe(rows[0]);
+      for (const row of rows) {
+        expect(within(row).getAllByRole("img")).toEqual([within(row).getByRole("img", { name: "Windows event" })]);
+        expect(within(row).queryByRole("link")).toBeNull();
+      }
+      const tab = screen.getByRole("tab", { name: "Correlation", selected: false });
+      const open = context.getByRole("button", { name: "Open full correlation timeline" });
+      expect(open).toBeInstanceOf(HTMLButtonElement);
+      expect(open).toBeEnabled();
+      act(() => open.focus());
+      expect(open).toHaveFocus();
+      const enter = { key: "Enter", code: "Enter" };
+      // jsdom omits the native button's default keyboard click.
+      if (fireEvent.keyDown(open, enter)) fireEvent.click(open, { detail: 0 });
+      fireEvent.keyUp(document.activeElement ?? open, enter);
+      expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
+      expect(tab).toHaveAttribute("aria-selected", "true");
+      expect(tab).toHaveFocus();
+      expect(useEvtxCorrelationStore.getState()).toMatchObject({ selectedChainId: "previous-chain", unplacedOpen: false });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(records[0].id);
+    } finally {
+      act(() => {
+        useEvtxStore.setState(previous);
+        useEvtxLayoutStore.setState(layout);
+        useEvtxCorrelationStore.setState(selection);
+      });
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("reports a context read error when the window contradicts the published session total", async () => {
     const { recordFor } = await import("./evtx-correlation-test-fixtures");
     const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
