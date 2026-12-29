@@ -61,13 +61,15 @@ function clippedMessage(record: EvtxRecord): (() => string) | null {
 }
 
 /** Check the entire received preview before either view limits the rows on display. */
-export function conflictingLogInputs(rows: readonly UnplacedItem[]): ReadonlySet<UnplacedItem> {
+export function conflictingUnplacedInputs(rows: readonly UnplacedItem[]): ReadonlySet<UnplacedItem> {
   const first = new Map<string, UnplacedItem>();
   const conflicts = new Set<UnplacedItem>();
   for (const row of rows) {
-    const { logInput } = row;
-    if (row.origin.kind !== "log" || !logInput) continue;
-    const key = `${logInput.kind}:${logInput.ordinal}`;
+    const { origin, logInput } = row;
+    if (origin.kind === "event" && logInput) continue;
+    const input = origin.kind === "event" ? { kind: "record", ordinal: origin.inputOrdinal } : logInput;
+    if (!input || input.ordinal === undefined || !Number.isSafeInteger(input.ordinal) || input.ordinal < 0) continue;
+    const key = `${input.kind}:${input.ordinal}`;
     const previous = first.get(key);
     if (previous) {
       conflicts.add(previous);

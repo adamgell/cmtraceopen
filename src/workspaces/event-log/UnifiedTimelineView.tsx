@@ -2,7 +2,7 @@ import { useMemo, useRef } from "react";
 import type { LogEntry } from "../../types/log";
 import type { EvtxRecord } from "./types";
 import { buildOriginIndex } from "./evtx-origin-record";
-import { conflictingLogInputs, FullMessage, messagePreview } from "./EvtxFullMessage";
+import { conflictingUnplacedInputs, FullMessage, messagePreview } from "./EvtxFullMessage";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { Button, tokens } from "@fluentui/react-components";
@@ -118,7 +118,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
     unplacedCount === 0
       ? null
       : `${unplacedCount.toLocaleString()} timeline ${unplacedCount === 1 ? "item" : "items"} could not be placed: no timestamp`;
-  const conflicts = useMemo(() => conflictingLogInputs(previewTimeline.unplaced), [previewTimeline.unplaced]);
+  const conflicts = useMemo(() => conflictingUnplacedInputs(previewTimeline.unplaced), [previewTimeline.unplaced]);
   const unplacedPreview = previewTimeline.unplaced.slice(
     0,
     EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,

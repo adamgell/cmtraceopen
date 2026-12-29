@@ -553,6 +553,25 @@ describe("UnifiedTimelineView", () => {
       return { ...source(entry), inputRecords: [record, archive], inputEntries: [log] };
     }
 
+    it.each(["event", "archive"] as const)("withholds event text when another %s claims its record position", (kind) => {
+      const rival = kind === "event"
+        ? { ...projected, origin: { ...projected.origin } }
+        : logSnapshot({ kind: "record", ordinal: 0 }).initialPage.unplacedPreview[0];
+      const standalone = logSnapshot({ kind: "entry", ordinal: 0 }).initialPage.unplacedPreview[0];
+      const second = kind === "event" ? { ...record, id: 2, message: "Second event original" } : archive;
+      const props = timelineSessionProps({ ...timeline, items: [], unplaced: [projected, rival, standalone] });
+      const { container } = render(
+        <UnifiedTimelineView {...props} inputRecords={[record, second]} inputEntries={[log]} />,
+      );
+      expect(screen.getAllByText(projected.message)).toHaveLength(3);
+      expect(screen.queryAllByRole("button", action)).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(log.message);
+      expect(screen.getAllByText(projected.message)).toHaveLength(2);
+      expect(container.textContent).not.toContain(record.message);
+      expect(container.textContent).not.toContain(second.message);
+    });
+
     it.each(["record", "entry"] as const)("withholds duplicate %s claims without blocking the other input kind", (kind) => {
       const preview = (inputKind: "record" | "entry") =>
         logSnapshot({ kind: inputKind, ordinal: 0 }).initialPage.unplacedPreview[0];

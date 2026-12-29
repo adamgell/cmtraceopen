@@ -25,7 +25,7 @@ import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
 import type { CorrelationSizes } from "./EvtxCorrelationLanes";
-import { conflictingLogInputs, FullMessage, standaloneLogEntry } from "./EvtxFullMessage";
+import { conflictingUnplacedInputs, FullMessage, standaloneLogEntry } from "./EvtxFullMessage";
 import { buildOriginIndex } from "./evtx-origin-record";
 import { showArchiveRecord } from "./evtx-select-record";
 import { useArchiveActionKey, ARCHIVE_NO_MATCH, ARCHIVE_OPEN_FAILED } from "./useArchiveAction";
@@ -105,7 +105,7 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
   const inputRecords = source?.records;
   const records = useMemo(() => inputRecords && buildOriginIndex(inputRecords, inputRecords), [inputRecords]);
   const { cardSecondary } = useRailTextColors();
-  const conflicts = useMemo(() => conflictingLogInputs(list?.items ?? []), [list]);
+  const conflicts = useMemo(() => conflictingUnplacedInputs(list?.items ?? []), [list]);
   const view = useMemo(() => describeUnplaced(list), [list]);
   const copyRequest = useRef(0);
   useLayoutEffect(() => () => {
