@@ -501,7 +501,7 @@ export function EvtxTimeline({
                     borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
                     color: tokens.colorNeutralForeground2,
                   }}
-                  title={`${row.count} events`}
+                  title={`${row.count} ${row.count === 1 ? "record" : "records"}`}
                 >
                   <div
                     role="gridcell"
