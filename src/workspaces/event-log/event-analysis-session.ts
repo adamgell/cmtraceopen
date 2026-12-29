@@ -268,6 +268,49 @@ function boundedNullableAnalysisText(value: string | null): string | null {
     : boundUtf8WithDigest(value, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT);
 }
 
+function normalizedEnrollmentId(value: string): string | undefined {
+  const match = /^\p{White_Space}*(\{?)([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})(\}?)\p{White_Space}*$/u.exec(value);
+  if (!match || match[1].length !== match[3].length) return undefined;
+  const guid = match[2].toLowerCase();
+  return guid === "00000000-0000-0000-0000-000000000000" ? undefined : guid;
+}
+
+// A projected peer can challenge uniqueness only when the original XML confirms the field.
+function projectedEnrollmentHint(record: EvtxRecord): string | undefined {
+  if (record.originKind === "log" || record.computerMissing || !record.rawXml) return undefined;
+  let candidate: string | undefined;
+  for (const { name, value } of record.eventData) {
+    if (!/^EnrollmentId$/i.test(name)) continue;
+    const id = normalizedEnrollmentId(value);
+    if (!id || (candidate !== undefined && candidate !== id)) return undefined;
+    candidate = id;
+  }
+  if (!candidate || !record.rawXml.includes("EventData")) return undefined;
+  // XML attribute values may spell the field name with numeric character references.
+  if (!/EnrollmentId/i.test(record.rawXml) && !record.rawXml.includes("&#")) return undefined;
+
+  const xml = new DOMParser().parseFromString(record.rawXml, "application/xml");
+  if (xml.doctype !== null) return undefined;
+  const root = xml.documentElement;
+  if (root.localName !== "Event") return undefined;
+  let confirmed = false;
+  for (const section of root.children) {
+    // A parser failure can appear directly under Event. UserData belongs to the provider.
+    if (section.localName === "parsererror") return undefined;
+    if (section.localName !== "EventData") continue;
+    for (const field of section.children) {
+      if (field.localName !== "Data") continue;
+      const name = Array.from(field.attributes).find((attr) => attr.localName === "Name");
+      if (!name || !/^EnrollmentId$/i.test(name.value)) continue;
+      if (field.childElementCount || normalizedEnrollmentId(field.textContent ?? "") !== candidate) {
+        return undefined;
+      }
+      confirmed = true;
+    }
+  }
+  return confirmed ? candidate : undefined;
+}
+
 function projectRecordForAnalysis(record: EvtxRecord): EvtxRecord {
   return {
     id: record.id,
@@ -291,6 +334,7 @@ function projectRecordForAnalysis(record: EvtxRecord): EvtxRecord {
     eventId: record.eventId,
     ...(record.providerMissing ? { providerMissing: true } : {}),
     ...(record.eventIdMissing ? { eventIdMissing: true } : {}),
+    ...(record.computerMissing ? { computerMissing: true } : {}),
     level: record.level,
     computer: boundUtf8WithDigest(
       record.computer,
@@ -436,10 +480,12 @@ function analysisRecordInput(record: EvtxRecord): {
   const projected = projectRecordForAnalysis(record);
   const messageOmitted = omitClippedMessage(record.message, projected) ||
     projectFallbackFields(record, projected);
+  const projectedEnrollmentId = projectedEnrollmentHint(record);
   const input: EventLogAnalysisRecordInput = {
     record: eventLogAnalysisRecordForTransport(projected),
     originalSerializedBytes,
     ...(messageOmitted ? { messageOmitted: true } : {}),
+    ...(projectedEnrollmentId ? { projectedEnrollmentId } : {}),
   };
   const projectedBytes = serializedBytes(input);
   if (projectedBytes + 2 > EVENT_LOG_ANALYSIS_CHUNK_BYTE_LIMIT) {
