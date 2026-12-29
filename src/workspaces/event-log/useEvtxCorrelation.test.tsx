@@ -1209,6 +1209,13 @@ describe("items (the Correlation view and the Chains tab)", () => {
         itemCount: 6, pairs: [[0, 1], [2, 3]], previewEdges: 1,
         gaps: [fanOut("item-4")], totalCoverageGaps: 2,
       });
+      const { buildOriginIndex } = await import("./evtx-origin-record");
+      const { scopeForChain } = await import("./evtx-origin-scope");
+      const records = session.items.map(({ origin, timestampMs }, index) => {
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        origin.inputOrdinal = overBy === 1 && index === 2 ? 0 : index;
+        return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
+      });
       const initialPage = session.page(0, 1);
       const sources = [{ source: "item-5" }];
       const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
@@ -1219,7 +1226,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       const edgePage = requireFixture(deps.queryEdgePage);
       const originPage = requireFixture(deps.queryOriginItems);
       const props = session.props({
-        needItems: true, initialPage,
+        needItems: true, initialPage, inputRecords: records,
         deps: {
           ...deps,
           queryEdgePage: async (...args) => ({ ...await edgePage(...args), serializedBytes: pageBytes }),
@@ -1253,6 +1260,13 @@ describe("items (the Correlation view and the Chains tab)", () => {
         expect([...result.current.itemsById.keys()].sort()).toEqual(["item-0", "item-1"]);
         expect(result.current.model?.chains.flatMap((chain) => chain.unresolvedMemberIds).sort())
           .toEqual(["item-2", "item-3"]);
+        const data = result.current;
+        expect([...requireFixture(data.origins).keys()].sort()).toEqual(["item-0", "item-1"]);
+        const first = requireFixture(data.model?.chains.find((chain) => chain.memberIds.includes("item-0")));
+        const scope = scopeForChain(first, data.origins, buildOriginIndex(records, data.inputRecords), {
+          edgeInputComplete: data.edges.complete,
+        });
+        expect.soft(scope.records).toEqual([records[1]]);
       };
       expectPartial();
       const calls = session.originCalls.length;
