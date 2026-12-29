@@ -12,7 +12,7 @@ import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getThemeById } from "../../lib/themes";
 import { ChannelClearControls, ChannelClearDialog } from "./ChannelClearControls";
 import { useChannelClear } from "./use-channel-clear";
-import { useLogStore } from "../../stores/log-store";
+import { useAnalysisLogEntries } from "./use-analysis-log-entries";
 import { useUiStore } from "../../stores/ui-store";
 import { cancelActiveLoad, channelCanHoldEvents, eligibleSelectedChannels, isEventLogSourceClearing, useEvtxStore } from "./evtx-store";
 import {
@@ -39,7 +39,7 @@ import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens
 import { AddLogSourceControl } from "./AddLogSourceControl";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
-import { normalizeLogPath, scopeLogEntries } from "./unified-timeline";
+import { normalizeLogPath } from "./unified-timeline";
 import type { EvtxChannelInfo, EvtxTimeWindow } from "./types";
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -235,12 +235,7 @@ export function ChannelPicker() {
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const archiveMembers = useEvtxStore((s) => s.archiveMembers);
 
-  const logEntries = useLogStore((s) => s.entries);
-  const activeLogSource = useLogStore((s) => s.activeSource);
-  const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
-  // A text-log load moves the source before the entries, so the list is not settled while it runs.
-  const logStoreLoading = useLogStore((s) => s.isLoading);
-  const currentPlatform = useUiStore((s) => s.currentPlatform);
+  const { analysisLogEntries, logSourceOpenMode, logStoreLoading } = useAnalysisLogEntries();
 
   const [search, setSearch] = useState("");
   // What the operator opened or closed by hand. Everything else follows the data: see below.
@@ -322,13 +317,9 @@ export function ChannelPicker() {
     );
   }, [model.textLogs, search]);
 
-  // The text logs the workspace hands to the analysis session, mirrored from its own scoping.
   const correlatingSources = useMemo(
-    () =>
-      summarizeLogSources(
-        scopeLogEntries(logEntries, activeLogSource, logSourceOpenMode, currentPlatform),
-      ),
-    [logEntries, activeLogSource, logSourceOpenMode, currentPlatform],
+    () => summarizeLogSources(analysisLogEntries),
+    [analysisLogEntries],
   );
 
   const rowMetrics = useMemo<RowMetrics>(
@@ -659,7 +650,7 @@ export function ChannelPicker() {
           {/* Always rendered, even with no text log: the Add log source link lives here. */}
           <AlsoCorrelating
             sources={correlatingSources}
-            merged={logSourceOpenMode === "merged"}
+            mergedEntries={logSourceOpenMode === "merged" ? analysisLogEntries : null}
             logStoreLoading={logStoreLoading}
             metrics={rowMetrics}
             primaryText={primaryText}
@@ -1368,15 +1359,15 @@ function TreeNodeView({
 
 function AlsoCorrelating({
   sources,
-  merged,
+  mergedEntries,
   logStoreLoading,
   metrics,
   primaryText,
   mutedText,
 }: {
   sources: ReturnType<typeof summarizeLogSources>;
-  /** A merge can include a subset of the open text logs. */
-  merged: boolean;
+  /** Eligible entries in a merge, or null for the active source alone. */
+  mergedEntries: readonly { filePath: string }[] | null;
   /** The log store is loading, so `sources` may not have settled. */
   logStoreLoading: boolean;
   metrics: RowMetrics;
@@ -1385,15 +1376,23 @@ function AlsoCorrelating({
 }) {
   const openTabs = useUiStore((s) => s.openTabs);
   const platform = useUiStore((s) => s.currentPlatform);
+  const represented = useMemo(() => {
+    if (mergedEntries === null) return null;
+    // Rotation changes the physical file shown in the list but keeps the contributing tab.
+    const paths = new Set<string>();
+    for (const { filePath } of mergedEntries) paths.add(filePath);
+    const normalized = new Set<string>();
+    for (const path of paths) normalized.add(normalizeLogPath(path, platform));
+    return normalized;
+  }, [mergedEntries, platform]);
   const scopeNote = useMemo(() => {
-    if (!merged) return "Correlating: active log source only";
-    const represented = new Set(sources.map(({ path }) => normalizeLogPath(path, platform)));
+    if (represented === null) return "Correlating: active log source only";
     const missing = openTabs.some(
       ({ filePath, fileKind }) =>
         filePath && fileKind !== "registry" && !represented.has(normalizeLogPath(filePath, platform)),
     );
     return missing ? "Correlating: selected logs only" : "Correlating: all open logs";
-  }, [merged, openTabs, platform, sources]);
+  }, [represented, openTabs, platform]);
   const shown = sources.slice(0, MAX_CORRELATING_SOURCES);
   const omitted = sources.length - shown.length;
   return (
