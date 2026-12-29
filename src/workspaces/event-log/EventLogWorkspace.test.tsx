@@ -296,6 +296,32 @@ describe("event-viewer shared font metrics", () => {
     expect(swatch(service)?.style.backgroundColor).toBe(paneColor);
   });
 
+  function archiveTextRow(id: number): EvtxRecord {
+    const file = "bundle.zip::logs/app.log";
+    return { ...RECORD, id, eventRecordId: id, channel: file, sourceLabel: file, originKind: "log" };
+  }
+
+  it.each([
+    { label: "one event", records: [RECORD], title: "1 record" },
+    { label: "two archived lines", records: [archiveTextRow(2), archiveTextRow(3)], title: "2 records" },
+    { label: "an event and an archived line", records: [RECORD, archiveTextRow(2)], title: "2 records" },
+  ])("counts $label as records in the Table group tooltip", ({ records, title }) => {
+    seedEventLog();
+    const channels = new Set(records.map((record) => record.channel));
+    useEvtxStore.setState({
+      records, selectedChannels: channels, loadedChannels: new Set(channels),
+      selectedRecordId: records[0].id, groupBy: ["level"],
+    });
+    const timeline = render(<EvtxTimeline />);
+    const group = timeline.getByRole("row", { expanded: true });
+    expect(within(group).getByText(`(${records.length})`)).toBeVisible();
+    act(() => group.focus());
+    fireEvent.keyDown(group, { key: "ArrowLeft" });
+    expect(group).toHaveAttribute("aria-expanded", "false");
+    expect(group).toHaveFocus();
+    expect(group).toHaveAttribute("title", title);
+  });
+
   it("uses valid grid ownership for flat and grouped rows", () => {
     seedEventLog();
     useEvtxStore.setState({ groupBy: ["level"] });
