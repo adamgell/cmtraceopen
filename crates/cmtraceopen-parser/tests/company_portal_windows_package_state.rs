@@ -192,6 +192,61 @@ fn package_state_absence_requires_complete_scope_coverage() {
 }
 
 #[test]
+fn package_state_conflicting_coverage_blocks_only_the_disputed_scope() {
+    let mut input: serde_json::Value =
+        serde_json::from_str(ABSENT_AFTER_COMPLETE_CAPTURE).expect("valid fixture");
+    for status in ["denied", "partial", "failed", "notQueried", "future"] {
+        for (first, second) in [("complete", status), (status, "complete")] {
+            input["capture"]["scopeCoverage"] = serde_json::json!([
+                { "scope": "allUsers", "status": first },
+                { "scope": "allUsers", "status": second },
+                { "scope": "currentUser", "status": "complete" }
+            ]);
+            let capture = parse(&input.to_string());
+            let findings = derive_package_state_findings(&capture, &[]);
+            let gaps = of_kind(&findings, PackageStateFindingKind::IncompleteQuery);
+            assert_eq!(gaps.len(), 1);
+            assert!(gaps[0].id.ends_with(&format!("scope/allUsers/{status}")));
+
+            let absences = of_kind(
+                &findings,
+                PackageStateFindingKind::PackageAbsentFromCapturedScope,
+            );
+            assert_eq!(absences.len(), 1, "{first} then {second}");
+            let scope = &absences[0].evidence[0].scope;
+            assert_eq!(scope, &Some(PackageScope::CurrentUser));
+            let metadata = &capture.capture;
+            assert_eq!(metadata.complete_scopes(), vec![PackageScope::CurrentUser]);
+            assert!(metadata.coverage_for(&PackageScope::AllUsers).is_none());
+        }
+    }
+}
+
+#[test]
+fn package_state_repeated_complete_coverage_proves_one_absence() {
+    let mut capture = parse(ABSENT_AFTER_COMPLETE_CAPTURE);
+    let coverage = &mut capture.capture.scope_coverage;
+    coverage.push(coverage[0].clone());
+
+    let findings = derive_package_state_findings(&capture, &[]);
+    assert_eq!(findings.len(), 1);
+    let absence = &findings[0];
+    assert_eq!(
+        absence.kind,
+        PackageStateFindingKind::PackageAbsentFromCapturedScope
+    );
+    assert_eq!(absence.confidence, PackageStateFindingConfidence::High);
+    assert_eq!(absence.evidence.len(), 2);
+    assert_eq!(absence.evidence[0].scope, Some(PackageScope::AllUsers));
+    assert_eq!(
+        absence.evidence[1].capture_field.as_deref(),
+        Some("capture.commandStatus")
+    );
+    let scopes = capture.capture.complete_scopes();
+    assert_eq!(scopes, vec![PackageScope::AllUsers]);
+}
+
+#[test]
 fn package_state_absence_is_not_claimed_when_the_scope_was_denied() {
     let capture = parse(ACCESS_DENIED);
     assert!(capture.packages.is_empty());
@@ -515,6 +570,253 @@ fn package_state_rejects_documents_without_a_usable_schema_version() {
             .expect_err("packages must be an array"),
         PackageStateError::InvalidBody { version: 1, .. }
     ));
+}
+
+fn package_document(json: &str) -> serde_json::Value {
+    serde_json::from_str(json).expect("valid fixture JSON")
+}
+
+fn absence_scopes(document: &serde_json::Value) -> Vec<PackageScope> {
+    let findings = parse_package_state_findings(&document.to_string(), &[]);
+    of_kind(
+        &findings,
+        PackageStateFindingKind::PackageAbsentFromCapturedScope,
+    )
+    .into_iter()
+    .map(|finding| finding.evidence[0].scope.clone().expect("absence scope"))
+    .collect()
+}
+
+#[test]
+fn package_state_missing_or_contradictory_capture_evidence_is_unassessable() {
+    use PackageStateFindingKind::{
+        IncompleteQuery, MalformedCapture, PackageAbsentFromCapturedScope,
+    };
+
+    let mut missing_packages = package_document(ABSENT_AFTER_COMPLETE_CAPTURE);
+    let mut missing_source = missing_packages.clone();
+    let mut failed = missing_packages.clone();
+    missing_packages
+        .as_object_mut()
+        .expect("document")
+        .remove("packages");
+    missing_source["capture"]
+        .as_object_mut()
+        .expect("capture")
+        .remove("source");
+    failed["capture"]["error"] = serde_json::json!({"message": "synthetic-private-detail"});
+
+    for (case, document) in [
+        ("missing packages", missing_packages),
+        ("missing source", missing_source),
+        ("completed with error", failed),
+    ] {
+        let findings = parse_package_state_findings(&document.to_string(), &[]);
+        assert!(
+            of_kind(&findings, PackageAbsentFromCapturedScope).is_empty(),
+            "{case}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| matches!(f.kind, MalformedCapture | IncompleteQuery)),
+            "{case}"
+        );
+        assert!(!serde_json::to_string(&findings)
+            .expect("findings")
+            .contains("synthetic-private-detail"));
+    }
+}
+
+#[test]
+fn package_state_absence_requires_json_provenance_and_a_recognized_scope() {
+    let empty = package_document(ABSENT_AFTER_COMPLETE_CAPTURE);
+    assert_eq!(absence_scopes(&empty), vec![PackageScope::AllUsers]);
+    for source in ["legacyFormatList", "futureAdapter"] {
+        let mut document = empty.clone();
+        document["capture"]["source"] = source.into();
+        assert!(absence_scopes(&document).is_empty(), "{source}");
+    }
+    let mut unknown = empty;
+    unknown["capture"]["scopeCoverage"][0]["scope"] = "futureScope".into();
+    let saved = serde_json::to_value(parse(&unknown.to_string())).expect("capture");
+    assert_eq!(saved["capture"]["scopeCoverage"][0]["scope"], "futureScope");
+    assert!(absence_scopes(&unknown).is_empty());
+}
+
+fn assert_installed_registration_round_trip(document: &serde_json::Value) {
+    let capture = parse(&document.to_string());
+    let serialized = serde_json::to_string(&capture).expect("serialize registration");
+    let saved = package_document(&serialized);
+    let row = &document["packages"][0];
+    let restored = &saved["packages"][0];
+    assert_eq!(restored["fullName"], row["fullName"]);
+    assert_eq!(restored["scopes"], row["scopes"]);
+    if let Some(app) = row.get("app") {
+        assert_eq!(&restored["app"], app);
+    }
+    let findings = parse_package_state_findings(&serialized, &[]);
+    let installed = of_kind(&findings, PackageStateFindingKind::PackageInstalled);
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].evidence[0].package_index, Some(0));
+}
+
+#[test]
+fn package_state_uncertain_registration_scope_cannot_prove_absence() {
+    let mut document = package_document(PER_USER_ONLY);
+    document["capture"]["scopeCoverage"][1] =
+        serde_json::json!({"scope": "allUsers", "status": "complete", "detail": null});
+    assert_eq!(absence_scopes(&document), vec![PackageScope::AllUsers]);
+    for scopes in [
+        serde_json::json!(["futureScope"]),
+        serde_json::json!(["currentUser", "futureScope"]),
+    ] {
+        document["packages"][0]["scopes"] = scopes;
+        assert_installed_registration_round_trip(&document);
+        assert!(absence_scopes(&document).is_empty());
+    }
+}
+
+#[test]
+fn package_state_unclassified_registration_cannot_prove_company_portal_absence() {
+    let mut document = package_document(PER_USER_ONLY);
+    document["packages"][0]
+        .as_object_mut()
+        .expect("package")
+        .remove("app");
+    assert_installed_registration_round_trip(&document);
+    assert!(absence_scopes(&document).is_empty());
+    document["packages"][0]["app"] = "futureApp".into();
+    assert_installed_registration_round_trip(&document);
+    assert!(absence_scopes(&document).is_empty());
+
+    let mut independent = document.clone();
+    independent["capture"]["scopeCoverage"][1] =
+        serde_json::json!({"scope": "allUsers", "status": "complete", "detail": null});
+    assert_eq!(absence_scopes(&independent), vec![PackageScope::AllUsers]);
+
+    let both = parse(INSTALLED_BOTH);
+    let authenticator = both.rows_for_app(&PortalApp::Authenticator)[0].1;
+    document["packages"] = serde_json::json!([authenticator]);
+    document["packages"][0]["scopes"] = serde_json::json!(["currentUser"]);
+    assert_eq!(absence_scopes(&document), vec![PackageScope::CurrentUser]);
+}
+
+#[test]
+fn package_state_missing_status_and_packages_preserve_denied_coverage() {
+    let mut document = package_document(ACCESS_DENIED);
+    document["capture"]
+        .as_object_mut()
+        .expect("capture")
+        .remove("commandStatus");
+    let expected = parse_package_state_findings(&document.to_string(), &[]);
+    document
+        .as_object_mut()
+        .expect("document")
+        .remove("packages");
+    let capture = parse(&document.to_string());
+    assert_eq!(
+        capture.capture.command_status,
+        PackageCaptureCommandStatus::NotRun
+    );
+    let findings = derive_package_state_findings(&capture, &[]);
+    assert_eq!(findings, expected);
+    assert!(absence_scopes(&document).is_empty());
+    let incomplete = of_kind(&findings, PackageStateFindingKind::IncompleteQuery);
+    assert!(incomplete.iter().any(|finding| {
+        finding.id.ends_with("scope/allUsers/denied")
+            && finding.evidence[0].scope == Some(PackageScope::AllUsers)
+    }));
+    let code = document["capture"]["error"]["code"].as_str().expect("code");
+    assert!(incomplete.iter().any(|finding| {
+        finding.id.ends_with("command/notRun") && finding.message.contains(code)
+    }));
+
+    for invalid in [serde_json::Value::Null, serde_json::json!(42)] {
+        document["capture"]["commandStatus"] = invalid;
+        let findings = parse_package_state_findings(&document.to_string(), &[]);
+        assert_eq!(
+            kinds(&findings),
+            vec![PackageStateFindingKind::MalformedCapture]
+        );
+    }
+}
+
+#[test]
+fn package_state_failed_capture_preserves_coverage_when_packages_are_omitted() {
+    for (source, status) in [
+        (ACCESS_DENIED, None),
+        (COMMAND_FAILURE, None),
+        (COMMAND_FAILURE, Some("capped")),
+        (COMMAND_FAILURE, Some("timedOut")),
+        (COMMAND_FAILURE, Some("notRun")),
+        (COMMAND_FAILURE, Some("futureStatus")),
+    ] {
+        let mut document = package_document(source);
+        if let Some(status) = status {
+            document["capture"]["commandStatus"] = status.into();
+        }
+        let capture = parse(&document.to_string());
+        document
+            .as_object_mut()
+            .expect("document")
+            .remove("packages");
+        let findings = parse_package_state_findings(&document.to_string(), &[]);
+        assert_eq!(findings, derive_package_state_findings(&capture, &[]));
+        assert_eq!(
+            kinds(&findings),
+            vec![
+                PackageStateFindingKind::IncompleteQuery;
+                capture.capture.scope_coverage.len() + 1
+            ]
+        );
+        let messages = findings
+            .iter()
+            .map(|finding| finding.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = capture.capture.error.expect("adapter error");
+        assert!(messages.contains(error.code.as_deref().expect("error code")));
+        assert!(!messages.contains(error.message.as_str()));
+        for coverage in capture.capture.scope_coverage {
+            if let Some(detail) = coverage.detail {
+                assert!(!messages.contains(detail.as_str()));
+            }
+        }
+    }
+}
+
+#[test]
+fn package_state_conflicting_app_labels_on_shared_package_identity_veto_absence() {
+    let mut document = package_document(PER_USER_ONLY);
+    document["capture"]["scopeCoverage"][1] =
+        serde_json::json!({"scope": "allUsers", "status": "complete", "detail": null});
+    let both = parse(INSTALLED_BOTH);
+    let authenticator = both.rows_for_app(&PortalApp::Authenticator)[0].1;
+    let portal = parse(PER_USER_ONLY).packages.remove(0);
+    document["packages"] = serde_json::json!([portal, authenticator]);
+    assert_eq!(absence_scopes(&document), vec![PackageScope::AllUsers]);
+
+    let mut shared = portal.clone();
+    shared.app = PortalApp::Authenticator;
+    shared.scopes = vec![PackageScope::AllUsers];
+    shared.family_name.make_ascii_uppercase();
+    shared.full_name.make_ascii_uppercase();
+    let mut full_only = shared.clone();
+    full_only.family_name.clone_from(&authenticator.family_name);
+    let mut family_only = shared.clone();
+    family_only.version = "11.2.402.0".into();
+    family_only.full_name = "Microsoft.CompanyPortal_11.2.402.0_x64__8wekyb3d8bbwe".into();
+
+    for rival in [full_only, family_only, shared] {
+        document["packages"][1] = serde_json::to_value(rival).expect("registration");
+        let findings = parse_package_state_findings(&document.to_string(), &[]);
+        assert_eq!(
+            of_kind(&findings, PackageStateFindingKind::PackageInstalled).len(),
+            2
+        );
+        assert!(absence_scopes(&document).is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------
