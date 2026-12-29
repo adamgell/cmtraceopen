@@ -138,6 +138,8 @@ export interface CorrelationChain {
   titleEnrollmentSensitive?: true;
   /** Masking evidence from every occurrence, including duplicates omitted from the view. */
   copyEnrollment?: { ids: string[]; conflicted: boolean };
+  /** Shared masking evidence only. Never contributes timeline keys or chain members. */
+  revisionEnrollmentIds?: ReadonlySet<string>;
 }
 
 /** One reduced exact or candidate pair: the unit the links index counts partners from. */
@@ -152,6 +154,8 @@ export interface CorrelationLinkedPair {
 }
 
 export interface CorrelationChainModel {
+  /** Members affected by a directly observed enrollment conflict, before the display limit. */
+  enrollmentConflictMembers?: ReadonlySet<string>;
   /** Ordered rows, capped at `CORRELATION_CHAIN_RENDER_LIMIT`. */
   chains: CorrelationChain[];
   /** Rows before the 100-row render cap. This is NOT about edges that were never loaded. */
@@ -792,10 +796,15 @@ export function buildCorrelationChains(
   for (const row of rows) counts[row.strength] += 1;
 
   const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
+  const affected = new Set<string>();
   if (enrollmentByOrigin.size > 0) {
-    for (const chain of chains) {
-      const values = [...chain.memberIds, ...chain.unresolvedMemberIds]
-        .flatMap((id) => enrollmentByOrigin.get(id) ?? []);
+    for (const [index, chain] of rows.entries()) {
+      const members = [...chain.memberIds, ...chain.unresolvedMemberIds];
+      const values = members.flatMap((id) => enrollmentByOrigin.get(id) ?? []);
+      if (values.includes(null)) {
+        for (const id of members) affected.add(id);
+      }
+      if (index >= chains.length) continue;
       if (values.length === 0) continue;
       chain.copyEnrollment = {
         ids: uniqueSortedStrings(values.filter((value): value is string => value !== null)),
@@ -808,6 +817,7 @@ export function buildCorrelationChains(
     input.totalTimelineEdges >= 0;
   return {
     chains,
+    ...(affected.size ? { enrollmentConflictMembers: affected } : {}),
     totalCount: rows.length,
     omittedCount: rows.length - chains.length,
     edgeInputComplete:

@@ -391,7 +391,7 @@ function indented(line: string): string {
 export function chainCopyText(input: ChainCopyInput): string {
   const { chain, itemsById, timeZoneMode } = input;
   const sequence = chainSequence(chain, itemsById);
-  const enrollmentIds = new Set<string>();
+  const enrollmentIds = new Set<string>(input.privacy === "full" ? undefined : chain.revisionEnrollmentIds);
   const remember = (id: string) => enrollmentIds.add(id.trim().replace(/^\{|\}$/g, "").toLowerCase());
   const enrollmentConflicts = new Set<string>();
   let maskTitle = false;
