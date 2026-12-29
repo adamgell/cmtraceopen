@@ -64,6 +64,11 @@ export function markDisputedOrigins(
   resolved.forEach(visit);
   preview.forEach(visit);
   unplaced.forEach(visit);
+  for (const { origin, logInput } of unplaced) {
+    if (origin.kind !== "log" || logInput?.kind !== "record") continue;
+    const owner = owners.get(logInput.ordinal);
+    if (owner !== undefined) disputed.add(owner);
+  }
   for (const id of disputed) {
     const origin = origins.get(id);
     const claims = Array.isArray(origin) ? origin : origin?.kind === "event" ? [origin] : null;
