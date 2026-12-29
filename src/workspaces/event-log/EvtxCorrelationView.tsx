@@ -1369,6 +1369,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       </div>
       <ExportPrivacyDialog key="chain-copy" request={canAct && copyTrigger ? {
         title: "Copy chain as text",
+        maskedDescription: "Masked hides recognized enrollment identifiers. Other identifiers can remain visible.",
         returnFocusTo: copyTrigger,
         onCancel: () => setCopyTrigger(null),
         onChoose: (privacy) => void copyChain(privacy),

@@ -82,6 +82,8 @@ export interface ChainFindingCoverage {
 export interface CorrelationChainInput {
   /** Placed timeline items, used for titles, spans and member order. */
   items: readonly TimelineItem[];
+  /** All loaded occurrences for masking only, including rows without a verified position. */
+  maskingInputs?: readonly Pick<TimelineItem, "origin">[];
   /**
    * The edges that were loaded. The backend reply carries a bounded preview (at most 100 edges
    * within a byte budget), so this can be a prefix of the session's edges.
@@ -720,7 +722,7 @@ export function buildCorrelationChains(
 ): CorrelationChainModel {
   // A duplicate can replace either a known value or an unresolved conflict.
   const enrollmentByOrigin = new Map<string, (string | null)[]>();
-  for (const { origin } of input.items) {
+  for (const { origin } of input.maskingInputs ?? input.items) {
     if (origin.kind !== "event") continue;
     const conflicted = origin.identityConflicts?.includes("enrollmentId");
     if (!origin.enrollmentId && !conflicted) continue;
@@ -780,7 +782,8 @@ export function buildCorrelationChains(
   const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
   if (enrollmentByOrigin.size > 0) {
     for (const chain of chains) {
-      const values = chain.memberIds.flatMap((id) => enrollmentByOrigin.get(id) ?? []);
+      const values = [...chain.memberIds, ...chain.unresolvedMemberIds]
+        .flatMap((id) => enrollmentByOrigin.get(id) ?? []);
       if (values.length === 0) continue;
       chain.copyEnrollment = {
         ids: uniqueSortedStrings(values.filter((value): value is string => value !== null)),

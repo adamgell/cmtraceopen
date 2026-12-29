@@ -436,9 +436,14 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       complete: loaded.complete,
       error: loaded.error,
     });
-    const build = (edges: LoadedEdges, items: readonly TimelineItem[]) =>
+    const build = (
+      edges: LoadedEdges,
+      items: readonly TimelineItem[],
+      maskingInputs: readonly Pick<TimelineItem, "origin">[] = items,
+    ) =>
       buildCorrelationChains({
         items,
+        maskingInputs,
         timelineEdges: edges.edges,
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
@@ -642,7 +647,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         const unambiguousItems = resolvedItems.filter(
           ({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))),
         );
-        const full = build(loadedEdges, unambiguousItems);
+        // Pending and ambiguous occurrences can still identify sensitive text on a placed peer.
+        const full = build(loadedEdges, unambiguousItems, [
+          ...linked.items, ...initialPage.items, ...initialPage.unplacedPreview,
+        ]);
         const itemsById = itemsByOriginId(unambiguousItems);
         for (const [id, item] of itemsById) origins.set(id, item.origin);
         const detail: ModelState = {

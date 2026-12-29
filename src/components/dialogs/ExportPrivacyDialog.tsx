@@ -14,6 +14,7 @@ export type ExportPrivacy = "masked" | "full";
 
 export interface ExportPrivacyRequest {
   title: string;
+  maskedDescription?: string;
   returnFocusTo: HTMLElement | null;
   onCancel: () => void;
   onChoose: (privacy: ExportPrivacy) => void;
@@ -41,7 +42,7 @@ export function ExportPrivacyDialog({ request }: { request: ExportPrivacyRequest
           <DialogTitle>{request?.title}</DialogTitle>
           <DialogContent>
             <div id={noticeId}>
-              Masked hides recognized identifiers.{" "}
+              {request?.maskedDescription ?? "Masked hides recognized identifiers."}{" "}
               <strong>Full includes unmasked identifiers.</strong>{" "}
               The full export may also contain secrets. Share it only with authorized recipients.
             </div>
