@@ -649,7 +649,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           unplaced.unplacedIds.delete(timelineOriginId(origin));
         }
         const { duplicateOriginIds, disputedIds } = conflictingOriginIds(
-          resolvedItems, initialPage.unplacedPreview, initialPage.items,
+          resolvedItems, initialPage.unplacedPreview, initialPage.items, linked.pendingOrdinals,
         );
         const origins = originLookup(resolvedItems, resolvedUnplaced);
         const unambiguousItems = resolvedItems.filter(
