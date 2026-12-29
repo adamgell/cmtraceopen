@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 7431660d0bca7a1584b10322a5a93a9266e8d66c
+          ref: 412ae27e24ad376f2e438881bd028da8c66b3d33
           persist-credentials: false
       - name: Assemble and verify the combined source tree
         shell: bash
@@ -23,14 +23,14 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin \
-            4acbc61bf2f1af90fba86a1381b12f9e3a7bdde2 \
-            d7ea8884a558a4bcb7e70b2b4c3d5cb76faf7b9a \
-            412ae27e24ad376f2e438881bd028da8c66b3d33 \
-            6e213c8987615e6ec6646eea61d06586043aee4f
-          git diff --binary 4acbc61bf2f1af90fba86a1381b12f9e3a7bdde2 d7ea8884a558a4bcb7e70b2b4c3d5cb76faf7b9a -- src | git apply --index --3way
-          [[ "$(git write-tree)" == 858418b6e08adffcb462dab06600352712023bad ]]
-          git diff --binary 412ae27e24ad376f2e438881bd028da8c66b3d33 6e213c8987615e6ec6646eea61d06586043aee4f -- src | git apply --index --3way
-          [[ "$(git write-tree)" == 308dd7eac41bf1df7c75b579ade6be245e7e82cd ]]
+            7d308a5eff85a55f957562b79b597ad9a276c09d \
+            fd4d9b6fa51db8b7a6c4dd34bf82f03ebac96a94 \
+            175e268fb0fc82c3c2d134c4f0ba6d6c3eaf5faf \
+            db4161894a93dadb6789318c1321fc19a03ea1b7
+          git diff --binary 7d308a5eff85a55f957562b79b597ad9a276c09d fd4d9b6fa51db8b7a6c4dd34bf82f03ebac96a94 -- src | git apply --index --3way
+          [[ "$(git write-tree)" == 118e799f4753a25beb8b649d027649189ca70e25 ]]
+          git diff --binary 175e268fb0fc82c3c2d134c4f0ba6d6c3eaf5faf db4161894a93dadb6789318c1321fc19a03ea1b7 -- src src-tauri | git apply --index --3way
+          [[ "$(git write-tree)" == afa9b442222272052c3debddbde493f5463852f2 ]]
           git diff --cached --check
           git diff --exit-code --
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
