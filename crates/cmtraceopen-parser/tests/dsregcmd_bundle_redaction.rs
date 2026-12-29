@@ -525,6 +525,318 @@ fn registry_identity_hides_apostrophe_email_prefix_in_notes() {
     }
 }
 
+const ADDRESS_CAPTURE: &str = "AzureAdJoined : YES\n";
+const ADDRESS_CODE: &str = "Client ErrorCode : 0x801c03f2";
+const ADDRESS_PARTS: &[&str] = &["mara", "quinn", "example.test"];
+
+fn address_artifacts(
+    capture: &str,
+    email: Option<&str>,
+    note: Option<&str>,
+) -> Vec<DsregcmdBundleArtifact> {
+    let (path, text) = match note {
+        Some(text) => ("evidence/notes.txt", text),
+        None => (STATUS, capture),
+    };
+    let mut artifacts = vec![DsregcmdBundleArtifact {
+        relative_path: path.into(),
+        text: text.into(),
+    }];
+    if let Some(email) = email {
+        let child = format!(r"{JOININFO_REGISTRY_ROOT}\{JOININFO_REGISTRY_CHILD_ID}");
+        artifacts.push(DsregcmdBundleArtifact {
+            relative_path: JOININFO_PATH.into(),
+            text: format!("[{child}]\n\"UserEmail\"=\"{email}\"\n"),
+        });
+    }
+    artifacts
+}
+
+fn check_address_projection(
+    capture: &str,
+    email: Option<&str>,
+    note: Option<&str>,
+    diagnostic: &str,
+    hidden: &[&str],
+) {
+    let artifacts = address_artifacts(capture, email, note);
+    let path = artifacts[0].relative_path.clone();
+    let Ok(files) = redacted_bundle_artifacts(
+        capture,
+        Default::default(),
+        artifacts,
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    ) else {
+        panic!("the synthetic bundle should project");
+    };
+    let projected = files
+        .iter()
+        .find(|file| file.relative_path == path)
+        .expect("the narrative artifact should survive");
+    assert!(
+        projected.text.contains(diagnostic),
+        "adjacent diagnostic lost"
+    );
+    let lower = projected.text.to_ascii_lowercase();
+    for fragment in hidden {
+        assert!(!lower.contains(*fragment), "sensitive fragment survived");
+    }
+}
+
+#[test]
+fn registry_identity_masks_email_before_a_diagnostic_filename_suffix() {
+    // This typed literal exceeds the six-byte threshold for unbounded matching.
+    check_address_projection(
+        ADDRESS_CAPTURE,
+        Some("mara#quinn@example.test"),
+        Some("Trace file: Mara#Quinn@EXAMPLE.test_0x801c03f2.log\n"),
+        "_0x801c03f2.log",
+        ADDRESS_PARTS,
+    );
+}
+
+#[test]
+fn registry_identity_masks_email_wrapped_before_the_domain_in_notes() {
+    check_address_projection(
+        ADDRESS_CAPTURE,
+        Some("mara#quinn@example.test"),
+        Some(&format!(
+            "Review Mara#Quinn@\r\n  EXAMPLE.test; {ADDRESS_CODE}\n"
+        )),
+        ADDRESS_CODE,
+        ADDRESS_PARTS,
+    );
+}
+
+#[test]
+fn bundle_note_masks_the_password_suffix_after_a_classified_address() {
+    check_address_projection(
+        ADDRESS_CAPTURE,
+        Some("mara#quinn@example.test"),
+        Some(&format!(
+            "setup.exe Password=mara#quinn@example.test:violet-private\n{ADDRESS_CODE}\n"
+        )),
+        ADDRESS_CODE,
+        &["mara", "quinn", "example.test", "violet", "private"],
+    );
+}
+
+#[test]
+fn bundle_note_masks_a_kelvin_sign_spelling_of_an_ascii_address() {
+    check_address_projection(
+        ADDRESS_CAPTURE,
+        Some("marakquinn@example.test"),
+        Some(&format!(
+            "Review mara\u{212a}quinn@example.test\n{ADDRESS_CODE}\n"
+        )),
+        ADDRESS_CODE,
+        &["mara", "\u{212a}", "quinn", "example.test"],
+    );
+}
+
+#[test]
+fn bundle_note_masks_a_bare_address_from_a_quoted_user_identity_without_joininfo() {
+    check_address_projection(
+        "AzureAdJoined : YES\nUser Identity : \"mara#quinn@example.test\"\n",
+        None,
+        Some(&format!("Review mara#quinn@example.test\n{ADDRESS_CODE}\n")),
+        ADDRESS_CODE,
+        ADDRESS_PARTS,
+    );
+}
+
+fn check_address_disagreement(
+    capture: &str,
+    email: Option<&str>,
+    note: Option<&str>,
+    hidden: &[&str],
+) {
+    let original = address_artifacts(capture, email, note);
+    let Err(error) = redacted_bundle_artifacts(
+        capture,
+        Default::default(),
+        original.clone(),
+        "2026-03-10T10:30:00Z".parse().unwrap(),
+    ) else {
+        panic!("conflicting address rules must withhold Masked export");
+    };
+    assert!(original == address_artifacts(capture, email, note));
+    let lower = error.to_ascii_lowercase();
+    for fragment in hidden {
+        assert!(!lower.contains(*fragment), "refusal echoed sensitive text");
+    }
+}
+
+#[test]
+fn address_guard_refuses_password_tail_after_closing_bracket() {
+    check_address_disagreement(
+        ADDRESS_CAPTURE,
+        Some("pat@LAB"),
+        Some(&format!("Password=pat@LAB]violet-private\n{ADDRESS_CODE}\n")),
+        &["pat", "lab", "violet", "private"],
+    );
+}
+
+#[test]
+fn address_guard_refuses_authorization_tail_after_colon() {
+    check_address_disagreement(
+        ADDRESS_CAPTURE,
+        Some("pat@LAB"),
+        Some(&format!(
+            "Authorization: pat@LAB:violet-private\n{ADDRESS_CODE}\n"
+        )),
+        &["pat", "lab", "violet", "private"],
+    );
+}
+
+#[test]
+fn address_guard_refuses_wrap_across_an_independent_password_label() {
+    check_address_disagreement(
+        ADDRESS_CAPTURE,
+        Some("pat@auth.password"),
+        Some(&format!(
+            "Review pat@\r\n  Auth.Password: violet-private\r\n{ADDRESS_CODE}\r\n"
+        )),
+        &["pat", "auth.password", "violet", "private"],
+    );
+}
+
+#[test]
+fn address_guard_refuses_a_classified_suffix_of_a_longer_address() {
+    check_address_disagreement(
+        ADDRESS_CAPTURE,
+        Some("ann@example.test"),
+        Some(&format!("Review mary.ann@example.test\n{ADDRESS_CODE}\n")),
+        &["mary", "ann", "example.test"],
+    );
+}
+
+#[test]
+fn address_guard_refuses_conflicting_wrapped_user_identity_without_joininfo() {
+    let status = format!(
+        "AzureAdJoined : YES\r\nUser Identity : mara#quinn@\r\n  example.test\r\n{ADDRESS_CODE}\r\n"
+    );
+    check_address_disagreement(&status, None, None, ADDRESS_PARTS);
+}
+
+#[test]
+fn address_guard_refuses_a_wrapped_multiword_assignment() {
+    check_address_disagreement(
+        ADDRESS_CAPTURE,
+        Some("pat@auth.tenant"),
+        Some(&format!(
+            "Review pat@\r\n  Auth.Tenant Id: \"violet-private\"\r\n{ADDRESS_CODE}\r\n"
+        )),
+        &["pat", "tenant", "violet", "private"],
+    );
+}
+
+#[test]
+fn address_guard_refuses_a_credential_after_a_scheme() {
+    check_address_disagreement(
+        ADDRESS_CAPTURE,
+        Some("pat@LAB"),
+        Some(&format!(
+            "Authorization: Basic pat@LAB:violet-private\n{ADDRESS_CODE}\n"
+        )),
+        &["pat", "lab", "violet", "private"],
+    );
+}
+
+#[test]
+fn address_guard_accepts_a_matching_account_before_a_delimiter() {
+    check_address_projection(
+        ADDRESS_CAPTURE,
+        Some("ann@example.test"),
+        Some(&format!("UserName=ann@example.test; {ADDRESS_CODE}\n")),
+        ADDRESS_CODE,
+        &["ann", "example.test"],
+    );
+}
+
+#[test]
+fn address_guard_refuses_a_punctuated_longer_local_part() {
+    check_address_disagreement(
+        ADDRESS_CAPTURE,
+        Some("ann@example.test"),
+        Some(&format!("Review mary#ann@example.test\n{ADDRESS_CODE}\n")),
+        &["mary", "ann", "example.test"],
+    );
+}
+
+#[test]
+fn address_guard_refuses_a_command_flag_inside_a_domain() {
+    check_address_disagreement(
+        ADDRESS_CAPTURE,
+        Some("pat@LAB-Password"),
+        Some(&format!(
+            "Review pat@LAB-Password violet-private\n{ADDRESS_CODE}\n"
+        )),
+        &["pat", "lab", "violet", "private"],
+    );
+}
+
+#[test]
+fn address_guard_prefers_the_whole_known_account_over_its_suffix() {
+    check_address_projection(
+        "AzureAdJoined : YES\nUser Identity : mary.ann@example.test\n",
+        Some("ann@example.test"),
+        Some(&format!("UserName=mary.ann@example.test; {ADDRESS_CODE}\n")),
+        ADDRESS_CODE,
+        &["mary", "ann", "example.test"],
+    );
+}
+
+#[test]
+fn address_guard_accepts_a_switch_like_domain_with_no_argument() {
+    for suffix in ["", "\n", "  \r\n"] {
+        check_address_projection(
+            ADDRESS_CAPTURE,
+            Some("pat@LAB-Password"),
+            Some(&format!("{ADDRESS_CODE}\nReview pat@LAB-Password{suffix}")),
+            ADDRESS_CODE,
+            &["pat", "lab-password"],
+        );
+    }
+}
+
+#[test]
+fn address_guard_masks_an_exact_address_when_rules_agree() {
+    check_address_projection(
+        ADDRESS_CAPTURE,
+        Some("ann@example.test"),
+        Some(&format!("Review ann@example.test\n{ADDRESS_CODE}\n")),
+        ADDRESS_CODE,
+        &["ann", "example.test"],
+    );
+}
+
+#[test]
+fn registry_identity_masks_punctuated_email_in_notes() {
+    check_address_projection(
+        ADDRESS_CAPTURE,
+        Some("mara#quinn@example.test"),
+        Some(&format!("Review mara#quinn@example.test\n{ADDRESS_CODE}\n")),
+        ADDRESS_CODE,
+        ADDRESS_PARTS,
+    );
+}
+
+#[test]
+fn registry_identity_masks_punctuated_email_in_long_status() {
+    let padding = "trace ".repeat(3_000);
+    let status = format!(
+        "{ADDRESS_CAPTURE}Server Message : {padding}Review mara#linden!quinn@example.test\n{ADDRESS_CODE}\n"
+    );
+    check_address_projection(
+        &status,
+        Some("mara#linden!quinn@example.test"),
+        None,
+        ADDRESS_CODE,
+        &["mara", "linden", "quinn", "example.test"],
+    );
+}
+
 #[test]
 fn registry_identity_protects_encoded_policy_strings() {
     let project = |value: &str| {

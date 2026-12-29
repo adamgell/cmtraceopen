@@ -433,6 +433,43 @@ pub(crate) fn wrapped_credential_value(previous: &str, row: &str, value_offset: 
     })
 }
 
+/// Original assignment boundaries, before a replacement token can shorten a
+/// credential or turn a wrapped field name into part of an address.
+pub(crate) fn address_field_ranges(
+    text: &str,
+) -> impl Iterator<Item = (usize, std::ops::Range<usize>, bool)> + '_ {
+    [
+        credential_data_field_re(),
+        msi_property_re(),
+        bracketed_msi_property_re(),
+        nested_msi_property_re(),
+        account_field_re(),
+        nested_account_field_re(),
+        sensitive_field_re(),
+        host_field_re(),
+        tenant_field_re(),
+    ]
+    .into_iter()
+    .flat_map(move |rule| rule.captures_iter(text))
+    .filter_map(|caps| {
+        let property = caps.name("property");
+        let label = property.or_else(|| caps.name("field"))?;
+        Some((
+            label.start(),
+            caps.name("value")?.range(),
+            property.is_some(),
+        ))
+    })
+    // A classified domain can itself end in a switch. Its following
+    // argument depends on the switch surviving the address projection.
+    .chain(
+        command_flag_re()
+            .find_iter(text)
+            .filter(|flag| flag.end() < text.len())
+            .map(|flag| (flag.start(), flag.end()..flag.end(), false)),
+    )
+}
+
 /// Recognize a leading label even when its value wraps onto another line.
 pub(crate) fn starts_redacted_field(line: &str) -> bool {
     let switch = line

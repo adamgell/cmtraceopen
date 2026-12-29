@@ -87,9 +87,9 @@ use aho_corasick::{AhoCorasick, BuildError};
 use jiff::Timestamp;
 
 use crate::intune::apps::windows::common::{
-    append_caseless_char, caseless_key, redact_field_value, redact_text,
-    redact_text_with_field_spans, starts_wrapped_upn, wrapped_credential_value,
-    MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+    address_field_ranges, append_caseless_char, caseless_key, redact_field_value, redact_text,
+    redact_text_with_field_spans, starts_redacted_field, starts_wrapped_upn,
+    wrapped_credential_value, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -142,6 +142,7 @@ struct ClassifiedLiteral {
     kind: &'static str,
     canonical: String,
     token: String,
+    protect_address: bool,
     requires_boundary: bool,
     derived_host: bool,
     host_alias: HostAlias,
@@ -187,13 +188,15 @@ struct IdentityLiterals {
     // The matcher picks the longest span at the leftmost position independently of key order.
     values: BTreeMap<String, ClassifiedLiteral>,
     matcher: OnceCell<Result<AhoCorasick, BuildError>>,
+    // A nested text projection can discover a conflict before the bundle is returned.
+    address_conflict: std::cell::Cell<bool>,
 }
 
 impl IdentityLiterals {
     /// Classify an identifier using its original trimmed length. Canonical case
     /// mapping can expand a spelling past the boundary threshold.
     fn push_identifier(&mut self, value: &str, kind: &'static str) {
-        let literal = value.trim();
+        let literal = unquote_address(value.trim());
         if literal.len() < MIN_SCRUBBED_IDENTIFIER_BYTES {
             return;
         }
@@ -233,6 +236,7 @@ impl IdentityLiterals {
                 kind,
                 canonical,
                 token,
+                protect_address: false,
                 requires_boundary: true,
                 derived_host: true,
                 host_alias: HostAlias::Unique,
@@ -280,13 +284,22 @@ impl IdentityLiterals {
                     requires_boundary || (!entry.derived_host && entry.requires_boundary);
                 entry.derived_host = false;
             })
-            .or_insert_with(|| ClassifiedLiteral {
-                kind,
-                canonical,
-                token: identity_token(literal, kind),
-                requires_boundary,
-                derived_host: false,
-                host_alias: HostAlias::None,
+            .or_insert_with(|| {
+                let token = redact_field_value(kind, &redact_text(&canonical));
+                // A case-equivalent source spelling may fall outside the ASCII UPN grammar.
+                let protect_address = !canonical.contains(char::is_whitespace)
+                    && canonical.split_once('@').is_some_and(|(local, domain)| {
+                        !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                    });
+                ClassifiedLiteral {
+                    kind,
+                    canonical,
+                    token,
+                    protect_address,
+                    requires_boundary,
+                    derived_host: false,
+                    host_alias: HostAlias::None,
+                }
             });
         // Match the full braced spelling before a shorter literal can claim the opening brace.
         if let Some(guid) = super::extended::unbraced_guid(&entry.canonical) {
@@ -324,9 +337,14 @@ impl IdentityLiterals {
         })
     }
 
-    fn scrub_matching(&self, value: &str, at_boundary: impl Fn(usize, usize) -> bool) -> String {
+    fn matching_literals(
+        &self,
+        value: &str,
+        addresses_only: bool,
+        at_boundary: impl Fn(usize, usize) -> bool,
+    ) -> Result<BTreeMap<usize, (usize, &str)>, &'static str> {
         if self.values.is_empty() {
-            return value.to_string();
+            return Ok(BTreeMap::new());
         }
 
         // Reuse one search automaton across all source gaps in this projection.
@@ -335,17 +353,28 @@ impl IdentityLiterals {
             .matcher
             .get_or_init(|| AhoCorasick::new(self.values.keys()))
         else {
-            return "[redacted]".to_owned();
+            return Err("[redacted]");
         };
 
         // A key can expand a source character. Accept only matches whose
         // endpoints coincide with the start and end of whole source characters.
         let mut key = String::with_capacity(value.len());
         let mut spans = Vec::new();
-        for (start, ch) in value.char_indices() {
+        let mut chars = value.char_indices().peekable();
+        while let Some((start, ch)) = chars.next() {
             let key_start = key.len() + usize::from(!key.is_empty());
             append_caseless_char(&mut key, ch);
             spans.push((key_start..key.len(), start..start + ch.len_utf8()));
+            // Omit a single wrap from the lookup key only. Keep original byte offsets.
+            if !addresses_only || ch != '@' {
+                continue;
+            }
+            if let Some((_, newline)) = chars.next_if(|&(_, c)| matches!(c, '\r' | '\n')) {
+                if newline == '\r' {
+                    chars.next_if(|&(_, c)| c == '\n');
+                }
+                while chars.next_if(|&(_, c)| matches!(c, ' ' | '\t')).is_some() {}
+            }
         }
 
         // A longer match may be ineligible at its boundary, and raw token
@@ -354,11 +383,11 @@ impl IdentityLiterals {
         let mut remaining = MAX_MATCH_BYTES_PER_GAP;
         for hit in matcher.find_overlapping_iter(&key) {
             let Some(next) = remaining.checked_sub(hit.end() - hit.start()) else {
-                return REDACTION_OVERSIZE_MARKER.to_owned();
+                return Err(REDACTION_OVERSIZE_MARKER);
             };
             remaining = next;
             let literal = &self.values[&key[hit.range()]];
-            if literal.canonical == literal.token {
+            if literal.canonical == literal.token || (addresses_only && !literal.protect_address) {
                 continue;
             }
             let Ok(first) = spans.binary_search_by_key(&hit.start(), |(range, _)| range.start)
@@ -380,6 +409,128 @@ impl IdentityLiterals {
                 *best = (end, &literal.token);
             }
         }
+        Ok(matches)
+    }
+
+    // A shaped UPN match can hide just the suffix of a classified address.
+    // Protect the whole address as one generated span before that pass.
+    fn with_addresses(
+        &self,
+        value: &str,
+        mut fields: Vec<(std::ops::Range<usize>, String)>,
+    ) -> Vec<(std::ops::Range<usize>, String)> {
+        if !value.contains('@') {
+            return fields;
+        }
+        let matches = self.matching_literals(value, true, |start, end| {
+            on_token_boundary(value, start, end, None, None)
+        });
+        let Ok(mut matches) = matches else {
+            return vec![(0..value.len(), REDACTION_OVERSIZE_MARKER.to_owned())];
+        };
+        let refuse = || {
+            self.address_conflict.set(true);
+            vec![(0..value.len(), "[redacted]".to_owned())]
+        };
+        // An incomplete typed local part needs either a whole classified
+        // address or the shared wrapped-UPN rule to cover its continuation.
+        if fields.iter().any(|(range, _)| {
+            value[range.clone()].ends_with('@')
+                && value[range.end..].starts_with(['\r', '\n'])
+                && !matches.contains_key(&range.start)
+        }) {
+            return refuse();
+        }
+        if matches.is_empty() {
+            return fields;
+        }
+
+        // Keep the entire known address if a second known address is a
+        // suffix. Crossing boundaries still fail the overlap check below.
+        let mut outer_end = 0;
+        matches.retain(|_, (end, _)| {
+            if *end <= outer_end {
+                return false;
+            }
+            outer_end = *end;
+            true
+        });
+
+        // Scan each shared rule once, against unmodified source. If an address
+        // consumes a label or only part of a protected value, do not return a
+        // partially masked bundle. A single unquoted MSI value can be covered
+        // in full without crossing a delimiter or swallowing another field.
+        for (label, field, property) in address_field_ranges(value) {
+            let Some((&start, (end, _))) = matches.range_mut(..field.end).next_back() else {
+                continue;
+            };
+            if *end <= label {
+                continue;
+            }
+            let raw = &value[field.clone()];
+            let content = unquote_address(raw.trim());
+            if raw
+                .find(content)
+                .is_some_and(|offset| start == field.start + offset)
+                && *end == start + content.len()
+            {
+                continue;
+            }
+            if property
+                && start == field.start
+                && *end < field.end
+                && !value[*end..field.end].contains([';', ',', ']', '}', '@', '"', '\''])
+            {
+                *end = field.end;
+            } else {
+                return refuse();
+            }
+        }
+
+        let mut covered = 0;
+        for (start, (mut end, token)) in matches {
+            if start < covered || !address_boundary(value, start, end) {
+                return refuse();
+            }
+            covered = end;
+            if let Some(offset) = value[start..end].find(['\r', '\n']) {
+                // Keep the physical break. A new address or assignment owns the next row.
+                let wrap = start + offset;
+                let domain = value[wrap..end].trim_start();
+                let domain_start = end - domain.len();
+                let line = value[domain_start..]
+                    .split(['\r', '\n'])
+                    .next()
+                    .unwrap_or_default();
+                let word = line.split([' ', '\t', ';', ',']).next().unwrap_or_default();
+                if word.contains(['@', '=', ':'])
+                    || line[word.len()..].trim_start().starts_with(['=', ':'])
+                    || starts_redacted_field(line)
+                {
+                    return refuse();
+                }
+                fields.push((domain_start..end, String::new()));
+                end = wrap;
+            }
+            fields.push((start..end, token.to_owned()));
+        }
+        // Keep typed spans on ties. The shared grammar requires disjoint ranges.
+        fields.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+        fields.dedup_by(|(next, _), (previous, _)| {
+            if next.start >= previous.end {
+                return false;
+            }
+            previous.end = previous.end.max(next.end);
+            true
+        });
+        fields
+    }
+
+    fn scrub_matching(&self, value: &str, at_boundary: impl Fn(usize, usize) -> bool) -> String {
+        let matches = match self.matching_literals(value, false, at_boundary) {
+            Ok(matches) => matches,
+            Err(marker) => return marker.to_owned(),
+        };
         let mut scrubbed = String::with_capacity(value.len());
         let mut cursor = 0;
         let mut masked_end = 0;
@@ -399,6 +550,28 @@ impl IdentityLiterals {
     }
 }
 
+fn address_boundary(value: &str, start: usize, end: usize) -> bool {
+    let before = value[..start].trim_end_matches('\'');
+    let after = &value[end..];
+    // A diagnostic filename suffix can start with an underscore. A further
+    // domain label or a longer local part would expose a fragment.
+    !before.ends_with(|ch: char| ch.is_alphanumeric() || ".!#$%&*+-/?^_\x60{|}~@".contains(ch))
+        && !after.starts_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '-' | '@'))
+        && !after
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(char::is_alphanumeric))
+}
+
+fn unquote_address(value: &str) -> &str {
+    let Some(quote @ ('"' | '\'')) = value.chars().next() else {
+        return value;
+    };
+    value[1..]
+        .strip_suffix(quote)
+        .filter(|inner| inner.contains('@'))
+        .unwrap_or(value)
+}
+
 /// The canonical form every classification keys on and mints from: trimmed and
 /// case-folded.
 ///
@@ -414,7 +587,7 @@ impl IdentityLiterals {
 /// The fold is Unicode-aware (`to_lowercase`, not `to_ascii_lowercase`), because
 /// a non-ASCII letter has to fold the same way here as it does in the scrub.
 fn canonical_identity(value: &str) -> String {
-    let value = value.trim();
+    let value = unquote_address(value.trim());
     let value = quoted_guid(value).map_or(value, |(_, guid)| guid);
     super::extended::enrollment_guid_key(value).unwrap_or_else(|| value.to_lowercase())
 }
@@ -529,12 +702,12 @@ impl Projection {
         (evidence, masked)
     }
 
-    /// A free-text field: the shared grammar first, then this lane's literal
-    /// scrub.
+    /// Protect whole classified addresses, then scrub remaining source gaps.
     fn text(&self, value: &str) -> String {
-        crate::diagnosis::map_event_source_gaps(value, |source, before, after, _| {
-            self.literals.scrub_gap(source, before, after)
+        redact_text_with_field_spans(value, None, |text| {
+            self.literals.with_addresses(text, Vec::new())
         })
+        .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
     }
 
     fn event_message(&self, value: &str) -> String {
@@ -559,8 +732,10 @@ impl Projection {
                 None => entry.token.clone(),
             })
         };
-        redact_text_with_field_spans(value, Some(&resolve), |_| Vec::new())
-            .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
+        redact_text_with_field_spans(value, Some(&resolve), |text| {
+            self.literals.with_addresses(text, Vec::new())
+        })
+        .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
     }
 
     fn text_opt(&self, value: &Option<String>) -> Option<String> {
@@ -716,9 +891,11 @@ fn redact_status_section(input: &str, projection: &Projection) -> String {
                 "devicename" => true,
                 "domainname" | "tenantname" => range.len() < MIN_UNBOUNDED_LITERAL_BYTES,
                 "useridentity" => {
-                    range.len() < MIN_UNBOUNDED_LITERAL_BYTES
-                        && !(prepared[range.clone()].ends_with('@')
-                            && starts_wrapped_upn(&prepared[range.start..]))
+                    if prepared[range.clone()].ends_with('@') {
+                        !starts_wrapped_upn(&prepared[range.start..])
+                    } else {
+                        range.len() < MIN_UNBOUNDED_LITERAL_BYTES
+                    }
                 }
                 "tenantid" | "deviceid" => {
                     let value = &prepared[range.clone()];
@@ -747,7 +924,7 @@ fn redact_status_section(input: &str, projection: &Projection) -> String {
             }),
         );
         spans.sort_unstable_by_key(|(range, _)| range.start);
-        spans
+        projection.literals.with_addresses(prepared, spans)
     })
     .map_source_gaps(|source, before, after| projection.literals.scrub_gap(source, before, after))
 }
@@ -878,6 +1055,10 @@ pub fn redacted_bundle_artifacts(
                 }
                 project_artifact_text(&projection, path, &artifact.text)
             };
+
+            if projection.literals.address_conflict.get() {
+                return Err("Masked export withheld because address rules disagree.".into());
+            }
 
             // JSON serialization leaves the omission marker unchanged.
             if text.contains(REDACTION_OVERSIZE_MARKER) {
