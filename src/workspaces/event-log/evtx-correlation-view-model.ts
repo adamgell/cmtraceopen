@@ -21,6 +21,7 @@ import { getBaseName, getDirectoryName } from "../../lib/file-paths";
 import {
   compareStrings,
   evidenceForEdge,
+  supportedKeysForEdge,
   evidenceId,
   type CorrelationChain,
   type CorrelationChainEdge,
@@ -877,7 +878,7 @@ export function reconcileSelection(
 
 /** Distinct partners by strength and the identifier kinds on each member's own links. */
 export function memberLinkSummary(
-  chain: { edges: readonly Pick<CorrelationChainEdge, "left" | "right" | "strength" | "keys">[] },
+  chain: { edges: readonly CorrelationChainEdge[] },
 ): Map<string, { exact: number; candidate: number; kinds: string[] }> {
   const partners = new Map<string, { exact: Set<string>; candidate: Set<string>; kinds: Set<string> }>();
   const add = (id: string, other: string, strength: "exact" | "candidate", keys: readonly TimelineCorrelationKey[]) => {
@@ -888,8 +889,10 @@ export function memberLinkSummary(
   };
   for (const edge of chain.edges) {
     if (edge.right === null || !isLinkingStrength(edge.strength)) continue;
-    add(edge.left, edge.right, edge.strength, edge.keys);
-    add(edge.right, edge.left, edge.strength, edge.keys);
+    const keys = supportedKeysForEdge(edge);
+    if (keys.length === 0) continue;
+    add(edge.left, edge.right, edge.strength, keys);
+    add(edge.right, edge.left, edge.strength, keys);
   }
   return new Map(
     [...partners].map(([id, entry]) => [id, { exact: entry.exact.size, candidate: entry.candidate.size, kinds: [...entry.kinds] }]),
