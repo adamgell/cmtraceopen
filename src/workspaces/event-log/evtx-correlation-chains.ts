@@ -384,14 +384,15 @@ function combine(relations: readonly Relation[]): Relation {
   };
 }
 
+function pairKey({ left, right }: Pick<Relation, "left" | "right">): string {
+  return right === null ? keyOf(left, "-") : keyOf(left, "+", right);
+}
+
 /** Reduces observations to one relation per ordered pair, taking the weakest label. */
 function reduceByPair(observations: readonly Relation[]): Relation[] {
   const byPair = new Map<string, Relation[]>();
   for (const observation of observations) {
-    const key =
-      observation.right === null
-        ? keyOf(observation.left, "-")
-        : keyOf(observation.left, "+", observation.right);
+    const key = pairKey(observation);
     const group = byPair.get(key);
     if (group === undefined) byPair.set(key, [observation]);
     else group.push(observation);
@@ -671,8 +672,8 @@ export function itemsByOriginId(
   return itemsById;
 }
 
-function groupRelations(edges: readonly TimelineCorrelationEdge[]) {
-  const reduced = reduceByPair(edges.map(classifyTimelineEdge));
+function groupRelations(edges: readonly TimelineCorrelationEdge[], classify = classifyTimelineEdge) {
+  const reduced = reduceByPair(edges.map(classify));
 
   const links: LinkedRelation[] = [];
   const nonLinking = new Map<string, Relation[]>();
@@ -716,6 +717,26 @@ function componentSummary(relations: readonly LinkedRelation[]) {
     ? "candidate"
     : "exact";
   return { members, strength };
+}
+
+/** Keep only member IDs for masking groups touched by the rejected page, before the render cap. */
+export function budgetEnrollmentGroups(
+  retained: readonly TimelineCorrelationEdge[], dropped: readonly TimelineCorrelationEdge[],
+): string[][] {
+  const pairs = new Set(dropped.map(({ fromId, toId }) => pairKey(orderEndpoints(fromId, toId))));
+  const touched = (relation: Relation) => pairs.has(pairKey(relation));
+  const { components, nonLinking } = groupRelations([...retained, ...dropped], (edge) => ({
+    ...timelineLinkObservation(edge), candidateIds: [...edge.candidateIds],
+  }));
+  const groups: string[][] = [];
+  for (const relations of components.values()) {
+    if (relations.some(touched)) groups.push(uniqueSortedStrings(componentSummary(relations).members));
+  }
+  for (const relations of nonLinking.values()) {
+    const first = relations[0];
+    if (first && relations.some(touched)) groups.push(memberSet(first));
+  }
+  return groups;
 }
 
 /** Report every qualifying component before the screen's row cap. */

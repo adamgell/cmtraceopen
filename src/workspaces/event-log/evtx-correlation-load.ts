@@ -241,6 +241,8 @@ export async function loadGapSources(
 export interface LoadEdgesInput {
   /** Inspect each validated continuation for masking before applying the retention budget. */
   onValidatedPage?: (edges: readonly TimelineCorrelationEdge[]) => void;
+  /** Inspect the verified prefix and rejected continuation together for masking only. */
+  onBudgetPage?: (retained: readonly TimelineCorrelationEdge[], dropped: readonly TimelineCorrelationEdge[]) => void;
   /** The retained prefix used to resolve conflicts if a later read is cancelled. */
   onAccepted?: (edges: readonly TimelineCorrelationEdge[]) => void;
   budget?: RetentionBudget;
@@ -316,7 +318,10 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
       return result("The event-log analysis returned an inconsistent edge count.");
     }
     input.onValidatedPage?.(page.edges);
-    if (page.serializedBytes > budget.remaining) return result(budgetError, "budget");
+    if (page.serializedBytes > budget.remaining) {
+      input.onBudgetPage?.(edges, page.edges);
+      return result(budgetError, "budget");
+    }
     budget.remaining -= page.serializedBytes;
     edges.push(...page.edges);
     input.onAccepted?.(edges);

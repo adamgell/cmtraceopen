@@ -46,6 +46,7 @@ import type {
   EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import {
+  budgetEnrollmentGroups,
   buildCorrelationChains,
   itemsByOriginId,
   type ChainFindingCoverage,
@@ -315,7 +316,7 @@ interface SessionCache {
   page: EventLogAnalysisTimelinePage;
   /** Masking evidence survives a shorter retry even when its earlier rows are released. */
   enrollmentMasks: Map<string, string | null>;
-  revisionEnrollment: { ids: Set<string>; affected: Set<string> };
+  revisionEnrollment: { ids: Set<string>; affected: Set<string>; pendingGroups: string[][] };
   edges?: LoadedEdges & { remainingBytes: number };
   counts?: ModelState & { sourceBytes: number };
   items?: LoadedLinkedItems;
@@ -423,7 +424,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     if (cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) {
       if (masksRef.current?.key !== key) {
         masksRef.current = {
-          key, enrollmentMasks: new Map(), revisionEnrollment: { ids: new Set(), affected: new Set() },
+          key, enrollmentMasks: new Map(), revisionEnrollment: { ids: new Set(), affected: new Set(), pendingGroups: [] },
         };
       }
       cacheRef.current = { ...masksRef.current, page: initialPage };
@@ -469,8 +470,14 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
         findings: NO_FINDINGS,
       });
-      const { ids, affected } = cache.revisionEnrollment;
+      const { ids, affected, pendingGroups } = cache.revisionEnrollment;
       for (const id of model.enrollmentConflictMembers ?? []) affected.add(id);
+      // A lookup can reveal the conflict after the edge page was discarded.
+      cache.revisionEnrollment.pendingGroups = pendingGroups.filter((members) => {
+        if (!members.some((id) => cache.enrollmentMasks.get(id) === null)) return true;
+        for (const id of members) affected.add(id);
+        return false;
+      });
       // A shorter retry can leave the same GUID in a surviving key, title or evidence row.
       // Retained masks never contribute a member or a link to the new model.
       for (const chain of model.chains) {
@@ -572,6 +579,16 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           const loaded = await loadAnalysisEdges({
             status, initialPage, isCancelled: cancelled, deps, budget,
             onValidatedPage: validPreview ? rememberEdges : undefined,
+            onBudgetPage: validPreview ? (retained, dropped) => {
+              const { pendingGroups } = cache.revisionEnrollment;
+              const seen = new Set(pendingGroups.map((members) => JSON.stringify(members)));
+              for (const members of budgetEnrollmentGroups(retained, dropped)) {
+                const key = JSON.stringify(members);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                pendingGroups.push(members);
+              }
+            } : undefined,
             onAccepted: validPreview ? (rows) => { accepted = rows; } : undefined,
           });
           if (cancelled()) return;

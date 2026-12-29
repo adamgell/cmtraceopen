@@ -388,9 +388,18 @@ describe("correlation while disabled", () => {
     expect(result.current.itemsById.has("item-3")).toBe(true);
   });
 
-  it.each(["unrelated edge", "reverse enrollment key"] as const)("keeps the 24 MiB edge budget stop when the same page reopens (%s)", async (dropped) => {
+  it.each(["unrelated edge", "reverse enrollment key", "conflicted peer", "later conflict"] as const)("keeps the 24 MiB edge budget stop when the same page reopens (%s)", async (dropped) => {
     const { chainCopyText } = await import("./evtx-correlation-copy");
-    const session = new FakeSession({ itemCount: 8, pairs: [[0, 1], [2, 3], [4, 5], [6, 7]], previewEdges: 1 });
+    const later = dropped === "later conflict";
+    const conflict = dropped === "conflicted peer" || later;
+    const session = new FakeSession({ itemCount: 8, pairs: [[0, 1], [2, 3], [4, 5], later ? [1, 2] : conflict ? [1, 6] : [6, 7]], previewEdges: 1 });
+    const unrelated = "Activity 11111111-2222-3333-4444-555555555555";
+    if (conflict) {
+      const peer = requireFixture(session.items[later ? 3 : 6]).origin;
+      if (peer.kind !== "event") throw new Error("Expected an event fixture");
+      peer.identityConflicts = ["enrollmentId"];
+      requireFixture(session.items[5]).message = unrelated;
+    }
     const guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     const message = `Result 0x80070005 for ${guid}`;
     requireFixture(session.items[1]).message = message;
@@ -400,7 +409,7 @@ describe("correlation while disabled", () => {
     const deps = session.deps();
     const edgePage = requireFixture(deps.queryEdgePage);
     const active = session.props({
-      needItems: true, initialPage: session.page(0, 1),
+      needItems: true, initialPage: session.page(0, dropped === "conflicted peer" ? 7 : 1),
       deps: {
         ...deps,
         // The preview leaves room for only two of the three 8 MiB replies.
@@ -424,7 +433,13 @@ describe("correlation while disabled", () => {
       const input = { chain, itemsById, timeZoneMode: "utc" as const, scope: null, edgeInput: model, gaps, scan, unplaced };
       expect(chainCopyText({ ...input, privacy: "full" })).toContain(message);
       const masked = chainCopyText({ ...input, privacy: "masked" });
-      if (dropped === "reverse enrollment key") {
+      if (conflict) {
+        expect(itemsById.has("item-6")).toBe(false);
+        expect(result.current.linkPartners.has("item-6")).toBe(false);
+        const other = requireFixture(model.chains.find((row) => row.memberIds.includes("item-5")));
+        expect.soft(chainCopyText({ ...input, chain: other, privacy: "masked" })).toContain(unrelated);
+      }
+      if (dropped !== "unrelated edge") {
         expect.soft(masked.toLowerCase()).not.toContain(guid);
         expect.soft(masked).toContain("Result 0x80070005 for [redacted]");
       } else {
