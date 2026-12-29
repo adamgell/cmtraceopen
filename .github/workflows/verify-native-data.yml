@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c41862cd5ab05eaa166602c811469ca055d9b814
+          ref: d2192bc37c9a5dfca46d7d37496bba7f36ffd08f
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
@@ -35,8 +35,7 @@ jobs:
       - name: Check formatting and native contracts
         run: |
           cargo fmt --all -- --check
-          cargo test --locked -p cmtrace-open --lib event_log::parser::tests::file_identity
-          cargo test --locked -p cmtrace-open --test security_dependencies
+          cargo test --locked -p cmtrace-open --test dsregcmd_export_boundary
       - name: Capture and verify synthetic replies
         run: |
           node e2e/fixtures/capture-dsregcmd-replies.mjs
