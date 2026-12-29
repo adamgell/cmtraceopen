@@ -23,10 +23,10 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin \
-            5519abbe48bc8f6df846a391582c99247e871600 \
-            804f5f8214b59e7c991a430415c9c41fbe580999
-          git diff --binary 5519abbe48bc8f6df846a391582c99247e871600 804f5f8214b59e7c991a430415c9c41fbe580999 -- src | git apply --index --3way
-          [[ "$(git write-tree)" == 8339043d541b5dbb94c774d71dc45eba022594af ]]
+            7d308a5eff85a55f957562b79b597ad9a276c09d \
+            bcac683c7de3d0f5207e60606278d3c7ce8a0295
+          git diff --binary 7d308a5eff85a55f957562b79b597ad9a276c09d bcac683c7de3d0f5207e60606278d3c7ce8a0295 -- src | git apply --index --3way
+          [[ "$(git write-tree)" == 582cb206e07b3922c8328c5ec6d7eab57d5a2937 ]]
           git diff --cached --check
           git diff --exit-code --
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -41,6 +41,6 @@ jobs:
       - name: Check e2e TypeScript
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.e2e.json
-      - name: Check archive and Table actions
+      - name: Check submitted event identity
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EventLogWorkspace.test.tsx src/workspaces/event-log/evtx-grouping.test.ts src/workspaces/event-log/EvtxGroupedView.test.tsx src/workspaces/event-log/EvtxUnplacedList.test.tsx src/workspaces/event-log/UnifiedTimelineView.test.tsx src/workspaces/event-log/EvtxInsightsRail.test.tsx src/workspaces/event-log/evtx-unplaced.test.ts
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EventLogWorkspace.correlation.test.tsx src/workspaces/event-log/useEvtxCorrelation.test.tsx src/workspaces/event-log/EvtxCorrelationView.test.tsx src/workspaces/event-log/evtx-correlation-load.test.ts src/workspaces/event-log/evtx-origin-scope.test.ts src/workspaces/event-log/evtx-origin-links.test.ts src/workspaces/event-log/evtx-origin-record.test.ts src/workspaces/event-log/evtx-detail-context-model.test.ts
