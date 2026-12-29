@@ -19,7 +19,7 @@ import {
 } from "../../lib/commands";
 import { projectDiagnosisCoverageGaps } from "../../lib/diagnosis-coverage-transport";
 import { cancelActiveLoad, retainedTailChannels, sourceKeyOf, useEvtxStore, type EvtxSourceMode } from "./evtx-store";
-import { useLogStore } from "../../stores/log-store";
+import { useAnalysisLogEntries } from "./use-analysis-log-entries";
 import { useUiStore } from "../../stores/ui-store";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import type { LogEntry } from "../../types/log";
@@ -58,11 +58,9 @@ import {
 import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
-  selectAnalysisLogEntries,
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
-import { scopeLogEntries } from "./unified-timeline";
 import { coverageInputKeys, mergeDiagnosisCoverageGaps } from "./evtx-coverage";
 import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
@@ -285,55 +283,15 @@ export function EventLogWorkspace() {
   const isLoading = useEvtxStore((s) => s.isLoading);
   const loadError = useEvtxStore((s) => s.loadError);
   const clearError = useEvtxStore((s) => s.deferredClearError);
-  const logEntries = useLogStore((s) => s.entries);
-  const activeLogSource = useLogStore((s) => s.activeSource);
-  const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
-  // A text-log load moves `activeSource` and `entries` in separate steps (a folder load moves the
-  // source before it parses), so scoping the entries mid-load can drop logs that are about to be
-  // replaced. No session is built from that state.
-  const logStoreLoading = useLogStore((s) => s.isLoading);
-  const currentPlatform = useUiStore((s) => s.currentPlatform);
-  const scopedLogEntries = useMemo(
-    () =>
-      scopeLogEntries(
-        logEntries,
-        activeLogSource,
-        logSourceOpenMode,
-        currentPlatform,
-      ),
-    [logEntries, activeLogSource, logSourceOpenMode, currentPlatform],
-  );
+  const {
+    scopedLogEntries, analysisLogEntries, sourceScoped, untimedLogCount, logStoreLoading,
+    filterSearch, quickFilter, timeRange, timeZoneMode, columnOrder,
+  } = useAnalysisLogEntries();
   const records = useEvtxStore((s) => s.records);
   const selectedChannels = useEvtxStore((s) => s.selectedChannels);
   const filterLevels = useEvtxStore((s) => s.filterLevels);
   const filterEventIds = useEvtxStore((s) => s.filterEventIds);
-  const filterSearch = useEvtxStore((s) => s.filterSearch);
-  const quickFilter = useEvtxStore((s) => s.quickFilter);
-  const timeRange = useEvtxStore((s) => s.timeRange);
   const recordScope = useEvtxStore((s) => s.recordScope);
-  const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
-  const columnOrder = useEvtxStore((s) => s.columnConfig.order);
-  const { entries: filteredEntries, sourceScoped } = useMemo(
-    () => selectAnalysisLogEntries(scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode),
-    [scopedLogEntries, filterSearch, quickFilter, columnOrder, timeZoneMode],
-  );
-  const { analysisLogEntries, untimedLogCount } = useMemo(() => {
-    if (timeRange === null || filteredEntries.length === 0) {
-      return { analysisLogEntries: filteredEntries, untimedLogCount: 0 };
-    }
-    const analysisLogEntries: LogEntry[] = [];
-    let untimedLogCount = 0;
-    for (const entry of filteredEntries) {
-      // A merge timestamp can come from a neighbouring line. Only the line's own clock places it.
-      const { timestamp } = entry;
-      if (timestamp === null || !Number.isFinite(timestamp)) {
-        untimedLogCount += 1;
-      } else if (timestamp >= timeRange.startMs && timestamp < timeRange.endMs) {
-        analysisLogEntries.push(entry);
-      }
-    }
-    return { analysisLogEntries, untimedLogCount };
-  }, [filteredEntries, timeRange]);
   const analysisEntries = useStableRecordMembership(analysisLogEntries);
   // Even if every line matches, a source or time filter changes the diagnosis scope.
   const logsScoped = analysisEntries.length > 0 && (sourceScoped || timeRange !== null);

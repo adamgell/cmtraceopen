@@ -12,7 +12,7 @@ import { getLogListMetrics } from "../../lib/log-accessibility";
 import { getThemeById } from "../../lib/themes";
 import { ChannelClearControls, ChannelClearDialog } from "./ChannelClearControls";
 import { useChannelClear } from "./use-channel-clear";
-import { useLogStore } from "../../stores/log-store";
+import { useAnalysisLogEntries } from "./use-analysis-log-entries";
 import { useUiStore } from "../../stores/ui-store";
 import { cancelActiveLoad, channelCanHoldEvents, eligibleSelectedChannels, isEventLogSourceClearing, useEvtxStore } from "./evtx-store";
 import {
@@ -39,7 +39,7 @@ import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens
 import { AddLogSourceControl } from "./AddLogSourceControl";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
-import { normalizeLogPath, scopeLogEntries } from "./unified-timeline";
+import { normalizeLogPath } from "./unified-timeline";
 import type { EvtxChannelInfo, EvtxTimeWindow } from "./types";
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -235,12 +235,7 @@ export function ChannelPicker() {
   const tailCoverageGaps = useEvtxStore((s) => s.tailCoverageGaps);
   const archiveMembers = useEvtxStore((s) => s.archiveMembers);
 
-  const logEntries = useLogStore((s) => s.entries);
-  const activeLogSource = useLogStore((s) => s.activeSource);
-  const logSourceOpenMode = useLogStore((s) => s.sourceOpenMode);
-  // A text-log load moves the source before the entries, so the list is not settled while it runs.
-  const logStoreLoading = useLogStore((s) => s.isLoading);
-  const currentPlatform = useUiStore((s) => s.currentPlatform);
+  const { analysisLogEntries, logSourceOpenMode, logStoreLoading } = useAnalysisLogEntries();
 
   const [search, setSearch] = useState("");
   // What the operator opened or closed by hand. Everything else follows the data: see below.
@@ -322,13 +317,9 @@ export function ChannelPicker() {
     );
   }, [model.textLogs, search]);
 
-  // The text logs the workspace hands to the analysis session, mirrored from its own scoping.
   const correlatingSources = useMemo(
-    () =>
-      summarizeLogSources(
-        scopeLogEntries(logEntries, activeLogSource, logSourceOpenMode, currentPlatform),
-      ),
-    [logEntries, activeLogSource, logSourceOpenMode, currentPlatform],
+    () => summarizeLogSources(analysisLogEntries),
+    [analysisLogEntries],
   );
 
   const rowMetrics = useMemo<RowMetrics>(
