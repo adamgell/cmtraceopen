@@ -26,10 +26,10 @@ jobs:
             9646df42101bce698232f83c94128249ae8c1a68 \
             eb3a902db3601302253b30cc9dd0754d363344fa \
             7d308a5eff85a55f957562b79b597ad9a276c09d \
-            59d16d5cf30753e904fe4d1e4b533a547753450d
+            f8107a22e0397b80d9b073b295aa37e7af70a7fd
           git diff --binary 9646df42101bce698232f83c94128249ae8c1a68 eb3a902db3601302253b30cc9dd0754d363344fa -- src | git apply --index
-          git diff --binary 7d308a5eff85a55f957562b79b597ad9a276c09d 59d16d5cf30753e904fe4d1e4b533a547753450d -- src | git apply --index
-          [[ "$(git write-tree)" == 311ab5a67442a9abf51fe31c6429fb6c531c8b55 ]]
+          git diff --binary 7d308a5eff85a55f957562b79b597ad9a276c09d f8107a22e0397b80d9b073b295aa37e7af70a7fd -- src | git apply --index
+          [[ "$(git write-tree)" == 3e2ebedae9e822cb2b554c66f7bccf61d5075015 ]]
           git diff --cached --check
           git diff --exit-code --
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
