@@ -25,8 +25,10 @@ import {
   loadCorrelationWindow,
   type CorrelationWindowDeps,
 } from "./evtx-correlation-window";
+import { eventItem, recordFor } from "./evtx-correlation-test-fixtures";
 import {
   DETAIL_CONTEXT_HALF_WIDTH_MS,
+  bindDetailContext,
   detailContextWidening,
   rankDetailContext,
 } from "./evtx-detail-context-model";
@@ -419,6 +421,36 @@ describe("what it asks for", () => {
       expect(loaded).toMatchObject({
         items: [], complete: false, windowItems: null, omittedItems: null,
         error: failure === "invalid" ? "invalid wider reply" : "The event-log analysis session changed while paging.",
+      });
+    }
+  });
+
+  it.each([
+    { probe: "narrow window", limit: 13, before: Array<number>(26).fill(CENTER - 1), after: [], claimant: 0 },
+    { probe: "skipped page", limit: 26, before: Array.from({ length: 51 }, (_, i) => CENTER - 51 + i),
+      after: [CENTER + 1], claimant: 64 },
+  ])("honors off-center ordinal claims when a $probe proves the nearest rows", async ({ limit, before, after, claimant }) => {
+    const timestamps = [...before, ...Array<number>(13).fill(CENTER), ...after];
+    const submitted = timestamps.map((timestampEpoch, i) => ({ ...recordFor(i + 1), timestampEpoch }));
+    const target = before.length + 12;
+    const visible = () => true;
+    for (const conflict of [false, true]) {
+      const engine = new FakeEngine({ timestamps });
+      timestamps.forEach((time, i) => {
+        const item = eventItem(i + 1, time);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        const inputOrdinal = conflict && i === claimant ? target : i;
+        engine.items[i] = { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+      const window = await engine.load({
+        halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, widening: detailContextWidening(visible), maxCalls: 2, limit,
+      });
+      expect(engine.pageCalls).toEqual(limit === 13 ? [] : [{ offset: 39, limit }]);
+      const ties = engine.items.slice(before.length, target + 1);
+      expect(window).toMatchObject({ calls: 2, halfWidthMs: 0, complete: true, error: null, items: ties });
+      expect(bindDetailContext(window, window.sessionKey, submitted, submitted, submitted[target] ?? null, visible)).toEqual({
+        rows: conflict ? ties.slice(0, 12) : [...ties.slice(0, 11), ties[12]],
+        nearestProven: true, selected: conflict ? null : ties[12],
       });
     }
   });

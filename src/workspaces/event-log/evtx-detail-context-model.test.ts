@@ -14,19 +14,23 @@ const status = { sessionId: "00000000-0000-4000-8000-000000000842", revision: 2 
 const widths = [5_000, 30_000, 120_000, 300_000];
 const visible = () => true;
 
-async function read(all: TimelineItem[], displayable: (item: TimelineItem) => boolean = visible, maxCalls = 6) {
+async function read(all: TimelineItem[], displayable: (item: TimelineItem) => boolean = visible,
+  maxCalls = 6, limit?: number) {
   const probes: number[] = [];
   const window = await loadCorrelationWindow({
-    status, centerMs: center, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, maxCalls,
+    status, centerMs: center, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, maxCalls, limit,
     isCancelled: () => false, widening: detailContextWidening(displayable),
     deps: {
-      queryWindow: async (_id, startMs, endMs) => {
+      queryWindow: async (_id, startMs, endMs, pageLimit) => {
         probes.push(endMs - center);
-        const items = all.filter(({ timestampMs }) => startMs <= timestampMs && timestampMs <= endMs);
-        return { ...status, startMs, endMs, items, totalItems: all.length,
-          offset: all.filter((item) => item.timestampMs < startMs).length,
-          windowItemsBeforeCenter: items.filter((item) => item.timestampMs < center).length,
-          windowItems: items.length, omittedItems: 0, nextOffset: null, serializedBytes: 4_096 };
+        const rows = all.filter(({ timestampMs }) => startMs <= timestampMs && timestampMs <= endMs);
+        const offset = all.filter((item) => item.timestampMs < startMs).length;
+        const items = rows.slice(0, pageLimit);
+        const omittedItems = rows.length - items.length;
+        return { ...status, startMs, endMs, items, totalItems: all.length, offset,
+          windowItemsBeforeCenter: rows.filter((item) => item.timestampMs < center).length,
+          windowItems: rows.length, omittedItems, nextOffset: omittedItems ? offset + items.length : null,
+          serializedBytes: 4_096 };
       },
     },
   });
@@ -85,6 +89,30 @@ describe("Details binding to session inputs", () => {
         });
       },
     );
+
+    it.each([
+      ["archive", true], ["archive", false], ["event", true], ["event", false],
+    ] as const)("checks a discarded wider claim for the selected %s (same position: %s)", async (kind, same) => {
+      const input = kind === "archive" ? row : selected;
+      const kept = kind === "archive" ? log : occurrence(2);
+      const records = [
+        { ...selected, id: 1, timestampEpoch: center - 12_000 },
+        { ...selected, id: 2, timestampEpoch: center - 11_000 },
+        input,
+      ];
+      const all = [
+        { ...occurrence(same ? 2 : 0), timestampMs: center - 12_000 },
+        { ...occurrence(1), timestampMs: center - 11_000 },
+        kept,
+      ];
+      const { window, probes } = await read(all, visible, 2, 1);
+      expect(probes).toEqual([5_000, 30_000]);
+      expect(window).toMatchObject({ calls: 2, stoppedBy: "callLimit", halfWidthMs: 5_000,
+        complete: true, windowItems: 1, omittedItems: 0, items: [kept] });
+      expect(bindDetailContext(window, window.sessionKey, records, records, input, visible)).toEqual({
+        rows: [kept], nearestProven: false, selected: same ? null : kept,
+      });
+    });
 
     it.each([false, true])("counts duplicate log origins before filtering (hidden duplicate: %s)", async (hidden) => {
       const duplicate = { ...log, origin: { ...logOrigin } };
