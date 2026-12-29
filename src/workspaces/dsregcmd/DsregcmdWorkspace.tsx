@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactElement,
 } from "react";
 import { Button, Textarea, tokens } from "@fluentui/react-components";
 import { ArrowLeft16Regular } from "@fluentui/react-icons";
@@ -372,8 +373,20 @@ export function DsregcmdWorkspace() {
     }
   };
 
+  const withPrivacyDialog = (content: ReactElement) => (
+    <>
+      {content}
+      <ExportPrivacyDialog request={hasResult && statusExport ? {
+        title: statusExport.action === "copy" ? "Copy status text" : "Save status text",
+        returnFocusTo: statusExport.trigger,
+        onCancel: () => setStatusExport(null),
+        onChoose: (privacy) => void exportStatusText(privacy),
+      } : null} />
+    </>
+  );
+
   if (!result && isAnalyzing) {
-    return (
+    return withPrivacyDialog(
       <EmptyWorkspace
         title="Analyzing dsregcmd source"
         body={
@@ -385,7 +398,7 @@ export function DsregcmdWorkspace() {
   }
 
   if (!result && analysisState.phase === "error") {
-    return (
+    return withPrivacyDialog(
       <EmptyWorkspace
         title="dsregcmd analysis failed"
         body={
@@ -397,7 +410,7 @@ export function DsregcmdWorkspace() {
   }
 
   if (!result) {
-    return (
+    return withPrivacyDialog(
       <EmptyWorkspace
         title="No dsregcmd source loaded"
         body="Use the toolbar actions to analyze dsregcmd /status output. Open a bundle root, its evidence folder, or its command-output folder, or run a live capture that stages dsregcmd and registry evidence together."
@@ -417,7 +430,7 @@ export function DsregcmdWorkspace() {
     confidence: result.derived.captureConfidence,
     reason: result.derived.captureConfidenceReason,
   };
-  return (
+  return withPrivacyDialog(
     <div
       style={{
         display: "flex",
@@ -851,14 +864,6 @@ export function DsregcmdWorkspace() {
         </SectionFrame>
         </div>
       </div>
-      )}
-      {statusExport && (
-        <ExportPrivacyDialog
-          title={statusExport.action === "copy" ? "Copy status text" : "Save status text"}
-          returnFocusTo={statusExport.trigger}
-          onCancel={() => setStatusExport(null)}
-          onChoose={(privacy) => void exportStatusText(privacy)}
-        />
       )}
       <div role="status" aria-live="polite" style={{ flexShrink: 0 }}>
         {!showEventLogs && exportStatus && (

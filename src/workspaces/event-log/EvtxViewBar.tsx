@@ -7,7 +7,6 @@
  * show/hide chooser plus reset and reorder, and Export keeps its single-flight guard and abort.
  */
 import {
-  type ComponentProps,
   useId,
   useLayoutEffect,
   useMemo,
@@ -55,7 +54,7 @@ import {
   type FluentIcon,
 } from "@fluentui/react-icons";
 import { save } from "@tauri-apps/plugin-dialog";
-import { ExportPrivacyDialog, type ExportPrivacy } from "../../components/dialogs/ExportPrivacyDialog";
+import { ExportPrivacyDialog, type ExportPrivacy, type ExportPrivacyRequest } from "../../components/dialogs/ExportPrivacyDialog";
 import { writeEventLogMarkdownReport } from "../../lib/commands";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useLogStore } from "../../stores/log-store";
@@ -308,7 +307,7 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
   const [exportError, setExportError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const exportAbortRef = useRef<AbortController | null>(null);
-  const [privacyDialog, setPrivacyDialog] = useState<ComponentProps<typeof ExportPrivacyDialog> | null>(null);
+  const [privacyDialog, setPrivacyDialog] = useState<ExportPrivacyRequest | null>(null);
   // Claim the export synchronously across the privacy choice, native picker and writer.
   const exportPendingRef = useRef(false);
   const [reportStage, setReportStage] = useState<"dialog" | "rendering" | "writing" | null>(null);
@@ -941,7 +940,7 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
       )}
       {/* The dialog already announces the outcome. Keep the toast and report export region quiet. */}
       <Toaster toasterId={subsetToasterId} announce={() => undefined} />
-      {privacyDialog && <ExportPrivacyDialog {...privacyDialog} />}
+      <ExportPrivacyDialog request={privacyDialog} />
       {subsetPlan !== null && (
         <EvtxExportSubsetDialog
           plan={subsetPlan}
