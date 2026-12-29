@@ -1227,8 +1227,9 @@ describe("the Correlation view in the workspace", () => {
     const first = recordFor(1);
     const second = recordFor(2);
     const other = recordFor(3);
+    const unrelated = { ...recordFor(4), provider: "Independent Provider" };
     const hidden = { ...first, id: 8, level: "Warning" as const };
-    const records = [second, first, other];
+    const records = [second, first, other, unrelated];
     const { columnConfig } = useEvtxStore.getState();
     useEvtxStore.setState({
       records: [hidden, ...records], filterLevels: new Set(["Information"]),
@@ -1245,6 +1246,8 @@ describe("the Correlation view in the workspace", () => {
     const result = requireFixture(links());
     expect(mocks.buildAnalysis.mock.calls[0]![0].records).toEqual(records);
     expect.soft(recordLinkStatus(result, first)).toEqual({ kind: "unknown" });
+    expect.soft(recordLinkStatus(result, second)).toEqual({ kind: "linked", count: 1, atLeast: false });
+    expect.soft(recordLinkStatus(result, unrelated)).toEqual({ kind: "none" });
     expect(result.counts.has(hidden)).toBe(false);
 
     fireEvent.click(tab("Correlation"));
