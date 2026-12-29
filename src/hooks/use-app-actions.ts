@@ -648,14 +648,17 @@ export function useAppActions(): AppActionHandlers {
       return;
     }
 
-    const current = useDsregcmdStore.getState();
-    if (
-      current.resultRevision !== resultRevision ||
-      current.sourceContext.bundlePath !== dsregcmdBundlePath ||
-      current.sourceContext.evidenceFilePath !== evidenceFilePath ||
-      current.rawInput !== rawInput ||
-      current.result !== result
-    ) {
+    const isCurrent = () => {
+      const current = useDsregcmdStore.getState();
+      return (
+        current.resultRevision === resultRevision &&
+        current.sourceContext.bundlePath === dsregcmdBundlePath &&
+        current.sourceContext.evidenceFilePath === evidenceFilePath &&
+        current.rawInput === rawInput &&
+        current.result === result
+      );
+    };
+    if (!isCurrent()) {
       return;
     }
 
@@ -664,6 +667,9 @@ export function useAppActions(): AppActionHandlers {
       destinationPath,
       expected,
     );
+    if (!isCurrent()) {
+      return;
+    }
     try {
       await revealInFileManager(exported.bundlePath);
     } catch {

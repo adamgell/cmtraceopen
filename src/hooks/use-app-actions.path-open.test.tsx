@@ -137,6 +137,43 @@ describe("openPathForActiveWorkspace dsregcmd", () => {
       expect(revealInFileManager).not.toHaveBeenCalled();
     });
 
+    it.each(["replaced", "cleared"])(
+      "does not reveal the old folder when the source is %s during the native write",
+      async (change) => {
+        vi.mocked(open).mockResolvedValueOnce(destination);
+        let finishWrite!: () => void;
+        const writing = new Promise<void>((resolve) => {
+          finishWrite = resolve;
+        });
+        exportDsregcmdShareableBundle.mockImplementationOnce(async () => {
+          await writing;
+          return { bundlePath: exportedPath };
+        });
+        const { result } = renderHook(() => useAppActions());
+
+        await act(async () => {
+          const pending = result.current.exportDsregcmdBundle();
+          await vi.waitFor(expectAnalyzedExport);
+          if (change === "cleared") {
+            useDsregcmdStore.getState().clear();
+          } else {
+            const path = "C:/Evidence/new";
+            useDsregcmdStore.getState().setResults(rawInput, analysisResult(), {
+              ...sourceContext("file"),
+              source: { kind: "folder", path },
+              bundlePath: path,
+              evidenceFilePath: `${path}/dsregcmd-status.txt`,
+            });
+          }
+          finishWrite();
+          await expect(pending).resolves.toBeUndefined();
+        });
+
+        expect(exportDsregcmdShareableBundle).toHaveBeenCalledOnce();
+        expect(revealInFileManager).not.toHaveBeenCalled();
+      },
+    );
+
     it("exports and reveals the bundle when the result stays current", async () => {
       vi.mocked(open).mockResolvedValueOnce(destination);
       const { result } = renderHook(() => useAppActions());
