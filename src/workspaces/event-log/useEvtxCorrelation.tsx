@@ -315,6 +315,8 @@ const EMPTY_RUN: RunState = {
 /** What a session has already given, so toggling `needItems` does not reload the edges. */
 interface SessionCache {
   page: EventLogAnalysisTimelinePage;
+  /** Only disputed rows from this bounded first page survive a detail retry. */
+  disputedRows?: UnplacedListInput["disputedRows"];
   edges?: LoadedEdges & { remainingBytes: number };
   counts?: ModelState & { sourceBytes: number };
   items?: LoadedLinkedItems;
@@ -540,7 +542,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             : 0;
           const fits = sourceBytes <= loadedEdges.remainingBytes;
           if (preview.length) {
-            const { disputedRows } = conflictingOriginIds(initialPage.items, preview);
+            const disputedRows = cache.disputedRows ?? conflictingOriginIds(initialPage.items, preview).disputedRows;
             if (disputedRows.size) unplacedList.disputedRows = disputedRows;
           }
           counts = {
@@ -653,8 +655,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           unplaced.unplacedIds.delete(timelineOriginId(origin));
         }
         const { duplicateOriginIds, disputedIds, disputedRows } = conflictingOriginIds(
-          resolvedItems, initialPage.unplacedPreview, initialPage.items, linked.pendingOrdinals,
+          resolvedItems, initialPage.unplacedPreview, initialPage.items, linked.pendingOrdinals, counts.unplacedList.disputedRows,
         );
+        if (disputedRows.size) {
+          cache.disputedRows = disputedRows;
+          counts = { ...counts, unplacedList: { ...counts.unplacedList, disputedRows } };
+          cache.counts = counts;
+        }
         const origins = originLookup(resolvedItems, resolvedUnplaced);
         const unambiguousItems = resolvedItems.filter(
           ({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))),
@@ -695,11 +702,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             error: linked.error,
           },
           unplaced,
-          unplacedList: disputedRows.size ? { ...counts.unplacedList, disputedRows } : counts.unplacedList,
+          unplacedList: counts.unplacedList,
           linkPartners: linkPartnerCounts(full.linkedPairs),
         };
         cache.detail = detail;
-        update({ detail, phase: "ready", nextScan: null, error: null });
+        update({ counts, detail, phase: "ready", nextScan: null, error: null });
       } catch (error) {
         // Cancellation is the only expected throw; anything else is shown, not swallowed.
         if (cancelled() || error instanceof CorrelationLoadCancelled) return;

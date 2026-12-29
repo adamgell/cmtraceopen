@@ -556,21 +556,32 @@ describe("UnifiedTimelineView", () => {
     it("withdraws an open untimed original when a later visible page claims its record position", async () => {
       const placed = timeline.items[0];
       if (placed.origin.kind !== "event") throw new Error("Expected the placed event fixture");
+      const distantOffset = (EVENT_LOG_TIMELINE_CACHE_RADIUS + 1) * EVENT_LOG_TIMELINE_PAGE_SIZE;
+      virtualWindow.size = 2;
       const props = timelineSessionProps({ ...timeline,
         items: [{ ...placed, origin: { ...placed.origin, inputOrdinal: 1 } }],
         unplaced: [projected],
-      }, 2);
+      }, distantOffset + 1);
       const request = deferred<ReturnType<typeof timelinePage>>();
       const next = timelinePage(props.status, 1);
+      next.items = next.items.slice(0, 1);
+      next.nextOffset = 2;
       next.items[0].origin = { ...placed.origin, inputOrdinal: 0, recordId: 1235,
         stableId: placed.origin.stableId.replace("record1234", "record1235") };
-      props.loadPage.mockReturnValue(request.promise);
+      const distant = timelinePage(props.status, distantOffset);
+      distant.items[0].origin = { ...placed.origin, inputOrdinal: distantOffset + 1,
+        recordId: 1234 + distantOffset,
+        stableId: placed.origin.stableId.replace("record1234", `record${1234 + distantOffset}`) };
+      props.loadPage.mockReturnValueOnce(request.promise).mockResolvedValueOnce(distant)
+        .mockReturnValue(deferred<ReturnType<typeof timelinePage>>().promise);
       const timed = { ...record, id: 2, timestampEpoch: placed.timestampMs, message: placed.message,
         provider: placed.origin.provider, channel: placed.origin.channel, eventId: placed.origin.eventId,
         computer: placed.origin.machine ?? "" };
-      const later = { ...timed, id: 3, eventRecordId: 1235, eventRecordIdText: "1235",
-        timestampEpoch: next.items[0].timestampMs, message: next.items[0].message };
-      const { container } = render(<UnifiedTimelineView {...props} inputRecords={[record, timed, later]} />);
+      const inputRecords = [record, timed, ...Array.from({ length: distantOffset }, (_, index) => ({
+        ...timed, id: index + 3, eventRecordId: 1235 + index, eventRecordIdText: String(1235 + index),
+        timestampEpoch: index + 2, message: `Paged event ${index + 2}`,
+      }))];
+      const { container, rerender } = render(<UnifiedTimelineView {...props} inputRecords={inputRecords} />);
       expect(props.loadPage).toHaveBeenCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
       fireEvent.click(screen.getByRole("button", action));
       expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(record.message);
@@ -579,11 +590,40 @@ describe("UnifiedTimelineView", () => {
         request.resolve(next);
         await request.promise;
       });
+      const expectWithheld = () => {
+        expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+        expect(screen.queryByRole("button", { name: /full message/i })).toBeNull();
+        expect(screen.getByText(projected.message)).toBeVisible();
+        expect(container.textContent).not.toContain(record.message);
+      };
       expect(await screen.findByText(next.items[0].message)).toBeVisible();
-      expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
-      expect(screen.queryByRole("button", { name: /full message/i })).toBeNull();
-      expect(screen.getByText(projected.message)).toBeVisible();
-      expect(container.textContent).not.toContain(record.message);
+      expectWithheld();
+
+      virtualWindow.start = distantOffset;
+      rerender(<UnifiedTimelineView {...props} inputRecords={inputRecords} />);
+      expect(await screen.findByText(distant.items[0].message)).toBeVisible();
+      expect(props.loadPage).toHaveBeenLastCalledWith(distantOffset, EVENT_LOG_TIMELINE_PAGE_SIZE);
+      expectWithheld();
+
+      virtualWindow.start = 1;
+      virtualWindow.size = 1;
+      rerender(<UnifiedTimelineView {...props} inputRecords={inputRecords} />);
+      await waitFor(() => expect(props.loadPage).toHaveBeenCalledTimes(3));
+      expect(props.loadPage).toHaveBeenLastCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
+      expectWithheld();
+
+      virtualWindow.start = 0;
+      const fresh = { ...props.initialPage, items: [...props.initialPage.items],
+        unplacedPreview: [{ ...projected, origin: { ...projected.origin } }] };
+      rerender(<UnifiedTimelineView {...props} initialPage={fresh} inputRecords={inputRecords} />);
+      expect(screen.getByText(placed.message)).toBeVisible();
+      expectWithheld();
+
+      const status = { ...props.status, revision: props.status.revision + 1, totalItems: 1, eventItems: 1 };
+      rerender(<UnifiedTimelineView {...props} status={status} initialPage={{ ...fresh, ...status, nextOffset: null }}
+        inputRecords={[record, timed]} />);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(record.message);
     });
 
     it("withholds untimed event text when a placed event claims its record position", () => {

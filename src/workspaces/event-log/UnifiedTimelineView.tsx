@@ -12,7 +12,7 @@ import { LOG_MONOSPACE_FONT_FAMILY, LOG_UI_FONT_FAMILY, getLogListMetrics } from
 import { useUiStore } from "../../stores/ui-store";
 import { buildCorrelationChains, timelineEdgeStrength } from "./evtx-correlation-chains";
 import { formatEventTime } from "./evtx-time";
-import { conflictingOriginIds, knownTotal } from "./evtx-correlation-load";
+import { knownTotal } from "./evtx-correlation-load";
 import { useEvtxStore } from "./evtx-store";
 import { useUnifiedTimelinePaging, type UnifiedTimelineSource } from "./useUnifiedTimelinePaging";
 import {
@@ -83,7 +83,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
   const lastVirtualIndex =
     virtualRows[virtualRows.length - 1]?.index ?? firstVirtualIndex;
 
-  const { initialPage, failedPage, retry, itemAt } = useUnifiedTimelinePaging({
+  const { initialPage, failedPage, retry, itemAt, hasPlacedClaim } = useUnifiedTimelinePaging({
     ...source,
     firstVirtualIndex,
     lastVirtualIndex,
@@ -118,13 +118,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
     unplacedCount === 0
       ? null
       : `${unplacedCount.toLocaleString()} timeline ${unplacedCount === 1 ? "item" : "items"} could not be placed: no timestamp`;
-  const conflicts = useMemo(() => {
-    const { items, unplaced } = previewTimeline;
-    if (!unplaced.length) return conflictingUnplacedInputs(unplaced);
-    const { disputedRows } = conflictingOriginIds(items, unplaced);
-    for (const row of conflictingUnplacedInputs(unplaced)) disputedRows.add(row);
-    return disputedRows;
-  }, [previewTimeline]);
+  const conflicts = useMemo(() => conflictingUnplacedInputs(previewTimeline.unplaced), [previewTimeline.unplaced]);
   const unplacedPreview = previewTimeline.unplaced.slice(
     0,
     EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,
@@ -136,7 +130,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
     const current = !pending && status?.finalized && initialPage?.offset === 0;
     return (
       <div style={{ minWidth: 0, flex: "1 1 100%", color: tokens.colorNeutralForeground1 }}>
-        {current && !conflicts.has(row) ? (
+        {current && !conflicts.has(row) && !hasPlacedClaim(row) ? (
           <FullMessage key={`${status?.sessionId}:${status?.revision}`}
             row={row} records={records} entries={inputEntries} fitToContainer />
         ) : messagePreview(row.message)}

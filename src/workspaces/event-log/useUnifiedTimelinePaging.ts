@@ -5,8 +5,9 @@ import {
   EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
   EVENT_LOG_TIMELINE_PAGE_SIZE,
+  EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,
 } from "./evtx-timeline-paging";
-import type { TimelineItem } from "./unified-timeline";
+import type { TimelineItem, UnplacedItem } from "./unified-timeline";
 
 export const EVENT_LOG_TIMELINE_CACHE_RADIUS = 1;
 
@@ -157,6 +158,22 @@ export interface UnifiedTimelineSource {
   ) => Promise<EventLogAnalysisTimelinePage>;
 }
 
+function unplacedRecordOrdinal({ origin, logInput }: UnplacedItem) {
+  return origin.kind === "event" ? origin.inputOrdinal
+    : logInput?.kind === "record" ? logInput.ordinal : undefined;
+}
+
+function placedClaims(watched: ReadonlySet<number>, items: readonly TimelineItem[]) {
+  const claims = new Set<number>();
+  if (watched.size === 0) return claims;
+  for (const { origin } of items) {
+    if (origin.kind === "event" && origin.inputOrdinal !== undefined && watched.has(origin.inputOrdinal)) {
+      claims.add(origin.inputOrdinal);
+    }
+  }
+  return claims;
+}
+
 /** Page the inclusive virtual range for the current analysis session. */
 export function useUnifiedTimelinePaging({
   status = null,
@@ -191,7 +208,20 @@ export function useUnifiedTimelinePaging({
     return { sessionId, sessionRevision, pages, nextOffset };
   }, [sessionId, sessionRevision, initialItems, initialOffset, initialBytes, nextOffset]);
 
+  const unplaced = initialPage?.unplacedPreview;
+  const watched = useMemo(() => {
+    const ordinals = new Set<number>();
+    for (const row of unplaced?.slice(0, EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT) ?? []) {
+      const ordinal = unplacedRecordOrdinal(row);
+      if (ordinal !== undefined) ordinals.add(ordinal);
+    }
+    return ordinals;
+  }, [unplaced]);
+  const initialClaims = useMemo(() => placedClaims(watched, initialItems ?? []), [watched, initialItems]);
+  const watchedRef = useRef(watched);
+  const [observedClaims, setObservedClaims] = useState<ReadonlySet<number>>(initialClaims);
   const [activeSeed, setActiveSeed] = useState(seed);
+  const sameRevision = activeSeed.sessionId === sessionId && activeSeed.sessionRevision === sessionRevision;
   const [cachedPages, setLoadedPages] = useState(seed.pages);
   const [cachedFailure, setFailedPage] = useState<{
     offset: number;
@@ -220,6 +250,21 @@ export function useUnifiedTimelinePaging({
     timer: number;
   } | null>(null);
   const [requestRevision, setRequestRevision] = useState(0);
+
+  // Replacing the first page can release cached rows without resolving an observed conflict.
+  useEffect(() => {
+    watchedRef.current = watched;
+    setObservedClaims((previous) => {
+      if (!sameRevision) return initialClaims;
+      if (unplaced === undefined) return previous;
+      const next = new Set(initialClaims);
+      for (const ordinal of previous) {
+        if (watched.has(ordinal)) next.add(ordinal);
+      }
+      return next.size === previous.size && [...next].every((ordinal) => previous.has(ordinal))
+        ? previous : next;
+    });
+  }, [sameRevision, unplaced, watched, initialClaims]);
 
   useEffect(() => {
     continuationOffsetRef.current = seed.nextOffset;
@@ -344,6 +389,11 @@ export function useUnifiedTimelinePaging({
         if (page.offset !== offset) {
           throw new Error("The event-log analysis returned the wrong timeline page.");
         }
+        // A validated claim survives eviction, even if the viewport moved during this request.
+        const claims = placedClaims(watchedRef.current, page.items);
+        if (claims.size > 0) {
+          setObservedClaims((previous) => new Set([...previous, ...claims]));
+        }
         const currentWindow = retentionWindowRef.current;
         if (
           page.offset + page.items.length <= currentWindow.start ||
@@ -445,6 +495,11 @@ export function useUnifiedTimelinePaging({
     initialPage,
     failedPage,
     retry,
+    hasPlacedClaim: (row: UnplacedItem) => {
+      const ordinal = unplacedRecordOrdinal(row);
+      return ordinal !== undefined &&
+        (initialClaims.has(ordinal) || (sameRevision && observedClaims.has(ordinal)));
+    },
     itemAt: (index: number) => timelinePageCacheItem(loadedPages, index),
   };
 }

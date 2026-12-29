@@ -364,6 +364,7 @@ export function conflictingOriginIds(
   unplaced: readonly UnplacedItem[] = [],
   preview: readonly TimelineItem[] = [],
   pendingOrdinals?: ReadonlySet<number>,
+  previousDisputes?: ReadonlySet<UnplacedItem>,
 ) {
   const seen = new Set<string>();
   const owners = new Map<number, string>();
@@ -397,7 +398,7 @@ export function conflictingOriginIds(
     }
   }
   // Check placement before adding untimed owners, even for a matching stable ID.
-  const disputedRows = new Set<UnplacedItem>();
+  const disputedRows = new Set<UnplacedItem>(previousDisputes);
   for (const row of unplaced) {
     const { origin, logInput } = row;
     const ordinal = origin.kind === "event" ? origin.inputOrdinal
@@ -407,7 +408,13 @@ export function conflictingOriginIds(
       veto(ordinal);
     }
   }
-  unplaced.forEach(visit);
+  for (const row of unplaced) {
+    const ordinal = row.origin.kind === "event" ? row.origin.inputOrdinal : undefined;
+    const repeated = ordinal !== undefined && owners.has(ordinal);
+    visit(row);
+    // Untimed occurrences are distinct submissions even when their stable IDs match.
+    if (ordinal !== undefined && (repeated || disputedRows.has(row))) veto(ordinal);
+  }
   // An archive claim can also dispute an untimed event anywhere in the preview.
   for (const { origin, logInput } of unplaced) {
     if (origin.kind === "log" && logInput?.kind === "record") veto(logInput.ordinal);
