@@ -1,0 +1,35 @@
+name: Check Portal parser
+
+on:
+  push:
+    branches: [codex/check-portal-356]
+    paths: [.github/workflows/check-portal.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  parser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c6916fc27e0587f98654f91218067c4330abed1c
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+        with:
+          toolchain: '1.98.1'
+          components: rustfmt
+      - name: Portal integration tests
+        run: cargo test --locked -p cmtraceopen-parser --test company_portal_macos_logs
+      - name: Portal unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p cmtraceopen-parser --lib intune::portal::macos::company_portal::logs
+      - name: Check formatting
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all -- --check
