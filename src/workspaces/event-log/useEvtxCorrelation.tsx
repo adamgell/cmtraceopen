@@ -73,7 +73,7 @@ import {
   type CorrelationGaps,
 } from "./evtx-correlation-gaps";
 import { linkPartnerCounts } from "./evtx-origin-links";
-import { originLookup, type OriginLookup } from "./evtx-origin-scope";
+import { markDisputedOrigins, originLookup, type OriginLookup } from "./evtx-origin-scope";
 import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
@@ -645,6 +645,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         const full = build(loadedEdges, unambiguousItems);
         const itemsById = itemsByOriginId(unambiguousItems);
         for (const [id, item] of itemsById) origins.set(id, item.origin);
+        markDisputedOrigins(origins, resolvedItems, initialPage.items, initialPage.unplacedPreview, linked.pendingOrdinals);
         const detail: ModelState = {
           builtFor: sessionKey,
           model: full,

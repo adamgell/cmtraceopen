@@ -347,6 +347,8 @@ export interface LoadedLinkedItems {
   notFoundIds: string[];
   /** IDs still awaiting a result, including any partially returned duplicate group. */
   pendingIds: string[];
+  /** Positions observed in validated but unretained event rows can only veto joins. */
+  pendingOrdinals: ReadonlySet<number>;
   complete: boolean;
   checkedIds: number;
   totalIds: number;
@@ -400,15 +402,28 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   let checkedIds = 0;
   let retainedBytes = 0;
 
+  const pendingOrdinals = new Set<number>();
+  function notePending(rows: readonly TimelineItem[], start = 0) {
+    for (let i = start; i < rows.length; i++) {
+      const origin = rows[i]?.origin;
+      if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
+        pendingOrdinals.add(origin.inputOrdinal);
+      }
+    }
+  }
+
   const result = (
     stoppedBy: LoadedLinkedItems["stoppedBy"] = null,
     error: string | null = null,
     complete = stoppedBy === null && checkedIds === ids.length,
-  ): LoadedLinkedItems => ({
-    items: retainedItems === items.length ? items : items.slice(0, retainedItems),
-    notFoundIds, complete, pendingIds: ids.slice(checkedIds),
-    checkedIds, totalIds: ids.length, retainedBytes, stoppedBy, error,
-  });
+  ): LoadedLinkedItems => {
+    notePending(items, retainedItems);
+    return {
+      items: retainedItems === items.length ? items : items.slice(0, retainedItems),
+      notFoundIds, complete, pendingIds: ids.slice(checkedIds), pendingOrdinals,
+      checkedIds, totalIds: ids.length, retainedBytes, stoppedBy, error,
+    };
+  };
   if (status === null || initialPage === null || !pageMatchesStatus(status, initialPage)) {
     return result(null, null, false);
   }
@@ -434,7 +449,10 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     const found = new Set(rows.map(({ origin }) => timelineOriginId(origin)));
     const missing = ids.filter((id) => !found.has(id));
     const bytes = new TextEncoder().encode(JSON.stringify({ items: rows, notFoundIds: missing })).length;
-    if (bytes > byteBudget) return result("budget");
+    if (bytes > byteBudget) {
+      notePending(rows);
+      return result("budget");
+    }
     absorb(rows, missing, bytes, ids.length);
     return result();
   }
@@ -496,7 +514,10 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
       ) {
         return result("error", "The event-log analysis returned an invalid origin lookup.");
       }
-      if (retainedBytes + page.serializedBytes > byteBudget) return result("budget");
+      if (retainedBytes + page.serializedBytes > byteBudget) {
+        notePending(page.items);
+        return result("budget");
+      }
       absorb(page.items, page.notFoundIds, page.serializedBytes, start + end, page.nextOccurrenceOffset);
       if (page.nextOffset === null) break;
       offset = page.nextOffset;

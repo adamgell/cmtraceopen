@@ -109,7 +109,13 @@ export function linkCountsByRecord(
       if (gap) unattributedGapOrigins++;
       continue;
     }
-    if (!Array.isArray(origin) && origin.kind === "log") continue;
+    if (!Array.isArray(origin)) {
+      if (origin.kind === "log") continue;
+      if (origin.kind === "disputed") {
+        for (const claim of origin.claims) markUnknown(claim, resolveOriginRecords(claim, index));
+        continue;
+      }
+    }
     const verified = Array.isArray(origin) ? null : soleRecordForOrigin(origin, index);
     if (verified) {
       // An unseen edge can veto an apparent link. A partial item scan only limits its count.
