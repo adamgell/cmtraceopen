@@ -20,6 +20,7 @@ import { useDsregcmdDerived } from "./use-dsregcmd-derived";
 import { DsregcmdEmptySourceActions } from "./DsregcmdToolbarAction";
 import { DsregcmdEventLogSurface } from "./DsregcmdEventLogSurface";
 import { redactDsregcmdStatusText, writeTextOutputFile } from "../../lib/commands";
+import { ExportPrivacyDialog, type ExportPrivacy } from "../../components/dialogs/ExportPrivacyDialog";
 import {
   formatBool,
   formatConfidenceLabel,
@@ -57,6 +58,10 @@ export function DsregcmdWorkspace() {
   const [exportStatus, setExportStatus] = useState<{
     tone: "success" | "error";
     message: string;
+  } | null>(null);
+  const [statusExport, setStatusExport] = useState<{
+    action: "copy" | "save";
+    trigger: HTMLElement | null;
   } | null>(null);
   const [showRawInput, setShowRawInput] = useState(false);
   const showNotReported = useDsregcmdStore((s) => s.showNotReported);
@@ -228,6 +233,7 @@ export function DsregcmdWorkspace() {
   }, [clearPendingScroll, hasResult, pendingScrollSection, showEventLogs]);
 
   useLayoutEffect(() => {
+    setStatusExport(null);
     setExportStatus(null);
   }, [result, resultRevision]);
 
@@ -280,28 +286,53 @@ export function DsregcmdWorkspace() {
     }
   };
 
-  const handleCopyStatus = async () => {
+  const requestStatusExport = (action: "copy" | "save", trigger: HTMLElement | null) => {
+    if (!result || !isCurrentAnalysis()) return;
     if (!rawInput.trim()) {
-      setExportError("No dsregcmd status text is available to copy.");
+      setExportError(`No dsregcmd status text is available to ${action}.`);
       return;
+    }
+    setExportStatus(null);
+    setStatusExport({ action, trigger });
+  };
+
+  const exportStatusText = async (privacy: ExportPrivacy) => {
+    setStatusExport(null);
+    if (!statusExport || !result || !isCurrentAnalysis()) return;
+    const { action } = statusExport;
+
+    let contents: string;
+    if (privacy === "full") {
+      contents = rawInput;
+    } else {
+      try {
+        contents = await redactDsregcmdStatusText(rawInput);
+        if (!isCurrentAnalysis()) return;
+        if (!contents?.trim()) {
+          setExportError("No masked dsregcmd status text was returned. Nothing was exported.");
+          return;
+        }
+      } catch {
+        setExportError("Could not mask dsregcmd status text. Nothing was exported.");
+        return;
+      }
     }
 
     try {
-      // The capture text is the analyzer's input, so it is the one value the
-      // workspace holds unprojected. The projection is asked for rather than
-      // applied here: masking at this call site is the per-lane hygiene rule
-      // issue #556 rejects.
-      const redacted = await redactDsregcmdStatusText(rawInput);
-      if (!isCurrentAnalysis()) return;
-      await writeText(redacted);
-      setExportSuccess("Copied dsregcmd status text to the clipboard.");
-    } catch (error) {
-      console.error("[dsregcmd] failed to copy raw status", { error });
-      setExportError(
-        error instanceof Error
-          ? error.message
-          : "Could not copy dsregcmd status text to the clipboard.",
-      );
+      if (action === "copy") {
+        await writeText(contents);
+        setExportSuccess(`Copied ${privacy} dsregcmd status text to the clipboard.`);
+        return;
+      }
+      const destination = await save({
+        defaultPath: `dsregcmd-status-${privacy}.txt`,
+        filters: [{ name: "Text", extensions: ["txt"] }],
+      });
+      if (!destination || !isCurrentAnalysis()) return;
+      await writeTextOutputFile(destination, contents);
+      setExportSuccess(`Saved ${privacy} dsregcmd status text.`);
+    } catch {
+      setExportError(`Could not ${action} ${privacy} dsregcmd status text.`);
     }
   };
 
@@ -451,7 +482,7 @@ export function DsregcmdWorkspace() {
             warningCount={warningCount}
             onCopySummary={handleCopySummary}
             onCopyJson={handleCopyJson}
-            onCopyStatus={handleCopyStatus}
+            onStatusExport={requestStatusExport}
             onSaveExport={handleSaveExport}
             onShowRawInput={() => {
               setShowRawInput(true);
@@ -765,7 +796,7 @@ export function DsregcmdWorkspace() {
             </Button>
             <Button
               appearance="secondary"
-              onClick={() => void handleCopyStatus()}
+              onClick={(event) => requestStatusExport("copy", event.currentTarget)}
             >
               Copy status text
             </Button>
@@ -780,6 +811,12 @@ export function DsregcmdWorkspace() {
               onClick={() => void handleSaveExport("json")}
             >
               Save JSON...
+            </Button>
+            <Button
+              appearance="secondary"
+              onClick={(event) => requestStatusExport("save", event.currentTarget)}
+            >
+              Save status text...
             </Button>
             <Button
               appearance="secondary"
@@ -814,6 +851,14 @@ export function DsregcmdWorkspace() {
         </SectionFrame>
         </div>
       </div>
+      )}
+      {statusExport && (
+        <ExportPrivacyDialog
+          title={statusExport.action === "copy" ? "Copy status text" : "Save status text"}
+          returnFocusTo={statusExport.trigger}
+          onCancel={() => setStatusExport(null)}
+          onChoose={(privacy) => void exportStatusText(privacy)}
+        />
       )}
       <div role="status" aria-live="polite" style={{ flexShrink: 0 }}>
         {!showEventLogs && exportStatus && (

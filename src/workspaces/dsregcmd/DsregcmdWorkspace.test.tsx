@@ -623,7 +623,7 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(controls.getByText("Export")).toBeVisible();
     for (const name of [
       "Copy JSON", "Copy status text", "Copy summary", "Save JSON...",
-      "Save summary...", "Show raw input",
+      "Save status text...", "Save summary...", "Show raw input",
     ]) {
       expect(controls.getByRole("button", { name })).toBeVisible();
     }
@@ -634,10 +634,8 @@ describe("DsregcmdWorkspace fixtures", () => {
 // Export boundary (issue #556)
 // ---------------------------------------------------------------------------
 
-/// The clipboard is one of the three egress points issue #556 names. The raw
-/// `dsregcmd /status` text has no projected form upstream of the workspace, so
-/// the copy path must ask the backend to project it; everything else the
-/// workspace copies is already projected by the crate before it arrives.
+// Only status text retains the original input. Masked requires native projection.
+// The analysis JSON and summary already contain projected data.
 const CLEARTEXT_STATUS = ` TenantId : 8f9b2b41-1c0d-4f3a-9a1b-7d2e5c6f8a90
  DeviceId : 4a1f7c2e-9b3d-4e5f-8a6b-1c2d3e4f5a6b
  Thumbprint : 8E1B0C4A5D6F70819A2B3C4D5E6F70819A2B3C4D
@@ -651,6 +649,104 @@ const PROJECTED_STATUS = ` TenantId : [tenant:2f1b8a6d5c4e3f20]
 `;
 
 describe("DsregcmdWorkspace export boundary", () => {
+  function expectNoExport() {
+    expect(invoke).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(writeText).not.toHaveBeenCalled();
+  }
+
+  async function openStatusChoice(trigger: HTMLElement) {
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: /status text/i });
+    const warning = /Full .*unmasked identifiers/i;
+    expect(dialog).toHaveAccessibleDescription(warning);
+    expect(within(dialog).getByText(warning)).toBeVisible();
+    const button = (name: string) => within(dialog).getByRole("button", { name });
+    expect(button("Masked")).toBeVisible();
+    expect(button("Full")).toBeVisible();
+    await waitFor(() => expect(button("Cancel")).toHaveFocus());
+    expectNoExport();
+    return button;
+  }
+
+  describe("status text choices", () => {
+    const original = CLEARTEXT_STATUS.replace(/\n/g, "\r\n");
+    const destination = "C:\\temp\\status.txt";
+    const projection = ["redact_dsregcmd_status_text", { input: original }];
+
+    beforeEach(() => {
+      useDsregcmdStore.getState().setResults(original, analysisResult(), sourceContext());
+      render(<DsregcmdWorkspace />);
+    });
+
+    afterEach(() => {
+      vi.mocked(save).mockReset();
+    });
+
+    it.each(["Copy status text", "Save status text..."])("cancels %s without exporting", async (name) => {
+      const button = await openStatusChoice(screen.getByRole("button", { name }));
+      fireEvent.click(button("Cancel"));
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      expectNoExport();
+    });
+
+    it("copies the original status text exactly only after choosing Full", async () => {
+      const button = await openStatusChoice(screen.getByRole("button", { name: "Copy status text" }));
+      fireEvent.click(button("Full"));
+      await waitFor(() => expect(vi.mocked(writeText).mock.calls).toEqual([[original]]));
+      expect(invoke).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+    });
+
+    it.each(["Copy status text", "Save status text..."])("never exports raw input if masking fails for %s", async (name) => {
+      const button = await openStatusChoice(screen.getByRole("button", { name }));
+      vi.mocked(save).mockResolvedValue(destination);
+      vi.mocked(invoke).mockRejectedValueOnce(new Error("Could not mask status text."));
+      await act(async () => { fireEvent.click(button("Masked")); });
+      expect(vi.mocked(invoke).mock.calls).toEqual([projection]);
+      expect(writeText).not.toHaveBeenCalled();
+    });
+
+    it.each(["Masked", "Full"])("saves %s status text from the verdict menu", async (mode) => {
+      const verdict = within(screen.getByRole("region", { name: "Verdict" }));
+      fireEvent.click(verdict.getByRole("button", { name: "Export" }));
+      const menu = within(await screen.findByRole("menu"));
+      const button = await openStatusChoice(menu.getByRole("menuitem", { name: "Save status text..." }));
+      vi.mocked(save).mockResolvedValueOnce(destination);
+      if (mode === "Masked") vi.mocked(invoke).mockResolvedValueOnce(PROJECTED_STATUS);
+      fireEvent.click(button(mode));
+      const contents = mode === "Masked" ? PROJECTED_STATUS : original;
+      const write = ["write_text_output_file", { path: destination, contents }];
+      await waitFor(() => expect(vi.mocked(invoke).mock.calls).toEqual(
+        mode === "Masked" ? [projection, write] : [write],
+      ));
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(writeText).not.toHaveBeenCalled();
+    });
+
+    it("dismisses an open status choice when the same result gets a new revision", async () => {
+      await openStatusChoice(screen.getByRole("button", { name: "Copy status text" }));
+      const { result, setResults } = useDsregcmdStore.getState();
+      assert.isNotNull(result);
+      act(() => setResults(original, result, sourceContext()));
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      expectNoExport();
+    });
+
+    it.each(["Masked", "Full"])("discards %s when the analysis changes during Save status text", async (mode) => {
+      const button = await openStatusChoice(screen.getByRole("button", { name: "Save status text..." }));
+      let finishSave!: (path: string) => void;
+      vi.mocked(save).mockReturnValueOnce(new Promise<string>((resolve) => { finishSave = resolve; }));
+      if (mode === "Masked") vi.mocked(invoke).mockResolvedValue(PROJECTED_STATUS);
+      fireEvent.click(button(mode));
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      act(() => useDsregcmdStore.getState().clear());
+      await act(async () => { finishSave(destination); });
+      expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "write_text_output_file")).toHaveLength(0);
+      expect(writeText).not.toHaveBeenCalled();
+    });
+  });
+
   it("#862 renders the Entra verdict, seven status chips and the Export menu", async () => {
     seedReady(null, null);
     const storedResult = useDsregcmdStore.getState().result;
@@ -690,7 +786,8 @@ describe("DsregcmdWorkspace export boundary", () => {
     for (const name of ["Copy JSON", "Save JSON...", "Save summary...", "Show raw input"]) {
       expect(menu.getByRole("menuitem", { name })).toBeVisible();
     }
-    fireEvent.click(menu.getByRole("menuitem", { name: "Copy status text" }));
+    const button = await openStatusChoice(menu.getByRole("menuitem", { name: "Copy status text" }));
+    fireEvent.click(button("Masked"));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(PROJECTED_STATUS));
     expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", { input });
   });
@@ -699,10 +796,11 @@ describe("DsregcmdWorkspace export boundary", () => {
     useDsregcmdStore
       .getState()
       .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
-    vi.mocked(invoke).mockResolvedValueOnce(PROJECTED_STATUS);
     render(<DsregcmdWorkspace />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
+    const button = await openStatusChoice(screen.getByRole("button", { name: "Copy status text" }));
+    vi.mocked(invoke).mockResolvedValueOnce(PROJECTED_STATUS);
+    fireEvent.click(button("Masked"));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     const copied = vi.mocked(writeText).mock.calls[0][0];
@@ -817,13 +915,13 @@ describe("DsregcmdWorkspace export boundary", () => {
     useDsregcmdStore
       .getState()
       .setResults(CLEARTEXT_STATUS, analysisResult(), sourceContext());
+    render(<DsregcmdWorkspace />);
+    const button = await openStatusChoice(screen.getByRole("button", { name: "Copy status text" }));
     let finishProjection!: (text: string) => void;
     vi.mocked(invoke).mockReturnValueOnce(new Promise<string>((resolve) => {
       finishProjection = resolve;
     }));
-    render(<DsregcmdWorkspace />);
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy status text" }));
+    fireEvent.click(button("Masked"));
     expect(invoke).toHaveBeenCalledWith("redact_dsregcmd_status_text", {
       input: CLEARTEXT_STATUS,
     });
