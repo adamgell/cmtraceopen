@@ -16,6 +16,19 @@ jobs:
         with:
           ref: c9d410c97fe138321d582b479c9d9f339f36f09e
           persist-credentials: false
+      - name: Assemble and verify the combined source tree
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin \
+            7d308a5eff85a55f957562b79b597ad9a276c09d \
+            974c23fb51103b789f87c2df03c0d6edc0569a42
+          git diff --binary 7d308a5eff85a55f957562b79b597ad9a276c09d 974c23fb51103b789f87c2df03c0d6edc0569a42 -- src | git apply --index --3way
+          [[ "$(git write-tree)" == 2216313e0ccb3a206bdf4f1c1c1bdf36f20715cd ]]
+          git diff --cached --check
+          git diff --exit-code --
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22'
@@ -23,8 +36,11 @@ jobs:
       - name: Install dependencies
         id: install
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Check TypeScript
+      - name: Check application TypeScript
         run: node node_modules/typescript/bin/tsc --noEmit
-      - name: Check unplaced log navigation
+      - name: Check e2e TypeScript
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EvtxUnplacedList.test.tsx src/workspaces/event-log/UnifiedTimelineView.test.tsx src/workspaces/event-log/evtx-unplaced.test.ts src/workspaces/event-log/EvtxInsightsRail.test.tsx
+        run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.e2e.json
+      - name: Check archive navigation in the workspace
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/EventLogWorkspace.correlation.test.tsx src/workspaces/event-log/EvtxUnplacedList.test.tsx src/workspaces/event-log/UnifiedTimelineView.test.tsx src/workspaces/event-log/EvtxInsightsRail.test.tsx src/workspaces/event-log/EvtxDetailPane.test.tsx
