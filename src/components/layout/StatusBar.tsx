@@ -5,12 +5,17 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent,
   type ReactNode,
 } from "react";
-import { Badge, tokens } from "@fluentui/react-components";
+import { Badge, Link, tokens } from "@fluentui/react-components";
+import { isTauri } from "@tauri-apps/api/core";
+import { openSponsorPage } from "../../lib/commands";
 import {
   ArrowSync12Regular,
   ErrorCircle12Regular,
+  Heart16Filled,
+  Open12Regular,
   Warning12Regular,
 } from "@fluentui/react-icons";
 import { LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
@@ -64,6 +69,105 @@ import { useSecureBootStore } from "../../workspaces/secureboot/secureboot-store
 import { getWorkspace } from "../../workspaces/registry";
 import type { WorkspaceDefinition } from "../../workspaces/types";
 import { useStatusBarForeground } from "./status-bar-foreground";
+
+function SponsorLink({ foreground }: { foreground: string }) {
+  const pending = useRef(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!failed) return;
+    const timer = window.setTimeout(() => setFailed(false), 6000);
+    return () => window.clearTimeout(timer);
+  }, [failed]);
+
+  async function handleClick(event: MouseEvent<HTMLElement>) {
+    if (event.type === "auxclick" ? event.button !== 1 : event.button !== 0) return;
+    event.preventDefault();
+    if (pending.current) return;
+    pending.current = true;
+    setFailed(false);
+    try {
+      await openSponsorPage();
+    } catch {
+      setFailed(true);
+    } finally {
+      pending.current = false;
+    }
+  }
+
+  const linkProps = {
+    title: "Sponsor @adamgell on GitHub",
+    style: {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "4px",
+      flexShrink: 0,
+      borderInlineStart: "1px solid currentColor",
+      paddingInlineStart: "10px",
+      color: foreground,
+      fontSize: "12px",
+      fontWeight: tokens.fontWeightSemibold,
+    },
+  } as const;
+  const contents = (
+    <>
+      <Heart16Filled aria-hidden="true" />
+      Sponsor on GitHub
+      <Open12Regular aria-hidden="true" />
+    </>
+  );
+
+  if (!isTauri()) {
+    return (
+      <Link
+        {...linkProps}
+        href="https://github.com/sponsors/adamgell"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        {contents}
+      </Link>
+    );
+  }
+
+  return (
+    <span style={{ position: "relative", display: "inline-flex", flexShrink: 0 }}>
+      <Link
+        {...linkProps}
+        as="button"
+        type="button"
+        role="link"
+        onClick={handleClick}
+        onAuxClick={handleClick}
+      >
+        {contents}
+      </Link>
+      {failed && (
+        <span
+          role="alert"
+          style={{
+            position: "absolute",
+            insetInlineEnd: 0,
+            bottom: `calc(100% + ${tokens.spacingVerticalS})`,
+            zIndex: 1,
+            width: "max-content",
+            maxWidth: "calc(100vw - 20px)",
+            boxSizing: "border-box",
+            whiteSpace: "normal",
+            padding: `${tokens.spacingVerticalXS} ${tokens.spacingHorizontalS}`,
+            border: `1px solid ${tokens.colorNeutralStrokeAccessible}`,
+            borderRadius: tokens.borderRadiusMedium,
+            backgroundColor: tokens.colorNeutralBackground1,
+            color: tokens.colorNeutralForeground1,
+            lineHeight: tokens.lineHeightBase200,
+          }}
+        >
+          Could not open GitHub Sponsors.
+        </span>
+      )}
+    </span>
+  );
+}
 
 interface SeverityCounts {
   errors: number;
@@ -340,6 +444,7 @@ export function StatusBar() {
   const activeView = useUiStore((s) => s.activeView);
   const showDetails = useUiStore((s) => s.showDetails);
   const showInfoPane = useUiStore((s) => s.showInfoPane);
+  const showSponsorLink = useUiStore((s) => s.showSponsorLink);
   const openTabs = useUiStore((s) => s.openTabs);
   const activeTabIndex = useUiStore((s) => s.activeTabIndex);
 
@@ -956,7 +1061,8 @@ export function StatusBar() {
         <>
           <div
             style={{
-              minWidth: 0,
+              flex: 1,
+              minWidth: "25%",
               display: "flex",
               alignItems: "center",
               gap: "8px",
@@ -992,7 +1098,7 @@ export function StatusBar() {
               display: "flex",
               alignItems: "center",
               gap: "10px",
-              flexShrink: 0,
+              minWidth: 0,
             }}
           >
             {graphApiIndicator && (
@@ -1001,6 +1107,7 @@ export function StatusBar() {
                   display: "flex",
                   alignItems: "center",
                   gap: "4px",
+                  flexShrink: 0,
                 }}
                 title={graphApiIndicator.title}
               >
@@ -1045,6 +1152,7 @@ export function StatusBar() {
           </div>
         </>
       </WorkspaceStatusBarContent>
+      {showSponsorLink && <SponsorLink foreground={foreground} />}
     </div>
   );
 }

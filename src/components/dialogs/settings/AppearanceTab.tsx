@@ -32,6 +32,8 @@ export function AppearanceTab() {
   );
   const setFontFamily = useUiStore((state) => state.setFontFamily);
   const setThemeId = useUiStore((state) => state.setThemeId);
+  const showSponsorLink = useUiStore((state) => state.showSponsorLink);
+  const setShowSponsorLink = useUiStore((state) => state.setShowSponsorLink);
   const resetLogAccessibilityPreferences = useUiStore(
     (state) => state.resetLogAccessibilityPreferences
   );
@@ -95,6 +97,15 @@ export function AppearanceTab() {
           ))}
         </select>
       </section>
+
+      <label style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px", marginBottom: "16px", cursor: "pointer" }}>
+        <input
+          type="checkbox"
+          checked={showSponsorLink}
+          onChange={(event) => setShowSponsorLink(event.target.checked)}
+        />
+        Show GitHub Sponsors link in the status bar
+      </label>
 
       <div style={{ fontSize: "12px", color: tokens.colorNeutralForeground3, marginBottom: "16px", lineHeight: 1.5 }}>
         Adjust log-reading text sizes independently and choose whether severity rows use classic CMTrace colors or a more accessible palette.
