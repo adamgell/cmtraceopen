@@ -24,9 +24,9 @@ jobs:
           set -euo pipefail
           git fetch --no-tags --depth=1 origin \
             7d308a5eff85a55f957562b79b597ad9a276c09d \
-            f78ab57a96803bd0756c3884fffe2e3cad929ace
-          git diff --binary 7d308a5eff85a55f957562b79b597ad9a276c09d f78ab57a96803bd0756c3884fffe2e3cad929ace -- src | git apply --index --3way
-          [[ "$(git write-tree)" == 91ca7ed00daff277956c9828a3ac1e1d8a5ab92a ]]
+            42f3509dceb335c018177c78eec0223555b8ee46
+          git diff --binary 7d308a5eff85a55f957562b79b597ad9a276c09d 42f3509dceb335c018177c78eec0223555b8ee46 -- src | git apply --index --3way
+          [[ "$(git write-tree)" == 36ad96b56b821a7d7585cda817f540e4a39d8a28 ]]
           git diff --cached --check
           git diff --exit-code --
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
