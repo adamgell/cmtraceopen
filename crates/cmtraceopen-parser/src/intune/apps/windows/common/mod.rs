@@ -12,7 +12,7 @@ pub(crate) use redaction::{
     find_ignore_case, fold_with_offsets, is_redaction_token, project_xml_fields,
     redact_rendered_text_with_spans, redact_text_parts, redact_text_with_field_spans,
     redact_xml_text, starts_redacted_field, starts_wrapped_upn, wrapped_credential_value,
-    FoldedChar,
+    FoldedChar, RedactedText,
 };
 pub use redaction::{
     decode_entity_value, redact_field_value, redact_split_xml_security_fields, redact_text,

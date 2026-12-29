@@ -196,6 +196,41 @@ impl RedactedText {
         output
     }
 
+    /// Credit a whole mask only if the surviving gaps line up uniquely with
+    /// the original. Each search advances over a disjoint part of the source.
+    pub(crate) fn original_masks(&self, original: &str) -> Option<Vec<std::ops::Range<usize>>> {
+        let mut start = self.generated.first()?.start;
+        original.strip_prefix(&self.text[..start])?;
+        let mut ranges = Vec::with_capacity(self.generated.len());
+        for pair in self.generated.windows(2) {
+            let gap = &self.text[pair[0].end..pair[1].start];
+            let end = start + original.get(start..)?.find(gap)?;
+            ranges.push(start..end);
+            start = end + gap.len();
+        }
+        let suffix = &self.text[self.generated.last()?.end..];
+        ranges.push(start..original.strip_suffix(suffix)?.len());
+
+        // An alternative placement of any interior gap makes coverage uncertain.
+        for (spans, pair) in self.generated.windows(2).zip(ranges.windows(2)) {
+            let gap = &self.text[spans[0].end..spans[1].start];
+            if original.get(pair[0].end..pair[1].end)?.rfind(gap)? != 0 {
+                return None;
+            }
+        }
+        for (range, span) in ranges.iter_mut().zip(&self.generated) {
+            let raw = original.get(range.clone())?;
+            if raw.chars().next() != span.first || raw.chars().next_back() != span.last {
+                return None;
+            }
+            // Typed structure can be copied unchanged as a protected span.
+            if raw == &self.text[span.start..span.end] {
+                range.start = range.end;
+            }
+        }
+        Some(ranges)
+    }
+
     pub(crate) fn map_source_gaps(
         self,
         mut scrub: impl FnMut(&str, Option<char>, Option<char>) -> String,
@@ -2052,7 +2087,12 @@ fn redact_tracked(
                     if already_masked(&value.text) {
                         return value.slice(0..value.text.len());
                     }
-                    let token = RedactedText::masked("secret", &value.text);
+                    // Hash the original spelling, but only the quoted interior is replaced.
+                    let (_, inner) = quoted_inner(&value.text);
+                    let token = RedactedText::generated(
+                        &stable_token("secret", &value.text),
+                        &value.text[inner],
+                    );
                     if !value.text.starts_with(['\'', '"']) {
                         return token;
                     }

@@ -83,6 +83,362 @@ fn registry_encoded_invalid_strings_refuse_export_without_echoing_input() {
     }
 }
 
+fn check_pair_order(source: [(&str, &str); 2], hidden: &str) -> Option<[String; 2]> {
+    let project = |pair: [(&str, &str); 2]| {
+        let artifacts = pair.map(|(path, text)| DsregcmdBundleArtifact {
+            relative_path: path.into(),
+            text: text.into(),
+        });
+        let files = match redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            artifacts.into(),
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        ) {
+            Ok(files) => files,
+            Err(error) => {
+                assert!(!error.to_ascii_lowercase().contains(hidden));
+                return None;
+            }
+        };
+        assert_eq!(files.len(), 2);
+        Some(source.map(|(path, _)| {
+            let file = files
+                .iter()
+                .find(|file| file.relative_path == path)
+                .unwrap();
+            assert!(!file.text.to_ascii_lowercase().contains(hidden));
+            file.text.clone()
+        }))
+    };
+    let forward = project(source);
+    assert_eq!(forward, project([source[1], source[0]]));
+    forward
+}
+
+#[test]
+fn bundle_pair_masks_a_restricted_password_repeated_in_an_ordinary_note() {
+    let path = "evidence/notes.txt";
+    let note = "Review hunter2 unrelated.example.test";
+    assert_eq!(project_one_artifact(path, note), note);
+    let fields = r#"{"Password":"hunter2","note":"hunter2","codes":[401]}"#;
+    let [masked, review] = check_pair_order(
+        [("evidence/review/notes.json", fields), (path, note)],
+        "hunter2",
+    )
+    .expect("a repeated password can be masked without losing the diagnostic");
+    let value: serde_json::Value = serde_json::from_str(&masked).unwrap();
+    assert_eq!(value["Password"], "restricted");
+    assert_eq!(value["note"], "[redacted]");
+    assert_eq!(value["codes"][0], 401);
+    assert!(review.contains("unrelated.example.test"));
+}
+
+#[test]
+fn bundle_pair_restricted_values_in_short_and_nested_fields_do_not_escape() {
+    for (fields, hidden) in [
+        (r#"{"Password":"q7!","note":"q7!"}"#, "q7!"),
+        (
+            r#"{"Credentials":[{"value":"purple412"}],"note":"purple412"}"#,
+            "purple412",
+        ),
+    ] {
+        let result = check_pair_order(
+            [("evidence/notes.json", fields), ("more.txt", "code 401")],
+            hidden,
+        );
+        if let Some([_, note]) = result {
+            assert_eq!(note, "code 401");
+        }
+    }
+}
+
+fn check_restricted_overlap(key: &str, value: &str, repeat: &str, hidden: &[&str]) {
+    let fields = serde_json::json!({(key): value, "codes": [401]}).to_string();
+    check_restricted_fields(key, &fields, repeat, hidden);
+}
+
+fn check_restricted_fields(key: &str, fields: &str, repeat: &str, hidden: &[&str]) {
+    let json = ("evidence/review/notes.json", fields);
+    let path = "evidence/notes.txt";
+    let [masked, control] = check_pair_order([json, (path, "code 401")], hidden[0])
+        .expect("a restricted field alone should permit Masked export");
+    let projected: serde_json::Value = serde_json::from_str(&masked).unwrap();
+    assert_eq!(projected[key], "restricted");
+    assert_eq!(projected["codes"][0], 401);
+    assert_eq!(control, "code 401");
+
+    let review = format!("Review {repeat}\ncode 401");
+    check_restricted_refusal(json, (path, review.as_str()), hidden);
+}
+
+fn check_restricted_refusal(json: (&str, &str), note: (&str, &str), hidden: &[&str]) {
+    for pair in [[json, note], [note, json]] {
+        let artifacts = pair.map(|(path, text)| DsregcmdBundleArtifact {
+            relative_path: path.into(),
+            text: text.into(),
+        });
+        let Err(error) = redacted_bundle_artifacts(
+            "AzureAdJoined : YES\n",
+            Default::default(),
+            artifacts.into(),
+            "2026-03-10T10:30:00Z".parse().unwrap(),
+        ) else {
+            panic!("conflicting restricted spans must withhold Masked export");
+        };
+        let lower = error.to_ascii_lowercase();
+        for fragment in hidden {
+            assert!(!lower.contains(*fragment), "refusal echoed sensitive text");
+        }
+    }
+}
+
+#[test]
+fn restricted_overlap_refuses_a_short_principal_inside_a_longer_address() {
+    check_restricted_overlap(
+        "UserPrincipalName",
+        "a@LAB",
+        "mary.a@LAB",
+        &["a@lab", "mary", "lab"],
+    );
+}
+
+#[test]
+fn restricted_overlap_refuses_a_password_phrase_split_by_email_masking() {
+    let phrase = "violet-private ann@example.test purple412";
+    check_restricted_overlap(
+        "Password",
+        phrase,
+        phrase,
+        &["violet", "private", "ann", "example.test", "purple412"],
+    );
+}
+
+#[test]
+fn restricted_overlap_refuses_a_phrase_split_by_a_password_assignment() {
+    let phrase = "violet-private Password=orbit purple412";
+    check_restricted_overlap(
+        "Password",
+        phrase,
+        phrase,
+        &["violet", "private", "orbit", "purple412"],
+    );
+}
+
+#[test]
+fn restricted_phrase_refuses_an_assignment_covering_only_the_first_word() {
+    let phrase = "violet-private purple412";
+    check_restricted_overlap(
+        "Password",
+        phrase,
+        &format!("Password={phrase}"),
+        &["violet", "private", "purple412"],
+    );
+}
+
+fn check_wrapped_password_phrase(eol: &str) {
+    let phrase = format!("violet-private ann@{eol}  example.test purple412");
+    check_restricted_overlap(
+        "Password",
+        &phrase,
+        &phrase,
+        &["violet", "private", "ann", "example.test", "purple412"],
+    );
+}
+
+#[test]
+fn restricted_phrase_refuses_a_wrapped_email_with_lf() {
+    check_wrapped_password_phrase("\n");
+}
+
+#[test]
+fn restricted_phrase_refuses_a_wrapped_email_with_crlf() {
+    check_wrapped_password_phrase("\r\n");
+}
+
+#[test]
+fn restricted_phrase_allows_a_fully_masked_sid_in_a_note() {
+    let sid = "S-1-5-21-3623811015-3361044348-30300820-500";
+    let fields = serde_json::json!({"UserId": sid, "codes": [401]}).to_string();
+    let note = format!("Review {sid}\ncode 401");
+    let [masked, review] = check_pair_order(
+        [
+            ("evidence/review/notes.json", &fields),
+            ("evidence/notes.txt", &note),
+        ],
+        "3623811015",
+    )
+    .expect("a fully masked SID should permit Masked export");
+    let projected: serde_json::Value = serde_json::from_str(&masked).unwrap();
+    assert_eq!(projected["UserId"], "restricted");
+    assert_eq!(projected["codes"][0], 401);
+    assert!(review.starts_with("Review ["));
+    assert!(review.ends_with("]\ncode 401"));
+}
+
+#[test]
+fn restricted_outside_email_suffix_splits_the_repeat() {
+    let phrase = "violet-private purple412";
+    check_restricted_overlap(
+        "Password",
+        phrase,
+        &format!("{phrase}@example.test"),
+        &["violet", "private", "purple412", "example.test"],
+    );
+}
+
+#[test]
+fn restricted_outside_profile_prefix_splits_the_repeat() {
+    let phrase = r"violet-private\purple412";
+    check_restricted_overlap(
+        "Password",
+        phrase,
+        &format!(r"C:\Users\{phrase}"),
+        &["violet", "private", "purple412"],
+    );
+}
+
+#[test]
+fn restricted_outside_email_separate_from_the_repeat_allows_export() {
+    let fields = r#"{"Password":"violet-private purple412","codes":[401]}"#;
+    let note = "Review violet-private purple412 then contact leah@example.test\ncode 401";
+    let [masked, review] = check_pair_order(
+        [
+            ("evidence/review/notes.json", fields),
+            ("evidence/notes.txt", note),
+        ],
+        "violet",
+    )
+    .expect("a separate address and a repeated phrase can both be masked");
+    let projected: serde_json::Value = serde_json::from_str(&masked).unwrap();
+    assert_eq!(projected["Password"], "restricted");
+    assert_eq!(projected["codes"][0], 401);
+    assert!(review.starts_with("Review [redacted] then contact ["));
+    assert!(review.ends_with("]\ncode 401"));
+    for fragment in ["purple412", "leah", "example.test"] {
+        assert!(!review.contains(fragment));
+    }
+}
+
+fn check_principal_gap(repeat: &str) {
+    let fields = serde_json::json!({
+        "Password": "violet-private purple412",
+        "UserPrincipalName": "purple412@LAB",
+        "codes": [401],
+    });
+    check_restricted_fields(
+        "Password",
+        &fields.to_string(),
+        repeat,
+        &["violet", "private", "purple412", "lab"],
+    );
+}
+
+#[test]
+fn restricted_gap_refuses_a_repeat_split_by_a_classified_principal() {
+    check_principal_gap("violet-private purple412@LAB");
+}
+
+#[test]
+fn restricted_gap_refuses_one_split_among_two_repeats() {
+    check_principal_gap("violet-private purple412 then violet-private purple412@LAB");
+    check_principal_gap("violet-private purple412@LAB then violet-private purple412");
+}
+
+fn check_command_gap(eol: &str) {
+    let phrase = format!("violet-private{eol}purple412");
+    check_restricted_overlap(
+        "Password",
+        &phrase,
+        &format!("-Password {phrase}"),
+        &["violet", "private", "purple412"],
+    );
+}
+
+#[test]
+fn restricted_gap_refuses_a_repeat_split_by_a_command_with_lf() {
+    check_command_gap("\n");
+}
+
+#[test]
+fn restricted_gap_refuses_a_repeat_split_by_a_command_with_crlf() {
+    check_command_gap("\r\n");
+}
+
+#[test]
+fn restricted_coverage_refuses_a_repeat_across_registry_comment_lines() {
+    let fields = r#"{"Password":"violet-private\r\n; purple412","codes":[401]}"#;
+    let json = ("evidence/review/notes.json", fields);
+    let path = "evidence/registry/hkcu-policies.reg";
+    let header = format!("Windows Registry Editor Version 5.00\r\n\r\n[{OS_ROOT}]\r\n");
+    let build = r#""CurrentBuild"="22631""#;
+    let clean = format!("{header}; ordinary\r\n; code 401\r\n{build}\r\n");
+    let [_, saved] = check_pair_order([json, (path, &clean)], "violet")
+        .expect("unrelated registry comments should permit Masked export");
+    assert_eq!(saved, clean);
+
+    let repeated = format!("{header}; violet-private\r\n; purple412\r\n{build}\r\n");
+    check_restricted_refusal(json, (path, &repeated), &["violet", "private", "purple412"]);
+}
+
+#[test]
+fn restricted_coverage_allows_a_whole_quoted_assignment_in_a_note() {
+    let fields = r#"{"Password":"violet-private purple412","codes":[401]}"#;
+    let note = "Review Password=\"violet-private purple412\"\ncode 401";
+    let [masked, review] = check_pair_order(
+        [
+            ("evidence/review/notes.json", fields),
+            ("evidence/notes.txt", note),
+        ],
+        "violet",
+    )
+    .expect("the quoted assignment covers the whole repeated password");
+    let projected: serde_json::Value = serde_json::from_str(&masked).unwrap();
+    assert_eq!(projected["Password"], "restricted");
+    assert_eq!(projected["codes"][0], 401);
+    assert!(review.starts_with("Review Password=\"["));
+    assert!(review.ends_with("]\"\ncode 401"));
+    assert!(!review.contains("private"));
+    assert!(!review.contains("purple412"));
+}
+
+#[test]
+fn bundle_pair_secondary_status_kinds_are_order_independent() {
+    let host = "AzureAdJoined : YES\nDevice Name : Orchid\n";
+    let domain = "AzureAdJoined : YES\nDomainName : Orchid\n";
+    if let Some(statuses) =
+        check_pair_order([(STATUS, host), ("dsregcmd-status.txt", domain)], "orchid")
+    {
+        for status in statuses {
+            assert!(status.contains("AzureAdJoined : YES"));
+            assert!(status.contains(" : ["));
+        }
+    }
+}
+
+#[test]
+fn bundle_pair_equal_priority_json_identities_are_order_independent() {
+    // The projection treats sigma and final sigma as one identity.
+    let first = r#"{"Account Name":"orchidσ","note":"Review orchidς"}"#;
+    let second = r#"{"Account Name":"orchidς","note":"Review orchidσ"}"#;
+    if let Some(files) = check_pair_order(
+        [
+            ("evidence/review/notes.json", first),
+            ("evidence/review/other.json", second),
+        ],
+        "orchid",
+    ) {
+        let [left, right] = files.map(|text| {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["Account Name"], "restricted");
+            let note = value["note"].as_str().unwrap();
+            assert!(note.starts_with("Review ["));
+            note.to_owned()
+        });
+        assert_eq!(left, right);
+    }
+}
+
 #[test]
 fn shared_json_identity_masks_are_independent_of_artifact_order() {
     use serde_json::{json, Value};

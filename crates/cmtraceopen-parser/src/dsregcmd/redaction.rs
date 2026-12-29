@@ -89,7 +89,7 @@ use jiff::Timestamp;
 use crate::intune::apps::windows::common::{
     address_field_ranges, append_caseless_char, caseless_key, redact_field_value, redact_text,
     redact_text_with_field_spans, starts_redacted_field, starts_wrapped_upn,
-    wrapped_credential_value, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
+    wrapped_credential_value, RedactedText, MAX_REDACTION_TEXT_BYTES, REDACTION_OVERSIZE_MARKER,
 };
 use crate::intune::apps::windows::ime::models::{
     EventLogAnalysis, EventLogChannelSummary, EventLogCorrelationLink, EventLogEntry,
@@ -116,6 +116,7 @@ const KIND_DEVICE: &str = "device";
 const KIND_THUMBPRINT: &str = "thumbprint";
 const KIND_UPN: &str = "upn";
 const KIND_HOST: &str = "host";
+const KIND_RESTRICTED: &str = "restricted";
 
 /// Minimum length for unbounded matching and for classifying a display name.
 ///
@@ -150,6 +151,24 @@ struct ClassifiedLiteral {
 
 // Charge every overlapping hit before looking up its folded key.
 const MAX_MATCH_BYTES_PER_GAP: usize = 4 * 1024 * 1024;
+
+// Drop one wrap after '@' in both lookup keys, retaining original source offsets.
+fn literal_chars(value: &str, unfold: bool) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = value.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let current = chars.next()?;
+        if !unfold || current.1 != '@' {
+            return Some(current);
+        }
+        if let Some((_, newline)) = chars.next_if(|&(_, c)| matches!(c, '\r' | '\n')) {
+            if newline == '\r' {
+                chars.next_if(|&(_, c)| c == '\n');
+            }
+            while chars.next_if(|&(_, c)| matches!(c, ' ' | '\t')).is_some() {}
+        }
+        Some(current)
+    })
+}
 
 fn on_token_boundary(
     haystack: &str,
@@ -189,7 +208,17 @@ struct IdentityLiterals {
     values: BTreeMap<String, ClassifiedLiteral>,
     matcher: OnceCell<Result<AhoCorasick, BuildError>>,
     // A nested text projection can discover a conflict before the bundle is returned.
-    address_conflict: std::cell::Cell<bool>,
+    mask_conflict: std::cell::Cell<bool>,
+    restricted: std::collections::BTreeSet<String>,
+}
+
+// Pattern IDs identify folded keys in the same automaton for all three projections.
+enum LiteralPass<'a> {
+    Addresses,
+    Sections(&'a [usize]),
+    Original(&'a [std::ops::Range<usize>], &'a mut BTreeMap<usize, isize>),
+    Gap(&'a mut BTreeMap<usize, isize>),
+    Scrub,
 }
 
 impl IdentityLiterals {
@@ -285,7 +314,12 @@ impl IdentityLiterals {
                 entry.derived_host = false;
             })
             .or_insert_with(|| {
-                let token = redact_field_value(kind, &redact_text(&canonical));
+                // A repeated credential must not expose a value-derived fingerprint.
+                let token = if kind == KIND_RESTRICTED {
+                    "[redacted]".to_owned()
+                } else {
+                    redact_field_value(kind, &redact_text(&canonical))
+                };
                 // A case-equivalent source spelling may fall outside the ASCII UPN grammar.
                 let protect_address = !canonical.contains(char::is_whitespace)
                     && canonical.split_once('@').is_some_and(|(local, domain)| {
@@ -328,19 +362,60 @@ impl IdentityLiterals {
     /// own would break the mail-address match on a principal name that contains
     /// it and leak the local part.
     fn scrub(&self, value: &str) -> String {
-        self.scrub_gap(value, None, None)
+        self.scrub_matching(value, LiteralPass::Scrub, |start, end| {
+            on_token_boundary(value, start, end, None, None)
+        })
     }
 
-    fn scrub_gap(&self, value: &str, before: Option<char>, after: Option<char>) -> String {
-        self.scrub_matching(value, |start, end| {
-            on_token_boundary(value, start, end, before, after)
-        })
+    fn scrub_projection(&self, original: &str, masked: RedactedText) -> String {
+        let mut counts = BTreeMap::new();
+        if !self.restricted.is_empty() && original.len() <= MAX_REDACTION_TEXT_BYTES {
+            let masks = masked.original_masks(original).unwrap_or_default();
+            let pass = LiteralPass::Original(&masks, &mut counts);
+            let result = self.matching_literals(original, pass, |start, end| {
+                on_token_boundary(original, start, end, None, None)
+            });
+            if result.is_err() {
+                self.mask_conflict.set(true);
+                return "[redacted]".to_owned();
+            }
+        }
+        let output = masked.map_source_gaps(|source, before, after| {
+            self.scrub_matching(source, LiteralPass::Gap(&mut counts), |start, end| {
+                on_token_boundary(source, start, end, before, after)
+            })
+        });
+        if counts.values().any(|&count| count != 0) {
+            self.mask_conflict.set(true);
+        }
+        output
+    }
+
+    // A row or section cannot account for a repeat that crosses its boundary.
+    fn check_sections(&self, text: &str, ends: impl Iterator<Item = usize>) -> Result<(), String> {
+        if !self.restricted.iter().any(|key| key.contains('\n'))
+            && !text.contains("@\n")
+            && !text.contains("@\r")
+        {
+            return Ok(());
+        }
+        if text.len() > MAX_REDACTION_TEXT_BYTES {
+            return Err("Cannot verify masking across oversized sections.".into());
+        }
+        let cuts: Vec<_> = ends.filter(|&end| end < text.len()).collect();
+        if !cuts.is_empty() {
+            self.matching_literals(text, LiteralPass::Sections(&cuts), |start, end| {
+                on_token_boundary(text, start, end, None, None)
+            })
+            .map_err(|_| "Masked export withheld because masking rules disagree.")?;
+        }
+        Ok(())
     }
 
     fn matching_literals(
         &self,
         value: &str,
-        addresses_only: bool,
+        mut pass: LiteralPass<'_>,
         at_boundary: impl Fn(usize, usize) -> bool,
     ) -> Result<BTreeMap<usize, (usize, &str)>, &'static str> {
         if self.values.is_empty() {
@@ -360,21 +435,11 @@ impl IdentityLiterals {
         // endpoints coincide with the start and end of whole source characters.
         let mut key = String::with_capacity(value.len());
         let mut spans = Vec::new();
-        let mut chars = value.char_indices().peekable();
-        while let Some((start, ch)) = chars.next() {
+        let unfold = !matches!(pass, LiteralPass::Gap(_) | LiteralPass::Scrub);
+        for (start, ch) in literal_chars(value, unfold) {
             let key_start = key.len() + usize::from(!key.is_empty());
             append_caseless_char(&mut key, ch);
             spans.push((key_start..key.len(), start..start + ch.len_utf8()));
-            // Omit a single wrap from the lookup key only. Keep original byte offsets.
-            if !addresses_only || ch != '@' {
-                continue;
-            }
-            if let Some((_, newline)) = chars.next_if(|&(_, c)| matches!(c, '\r' | '\n')) {
-                if newline == '\r' {
-                    chars.next_if(|&(_, c)| c == '\n');
-                }
-                while chars.next_if(|&(_, c)| matches!(c, ' ' | '\t')).is_some() {}
-            }
         }
 
         // A longer match may be ineligible at its boundary, and raw token
@@ -386,8 +451,12 @@ impl IdentityLiterals {
                 return Err(REDACTION_OVERSIZE_MARKER);
             };
             remaining = next;
-            let literal = &self.values[&key[hit.range()]];
-            if literal.canonical == literal.token || (addresses_only && !literal.protect_address) {
+            let pattern = &key[hit.range()];
+            let literal = &self.values[pattern];
+            if literal.canonical == literal.token
+                || (matches!(pass, LiteralPass::Addresses) && !literal.protect_address)
+                || (matches!(pass, LiteralPass::Original(..)) && !self.restricted.contains(pattern))
+            {
                 continue;
             }
             let Ok(first) = spans.binary_search_by_key(&hit.start(), |(range, _)| range.start)
@@ -401,6 +470,30 @@ impl IdentityLiterals {
             let end = spans[last].1.end;
             if literal.requires_boundary && !at_boundary(start, end) {
                 continue;
+            }
+            let id = hit.pattern().as_usize();
+            match &mut pass {
+                LiteralPass::Sections(cuts) => {
+                    let next = cuts.partition_point(|&cut| cut <= start);
+                    if cuts.get(next).is_some_and(|&cut| cut < end) {
+                        return Err("[redacted]");
+                    }
+                    continue;
+                }
+                LiteralPass::Original(masks, counts) => {
+                    let next = masks.partition_point(|range| range.end <= start);
+                    if !masks
+                        .get(next)
+                        .is_some_and(|range| range.start <= start && end <= range.end)
+                    {
+                        *counts.entry(id).or_default() += 1;
+                    }
+                    continue;
+                }
+                LiteralPass::Gap(counts) if self.restricted.contains(pattern) => {
+                    *counts.entry(id).or_default() -= 1;
+                }
+                _ => {}
             }
             let best = matches
                 .entry(start)
@@ -422,15 +515,15 @@ impl IdentityLiterals {
         if !value.contains('@') {
             return fields;
         }
-        let matches = self.matching_literals(value, true, |start, end| {
+        let refuse = || {
+            self.mask_conflict.set(true);
+            vec![(0..value.len(), "[redacted]".to_owned())]
+        };
+        let matches = self.matching_literals(value, LiteralPass::Addresses, |start, end| {
             on_token_boundary(value, start, end, None, None)
         });
         let Ok(mut matches) = matches else {
             return vec![(0..value.len(), REDACTION_OVERSIZE_MARKER.to_owned())];
-        };
-        let refuse = || {
-            self.address_conflict.set(true);
-            vec![(0..value.len(), "[redacted]".to_owned())]
         };
         // An incomplete typed local part needs either a whole classified
         // address or the shared wrapped-UPN rule to cover its continuation.
@@ -526,8 +619,13 @@ impl IdentityLiterals {
         fields
     }
 
-    fn scrub_matching(&self, value: &str, at_boundary: impl Fn(usize, usize) -> bool) -> String {
-        let matches = match self.matching_literals(value, false, at_boundary) {
+    fn scrub_matching(
+        &self,
+        value: &str,
+        pass: LiteralPass<'_>,
+        at_boundary: impl Fn(usize, usize) -> bool,
+    ) -> String {
+        let matches = match self.matching_literals(value, pass, at_boundary) {
             Ok(matches) => matches,
             Err(marker) => return marker.to_owned(),
         };
@@ -704,10 +802,10 @@ impl Projection {
 
     /// Protect whole classified addresses, then scrub remaining source gaps.
     fn text(&self, value: &str) -> String {
-        redact_text_with_field_spans(value, None, |text| {
+        let masked = redact_text_with_field_spans(value, None, |text| {
             self.literals.with_addresses(text, Vec::new())
-        })
-        .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
+        });
+        self.literals.scrub_projection(value, masked)
     }
 
     fn event_message(&self, value: &str) -> String {
@@ -732,10 +830,10 @@ impl Projection {
                 None => entry.token.clone(),
             })
         };
-        redact_text_with_field_spans(value, Some(&resolve), |text| {
+        let masked = redact_text_with_field_spans(value, Some(&resolve), |text| {
             self.literals.with_addresses(text, Vec::new())
-        })
-        .map_source_gaps(|source, before, after| self.literals.scrub_gap(source, before, after))
+        });
+        self.literals.scrub_projection(value, masked)
     }
 
     fn text_opt(&self, value: &Option<String>) -> Option<String> {
@@ -884,7 +982,7 @@ fn status_identity_kind(key: &str) -> &'static str {
 }
 
 fn redact_status_section(input: &str, projection: &Projection) -> String {
-    redact_text_with_field_spans(input, None, |prepared| {
+    let masked = redact_text_with_field_spans(input, None, |prepared| {
         // Mask short identities only in their typed spans and retain typed GUIDs and padded IDs whole.
         let mut spans: Vec<_> = super::parser::status_identity_ranges(prepared)
             .filter(|(key, range)| match key.as_str() {
@@ -925,8 +1023,8 @@ fn redact_status_section(input: &str, projection: &Projection) -> String {
         );
         spans.sort_unstable_by_key(|(range, _)| range.start);
         projection.literals.with_addresses(prepared, spans)
-    })
-    .map_source_gaps(|source, before, after| projection.literals.scrub_gap(source, before, after))
+    });
+    projection.literals.scrub_projection(input, masked)
 }
 
 /// One text artifact of a capture bundle: where it sits in the bundle, and what
@@ -1027,10 +1125,13 @@ pub fn redacted_bundle_artifacts(
             projection.check_export_name(&artifact.relative_path)?;
             let path = artifact.relative_path.as_str();
             // Dots can delimit a name or occur inside a classified domain. Match the whole literal first.
-            if projection.literals.scrub_matching(path, |start, end| {
-                (start == 0 || path[..start].ends_with(['/', '\\', '.']))
-                    && (end == path.len() || path[end..].starts_with(['/', '\\', '.']))
-            }) != path
+            if projection
+                .literals
+                .scrub_matching(path, LiteralPass::Scrub, |start, end| {
+                    (start == 0 || path[..start].ends_with(['/', '\\', '.']))
+                        && (end == path.len() || path[end..].starts_with(['/', '\\', '.']))
+                })
+                != path
             {
                 return Err("Cannot export a bundle with a sensitive artifact path".into());
             }
@@ -1047,17 +1148,24 @@ pub fn redacted_bundle_artifacts(
             let text = if let Some(value) = json {
                 project_json_artifact(&projection, path, value, &statuses, evaluated_at)?
             } else if is_status {
-                redact_status(&artifact.text, &projection)
+                let input = artifact.text.as_str();
+                projection
+                    .literals
+                    .check_sections(input, super::parser::blank_field_boundaries(input))?;
+                redact_status(input, &projection)
             } else {
                 if is_registry_artifact(path) {
+                    let input = artifact.text.as_str();
+                    let ends = input.match_indices('\n').map(|(index, _)| index + 1);
+                    projection.literals.check_sections(input, ends)?;
                     check_wrapped_registry_credentials(&artifact.text)?;
                     check_encoded_registry_strings(&projection, &artifact.text)?;
                 }
                 project_artifact_text(&projection, path, &artifact.text)
             };
 
-            if projection.literals.address_conflict.get() {
-                return Err("Masked export withheld because address rules disagree.".into());
+            if projection.literals.mask_conflict.get() {
+                return Err("Masked export withheld because masking rules disagree.".into());
             }
 
             // JSON serialization leaves the omission marker unchanged.
@@ -1580,6 +1688,7 @@ impl JsonScope {
             Self::CorrelationLinks => Self::CorrelationLink,
             Self::LiveChannels => Self::LiveChannel,
             Self::ScpKeywords => Self::ScpKeyword,
+            Self::Restricted => Self::Restricted,
             _ => Self::Other,
         }
     }
@@ -1640,6 +1749,7 @@ impl JsonScope {
             (Self::Scp, "tenantDomain" | "azureadId") => Self::Tenant,
             (Self::Scp, "keywords") => Self::ScpKeywords,
             (Self::Entry, "computer") | (Self::Scp, "domainController") => Self::Host,
+            (Self::Restricted, _) => Self::Restricted,
             _ if crate::diagnosis::may_label_sensitive_event_field(key.trim()) => Self::Restricted,
             _ => Self::Other,
         }
@@ -2196,8 +2306,6 @@ fn collect_json_identities<'a>(
     literals: &mut IdentityLiterals,
     restricted: &mut Vec<&'a str>,
 ) {
-    use super::extended::enrollment_guid_key;
-
     match value {
         serde_json::Value::String(text) => match scope {
             JsonScope::Host => literals.push_identifier(text, KIND_HOST),
@@ -2207,9 +2315,7 @@ fn collect_json_identities<'a>(
                     literals.push_identifier(tenant, KIND_TENANT);
                 }
             }
-            JsonScope::Restricted if enrollment_guid_key(text.trim()).is_some() => {
-                restricted.push(text);
-            }
+            JsonScope::Restricted => restricted.push(text),
             _ => {}
         },
         serde_json::Value::Array(items) => {
@@ -2250,16 +2356,16 @@ fn bundle_projection(
     .map_err(|_| "Cannot export bundle: dsregcmd capture classification failed".to_string())?;
     let mut literals = collect_identity_literals(&result);
     literals.collect_status_identities(capture_text);
-    // A second status file can identify unlabelled values in other artifacts.
-    for artifact in artifacts.iter() {
-        if is_status_artifact(&artifact.relative_path) && artifact.text != capture_text {
-            literals.collect_status_identities(&artifact.text);
-        }
-    }
-    let mut decoded = Vec::with_capacity(artifacts.len());
+    // Break classification ties with the same path keys used for collision checks.
+    // Keep decoded JSON indexed by the caller's original artifact positions.
+    let mut decoded = vec![None; artifacts.len()];
+    let mut ordered: Vec<_> = artifacts.iter_mut().enumerate().collect();
+    ordered.sort_by_cached_key(|(_, artifact)| {
+        caseless_key(&normalize_artifact_separators(&artifact.relative_path))
+    });
     let mut json_order = Vec::new();
     let mut registry_order = Vec::new();
-    for artifact in artifacts {
+    for (index, artifact) in ordered {
         let path = &artifact.relative_path;
         if is_json_artifact(path) {
             let text = std::mem::take(&mut artifact.text);
@@ -2270,22 +2376,16 @@ fn bundle_projection(
                     "Cannot export malformed JSON artifact"
                 }
             })?;
-            json_order.push((JsonScope::artifact(path), decoded.len()));
-            decoded.push(Some(value));
-        } else {
-            decoded.push(None);
-            if is_registry_artifact(path) {
-                registry_order.push((
-                    caseless_key(&normalize_artifact_separators(path)),
-                    artifact.text.as_str(),
-                ));
-            }
+            json_order.push((JsonScope::artifact(path), index));
+            decoded[index] = Some(value);
+        } else if is_status_artifact(path) && artifact.text != capture_text {
+            literals.collect_status_identities(&artifact.text);
+        } else if is_registry_artifact(path) {
+            registry_order.push(artifact.text.as_str());
         }
     }
-    // Use the same unique path keys as the output collision check.
-    registry_order.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut registry_structure = Vec::new();
-    for (_, text) in registry_order {
+    for text in registry_order {
         collect_registry_identities(text, &mut literals, &mut registry_structure)?;
     }
     // The first classification owns the token. Follow assembled evidence order without moving artifacts.
@@ -2301,7 +2401,35 @@ fn bundle_projection(
         }
     }
     for text in restricted {
-        literals.push_identifier(text, "sensitive");
+        let literal = unquote_address(text.trim());
+        let unfolded;
+        let literal = if literal.contains("@\n") || literal.contains("@\r") {
+            unfolded = literal_chars(literal, true)
+                .map(|(_, ch)| ch)
+                .collect::<String>();
+            unfolded.as_str()
+        } else {
+            literal
+        };
+        if literal.is_empty() {
+            continue;
+        }
+        let key = caseless_key(&canonical_identity(literal));
+        if !literals.values.contains_key(&key) {
+            literals.insert(
+                literal,
+                KIND_RESTRICTED,
+                literal.len() < MIN_UNBOUNDED_LITERAL_BYTES,
+            );
+        }
+        let entry = literals.values.get_mut(&key).expect("registered literal");
+        if entry.protect_address {
+            // The address guard must see short suffixes before deciding whether
+            // a longer classified address already covers them.
+            entry.requires_boundary = false;
+        } else {
+            literals.restricted.insert(key);
+        }
     }
     // The registry and task readers require GUIDs. A file cannot carry the
     // separate masked matches available to the in-memory analysis.
