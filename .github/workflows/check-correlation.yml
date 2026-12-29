@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: eda9ee15660c893d840329ad11f787d866a2e273
+          ref: d9b7644994bfae64ca357b401ef85f3cd2fc54ca
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
@@ -34,3 +34,6 @@ jobs:
       - name: Check Correlation copy
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/evtx-correlation-copy.test.ts
+      - name: Check privacy dialog, correlation chains and hook
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/components/dialogs/ExportPrivacyDialog.test.tsx src/workspaces/event-log/evtx-correlation-chains.test.ts src/workspaces/event-log/useEvtxCorrelation.test.tsx
