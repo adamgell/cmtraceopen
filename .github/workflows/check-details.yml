@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b1a7178e22dd23f372f865a3fdaa6a68c0431382
+          ref: 3cbbc842e52f9c6f79a3814c13f41b093e76a9eb
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
@@ -28,6 +28,6 @@ jobs:
       - name: Check e2e TypeScript
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node node_modules/typescript/bin/tsc --noEmit -p tsconfig.e2e.json
-      - name: Check Details coverage
+      - name: Check analysis log sources
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/evtx-correlation-window.test.ts src/workspaces/event-log/evtx-detail-context-model.test.ts src/workspaces/event-log/evtx-origin-record.test.ts src/workspaces/event-log/useEvtxCorrelationWindow.test.tsx src/workspaces/event-log/EvtxDetailPane.test.tsx
+        run: node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=dot src/workspaces/event-log/ChannelPicker.add-log-source.test.tsx src/workspaces/event-log/ChannelPicker.test.tsx src/workspaces/event-log/EventLogWorkspace.membership.test.tsx src/workspaces/event-log/EventLogWorkspace.test.tsx src/workspaces/event-log/evtx-filter.test.ts src/workspaces/event-log/evtx-channel-stats.test.ts src/workspaces/event-log/event-analysis-session.test.ts
