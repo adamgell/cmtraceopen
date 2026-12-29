@@ -83,7 +83,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
   const lastVirtualIndex =
     virtualRows[virtualRows.length - 1]?.index ?? firstVirtualIndex;
 
-  const { initialPage, failedPage, retry, itemAt } = useUnifiedTimelinePaging({
+  const { initialPage, failedPage, retry, itemAt, hasPlacedClaim } = useUnifiedTimelinePaging({
     ...source,
     firstVirtualIndex,
     lastVirtualIndex,
@@ -130,7 +130,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
     const current = !pending && status?.finalized && initialPage?.offset === 0;
     return (
       <div style={{ minWidth: 0, flex: "1 1 100%", color: tokens.colorNeutralForeground1 }}>
-        {current && !conflicts.has(row) ? (
+        {current && !conflicts.has(row) && !hasPlacedClaim(row) ? (
           <FullMessage key={`${status?.sessionId}:${status?.revision}`}
             row={row} records={records} entries={inputEntries} fitToContainer />
         ) : messagePreview(row.message)}
