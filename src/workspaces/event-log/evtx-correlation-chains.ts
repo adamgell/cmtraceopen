@@ -82,6 +82,8 @@ export interface ChainFindingCoverage {
 export interface CorrelationChainInput {
   /** Placed timeline items, used for titles, spans and member order. */
   items: readonly TimelineItem[];
+  /** All loaded occurrences for masking only, including rows without a verified position. */
+  maskingInputs?: readonly Pick<TimelineItem, "origin">[];
   /**
    * The edges that were loaded. The backend reply carries a bounded preview (at most 100 edges
    * within a byte budget), so this can be a prefix of the session's edges.
@@ -143,6 +145,8 @@ export interface CorrelationLinkedPair {
   right: string;
   /** The reduced label of this pair, after every observation of it was combined. */
   strength: "exact" | "candidate";
+  /** One observation at this strength supplied validated evidence for both endpoints. */
+  hasEndpointEvidence?: true;
 }
 
 export interface CorrelationChainModel {
@@ -215,6 +219,7 @@ function isLinking(
 
 /** One reduced relation: every observation of one ordered pair, combined. */
 interface Relation extends CorrelationChainEdge {
+  hasEndpointEvidence?: true;
   gaps: TimelineCoverageGap[];
 }
 
@@ -267,6 +272,31 @@ export function evidenceForEdge(edge: CorrelationChainEdge): CorrelationEvidence
     (originId === edge.left || originId === edge.right || candidates?.has(originId)) &&
     keys.has(evidenceKey(field, value)),
   );
+}
+
+/** A reduced pair can carry keys from observations that supplied no matching evidence. */
+export function supportedKeysForEdge(edge: CorrelationChainEdge): TimelineCorrelationKey[] {
+  const supported = new Set(evidenceForEdge(edge).map(({ field, value }) => evidenceKey(field, value)));
+  return edge.keys.filter(({ kind, value }) => supported.has(evidenceKey(kind, value)));
+}
+
+/** Count each reduced pair once, even when several keys support that pair. */
+export function chainKeyEvidence(
+  chain: Pick<CorrelationChain, "strength" | "keys" | "edges">,
+) {
+  if (!isLinking(chain.strength)) return { keys: chain.keys, partial: null };
+  const supported = new Set<string>();
+  let backed = 0;
+  for (const edge of chain.edges) {
+    const keys = supportedKeysForEdge(edge);
+    if (keys.length === 0) continue;
+    backed += 1;
+    for (const key of keys) supported.add(relationKeyId(key));
+  }
+  return {
+    keys: chain.keys.filter((key) => supported.has(relationKeyId(key))),
+    partial: backed > 0 && backed === chain.edges.length ? null : { backed, total: chain.edges.length },
+  };
 }
 
 function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
@@ -327,6 +357,10 @@ function combine(relations: readonly Relation[]): Relation {
     left: first.left,
     right: first.right,
     strength,
+    // Each observation's evidence was validated against its own key before reduction.
+    ...(isLinking(strength) && relations.some((r) => r.strength === strength &&
+      r.evidence.some((row) => row.originId === r.left) &&
+      r.evidence.some((row) => row.originId === r.right)) ? { hasEndpointEvidence: true as const } : {}),
     candidateIds: uniqueSortedStrings(relations.flatMap((r) => r.candidateIds)),
     keys: uniqueSorted(
       relations.flatMap((r) => r.keys),
@@ -695,7 +729,7 @@ export function buildCorrelationChains(
 ): CorrelationChainModel {
   // A duplicate can replace either a known value or an unresolved conflict.
   const enrollmentByOrigin = new Map<string, (string | null)[]>();
-  for (const { origin } of input.items) {
+  for (const { origin } of input.maskingInputs ?? input.items) {
     if (origin.kind !== "event") continue;
     const conflicted = origin.identityConflicts?.includes("enrollmentId");
     if (!origin.enrollmentId && !conflicted) continue;
@@ -755,7 +789,8 @@ export function buildCorrelationChains(
   const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
   if (enrollmentByOrigin.size > 0) {
     for (const chain of chains) {
-      const values = chain.memberIds.flatMap((id) => enrollmentByOrigin.get(id) ?? []);
+      const values = [...chain.memberIds, ...chain.unresolvedMemberIds]
+        .flatMap((id) => enrollmentByOrigin.get(id) ?? []);
       if (values.length === 0) continue;
       chain.copyEnrollment = {
         ids: uniqueSortedStrings(values.filter((value): value is string => value !== null)),
@@ -777,7 +812,9 @@ export function buildCorrelationChains(
       : 0,
     counts,
     // `links` is already one relation per pair and in pair-key order; this is the uncapped list.
-    linkedPairs: links.map(({ left, right, strength }) => ({ left, right, strength })),
+    linkedPairs: links.map(({ left, right, strength, hasEndpointEvidence }) => ({
+      left, right, strength, ...(hasEndpointEvidence ? { hasEndpointEvidence } : {}),
+    })),
     ignoredRelationCount,
   };
 }

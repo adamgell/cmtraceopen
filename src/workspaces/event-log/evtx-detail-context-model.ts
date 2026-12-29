@@ -6,11 +6,56 @@ import {
 import { archiveRecordForEvidence } from "./evtx-insights-data";
 import { archivedIdentityMatches, buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
-import type { TimelineItem } from "./unified-timeline";
+import { timelineOriginId, type TimelineItem } from "./unified-timeline";
+import { gapsClearCompleteness } from "./evtx-correlation-gaps";
+import { conflictingOriginIds, samePreviewOrigin } from "./evtx-correlation-load";
+import type { EvtxCorrelationData } from "./useEvtxCorrelation";
 
 export const DETAIL_CONTEXT_HALF_WIDTH_MS = 300_000;
 
 type Displayable = (item: TimelineItem) => boolean;
+
+export function detailLinks(
+  context: ReturnType<typeof bindDetailContext>,
+  window: LoadedCorrelationWindow | null,
+  data: EvtxCorrelationData,
+  loaded: readonly EvtxRecord[],
+  submitted: readonly EvtxRecord[],
+) {
+  const links = new Map<TimelineItem, "exact" | "candidate">();
+  const selected = context?.selected;
+  const { model, duplicateOriginIds, origins, gaps } = data;
+  if (!selected || selected.origin.kind !== "event" || !context.nearestProven ||
+    !window?.complete || window.error || window.hasUnreadGap || data.builtFor !== window.sessionKey ||
+    data.inputRecords !== submitted || data.stage !== "ready" || data.updating || data.error ||
+    !data.hasItems || !data.edges.complete || !model?.edgeInputComplete || data.scan.state !== "complete" ||
+    !data.unplaced.unplacedListComplete || !origins || !duplicateOriginIds || gapsClearCompleteness(gaps)) return links;
+
+  const { duplicateOriginIds: repeated } = conflictingOriginIds(window.items);
+  const index = buildOriginIndex(loaded, submitted);
+  const verified = (item: TimelineItem) => {
+    const id = timelineOriginId(item.origin);
+    const placed = data.itemsById.get(id);
+    const origin = origins.get(id);
+    if (!placed || !origin || Array.isArray(origin) || repeated.has(id) || duplicateOriginIds.has(id) ||
+      gaps.originIds.has(id) || placed.timestampMs !== item.timestampMs ||
+      !samePreviewOrigin(placed.origin, item.origin)) return false;
+    return item.origin.kind === "log" || soleRecordForOrigin(item.origin, index)?.timestampEpoch === item.timestampMs;
+  };
+  if (!verified(selected)) return links;
+  const selectedId = timelineOriginId(selected.origin);
+  const peers = new Map<string, TimelineItem>();
+  for (const row of context.rows) {
+    if (row !== selected && verified(row)) peers.set(timelineOriginId(row.origin), row);
+  }
+  for (const pair of model.linkedPairs) {
+    if (!pair.hasEndpointEvidence) continue;
+    const peer = pair.left === selectedId ? peers.get(pair.right)
+      : pair.right === selectedId ? peers.get(pair.left) : undefined;
+    if (peer) links.set(peer, pair.strength);
+  }
+  return links;
+}
 
 function contextRows(window: LoadedCorrelationWindow, displayable: Displayable) {
   return window.items.filter((item) =>

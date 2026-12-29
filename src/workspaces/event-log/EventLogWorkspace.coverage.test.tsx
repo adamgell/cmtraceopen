@@ -30,6 +30,8 @@ vi.mock("./EvtxDetailPane", () => ({ EvtxDetailPane: () => null }));
 vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 
 import { EventLogWorkspace } from "./EventLogWorkspace";
+import type { BuildEventLogAnalysisOptions as BuildInput, EventLogAnalysisResult } from "./event-analysis-session";
+import { scopedPage } from "./evtx-correlation-test-fixtures";
 import { formatCoverageGap } from "./evtx-coverage";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
@@ -104,20 +106,25 @@ function summaryFor(input: readonly EvtxCoverageGap[]): DiagnosisSummary {
   };
 }
 
-interface BuildInput {
-  coverageGaps: EvtxCoverageGap[];
+function resultFor(input: BuildInput, sessionId: string, revision: number): EventLogAnalysisResult {
+  const { totals, items, unplacedPreview } = scopedPage(input);
+  const counts = { sessionId, revision, ...totals, totalEdges: 0, totalCoverageGaps: 0 };
+  return {
+    status: { ...counts, finalized: true },
+    initialPage: {
+      ...counts, offset: 0, nextOffset: null, serializedBytes: 1_024, items, unplacedPreview,
+      edgesPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+    },
+    diagnosis: summaryFor(input.coverageGaps),
+  };
 }
 
 /** Answers every build from its own input, like the engine. */
 function answerBuildsFromInput(): void {
   let revision = 0;
-  build.mockImplementation(async ({ coverageGaps }: BuildInput) => {
+  build.mockImplementation(async (input: BuildInput) => {
     revision += 1;
-    return {
-      status: { sessionId: `session-${revision}`, revision },
-      initialPage: null,
-      diagnosis: summaryFor(coverageGaps),
-    };
+    return resultFor(input, `session-${revision}`, revision);
   });
 }
 
@@ -280,9 +287,9 @@ describe("EventLogWorkspace coverage wiring", () => {
 
     let release!: () => void;
     const gate = new Promise<void>((done) => { release = done; });
-    build.mockImplementationOnce(async ({ coverageGaps }: BuildInput) => {
+    build.mockImplementationOnce(async (input: BuildInput) => {
       await gate;
-      return { status: { sessionId: "filtered", revision: 2 }, initialPage: null, diagnosis: summaryFor(coverageGaps) };
+      return resultFor(input, "filtered", 2);
     });
     act(() => {
       useEvtxStore.setState(storeGaps([SYSTEM_LIMIT, SETUP_MISSING]));

@@ -14,6 +14,10 @@ const table = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
 }));
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  invoke: vi.fn((command: string) => (command === "load_markers" ? Promise.resolve(null) : undefined)),
+}));
 vi.mock("../../lib/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: vi.fn().mockResolvedValue(undefined),
@@ -25,7 +29,6 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
 vi.mock("./event-analysis-session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./event-analysis-session")>()),
   buildEventLogAnalysisSession: vi.fn(() => new Promise(() => undefined)),
-  EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
 // jsdom has no layout. Only the Links test needs actual rows in the viewport.
 vi.mock("@tanstack/react-virtual", () => ({
@@ -53,7 +56,7 @@ import { buildEventLogAnalysisSession } from "./event-analysis-session";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { selectVisibleRecords } from "./evtx-filter";
 import { defaultColumnConfig } from "./evtx-columns";
-import { eventItem, fixtureEdges, recordFor, rid } from "./evtx-correlation-test-fixtures";
+import { eventItem, fixtureEdges, recordFor, rid, scopedPage } from "./evtx-correlation-test-fixtures";
 import { useEvtxStore } from "./evtx-store";
 import {
   summarizeEvtxCorrelationStatus,
@@ -150,8 +153,10 @@ describe("EventLogWorkspace status summary", () => {
 
   afterEach(cleanup);
 
-  it("publishes the visible rows, the errors and warnings among them, and the loaded counts", () => {
-    render(<EventLogWorkspace />);
+  it("publishes the visible rows, the errors and warnings among them, and the loaded counts", async () => {
+    await act(async () => {
+      render(<EventLogWorkspace />);
+    });
 
     expect(visibleSummary()).toEqual({
       generation: useEvtxStore.getState().loadGeneration,
@@ -189,7 +194,7 @@ describe("EventLogWorkspace status summary", () => {
   });
 
   describe("channels", () => {
-    it("counts the event channels that loaded, not the parse result's channel list", () => {
+    it("counts the event channels that loaded, not the parse result's channel list", async () => {
       const archivedLog = archivedTextLog("C:\\Evidence\\AgentExecutor.log");
       useEvtxStore.setState({
         records: [
@@ -205,7 +210,9 @@ describe("EventLogWorkspace status summary", () => {
         })),
         selectedChannels: new Set(["System", "Application", archivedLog.channel]),
       });
-      render(<EventLogWorkspace />);
+      await act(async () => {
+        render(<EventLogWorkspace />);
+      });
 
       expect(visibleSummary()?.events).toMatchObject({ visible: 3, loaded: 3, channels: 1 });
     });
@@ -238,7 +245,7 @@ describe("EventLogWorkspace status summary", () => {
       expect(visibleSummary()).toMatchObject({ textLogs: 2 });
     });
 
-    it("adds the distinct archived text-log sources, once even when a file is also open", () => {
+    it("adds the distinct archived text-log sources, once even when a file is also open", async () => {
       useLogStore.setState({
         entries: [logEntry(1, "C:\\Evidence\\ime.log")],
         sourceOpenMode: "merged",
@@ -249,7 +256,9 @@ describe("EventLogWorkspace status summary", () => {
         archivedTextLog("C:\\Evidence\\ime.log"),
         archivedTextLog("C:\\Evidence\\AgentExecutor.log"),
       ]);
-      render(<EventLogWorkspace />);
+      await act(async () => {
+        render(<EventLogWorkspace />);
+      });
 
       expect(visibleSummary()).toMatchObject({ textLogs: 2, events: { channels: 1 } });
     });
@@ -340,7 +349,7 @@ describe("EventLogWorkspace status summary", () => {
       });
     });
 
-    it("keeps a confirmed empty EVTX beside a readable archived text log", () => {
+    it("keeps a confirmed empty EVTX beside a readable archived text log", async () => {
       const event = "bundle.zip::System.evtx";
       const text = "bundle.zip::logs/app.log";
       loadFiles([archivedTextLog(text)]);
@@ -352,7 +361,9 @@ describe("EventLogWorkspace status summary", () => {
         selectedChannels: new Set([event, text]),
         coverageDetails: [{ source: event, kind: "empty", reason: "source produced no readable records" }],
       });
-      render(<EventLogWorkspace />);
+      await act(async () => {
+        render(<EventLogWorkspace />);
+      });
       expect(document.querySelector('[data-evtx-region="histogram"]')).toHaveTextContent("No events to chart.");
     });
 
@@ -428,7 +439,24 @@ describe("EventLogWorkspace status summary", () => {
         totalCoverageGaps: 0,
         finalized: true,
       },
-      initialPage: {},
+      initialPage: {
+        sessionId,
+        revision,
+        totalItems: 0,
+        eventItems: 0,
+        logItems: 0,
+        totalUnplaced: 0,
+        totalEdges: 0,
+        totalCoverageGaps: 0,
+        offset: 0,
+        nextOffset: null,
+        serializedBytes: 0,
+        items: [],
+        unplacedPreview: [],
+        edgesPreview: [],
+        coverageGapsPreview: [],
+        coverageGapSources: { sources: [], totalSources: 0 },
+      },
       diagnosis: {
         findings: [],
         evidence: [],
@@ -489,7 +517,9 @@ describe("EventLogWorkspace status summary", () => {
       expect(row(3)).toHaveAttribute("aria-selected", "true");
       expect(grid().queryByRole("columnheader", { name: "Links" })).toBeNull();
       expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
-      for (const query of [table.edges, table.sources, table.origins, table.timeline]) expect(query).not.toHaveBeenCalled();
+      // The workspace already loads edges for counts while Table Links is hidden.
+      expect(table.edges).toHaveBeenCalledTimes(1);
+      for (const query of [table.sources, table.origins, table.timeline]) expect(query).not.toHaveBeenCalled();
 
       const hiddenColumns = useEvtxStore.getState().columnConfig;
       const expectLoadedLinks = () => {
@@ -538,9 +568,15 @@ describe("EventLogWorkspace status summary", () => {
         sourceOpenMode: "single-file",
         activeSource: { kind: "folder", path: "C:\\Logs\\Intune" },
       });
-      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce(
-        sessionResult("session-7", 3) as never,
-      );
+      vi.mocked(buildEventLogAnalysisSession).mockImplementationOnce(async (input) => {
+        const result = sessionResult("session-7", 3);
+        const { totals, items, unplacedPreview } = scopedPage(input);
+        return {
+          ...result,
+          status: { ...result.status, ...totals },
+          initialPage: { ...result.initialPage, ...totals, items, unplacedPreview },
+        } as never;
+      });
       render(<EventLogWorkspace />);
       const diagnosis = await screen.findByLabelText("Operational diagnosis");
 
@@ -573,7 +609,7 @@ describe("EventLogWorkspace status summary", () => {
       );
       render(<EventLogWorkspace />);
       const snapshotGeneration = useEvtxStore.getState().loadGeneration;
-      await waitFor(() => expect(buildEventLogAnalysisSession).toHaveBeenCalled());
+      await vi.waitFor(() => expect(buildEventLogAnalysisSession).toHaveBeenCalled());
 
       // An open that fails early bumps the generation while the build is still running.
       act(() => {

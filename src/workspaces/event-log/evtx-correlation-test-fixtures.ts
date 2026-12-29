@@ -7,6 +7,7 @@
  * Test code only: nothing outside a test file imports it.
  */
 import { tokens } from "@fluentui/react-components";
+import type { LogEntry } from "../../types/log";
 import type { CMTraceTheme } from "../../lib/themes/types";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import { STRENGTH_ORDER, buildCorrelationChains, itemsByOriginId } from "./evtx-correlation-chains";
@@ -22,6 +23,8 @@ import {
   type TimelineCorrelationEdge,
   type TimelineItem,
   type TimelineSeverity,
+  type TimelineOrigin,
+  type UnplacedItem,
 } from "./unified-timeline";
 
 export const rid = (n: number) => `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`;
@@ -124,6 +127,51 @@ export function recordFor(n: number): EvtxRecord & { timestampEpoch: number } {
     rawXml: "",
     sourceLabel: "Live",
   };
+}
+
+/** A complete first page for small workspace fixtures, using the submitted order for identity. */
+export function scopedPage({ records, entries }: {
+  records: readonly EvtxRecord[];
+  entries: readonly LogEntry[];
+}) {
+  const items: TimelineItem[] = [];
+  const unplacedPreview: UnplacedItem[] = [];
+  function add(origin: TimelineOrigin, timestampMs: number | null, message: string, severity: TimelineSeverity,
+    logInput?: UnplacedItem["logInput"]) {
+    if (timestampMs == null) {
+      unplacedPreview.push({ origin, message, reason: "missingTimestamp", logInput });
+    } else {
+      items.push({ origin, message, timestampMs, severity });
+    }
+  }
+
+  records.forEach((row, inputOrdinal) => {
+    if (row.originKind === "log") {
+      add({ kind: "log", file: row.channel, source: row.channel, line: row.id, recordId: row.eventRecordId,
+        component: null, machine: null, bundle: null }, row.timestampEpoch, row.message, "info",
+      { kind: "record", ordinal: inputOrdinal });
+      return;
+    }
+    const part = (text: string) => new TextEncoder().encode(text).length + ":" + text;
+    const id = row.eventRecordIdText ?? String(row.eventRecordId);
+    add({
+      kind: "event", inputOrdinal,
+      stableId: `source${part(row.sourceLabel)}|machine${part(row.computer)}|channel${part(row.channel)}|record${id}`,
+      source: row.sourceLabel, machine: row.computer, bundle: null, channel: row.channel, provider: row.provider,
+      processId: row.processId ?? null, eventId: row.eventId, recordId: row.eventRecordId, recordIdText: id,
+    }, row.timestampEpoch, row.message, row.level === "Information" ? "info" : row.level.toLowerCase() as TimelineSeverity);
+  });
+  entries.forEach((entry, ordinal) => {
+    add({ kind: "log", file: entry.filePath, source: entry.sourceFile ?? entry.filePath,
+      line: entry.lineNumber, recordId: entry.id, component: entry.component ?? null, machine: null, bundle: null },
+    entry.timestamp, entry.message, entry.severity === "Error" ? "error" : entry.severity === "Warning" ? "warning" : "info",
+    { kind: "entry", ordinal });
+  });
+  items.sort((a, b) => a.timestampMs - b.timestampMs);
+  const eventItems = items.filter(({ origin }) => origin.kind === "event").length;
+  const totals = { totalItems: items.length, eventItems, logItems: items.length - eventItems,
+    totalUnplaced: unplacedPreview.length };
+  return { totals, items, unplacedPreview };
 }
 
 export interface DataOptions {

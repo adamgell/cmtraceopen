@@ -357,8 +357,51 @@ export interface LoadedLinkedItems {
   error: string | null;
 }
 
+/** Details rejects repeats. A record join is disputed when distinct event IDs claim one position. */
+export function conflictingOriginIds(
+  placed: readonly TimelineItem[],
+  unplaced: readonly Pick<TimelineItem, "origin">[] = [],
+  preview: readonly TimelineItem[] = [],
+  pendingOrdinals?: ReadonlySet<number>,
+) {
+  const seen = new Set<string>();
+  const owners = new Map<number, string>();
+  const conflicts = new Set<string>();
+  const disputedIds = new Set<string>();
+  function visit({ origin }: Pick<TimelineItem, "origin">) {
+    const id = timelineOriginId(origin);
+    if (seen.has(id)) conflicts.add(id);
+    seen.add(id);
+    if (origin.kind !== "event" || origin.inputOrdinal === undefined) return;
+    const prior = owners.get(origin.inputOrdinal);
+    if (prior === undefined) owners.set(origin.inputOrdinal, id);
+    else {
+      conflicts.add(prior);
+      conflicts.add(id);
+      if (prior !== id) {
+        disputedIds.add(prior);
+        disputedIds.add(id);
+      }
+    }
+  }
+  placed.forEach(visit);
+  // A complete lookup already includes every placed occurrence of its requested IDs.
+  // Filter before visiting so repeats among the remaining preview rows still count.
+  preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visit);
+  unplaced.forEach(visit);
+  // Completed and pending IDs are disjoint. Only resolved IDs can enter the record lookup.
+  for (const ordinal of pendingOrdinals ?? []) {
+    const owner = owners.get(ordinal);
+    if (owner !== undefined) {
+      conflicts.add(owner);
+      disputedIds.add(owner);
+    }
+  }
+  return { duplicateOriginIds: conflicts, disputedIds };
+}
+
 /** The IDs already match. Check the record join independently of projected display text. */
-function samePreviewOrigin(a: TimelineItem["origin"], b: TimelineItem["origin"]): boolean {
+export function samePreviewOrigin(a: TimelineItem["origin"], b: TimelineItem["origin"]): boolean {
   if (a.machine !== b.machine || a.bundle !== b.bundle) return false;
   // A log ID already includes the source, file, line and record number.
   if (a.kind === "log") return b.kind === "log" && a.component === b.component;

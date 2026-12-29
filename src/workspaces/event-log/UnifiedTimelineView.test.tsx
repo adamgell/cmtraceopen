@@ -553,6 +553,29 @@ describe("UnifiedTimelineView", () => {
       return { ...source(entry), inputRecords: [record, archive], inputEntries: [log] };
     }
 
+    it("withholds untimed event text when a placed event claims its record position", () => {
+      const placed = timeline.items[0];
+      if (placed.origin.kind !== "event") throw new Error("Expected the placed event fixture");
+      const standalone = logSnapshot({ kind: "entry", ordinal: 0 }).initialPage.unplacedPreview[0];
+      const props = timelineSessionProps({ ...timeline,
+        items: [{ ...placed, origin: { ...placed.origin, inputOrdinal: 0 } }],
+        unplaced: [projected, standalone],
+      });
+      const timed = { ...record, id: 2, timestampEpoch: placed.timestampMs, message: placed.message,
+        provider: placed.origin.provider, channel: placed.origin.channel, eventId: placed.origin.eventId,
+        computer: placed.origin.machine ?? "" };
+      const { container } = render(
+        <UnifiedTimelineView {...props} inputRecords={[record, timed]} inputEntries={[log]} />,
+      );
+      expect(screen.getByText(placed.message)).toBeVisible();
+      expect(screen.getAllByText(projected.message)).toHaveLength(2);
+      expect(screen.queryAllByRole("button", action)).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(log.message);
+      expect(screen.getByText(projected.message)).toBeVisible();
+      expect(container.textContent).not.toContain(record.message);
+    });
+
     it.each(["event", "archive"] as const)("withholds event text when another %s claims its record position", (kind) => {
       const rival = kind === "event"
         ? { ...projected, origin: { ...projected.origin } }
