@@ -737,6 +737,204 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1200", "item-5"]);
   });
 
+  it.each([false, true])("keeps a placed owner disputed after a shorter origin retry until the revision changes (cancelled: %s)", async (cancelled) => {
+    const { buildOriginIndex } = await import("./evtx-origin-record");
+    const { linkCountsByRecord, recordLinkStatus } = await import("./evtx-origin-links");
+    const { scopeForChain } = await import("./evtx-origin-scope");
+    const session = new FakeSession({ itemCount: 4, pairs: [[0, 1], [2, 3]] });
+    const records = session.items.map(({ origin, timestampMs }, index) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = index === 2 ? 0 : index;
+      return { ...recordFor(origin.recordId), id: index + 1, computer: "HOST",
+        eventId: origin.eventId, timestampEpoch: timestampMs };
+    });
+    let nextOffset = 3;
+    const releaseD = cancelled ? gate() : null;
+    let waitingForD = false;
+    const props = session.props({
+      needItems: true, inputRecords: records, initialPage: session.page(0, 2),
+      deps: {
+        ...session.deps(),
+        queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+          expect(ids).toEqual(["item-0", "item-1", "item-2", "item-3"]);
+          if (offset === 3 && releaseD) {
+            waitingForD = true;
+            await releaseD.promise;
+          }
+          if (offset !== 0) throw new Error(`lookup stopped at ${offset}`);
+          return {
+            sessionId, revision, offset, occurrenceOffset, items: session.items.slice(0, nextOffset),
+            nextOffset, nextOccurrenceOffset: 0, omittedBy: "bytes", notFoundIds: [], serializedBytes: 100 * nextOffset,
+          };
+        },
+      },
+    });
+    const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
+    const checkOwner = (disputed: boolean) => {
+      const data = result.current;
+      expect(data.edges.complete).toBe(true);
+      const index = buildOriginIndex(records, data.inputRecords);
+      const links = linkCountsByRecord(data.linkPartners, data.origins, index, {
+        records, edgeInputComplete: data.edges.complete, scanComplete: data.scan.state === "complete", gaps: data.gaps,
+      });
+      expect.soft(recordLinkStatus(links, requireFixture(records[0])).kind).toBe(disputed ? "unknown" : "linked");
+      expect(recordLinkStatus(links, requireFixture(records[1]))).toMatchObject({ kind: "linked", count: 1 });
+      const chain = requireFixture(data.model?.chains.find((row) => row.memberIds.includes("item-0")));
+      const scope = scopeForChain(chain, data.origins, index, { edgeInputComplete: data.edges.complete });
+      expect.soft(scope.records).toEqual(disputed ? [records[1]] : records.slice(0, 2));
+    };
+    const disputed = new Set(["item-0", "item-2"]);
+    if (releaseD) {
+      await waitFor(() => {
+        expect(waitingForD).toBe(true);
+        expect(result.current.nextScan?.progress?.checkedIds).toBe(3);
+      });
+      expect(result.current.hasItems).toBe(false);
+      rerender({ ...props, needItems: false });
+      expect(result.current.stage).toBe("edgesOnly");
+      nextOffset = 2;
+      rerender(props);
+      await act(async () => { releaseD.open(); await releaseD.promise; });
+    } else {
+      await waitFor(() => expect(result.current.scan.error).toBe("lookup stopped at 3"));
+      expect(result.current.itemsById.has("item-2")).toBe(true);
+      checkOwner(true);
+      expect(result.current.duplicateOriginIds).toEqual(disputed);
+      nextOffset = 2;
+      session.sleepGate = gate();
+      act(() => result.current.retry());
+      expect(result.current.hasItems).toBe(false);
+      expect(result.current.itemsById.size).toBe(0);
+      expect(result.current.builtFor).toBe(`${session.id}:${session.revision}`);
+      expect(result.current.inputRecords).toBe(records);
+      expect.soft(result.current.duplicateOriginIds).toEqual(disputed);
+      act(() => session.sleepGate?.open());
+    }
+    await waitFor(() => expect(result.current.scan.error).toBe("lookup stopped at 2"));
+    expect(result.current.itemsById.has("item-2")).toBe(false);
+    expect.soft(result.current.duplicateOriginIds).toEqual(disputed);
+    checkOwner(true);
+
+    const next = new FakeSession({ id: session.id, revision: session.revision + 1, itemCount: 4, pairs: [[0, 1], [2, 3]] });
+    next.items.forEach(({ origin }, inputOrdinal) => Object.assign(origin, { inputOrdinal }));
+    rerender(next.props({ needItems: true, inputRecords: records }));
+    await waitFor(() => expect(result.current).toMatchObject({
+      builtFor: `${next.id}:${next.revision}`, scan: { state: "complete" },
+    }));
+    checkOwner(false);
+    expect(result.current.duplicateOriginIds).toEqual(new Set());
+  });
+
+  it("keeps both legitimate matches after retrying a split origin already in the preview", async () => {
+    const { buildOriginIndex } = await import("./evtx-origin-record");
+    const { scopeForChain } = await import("./evtx-origin-scope");
+    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1]] });
+    session.items[2] = itemAt(1);
+    const records = session.items.map(({ origin, timestampMs }, index) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = index;
+      return { ...recordFor(origin.recordId), id: index + 1, computer: "HOST",
+        eventId: origin.eventId, timestampEpoch: timestampMs };
+    });
+    let interrupted = true;
+    const props = session.props({
+      needItems: true, inputRecords: records, initialPage: session.page(0, 2),
+      deps: {
+        ...session.deps(),
+        queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+          expect(ids).toEqual(["item-0", "item-1"]);
+          const page = { sessionId, revision, offset, occurrenceOffset, notFoundIds: [] };
+          if (offset === 0) return {
+            ...page, items: session.items.slice(0, 2), nextOffset: 1, nextOccurrenceOffset: 1,
+            omittedBy: "rows", serializedBytes: 200,
+          };
+          expect([offset, occurrenceOffset]).toEqual([1, 1]);
+          if (interrupted) throw new Error("split continuation down");
+          return { ...page, items: session.items.slice(2), nextOffset: null, nextOccurrenceOffset: 0,
+            omittedBy: null, serializedBytes: 100 };
+        },
+      },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.scan.error).toBe("split continuation down"));
+    expect(result.current.scan.progress).toMatchObject({ checkedIds: 1, retainedItems: 1 });
+    interrupted = false;
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    const data = result.current;
+    const origins = requireFixture(data.origins);
+    expect(origins.get("item-0")).toEqual(requireFixture(session.items[0]).origin);
+    expect(data.duplicateOriginIds).toEqual(new Set(["item-1"]));
+    expect.soft(origins.get("item-1")).toEqual(session.items.slice(1).map(({ origin }) => origin));
+    const scope = scopeForChain(requireFixture(data.model?.chains[0]), origins,
+      buildOriginIndex(records, data.inputRecords), { edgeInputComplete: data.edges.complete });
+    expect.soft(scope.references).toEqual([[records[0]], records.slice(1)]);
+    expect.soft(scope.records).toEqual(records);
+  });
+
+  it.each(["retry", "toggle", "pending gap"])("keeps an untimed row disputed during and after a shorter origin retry (%s)", async (change) => {
+    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1], [1, 2]], unplacedCount: 2 });
+    session.items.forEach(({ origin }, i) => Object.assign(origin, { inputOrdinal: i === 1 ? 3 : i }));
+    const initialPage = session.page(0, 1);
+    initialPage.unplacedPreview.forEach((row, i) => {
+      Object.assign(row.origin, { inputOrdinal: 3 + i });
+      row.messageProjected = true;
+      row.message = "Message omitted by the analysis transport limit";
+    });
+    let currentPage = initialPage;
+    let nextOffset = 2;
+    const hold = change === "retry" ? null : gate();
+    const props = session.props({
+      needItems: true, initialPage,
+      deps: {
+        ...session.deps(),
+        queryOriginItems: async (sessionId, revision, _ids, offset, occurrenceOffset) => {
+          if (offset === 2 && hold) await hold.promise;
+          if (offset !== 0) throw new Error(`lookup stopped at ${offset}`);
+          return {
+            sessionId, revision, offset, occurrenceOffset, items: session.items.slice(0, nextOffset),
+            nextOffset, nextOccurrenceOffset: 0, omittedBy: "bytes",
+            notFoundIds: [], serializedBytes: 100 * nextOffset,
+          };
+        },
+      },
+    });
+    const { result, rerender } = renderHook((input) => useEvtxCorrelation(input), { initialProps: props });
+    const checkRows = () => {
+      const list = requireFixture(result.current.unplacedList);
+      expect(list.items).toBe(currentPage.unplacedPreview);
+      const contested = requireFixture(list.items[0]);
+      const independent = requireFixture(list.items[1]);
+      expect.soft(list.disputedRows?.has(contested)).toBe(true);
+      expect.soft(list.disputedRows?.has(independent) ?? false).toBe(false);
+    };
+    if (hold) {
+      await waitFor(() => expect(result.current.nextScan?.progress?.checkedIds).toBe(2));
+      if (change === "pending gap") {
+        rerender({ ...props, status: null, initialPage: null, pending: true });
+        expect(result.current.stage).toBe("pending");
+        currentPage = structuredClone(initialPage);
+      } else {
+        rerender({ ...props, needItems: false });
+        checkRows();
+      }
+      nextOffset = 1;
+      rerender({ ...props, initialPage: currentPage });
+      await act(async () => { hold.open(); await hold.promise; });
+    } else {
+      await waitFor(() => expect(result.current.scan.error).toBe("lookup stopped at 2"));
+      checkRows();
+      nextOffset = 1;
+      session.sleepGate = gate();
+      act(() => result.current.retry());
+      expect(result.current.hasItems).toBe(false);
+      checkRows();
+      act(() => session.sleepGate?.open());
+    }
+    await waitFor(() => expect(result.current.scan.error).toBe("lookup stopped at 1"));
+    checkRows();
+  });
+
   it.each(["reverse enrollment key", "origin conflict"] as const)("keeps an accepted %s when a gap interrupts the next page", async (evidence) => {
     const { chainCopyText } = await import("./evtx-correlation-copy");
     const reverse = evidence === "reverse enrollment key";

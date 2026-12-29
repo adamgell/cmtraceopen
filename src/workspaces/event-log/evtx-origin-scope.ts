@@ -39,43 +39,6 @@ export function originLookup(
   return byId;
 }
 
-/** Restrict record joins without changing displayed items or accepting preview rows as matches. */
-export function markDisputedOrigins(
-  origins: Map<string, LookupOrigin>,
-  resolved: readonly TimelineItem[],
-  preview: readonly TimelineItem[],
-  unplaced: readonly UnplacedItem[],
-  pendingOrdinals: ReadonlySet<number>,
-) {
-  const owners = new Map<number, string>();
-  const disputed = new Set<string>();
-  function visit({ origin }: Pick<TimelineItem, "origin">) {
-    if (origin.kind !== "event" || origin.inputOrdinal === undefined) return;
-    const { inputOrdinal, stableId } = origin;
-    const prior = owners.get(inputOrdinal);
-    if (prior === undefined) owners.set(inputOrdinal, stableId);
-    else if (prior !== stableId) {
-      disputed.add(prior);
-      disputed.add(stableId);
-    }
-    // Completed and pending IDs are disjoint. Only completed joins can be vetoed.
-    if (pendingOrdinals.has(inputOrdinal) && origins.has(stableId)) disputed.add(stableId);
-  }
-  resolved.forEach(visit);
-  preview.forEach(visit);
-  unplaced.forEach(visit);
-  for (const { origin, logInput } of unplaced) {
-    if (origin.kind !== "log" || logInput?.kind !== "record") continue;
-    const owner = owners.get(logInput.ordinal);
-    if (owner !== undefined) disputed.add(owner);
-  }
-  for (const id of disputed) {
-    const origin = origins.get(id);
-    const claims = Array.isArray(origin) ? origin : origin?.kind === "event" ? [origin] : null;
-    if (claims) origins.set(id, { kind: "disputed", claims });
-  }
-}
-
 /** A contradictory slot or a hidden competing copy cannot establish a unique match. */
 export function resolveLookupOrigin(origin: LookupOrigin, index: OriginIndex): OriginResolution {
   if (!Array.isArray(origin)) {
