@@ -367,7 +367,7 @@ mod tests {
 
         let rendered = jiff::Timestamp::from_millisecond(timestamp)
             .expect("local instant")
-            .to_zoned(jiff::tz::TimeZone::system());
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
         assert_eq!(
             rendered
                 .datetime()

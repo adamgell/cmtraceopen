@@ -605,7 +605,7 @@ mod tests {
         // is what keeps the Date/Time column and the time range in agreement.
         let rendered = jiff::Timestamp::from_millisecond(entries[0].timestamp.expect("timestamp"))
             .expect("local instant")
-            .to_zoned(jiff::tz::TimeZone::system());
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
         assert_eq!(
             rendered
                 .datetime()
