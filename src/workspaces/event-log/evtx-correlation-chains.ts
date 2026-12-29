@@ -145,6 +145,8 @@ export interface CorrelationLinkedPair {
   right: string;
   /** The reduced label of this pair, after every observation of it was combined. */
   strength: "exact" | "candidate";
+  /** One observation at this strength supplied validated evidence for both endpoints. */
+  hasEndpointEvidence?: true;
 }
 
 export interface CorrelationChainModel {
@@ -217,6 +219,7 @@ function isLinking(
 
 /** One reduced relation: every observation of one ordered pair, combined. */
 interface Relation extends CorrelationChainEdge {
+  hasEndpointEvidence?: true;
   gaps: TimelineCoverageGap[];
 }
 
@@ -354,6 +357,10 @@ function combine(relations: readonly Relation[]): Relation {
     left: first.left,
     right: first.right,
     strength,
+    // Each observation's evidence was validated against its own key before reduction.
+    ...(isLinking(strength) && relations.some((r) => r.strength === strength &&
+      r.evidence.some((row) => row.originId === r.left) &&
+      r.evidence.some((row) => row.originId === r.right)) ? { hasEndpointEvidence: true as const } : {}),
     candidateIds: uniqueSortedStrings(relations.flatMap((r) => r.candidateIds)),
     keys: uniqueSorted(
       relations.flatMap((r) => r.keys),
@@ -805,7 +812,9 @@ export function buildCorrelationChains(
       : 0,
     counts,
     // `links` is already one relation per pair and in pair-key order; this is the uncapped list.
-    linkedPairs: links.map(({ left, right, strength }) => ({ left, right, strength })),
+    linkedPairs: links.map(({ left, right, strength, hasEndpointEvidence }) => ({
+      left, right, strength, ...(hasEndpointEvidence ? { hasEndpointEvidence } : {}),
+    })),
     ignoredRelationCount,
   };
 }

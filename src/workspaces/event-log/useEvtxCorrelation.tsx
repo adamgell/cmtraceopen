@@ -53,6 +53,7 @@ import {
 } from "./evtx-correlation-chains";
 import {
   CorrelationLoadCancelled,
+  conflictingOriginIds,
   DEFAULT_CORRELATION_LOAD_DEPS,
   edgeEndpointIds,
   knownTotal,
@@ -182,6 +183,8 @@ export interface EvtxCorrelationData {
   itemsById: ReadonlyMap<string, TimelineItem>;
   /** The placed items' origins and the unplaced origins `model` was built from: the join's input. */
   origins: OriginLookup;
+  /** IDs repeated or claiming a contested input ordinal before origin lookup collapsed occurrences. */
+  duplicateOriginIds: ReadonlySet<string> | null;
   /** Submitted objects in the displayed model's input order, including archived text rows. */
   inputRecords: readonly EvtxRecord[];
   /** The edges `model` was built from. */
@@ -250,6 +253,7 @@ export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
   hasItems: false,
   itemsById: NO_ITEMS,
   origins: NO_ORIGINS,
+  duplicateOriginIds: null,
   inputRecords: NO_INPUT_RECORDS,
   edges: NO_EDGES,
   gaps: UNKNOWN_CORRELATION_GAPS,
@@ -272,6 +276,7 @@ interface ModelState {
   hasItems: boolean;
   itemsById: ReadonlyMap<string, TimelineItem>;
   origins: OriginLookup;
+  duplicateOriginIds?: ReadonlySet<string>;
   inputRecords: readonly EvtxRecord[];
   edges: CorrelationEdgeState;
   gaps: CorrelationGaps;
@@ -643,6 +648,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         for (const { origin } of resolvedItems) {
           unplaced.unplacedIds.delete(timelineOriginId(origin));
         }
+        const duplicateOriginIds = conflictingOriginIds(resolvedItems, resolvedUnplaced, initialPage.items);
         const origins = originLookup(resolvedItems, resolvedUnplaced);
         const unambiguousItems = resolvedItems.filter(
           ({ origin }) => !Array.isArray(origins.get(timelineOriginId(origin))),
@@ -656,6 +662,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         const detail: ModelState = {
           builtFor: sessionKey,
           model: full,
+          duplicateOriginIds,
           hasItems: true,
           itemsById,
           inputRecords: counts.inputRecords,
@@ -758,6 +765,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       hasItems: primary?.hasItems ?? false,
       itemsById: primary?.itemsById ?? NO_ITEMS,
       origins: primary === null ? NO_ORIGINS : primary.origins,
+      duplicateOriginIds: primary?.duplicateOriginIds ?? null,
       inputRecords: primary?.inputRecords ?? NO_INPUT_RECORDS,
       edges: primary?.edges ?? NO_EDGES,
       gaps: primary?.gaps ?? UNKNOWN_CORRELATION_GAPS,

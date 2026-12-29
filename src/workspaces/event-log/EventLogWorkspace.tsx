@@ -53,6 +53,7 @@ import {
 import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
+  hasUsableTimestamp,
   isWithinTimeRange,
   selectAnalysisLogEntries,
   selectVisibleRecords,
@@ -772,6 +773,11 @@ export function EventLogWorkspace() {
   // The replacement effect runs after commit. Retire the old key and actions on
   // the first render with new input, while allowing the hook to retain its pending view.
   const correlationPending = timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis);
+  const detailsVisible = useEvtxLayoutStore((s) => s.panels.insights && s.railTab === "details");
+  const selectedId = useEvtxStore((s) => s.selectedRecordId);
+  const detailsNeedItems = useMemo(() => detailsVisible && selectedId !== null && linkAnalysis !== null &&
+    linkAnalysis.snapshot.records.some((record) => record.id === selectedId &&
+      isWindowsEvent(record) && hasUsableTimestamp(record)), [detailsVisible, selectedId, linkAnalysis]);
   const correlation = useEvtxCorrelation({
     inputRecords: linkAnalysis?.snapshot.records,
     status: linkAnalysis?.status ?? null,
@@ -779,7 +785,7 @@ export function EventLogWorkspace() {
     pending: correlationPending,
     buildFailure,
     scope: linkAnalysis?.scope ?? null,
-    needItems: activeView === "correlation" || tableAnalysis !== null,
+    needItems: activeView === "correlation" || tableAnalysis !== null || detailsNeedItems,
   });
   const tableLinks = useMemo(() => {
     if (!tableAnalysis || correlation.stage !== "ready" || correlation.updating || !correlation.hasItems ||

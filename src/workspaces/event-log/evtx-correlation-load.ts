@@ -355,8 +355,37 @@ export interface LoadedLinkedItems {
   error: string | null;
 }
 
+/** Reject repeated origin IDs and every owner of a contested submitted event position. */
+export function conflictingOriginIds(
+  placed: readonly TimelineItem[],
+  unplaced: readonly Pick<TimelineItem, "origin">[] = [],
+  preview: readonly TimelineItem[] = [],
+): Set<string> {
+  const seen = new Set<string>();
+  const owners = new Map<number, string>();
+  const conflicts = new Set<string>();
+  function visit({ origin }: Pick<TimelineItem, "origin">) {
+    const id = timelineOriginId(origin);
+    if (seen.has(id)) conflicts.add(id);
+    seen.add(id);
+    if (origin.kind !== "event" || origin.inputOrdinal === undefined) return;
+    const prior = owners.get(origin.inputOrdinal);
+    if (prior === undefined) owners.set(origin.inputOrdinal, id);
+    else {
+      conflicts.add(prior);
+      conflicts.add(id);
+    }
+  }
+  placed.forEach(visit);
+  // A complete lookup already includes every placed occurrence of its requested IDs.
+  // Filter before visiting so repeats among the remaining preview rows still count.
+  preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visit);
+  unplaced.forEach(visit);
+  return conflicts;
+}
+
 /** The IDs already match. Check the record join independently of projected display text. */
-function samePreviewOrigin(a: TimelineItem["origin"], b: TimelineItem["origin"]): boolean {
+export function samePreviewOrigin(a: TimelineItem["origin"], b: TimelineItem["origin"]): boolean {
   if (a.machine !== b.machine || a.bundle !== b.bundle) return false;
   // A log ID already includes the source, file, line and record number.
   if (a.kind === "log") return b.kind === "log" && a.component === b.component;

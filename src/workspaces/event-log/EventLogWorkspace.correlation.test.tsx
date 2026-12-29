@@ -231,13 +231,35 @@ describe("what the workspace gives the shared hook", () => {
     const core = await import("@tauri-apps/api/core");
     const layout = useEvtxLayoutStore.getState();
     const previous = useEvtxStore.getState();
-    const records = Array.from({ length: 6 }, (_, i) => recordFor(i + 1));
+    const records = [
+      ...Array.from({ length: 12 }, (_, i) => recordFor(i + 1)),
+      { ...recordFor(8), id: 13, timestampEpoch: T0 + 400_000 },
+      { ...recordFor(9), id: 14, timestampEpoch: null },
+      recordFor(15),
+      { ...recordFor(16), timestampEpoch: T0 + 450_000 },
+    ];
     const { status, initialPage } = scopedResult("00000000-0000-4000-8000-000000000843", { records, entries: [] });
+    // Equivalent joins collapse in the ordinary lookup. Neither extra occurrence appears in Details.
+    requireFixture(initialPage.items[13]).origin = { ...requireFixture(initialPage.items[7]).origin };
+    requireFixture(initialPage.unplacedPreview[0]).origin = { ...requireFixture(initialPage.items[8]).origin };
+    // An unlinked event outside the window claims peer 12's submitted position on the first page.
+    const outside = requireFixture(initialPage.items.find(({ origin }) => timelineOriginId(origin) === rid(16))).origin;
+    if (outside.kind !== "event") throw new Error("Expected an event fixture");
+    outside.inputOrdinal = 11;
+    const left = synthetic("left-only", rid(2), rid(7));
+    const right = synthetic("right-only", rid(7), rid(2));
     initialPage.edgesPreview = [
       ...EDGES,
       synthetic("direct", rid(2), rid(3), "candidate"),
       synthetic("transitive", rid(3), rid(4)),
       synthetic("ambiguous", rid(2), rid(5), "ambiguous"),
+      { ...left, evidence: left.evidence.slice(0, 1) },
+      { ...right, evidence: right.evidence.slice(0, 1) },
+      synthetic("outside-window-copy", rid(2), rid(8)),
+      synthetic("unplaced-copy", rid(2), rid(9)),
+      synthetic("stale-origin", rid(2), rid(10)),
+      synthetic("window-claim", rid(2), rid(11)),
+      synthetic("preview-claim", rid(2), rid(12)),
     ];
     status.totalEdges = initialPage.totalEdges = initialPage.edgesPreview.length;
     mocks.buildAnalysis.mockResolvedValueOnce({ status, initialPage, diagnosis: {
@@ -252,7 +274,13 @@ describe("what the workspace gives the shared hook", () => {
         const centerMs = (startMs + endMs) / 2;
         const items = initialPage.items
           .filter(({ timestampMs }) => startMs <= timestampMs && timestampMs <= endMs)
-          .map((item) => ({ ...item, origin: { ...item.origin } }));
+          .map((item) => {
+            const origin = { ...item.origin };
+            if (timelineOriginId(origin) === rid(10)) origin.bundle = "other-bundle";
+            // The thirteenth window item claims peer 11's position before the display cap.
+            if (origin.kind === "event" && origin.stableId === rid(15)) origin.inputOrdinal = 10;
+            return { ...item, origin };
+          });
         return {
           sessionId, revision: status.revision, startMs, endMs, items, nextOffset: null,
           offset: initialPage.items.filter(({ timestampMs }) => timestampMs < startMs).length,
@@ -263,7 +291,10 @@ describe("what the workspace gives the shared hook", () => {
       },
     );
     try {
-      useEvtxStore.setState({ records, selectedRecordId: 2 });
+      useEvtxStore.setState({
+        records, selectedRecordId: 2,
+        columnConfig: { ...previous.columnConfig, order: previous.columnConfig.order.filter((column) => column !== "links") },
+      });
       layout.setPanel("insights", true);
       layout.setRailTab("details");
       render(<EventLogWorkspace />);
@@ -271,17 +302,21 @@ describe("what the workspace gives the shared hook", () => {
       const selected = await context.findByRole("listitem", { current: true });
       expect(selected).toHaveTextContent("message 2");
       const rows = context.getAllByRole("listitem");
-      expect(rows).toHaveLength(6);
+      expect(rows).toHaveLength(12);
       expect(selected).toBe(rows[1]);
+      expect(lastHookCall().needItems).toBe(true);
       expect(await within(requireFixture(rows[0])).findByRole("img", { name: "Exact link to selected event" })).toBeVisible();
       expect(within(requireFixture(rows[2])).getByRole("img", { name: "Candidate link to selected event" })).toBeVisible();
-      // The selection, a transitive peer, an ambiguous peer and a time-only neighbor retain just their kind chips.
-      for (const index of [1, 3, 4, 5]) {
+      // Check exclusions only after the positive icons prove that the shared scan has landed.
+      for (const index of [1, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
         const row = within(requireFixture(rows[index]));
+        expect(row.getByText(`message ${index + 1}`)).toBeVisible();
         expect(row.getAllByRole("img")).toEqual([row.getByRole("img", { name: "Windows event" })]);
       }
       expect(useEvtxStore.getState().selectedRecordId).toBe(2);
       expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+      act(() => layout.setPanel("insights", false));
+      await waitFor(() => expect(lastHookCall().needItems).toBe(false));
     } finally {
       cleanup();
       query.mockRestore();
