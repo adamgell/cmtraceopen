@@ -304,7 +304,7 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
                 <FullMessage
                   sourceKey={source?.key}
                   row={item}
-                  records={conflicts.has(item) ? undefined : records}
+                  records={conflicts.has(item) || list?.disputedRows?.has(item) ? undefined : records}
                   entries={conflicts.has(item) ? undefined : inputEntries}
                   renderActions={renderActions}
                   preview={preview}

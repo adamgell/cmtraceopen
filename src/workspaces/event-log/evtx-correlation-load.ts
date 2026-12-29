@@ -45,6 +45,7 @@ import {
   timelineOriginId,
   type TimelineCorrelationEdge,
   type TimelineItem,
+  type UnplacedItem,
 } from "./unified-timeline";
 
 /** The most rows one call can return (`MAX_ANALYSIS_TIMELINE_PAGE_ITEMS` in analysis_session.rs). */
@@ -357,10 +358,10 @@ export interface LoadedLinkedItems {
   error: string | null;
 }
 
-/** Details rejects repeats. A record join is disputed when distinct event IDs claim one position. */
+/** Details rejects repeats. A submitted record cannot be both placed and untimed. */
 export function conflictingOriginIds(
   placed: readonly TimelineItem[],
-  unplaced: readonly Pick<TimelineItem, "origin">[] = [],
+  unplaced: readonly UnplacedItem[] = [],
   preview: readonly TimelineItem[] = [],
   pendingOrdinals?: ReadonlySet<number>,
 ) {
@@ -388,16 +389,31 @@ export function conflictingOriginIds(
   // A complete lookup already includes every placed occurrence of its requested IDs.
   // Filter before visiting so repeats among the remaining preview rows still count.
   preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visit);
-  unplaced.forEach(visit);
-  // Completed and pending IDs are disjoint. Only resolved IDs can enter the record lookup.
-  for (const ordinal of pendingOrdinals ?? []) {
+  function veto(ordinal: number) {
     const owner = owners.get(ordinal);
     if (owner !== undefined) {
       conflicts.add(owner);
       disputedIds.add(owner);
     }
   }
-  return { duplicateOriginIds: conflicts, disputedIds };
+  // Check placement before adding untimed owners, even for a matching stable ID.
+  const disputedRows = new Set<UnplacedItem>();
+  for (const row of unplaced) {
+    const { origin, logInput } = row;
+    const ordinal = origin.kind === "event" ? origin.inputOrdinal
+      : logInput?.kind === "record" ? logInput.ordinal : undefined;
+    if (ordinal !== undefined && (owners.has(ordinal) || pendingOrdinals?.has(ordinal))) {
+      disputedRows.add(row);
+      veto(ordinal);
+    }
+  }
+  unplaced.forEach(visit);
+  // An archive claim can also dispute an untimed event anywhere in the preview.
+  for (const { origin, logInput } of unplaced) {
+    if (origin.kind === "log" && logInput?.kind === "record") veto(logInput.ordinal);
+  }
+  for (const ordinal of pendingOrdinals ?? []) veto(ordinal);
+  return { duplicateOriginIds: conflicts, disputedIds, disputedRows };
 }
 
 /** The IDs already match. Check the record join independently of projected display text. */

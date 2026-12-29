@@ -823,7 +823,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       }
       const index = loadedOriginIndex(data.inputRecords);
       const record = soleRecordForOrigin(origin, index);
-      if (record !== null) {
+      if (record !== null && record.timestampEpoch !== null) {
         setActionMessage(null);
         selectRecordAndShowDetails(record.id);
         return;

@@ -12,7 +12,7 @@ import { LOG_MONOSPACE_FONT_FAMILY, LOG_UI_FONT_FAMILY, getLogListMetrics } from
 import { useUiStore } from "../../stores/ui-store";
 import { buildCorrelationChains, timelineEdgeStrength } from "./evtx-correlation-chains";
 import { formatEventTime } from "./evtx-time";
-import { knownTotal } from "./evtx-correlation-load";
+import { conflictingOriginIds, knownTotal } from "./evtx-correlation-load";
 import { useEvtxStore } from "./evtx-store";
 import { useUnifiedTimelinePaging, type UnifiedTimelineSource } from "./useUnifiedTimelinePaging";
 import {
@@ -118,7 +118,13 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
     unplacedCount === 0
       ? null
       : `${unplacedCount.toLocaleString()} timeline ${unplacedCount === 1 ? "item" : "items"} could not be placed: no timestamp`;
-  const conflicts = useMemo(() => conflictingUnplacedInputs(previewTimeline.unplaced), [previewTimeline.unplaced]);
+  const conflicts = useMemo(() => {
+    const { items, unplaced } = previewTimeline;
+    if (!unplaced.length) return conflictingUnplacedInputs(unplaced);
+    const { disputedRows } = conflictingOriginIds(items, unplaced);
+    for (const row of conflictingUnplacedInputs(unplaced)) disputedRows.add(row);
+    return disputedRows;
+  }, [previewTimeline]);
   const unplacedPreview = previewTimeline.unplaced.slice(
     0,
     EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,

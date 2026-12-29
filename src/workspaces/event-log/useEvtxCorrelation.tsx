@@ -539,6 +539,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             ? new TextEncoder().encode(JSON.stringify(first.sources)).length
             : 0;
           const fits = sourceBytes <= loadedEdges.remainingBytes;
+          if (preview.length) {
+            const { disputedRows } = conflictingOriginIds(initialPage.items, preview);
+            if (disputedRows.size) unplacedList.disputedRows = disputedRows;
+          }
           counts = {
             builtFor: sessionKey,
             model,
@@ -648,7 +652,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         for (const { origin } of resolvedItems) {
           unplaced.unplacedIds.delete(timelineOriginId(origin));
         }
-        const { duplicateOriginIds, disputedIds } = conflictingOriginIds(
+        const { duplicateOriginIds, disputedIds, disputedRows } = conflictingOriginIds(
           resolvedItems, initialPage.unplacedPreview, initialPage.items, linked.pendingOrdinals,
         );
         const origins = originLookup(resolvedItems, resolvedUnplaced);
@@ -691,7 +695,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             error: linked.error,
           },
           unplaced,
-          unplacedList: counts.unplacedList,
+          unplacedList: disputedRows.size ? { ...counts.unplacedList, disputedRows } : counts.unplacedList,
           linkPartners: linkPartnerCounts(full.linkedPairs),
         };
         cache.detail = detail;
