@@ -650,7 +650,7 @@ export function ChannelPicker() {
           {/* Always rendered, even with no text log: the Add log source link lives here. */}
           <AlsoCorrelating
             sources={correlatingSources}
-            merged={logSourceOpenMode === "merged"}
+            mergedEntries={logSourceOpenMode === "merged" ? analysisLogEntries : null}
             logStoreLoading={logStoreLoading}
             metrics={rowMetrics}
             primaryText={primaryText}
@@ -1359,15 +1359,15 @@ function TreeNodeView({
 
 function AlsoCorrelating({
   sources,
-  merged,
+  mergedEntries,
   logStoreLoading,
   metrics,
   primaryText,
   mutedText,
 }: {
   sources: ReturnType<typeof summarizeLogSources>;
-  /** A merge can include a subset of the open text logs. */
-  merged: boolean;
+  /** Eligible entries in a merge, or null for the active source alone. */
+  mergedEntries: readonly { filePath: string }[] | null;
   /** The log store is loading, so `sources` may not have settled. */
   logStoreLoading: boolean;
   metrics: RowMetrics;
@@ -1376,15 +1376,23 @@ function AlsoCorrelating({
 }) {
   const openTabs = useUiStore((s) => s.openTabs);
   const platform = useUiStore((s) => s.currentPlatform);
+  const represented = useMemo(() => {
+    if (mergedEntries === null) return null;
+    // Rotation changes the physical file shown in the list but keeps the contributing tab.
+    const paths = new Set<string>();
+    for (const { filePath } of mergedEntries) paths.add(filePath);
+    const normalized = new Set<string>();
+    for (const path of paths) normalized.add(normalizeLogPath(path, platform));
+    return normalized;
+  }, [mergedEntries, platform]);
   const scopeNote = useMemo(() => {
-    if (!merged) return "Correlating: active log source only";
-    const represented = new Set(sources.map(({ path }) => normalizeLogPath(path, platform)));
+    if (represented === null) return "Correlating: active log source only";
     const missing = openTabs.some(
       ({ filePath, fileKind }) =>
         filePath && fileKind !== "registry" && !represented.has(normalizeLogPath(filePath, platform)),
     );
     return missing ? "Correlating: selected logs only" : "Correlating: all open logs";
-  }, [merged, openTabs, platform, sources]);
+  }, [represented, openTabs, platform]);
   const shown = sources.slice(0, MAX_CORRELATING_SOURCES);
   const omitted = sources.length - shown.length;
   return (
