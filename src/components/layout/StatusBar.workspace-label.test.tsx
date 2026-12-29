@@ -8,11 +8,6 @@ import {
 } from "../../workspaces/dsregcmd/dsregcmd-test-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(),
-  isTauri: vi.fn(),
-}));
-
 // evtx-store subscribes at module load; the log view's listener is not under
 // test here.
 vi.mock("@tauri-apps/api/event", () => ({
