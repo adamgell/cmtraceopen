@@ -769,6 +769,61 @@ describe("EventLogWorkspace status summary", () => {
       expect(links(4)).toHaveTextContent(/^\?$/);
     });
 
+    it("keeps a hidden twin out of the chain using the filtered session input order", async () => {
+      table.visibleRows = 3;
+      onTestFinished(() => { table.visibleRows = 0; });
+      const first = { ...recordFor(1), activityId: "x" };
+      const partner = { ...recordFor(2), activityId: "x" };
+      const hidden = { ...first, id: 8, level: "Warning" as const };
+      loadFiles([hidden, partner, first]);
+      useEvtxStore.setState({
+        filterLevels: new Set<EvtxLevel>(["Information"]), columnConfig: defaultColumnConfig(),
+      });
+      const submitted = [partner, first];
+      const items = [first, partner].map((record) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: {
+          ...item.origin, inputOrdinal: submitted.indexOf(record),
+          recordIdText: String(record.eventRecordId), activityId: record.activityId,
+        } };
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000957", 1);
+      const edges = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: edges.length };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, items,
+          unplacedPreview: [], edgesPreview: edges, coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      render(<EventLogWorkspace />);
+      fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      const figure = await panel.findByRole("figure", { name: /^Lane plot for / }, { timeout: 3_000 });
+      expect(buildEventLogAnalysisSession).toHaveBeenNthCalledWith(1, expect.objectContaining({ records: submitted }));
+      const marker = figure.querySelector<HTMLButtonElement>(`[data-marker="${rid(1)}"]`);
+      if (!marker) throw new Error("Expected the first event marker");
+      await act(async () => { fireEvent.click(marker); });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
+      expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+      fireEvent.click(panel.getByRole("button", { name: "Filter table to chain" }));
+      const scope = useEvtxStore.getState().recordScope;
+      expect(scope?.kind).toBe("chain");
+      expect(scope?.records.size).toBe(2);
+      expect(scope?.records.has(hidden)).toBe(false);
+      expect(scope?.records.has(first)).toBe(true);
+      expect(scope?.records.has(partner)).toBe(true);
+      expect(screen.getByRole("tab", { name: "Table" })).toHaveAttribute("aria-selected", "true");
+      const grid = within(screen.getByRole("grid", { name: /^Event log timeline/ }));
+      const row = (n: number) => grid.getByRole("row", { name: new RegExp(`message ${n}`) });
+      expect(row(1)).toHaveAttribute("aria-selected", "true");
+      for (const n of [1, 2]) {
+        expect(within(row(n)).getByRole("gridcell", { name: /^Links:/ })).toHaveTextContent(/^1$/);
+      }
+    });
+
     const waitForAnalysis = () =>
       waitFor(() => {
         const { analysis } = correlation();
