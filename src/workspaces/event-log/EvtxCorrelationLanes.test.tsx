@@ -6,7 +6,7 @@
  * mixed chain the engine cannot yet produce.
  */
 import { requireFixture } from "../../test-utils/require-fixture";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, isInaccessible, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { tokens } from "@fluentui/react-components";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
@@ -957,6 +957,22 @@ describe("lane geometry at a measured width", () => {
       expect(tick).toBeVisible();
       expect(tick.style.left).toBe(left);
     }
+  });
+
+  it.each([
+    [32, [20]],
+    [200, [20, 22, 24]],
+    [1_200, [20, 21, 22, 23, 24]],
+  ] as const)("exposes each displayed tick and its full hover timestamp on a %i px axis", (width, minutes) => {
+    pinAxisClock(Date.UTC(2027, 1, 1, 12));
+    drawAt(exactPlot({ window: { startMs: T0, endMs: T0 + 4 * 60_000 } }), width);
+    const ticks = document.querySelectorAll<HTMLElement>("[data-axis] > span");
+    expect(ticks).toHaveLength(minutes.length);
+    minutes.forEach((minute, index) => {
+      const tick = requireFixture(ticks[index]);
+      expect.soft(isInaccessible(tick)).toBe(false);
+      expect.soft(tick).toHaveAttribute("title", `Oct 6 2026 10:${minute}:00`);
+    });
   });
 
   it("shows each distinct UTC clock once at the endpoints of a 1 ms window", () => {

@@ -615,6 +615,7 @@ export function EvtxCorrelationLanes({
   const spacingFor = (width: number) => 1.5 * width + 8;
   const fullWidth = widest(fullLabels);
   const shareDate = showDate && sameDay && axisWidth > 0 && axisWidth < tickLast * spacingFor(fullWidth);
+  const sharedDate = shareDate ? formatEventDay(startMs, timeZoneMode, true) : undefined;
   const tickLabels = shareDate ? clocks : fullLabels;
   const clockWidth = shareDate ? widest(clocks) : fullWidth;
   const spacing = spacingFor(clockWidth);
@@ -670,11 +671,11 @@ export function EvtxCorrelationLanes({
             </div>
           ))}
           {shareDate && (
-            <div style={{
+            <div aria-hidden="true" style={{
               marginTop: "2px", paddingRight: "8px", textAlign: "right",
               fontSize: `${sizes.tick}px`, fontFamily: tokens.fontFamilyNumeric, color: cardSecondary,
             }}>
-              {formatEventDay(startMs, timeZoneMode, true)}
+              {sharedDate}
             </div>
           )}
         </div>
@@ -774,7 +775,8 @@ export function EvtxCorrelationLanes({
             })}
           </div>
           <div
-            aria-hidden="true"
+            role={shareDate ? "group" : undefined}
+            aria-label={sharedDate}
             ref={axisRef}
             data-axis=""
             style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}
@@ -782,6 +784,7 @@ export function EvtxCorrelationLanes({
             {tickLabels.map((tick, index) => showTick(index) && (
               <span
                 key={index}
+                title={fullLabels[index]}
                 style={{
                   position: "absolute",
                   left: pct(tickLast <= 0 ? 0 : index / tickLast),
