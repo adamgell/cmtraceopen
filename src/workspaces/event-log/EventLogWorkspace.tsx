@@ -461,11 +461,21 @@ export function EventLogWorkspace() {
     analysis.snapshot.coverageGaps === diagnosisCoverageGaps && analysis.snapshot.logsScoped === logsScoped;
   const groupedAnalysis = activeView === "grouped" && sameInputs ? analysis : null;
   const currentAnalysis = sameInputs && !timelinePending ? analysis : null;
-  const linkAnalysis = useMemo(() => {
+  // A page from this session can disprove a record link even if its input counts are inconsistent.
+  const firstPageClaims = useMemo(() => {
     if (!currentAnalysis) return null;
     const { status, page, snapshot } = currentAnalysis;
-    if (!matchesCorrelationPage(status, page) ||
-      status.totalItems + status.totalUnplaced !== snapshot.records.length + snapshot.entries.length) return null;
+    if (!matchesCorrelationPage(status, page)) return null;
+    const firstPageDisputes = new Set<number>();
+    const { observedProcessIds } = conflictingOriginIds(
+      page.items, page.unplacedPreview, [], undefined, firstPageDisputes, undefined, snapshot.records,
+    );
+    return { firstPageDisputes, observedProcessIds };
+  }, [currentAnalysis]);
+  const linkAnalysis = useMemo(() => {
+    if (!currentAnalysis || !firstPageClaims) return null;
+    const { status, page, snapshot } = currentAnalysis;
+    if (status.totalItems + status.totalUnplaced !== snapshot.records.length + snapshot.entries.length) return null;
     // Standalone log entries have their own positions outside the submitted record array.
     const outsideRecords = (ordinal: number | undefined) =>
       ordinal !== undefined && snapshot.records[ordinal] === undefined;
@@ -479,13 +489,8 @@ export function EventLogWorkspace() {
     const previewEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
     const unseen = visibleCount - status.eventItems - previewEvents;
     if (unseen < 0 || unseen > status.totalUnplaced - page.unplacedPreview.length) return null;
-    // Findings and Details can use submitted positions before Links is shown.
-    const firstPageDisputes = new Set<number>();
-    const { observedProcessIds } = conflictingOriginIds(
-      page.items, page.unplacedPreview, [], undefined, firstPageDisputes, undefined, snapshot.records,
-    );
-    return { ...currentAnalysis, visibleCount, firstPageDisputes, observedProcessIds };
-  }, [currentAnalysis, sourceMode]);
+    return { ...currentAnalysis, visibleCount, observedProcessIds: firstPageClaims.observedProcessIds };
+  }, [currentAnalysis, firstPageClaims, sourceMode]);
   const reportChannels = useMemo(() => {
     if (isLoading || sourceMode === null) return [];
     // A stopped read can retain rows without marking their channel as loaded.
@@ -565,8 +570,8 @@ export function EventLogWorkspace() {
     originIds: ReadonlySet<string>;
   }>();
   const observeTimelinePage = useCallback(({ items }: EventLogAnalysisTimelinePage) => {
-    if (!linkAnalysis) return;
-    const { snapshot, status } = linkAnalysis;
+    if (!currentAnalysis) return;
+    const { snapshot, status } = currentAnalysis;
     // The archive position and the event claiming it can be cited by separate replies.
     const claims = new Set<number>();
     const claimants = new Set<string>();
@@ -584,14 +589,14 @@ export function EventLogWorkspace() {
       const originIds = addPageClaims(prior.originIds, claimants);
       return ordinals === prior.ordinals && originIds === prior.originIds ? prior : { status, ordinals, originIds };
     });
-  }, [linkAnalysis]);
-  const currentPageDisputes = pageDisputes?.status === linkAnalysis?.status ? pageDisputes : undefined;
+  }, [currentAnalysis]);
+  const currentPageDisputes = pageDisputes?.status === currentAnalysis?.status ? pageDisputes : undefined;
   const currentPageOrdinals = currentPageDisputes?.ordinals;
   const { disputedOrdinals, observedProcessIds } = useMemo(() => {
-    if (!linkAnalysis) return { disputedOrdinals: undefined, observedProcessIds: undefined };
-    const disputedOrdinals = new Set(linkData.currentDisputedOrdinals);
-    for (const ordinal of linkAnalysis.firstPageDisputes) disputedOrdinals.add(ordinal);
+    const disputedOrdinals = new Set(firstPageClaims?.firstPageDisputes);
     for (const ordinal of currentPageOrdinals ?? []) disputedOrdinals.add(ordinal);
+    if (!linkAnalysis) return { disputedOrdinals, observedProcessIds: undefined };
+    for (const ordinal of linkData.currentDisputedOrdinals ?? []) disputedOrdinals.add(ordinal);
     const observed = linkData.currentObservedProcessIds;
     if (!observed?.size) return { disputedOrdinals, observedProcessIds: linkAnalysis.observedProcessIds };
     let merged: Map<number, number> | undefined;
@@ -601,7 +606,7 @@ export function EventLogWorkspace() {
       else if (known !== pid) disputedOrdinals.add(ordinal);
     }
     return { disputedOrdinals, observedProcessIds: merged ?? observed };
-  }, [linkAnalysis, linkData.currentDisputedOrdinals, linkData.currentObservedProcessIds, currentPageOrdinals]);
+  }, [linkAnalysis, firstPageClaims, linkData.currentDisputedOrdinals, linkData.currentObservedProcessIds, currentPageOrdinals]);
   const linksAreCurrent = linkAnalysis !== null && !linkData.updating &&
     linkData.builtFor === sessionKeyOf(linkAnalysis.status) &&
     linkData.inputRecords === linkAnalysis.snapshot.records;

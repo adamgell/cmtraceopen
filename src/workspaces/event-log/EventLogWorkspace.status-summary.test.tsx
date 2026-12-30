@@ -458,6 +458,87 @@ describe("EventLogWorkspace status summary", () => {
       },
     });
 
+    it.each(["matching", "wrong kind", "outside input", "mixed conflict", "mixed unrelated", "paged conflict", "paged unrelated"] as const)(
+      "withdraws only disputed archive actions when correlation rejects a reply (%s)", async (kind) => {
+        onTestFinished(() => { vi.mocked(buildEventLogAnalysisSession).mockReset(); });
+        const mixed = kind.startsWith("mixed");
+        const paged = kind.startsWith("paged");
+        const wrongCount = kind === "wrong kind" || paged;
+        const events = mixed ? [recordFor(1), recordFor(2), recordFor(3)] : [recordFor(1)];
+        const position = events.length;
+        const archive = { ...archivedTextLog("archive.zip::agent.log"), id: 7, eventRecordId: 7, eventId: 0,
+          timestampEpoch: null, timestamp: "" };
+        loadFiles([...events, archive]);
+        const result = sessionResult("00000000-0000-4000-8000-000000000970", 1);
+        const items = (wrongCount ? [1, 2] : [1]).map((n) => {
+          const item = eventItem(n, recordFor(n).timestampEpoch);
+          return { ...item, origin: { ...item.origin, inputOrdinal: kind === "outside input" || (kind === "paged unrelated" && n === 2) ? 2 : n - 1 } };
+        });
+        const eventItems = wrongCount ? 2 : events.length;
+        const status = { ...result.status, totalItems: eventItems, eventItems, totalUnplaced: wrongCount ? 0 : 1,
+          totalEdges: mixed ? 1 : 0 };
+        if (paged) {
+          table.visibleRows = 2;
+          onTestFinished(() => { table.visibleRows = 0; table.timeline.mockReset(); });
+          table.timeline.mockReset().mockResolvedValue({
+            ...status, offset: 1, nextOffset: null, serializedBytes: 1_024, items: items.slice(1),
+            edgesPreview: [], unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          });
+        }
+        if (mixed) {
+          table.origins.mockReset().mockResolvedValue({
+            sessionId: status.sessionId, revision: status.revision, offset: 0, occurrenceOffset: 0,
+            nextOffset: null, nextOccurrenceOffset: 0, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+            items: events.slice(1).map(({ eventRecordId, timestampEpoch }) => {
+              const item = eventItem(eventRecordId, timestampEpoch);
+              if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+              const inputOrdinal = eventRecordId === 3 ? 4 : kind === "mixed conflict" ? position : 1;
+              return { ...item, origin: { ...item.origin, inputOrdinal } };
+            }),
+          });
+        }
+        vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: mixed || paged ? 1 : null, serializedBytes: 4_096, items: items.slice(0, paged ? 1 : items.length),
+            edgesPreview: mixed ? fixtureEdges("exactPair", 1) : [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+            unplacedPreview: wrongCount ? [] : [{
+              reason: "missingTimestamp", message: archive.message, logInput: { kind: "record", ordinal: position },
+              origin: { kind: "log", file: archive.sourceLabel, source: archive.sourceLabel, line: 7,
+                recordId: 7, component: archive.provider, machine: archive.computer, bundle: null },
+            }],
+          },
+          diagnosis: {
+            ...result.diagnosis,
+            overview: { ...result.diagnosis.overview, outcome: "confirmedFailure", headline: "Enrollment failed",
+              findingCount: 1, actionableFindingCount: 1, evidenceCount: 1 },
+            findings: [{
+              findingId: "f-1", class: "confirmedFailure", severity: "error", confidence: "high",
+              title: "Enrollment failed", summary: "The provider reported a failure.",
+              evidence: [{ kind: "textLog", value: { archiveRecordIndex: position, source: archive.sourceLabel,
+                filePath: archive.sourceLabel, entryId: 7, lineNumber: 7 } }],
+              evidenceOmitted: 0, coverageGaps: [], recommendedChecks: [],
+            }],
+          },
+        });
+        render(<EventLogWorkspace />);
+        const finding = within(await screen.findByRole("article", { name: "Enrollment failed" }, { timeout: 3_000 }));
+        if (mixed) {
+          fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+          const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+          expect(await panel.findByRole("button", { name: /Retry/i }, { timeout: 3_000 })).toBeVisible();
+          expect(table.origins).toHaveBeenCalledWith(status.sessionId, 1, [rid(2), rid(3)], 0, 0);
+        }
+        if (paged) {
+          const timeline = within(screen.getByRole("region", { name: "Unified timeline entries" }));
+          expect(await timeline.findByText("message 2")).toBeVisible();
+          expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 1, expect.any(Number));
+        }
+        const show = finding.queryByRole("button", { name: /^Show in table\b/ });
+        if (kind === "wrong kind" || kind.endsWith("conflict")) expect(show).toBeNull();
+        else expect(show).toBeVisible();
+      },
+    );
+
     it.each([
       ["complete", 1], ["complete", 2], ["partial", 0], ["partial", 2],
       ["retained", 0], ["retained", 2], ["retained hidden", 0], ["retained hidden", 2],
