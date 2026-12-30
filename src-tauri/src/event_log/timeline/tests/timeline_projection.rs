@@ -254,6 +254,48 @@ fn retained_z_position(timeline: &UnifiedTimeline, peer_projected: bool) -> usiz
 }
 
 #[test]
+fn placed_logs_keep_submitted_positions_through_sorting_and_omission() {
+    let [later, earlier] = [(4_000, "Z"), (1_000, "zz")].map(|(time, message)| {
+        let mut row = record(time, message, EvtxLevel::Information);
+        row.origin_kind = EvtxOriginKind::Log;
+        row
+    });
+    let mut builder = TimelineBuilder {
+        message_preview_byte_limit: 1,
+        ..TimelineBuilder::default()
+    };
+    builder.push_event_record(&later);
+    builder.push_log_entry(&entry(None, "A"));
+    builder.push_event_record(&record(2_000, "same event", EvtxLevel::Information));
+    builder.push_log_entry(&entry(Some(3_000), "B"));
+    builder.push_event_record(&earlier);
+
+    let timeline = builder.finish();
+    assert_eq!(timeline.projection.retained_bytes, 1);
+    let wire = serde_json::to_value(timeline.items).unwrap();
+    let rows = wire.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1]["origin"]["kind"], "event");
+    assert_eq!(rows[1]["origin"]["inputOrdinal"], 1);
+    assert!(rows[1].get("logInput").is_none());
+    assert_eq!(rows[0]["messageProjected"], true);
+    assert_eq!(rows[2]["messageProjected"], true);
+    assert_eq!(rows[3]["message"], "Z");
+    for (index, time, kind, ordinal) in [
+        (0, 1_000, "record", 2),
+        (2, 3_000, "entry", 1),
+        (3, 4_000, "record", 0),
+    ] {
+        assert_eq!(rows[index]["timestampMs"], time);
+        assert_eq!(rows[index]["origin"]["kind"], "log");
+        assert_eq!(
+            rows[index]["logInput"],
+            serde_json::json!({"kind": kind, "ordinal": ordinal})
+        );
+    }
+}
+
+#[test]
 fn preview_budget_preserves_placed_log_order_for_archived_records() {
     let [full, pressured] = [(3, 0), (1, 1)].map(|(limit, projected)| {
         [["Z", "zz"], ["zz", "Z"]].map(|messages| {
