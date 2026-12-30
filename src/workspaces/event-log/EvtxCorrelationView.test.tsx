@@ -267,6 +267,30 @@ describe("the overview strip in the view (spec 8.11)", () => {
     expect(slider().getAttribute("aria-valuetext")).toBe(first);
   });
 
+  it("follows the refreshed default after Escape cancels a band drag", () => {
+    const edges = [...fixtureEdges("exactPair"), ...fixtureEdges("exactPair", 10)];
+    const data = (start: number, builtFor: string) => makeData({
+      edges, builtFor,
+      items: [eventItem(1, start), eventItem(2, start + 1_000),
+        eventItem(11, T0 + 20_000), eventItem(12, T0 + 21_000)],
+    });
+    const view = show(data(T0, "session:1"));
+    const box = slider();
+    box.getBoundingClientRect = () => new DOMRect(0, 0, 720, 48);
+    const body = requireFixture(box.querySelector('[data-part="body"]'));
+    const initial = axisLabels();
+    fireEvent.pointerDown(body, { clientX: 100, button: 0, buttons: 1, isPrimary: true, pointerId: 1 });
+    fireEvent.pointerMove(box, { clientX: 220, buttons: 1, pointerId: 1 });
+    expect(axisLabels()).not.toEqual(initial);
+    expect(fireEvent.keyDown(box, { key: "Escape" })).toBe(false);
+    fireEvent.pointerUp(box, { clientX: 220, button: 0, pointerId: 1 });
+    expect(axisLabels()).toEqual(initial);
+    // The old range still fits, so clamping cannot account for the change.
+    view.update(data(T0 - 2_000, "session:2"));
+    expect(slider()).toHaveAttribute("aria-valuenow", String(T0 - 6_500));
+    expect(axisLabels()).not.toEqual(initial);
+  });
+
   it("keeps the band, in absolute time, through a live rebuild of the same chain", () => {
     const view = show(mixedData());
     for (let press = 0; press < 3; press += 1) fireEvent.keyDown(slider(), { key: "ArrowRight" });
@@ -499,6 +523,22 @@ describe("Not placed in Correlation", () => {
     const empty = screen.getByText("No correlation chains were found in this session.");
     if (target === "outside") expect(outside).toHaveFocus();
     else expect([empty, screen.getByTestId("correlation-view")]).toContain(document.activeElement);
+  });
+
+  it("announces once when an empty Not placed list returns the operator to a chain", () => {
+    vi.useFakeTimers();
+    const { update } = show(pairData({ builtFor: "session:1", unplacedList: { items: unplacedItems(1), total: 1 } }));
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+    const empty = { items: [], total: 0 };
+    update(pairData({ builtFor: "session:2", unplacedList: empty }));
+    expect(screen.queryByTestId("unplaced-pane")).toBeNull();
+    expect(screen.getByRole("option", { selected: true })).toHaveAccessibleName(/^Exact/);
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent("Nothing is listed under Not placed any more, showing a chain");
+    update(pairData({ builtFor: "session:3", unplacedList: empty }));
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).not.toHaveTextContent(/Not placed/);
   });
 
   it("can open an unknown count even when the model has no chains", () => {
