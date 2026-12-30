@@ -9,8 +9,9 @@
  * The backend answers the closed interval `[centerMs - halfWidthMs, centerMs + halfWidthMs]` with
  * the longest byte-bounded prefix of it and says how many in-window items it left out
  * (`omittedItems`) and where they begin (`nextOffset`). Continuations normally use the next offset.
- * If a full page would still miss the first in-window row at or after the center, the dock starts
- * its last affordable page there, keeping the requested width. Details may instead read a narrower
+ * The dock estimates the next page's reach from the previous reply's row count. If that would
+ * miss the first in-window row at or after the center, it starts its last affordable page there.
+ * Actual row sizes can vary. The dock keeps its width. Details may instead read a narrower
  * window or a page spanning the center. A small reply can leave room to fill the gap before it.
  * Any skipped rows still unread prevent a claim of complete coverage across the gap.
  *
@@ -358,6 +359,7 @@ async function readCorrelationWindow(
   const windowItems = first.windowItems;
   let remaining = first.omittedItems;
   let offset = first.nextOffset;
+  let lastReplyRows = first.items.length;
   const result = (
     stoppedBy: WindowStopReason | null,
     error: string | null,
@@ -450,7 +452,7 @@ async function readCorrelationWindow(
       return gapBeforeProbe || narrower.hasUnreadGap ? { ...merged, hasUnreadGap: true } : merged;
     }
     const needsCenter = input.widening === undefined && !pending &&
-      slotsFromCenter <= 0 && first.windowItemsBeforeCenter < windowItems;
+      centerOffset - offset >= lastReplyRows && first.windowItemsBeforeCenter < windowItems;
     let at: number = offset;
     if (narrowest && lastReply && remaining > limit && slotsFromCenter === 1) {
       // One slot can reach the selected entry but cannot establish the end of its tie.
@@ -514,6 +516,7 @@ async function readCorrelationWindow(
     }
     remaining = after;
     offset = page.nextOffset;
+    lastReplyRows = page.items.length;
   }
   return result(null, null);
 }

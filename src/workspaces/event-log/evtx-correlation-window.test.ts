@@ -925,6 +925,30 @@ describe("a read that stops before it has the window", () => {
     });
   });
 
+  it.each([
+    { earlier: 1_500, finalOffset: 1_500, finalLimit: 1, omitted: 500 },
+    { earlier: 1_499, finalOffset: 1_000, finalLimit: 500, omitted: 0 },
+  ])("reaches the center after two byte-cut replies with $earlier earlier rows", async ({ earlier, finalOffset, finalLimit, omitted }) => {
+    const engine = new FakeEngine({
+      timestamps: [...Array<number>(earlier).fill(CENTER - 1), CENTER], replyCap: 500,
+    });
+    engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const loaded = await engine.load();
+
+    expect(engine.windowCalls).toEqual([{ startMs: CENTER - 75_000, endMs: CENTER + 75_000, limit: 1_000 }]);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([500, finalOffset]);
+    expect(engine.pageCalls[1]?.limit).toBe(finalLimit);
+    expect(loaded.items[loaded.items.length - 1]).toEqual(engine.items[earlier]);
+    expect(loaded.items.map(idOf)).toEqual([...engine.items.slice(0, 1_000), ...engine.items.slice(finalOffset)].map(idOf));
+    expect(loaded).toMatchObject({
+      halfWidthMs: 75_000, windowItems: earlier + 1, omittedItems: omitted, complete: omitted === 0,
+      calls: 3, retainedBytes: 3 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT,
+      stoppedBy: omitted === 0 ? null : "budget", error: null,
+    });
+    if (omitted === 0) expect(loaded.hasUnreadGap).toBeUndefined();
+    else expect(loaded).toMatchObject({ hasUnreadGap: true, centerComplete: true });
+  });
+
   it("keeps the ordinary prefix contiguous when every row precedes the center", async () => {
     const engine = new FakeEngine({ timestamps: Array<number>(6_001).fill(CENTER - 1) });
     const loaded = await engine.load();
