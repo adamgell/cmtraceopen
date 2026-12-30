@@ -1,6 +1,8 @@
+import { useLayoutEffect, useState } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
+import { showChainInTable } from "./evtx-correlation-actions";
 import {
   coverageGapNotice,
   edgeErrorNotice,
@@ -70,6 +72,10 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
   const font = getLogListMetrics(useUiStore((s) => s.logListFontSize)).fontSize;
   const caption = `${Math.max(10, font - 3)}px`;
   const data = chains?.data;
+  const [failure, setFailure] = useState<{ chainId: string; text: string } | null>(null);
+  useLayoutEffect(() => {
+    setFailure(null);
+  }, [data, chains?.model]);
   if (data?.error != null) {
     return <div role="alert" style={{ color: text.primary }}>Correlation could not be built: {data.error}</div>;
   }
@@ -139,17 +145,34 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
             {evidence?.partial && <span>{whyStatement(chain, evidence)}</span>}
             {partial && <span style={{ color: text.cardSecondary }}>{partial}</span>}
             {linked && (
-              <Button
-                size="small"
-                appearance="subtle"
-                style={{ justifySelf: "start", maxWidth: "100%", whiteSpace: "normal" }}
-                onClick={() => {
-                  openCorrelationView(chain.id);
-                  document.getElementById(evtxViewTabId("correlation"))?.focus();
-                }}
-              >
-                Open in correlation view
-              </Button>
+              <>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                  <Button
+                    size="small"
+                    appearance="subtle"
+                    style={{ maxWidth: "100%", whiteSpace: "normal" }}
+                    onClick={() => {
+                      setFailure(null);
+                      openCorrelationView(chain.id);
+                      document.getElementById(evtxViewTabId("correlation"))?.focus();
+                    }}
+                  >
+                    Open in correlation view
+                  </Button>
+                  <Button
+                    size="small"
+                    appearance="subtle"
+                    style={{ maxWidth: "100%", whiteSpace: "normal" }}
+                    onClick={() => {
+                      const reason = showChainInTable(chain, chains.data);
+                      setFailure(reason === null ? null : { chainId: chain.id, text: reason });
+                    }}
+                  >
+                    Show in table
+                  </Button>
+                </div>
+                {failure?.chainId === chain.id && <span role="alert">{failure.text}</span>}
+              </>
             )}
           </article>
         );

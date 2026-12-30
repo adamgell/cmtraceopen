@@ -42,8 +42,8 @@ import {
   whyStatement,
 } from "./evtx-correlation-copy";
 import { chainKeyEvidence, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
-import { buildOriginIndex, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
-import { scopeForChain } from "./evtx-origin-scope";
+import { resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
+import { loadedOriginIndex, showChainInTable } from "./evtx-correlation-actions";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import {
@@ -66,9 +66,6 @@ import {
   type TimeWindow,
 } from "./evtx-correlation-view-model";
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
-import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
-import type { EvtxRecordScopeCounts } from "./evtx-filter";
-import { describeScopeCounts } from "./evtx-insights-data";
 import type { EvtxRecord } from "./types";
 import type { LogEntry } from "../../types/log";
 import { EvtxUnplacedList } from "./EvtxUnplacedList";
@@ -123,31 +120,6 @@ const useStyles = makeStyles({
     ":hover": { filter: "brightness(0.97)" },
   },
 });
-
-/**
- * The index of the records loaded NOW, built when a click needs it and not before. Loaded records
- * change with every live-tail batch while this view is open, and nothing reads the index until a
- * marker is clicked or the table is filtered, so a memo over the records would rebuild it (tens of
- * milliseconds at 100,000 events) for nothing, on every batch.
- */
-function loadedOriginIndex(inputs: readonly EvtxRecord[]) {
-  return buildOriginIndex(useEvtxStore.getState().records, inputs);
-}
-
-/**
- * Why the table was not filtered when `setRecordScope` returned false. It never says "no loaded
- * events" while an entry could not be looked for (`unresolved`): an absence is claimed only for
- * what was found absent by looking, and the counts say which is which.
- */
-export function scopeFailureText(counts: EvtxRecordScopeCounts, eventsLoading: boolean): string {
-  if (eventsLoading) {
-    return "The table was not filtered: events are still loading. Try again when loading has finished.";
-  }
-  const reasons = describeScopeCounts(counts, "chain");
-  return reasons.length > 0
-    ? `The table was not filtered: this chain names no event it can show. ${reasons.join(" ")}`
-    : "The table was not filtered: this chain names no event it can show.";
-}
 
 interface Palette {
   sizes: CorrelationSizes;
@@ -858,24 +830,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   );
 
   const filterToChain = () => {
-    if (data.updating || chain === null || model === null || !hasItems) return;
-    const chainScope = scopeForChain(chain, origins, loadedOriginIndex(data.inputRecords), {
-      edgeInputComplete: model.edgeInputComplete,
-    });
-    const applied = useEvtxStore.getState().setRecordScope({
-      ...chainScope,
-      kind: "chain",
-      title: chainTitle(chain),
-      records: new Set(chainScope.records),
-    });
-    if (!applied) {
-      fail(scopeFailureText(chainScope.counts, useEvtxStore.getState().isLoading));
-      return;
-    }
-    setActionMessage(null);
-    // The button that was pressed unmounts with this view, so focus goes to the Table tab first.
-    useEvtxLayoutStore.getState().setActiveView("table");
-    document.getElementById(evtxViewTabId("table"))?.focus();
+    if (chain === null) return;
+    const failure = showChainInTable(chain, data);
+    if (failure !== null) fail(failure);
+    else setActionMessage(null);
   };
 
   const copyChain = async () => {

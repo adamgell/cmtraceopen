@@ -994,7 +994,11 @@ describe("EventLogWorkspace status summary", () => {
       vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
         ...result, status, initialPage: {
           ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, edgesPreview,
-          items: records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
+          items: records.map(({ eventRecordId, timestampEpoch }, inputOrdinal) => {
+            const item = eventItem(eventRecordId, timestampEpoch);
+            if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+            return { ...item, origin: { ...item.origin, inputOrdinal } };
+          }),
           unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
         },
       });
@@ -1002,6 +1006,56 @@ describe("EventLogWorkspace status summary", () => {
       render(<EventLogWorkspace />);
       return within(screen.getByRole("tabpanel", { name: /^Chains\b/ }));
     }
+
+    it("shows only the chosen rail chain's submitted members in Table and focuses its tab", async () => {
+      const first = recordFor(3);
+      const middle = recordFor(4);
+      const last = recordFor(5);
+      const between = { ...recordFor(2), timestampEpoch: first.timestampEpoch + 500 };
+      const submitted = [recordFor(1), first, between, middle, last];
+      // A hidden predecessor shifts every submitted ordinal. The Exact pair overlaps the Candidate span.
+      loadFiles([recordFor(6), ...submitted]);
+      useEvtxStore.setState({ filterEventIds: "101-105" });
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      const chains = renderChainsPreview(submitted, [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryGroup3", 2)]);
+      const card = await chains.findByRole("article", { name: "103 · message 3" }, { timeout: 3_000 });
+      const show = within(card).getByRole("button", { name: "Show in table" });
+      show.focus();
+      fireEvent.click(show);
+
+      const { recordScope, timeRange, filterEventIds } = useEvtxStore.getState();
+      expect(recordScope).toMatchObject({
+        kind: "chain", title: "103 · message 3",
+        counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+      });
+      expect(recordScope?.references).toEqual([[first], [middle], [last]]);
+      expect(recordScope?.records.size).toBe(3);
+      for (const member of [first, middle, last]) expect(recordScope?.records.has(member)).toBe(true);
+      expect(recordScope?.records.has(between)).toBe(false);
+      expect(timeRange).toBeNull();
+      expect(filterEventIds).toBe("101-105");
+      expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "table", railTab: "chains" });
+      expect(screen.getByRole("tab", { name: "Table", selected: true })).toHaveFocus();
+    });
+
+    it("keeps the current view and explains when neither rail chain member can be verified", async () => {
+      // The timeline fixture names provider P. Matching IDs and times cannot repair a different provider.
+      const submitted = [recordFor(1), recordFor(2)].map(row => ({ ...row, provider: "Other provider" }));
+      loadFiles(submitted);
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      const chains = renderChainsPreview(submitted, fixtureEdges("exactPair"));
+      const card = await chains.findByRole("article", { name: "101 · message 1" }, { timeout: 3_000 });
+      const show = within(card).getByRole("button", { name: "Show in table" });
+      show.focus();
+      fireEvent.click(show);
+
+      expect(useEvtxStore.getState()).toMatchObject({ recordScope: null, timeRange: null, selectedRecordId: null });
+      expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab: "chains" });
+      expect(show).toHaveFocus();
+      const alert = chains.getByRole("alert");
+      expect(alert).toHaveTextContent("2 entries of this chain could not be matched to a record.");
+      expect(alert).not.toHaveTextContent(/not loaded/i);
+    });
 
     it.each([
       ["unbacked", "The loaded evidence does not establish an exact link between these 2 entries."],
