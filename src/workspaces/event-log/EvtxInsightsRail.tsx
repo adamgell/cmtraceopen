@@ -42,6 +42,7 @@ import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 interface EvtxInsightsRailProps {
   /** Validated timeline session for the submitted records, in their original order. */
   contextStatus?: DetailContextStatus | null;
+  disputedArchiveOrdinals?: ReadonlySet<number>;
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
@@ -113,6 +114,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 
 export function EvtxInsightsRail({
   contextStatus = null,
+  disputedArchiveOrdinals,
   summary,
   records,
   navigationRecords = records,
@@ -338,6 +340,7 @@ export function EvtxInsightsRail({
           scopeTextCount={shown?.scopeTextCount ?? 0}
           scopeLogCount={shown?.scopeLogCount ?? 0}
           loadedCount={shown?.loadedCount}
+          disputedArchiveOrdinals={shown?.summary === summary && shown.records === records ? disputedArchiveOrdinals : undefined}
           onShowArchiveRecord={showArchiveRecord}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
