@@ -518,15 +518,16 @@ export function EventLogWorkspace() {
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,
   });
+  const linksAreCurrent = linkAnalysis !== null && !linkData.updating &&
+    linkData.builtFor === sessionKeyOf(linkAnalysis.status) &&
+    linkData.inputRecords === linkAnalysis.snapshot.records;
   const tableLinks = useMemo(() => {
-    if (!linkScope || !linkAnalysis || linkData.stage !== "ready" || linkData.updating || !linkData.hasItems ||
-      linkData.builtFor !== sessionKeyOf(linkAnalysis.status) ||
-      linkData.inputRecords !== linkAnalysis.snapshot.records) return undefined;
+    if (!linkScope || !linksAreCurrent || linkData.stage !== "ready" || !linkData.hasItems) return undefined;
     return linkCountsByRecord(linkData.linkPartners, linkData.origins, buildOriginIndex(records, linkData.inputRecords), {
       records, edgeInputComplete: linkData.edges.complete, scanComplete: linkData.scan.state === "complete",
       gaps: linkData.gaps,
     });
-  }, [linkAnalysis, linkData, linkScope, records]);
+  }, [linksAreCurrent, linkData, linkScope, records]);
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
     members: ReadonlySet<EvtxRecord>;
@@ -774,6 +775,8 @@ export function EventLogWorkspace() {
           }
           status={analysisStatus}
           initialPage={initialTimelinePage}
+          disputedRows={linksAreCurrent && linkData.unplacedList?.items === initialTimelinePage?.unplacedPreview
+            ? linkData.unplacedList?.disputedRows : undefined}
           loadPage={loadTimelinePage}
           inputRecords={currentAnalysis?.snapshot.records}
           inputEntries={currentAnalysis?.snapshot.entries}
