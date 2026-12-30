@@ -254,6 +254,28 @@ describe("the overview strip in the view (spec 8.11)", () => {
     expect(axisLabels()).not.toEqual(initial);
   });
 
+  it("keeps the same chain's zoom through a visit to Not placed", () => {
+    show(mixedData({ unplacedList: { items: unplacedItems(1), total: 1 } }));
+    const list = screen.getByRole("listbox");
+    const initial = axisLabels();
+    for (let press = 0; press < 3; press += 1) fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    const moved = axisLabels();
+    const band = slider().getAttribute("aria-valuetext");
+    expect(moved).not.toEqual(initial);
+
+    fireEvent.keyDown(list, { key: "End" });
+    expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+    expect(screen.queryByRole("slider")).toBeNull();
+    fireEvent.keyDown(list, { key: "Home" });
+    expect(axisLabels()).toEqual(moved);
+    expect(slider().getAttribute("aria-valuetext")).toBe(band);
+
+    fireEvent.keyDown(list, { key: "ArrowDown" });
+    expect(slider().getAttribute("aria-valuetext")).not.toBe(band);
+    fireEvent.keyDown(list, { key: "Home" });
+    expect(axisLabels()).toEqual(initial);
+  });
+
   it("starts the next chain from its own default, and so does coming back", () => {
     show(mixedData());
     const first = slider().getAttribute("aria-valuetext");
@@ -289,6 +311,76 @@ describe("the overview strip in the view (spec 8.11)", () => {
     view.update(data(T0 - 2_000, "session:2"));
     expect(slider()).toHaveAttribute("aria-valuenow", String(T0 - 6_500));
     expect(axisLabels()).not.toEqual(initial);
+  });
+
+  it("resets the zoom when a different analysis reuses the same chain ID", () => {
+    const { update } = show(mixedData({ builtFor: "work:a:1" }));
+    const selected = () => screen.getByRole("option", { selected: true }).getAttribute("data-chain-id");
+    const id = selected();
+    const initial = axisLabels();
+    const band = slider().getAttribute("aria-valuetext");
+    for (let press = 0; press < 3; press += 1) fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    expect(axisLabels()).not.toEqual(initial);
+    expect(slider().getAttribute("aria-valuetext")).not.toBe(band);
+
+    update(mixedData({ builtFor: "work:b:1" }));
+    expect(selected()).toBe(id);
+    expect.soft(axisLabels()).toEqual(initial);
+    expect(slider().getAttribute("aria-valuetext")).toBe(band);
+  });
+
+  it("shows the new analysis's default window from its first commit", () => {
+    const snapshot = () => ({ ticks: axisLabels(), band: slider().getAttribute("aria-valuetext") });
+    const commits: ReturnType<typeof snapshot>[] = [];
+    const view = (builtFor: string) => (
+      <EvtxCorrelationProvider value={mixedData({ builtFor })}>
+        <Profiler id="correlation" onRender={() => { commits.push(snapshot()); }}>
+          <EvtxCorrelationView />
+        </Profiler>
+      </EvtxCorrelationProvider>
+    );
+    const { rerender } = render(view("work:a:1"));
+    const initial = snapshot();
+    fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    const moved = snapshot();
+    expect(moved.ticks).not.toEqual(initial.ticks);
+    expect(moved.band).not.toBe(initial.band);
+
+    commits.length = 0;
+    rerender(view("work:a:2"));
+    expect(commits[0]).toEqual(moved);
+    expect(snapshot()).toEqual(moved);
+
+    commits.length = 0;
+    rerender(view("work:b:1"));
+    expect(commits[0]).toEqual(initial);
+  });
+
+  it("retires a pending band press when the analysis changes and keeps keyboard focus", () => {
+    const { update } = show(mixedData({ builtFor: "work:a:1" }));
+    const initial = axisLabels();
+    const box = slider();
+    box.getBoundingClientRect = () => new DOMRect(0, 0, 720, 48);
+    const body = requireFixture(box.querySelector('[data-part="body"]'));
+    fireEvent.pointerDown(body, { clientX: 100, button: 0, buttons: 1, isPrimary: true, pointerId: 1 });
+    expect(box).toHaveFocus();
+
+    update(mixedData({ builtFor: "work:a:2" }));
+    // An equivalent revision keeps the press active, so arrow keys are still ignored.
+    expect(fireEvent.keyDown(slider(), { key: "ArrowRight" })).toBe(true);
+    expect(axisLabels()).toEqual(initial);
+
+    update(mixedData({ builtFor: "work:b:1" }));
+    expect(slider()).toHaveFocus();
+    fireEvent.pointerMove(slider(), { clientX: 220, buttons: 1, pointerId: 1 });
+    const afterMove = axisLabels();
+    expect.soft(afterMove).toEqual(initial);
+    expect.soft(fireEvent.keyDown(slider(), { key: "ArrowRight" })).toBe(false);
+    const afterKey = axisLabels();
+    expect(afterKey).not.toEqual(afterMove);
+    fireEvent.pointerUp(slider(), { clientX: 220, button: 0, pointerId: 1 });
+    expect(axisLabels()).toEqual(afterKey);
+    expect(slider()).toHaveFocus();
   });
 
   it("keeps the band, in absolute time, through a live rebuild of the same chain", () => {

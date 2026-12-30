@@ -607,16 +607,14 @@ export function EvtxCorrelationLanes({
     const zone = offsetChanges ? ` ${timeZoneLabel(timeZoneMode, tick)}` : "";
     return formatClock(tick, timeZoneMode, true) + fraction + zone;
   });
-  const fullLabels = showDate
-    ? plot.ticks.map((tick, index) => `${formatEventDay(tick, timeZoneMode, true)} ${clocks[index]}`)
-    : clocks;
+  const fullLabels = plot.ticks.map((tick, index) => `${formatEventDay(tick, timeZoneMode, true)} ${clocks[index]}`);
   const widest = (labels: string[]) => textWidth(Math.max(8, ...labels.map((label) => label.length)), sizes.tick);
   // Endpoints face inward, so a centered neighbour needs another half label of clearance.
   const spacingFor = (width: number) => 1.5 * width + 8;
-  const fullWidth = widest(fullLabels);
-  const shareDate = showDate && sameDay && axisWidth > 0 && axisWidth < tickLast * spacingFor(fullWidth);
-  const tickLabels = shareDate ? clocks : fullLabels;
-  const clockWidth = shareDate ? widest(clocks) : fullWidth;
+  const shareDate = showDate && sameDay && axisWidth > 0 && axisWidth < tickLast * spacingFor(widest(fullLabels));
+  const sharedDate = shareDate ? formatEventDay(startMs, timeZoneMode, true) : undefined;
+  const tickLabels = showDate && !shareDate ? fullLabels : clocks;
+  const clockWidth = widest(tickLabels);
   const spacing = spacingFor(clockWidth);
   const showTick = (index: number) => {
     // Fractional tick positions can resolve to the same millisecond on the clock.
@@ -670,11 +668,11 @@ export function EvtxCorrelationLanes({
             </div>
           ))}
           {shareDate && (
-            <div style={{
+            <div aria-hidden="true" style={{
               marginTop: "2px", paddingRight: "8px", textAlign: "right",
               fontSize: `${sizes.tick}px`, fontFamily: tokens.fontFamilyNumeric, color: cardSecondary,
             }}>
-              {formatEventDay(startMs, timeZoneMode, true)}
+              {sharedDate}
             </div>
           )}
         </div>
@@ -774,7 +772,8 @@ export function EvtxCorrelationLanes({
             })}
           </div>
           <div
-            aria-hidden="true"
+            role={shareDate ? "group" : undefined}
+            aria-label={sharedDate}
             ref={axisRef}
             data-axis=""
             style={{ position: "relative", height: `${sizes.tick + 6}px`, marginTop: "2px" }}
@@ -782,6 +781,7 @@ export function EvtxCorrelationLanes({
             {tickLabels.map((tick, index) => showTick(index) && (
               <span
                 key={index}
+                title={fullLabels[index]}
                 style={{
                   position: "absolute",
                   left: pct(tickLast <= 0 ? 0 : index / tickLast),
