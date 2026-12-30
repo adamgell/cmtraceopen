@@ -1,6 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { tokens } from "@fluentui/react-components";
+import { contrastRatio } from "../../lib/color-contrast";
+import { getAllThemes } from "../../lib/themes";
+import { useUiStore } from "../../stores/ui-store";
 import type { LogEntry } from "../../types/log";
+import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import EvtxCorrelationDock from "./EvtxCorrelationDock";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { eventItem, makeData, recordFor, rid, synthetic } from "./evtx-correlation-test-fixtures";
@@ -90,6 +95,42 @@ afterEach(() => {
   useEvtxStore.getState().reset();
   useEvtxCorrelationStore.getState().selectChain(null);
   useEvtxLayoutStore.setState({ ...sanitizeLayout(undefined), dockCollapsed: false });
+});
+
+it.each(getAllThemes())("keeps the dock header, chain entries and Exact badge at 4.5:1 in $id", async (theme) => {
+  const { themeId } = useUiStore.getState();
+  useUiStore.setState({ themeId: theme.id });
+  try {
+    show();
+    await settle();
+    const region = dock();
+    const panel = within(region);
+    const resolve = (value: string) => resolveToken(value, theme);
+    const painted = (element: HTMLElement, property: "color" | "backgroundColor", fallback: string) => {
+      let node: HTMLElement | null = element;
+      while (node) {
+        const value = node.style[property];
+        if (value) return resolve(value);
+        if (node === region) break;
+        node = node.parentElement;
+      }
+      return resolve(fallback);
+    };
+    const entries = panel.getByRole("list", { name: "Chain entries in this window" });
+    const labels = [panel.getByText("Correlation"), panel.getByText(/^around /), within(entries).getByText(/message 1$/)];
+    for (const label of labels) {
+      const foreground = painted(label, "color", tokens.colorNeutralForeground1);
+      const background = painted(label, "backgroundColor", tokens.colorNeutralBackground2);
+      expect.soft(contrastRatio(foreground, background), `${theme.id} ${label.textContent}`).toBeGreaterThanOrEqual(4.5);
+    }
+    const badge = panel.getByText("Exact");
+    const exact = buildEvtxVisualTokens(theme).strengths.exact;
+    expect(badge.style.color).toBe(exact.foreground);
+    expect(badge.style.backgroundColor).toBe(exact.background);
+    expect(contrastRatio(resolve(badge.style.color), resolve(badge.style.backgroundColor))).toBeGreaterThanOrEqual(4.5);
+  } finally {
+    act(() => useUiStore.setState({ themeId }));
+  }
 });
 
 it("draws the selected chain in its 75-second window and opens that chain", async () => {

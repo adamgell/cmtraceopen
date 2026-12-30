@@ -19,6 +19,7 @@ import { findRecordById, recordDetailsLabel } from "./evtx-insights-data";
 import { EVTX_DOCK_WINDOW_OPTIONS_MS, evtxPanelToggleId, evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
 import { formatClock, formatEventTime, timeZoneLabel } from "./evtx-time";
+import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
 import { useEvtxCorrelationData } from "./useEvtxCorrelation";
@@ -44,6 +45,7 @@ export default function EvtxCorrelationDock({
   const sizes = correlationSizes(useUiStore((s) => s.logListFontSize));
   const font = sizes.f;
   const visuals = useEvtxVisualTokens();
+  const { primary } = useRailTextColors();
   const visible = useEvtxLayoutStore((s) => s.panels.dock);
   const loaded = useEvtxStore((s) => s.records);
   const selectedId = useEvtxStore((s) => s.selectedRecordId);
@@ -126,11 +128,11 @@ export default function EvtxCorrelationDock({
   };
 
   return (
-    <section aria-label="Correlation dock">
+    <section aria-label="Correlation dock" style={{ color: primary }}>
       <div style={{
         display: "flex", alignItems: "center", gap: "10px", padding: "6px 12px",
         position: "sticky", top: 0, zIndex: 1, minWidth: "max-content",
-        backgroundColor: tokens.colorNeutralBackground2, color: tokens.colorNeutralForeground1,
+        backgroundColor: tokens.colorNeutralBackground2,
       }}>
         <span style={{ fontSize: `${font - 1}px`, fontWeight: 600 }}>Correlation</span>
         <span style={{ fontSize: sizes.lane, marginRight: "auto", fontFamily: tokens.fontFamilyNumeric }}>
