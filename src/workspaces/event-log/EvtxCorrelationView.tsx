@@ -546,25 +546,27 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   );
   // A pending model cannot establish loss. A returning chain clears its notice
   // without taking selection back from the replacement.
-  const [lostChainId, setLostChainId] = useState<string | null>(null);
-  const returned = lostChainId !== null && model?.chains.some((row) => row.id === lostChainId);
-  const selectionLost = lostChainId !== null && chain !== null && !returned && !selectionPending;
+  const [fallback, setFallback] = useState<{ lostId: string; replacementId: string } | null>(null);
+  const superseded = fallback !== null && (unplacedOpen || selectedChainId !== fallback.replacementId);
+  const returned = fallback !== null && model?.chains.some((row) => row.id === fallback.lostId);
+  const selectionLost = fallback !== null && chain?.id === fallback.replacementId && !superseded && !returned && !selectionPending;
   useEffect(() => {
-    if (model === null || data.updating || awaitingSelection) return;
     const current = useEvtxCorrelationStore.getState();
     if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen) return;
+    if (superseded) setFallback(null);
+    if (model === null || data.updating || awaitingSelection) return;
     if (unplacedOpen) {
-      setLostChainId(null);
       if (!showPane) selectChain(reconciled.selectedId);
       return;
     }
     if (reconciled.selectedId !== selectedChainId) {
-      setLostChainId(reconciled.lost ? selectedChainId : null);
+      setFallback(selectedChainId !== null && reconciled.selectedId !== null
+        ? { lostId: selectedChainId, replacementId: reconciled.selectedId } : null);
       selectChain(reconciled.selectedId);
     } else if (returned) {
-      setLostChainId(null);
+      setFallback(null);
     }
-  }, [model, data.updating, awaitingSelection, reconciled.selectedId, reconciled.lost, selectedChainId, selectChain, returned, unplacedOpen, showPane]);
+  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectChain, returned, superseded, unplacedOpen, showPane]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:
@@ -705,7 +707,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   }, [chain, showPane, data.builtFor, data.updating]);
   const pickChain = useCallback(
     (chainId: string | null) => {
-      setLostChainId(null);
+      setFallback(null);
       selectChain(chainId);
     },
     [selectChain],

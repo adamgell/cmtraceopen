@@ -38,7 +38,7 @@ import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS, scopeFailureText } from "
 import viewSource from "./EvtxCorrelationView.tsx?raw";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { originLookup } from "./evtx-origin-scope";
-import { useEvtxCorrelationStore } from "./evtx-correlation-store";
+import { openCorrelationView, useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { pickRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
@@ -2094,7 +2094,7 @@ describe("the evidence index (P8)", () => {
 
   it("builds the field index once on chain filtering and checks current membership", () => {
     const inputs = [recordFor(1), recordFor(2)];
-    seedStore([inputs[0]!]);
+    seedStore([requireFixture(inputs[0])]);
     show({ ...pairData(), inputRecords: inputs });
     act(() => useEvtxStore.setState({ records: inputs }));
     fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
@@ -2775,6 +2775,39 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
       expect.soft(region).not.toHaveTextContent("Showing the first available chain");
     }
   }
+
+  it("retires the automatic selection notice when another chain opens externally", () => {
+    vi.useFakeTimers();
+    const snapshot = (builtFor: string, offsets: number[]) => {
+      const edges = offsets.flatMap((offset) => fixtureEdges("exactPair", offset));
+      const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000));
+      return makeData({ builtFor, edges, items });
+    };
+    const initial = snapshot("session:1", [10, 20, 30]);
+    const { update } = show(initial);
+    const lost = requireFixture(initial.model?.chains[1]).id;
+    fireEvent.click(requireFixture(rows()[1]));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(lost);
+
+    const remaining = snapshot("session:2", [10, 30]);
+    const replacement = requireFixture(remaining.model?.chains[0]).id;
+    const other = requireFixture(remaining.model?.chains[1]).id;
+    update(remaining);
+    expect(rowTitles()).not.toContain(lost);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(replacement);
+    expectAutomaticSelectionNotice();
+    update(snapshot("session:3", [10, 30]));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(replacement);
+    expectAutomaticSelectionNotice();
+
+    for (const id of [other, replacement]) {
+      act(() => openCorrelationView(id));
+      expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", id);
+      expect.soft(screen.queryByText(/^Could not keep the previous selection/)).toBeNull();
+      act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+      expect.soft(announcer()).not.toHaveTextContent("Could not keep the previous selection");
+    }
+  });
 
   it("describes automatic selection after the retained row moves to second place", () => {
     vi.useFakeTimers();
