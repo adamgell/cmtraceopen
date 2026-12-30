@@ -931,6 +931,61 @@ describe("EventLogWorkspace status summary", () => {
       expect(links(4)).toHaveTextContent(/^\?$/);
     });
 
+    it("keeps a hidden twin out of the chain using the filtered session input order", async () => {
+      table.visibleRows = 3;
+      onTestFinished(() => { table.visibleRows = 0; });
+      const first = { ...recordFor(1), activityId: "x" };
+      const partner = { ...recordFor(2), activityId: "x" };
+      const hidden = { ...first, id: 8, level: "Warning" as const };
+      loadFiles([hidden, partner, first]);
+      useEvtxStore.setState({
+        filterLevels: new Set<EvtxLevel>(["Information"]), columnConfig: defaultColumnConfig(),
+      });
+      const submitted = [partner, first];
+      const items = [first, partner].map((record) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: {
+          ...item.origin, inputOrdinal: submitted.indexOf(record),
+          recordIdText: String(record.eventRecordId), activityId: record.activityId,
+        } };
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000957", 1);
+      const edges = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: edges.length };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, items,
+          unplacedPreview: [], edgesPreview: edges, coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      render(<EventLogWorkspace />);
+      fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      const figure = await panel.findByRole("figure", { name: /^Lane plot for / }, { timeout: 3_000 });
+      expect(buildEventLogAnalysisSession).toHaveBeenNthCalledWith(1, expect.objectContaining({ records: submitted }));
+      const marker = figure.querySelector<HTMLButtonElement>(`[data-marker="${rid(1)}"]`);
+      if (!marker) throw new Error("Expected the first event marker");
+      await act(async () => { fireEvent.click(marker); });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
+      expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+      fireEvent.click(panel.getByRole("button", { name: "Filter table to chain" }));
+      const scope = useEvtxStore.getState().recordScope;
+      expect(scope?.kind).toBe("chain");
+      expect(scope?.records.size).toBe(2);
+      expect(scope?.records.has(hidden)).toBe(false);
+      expect(scope?.records.has(first)).toBe(true);
+      expect(scope?.records.has(partner)).toBe(true);
+      expect(screen.getByRole("tab", { name: "Table" })).toHaveAttribute("aria-selected", "true");
+      const grid = within(screen.getByRole("grid", { name: /^Event log timeline/ }));
+      const row = (n: number) => grid.getByRole("row", { name: new RegExp(`message ${n}`) });
+      expect(row(1)).toHaveAttribute("aria-selected", "true");
+      for (const n of [1, 2]) {
+        expect(within(row(n)).getByRole("gridcell", { name: /^Links:/ })).toHaveTextContent(/^1$/);
+      }
+    });
+
     const waitForAnalysis = () =>
       waitFor(() => {
         const { analysis } = correlation();
@@ -1050,6 +1105,53 @@ describe("EventLogWorkspace status summary", () => {
         expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
       },
     );
+
+    it("opens both same-line archive records from a reversed Not placed preview", async () => {
+      const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+      const previous = useEvtxCorrelationStore.getState();
+      table.visibleRows = 2;
+      onTestFinished(() => { table.visibleRows = 0; useEvtxCorrelationStore.setState(previous); });
+      const file = "archive.zip::agent.log";
+      const first = { ...archivedTextLog(file), id: 41, eventId: 0, eventRecordId: 7,
+        timestamp: "", timestampEpoch: null, message: "First archive message" };
+      const second = { ...first, id: 42, message: "Second archive message" };
+      loadFiles([first, second]);
+      const result = sessionResult("00000000-0000-4000-8000-000000000970", 1);
+      const status = { ...result.status, totalUnplaced: 2 };
+      const unplacedPreview = [first, second].map((record, ordinal) => ({
+        reason: "missingTimestamp" as const, message: record.message, logInput: { kind: "record" as const, ordinal },
+        origin: { kind: "log" as const, file, source: file, line: 7, recordId: 7,
+          component: record.provider, machine: record.computer, bundle: null },
+      })).reverse();
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 1_024, items: [], edgesPreview: [],
+          unplacedPreview, coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      render(<EventLogWorkspace />);
+      await waitForAnalysis();
+      expect(build.mock.calls[0]?.[0].records).toEqual([first, second]);
+
+      for (const [index, target] of [second, first].entries()) {
+        fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+        const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        fireEvent.click(await panel.findByRole("option", { name: /^Not placed \(2\)/ }, { timeout: 3_000 }));
+        const list = within(panel.getByRole("list", { name: "Unplaced entries" }));
+        const row = list.getAllByRole("listitem")[index];
+        if (!row) throw new Error("Missing unplaced archive row");
+        expect(row).toHaveTextContent(target.message);
+        await act(async () => {
+          fireEvent.click(within(row).getByRole("button", { name: /^Show in table:/ }));
+        });
+        expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+        expect(screen.getByRole("tab", { name: "Table", selected: true })).toHaveFocus();
+        const grid = within(screen.getByRole("grid", { name: /^Event log timeline/ }));
+        expect(grid.getByRole("row", { selected: true })).toHaveTextContent(target.message);
+        expect(screen.getByRole("region", { name: "Event log details" })).toHaveTextContent(target.message);
+      }
+      expect(build).toHaveBeenCalledTimes(1);
+    });
 
     it("requires explicit Correlation Retry before copying after an out-of-range origin lookup", async () => {
       const records = [recordFor(1), recordFor(2)];
