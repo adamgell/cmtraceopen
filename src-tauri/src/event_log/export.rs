@@ -22,11 +22,9 @@ use std::sync::OnceLock;
 use super::models::{canonical_event_record_id_text, EvtxRecord};
 use super::writer::{MAX_RAW_XML_BYTES, OVERSIZED_RAW_XML_MARKER};
 
-/// Desktop export privacy. Only an explicit Full choice publishes original values.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ExportPrivacy {
-    #[default]
+/// Internal writer projection for unattended exports and confirmed desktop exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportPrivacy {
     Masked,
     Full,
 }
@@ -587,11 +585,8 @@ fn fallback_field_count(record: &EvtxRecord) -> Option<usize> {
     })
 }
 
-/// Produces the default-safe projection used by every export format.
-///
-/// Redaction is performed immediately before serialization so the interactive
-/// record remains useful in memory while neither normalized fields nor provider
-/// XML can bypass the export boundary.
+/// Projects normalized fields and provider XML for unattended exports immediately
+/// before serialization, leaving the interactive record unchanged.
 pub(crate) fn redact_record(record: &EvtxRecord) -> EvtxRecord {
     let event_data: Vec<_> = record
         .event_data

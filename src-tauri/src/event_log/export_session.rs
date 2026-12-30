@@ -3,7 +3,7 @@
 //! The WebView sends bounded base64 envelopes containing one ordered NDJSON byte stream. Records
 //! may cross envelope boundaries, so neither total export size nor one unusually large event can
 //! turn back into a monolithic IPC call. The unredacted spool is an anonymous delete-on-close file.
-//! The writer publishes the destination using the privacy choice fixed at session creation.
+//! Desktop sessions require explicit Full confirmation before creating the private spool.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -57,7 +57,6 @@ enum ExportSessionState {
 struct EventLogExportSession {
     id: String,
     format: ExportFormat,
-    privacy: ExportPrivacy,
     destination: PathBuf,
     destination_identity: PathBuf,
     protected_sources: Vec<String>,
@@ -90,8 +89,11 @@ impl EventLogExportSession {
         destination: PathBuf,
         protected_sources: Vec<String>,
         expected_records: u64,
-        privacy: ExportPrivacy,
+        privacy: &str,
     ) -> Result<Self, String> {
+        if privacy != "full" {
+            return Err("Full export confirmation is required.".to_string());
+        }
         if destination.as_os_str().is_empty() || destination == Path::new("-") {
             return Err("event-log GUI export requires a destination file".to_string());
         }
@@ -101,7 +103,6 @@ impl EventLogExportSession {
         Ok(Self {
             id,
             format,
-            privacy,
             destination,
             destination_identity,
             protected_sources,
@@ -267,7 +268,7 @@ impl EventLogExportSession {
                         "output path cannot overwrite an opened source or manifest".to_string()
                     );
                 }
-                mapped.observe(&record, self.privacy)?;
+                mapped.observe(&record, ExportPrivacy::Full)?;
                 parsed_records = parsed_records
                     .checked_add(1)
                     .ok_or_else(|| "event-log export parsed record count overflowed".to_string())?;
@@ -307,7 +308,7 @@ impl EventLogExportSession {
                 self.format,
                 &destination,
                 &mapped_columns,
-                self.privacy,
+                ExportPrivacy::Full,
                 // Revalidated at publication time, not only when this session was created. The first
                 // pass checks the sources it read, but nothing there can know what the destination
                 // resolves to by the moment the staged file replaces it: a link, an alias or a later
@@ -561,7 +562,7 @@ pub async fn evtx_create_export_session(
     destination: String,
     source_paths: Vec<String>,
     expected_records: u64,
-    privacy: ExportPrivacy,
+    privacy: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<EventLogExportSessionStatus, String> {
     let id = uuid::Uuid::new_v4().to_string();
@@ -575,7 +576,7 @@ pub async fn evtx_create_export_session(
                 destination,
                 source_paths,
                 expected_records,
-                privacy,
+                &privacy,
             )
         }
     })
@@ -737,13 +738,13 @@ mod tests {
             destination.to_path_buf(),
             Vec::new(),
             expected_records,
-            ExportPrivacy::Masked,
+            "full",
         )
         .unwrap()
     }
 
     #[test]
-    fn chunked_sessions_match_the_existing_writer_for_every_format() {
+    fn chunked_sessions_preserve_full_records_in_input_order_for_every_format() {
         let mut second = record(2, "second");
         second.mapped.push(MappedColumn {
             property: "RemoteHost".to_string(),
@@ -778,11 +779,24 @@ mod tests {
             append_bytes(&mut export, &ndjson, 17);
             let result = export.finalize().unwrap();
             let actual = std::fs::read(&destination).unwrap();
-            let mut expected = Vec::new();
-            let stats = writer::write_records(&mut expected, format, &records).unwrap();
+            let reference = directory
+                .path()
+                .join(format!("reference.{}", format.extension()));
+            let stats = writer::write_fallible_record_stream_to_destination_with_commit_check(
+                records.iter().map(Ok),
+                format,
+                &reference,
+                &["RemoteHost".to_string(), "UserName".to_string()],
+                ExportPrivacy::Full,
+                || Ok(()),
+            )
+            .unwrap();
+            let expected = std::fs::read(&reference).unwrap();
             assert_eq!(actual, expected, "format {format:?}");
             assert_eq!(result.bytes, stats.bytes);
+            assert_eq!(result.bytes, actual.len() as u64);
             assert_eq!(result.records, stats.records);
+            assert_eq!(result.records, records.len() as u64);
         }
     }
 
