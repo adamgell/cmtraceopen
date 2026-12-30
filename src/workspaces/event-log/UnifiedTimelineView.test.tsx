@@ -1132,6 +1132,49 @@ describe("UnifiedTimelineView", () => {
       return () => { act(() => useUiStore.setState({ logListFontSize })); };
     });
 
+    it("keeps a readable placed message in the keyboard-scrollable strip", () => {
+      render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, unplaced: [] })} />);
+      const viewport = screen.getByRole("region", { name: "Unified timeline entries" });
+      const message = within(viewport).getByText(timeline.items[0].message);
+      // jsdom has no layout. Check the declared minimum and native scrolling controls.
+      expect(message.style.minWidth).toBe("12em");
+      expect(message).toHaveStyle({ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
+      expect.soft(getComputedStyle(viewport).overflowX).toMatch(/^(auto|scroll)$/);
+      expect(viewport).toHaveAttribute("tabindex", "0");
+      viewport.focus();
+      expect(viewport).toHaveFocus();
+      for (const key of ["ArrowRight", "ArrowLeft"]) expect(fireEvent.keyDown(viewport, { key })).toBe(true);
+    });
+
+    it("keeps the virtual strip width while all visible rows are placeholders", async () => {
+      virtualWindow.size = 1;
+      const props = timelineSessionProps({ ...timeline, unplaced: [] }, 2);
+      const request = deferred<ReturnType<typeof timelinePage>>();
+      const next = timelinePage(props.status, 1);
+      props.loadPage.mockReturnValue(request.promise);
+      const { rerender } = render(<UnifiedTimelineView {...props} />);
+      const viewport = within(screen.getByRole("region", { name: "Unified timeline entries" }));
+      const sizer = (row: HTMLElement) => row.closest("[data-index]")?.parentElement;
+      const shared = sizer(viewport.getByText(timeline.items[0].message));
+      const minimum = `${683 + fontSize * 12}px`;
+      expect(shared?.style.position).toBe("relative");
+      expect.soft(shared?.style.minWidth).toBe(minimum);
+
+      virtualWindow.start = 1;
+      rerender(<UnifiedTimelineView {...props} />);
+      expect(props.loadPage).toHaveBeenCalledWith(1, EVENT_LOG_TIMELINE_PAGE_SIZE);
+      expect(viewport.queryByText(timeline.items[0].message)).toBeNull();
+      expect(sizer(viewport.getByText("Loading timeline row…"))).toBe(shared);
+      expect.soft(shared?.style.minWidth).toBe(minimum);
+
+      await act(async () => {
+        request.resolve(next);
+        await request.promise;
+      });
+      expect(sizer(await viewport.findByText(next.items[0].message))).toBe(shared);
+      expect(shared?.style.minWidth).toBe(minimum);
+    });
+
     it("reserves three row heights for a single placed event without unplaced entries", () => {
       render(<UnifiedTimelineView {...timelineSessionProps({ ...timeline, unplaced: [] })} />);
       const viewport = screen.getByRole("region", { name: "Unified timeline entries" });

@@ -29,6 +29,14 @@ import { EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT } from "./evtx-timeline-paging";
 
 const EDGE_EVIDENCE_ROWS_SHOWN = 100;
 
+const COLUMN_WIDTH = { kind: 40, time: 175, origin: 220, context: 180 };
+const COLUMN_GAP = 10;
+const ROW_PADDING_X = 12;
+const SEVERITY_BORDER = 4;
+const MESSAGE_MIN_EM = 12;
+const FIXED_ROW_WIDTH = COLUMN_WIDTH.kind + COLUMN_WIDTH.time + COLUMN_WIDTH.origin + COLUMN_WIDTH.context
+  + 4 * COLUMN_GAP + 2 * ROW_PADDING_X + SEVERITY_BORDER;
+
 const SEVERITY_COLORS: Record<TimelineSeverity, string> = {
   critical: tokens.colorPaletteRedForeground1,
   error: tokens.colorPaletteRedForeground1,
@@ -450,6 +458,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
           aria-label="Unified timeline entries"
           tabIndex={0}
           style={{
+            overflowX: "auto",
             overflowY: "auto",
             flex: 1,
             minHeight: minListHeight,
@@ -459,7 +468,11 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
         >
           {/* Size messages against the space above the horizontal scrollbar. */}
           <div style={{ height: "100%", containerType: "size" }}>
-            <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative" }}>
+            <div style={{
+              height: `${virtualizer.getTotalSize()}px`,
+              minWidth: FIXED_ROW_WIDTH + fontSize * MESSAGE_MIN_EM,
+              position: "relative",
+            }}>
               {virtualRows.map((virtualRow) => {
                 const item = itemAt(virtualRow.index);
                 if (!item) {
@@ -474,7 +487,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                         width: "100%",
                         height: `${virtualRow.size}px`,
                         transform: `translateY(${virtualRow.start}px)`,
-                        padding: "2px 12px",
+                        padding: `2px ${ROW_PADDING_X}px`,
                         boxSizing: "border-box",
                         color: tokens.colorNeutralForeground4,
                         fontSize: `${smallFontSize}px`,
@@ -499,10 +512,10 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                       transform: `translateY(${virtualRow.start}px)`,
                       display: "flex",
                       alignItems: "center",
-                      gap: "10px",
-                      padding: "2px 12px",
+                      gap: COLUMN_GAP,
+                      padding: `2px ${ROW_PADDING_X}px`,
                       boxSizing: "border-box",
-                      borderLeft: `4px solid ${color}`,
+                      borderLeft: `${SEVERITY_BORDER}px solid ${color}`,
                       borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
                       backgroundColor:
                         virtualRow.index % 2 === 0
@@ -512,13 +525,13 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                       lineHeight: `${metrics.rowLineHeight}px`,
                     }}
                   >
-                    <span style={{ width: "40px", flexShrink: 0, display: "flex", justifyContent: "center" }}>
+                    <span style={{ width: COLUMN_WIDTH.kind, flexShrink: 0, display: "flex", justifyContent: "center" }}>
                       <EvtxKindChip chip={chipForOriginKind(item.origin.kind)} />
                     </span>
 
                     <span
                       style={{
-                        width: "175px",
+                        width: COLUMN_WIDTH.time,
                         flexShrink: 0,
                         fontFamily: LOG_MONOSPACE_FONT_FAMILY,
                         fontSize: `${monoFontSize}px`,
@@ -529,7 +542,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                     </span>
                     <span
                       style={{
-                        width: "220px",
+                        width: COLUMN_WIDTH.origin,
                         flexShrink: 0,
                         overflow: "hidden",
                         textOverflow: "ellipsis",
@@ -544,7 +557,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
 
                     <span
                       style={{
-                        width: "180px",
+                        width: COLUMN_WIDTH.context,
                         flexShrink: 0,
                         overflow: "hidden",
                         textOverflow: "ellipsis",
@@ -560,7 +573,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                     <span
                       style={{
                         flex: 1,
-                        minWidth: 0,
+                        minWidth: `${MESSAGE_MIN_EM}em`,
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
