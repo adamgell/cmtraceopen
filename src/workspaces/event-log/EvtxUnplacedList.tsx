@@ -113,7 +113,7 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
   useLayoutEffect(() => {
     setCopyTrigger(null);
     return () => { copyRequest.current += 1; };
-  }, [list, updating, messageSource?.key]);
+  }, [list?.items, list?.total, updating, messageSource?.key]);
   const openFilePath = useLogStore((s) => s.openFilePath);
   const sourceOpenMode = useLogStore((s) => s.sourceOpenMode);
   const entries = useLogStore((s) => s.entries);
