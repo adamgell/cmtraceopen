@@ -1,19 +1,37 @@
 use super::*;
 
-fn confirmed_full_session(destination: &Path, format: ExportFormat) -> EventLogExportSession {
-    EventLogExportSession::new(
-        "test-full".to_string(),
-        format,
-        destination.to_path_buf(),
-        Vec::new(),
-        1,
-        ExportPrivacy::Full,
-    )
-    .unwrap()
+#[test]
+fn desktop_export_requires_explicit_full() {
+    let directory = tempfile::tempdir().unwrap();
+    let open = |payload: &str| {
+        let privacy = serde_json::from_str::<String>(payload).map_err(|e| e.to_string())?;
+        EventLogExportSession::new(
+            "test-privacy".to_string(),
+            ExportFormat::Json,
+            directory.path().join("events.json"),
+            Vec::new(),
+            1,
+            &privacy,
+        )
+    };
+    let accepted: Vec<_> = [
+        r#""full""#,
+        r#""masked""#,
+        "null",
+        r#""invalid""#,
+        r#""Full""#,
+        "true",
+        r#"{"full":null}"#,
+        r#"{"masked":null}"#,
+    ]
+    .into_iter()
+    .filter(|payload| open(payload).is_ok())
+    .collect();
+    assert_eq!(accepted, [r#""full""#]);
 }
 
 #[test]
-fn desktop_export_defaults_to_masked_and_preserves_confirmed_full_values() {
+fn desktop_export_preserves_full_values_and_unattended_exports_stay_masked() {
     let mut source = record(100, "=1+1 status 42 <retry> PASSWORD=message-only");
     source.computer = "DESKTOP-EXAMPLE".into();
     source.mapped.push(MappedColumn {
@@ -38,13 +56,23 @@ fn desktop_export_defaults_to_masked_and_preserves_confirmed_full_values() {
         let destination = directory
             .path()
             .join(format!("events.{}", format.extension()));
-        let write = |mut export: EventLogExportSession| {
-            append_bytes(&mut export, &bytes, 17);
-            assert_eq!(export.finalize().unwrap().records, 1);
-            std::fs::read_to_string(&destination).unwrap()
-        };
-        let masked = write(session(&destination, format, 1));
-        let full = write(confirmed_full_session(&destination, format));
+        let records = std::slice::from_ref(&source);
+        let mut masked = Vec::new();
+        let stats = writer::write_records(&mut masked, format, records).unwrap();
+        assert_eq!(stats.bytes, masked.len() as u64);
+        assert_eq!(stats.records, 1);
+        let masked = String::from_utf8(masked).unwrap();
+        assert_eq!(
+            masked,
+            crate::event_log::export::export_records(records, format).unwrap(),
+            "unattended {format:?}"
+        );
+        let mut export = session(&destination, format, 1);
+        append_bytes(&mut export, &bytes, 17);
+        let result = export.finalize().unwrap();
+        let full = std::fs::read_to_string(&destination).unwrap();
+        assert_eq!(result.records, 1);
+        assert_eq!(result.bytes, full.len() as u64);
         for output in [&masked, &full] {
             assert!(output.contains("status 42"), "{format:?}");
             match format {
@@ -111,7 +139,7 @@ fn desktop_export_confirmed_full_enforces_the_raw_xml_byte_limit() {
                 .path()
                 .join(format!("events.{}", format.extension()));
             std::fs::write(&destination, b"sentinel").unwrap();
-            let mut export = confirmed_full_session(&destination, format);
+            let mut export = session(&destination, format, 1);
             append_bytes(&mut export, &bytes, 64 * 1024);
             let result = export.finalize();
             if size > limit {
@@ -163,7 +191,7 @@ fn desktop_export_confirmed_full_still_checks_publication() {
     std::fs::write(&destination, b"sentinel").unwrap();
     for failure in ["invalid XML", "source collision", "cancelled"] {
         let mut source = record(1, "one");
-        let mut export = confirmed_full_session(&destination, ExportFormat::RawXml);
+        let mut export = session(&destination, ExportFormat::RawXml, 1);
         if failure == "invalid XML" {
             source.raw_xml = "<Event>".into();
         } else if failure == "source collision" {
