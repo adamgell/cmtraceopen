@@ -268,6 +268,33 @@ describe("EvtxInsightsRail", () => {
       return { items, edges: fixtureEdges("exactPair") };
     }
 
+    it.each(["fresh", "stale", "edge error", "scan error"] as const)(
+      "keeps verified Insights counts separate from a limited item scan (%s)", (mode) => {
+        const pair = positionedPair();
+        const records = [recordFor(2), recordFor(1)];
+        useEvtxStore.setState({ records });
+        const data = makeData({
+          ...pair, items: pair.items.slice(0, 1),
+          scan: { state: "incomplete", stoppedBy: mode === "scan error" ? "error" : "budget",
+            error: mode === "scan error" ? "Lookup failed" : null,
+            progress: { checkedIds: 1, totalIds: 2, retainedItems: 1 } },
+          unplaced: { scanComplete: false },
+          updating: mode === "stale",
+          edgeState: { error: mode === "edge error" ? "Edge read failed" : null },
+        });
+        data.inputRecords = records;
+        const chains = railChainsFor(data, !data.updating, { missing: false, filtered: false }, null);
+        expect(chains.canCount).toBe(false);
+        render(<EvtxInsightsRail summary={SUMMARY} records={records} chains={chains} />);
+        expect(tab("Insights 1")).toHaveAttribute("aria-selected", "true");
+        expect(tab("Chains")).toBeVisible();
+        const diagnosis = screen.getByRole("region", { name: "Operational diagnosis" });
+        expect(within(diagnosis).queryByRole("button", { name: "Open correlation view" })).toBeNull();
+        if (mode === "fresh") expect(diagnosis).toHaveTextContent("1 exact · 0 candidate · 0 ambiguous");
+        else expect(within(diagnosis).queryByRole("region", { name: "Correlations" })).toBeNull();
+      },
+    );
+
     it("shows only the two link strengths in one accessible Chains legend for a pair", () => {
       const panel = show(positionedPair());
       const legend = panel.getByRole("group", { name: /legend/i });

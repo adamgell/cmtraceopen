@@ -164,8 +164,10 @@ export function EvtxInsightsRail({
   const chainCount = chains?.count ?? null;
   const data = chains?.data;
   const counts = data?.counts;
-  // New edge counts can arrive before the displayed list belongs to this revision.
-  const summaryModel = data?.stage === "edgesOnly" || data?.stage === "scanning"
+  const budgetLimited = data?.stage === "ready" && data.scan.state === "incomplete" && data.scan.stoppedBy === "budget";
+  // Complete edge counts can precede the list or outlive a budget-limited item scan.
+  const summaryModel = data?.stage === "edgesOnly" || data?.stage === "scanning" ||
+    (budgetLimited && chains?.model != null && !data.updating && data.scan.error === null && counts?.builtFor === data.builtFor)
     ? data.error === null && counts && !counts.updating && counts.edges.complete &&
       counts.edges.error === null && counts.model.edgeInputComplete &&
       !counts.gaps.global && !counts.gaps.previewCut ? counts.model : null
@@ -357,7 +359,7 @@ export function EvtxInsightsRail({
           summary={shownSummary}
           chainCounts={sameSummary && summaryModel && summaryModel.totalCount > 0 ? summaryModel.counts : null}
           unplacedLine={unplacedLine}
-          unplacedListUpdating={unplacedListUpdating}
+          unplacedListUpdating={unplacedListUpdating || budgetLimited}
           records={insightsActive ? shown?.records : undefined}
           chartRecords={cardRecords}
           updating={updating}
