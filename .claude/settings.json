@@ -1,4 +1,7 @@
 {
+  "attribution": {
+    "commit": ""
+  },
   "enabledPlugins": {
     "typescript-lsp@claude-plugins-official": true,
     "microsoft-docs@claude-plugins-official": true
