@@ -968,11 +968,24 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
 
 /// Read an adapter-supplied phase/outcome pair for an unmapped event id.
 fn adapter_phase(named_data: &[IntuneNamedValue]) -> Option<(UpdatePhase, UpdateOutcome)> {
-    let phase = match named(named_data, NAMED_ADAPTER_PHASE)?
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let field = |name| {
+        agreed_field(named_data, name, |raw| {
+            Some(raw.trim().to_ascii_lowercase())
+        })
+    };
+    let phase = match field(NAMED_ADAPTER_PHASE) {
+        Ok(value) => value?,
+        Err(())
+            if named_data.iter().any(|entry| {
+                entry.name.eq_ignore_ascii_case(NAMED_ADAPTER_PHASE)
+                    && entry.value.trim().eq_ignore_ascii_case("scan")
+            }) =>
+        {
+            return Some((UpdatePhase::Scan, UpdateOutcome::Unknown))
+        }
+        Err(()) => return None,
+    };
+    let phase = match phase.as_str() {
         "scan" => UpdatePhase::Scan,
         "applicability" => UpdatePhase::Applicability,
         "download" => UpdatePhase::Download,
@@ -981,10 +994,10 @@ fn adapter_phase(named_data: &[IntuneNamedValue]) -> Option<(UpdatePhase, Update
         "reporting" => UpdatePhase::Reporting,
         _ => return None,
     };
-    let outcome = match named(named_data, NAMED_ADAPTER_OUTCOME)
+    let outcome = match field(NAMED_ADAPTER_OUTCOME)
+        .ok()
+        .flatten()
         .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
         .as_str()
     {
         "started" => UpdateOutcome::Started,

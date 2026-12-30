@@ -1115,6 +1115,16 @@ fn device_level_signals(observations: &[UpdateObservation]) -> DeviceScans {
     scan_signals(observations, false)
 }
 
+// A positive count can contradict emptiness even when scan health is unknown.
+fn positive_detection(reading: &UpdateObservation) -> bool {
+    reading.phase == UpdatePhase::Scan
+        && matches!(
+            reading.outcome,
+            UpdateOutcome::Succeeded | UpdateOutcome::Unknown
+        )
+        && super::sources::agreed_update_count(&reading.named_data).is_some_and(|n| n > 0)
+}
+
 /// Compare ordered client readings before keyed phases lose their times.
 /// A count describes applicability. A successful scan also establishes health
 /// for its own service, even when the count cannot be read.
@@ -1124,6 +1134,7 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
     let mut failures = BTreeMap::new();
     let mut unresolved_failure = None;
     let mut successes = BTreeMap::new();
+    let mut pending_positive = BTreeMap::new();
     let mut empty_at = None;
     let mut unkeyed_empty = None;
     let mut contrary = None;
@@ -1142,11 +1153,11 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
         ) && reading.outcome == UpdateOutcome::NotApplicable
             && (unkeyed || reading.event_id == Some(26))
             && agreed_update_count(&reading.named_data) == Some(0);
-        if !failed && !succeeded && !empty {
+        let positive = positive_detection(reading);
+        if !failed && !succeeded && !empty && !positive {
             continue;
         }
-        let opposes_empty = failed
-            || (succeeded && agreed_update_count(&reading.named_data).is_some_and(|n| n > 0));
+        let opposes_empty = failed || positive;
         let Some(at) = context_instant(&reading.context) else {
             unplaced_contrary |= opposes_empty;
             continue;
@@ -1171,6 +1182,9 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
             .iter()
             .find(|field| field.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
         if field.is_some() && reading.source.is_none() {
+            // A positive event 26 with an unverifiable service cannot be
+            // placed on a service timeline for a later zero to resolve.
+            unplaced_contrary |= positive && reading.event_id == Some(26);
             if failed && in_scope {
                 unresolved_failure = Some((at, reference));
             }
@@ -1179,11 +1193,18 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
         let service = field
             .and_then(|field| nonzero_guid_body(field.value.trim()))
             .map(str::to_ascii_lowercase);
+        if let Some(id) = &service {
+            if positive {
+                pending_positive.insert(id.clone(), at);
+            } else if empty && pending_positive.get(id).is_some_and(|prior| *prior < at) {
+                pending_positive.remove(id);
+            }
+        }
         if failed {
             if in_scope {
                 failures.insert(service, (at, reference));
             }
-        } else if in_scope || service.is_some() {
+        } else if (succeeded || empty) && (in_scope || service.is_some()) {
             successes.insert(service, at);
         }
     }
@@ -1202,8 +1223,9 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
         .chain(unresolved_failure)
         .max()
         .map(|(_, reference)| reference.clone());
-    let empty_at =
-        empty_at.filter(|at| !unplaced_contrary && !blocks_empty && Some(*at) > contrary);
+    let empty_at = empty_at.filter(|at| {
+        pending_positive.is_empty() && !unplaced_contrary && !blocks_empty && Some(*at) > contrary
+    });
     let no_applicable_update = unkeyed_empty
         .filter(|(at, _)| Some(*at) == empty_at)
         .map(|(_, reference)| reference.clone());
@@ -1399,13 +1421,11 @@ fn transaction_state(
         let Some(at) = context_instant(&reading.context) else {
             continue;
         };
+        if positive_detection(reading) {
+            last_positive_detection = Some(at);
+        }
         match (reading.phase, reading.outcome) {
-            (UpdatePhase::Scan, UpdateOutcome::Succeeded) => {
-                last_scan_success = Some(at);
-                if agreed_update_count(&reading.named_data).is_some_and(|n| n > 0) {
-                    last_positive_detection = Some(at);
-                }
-            }
+            (UpdatePhase::Scan, UpdateOutcome::Succeeded) => last_scan_success = Some(at),
             (UpdatePhase::Scan, UpdateOutcome::Failed) => last_scan_failure = Some(at),
             (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
                 if reading.event_id != Some(26) {
@@ -1417,7 +1437,15 @@ fn transaction_state(
             _ => {}
         }
     }
-    let state = terminal_state(observations, last_scan_success, last_positive_detection);
+    let select = |include_empty| {
+        terminal_state(
+            observations,
+            last_scan_success,
+            last_positive_detection,
+            include_empty,
+        )
+    };
+    let state = select(true);
     let active_empty_detection = last_empty_detection
         .filter(|(at, _)| {
             state == UpdateTransactionState::NoApplicableUpdate
@@ -1425,13 +1453,10 @@ fn transaction_state(
                 && Some(*at) > last_scan_failure
         })
         .map(|(_, evidence)| evidence.clone());
-    // An unresolved service blocks the device zero. A later adapter reading
-    // can independently establish applicability for this update alone.
-    if active_empty_detection.is_some()
-        && last_scan_failure.is_some()
-        && scan_signals(observations, true).blocks_empty
-    {
-        if last_adapter_applicability > last_empty_detection.map(|(at, _)| at) {
+    // Undated contrary evidence or an unresolved service can invalidate the zero.
+    // Check whether the update independently reaches the same verdict.
+    if active_empty_detection.is_some() && scan_signals(observations, true).empty_at.is_none() {
+        if last_adapter_applicability.is_some() && select(false) == state {
             return (state, None);
         }
         return (UpdateTransactionState::InsufficientEvidence, None);
@@ -1443,11 +1468,16 @@ fn terminal_state(
     observations: &[UpdateObservation],
     last_scan_success: Option<RecordedInstant>,
     last_positive_detection: Option<RecordedInstant>,
+    include_empty: bool,
 ) -> UpdateTransactionState {
     let mut state = UpdateTransactionState::InsufficientEvidence;
     let mut latest = None;
     for observation in observations.iter().rev() {
-        if !observation.is_update_client_evidence() {
+        if !observation.is_update_client_evidence()
+            || (!include_empty
+                && observation.event_id == Some(26)
+                && observation.outcome == UpdateOutcome::NotApplicable)
+        {
             continue;
         }
         let instant = context_instant(&observation.context);

@@ -5663,6 +5663,187 @@ fn an_unresolved_service_zero_cannot_erase_later_keyed_applicability() {
 }
 
 #[test]
+fn a_zero_on_another_service_cannot_clear_a_positive_detection() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_SERVICE_GUID, NAMED_UPDATE_COUNT, NAMED_UPDATE_GUID,
+    };
+    let windows = "9482f4b4-e343-43b6-b170-9a65bc822c77";
+    let mut bundle = keyed_zero_with_scan_peer(3);
+    bundle.events[1]
+        .named_data
+        .retain(|v| v.name != NAMED_UPDATE_GUID);
+    let mut positive = bundle.events[1].clone();
+    positive.context.source_timestamp = bundle.events[0].context.source_timestamp.clone();
+    positive.context.evidence_ref.evidence_id = "windows-positive".into();
+    positive
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == NAMED_SERVICE_GUID)
+        .unwrap()
+        .value = windows.into();
+    positive
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == NAMED_UPDATE_COUNT)
+        .unwrap()
+        .value = "1".into();
+    bundle.events[0] = positive;
+    let mut same = bundle.clone();
+    same.events[1]
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == NAMED_SERVICE_GUID)
+        .unwrap()
+        .value = windows.into();
+    let empty = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    let microsoft = "7971f918-a847-4430-9279-4a52d1efe18d";
+    let equivalent = "{9482F4B4-E343-43B6-B170-9A65BC822C77}";
+    let mut cases = vec![(same.clone(), true), (bundle.clone(), false)];
+    for (source, index, duplicate, resolved) in [
+        (&same, 0, equivalent, true),
+        (&same, 1, equivalent, true),
+        (&same, 1, microsoft, false),
+        (&same, 1, "malformed", false),
+        (&bundle, 0, microsoft, false),
+        (&bundle, 0, "malformed", false),
+        (&same, 0, microsoft, false),
+        (&same, 0, "malformed", false),
+    ] {
+        let mut input = source.clone();
+        input.events[index].named_data.push(IntuneNamedValue {
+            name: "SERVICEGUID".into(),
+            value: duplicate.into(),
+        });
+        cases.push((input.clone(), resolved));
+        input.events[index].named_data.reverse();
+        cases.push((input, resolved));
+    }
+    for (mut input, resolved) in cases {
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&input);
+            let chain = &snapshot.update_chain;
+            assert_eq!(chain.unkeyed_observations.len(), 2);
+            if resolved {
+                assert_eq!(chain.state, UpdateChainState::NoApplicableUpdate);
+                assert_eq!(cited_evidence(&snapshot, &empty), ["wu-26"]);
+            } else {
+                assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+                assert!(chain.active_unkeyed_scan.is_none());
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == empty));
+            }
+            input.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn an_unrelated_later_zero_preserves_keyed_applicability_and_report_mismatch() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        ServiceReportedState, NAMED_SERVICE_GUID, NAMED_UPDATE_GUID,
+    };
+    let mut bundle = same_update_scan_pair(4);
+    bundle.events[1]
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == NAMED_SERVICE_GUID)
+        .unwrap()
+        .value = "9482f4b4-e343-43b6-b170-9a65bc822c77".into();
+    let key = bundle.events[1]
+        .named_data
+        .iter()
+        .find(|v| v.name == NAMED_UPDATE_GUID)
+        .unwrap()
+        .clone();
+    let mut adapter = adapter_applicability_and_empty_detection().events.remove(0);
+    adapter.named_data.push(key.clone());
+    let time = adapter.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T03:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    bundle.events.push(adapter);
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut report = build_bundle(scenario, &manifest).service_reports.remove(0);
+    report.key = Default::default();
+    report.key.update_id = Some(key.value);
+    report.state = ServiceReportedState::Installed;
+    report.context.evidence_ref.evidence_id = "service-installed".into();
+    bundle.service_reports = vec![report];
+    let mut control = bundle.clone();
+    control.events.remove(1);
+    for mut input in [control, bundle] {
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&input);
+            let chain = &snapshot.update_chain;
+            let [tx] = chain.transactions.as_slice() else {
+                panic!("expected one update")
+            };
+            assert_eq!(tx.service_state, Some(ServiceReportedState::Installed));
+            assert_eq!(tx.state, UpdateTransactionState::NoApplicableUpdate);
+            assert!(tx.active_empty_detection.is_none());
+            assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+            let id = format!(
+                "{UPDATE_FINDING_PREFIX}/reporting-mismatch/{}",
+                tx.key.label()
+            );
+            let citations = cited_evidence(&snapshot, &id);
+            assert!(citations.iter().any(|id| id == "adapter-applicability"));
+            assert!(citations.iter().any(|id| id == "service-installed"));
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/no-applicable-update")));
+            input.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn duplicate_adapter_outcomes_cannot_authorize_a_stale_empty_scan() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE, NAMED_UPDATE_COUNT,
+    };
+    for second in ["SUCCEEDED", "unknown"] {
+        let mut bundle = keyed_zero_with_scan_peer(1);
+        let adapter = &mut bundle.events[0];
+        adapter.event_id = 9999;
+        adapter.event_version = None;
+        adapter.context.evidence_ref.evidence_id = "adapter-positive".into();
+        adapter.named_data = [
+            (NAMED_ADAPTER_PHASE, "scan"),
+            (NAMED_ADAPTER_OUTCOME, "succeeded"),
+            ("CMTRACEUPDATEOUTCOME", second),
+            (NAMED_UPDATE_COUNT, "1"),
+        ]
+        .into_iter()
+        .map(|(name, value)| IntuneNamedValue {
+            name: name.into(),
+            value: value.into(),
+        })
+        .collect();
+        for _ in 0..2 {
+            for _ in 0..2 {
+                let snapshot = analyze_fixture(&bundle);
+                let chain = &snapshot.update_chain;
+                assert_eq!(chain.evidence.len(), 2);
+                assert_eq!(
+                    chain.state,
+                    UpdateChainState::InsufficientEvidence,
+                    "second={second}"
+                );
+                assert!(chain.transactions[0].active_empty_detection.is_none());
+                assert!(!snapshot
+                    .findings
+                    .iter()
+                    .any(|f| f.finding_id.ends_with("/no-applicable-update")
+                        || f.finding_id.ends_with("/scan-failed")));
+                bundle.events.reverse();
+            }
+            bundle.events[0].named_data.reverse();
+        }
+    }
+}
+
+#[test]
 fn positive_adapter_counts_resolve_keyed_applicability_by_time() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE, NAMED_UPDATE_COUNT, NAMED_UPDATE_GUID,
@@ -6330,63 +6511,113 @@ fn a_shared_update_guid_does_not_establish_scan_service_recovery() {
 
     let empty = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
     let failed = format!("{UPDATE_FINDING_PREFIX}/scan-failed");
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        ServiceReportedState, NAMED_UPDATE_COUNT,
+    };
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut report = build_bundle(scenario, &manifest).service_reports.remove(0);
+    report.key = Default::default();
+    report.state = ServiceReportedState::Installed;
+    report.context.evidence_ref.evidence_id = "service-installed".into();
     for (changed, disputed) in [
         (None, false),
         (Some(1usize), false),
         (Some(1), true),
         (Some(0), true),
     ] {
-        let mut bundle = keyed_zero_with_scan_peer(3);
-        let key = bundle.events[1]
-            .named_data
-            .iter()
-            .find(|v| v.name == NAMED_UPDATE_GUID)
-            .unwrap()
-            .clone();
-        bundle.events[0].named_data.push(key);
-        if let Some(index) = changed {
-            let fields = &mut bundle.events[index].named_data;
-            if !disputed {
-                fields.retain(|v| !v.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+        for (count, undated) in [
+            (None, false),
+            (Some("1"), false),
+            (Some("1"), true),
+            (None, true),
+            (Some("0"), true),
+        ] {
+            if count == Some("0") && changed.is_some() {
+                continue;
             }
-            fields.push(IntuneNamedValue {
-                name: NAMED_SERVICE_GUID.into(),
-                value: "9482f4b4-e343-43b6-b170-9a65bc822c77".into(),
-            });
-        }
-        for _ in 0..2 {
-            let snapshot = analyze_fixture(&bundle);
-            let chain = &snapshot.update_chain;
-            let [tx] = chain.transactions.as_slice() else {
-                panic!("expected one keyed transaction")
-            };
-            assert_eq!(tx.evidence.len(), 2);
-            assert!(chain.unkeyed_observations.is_empty());
-            if changed.is_none() {
-                assert_eq!(chain.state, NoApplicableUpdate);
-                assert_eq!(cited_evidence(&snapshot, &empty), ["wu-26"]);
-            } else {
-                assert!(
-                    matches!(chain.state, ScanFailed | InsufficientEvidence),
-                    "changed={changed:?} disputed={disputed} state={:?}",
-                    chain.state
+            let mut bundle = same_update_scan_pair(3);
+            report.key.update_id = Some(
+                bundle.events[1]
+                    .named_data
+                    .iter()
+                    .find(|v| v.name == NAMED_UPDATE_GUID)
+                    .unwrap()
+                    .value
+                    .clone(),
+            );
+            bundle.service_reports = vec![report.clone()];
+            if let Some(count) = count {
+                let mut peer = bundle.events[1].clone();
+                peer.context.source_timestamp = bundle.events[0].context.source_timestamp.clone();
+                peer.context.evidence_ref.evidence_id = "peer-detection".into();
+                peer.named_data
+                    .iter_mut()
+                    .find(|v| v.name == NAMED_UPDATE_COUNT)
+                    .unwrap()
+                    .value = count.into();
+                bundle.events[0] = peer;
+            }
+            if undated {
+                bundle.events[0].context.source_timestamp = None;
+            }
+            if let Some(index) = changed {
+                let fields = &mut bundle.events[index].named_data;
+                if !disputed {
+                    fields.retain(|v| !v.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+                }
+                fields.push(IntuneNamedValue {
+                    name: NAMED_SERVICE_GUID.into(),
+                    value: "9482f4b4-e343-43b6-b170-9a65bc822c77".into(),
+                });
+            }
+            for _ in 0..2 {
+                let snapshot = analyze_fixture(&bundle);
+                let chain = &snapshot.update_chain;
+                let [tx] = chain.transactions.as_slice() else {
+                    panic!("expected one keyed transaction")
+                };
+                assert_eq!(tx.evidence.len(), 2);
+                assert!(chain.unkeyed_observations.is_empty());
+                assert_eq!(tx.service_state, Some(ServiceReportedState::Installed));
+                let mismatch = format!(
+                    "{UPDATE_FINDING_PREFIX}/reporting-mismatch/{}",
+                    tx.key.label()
                 );
-                assert!(tx.active_empty_detection.is_none());
-                assert!(
-                    tx.state != UpdateTransactionState::NoApplicableUpdate
-                        || tx.confidence != IntuneFindingConfidence::High
-                );
-                assert!(!snapshot.findings.iter().any(|f| f.finding_id == empty));
+                if changed.is_none() && (!undated || count == Some("0")) {
+                    assert_eq!(chain.state, NoApplicableUpdate);
+                    assert_eq!(cited_evidence(&snapshot, &empty), ["wu-26"]);
+                    assert!(cited_evidence(&snapshot, &mismatch)
+                        .iter()
+                        .any(|id| id == "service-installed"));
+                } else {
+                    if undated || count.is_some() {
+                        assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence, "count={count:?} undated={undated} changed={changed:?} disputed={disputed}");
+                        assert_eq!(chain.state, InsufficientEvidence);
+                        assert!(!snapshot.findings.iter().any(|f| f.finding_id == mismatch));
+                    }
+                    assert!(
+                        matches!(chain.state, ScanFailed | InsufficientEvidence),
+                        "changed={changed:?} disputed={disputed} state={:?}",
+                        chain.state
+                    );
+                    assert!(tx.active_empty_detection.is_none());
+                    assert!(
+                        tx.state != UpdateTransactionState::NoApplicableUpdate
+                            || tx.confidence != IntuneFindingConfidence::High
+                    );
+                    assert!(!snapshot.findings.iter().any(|f| f.finding_id == empty));
+                }
+                if chain.state == ScanFailed {
+                    assert_eq!(cited_evidence(&snapshot, &failed), ["wu-25"]);
+                } else {
+                    assert!(!snapshot.findings.iter().any(|f| f.finding_id == failed));
+                }
+                for event in &mut bundle.events {
+                    event.named_data.reverse();
+                }
+                bundle.events.reverse();
             }
-            if chain.state == ScanFailed {
-                assert_eq!(cited_evidence(&snapshot, &failed), ["wu-25"]);
-            } else {
-                assert!(!snapshot.findings.iter().any(|f| f.finding_id == failed));
-            }
-            for event in &mut bundle.events {
-                event.named_data.reverse();
-            }
-            bundle.events.reverse();
         }
     }
 }
