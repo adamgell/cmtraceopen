@@ -84,8 +84,6 @@ Create the commit message:
 
 ```text
 release: vX.Y.Z
-
-Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
 ```
 
 ### 6. Push and tag

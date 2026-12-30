@@ -1,5 +1,6 @@
 # AGENTS.md
 
+- Do not add AI co-author trailers to commits. Preserve human co-author credits.
 - Do not preserve backward compatibility. Remove obsolete paths instead of
   adding compatibility layers, fallbacks, or migrations.
 - Choose the simplest implementation that fully meets the current
