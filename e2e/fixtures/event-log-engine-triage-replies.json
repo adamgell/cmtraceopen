@@ -1,10 +1,10 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "af9f3999521313dd2ccdb5469ad46870c53a6bbf",
+    "engineCommit": "86bd6db4a9346366b1c8caffc743172805855f5d",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
-    "inputSha256": "6a13188905313596174a9f988594ae836cfb952aa824f02a57665fe1c13940f0",
+    "inputSha256": "da209bd8dcdec200cfde547cba0c587fad77a1b3912e5adef8ccdc9d283dc4ef",
     "engineSourceSha256": "57edccc195b7656c94910a2ac9894137a18ad32f4869505eeabb3778318626a8"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
@@ -577,6 +577,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "eventId": 76,
               "recordId": 89641,
               "recordIdText": "89641"
@@ -2458,6 +2459,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "eventId": 76,
               "recordId": 91915,
               "recordIdText": "91915"
@@ -2496,6 +2498,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "eventId": 76,
               "recordId": 91924,
               "recordIdText": "91924"
@@ -2515,6 +2518,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "eventId": 76,
               "recordId": 91948,
               "recordIdText": "91948"
@@ -2648,6 +2652,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "sessionId": "fixture-session-alpha",
               "eventId": 76,
               "recordId": 92011,
               "recordIdText": "92011"
@@ -3440,7 +3445,7 @@
           "sources": [],
           "totalSources": 0
         },
-        "serializedBytes": 98418
+        "serializedBytes": 98670
       }
     }
   ],
@@ -3464,6 +3469,7 @@
               "recordIdText": "89641",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 26
             }
           }
@@ -3667,6 +3673,7 @@
               "recordIdText": "91915",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "inputRecordIndex": 125
             }
           }
@@ -3696,6 +3703,7 @@
               "recordIdText": "91924",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "inputRecordIndex": 127
             }
           }
@@ -3725,6 +3733,7 @@
               "recordIdText": "91948",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "inputRecordIndex": 128
             }
           }
@@ -3742,7 +3751,7 @@
         "severity": "error",
         "confidence": "medium",
         "title": "MDM enrollment status reports failure",
-        "summary": "Auto MDM Enroll: Failed (Data=Auto MDM Enroll: Failed)",
+        "summary": "Auto MDM Enroll: Failed (Data=Auto MDM Enroll: Failed, SessionId=fixture-session-alpha)",
         "evidence": [
           {
             "kind": "event",
@@ -3802,6 +3811,7 @@
           "recordIdText": "89641",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0002-4000-8000-000000000001}",
           "inputRecordIndex": 26
         }
       },
@@ -3893,6 +3903,7 @@
           "recordIdText": "91915",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000001}",
           "inputRecordIndex": 125
         }
       },
@@ -3906,6 +3917,7 @@
           "recordIdText": "91924",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000002}",
           "inputRecordIndex": 127
         }
       },
@@ -3919,6 +3931,7 @@
           "recordIdText": "91948",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000003}",
           "inputRecordIndex": 128
         }
       },
@@ -3962,6 +3975,7 @@
               "recordIdText": "89641",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 26
             }
           }
@@ -3986,6 +4000,7 @@
                   "recordIdText": "89641",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0002-4000-8000-000000000001}",
                   "inputRecordIndex": 26
                 }
               }
@@ -4312,6 +4327,7 @@
               "recordIdText": "91915",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "inputRecordIndex": 125
             }
           }
@@ -4336,6 +4352,7 @@
                   "recordIdText": "91915",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000001}",
                   "inputRecordIndex": 125
                 }
               }
@@ -4362,6 +4379,7 @@
               "recordIdText": "91924",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "inputRecordIndex": 127
             }
           }
@@ -4386,6 +4404,7 @@
                   "recordIdText": "91924",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000002}",
                   "inputRecordIndex": 127
                 }
               }
@@ -4412,6 +4431,7 @@
               "recordIdText": "91948",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "inputRecordIndex": 128
             }
           }
@@ -4436,6 +4456,7 @@
                   "recordIdText": "91948",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000003}",
                   "inputRecordIndex": 128
                 }
               }
@@ -4474,7 +4495,7 @@
             "severity": "error",
             "confidence": "medium",
             "title": "MDM enrollment status reports failure",
-            "summary": "Auto MDM Enroll: Failed (Data=Auto MDM Enroll: Failed)",
+            "summary": "Auto MDM Enroll: Failed (Data=Auto MDM Enroll: Failed, SessionId=fixture-session-alpha)",
             "evidence": [
               {
                 "kind": "event",

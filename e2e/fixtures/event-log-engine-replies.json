@@ -1,10 +1,10 @@
 {
   "about": "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the records in event-log-data.ts. Do not edit by hand. Regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine was built from.",
   "provenance": {
-    "engineCommit": "af9f3999521313dd2ccdb5469ad46870c53a6bbf",
+    "engineCommit": "86bd6db4a9346366b1c8caffc743172805855f5d",
     "engineTreeDirty": false,
     "capturedBy": "e2e/fixtures/capture-event-log-replies.mjs",
-    "inputSha256": "da1e4812542fcd92895e8151f3cf130f8d5d7b396234afcdf9d1da5921182544",
+    "inputSha256": "d253bf5496cb26cd50619a4a3f1d2f6bfdfb1d0766a6a61d2d04a8b3bd8fb4bb",
     "engineSourceSha256": "57edccc195b7656c94910a2ac9894137a18ad32f4869505eeabb3778318626a8"
   },
   "sessionId": "00000000-0000-4000-8000-000000000828",
@@ -61,8 +61,8 @@
     "eventItems": 1331,
     "logItems": 0,
     "totalUnplaced": 0,
-    "totalEdges": 0,
-    "totalCoverageGaps": 0,
+    "totalEdges": 7,
+    "totalCoverageGaps": 1,
     "finalized": true
   },
   "timelinePages": [
@@ -78,8 +78,8 @@
         "eventItems": 1331,
         "logItems": 0,
         "totalUnplaced": 0,
-        "totalEdges": 0,
-        "totalCoverageGaps": 0,
+        "totalEdges": 7,
+        "totalCoverageGaps": 1,
         "items": [
           {
             "timestampMs": 1791282047000,
@@ -9006,6 +9006,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "eventId": 813,
               "recordId": 89623,
               "recordIdText": "89623"
@@ -9101,6 +9102,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "eventId": 72,
               "recordId": 89638,
               "recordIdText": "89638"
@@ -9120,6 +9122,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "eventId": 76,
               "recordId": 89641,
               "recordIdText": "89641"
@@ -19083,13 +19086,237 @@
           }
         ],
         "unplacedPreview": [],
-        "edgesPreview": [],
-        "coverageGapsPreview": [],
+        "edgesPreview": [
+          {
+            "id": "edge|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638|activityId|38:{00000839-0002-4000-8000-000000000001}",
+            "fromId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+            "toId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+            "key": {
+              "kind": "activityId",
+              "value": "{00000839-0002-4000-8000-000000000001}"
+            },
+            "strength": "ambiguous",
+            "confidence": "unknown",
+            "candidateIds": [
+              "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+              "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+            ],
+            "evidence": [
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+                "field": "activityId",
+                "value": "{00000839-0002-4000-8000-000000000001}"
+              },
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+                "field": "activityId",
+                "value": "{00000839-0002-4000-8000-000000000001}"
+              }
+            ],
+            "coverage": {
+              "state": "gap",
+              "gap": {
+                "source": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+                "reason": "multiple exact identity candidates remain: source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638, source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+              }
+            }
+          },
+          {
+            "id": "edge|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641|activityId|38:{00000839-0002-4000-8000-000000000001}",
+            "fromId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+            "toId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641",
+            "key": {
+              "kind": "activityId",
+              "value": "{00000839-0002-4000-8000-000000000001}"
+            },
+            "strength": "ambiguous",
+            "confidence": "unknown",
+            "candidateIds": [
+              "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+              "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+            ],
+            "evidence": [
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+                "field": "activityId",
+                "value": "{00000839-0002-4000-8000-000000000001}"
+              },
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641",
+                "field": "activityId",
+                "value": "{00000839-0002-4000-8000-000000000001}"
+              }
+            ],
+            "coverage": {
+              "state": "gap",
+              "gap": {
+                "source": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+                "reason": "multiple exact identity candidates remain: source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638, source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+              }
+            }
+          },
+          {
+            "id": "edge|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641|activityId|38:{00000839-0002-4000-8000-000000000001}",
+            "fromId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+            "toId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641",
+            "key": {
+              "kind": "activityId",
+              "value": "{00000839-0002-4000-8000-000000000001}"
+            },
+            "strength": "ambiguous",
+            "confidence": "unknown",
+            "candidateIds": [
+              "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623",
+              "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+            ],
+            "evidence": [
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+                "field": "activityId",
+                "value": "{00000839-0002-4000-8000-000000000001}"
+              },
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641",
+                "field": "activityId",
+                "value": "{00000839-0002-4000-8000-000000000001}"
+              }
+            ],
+            "coverage": {
+              "state": "gap",
+              "gap": {
+                "source": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89638",
+                "reason": "multiple exact identity candidates remain: source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89623, source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record89641"
+              }
+            }
+          },
+          {
+            "id": "edge|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91912|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915|activityId|38:{00000839-0001-4000-8000-000000000001}",
+            "fromId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91912",
+            "toId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915",
+            "key": {
+              "kind": "activityId",
+              "value": "{00000839-0001-4000-8000-000000000001}"
+            },
+            "strength": "exact",
+            "confidence": "high",
+            "candidateIds": [],
+            "evidence": [
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91912",
+                "field": "activityId",
+                "value": "{00000839-0001-4000-8000-000000000001}"
+              },
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91915",
+                "field": "activityId",
+                "value": "{00000839-0001-4000-8000-000000000001}"
+              }
+            ],
+            "coverage": {
+              "state": "covered"
+            }
+          },
+          {
+            "id": "edge|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91921|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91924|activityId|38:{00000839-0001-4000-8000-000000000002}",
+            "fromId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91921",
+            "toId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91924",
+            "key": {
+              "kind": "activityId",
+              "value": "{00000839-0001-4000-8000-000000000002}"
+            },
+            "strength": "exact",
+            "confidence": "high",
+            "candidateIds": [],
+            "evidence": [
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91921",
+                "field": "activityId",
+                "value": "{00000839-0001-4000-8000-000000000002}"
+              },
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91924",
+                "field": "activityId",
+                "value": "{00000839-0001-4000-8000-000000000002}"
+              }
+            ],
+            "coverage": {
+              "state": "covered"
+            }
+          },
+          {
+            "id": "edge|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91945|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91948|activityId|38:{00000839-0001-4000-8000-000000000003}",
+            "fromId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91945",
+            "toId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91948",
+            "key": {
+              "kind": "activityId",
+              "value": "{00000839-0001-4000-8000-000000000003}"
+            },
+            "strength": "exact",
+            "confidence": "high",
+            "candidateIds": [],
+            "evidence": [
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91945",
+                "field": "activityId",
+                "value": "{00000839-0001-4000-8000-000000000003}"
+              },
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record91948",
+                "field": "activityId",
+                "value": "{00000839-0001-4000-8000-000000000003}"
+              }
+            ],
+            "coverage": {
+              "state": "covered"
+            }
+          },
+          {
+            "id": "edge|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008|175:source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92011|sessionId|21:fixture-session-alpha",
+            "fromId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008",
+            "toId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92011",
+            "key": {
+              "kind": "sessionId",
+              "value": "fixture-session-alpha"
+            },
+            "strength": "exact",
+            "confidence": "high",
+            "candidateIds": [],
+            "evidence": [
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008",
+                "field": "sessionId",
+                "value": "fixture-session-alpha"
+              },
+              {
+                "originId": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92011",
+                "field": "sessionId",
+                "value": "fixture-session-alpha"
+              }
+            ],
+            "coverage": {
+              "state": "gap",
+              "gap": {
+                "source": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008",
+                "reason": "conflicting explicit identity aliases for activityId"
+              }
+            }
+          }
+        ],
+        "coverageGapsPreview": [
+          {
+            "source": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008",
+            "reason": "conflicting explicit identity aliases for activityId"
+          }
+        ],
         "coverageGapSources": {
-          "sources": [],
-          "totalSources": 0
+          "sources": [
+            {
+              "source": "source48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx|machine12:CONTOSO-PC01|channel72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin|record92008"
+            }
+          ],
+          "totalSources": 1
         },
-        "serializedBytes": 523943
+        "serializedBytes": 538280
       }
     },
     {
@@ -19104,8 +19331,8 @@
         "eventItems": 1331,
         "logItems": 0,
         "totalUnplaced": 0,
-        "totalEdges": 0,
-        "totalCoverageGaps": 0,
+        "totalEdges": 7,
+        "totalCoverageGaps": 1,
         "items": [
           {
             "timestampMs": 1791349914000,
@@ -23529,6 +23756,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "eventId": 72,
               "recordId": 91912,
               "recordIdText": "91912"
@@ -23548,6 +23776,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "eventId": 76,
               "recordId": 91915,
               "recordIdText": "91915"
@@ -23586,6 +23815,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "eventId": 72,
               "recordId": 91921,
               "recordIdText": "91921"
@@ -23605,6 +23835,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "eventId": 76,
               "recordId": 91924,
               "recordIdText": "91924"
@@ -23738,6 +23969,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "eventId": 72,
               "recordId": 91945,
               "recordIdText": "91945"
@@ -23757,6 +23989,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "eventId": 76,
               "recordId": 91948,
               "recordIdText": "91948"
@@ -24137,6 +24370,11 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "activityId": "{00000839-0003-4000-8000-000000000001}",
+              "sessionId": "fixture-session-alpha",
+              "identityConflicts": [
+                "activityId"
+              ],
               "eventId": 72,
               "recordId": 92008,
               "recordIdText": "92008"
@@ -24156,6 +24394,7 @@
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
               "provider": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider",
               "processId": null,
+              "sessionId": "fixture-session-alpha",
               "eventId": 76,
               "recordId": 92011,
               "recordIdText": "92011"
@@ -25401,7 +25640,7 @@
         "edgesPreview": [],
         "coverageGapsPreview": [],
         "coverageGapSources": null,
-        "serializedBytes": 177133
+        "serializedBytes": 177618
       }
     }
   ],
@@ -26804,6 +27043,7 @@
               "recordIdText": "89623",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 469
             }
           }
@@ -26826,6 +27066,7 @@
                   "recordIdText": "89623",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0002-4000-8000-000000000001}",
                   "inputRecordIndex": 469
                 }
               }
@@ -26854,6 +27095,7 @@
               "recordIdText": "89638",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 474
             }
           }
@@ -26876,6 +27118,7 @@
                   "recordIdText": "89638",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0002-4000-8000-000000000001}",
                   "inputRecordIndex": 474
                 }
               }
@@ -26904,6 +27147,7 @@
               "recordIdText": "89641",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 475
             }
           }
@@ -28615,6 +28859,7 @@
               "recordIdText": "91912",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "inputRecordIndex": 1232
             }
           }
@@ -28637,6 +28882,7 @@
                   "recordIdText": "91912",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000001}",
                   "inputRecordIndex": 1232
                 }
               }
@@ -28665,6 +28911,7 @@
               "recordIdText": "91915",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "inputRecordIndex": 1233
             }
           }
@@ -28694,6 +28941,7 @@
               "recordIdText": "91921",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "inputRecordIndex": 1235
             }
           }
@@ -28716,6 +28964,7 @@
                   "recordIdText": "91921",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000002}",
                   "inputRecordIndex": 1235
                 }
               }
@@ -28744,6 +28993,7 @@
               "recordIdText": "91924",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "inputRecordIndex": 1236
             }
           }
@@ -28823,6 +29073,7 @@
               "recordIdText": "91945",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "inputRecordIndex": 1243
             }
           }
@@ -28845,6 +29096,7 @@
                   "recordIdText": "91945",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000003}",
                   "inputRecordIndex": 1243
                 }
               }
@@ -28873,6 +29125,7 @@
               "recordIdText": "91948",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "inputRecordIndex": 1244
             }
           }
@@ -28902,6 +29155,7 @@
               "recordIdText": "92008",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0003-4000-8000-000000000001}",
               "inputRecordIndex": 1264
             }
           }
@@ -28924,6 +29178,7 @@
                   "recordIdText": "92008",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0003-4000-8000-000000000001}",
                   "inputRecordIndex": 1264
                 }
               }
@@ -28940,7 +29195,7 @@
         "severity": "error",
         "confidence": "medium",
         "title": "MDM enrollment status reports failure",
-        "summary": "Auto MDM Enroll: Failed (Data=Auto MDM Enroll: Failed)",
+        "summary": "Auto MDM Enroll: Failed (Data=Auto MDM Enroll: Failed, SessionId=fixture-session-alpha)",
         "evidence": [
           {
             "kind": "event",
@@ -28987,6 +29242,28 @@
         "recommendedChecks": [
           "Collect or grant access to the C:\\Fixture\\EventLogs\\Security.evtx evidence source."
         ]
+      },
+      {
+        "findingId": "coverage-gap:timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008:conflicting explicit identity aliases for activityId",
+        "class": "coverageGap",
+        "severity": "info",
+        "confidence": "unknown",
+        "title": "timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008 evidence coverage is incomplete",
+        "summary": "conflicting explicit identity aliases for activityId",
+        "evidence": [],
+        "evidenceOmitted": 0,
+        "coverageGaps": [
+          {
+            "id": "coverage:timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008:Skipped:conflicting explicit identity aliases for activityId",
+            "source": "timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008",
+            "state": "skipped",
+            "detail": "conflicting explicit identity aliases for activityId",
+            "evidence": []
+          }
+        ],
+        "recommendedChecks": [
+          "Collect or grant access to the timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008 evidence source."
+        ]
       }
     ],
     "evidence": [
@@ -29026,6 +29303,7 @@
           "recordIdText": "89638",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0002-4000-8000-000000000001}",
           "inputRecordIndex": 474
         }
       },
@@ -29117,6 +29395,7 @@
           "recordIdText": "91912",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000001}",
           "inputRecordIndex": 1232
         }
       },
@@ -29130,6 +29409,7 @@
           "recordIdText": "91921",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000002}",
           "inputRecordIndex": 1235
         }
       },
@@ -29143,6 +29423,7 @@
           "recordIdText": "91945",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000003}",
           "inputRecordIndex": 1243
         }
       },
@@ -29156,6 +29437,7 @@
           "recordIdText": "92008",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0003-4000-8000-000000000001}",
           "inputRecordIndex": 1264
         }
       },
@@ -29169,6 +29451,7 @@
           "recordIdText": "89641",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0002-4000-8000-000000000001}",
           "inputRecordIndex": 475
         }
       },
@@ -29260,6 +29543,7 @@
           "recordIdText": "91915",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000001}",
           "inputRecordIndex": 1233
         }
       },
@@ -29273,6 +29557,7 @@
           "recordIdText": "91924",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000002}",
           "inputRecordIndex": 1236
         }
       },
@@ -29286,6 +29571,7 @@
           "recordIdText": "91948",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0001-4000-8000-000000000003}",
           "inputRecordIndex": 1244
         }
       },
@@ -29676,6 +29962,7 @@
           "recordIdText": "89623",
           "machine": "[host:610d3f569955ca35]",
           "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+          "activityId": "{00000839-0002-4000-8000-000000000001}",
           "inputRecordIndex": 469
         }
       },
@@ -30004,6 +30291,13 @@
         ]
       },
       {
+        "id": "coverage:timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008:Skipped:conflicting explicit identity aliases for activityId",
+        "source": "timeline:event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008",
+        "state": "skipped",
+        "detail": "conflicting explicit identity aliases for activityId",
+        "evidence": []
+      },
+      {
         "id": "event:48:C:\\Fixture\\EventLogs\\DeviceManagement-Admin.evtx12:[host:610d3f569955ca35]72:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin66:Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider2:725:88726:mdm-enrollment-status",
         "source": "MDM enrollment",
         "state": "absent",
@@ -30061,6 +30355,7 @@
               "recordIdText": "89638",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 474
             }
           }
@@ -30208,6 +30503,7 @@
               "recordIdText": "91912",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "inputRecordIndex": 1232
             }
           }
@@ -30229,6 +30525,7 @@
               "recordIdText": "91921",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "inputRecordIndex": 1235
             }
           }
@@ -30250,6 +30547,7 @@
               "recordIdText": "91945",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "inputRecordIndex": 1243
             }
           }
@@ -30271,6 +30569,7 @@
               "recordIdText": "92008",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0003-4000-8000-000000000001}",
               "inputRecordIndex": 1264
             }
           }
@@ -30817,6 +31116,7 @@
               "recordIdText": "89623",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 469
             }
           }
@@ -31327,7 +31627,150 @@
         ]
       }
     ],
-    "correlations": [],
+    "correlations": [
+      {
+        "left": "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
+        "right": "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+        "basis": "exactIdentifier",
+        "status": "ambiguous",
+        "candidateIds": [
+          "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+          "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641"
+        ],
+        "evidence": [
+          {
+            "originId": "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
+            "field": "activityId",
+            "value": "{00000839-0002-4000-8000-000000000001}"
+          },
+          {
+            "originId": "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+            "field": "activityId",
+            "value": "{00000839-0002-4000-8000-000000000001}"
+          }
+        ]
+      },
+      {
+        "left": "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
+        "right": "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641",
+        "basis": "exactIdentifier",
+        "status": "ambiguous",
+        "candidateIds": [
+          "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+          "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641"
+        ],
+        "evidence": [
+          {
+            "originId": "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
+            "field": "activityId",
+            "value": "{00000839-0002-4000-8000-000000000001}"
+          },
+          {
+            "originId": "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641",
+            "field": "activityId",
+            "value": "{00000839-0002-4000-8000-000000000001}"
+          }
+        ]
+      },
+      {
+        "left": "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+        "right": "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641",
+        "basis": "exactIdentifier",
+        "status": "ambiguous",
+        "candidateIds": [
+          "event:58c4ea2a497385609744f431ea36703615dcd264375a641121dc50e9610f4ce0|record89623",
+          "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641"
+        ],
+        "evidence": [
+          {
+            "originId": "event:bacee0eaf933b8ba5d1f868df6e05fa0bc273f0695e291e35433f9f8a85d4b1d|record89638",
+            "field": "activityId",
+            "value": "{00000839-0002-4000-8000-000000000001}"
+          },
+          {
+            "originId": "event:8395605bd5e4d9d3837998b6ea75dc79185731773ad953ccbaa691ce7b68458d|record89641",
+            "field": "activityId",
+            "value": "{00000839-0002-4000-8000-000000000001}"
+          }
+        ]
+      },
+      {
+        "left": "event:3f9ef6f53b09d6b16dea59b1c7479dc2cf987ddca87b9f12f8455589630f65d1|record91912",
+        "right": "event:508713904d28fdde15a4a3201c6fa555242e509ff736a42d53e30266c8ed4e94|record91915",
+        "basis": "exactIdentifier",
+        "status": "exact",
+        "candidateIds": [],
+        "evidence": [
+          {
+            "originId": "event:3f9ef6f53b09d6b16dea59b1c7479dc2cf987ddca87b9f12f8455589630f65d1|record91912",
+            "field": "activityId",
+            "value": "{00000839-0001-4000-8000-000000000001}"
+          },
+          {
+            "originId": "event:508713904d28fdde15a4a3201c6fa555242e509ff736a42d53e30266c8ed4e94|record91915",
+            "field": "activityId",
+            "value": "{00000839-0001-4000-8000-000000000001}"
+          }
+        ]
+      },
+      {
+        "left": "event:57a93842b4e6d4d409d06cbc251412037f85a8da0a825fdd59a390ef0f448e80|record91921",
+        "right": "event:c0b8b5cb718e2ff5120e7300a8000d0d8572bd3bacf64b8c9a2f14ec547d205d|record91924",
+        "basis": "exactIdentifier",
+        "status": "exact",
+        "candidateIds": [],
+        "evidence": [
+          {
+            "originId": "event:57a93842b4e6d4d409d06cbc251412037f85a8da0a825fdd59a390ef0f448e80|record91921",
+            "field": "activityId",
+            "value": "{00000839-0001-4000-8000-000000000002}"
+          },
+          {
+            "originId": "event:c0b8b5cb718e2ff5120e7300a8000d0d8572bd3bacf64b8c9a2f14ec547d205d|record91924",
+            "field": "activityId",
+            "value": "{00000839-0001-4000-8000-000000000002}"
+          }
+        ]
+      },
+      {
+        "left": "event:b9e8efb45d1393c6b49e0c3e29413384b963c2f7e7fe217fcdc216d7658c38d6|record91945",
+        "right": "event:6bace7485e2bda8af90d700f1b40e1328f44b77881f04324b17b13a3f3b863e1|record91948",
+        "basis": "exactIdentifier",
+        "status": "exact",
+        "candidateIds": [],
+        "evidence": [
+          {
+            "originId": "event:b9e8efb45d1393c6b49e0c3e29413384b963c2f7e7fe217fcdc216d7658c38d6|record91945",
+            "field": "activityId",
+            "value": "{00000839-0001-4000-8000-000000000003}"
+          },
+          {
+            "originId": "event:6bace7485e2bda8af90d700f1b40e1328f44b77881f04324b17b13a3f3b863e1|record91948",
+            "field": "activityId",
+            "value": "{00000839-0001-4000-8000-000000000003}"
+          }
+        ]
+      },
+      {
+        "left": "event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008",
+        "right": "event:fc73c48f54e35df6c199d9de4ae22f360354a78046c7da07fa6b51b1442c3b05|record92011",
+        "basis": "exactIdentifier",
+        "status": "coverageBlocked",
+        "candidateIds": [],
+        "evidence": [
+          {
+            "originId": "event:f33c012bed7799a930ba69a115b7fd88f7e791b60c3136d9308064f7405b10d7|record92008",
+            "field": "sessionId",
+            "value": "fixture-session-alpha"
+          },
+          {
+            "originId": "event:fc73c48f54e35df6c199d9de4ae22f360354a78046c7da07fa6b51b1442c3b05|record92011",
+            "field": "sessionId",
+            "value": "fixture-session-alpha"
+          }
+        ]
+      }
+    ],
     "events": [
       {
         "evidence": [
@@ -33308,6 +33751,7 @@
               "recordIdText": "89623",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 469
             }
           }
@@ -33332,6 +33776,7 @@
                   "recordIdText": "89623",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0002-4000-8000-000000000001}",
                   "inputRecordIndex": 469
                 }
               }
@@ -33354,6 +33799,7 @@
                       "recordIdText": "89623",
                       "machine": "[host:610d3f569955ca35]",
                       "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                      "activityId": "{00000839-0002-4000-8000-000000000001}",
                       "inputRecordIndex": 469
                     }
                   }
@@ -33379,6 +33825,7 @@
               "recordIdText": "89638",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 474
             }
           }
@@ -33403,6 +33850,7 @@
                   "recordIdText": "89638",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0002-4000-8000-000000000001}",
                   "inputRecordIndex": 474
                 }
               }
@@ -33425,6 +33873,7 @@
                       "recordIdText": "89638",
                       "machine": "[host:610d3f569955ca35]",
                       "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                      "activityId": "{00000839-0002-4000-8000-000000000001}",
                       "inputRecordIndex": 474
                     }
                   }
@@ -33450,6 +33899,7 @@
               "recordIdText": "89641",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0002-4000-8000-000000000001}",
               "inputRecordIndex": 475
             }
           }
@@ -33474,6 +33924,7 @@
                   "recordIdText": "89641",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0002-4000-8000-000000000001}",
                   "inputRecordIndex": 475
                 }
               }
@@ -35959,6 +36410,7 @@
               "recordIdText": "91912",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "inputRecordIndex": 1232
             }
           }
@@ -35983,6 +36435,7 @@
                   "recordIdText": "91912",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000001}",
                   "inputRecordIndex": 1232
                 }
               }
@@ -36005,6 +36458,7 @@
                       "recordIdText": "91912",
                       "machine": "[host:610d3f569955ca35]",
                       "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                      "activityId": "{00000839-0001-4000-8000-000000000001}",
                       "inputRecordIndex": 1232
                     }
                   }
@@ -36030,6 +36484,7 @@
               "recordIdText": "91915",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000001}",
               "inputRecordIndex": 1233
             }
           }
@@ -36054,6 +36509,7 @@
                   "recordIdText": "91915",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000001}",
                   "inputRecordIndex": 1233
                 }
               }
@@ -36080,6 +36536,7 @@
               "recordIdText": "91921",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "inputRecordIndex": 1235
             }
           }
@@ -36104,6 +36561,7 @@
                   "recordIdText": "91921",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000002}",
                   "inputRecordIndex": 1235
                 }
               }
@@ -36126,6 +36584,7 @@
                       "recordIdText": "91921",
                       "machine": "[host:610d3f569955ca35]",
                       "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                      "activityId": "{00000839-0001-4000-8000-000000000002}",
                       "inputRecordIndex": 1235
                     }
                   }
@@ -36151,6 +36610,7 @@
               "recordIdText": "91924",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000002}",
               "inputRecordIndex": 1236
             }
           }
@@ -36175,6 +36635,7 @@
                   "recordIdText": "91924",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000002}",
                   "inputRecordIndex": 1236
                 }
               }
@@ -36272,6 +36733,7 @@
               "recordIdText": "91945",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "inputRecordIndex": 1243
             }
           }
@@ -36296,6 +36758,7 @@
                   "recordIdText": "91945",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000003}",
                   "inputRecordIndex": 1243
                 }
               }
@@ -36318,6 +36781,7 @@
                       "recordIdText": "91945",
                       "machine": "[host:610d3f569955ca35]",
                       "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                      "activityId": "{00000839-0001-4000-8000-000000000003}",
                       "inputRecordIndex": 1243
                     }
                   }
@@ -36343,6 +36807,7 @@
               "recordIdText": "91948",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0001-4000-8000-000000000003}",
               "inputRecordIndex": 1244
             }
           }
@@ -36367,6 +36832,7 @@
                   "recordIdText": "91948",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0001-4000-8000-000000000003}",
                   "inputRecordIndex": 1244
                 }
               }
@@ -36393,6 +36859,7 @@
               "recordIdText": "92008",
               "machine": "[host:610d3f569955ca35]",
               "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+              "activityId": "{00000839-0003-4000-8000-000000000001}",
               "inputRecordIndex": 1264
             }
           }
@@ -36417,6 +36884,7 @@
                   "recordIdText": "92008",
                   "machine": "[host:610d3f569955ca35]",
                   "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                  "activityId": "{00000839-0003-4000-8000-000000000001}",
                   "inputRecordIndex": 1264
                 }
               }
@@ -36439,6 +36907,7 @@
                       "recordIdText": "92008",
                       "machine": "[host:610d3f569955ca35]",
                       "channel": "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin",
+                      "activityId": "{00000839-0003-4000-8000-000000000001}",
                       "inputRecordIndex": 1264
                     }
                   }
@@ -36476,7 +36945,7 @@
             "severity": "error",
             "confidence": "medium",
             "title": "MDM enrollment status reports failure",
-            "summary": "Auto MDM Enroll: Failed (Data=Auto MDM Enroll: Failed)",
+            "summary": "Auto MDM Enroll: Failed (Data=Auto MDM Enroll: Failed, SessionId=fixture-session-alpha)",
             "evidence": [
               {
                 "kind": "event",
@@ -36506,11 +36975,11 @@
     "overview": {
       "outcome": "confirmedFailure",
       "headline": "Evidence contains confirmed operational failure(s).",
-      "findingCount": 78,
+      "findingCount": 79,
       "actionableFindingCount": 14,
-      "coverageGapCount": 64,
+      "coverageGapCount": 65,
       "evidenceCount": 77,
-      "correlationCount": 0,
+      "correlationCount": 7,
       "errorTokenEventCount": 0
     }
   }
