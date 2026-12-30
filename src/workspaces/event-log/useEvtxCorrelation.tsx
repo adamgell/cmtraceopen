@@ -695,6 +695,14 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             },
             onOriginPage: (rows) => {
               if (cancelled() || cache.counts?.unplacedList.items !== preview) return;
+              const records = options.inputRecords;
+              if (records && rows.some(({ origin }) => origin.kind === "event" &&
+                origin.inputOrdinal !== undefined && records[origin.inputOrdinal] === undefined)) {
+                // Keep earlier vetoes, but never publish this lookup or reuse its previous detail.
+                preservePrefix?.();
+                setRun((state) => state.detail?.builtFor === sessionKey ? { ...state, detail: null } : state);
+                throw new Error("The origin lookup does not match this session or its inputs.");
+              }
               // The archive citation may be outside the preview while the next page is pending.
               const rivals = rows.filter(({ origin }) => {
                 if (origin.kind !== "event" || origin.inputOrdinal === undefined) return false;
@@ -796,7 +804,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         cache.detail = detail;
         update({ counts, detail, phase: "ready", nextScan: null, error: null });
       } catch (error) {
-        // Cancellation is the only expected throw; anything else is shown, not swallowed.
+        // A rejected origin page leaves the valid session available for an explicit retry.
         if (cancelled() || error instanceof CorrelationLoadCancelled) return;
         update({
           phase: cache.counts?.builtFor === sessionKey ? "edgesOnly" : "pending",

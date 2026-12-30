@@ -598,11 +598,11 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
       ) {
         return result("error", "The event-log analysis returned an invalid origin lookup.");
       }
+      input.onOriginPage?.(page.items);
       if (retainedBytes + page.serializedBytes > byteBudget) {
         notePending(page.items);
         return result("budget");
       }
-      input.onOriginPage?.(page.items);
       absorb(page.items, page.notFoundIds, page.serializedBytes, start + end, page.nextOccurrenceOffset);
       if (page.nextOffset === null) break;
       offset = page.nextOffset;

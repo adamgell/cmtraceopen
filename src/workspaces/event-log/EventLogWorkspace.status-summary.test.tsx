@@ -4,8 +4,11 @@
  * read, and cleared on unmount. It also names the analysis session on screen for the correlation
  * counts. The last tests render the real grid beside the real StatusBar.
  */
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+
+vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
 const table = vi.hoisted(() => ({
   visibleRows: 0, edges: vi.fn(), sources: vi.fn(), origins: vi.fn(), timeline: vi.fn(),
@@ -457,19 +460,40 @@ describe("EventLogWorkspace status summary", () => {
 
     it.each([
       ["complete", 1], ["complete", 2], ["partial", 0], ["partial", 2],
+      ["retained", 0], ["retained", 2], ["retained hidden", 0], ["retained hidden", 2],
     ] as const)("withdraws archive text only for a competing Table Links ordinal (%s, %i)", async (mode, ordinal) => {
-      const partial = mode === "partial";
-      vi.useFakeTimers();
+      const partial = mode !== "complete";
+      const prior = mode.startsWith("retained") ? [recordFor(3), recordFor(4)] : null;
+      if (!prior) vi.useFakeTimers();
       table.visibleRows = 3;
-      onTestFinished(() => { table.visibleRows = 0; vi.useRealTimers(); });
+      onTestFinished(() => {
+        vi.mocked(buildEventLogAnalysisSession).mockReset();
+        table.visibleRows = 0;
+        vi.useRealTimers();
+      });
       const first = recordFor(1);
       const second = recordFor(2);
       // A partial lookup returns rid(1) first, but the earlier timeline event is rid(2).
       if (partial) [first.timestampEpoch, second.timestampEpoch] = [second.timestampEpoch, first.timestampEpoch];
       const events = [first, second];
       const archive = { ...archivedTextLog("archive.zip::agent.log"), timestamp: "", timestampEpoch: null, eventId: 0 };
-      loadFiles([...events, archive]);
-      useEvtxStore.setState({ columnConfig: defaultColumnConfig() });
+      loadFiles(prior ?? [...events, archive]);
+      const initialColumns = defaultColumnConfig();
+      useEvtxStore.setState({ columnConfig: mode === "retained hidden"
+        ? { ...initialColumns, order: initialColumns.order.filter((id) => id !== "links") } : initialColumns });
+      if (prior) {
+        useEvtxLayoutStore.getState().setActiveView("correlation");
+        const previous = sessionResult("00000000-0000-4000-8000-000000000839", 1);
+        const status = { ...previous.status, totalItems: 2, eventItems: 2, totalEdges: 1 };
+        vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+          ...previous, status, initialPage: {
+            ...status, offset: 0, nextOffset: null, serializedBytes: 4_096,
+            items: prior.map((row) => eventItem(row.eventRecordId, row.timestampEpoch)),
+            edgesPreview: fixtureEdges("exactPair", 2), unplacedPreview: [], coverageGapsPreview: [],
+            coverageGapSources: { sources: [], totalSources: 0 },
+          },
+        });
+      }
       const items = events.map((record, index) => {
         const item = eventItem(record.eventRecordId, record.timestampEpoch);
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
@@ -479,7 +503,7 @@ describe("EventLogWorkspace status summary", () => {
       const result = sessionResult("00000000-0000-4000-8000-000000000970", 1);
       const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: 1, totalUnplaced: 1 };
       const preview = "Message omitted by the analysis transport limit";
-      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+      const queueReplacement = () => vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
         ...result, status,
         diagnosis: {
           ...result.diagnosis,
@@ -510,19 +534,31 @@ describe("EventLogWorkspace status summary", () => {
         nextOffset: partial ? 1 : null, nextOccurrenceOffset: 0, items: partial ? items.slice(0, 1) : items,
         notFoundIds: [], omittedBy: partial ? "rows" : null, serializedBytes: 1_024,
       }).mockReturnValue(new Promise(() => undefined));
+      if (!prior) queueReplacement();
       render(<EventLogWorkspace />);
-      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      if (prior) {
+        const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        expect(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 })).toBeVisible();
+        expect(panel.getByRole("region", { name: "Sequence" })).toHaveTextContent("message 4");
+        vi.useFakeTimers();
+        queueReplacement();
+        act(() => loadFiles([...events, archive]));
+      }
+      await advance(150);
       const timeline = () => within(screen.getByRole("region", { name: "Unified timeline entries" }));
       const full = () => timeline().queryByRole("region", { name: "Full message" });
       const finding = () => within(screen.getByRole("article", { name: "Enrollment failed" }));
       const show = { name: /^Show in table\b/ };
-      expect(finding().getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
-      expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 1, expect.any(Number));
       expect(table.origins).not.toHaveBeenCalled();
-      act(() => timeline().getByRole("button", { name: "Show full message" }).click());
-      expect(full()?.textContent).toBe(archive.message);
+      if (!prior) {
+        expect(finding().getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
+        expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 1, expect.any(Number));
+        act(() => timeline().getByRole("button", { name: "Show full message" }).click());
+        expect(full()?.textContent).toBe(archive.message);
+      }
 
-      await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+      await advance(1_500);
       expect(table.origins).toHaveBeenNthCalledWith(1, status.sessionId, status.revision, [rid(1), rid(2)], 0, 0);
       if (partial) {
         expect(table.origins).toHaveBeenNthCalledWith(2, status.sessionId, status.revision, [rid(1), rid(2)], 1, 0);
@@ -531,6 +567,18 @@ describe("EventLogWorkspace status summary", () => {
           .getByRole("gridcell", { name: /^Links:/ });
         expect(links(1)).toHaveTextContent(/^1$/);
         expect(links(2).textContent).toBe(ordinal === 2 ? "?" : "1");
+      }
+      if (prior) {
+        expect(correlation().analysis).toMatchObject({ sessionId: status.sessionId, revision: 1 });
+        expect(screen.getByRole("tabpanel", { name: "Correlation" })).toBeVisible();
+        expect(table.timeline).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, expect.any(Number));
+        fireEvent.click(screen.getByRole("tab", { name: "Table" }));
+        await advance(150);
+        expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
+        if (mode === "retained hidden") expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+        const open = timeline().queryByRole("button", { name: "Show full message" });
+        if (open) fireEvent.click(open);
+        if (ordinal === 2) expect.soft(timeline().queryByText(archive.message)).toBeNull();
       }
       const expectCurrentMessage = () => {
         if (ordinal !== 2) {
@@ -727,6 +775,169 @@ describe("EventLogWorkspace status summary", () => {
         if (analysis === null) throw new Error("Expected an active correlation analysis session");
         return analysis;
       });
+
+    it("reuses one session and confirms chain copies with Table Links hidden", async () => {
+      const records = [recordFor(1), recordFor(2)];
+      loadFiles(records);
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter((id) => id !== "links") } });
+      const result = sessionResult("00000000-0000-4000-8000-000000000839", 1);
+      const edges = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: edges.length };
+      const items = records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch));
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, items,
+          unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      table.edges.mockReset().mockResolvedValue({ ...status, offset: 0, nextOffset: null, edges, serializedBytes: 512 });
+      table.origins.mockClear();
+      table.timeline.mockClear();
+      vi.mocked(writeText).mockReset().mockResolvedValue(undefined);
+      render(<EventLogWorkspace />);
+      const published = await waitForAnalysis();
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+
+      for (const action of ["Cancel", "Full"]) {
+        fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+        const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        expect(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 })).toBeVisible();
+        expect(panel.getByRole("region", { name: "Sequence" })).toHaveTextContent("message 2");
+        fireEvent.click(panel.getByRole("button", { name: "Copy as text" }));
+        const dialog = screen.getByRole("dialog", { name: /copy/i });
+        expect(dialog).toHaveAccessibleDescription(/Full includes unmasked identifiers.*secrets/i);
+        expect(writeText).not.toHaveBeenCalled();
+        await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: action })); });
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
+        if (action === "Cancel") {
+          expect(writeText).not.toHaveBeenCalled();
+          fireEvent.click(screen.getByRole("tab", { name: "Table" }));
+          expect(screen.queryByTestId("correlation-view")).toBeNull();
+        }
+      }
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+      expect(correlation().analysis).toBe(published);
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+      expect(table.edges).toHaveBeenCalledTimes(1);
+      expect(table.origins).not.toHaveBeenCalled();
+      expect(table.timeline).not.toHaveBeenCalled();
+    });
+
+    it.each(["rejected build", "dropped input", "out-of-range position", "unplaced event", "archived record"])(
+      "requires explicit Correlation Retry before copying after %s", async (fault) => {
+        const records = [recordFor(1), recordFor(2)];
+        const extra = fault === "unplaced event" ? { ...recordFor(3), timestampEpoch: null }
+          : fault === "archived record" ? { ...archivedTextLog("archive.zip::agent.log"), timestamp: "", timestampEpoch: null, eventId: 0 }
+          : null;
+        loadFiles(extra ? [...records, extra] : records);
+        const reply = (revision: number) => {
+          const result = sessionResult("00000000-0000-4000-8000-000000000839", revision);
+          const rows = revision === 1 && fault === "dropped input" ? records.slice(0, 1) : records;
+          const items = rows.map(({ eventRecordId, timestampEpoch }, index) => {
+            const item = eventItem(eventRecordId, timestampEpoch);
+            if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+            // Filtering removed a predecessor, leaving the old last position outside this submission.
+            const stale = revision === 1 && fault === "out-of-range position" && index === 1;
+            return { ...item, origin: { ...item.origin, inputOrdinal: stale ? records.length : index } };
+          });
+          const edgesPreview = items.length === 2 ? fixtureEdges("exactPair") : [];
+          const ordinal = revision === 1 ? 3 : 2;
+          const unplacedPreview = !extra ? [] : [{
+            reason: "missingTimestamp" as const, message: extra.message,
+            ...(fault === "archived record" ? {
+              logInput: { kind: "record" as const, ordinal },
+              origin: { kind: "log" as const, file: extra.sourceLabel, source: extra.sourceLabel,
+                line: extra.eventRecordId, recordId: extra.eventRecordId, component: extra.provider,
+                machine: extra.computer, bundle: null },
+            } : { origin: { ...eventItem(3, 0).origin, inputOrdinal: ordinal } }),
+          }];
+          const status = { ...result.status, totalItems: items.length, eventItems: items.length,
+            totalEdges: edgesPreview.length, totalUnplaced: unplacedPreview.length };
+          return { ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, items, edgesPreview,
+            unplacedPreview, coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          } };
+        };
+        const build = vi.mocked(buildEventLogAnalysisSession).mockClear();
+        if (fault === "rejected build") build.mockRejectedValueOnce(new Error("session unavailable"));
+        else build.mockResolvedValueOnce(reply(1));
+        vi.mocked(writeText).mockReset().mockResolvedValue(undefined);
+        render(<EventLogWorkspace />);
+        fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+        const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        const copy = { name: "Copy as text" };
+        const pair = { name: /^Exact, .*2 entries$/ };
+        await waitFor(() => expect(panel.queryByRole("alert") ?? panel.queryByRole("option", pair)).not.toBeNull(), { timeout: 3_000 });
+        expect(panel.queryByRole("button", copy)).toBeNull();
+        expect(panel.getByRole("alert")).toHaveTextContent(fault === "rejected build"
+          ? "session unavailable" : "does not match this session or its inputs");
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(writeText).not.toHaveBeenCalled();
+
+        build.mockResolvedValueOnce(reply(2));
+        fireEvent.click(panel.getByRole("button", { name: "Retry" }));
+        expect(panel.queryByRole("button", copy)).toBeNull();
+        expect(await panel.findByRole("option", pair)).toBeVisible();
+        expect(build).toHaveBeenCalledTimes(2);
+        expect(build.mock.calls[1]?.[0].records).toBe(build.mock.calls[0]?.[0].records);
+        fireEvent.click(panel.getByRole("button", copy));
+        const dialog = screen.getByRole("dialog", { name: /copy/i });
+        expect(writeText).not.toHaveBeenCalled();
+        await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+      },
+    );
+
+    it("requires explicit Correlation Retry before copying after an out-of-range origin lookup", async () => {
+      const records = [recordFor(1), recordFor(2)];
+      loadFiles(records);
+      const result = sessionResult("00000000-0000-4000-8000-000000000839", 1);
+      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: 1 };
+      const items = (secondOrdinal: number) => records.map(({ eventRecordId, timestampEpoch }, index) => {
+        const item = eventItem(eventRecordId, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal: index === 0 ? 0 : secondOrdinal } };
+      });
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: 1, serializedBytes: 4_096, items: items(1).slice(0, 1),
+          edgesPreview: fixtureEdges("exactPair"), unplacedPreview: [], coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      const lookup = (ordinal: number) => ({
+        sessionId: status.sessionId, revision: status.revision, offset: 0, occurrenceOffset: 0,
+        nextOffset: null, nextOccurrenceOffset: 0, items: items(ordinal), notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+      });
+      table.origins.mockReset().mockResolvedValue(lookup(2));
+      vi.mocked(writeText).mockReset().mockResolvedValue(undefined);
+      render(<EventLogWorkspace />);
+      fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      const retry = { name: "Retry" };
+      const copy = { name: "Copy as text" };
+      const canCopy = () => {
+        const button = panel.queryByRole("button", copy);
+        return button !== null && button.getAttribute("aria-disabled") !== "true" && !button.hasAttribute("disabled");
+      };
+      await waitFor(() => expect(canCopy() || panel.queryByRole("button", retry) !== null).toBe(true), { timeout: 3_000 });
+      expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, [rid(1), rid(2)], 0, 0);
+      expect(canCopy()).toBe(false);
+      expect(writeText).not.toHaveBeenCalled();
+
+      table.origins.mockResolvedValue(lookup(1));
+      fireEvent.click(panel.getByRole("button", retry));
+      await waitFor(() => expect(canCopy()).toBe(true), { timeout: 3_000 });
+      expect(table.origins).toHaveBeenCalledTimes(2);
+      expect(table.origins).toHaveBeenLastCalledWith(status.sessionId, 1, [rid(1), rid(2)], 0, 0);
+      expect(build).toHaveBeenCalledTimes(1);
+      fireEvent.click(panel.getByRole("button", copy));
+      const dialog = screen.getByRole("dialog", { name: /copy/i });
+      expect(writeText).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+    });
 
     it("shows only the open log entries submitted for diagnosis in the Insights scope", async () => {
       const scoped = [

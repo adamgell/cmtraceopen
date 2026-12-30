@@ -152,7 +152,7 @@ function firstMissingTimelineIndex(
 export interface UnifiedTimelineSource {
   status?: EventLogAnalysisSessionStatus | null;
   initialPage?: EventLogAnalysisTimelinePage | null;
-  disputedRows?: ReadonlySet<UnplacedItem>;
+  disputedArchiveOrdinals?: ReadonlySet<number> | null;
   loadPage?: (
     offset: number,
     limit: number,
@@ -179,7 +179,7 @@ function placedClaims(watched: ReadonlySet<number>, items: readonly TimelineItem
 export function useUnifiedTimelinePaging({
   status = null,
   initialPage: incomingPage = null,
-  disputedRows,
+  disputedArchiveOrdinals,
   loadPage,
   firstVirtualIndex,
   lastVirtualIndex,
@@ -219,11 +219,11 @@ export function useUnifiedTimelinePaging({
       if (ordinal === undefined) continue;
       ordinals.add(ordinal);
       // Links can discover a competing claim before the visible page arrives.
-      if (disputedRows?.has(row)) claims.add(ordinal);
+      if (disputedArchiveOrdinals?.has(ordinal)) claims.add(ordinal);
     }
     for (const ordinal of placedClaims(ordinals, initialItems ?? [])) claims.add(ordinal);
     return { watched: ordinals, initialClaims: claims };
-  }, [unplaced, initialItems, disputedRows]);
+  }, [unplaced, initialItems, disputedArchiveOrdinals]);
   const watchedRef = useRef(watched);
   const [observedClaims, setObservedClaims] = useState<ReadonlySet<number>>(initialClaims);
   const [activeSeed, setActiveSeed] = useState(seed);
