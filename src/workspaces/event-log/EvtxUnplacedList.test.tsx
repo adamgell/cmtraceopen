@@ -396,11 +396,27 @@ describe("Copy as text", () => {
     expect(onFail).not.toHaveBeenCalled();
   });
 
-  it.each(["list", "revision", "update"])("retires the privacy choice on a %s change", async (change) => {
-    const { rerenderWith } = mount();
+  it("keeps the privacy choice open when the same disputed rows are republished", async () => {
+    const row: UnplacedItem = { ...logItem(7), logInput: { kind: "record", ordinal: 0 } };
+    const list = { items: [row] as const, total: 1, disputedRows: new Set([row]) };
+    const { rerenderWith } = mount({ list });
+    const dialog = openCopyChoice();
+    rerenderWith({ list: { ...list, disputedRows: new Set(list.disputedRows) } });
+    expect(screen.getByRole("dialog", { name: /copy/i })).toBe(dialog);
+    expect(within(dialog).getByRole("button", { name: "Full" })).toBeVisible();
+    expect(writeText).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it.each(["items", "total", "revision", "update"])("retires the privacy choice on a %s change", async (change) => {
+    const list = { items: [eventItem(1)], total: 1 };
+    const { rerenderWith } = mount({ list });
     const dialog = openCopyChoice();
     const full = within(dialog).getByRole("button", { name: "Full" });
-    if (change === "list") rerenderWith({ list: { items: [eventItem(2)], total: 1 } });
+    if (change === "items") rerenderWith({ list: { ...list, items: [eventItem(2)] } });
+    else if (change === "total") rerenderWith({ list: { ...list, total: 2 } });
     else if (change === "revision") rerenderWith({ messageSource: { key: "session:2", records: [], entries: [] } });
     else rerenderWith({ updating: true });
     await waitFor(() => expect(dialog).not.toBeInTheDocument());

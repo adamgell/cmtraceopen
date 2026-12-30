@@ -549,10 +549,36 @@ export function EventLogWorkspace() {
       total: linkAnalysis.status.totalUnplaced,
     });
   }, [linkAnalysis, linkData.updating]);
+  const [pageDisputes, setPageDisputes] = useState<{
+    status: EventLogAnalysisSessionStatus;
+    ordinals: ReadonlySet<number>;
+  }>();
+  const observeTimelinePage = useCallback(({ items }: EventLogAnalysisTimelinePage) => {
+    if (!linkAnalysis) return;
+    const { snapshot, status } = linkAnalysis;
+    // An archive finding can cite a submitted row outside the unplaced preview.
+    const claims = new Set<number>();
+    for (const { origin } of items) {
+      if (origin.kind === "event" && origin.inputOrdinal !== undefined &&
+          snapshot.records[origin.inputOrdinal]?.originKind === "log") {
+        claims.add(origin.inputOrdinal);
+      }
+    }
+    if (!claims.size) return;
+    setPageDisputes((prior) => {
+      if (prior?.status !== status) return { status, ordinals: claims };
+      const ordinals = new Set(prior.ordinals);
+      for (const ordinal of claims) ordinals.add(ordinal);
+      return ordinals.size === prior.ordinals.size ? prior : { status, ordinals };
+    });
+  }, [linkAnalysis]);
+  const currentPageOrdinals = pageDisputes && pageDisputes.status === linkAnalysis?.status
+    ? pageDisputes.ordinals : undefined;
   const { disputedOrdinals, observedProcessIds } = useMemo(() => {
     if (!linkAnalysis) return { disputedOrdinals: undefined, observedProcessIds: undefined };
     const disputedOrdinals = new Set(linkData.currentDisputedOrdinals);
     for (const ordinal of linkAnalysis.firstPageDisputes) disputedOrdinals.add(ordinal);
+    for (const ordinal of currentPageOrdinals ?? []) disputedOrdinals.add(ordinal);
     const observed = linkData.currentObservedProcessIds;
     if (!observed?.size) return { disputedOrdinals, observedProcessIds: linkAnalysis.observedProcessIds };
     let merged: Map<number, number> | undefined;
@@ -562,10 +588,26 @@ export function EventLogWorkspace() {
       else if (known !== pid) disputedOrdinals.add(ordinal);
     }
     return { disputedOrdinals, observedProcessIds: merged ?? observed };
-  }, [linkAnalysis, linkData.currentDisputedOrdinals, linkData.currentObservedProcessIds]);
+  }, [linkAnalysis, linkData.currentDisputedOrdinals, linkData.currentObservedProcessIds, currentPageOrdinals]);
   const linksAreCurrent = linkAnalysis !== null && !linkData.updating &&
     linkData.builtFor === sessionKeyOf(linkAnalysis.status) &&
     linkData.inputRecords === linkAnalysis.snapshot.records;
+  const unplacedList = useMemo(() => {
+    const list = linkData.unplacedList;
+    if (!linksAreCurrent || !list || !currentPageOrdinals?.size) return list;
+    const disputedRows = new Set(list.disputedRows);
+    for (const row of list.items) {
+      if (row.origin.kind === "log" && row.logInput?.kind === "record" &&
+          currentPageOrdinals.has(row.logInput.ordinal)) {
+        disputedRows.add(row);
+      }
+    }
+    if (disputedRows.size === (list.disputedRows?.size ?? 0)) return list;
+    return { ...list, disputedRows };
+  }, [linksAreCurrent, linkData.unplacedList, currentPageOrdinals]);
+  const correlationData = useMemo(() => (
+    unplacedList === linkData.unplacedList ? linkData : { ...linkData, unplacedList }
+  ), [linkData, unplacedList]);
   const tableLinks = useMemo(() => {
     if (!showTableLinks || !linksAreCurrent || linkData.stage !== "ready" || !linkData.hasItems) return undefined;
     return linkCountsByRecord(linkData.linkPartners, linkData.origins, buildOriginIndex(records, linkData.inputRecords), {
@@ -646,6 +688,7 @@ export function EventLogWorkspace() {
 
     setAnalysisError(null);
     setAnalysis(null);
+    setPageDisputes(undefined);
     setLinks(undefined);
     // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
     // ones through evtx-status-summary once it has built the chain model; until the new session
@@ -818,6 +861,7 @@ export function EventLogWorkspace() {
           status={analysisStatus}
           initialPage={initialTimelinePage}
           disputedArchiveOrdinals={disputedOrdinals}
+          onValidatedPage={observeTimelinePage}
           loadPage={loadTimelinePage}
           inputRecords={currentAnalysis?.snapshot.records}
           inputEntries={currentAnalysis?.snapshot.entries}
@@ -921,7 +965,7 @@ export function EventLogWorkspace() {
     correlation: {
       keepAlive: false,
       render: () => (
-        <EvtxCorrelationProvider value={linkData}>
+        <EvtxCorrelationProvider value={correlationData}>
           <EvtxCorrelationView messageSource={linkAnalysis && linksAreCurrent && linkData.builtFor ? {
             key: linkData.builtFor,
             records: linkAnalysis.snapshot.records,
