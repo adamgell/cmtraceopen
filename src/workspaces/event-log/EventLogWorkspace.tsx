@@ -558,12 +558,12 @@ export function EventLogWorkspace() {
     inputRecords: linkAnalysis?.snapshot.records,
   });
   const unplacedLine = useMemo(() => {
-    if (!linkAnalysis || linkData.updating) return null;
+    if (!linkAnalysis) return null;
     return unplacedCardLine({
       items: linkAnalysis.page.unplacedPreview,
       total: linkAnalysis.status.totalUnplaced,
     });
-  }, [linkAnalysis, linkData.updating]);
+  }, [linkAnalysis]);
   const [pageDisputes, setPageDisputes] = useState<{
     status: EventLogAnalysisSessionStatus;
     ordinals: ReadonlySet<number>;
@@ -1224,6 +1224,7 @@ export function EventLogWorkspace() {
             <EvtxInsightsRail
               contextStatus={linkAnalysis?.status ?? null}
               unplacedLine={unplacedLine}
+              unplacedListUpdating={linkData.updating}
               disputedOrdinals={disputedOrdinals}
               observedProcessIds={observedProcessIds}
               summary={currentAnalysis?.diagnosis ?? null}
