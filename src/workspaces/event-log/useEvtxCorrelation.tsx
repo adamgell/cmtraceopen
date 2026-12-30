@@ -351,6 +351,7 @@ export interface UseEvtxCorrelationOptions {
   /** The exact record array submitted for this session, before timeline sorting. */
   inputRecords?: readonly EvtxRecord[];
   /** Shared with validated Table pages for this submitted snapshot. */
+  owners?: Map<number, OrdinalOwner>;
   timedLogPositions?: TimedLogPositions;
   /** A session is being built, so a null `status` is a gap and not an end. */
   pending: boolean;
@@ -449,7 +450,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     if (cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) {
       if (revisionRef.current?.key !== key) {
         revisionRef.current = {
-          key, disputedOriginIds: new Set(), disputedOrdinals: new Set(), owners: new Map(),
+          key, disputedOriginIds: new Set(), disputedOrdinals: new Set(), owners: options.owners ?? new Map(),
           timedLogPositions: options.inputRecords ? options.timedLogPositions ?? new Map() : undefined,
         };
       }
