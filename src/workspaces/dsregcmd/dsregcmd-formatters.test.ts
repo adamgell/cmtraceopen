@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildTimelineItems,
   enrollmentGuidKey,
+  getDisplayPhaseAssessment,
   getMdmVisibilityLabel,
   selectTopFindings,
   toneForMdmVisibility,
@@ -206,6 +207,28 @@ describe("selectTopFindings", () => {
   it("is safe on an empty list", () => {
     expect(selectTopFindings([], 8)).toEqual([]);
   });
+});
+
+it.each([
+  ["Unknown", "neutral"],
+  ["NotJoined", "neutral"],
+  ["EntraIdJoined", "good"],
+  ["HybridEntraIdJoined", "good"],
+] as const)("tones the Current phase flow for %s with no diagnostics", (joinType, tone) => {
+  const result = buildAnalysisResult({ derived: buildDerived({ joinType }) });
+  expect(getDisplayPhaseAssessment(result, 0, 0).tone).toBe(tone);
+});
+
+it.each([
+  ["Warning", "post_join", "warn"],
+  ["Error", "auth", "bad"],
+] as const)("keeps the Current phase flow for a reported %s with unknown join state", (severity, dominantPhase, tone) => {
+  const result = buildAnalysisResult({
+    derived: buildDerived({ dominantPhase, phaseSummary: "Observed phase evidence" }),
+    diagnostics: [buildDiagnostic({ id: "phase-evidence", severity })],
+  });
+  const phase = getDisplayPhaseAssessment(result, Number(severity === "Error"), Number(severity === "Warning"));
+  expect(phase).toMatchObject({ phase: dominantPhase, summary: result.derived.phaseSummary, tone });
 });
 
 describe("buildTimelineItems", () => {
