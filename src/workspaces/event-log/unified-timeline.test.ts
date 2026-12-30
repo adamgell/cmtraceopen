@@ -100,6 +100,16 @@ describe("assertUnifiedTimelineShape", () => {
     expect(originDetail(missing.origin)).toContain("(no event ID)");
   });
 
+  it("preserves record, entry and omitted logInput on otherwise identical timed logs", () => {
+    const timed = { ...item, timestampMs: 0, origin: logOrigin };
+    const items = [
+      { ...timed, logInput: { kind: "record", ordinal: 0 } },
+      { ...timed, logInput: { kind: "entry", ordinal: 7 } },
+      timed,
+    ];
+    expect(assertUnifiedTimelineShape({ ...timeline(), items }).items).toStrictEqual(items);
+  });
+
   const untimed = { origin: logOrigin, reason: "missingTimestamp", message: "a" };
 
   it("preserves record, entry and omitted logInput on otherwise identical unplaced logs", () => {
@@ -126,7 +136,12 @@ describe("assertUnifiedTimelineShape", () => {
     [logOrigin, { kind: "entry", ordinal: NaN }],
     [logOrigin, { kind: "record", ordinal: Infinity }],
     [eventOrigin, { kind: "record", ordinal: 0 }],
-  ])("rejects invalid unplaced logInput case %# at the affected item", (origin, logInput) => {
+    [eventOrigin, { kind: "entry", ordinal: 0 }],
+  ])("rejects invalid logInput case %# on timed and unplaced items", (origin, logInput) => {
+    const items = [item, { ...item, origin, logInput }];
+    expect(() => assertUnifiedTimelineShape({ ...timeline(), items })).toThrow(
+      "Invalid unified timeline: items[1].logInput",
+    );
     const unplaced = [untimed, { ...untimed, origin, logInput }];
     expect(() => assertUnifiedTimelineShape({ ...timeline(), unplaced })).toThrow(
       "Invalid unified timeline: unplaced[1].logInput",

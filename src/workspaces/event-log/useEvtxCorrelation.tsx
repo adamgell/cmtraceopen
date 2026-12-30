@@ -62,11 +62,13 @@ import {
   loadLinkedItems,
   modelEdgeTotal,
   sessionKeyOf,
+  timelineTotalsMatch,
   type CorrelationLoadDeps,
   type LoadedEdges,
   type LoadedLinkedItems,
   type LinkedItemsProgress,
   type OrdinalOwner,
+  type TimedLogPositions,
 } from "./evtx-correlation-load";
 import {
   gapsClearCompleteness,
@@ -95,10 +97,7 @@ export function matchesCorrelationPage(
 ): boolean {
   if (
     !status.finalized || page.sessionId !== status.sessionId || page.revision !== status.revision ||
-    page.offset !== 0 || page.totalItems !== status.totalItems ||
-    page.eventItems !== status.eventItems || page.logItems !== status.logItems ||
-    page.totalUnplaced !== status.totalUnplaced || page.totalEdges !== status.totalEdges ||
-    page.totalCoverageGaps !== status.totalCoverageGaps ||
+    page.offset !== 0 || !timelineTotalsMatch(status, page) ||
     [status.totalItems, status.eventItems, status.logItems, status.totalUnplaced,
       status.totalEdges, status.totalCoverageGaps].some((count) => knownTotal(count) === null) ||
     status.totalItems !== status.eventItems + status.logItems ||
@@ -323,6 +322,7 @@ interface RevisionEvidence {
   disputedOriginIds: Set<string>;
   disputedOrdinals: Set<number>;
   owners: Map<number, OrdinalOwner>;
+  timedLogPositions?: TimedLogPositions;
 }
 
 /** What a session has already given, so toggling `needItems` does not reload the edges. */
@@ -348,6 +348,9 @@ export interface UseEvtxCorrelationOptions {
   initialPage: EventLogAnalysisTimelinePage | null;
   /** The exact record array submitted for this session, before timeline sorting. */
   inputRecords?: readonly EvtxRecord[];
+  /** Shared with validated Table pages for this submitted snapshot. */
+  owners?: Map<number, OrdinalOwner>;
+  timedLogPositions?: TimedLogPositions;
   /** A session is being built, so a null `status` is a gap and not an end. */
   pending: boolean;
   /** A failed build has no session to read. The workspace must rebuild its snapshot. */
@@ -445,7 +448,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     if (cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) {
       if (revisionRef.current?.key !== key) {
         revisionRef.current = {
-          key, disputedOriginIds: new Set(), disputedOrdinals: new Set(), owners: new Map(),
+          key, disputedOriginIds: new Set(), disputedOrdinals: new Set(), owners: options.owners ?? new Map(),
+          timedLogPositions: options.inputRecords ? options.timedLogPositions ?? new Map() : undefined,
         };
       }
       cacheRef.current = { ...revisionRef.current, page: initialPage };
@@ -568,6 +572,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     if (matchesCorrelationPage(status, initialPage)) {
       const conflicts = conflictingOriginIds(
         initialPage.items, preview, [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
+        cache.timedLogPositions,
       );
       previewDuplicates = conflicts.duplicateOriginIds;
       rememberDisputes(conflicts);
@@ -681,6 +686,15 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             if (cancelled()) return;
           }
           const retained = previous?.checkedIds ?? 0;
+          const rememberRejectedPage = (rows: readonly TimelineItem[]) => {
+            if (cancelled() || cache.counts?.unplacedList.items !== preview) return;
+            // Compare against trusted observations, retaining only contradictions from this reply.
+            const conflicts = conflictingOriginIds(
+              rows, preview, [], undefined, cache.disputedOrdinals, new Map(cache.owners),
+              options.inputRecords, new Map(cache.timedLogPositions),
+            );
+            rememberDisputes({ ...conflicts, observedProcessIds: new Map() });
+          };
           const extra = await loadLinkedItems({
             status,
             initialPage,
@@ -693,7 +707,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
                 const before = cache.counts;
                 rememberDisputes(conflictingOriginIds(
                   previous ? previous.items.concat(items) : items, preview, initialPage.items,
-                  pendingOrdinals, cache.disputedOrdinals, cache.owners, options.inputRecords,
+                  pendingOrdinals, cache.disputedOrdinals, cache.owners, options.inputRecords, cache.timedLogPositions,
                 ));
                 const saved = cache.counts;
                 if (!saved || saved === before) return;
@@ -710,23 +724,21 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
                 });
               };
             },
+            onPreviewMismatch: rememberRejectedPage,
             onOriginPage: (rows) => {
               if (cancelled() || cache.counts?.unplacedList.items !== preview) return;
               const records = options.inputRecords;
               if (records && rows.some(({ origin }) => origin.kind === "event" &&
                 origin.inputOrdinal !== undefined && records[origin.inputOrdinal] === undefined)) {
                 preservePrefix?.();
-                // A rejected reply can contradict an archive position. Never learn an owner or PID from it.
-                const conflicts = conflictingOriginIds(
-                  rows, preview, [], undefined, cache.disputedOrdinals, new Map(cache.owners), records,
-                );
-                rememberDisputes({ ...conflicts, observedProcessIds: new Map() });
+                rememberRejectedPage(rows);
                 update({ counts: cache.counts, detail: null });
                 throw new Error("The origin lookup does not match this session or its inputs.");
               }
               // An unfinished group can already contradict a submitted record or a placed owner.
               const conflicts = conflictingOriginIds(
                 rows, [], [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
+                cache.timedLogPositions,
               );
               if (!conflicts.disputedIds.size) {
                 if (conflicts.observedProcessIds.size) rememberDisputes(conflicts);
@@ -781,7 +793,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         }
         const conflicts = conflictingOriginIds(
           resolvedItems, initialPage.unplacedPreview, initialPage.items,
-          linked.pendingOrdinals, cache.disputedOrdinals, cache.owners, options.inputRecords,
+          linked.pendingOrdinals, cache.disputedOrdinals, cache.owners, options.inputRecords, cache.timedLogPositions,
         );
         const { duplicateOriginIds } = conflicts;
         const origins = originLookup(resolvedItems, resolvedUnplaced);

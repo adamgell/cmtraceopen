@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
-import { knownTotal } from "./evtx-correlation-load";
+import { knownTotal, recordOrdinal, timelineTotalsMatch } from "./evtx-correlation-load";
 import {
   EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
@@ -160,18 +160,12 @@ export interface UnifiedTimelineSource {
   ) => Promise<EventLogAnalysisTimelinePage>;
 }
 
-function unplacedRecordOrdinal({ origin, logInput }: UnplacedItem) {
-  return origin.kind === "event" ? origin.inputOrdinal
-    : logInput?.kind === "record" ? logInput.ordinal : undefined;
-}
-
 function placedClaims(watched: ReadonlySet<number>, items: readonly TimelineItem[]) {
   const claims = new Set<number>();
   if (watched.size === 0) return claims;
-  for (const { origin } of items) {
-    if (origin.kind === "event" && origin.inputOrdinal !== undefined && watched.has(origin.inputOrdinal)) {
-      claims.add(origin.inputOrdinal);
-    }
+  for (const row of items) {
+    const ordinal = recordOrdinal(row);
+    if (ordinal !== undefined && watched.has(ordinal)) claims.add(ordinal);
   }
   return claims;
 }
@@ -217,7 +211,7 @@ export function useUnifiedTimelinePaging({
     const ordinals = new Set<number>();
     const claims = new Set<number>();
     for (const row of unplaced?.slice(0, EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT) ?? []) {
-      const ordinal = unplacedRecordOrdinal(row);
+      const ordinal = recordOrdinal(row);
       if (ordinal === undefined) continue;
       ordinals.add(ordinal);
       // Links can discover a competing claim before the visible page arrives.
@@ -394,7 +388,7 @@ export function useUnifiedTimelinePaging({
         ) {
           throw new Error("The event-log analysis session changed while paging.");
         }
-        if (page.offset !== offset) {
+        if (page.offset !== offset || !timelineTotalsMatch(status, page)) {
           throw new Error("The event-log analysis returned the wrong timeline page.");
         }
         // A validated claim survives eviction, even if the viewport moved during this request.
@@ -506,7 +500,7 @@ export function useUnifiedTimelinePaging({
     failedPage,
     retry,
     hasPlacedClaim: (row: UnplacedItem) => {
-      const ordinal = unplacedRecordOrdinal(row);
+      const ordinal = recordOrdinal(row);
       return ordinal !== undefined &&
         (initialClaims.has(ordinal) || (sameRevision && observedClaims.has(ordinal)));
     },

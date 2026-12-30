@@ -42,7 +42,8 @@ import {
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
 } from "./evtx-timeline-paging";
 import { hasUsableTimestamp } from "./evtx-filter";
-import { buildOriginIndex, resolveOriginRecords } from "./evtx-origin-record";
+import { archiveRecordForEvidence } from "./evtx-insights-data";
+import { archivedIdentityMatches, buildOriginIndex, resolveOriginRecords } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
 import {
   timelineOriginId,
@@ -78,6 +79,15 @@ export class CorrelationLoadCancelled extends Error {
     super("The correlation load was superseded.");
     this.name = "CorrelationLoadCancelled";
   }
+}
+
+export function timelineTotalsMatch(
+  status: EventLogAnalysisSessionStatus,
+  page: EventLogAnalysisTimelinePage,
+): boolean {
+  return page.totalItems === status.totalItems && page.eventItems === status.eventItems &&
+    page.logItems === status.logItems && page.totalUnplaced === status.totalUnplaced &&
+    page.totalEdges === status.totalEdges && page.totalCoverageGaps === status.totalCoverageGaps;
 }
 
 /** A total that can be trusted as a count, or null. Never 0 for "not known". */
@@ -341,6 +351,8 @@ export interface LoadLinkedItemsInput {
   onProgress?: (progress: LinkedItemsProgress) => void;
   /** Newly validated origin rows, including any unfinished occurrence group. */
   onOriginPage?: (rows: readonly TimelineItem[]) => void;
+  /** Inspect a request-matched reply that contradicts the preview for vetoes only. */
+  onPreviewMismatch?: (rows: readonly TimelineItem[]) => void;
   /** Read the validated prefix once on cancellation, before an outstanding reply drains. */
   registerCancellationSnapshot?: (read: () => LoadedLinkedItems) => void;
   /** Most serialized bytes to retain. Defaults to the timeline cache bound. */
@@ -348,7 +360,7 @@ export interface LoadLinkedItemsInput {
   deps?: Partial<CorrelationLoadDeps>;
 }
 
-type PendingOwner = Pick<OrdinalOwner, "id" | "processId"> | null;
+type PendingOwner = Omit<OrdinalOwner, "kind"> | null;
 
 export interface LoadedLinkedItems {
   /** Includes each occurrence, in timeline order within its origin ID. */
@@ -357,7 +369,7 @@ export interface LoadedLinkedItems {
   notFoundIds: string[];
   /** IDs still awaiting a result, including any partially returned duplicate group. */
   pendingIds: string[];
-  /** Validated but unretained claims can only veto joins. Null means competing owners. */
+  /** Unretained claims can only veto joins. Null marks a dispute with no trusted owner. */
   pendingOrdinals: ReadonlyMap<number, PendingOwner>;
   complete: boolean;
   checkedIds: number;
@@ -371,6 +383,17 @@ export interface OrdinalOwner {
   id: string;
   kind: "placed" | "untimed" | "archive";
   processId: number | null;
+  /** Present only for placed archive records, including epoch zero. */
+  archiveTimestampMs?: number;
+}
+
+/** Null records a timed occurrence observed without an input position. */
+type TimedLogPosition = NonNullable<TimelineItem["logInput"]> | null;
+export type TimedLogPositions = Map<string, TimedLogPosition>;
+
+export function recordOrdinal({ origin, logInput }: TimelineItem | UnplacedItem) {
+  return origin.kind === "event" ? origin.inputOrdinal
+    : logInput?.kind === "record" ? logInput.ordinal : undefined;
 }
 
 /** Details rejects repeats. A submitted record cannot be both placed and untimed. */
@@ -382,6 +405,7 @@ export function conflictingOriginIds(
   disputedOrdinals: Set<number> = new Set(),
   owners: Map<number, OrdinalOwner> = new Map(),
   submitted?: readonly EvtxRecord[],
+  timedLogPositions: TimedLogPositions = new Map(),
 ) {
   const seen = new Set<string>();
   const conflicts = new Set<string>();
@@ -389,7 +413,7 @@ export function conflictingOriginIds(
   const observed = new Map<number, number>();
   // Positioned provenance can be checked without a loaded record set or a field lookup.
   const index = submitted && buildOriginIndex([], submitted);
-  function visit({ origin }: Pick<TimelineItem, "origin">, timestampMs: number | null) {
+  function visit({ origin, logInput }: Pick<TimelineItem, "origin" | "logInput">, timestampMs: number | null) {
     if (index && origin.kind === "event" && origin.inputOrdinal !== undefined) {
       const ordinal = origin.inputOrdinal;
       const record = index.inputs?.[ordinal];
@@ -397,9 +421,19 @@ export function conflictingOriginIds(
       if (record && !disputedOrdinals.has(ordinal) &&
         ((timestampMs !== null && hasUsableTimestamp(record) && record.timestampEpoch !== timestampMs) ||
           resolveOriginRecords(origin, index).kind === "unresolvedInput")) disputedOrdinals.add(ordinal);
+    } else if (submitted && timestampMs !== null && origin.kind === "log" && logInput?.kind === "record") {
+      const record = archiveRecordForEvidence(
+        { archiveRecordIndex: logInput.ordinal, entryId: origin.recordId, lineNumber: origin.line },
+        submitted, disputedOrdinals,
+      );
+      if (!record || !archivedIdentityMatches(origin, record)) disputedOrdinals.add(logInput.ordinal);
     }
     const id = timelineOriginId(origin);
-    if (seen.has(id)) conflicts.add(id);
+    if (seen.has(id)) {
+      // A shorter retry can hide another timed log with the same origin ID.
+      if (origin.kind === "log" && timestampMs !== null) veto(id);
+      else conflicts.add(id);
+    }
     seen.add(id);
     return id;
   }
@@ -407,33 +441,55 @@ export function conflictingOriginIds(
     conflicts.add(id);
     disputedIds.add(id);
   }
+  function observeTimedLog(id: string, position: TimedLogPosition) {
+    const first = timedLogPositions.get(id);
+    if (first === undefined) timedLogPositions.set(id, position);
+    else if (first?.kind !== position?.kind || first?.ordinal !== position?.ordinal) veto(id);
+  }
   // Remember only the first owner per position. Replaying a page keeps the same owner.
-  function claim(ordinal: number, id: string | null, kind: OrdinalOwner["kind"], processId: number | null = null) {
+  function claim(
+    ordinal: number, id: string | null, kind: OrdinalOwner["kind"],
+    processId: number | null = null, archiveTimestampMs?: number,
+  ) {
     const prior = owners.get(ordinal);
     const record = submitted?.[ordinal];
-    const contradictsRecord = record && (
-      (kind === "archive") !== (record.originKind === "log") ||
-      (kind !== "placed" && hasUsableTimestamp(record))
+    const archive = kind === "archive" || archiveTimestampMs !== undefined;
+    const contradictsRecord = submitted !== undefined && (
+      !record || archive !== (record.originKind === "log") ||
+      (kind !== "placed" && hasUsableTimestamp(record)) ||
+      (archiveTimestampMs !== undefined && record.timestampEpoch !== archiveTimestampMs)
     );
     // A missing PID neither contradicts nor erases an explicit observation, including zero.
     const expected = record?.processId ?? prior?.processId;
     const pidConflict = processId !== null && expected != null && processId !== expected;
-    if (id === null || contradictsRecord || pidConflict || (prior && (prior.id !== id || prior.kind !== kind))) {
+    const ownerConflict = prior && (prior.id !== id || prior.kind !== kind ||
+      prior.archiveTimestampMs !== archiveTimestampMs);
+    if (id === null || contradictsRecord || pidConflict || ownerConflict) {
       disputedOrdinals.add(ordinal);
-    } else if (!prior || (prior.processId === null && processId !== null)) {
-      owners.set(ordinal, { id, kind, processId });
+    } else if (!disputedOrdinals.has(ordinal) && (!prior || (prior.processId === null && processId !== null))) {
+      const owner: OrdinalOwner = { id, kind, processId };
+      if (archiveTimestampMs !== undefined) owner.archiveTimestampMs = archiveTimestampMs;
+      owners.set(ordinal, owner);
       if (record && record.processId == null && processId !== null) observed.set(ordinal, processId);
     }
-    if (!disputedOrdinals.has(ordinal)) return;
+    if (!disputedOrdinals.has(ordinal)) {
+      if (id !== null && archiveTimestampMs !== undefined) observeTimedLog(id, { kind: "record", ordinal });
+      return;
+    }
     observed.delete(ordinal);
     if (prior && prior.kind !== "archive") veto(prior.id);
     if (id !== null && kind !== "archive") veto(id);
   }
   function visitPlaced(row: TimelineItem) {
     const id = visit(row, row.timestampMs);
-    const { origin } = row;
-    if (origin.kind !== "event" || origin.inputOrdinal === undefined) return;
-    claim(origin.inputOrdinal, id, "placed", origin.processId);
+    if (row.origin.kind === "log" && row.logInput?.kind !== "record") {
+      observeTimedLog(id, row.logInput ?? null);
+      return;
+    }
+    const ordinal = recordOrdinal(row);
+    if (ordinal === undefined) return;
+    if (row.origin.kind === "event") claim(ordinal, id, "placed", row.origin.processId);
+    else claim(ordinal, id, "placed", null, row.timestampMs);
   }
   placed.forEach(visitPlaced);
   // A complete lookup already includes every placed occurrence of its requested IDs.
@@ -441,13 +497,9 @@ export function conflictingOriginIds(
   preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visitPlaced);
   // A pending occurrence can veto a join but cannot supply a record.
   for (const [ordinal, owner] of pendingOrdinals ?? []) {
-    claim(ordinal, owner?.id ?? null, "placed", owner?.processId);
+    claim(ordinal, owner?.id ?? null, "placed", owner?.processId, owner?.archiveTimestampMs);
   }
 
-  function recordOrdinal({ origin, logInput }: UnplacedItem) {
-    return origin.kind === "event" ? origin.inputOrdinal
-      : logInput?.kind === "record" ? logInput.ordinal : undefined;
-  }
   // Each untimed submission claims its own position, even when stable IDs match.
   const untimedOrdinals = new Set<number>();
   for (const row of unplaced) {
@@ -486,22 +538,34 @@ function originReplyCoversPreview(
   page: EventLogAnalysisTimelineOrigins,
   ids: readonly string[],
   end: number,
-  preview: ReadonlyMap<string, readonly TimelineItem["origin"][]>,
+  preview: ReadonlyMap<string, readonly TimelineItem[]>,
+  pendingOrdinals: Map<number, PendingOwner>,
 ): boolean {
   const found = new Map<string, number>();
-  for (const { origin } of page.items) {
-    const id = timelineOriginId(origin);
+  let matches = true;
+  for (const row of page.items) {
+    const id = timelineOriginId(row.origin);
     const group = preview.get(id);
     if (!group) continue;
     const index = found.get(id) ?? (id === ids[page.offset] ? page.occurrenceOffset : 0);
-    if (index < group.length && !samePreviewOrigin(group[index], origin)) return false;
+    const prior = group[index];
+    if (prior && (!samePreviewOrigin(prior.origin, row.origin) ||
+      prior.logInput?.kind !== row.logInput?.kind || prior.logInput?.ordinal !== row.logInput?.ordinal ||
+      (prior.logInput !== undefined && prior.timestampMs !== row.timestampMs))) {
+      matches = false;
+      // A contradictory occurrence can disprove either position without supplying an owner or PID.
+      for (const item of [prior, row]) {
+        const ordinal = recordOrdinal(item);
+        if (ordinal !== undefined) pendingOrdinals.set(ordinal, null);
+      }
+    }
     found.set(id, index + 1);
   }
   for (let i = page.offset; i < end; i++) {
     const id = ids[i];
     if ((found.get(id) ?? 0) < (preview.get(id)?.length ?? 0)) return false;
   }
-  return true;
+  return matches;
 }
 
 export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<LoadedLinkedItems> {
@@ -517,18 +581,20 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   const pendingOrdinals = new Map<number, PendingOwner>();
   function notePending(rows: readonly TimelineItem[], start = 0) {
     for (let i = start; i < rows.length; i++) {
-      const origin = rows[i]?.origin;
-      if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
-        const { inputOrdinal, processId } = origin;
-        const prior = pendingOrdinals.get(inputOrdinal);
-        if (prior === null) continue;
-        const id = timelineOriginId(origin);
-        const pidConflict = prior?.processId != null && processId !== null && prior.processId !== processId;
-        if (prior && (prior.id !== id || pidConflict)) {
-          pendingOrdinals.set(inputOrdinal, null);
-        } else if (!prior || (prior.processId === null && processId !== null)) {
-          pendingOrdinals.set(inputOrdinal, { id, processId });
-        }
+      const row = rows[i];
+      const ordinal = recordOrdinal(row);
+      if (ordinal === undefined) continue;
+      const prior = pendingOrdinals.get(ordinal);
+      if (prior === null) continue;
+      const id = timelineOriginId(row.origin);
+      const owner: NonNullable<PendingOwner> = row.origin.kind === "event"
+        ? { id, processId: row.origin.processId }
+        : { id, processId: null, archiveTimestampMs: row.timestampMs };
+      const pidConflict = prior?.processId != null && owner.processId !== null && prior.processId !== owner.processId;
+      if (prior && (prior.id !== id || prior.archiveTimestampMs !== owner.archiveTimestampMs || pidConflict)) {
+        pendingOrdinals.set(ordinal, null);
+      } else if (!prior || (prior.processId === null && owner.processId !== null)) {
+        pendingOrdinals.set(ordinal, owner);
       }
     }
   }
@@ -579,12 +645,12 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     return result();
   }
 
-  const preview = new Map<string, TimelineItem["origin"][]>();
-  for (const { origin } of initialPage.items) {
-    const id = timelineOriginId(origin);
+  const preview = new Map<string, TimelineItem[]>();
+  for (const row of initialPage.items) {
+    const id = timelineOriginId(row.origin);
     const group = preview.get(id);
-    if (group) group.push(origin);
-    else preview.set(id, [origin]);
+    if (group) group.push(row);
+    else preview.set(id, [row]);
   }
   const deps = { ...DEFAULT_CORRELATION_LOAD_DEPS, ...input.deps };
   // Rust reserves both widest u32 cursors so every continuation can reuse the same ID list.
@@ -627,14 +693,18 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
       const problem = replyProblem(page, status, offset);
       if (problem !== null) return result("error", problem);
       const end = page.nextOffset ?? batch.length;
+      const invalidLookup = "The event-log analysis returned an invalid origin lookup.";
       if (
         (page.nextOffset === null
           ? page.omittedBy !== null
           : page.omittedBy !== "rows" && page.omittedBy !== "bytes") ||
-        !originPageMatchesRequest(page, batch, offset, occurrenceOffset) ||
-        !originReplyCoversPreview(page, batch, end, preview)
+        !originPageMatchesRequest(page, batch, offset, occurrenceOffset)
       ) {
-        return result("error", "The event-log analysis returned an invalid origin lookup.");
+        return result("error", invalidLookup);
+      }
+      if (!originReplyCoversPreview(page, batch, end, preview, pendingOrdinals)) {
+        input.onPreviewMismatch?.(page.items);
+        return result("error", invalidLookup);
       }
       // A validated row can disprove a submitted position even when it cannot be retained.
       input.onOriginPage?.(page.items);

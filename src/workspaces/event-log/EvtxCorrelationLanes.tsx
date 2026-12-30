@@ -457,6 +457,8 @@ function ConnectorLine({
 
 export interface EvtxCorrelationLanesProps {
   plot: ChainPlot;
+  /** Session and revision that own a press on a marker button. */
+  builtFor?: string | null;
   timeZoneMode: EvtxTimeZoneMode;
   sizes: CorrelationSizes;
   /** The figure's accessible name: what the plot shows and where the same entries are listed. */
@@ -474,6 +476,7 @@ export interface EvtxCorrelationLanesProps {
 /** The lane plot. A chain with no placed entry draws a sentence instead, never an empty frame. */
 export function EvtxCorrelationLanes({
   plot,
+  builtFor,
   timeZoneMode,
   sizes,
   label,
@@ -568,6 +571,11 @@ export function EvtxCorrelationLanes({
     buttons.current.get(target.id)?.focus();
   };
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    // A held activation key can follow focus to a replacement marker.
+    if (event.repeat && (event.key === " " || event.key === "Enter")) {
+      event.preventDefault();
+      return;
+    }
     switch (event.key) {
       case "ArrowRight":
         event.preventDefault();
@@ -726,6 +734,7 @@ export function EvtxCorrelationLanes({
                     return (
                       <Fragment key={marker.id}>
                         <button
+                          key={builtFor}
                           type="button"
                           ref={(node) => {
                             if (node === null) {
