@@ -186,6 +186,8 @@ export interface EvtxCorrelationData {
   origins: OriginLookup;
   /** IDs repeated or claiming a contested input ordinal before origin lookup collapsed occurrences. */
   duplicateOriginIds: ReadonlySet<string> | null;
+  /** Submitted positions with competing claims in the displayed revision. */
+  disputedOrdinals?: ReadonlySet<number>;
   /** Submitted objects in the displayed model's input order, including archived text rows. */
   inputRecords: readonly EvtxRecord[];
   /** The edges `model` was built from. */
@@ -278,6 +280,7 @@ interface ModelState {
   itemsById: ReadonlyMap<string, TimelineItem>;
   origins: OriginLookup;
   duplicateOriginIds?: ReadonlySet<string>;
+  disputedOrdinals?: ReadonlySet<number>;
   inputRecords: readonly EvtxRecord[];
   edges: CorrelationEdgeState;
   gaps: CorrelationGaps;
@@ -466,6 +469,9 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       if (disputedRows.size > (current.unplacedList.disputedRows?.size ?? 0)) {
         current = { ...current, unplacedList: { ...current.unplacedList, disputedRows } };
       }
+      if (cache.disputedOrdinals.size > (current.disputedOrdinals?.size ?? 0)) {
+        current = { ...current, disputedOrdinals: new Set(cache.disputedOrdinals) };
+      }
       const known = current.duplicateOriginIds;
       if ([...disputedIds].some((id) => !known?.has(id))) {
         current = { ...current, duplicateOriginIds: new Set([...(known ?? []), ...disputedIds]) };
@@ -594,6 +600,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             // An unscanned placed origin may share an ID with a previewed unplaced origin.
             origins: null,
             ...(countsIds.size ? { duplicateOriginIds: countsIds } : {}),
+            ...(cache.disputedOrdinals.size ? { disputedOrdinals: new Set(cache.disputedOrdinals) } : {}),
             inputRecords: options.inputRecords ?? NO_INPUT_RECORDS,
             edges: edgeState(loadedEdges),
             gaps: fits ? gaps : UNKNOWN_CORRELATION_GAPS,
@@ -675,6 +682,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
                   return { ...state, counts: {
                     ...shown,
                     ...(duplicateOriginIds ? { duplicateOriginIds } : {}),
+                    ...(saved.disputedOrdinals && { disputedOrdinals: saved.disputedOrdinals }),
                     ...(disputedRows ? { unplacedList: { ...shown.unplacedList, disputedRows } } : {}),
                   } };
                 });
@@ -755,6 +763,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           builtFor: sessionKey,
           model: full,
           duplicateOriginIds,
+          ...(counts.disputedOrdinals && { disputedOrdinals: counts.disputedOrdinals }),
           hasItems: true,
           itemsById,
           inputRecords: counts.inputRecords,
@@ -860,6 +869,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       itemsById: primary?.itemsById ?? NO_ITEMS,
       origins: primary === null ? NO_ORIGINS : primary.origins,
       duplicateOriginIds: primary?.duplicateOriginIds ?? null,
+      ...(primary?.disputedOrdinals && { disputedOrdinals: primary.disputedOrdinals }),
       inputRecords: primary?.inputRecords ?? NO_INPUT_RECORDS,
       edges: primary?.edges ?? NO_EDGES,
       gaps: primary?.gaps ?? UNKNOWN_CORRELATION_GAPS,

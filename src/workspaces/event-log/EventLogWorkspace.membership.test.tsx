@@ -16,13 +16,13 @@ vi.mock("../../lib/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/commands")>()),
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
-  queryEventLogAnalysisEdges: vi.fn(),
-  queryEventLogAnalysisGapSources: vi.fn(),
   queryEventLogAnalysisTimelineOrigins: vi.fn(),
+  queryEventLogAnalysisGapSources: vi.fn(),
+  queryEventLogAnalysisEdges: vi.fn(),
 }));
-vi.mock("./event-analysis-session", () => ({
+vi.mock("./event-analysis-session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./event-analysis-session")>()),
   buildEventLogAnalysisSession: mocks.buildAnalysis,
-  EventLogAnalysisCancelled: class EventLogAnalysisCancelled extends Error {},
 }));
 vi.mock("./evtx-filter", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./evtx-filter")>();

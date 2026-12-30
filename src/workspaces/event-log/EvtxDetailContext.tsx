@@ -1,24 +1,28 @@
 import { useMemo, type CSSProperties } from "react";
-import { tokens } from "@fluentui/react-components";
+import { Link, tokens } from "@fluentui/react-components";
+import { ArrowRight12Regular, Link12Regular } from "@fluentui/react-icons";
 import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
 import { useUiStore } from "../../stores/ui-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { sessionKeyOf } from "./evtx-correlation-load";
+import { openCorrelationView } from "./evtx-correlation-store";
 import {
   bindDetailContext,
+  detailLinks,
   DETAIL_CONTEXT_HALF_WIDTH_MS,
   detailContextWidening,
 } from "./evtx-detail-context-model";
 import { hasUsableTimestamp } from "./evtx-filter";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
-import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import { formatClock, timeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
 import { originLabel } from "./unified-timeline";
+import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { useEvtxCorrelationWindow } from "./useEvtxCorrelationWindow";
 
 export type DetailContextStatus = Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision" | "totalItems">;
@@ -58,10 +62,15 @@ export function EvtxDetailContext({ status, loaded, submitted, selection, headin
     widening: { ...widening, selection, expectedTotalItems: status?.totalItems },
   });
   const key = sessionKeyOf(status);
+  const correlation = useEvtxCorrelationData();
+  const disputedOrdinals = correlation.builtFor === key && correlation.inputRecords === submitted
+    ? correlation.disputedOrdinals : undefined;
   const context = useMemo(
-    () => active ? bindDetailContext(window, key, loaded, submitted, selection, displayable) : null,
-    [active, window, key, loaded, submitted, selection],
+    () => active ? bindDetailContext(window, key, loaded, submitted, selection, displayable, disputedOrdinals) : null,
+    [active, window, key, loaded, submitted, selection, disputedOrdinals],
   );
+  const links = useMemo(() => detailLinks(context, window, correlation, loaded, submitted),
+    [context, window, correlation, loaded, submitted]);
   if (!active || centerMs === null) return null;
 
   const zone = timeZoneLabel(timeZoneMode, centerMs);
@@ -92,6 +101,7 @@ export function EvtxDetailContext({ status, loaded, submitted, selection, headin
         }}>
           {context.rows.map((item, index) => {
             const current = item === context.selected;
+            const link = links.get(item);
             const secondary = current ? visuals.selection.foreground : text.cardSecondary;
             const source = originLabel(item.origin);
             return (
@@ -113,6 +123,12 @@ export function EvtxDetailContext({ status, loaded, submitted, selection, headin
                     {formatClock(item.timestampMs, timeZoneMode, true)}
                   </span>
                   <EvtxKindChip chip={chipForOriginKind(item.origin.kind)} />
+                  {link && (
+                    <span role="img" aria-label={link === "exact" ? "Exact link to selected event" : "Candidate link to selected event"}
+                      style={{ display: "inline-flex", flexShrink: 0, color: visuals.strengthBars[link] }}>
+                      <Link12Regular aria-hidden="true" />
+                    </span>
+                  )}
                   <span title={item.message} style={{ ...ellipsis, fontSize: Math.max(10, sizes.lane) }}>
                     {item.message || "Message unavailable"}
                   </span>
@@ -130,6 +146,26 @@ export function EvtxDetailContext({ status, loaded, submitted, selection, headin
           })}
         </ol>
       )}
+      <div style={{ padding: "6px 10px 8px" }}>
+        <Link
+          as="button"
+          type="button"
+          aria-description="Switches the main view to Correlation."
+          onClick={() => {
+            openCorrelationView();
+            document.getElementById(evtxViewTabId("correlation"))?.focus();
+          }}
+          style={{
+            fontSize: Math.max(10, sizes.lane),
+            fontWeight: 600,
+            color: tokens.colorBrandForegroundLink,
+            fontFamily: "inherit",
+          }}
+        >
+          Open full correlation timeline{" "}
+          <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
+        </Link>
+      </div>
     </section>
   );
 }

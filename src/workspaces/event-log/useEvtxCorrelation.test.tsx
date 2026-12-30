@@ -1033,6 +1033,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       const independent = requireFixture(list.items[1]);
       expect.soft(list.disputedRows?.has(contested)).toBe(true);
       expect.soft(list.disputedRows?.has(independent) ?? false).toBe(false);
+      expect.soft(result.current.disputedOrdinals).toEqual(new Set([3]));
     };
     if (hold) {
       await waitFor(() => expect(result.current.nextScan?.progress?.checkedIds).toBe(2));
