@@ -59,7 +59,9 @@ describe("Details binding to session inputs", () => {
       provider: " AgentExecutor ", computer: " DESKTOP-01 ", message: "Starting Powershell Execution" };
     const logOrigin = { kind: "log" as const, file, source: file, component: "AgentExecutor",
       line: 19, recordId: 19, machine: "DESKTOP-01", bundle };
-    const log: TimelineItem = { timestampMs: center, severity: "info", message: row.message, origin: logOrigin };
+    const line: TimelineItem = { timestampMs: center, severity: "info", message: row.message, origin: logOrigin };
+    const archiveAt = (ordinal: number): TimelineItem => ({ ...line, logInput: { kind: "record", ordinal } });
+    const log = archiveAt(twins.length);
     const unbiased = { rows: others, nearestProven: true, selected: null };
 
     function bind(window: Awaited<ReturnType<typeof read>>["window"], input = row,
@@ -77,6 +79,30 @@ describe("Details binding to session inputs", () => {
       expect(bind(window, row, (item) => item !== log)).toEqual(unbiased);
     });
 
+    it.each([
+      ["missing", line],
+      ["standalone", { ...line, logInput: { kind: "entry", ordinal: twins.length } }],
+      ["wrong record", archiveAt(0)],
+    ] as const)("leaves a matching line unbiased with a %s position", async (_reason, candidate) => {
+      const { window } = await read([...others, candidate]);
+      expect(bind(window)).toEqual(unbiased);
+    });
+
+    it.each([
+      ["archive", "record"], ["archive", "entry"], ["event", "record"], ["event", "entry"],
+    ] as const)("checks the selected %s against a later hidden %s position", async (kind, inputKind) => {
+      const input = kind === "archive" ? row : selected;
+      const records = [...twins, input];
+      const candidate = kind === "archive" ? log : occurrence(twins.length);
+      const later: TimelineItem = { ...line, timestampMs: center + 1,
+        origin: { ...logOrigin, line: 20, recordId: 20 }, logInput: { kind: inputKind, ordinal: twins.length } };
+      const displayable = (item: TimelineItem) => item !== later;
+      const { window } = await read([...others, candidate, later], displayable);
+      const result = bindDetailContext(window, window.sessionKey, records, records, input, displayable);
+      if (inputKind === "record") expect(result).toEqual(unbiased);
+      else expect(result?.selected).toBe(candidate);
+    });
+
     it.each(["tied", "hidden", "off-center"] as const)(
       "withholds archive selection when a %s event claims its submitted position", async (mode) => {
         const peers = others.slice(0, 11);
@@ -91,17 +117,21 @@ describe("Details binding to session inputs", () => {
     );
 
     it.each([
-      ["archive", true], ["archive", false], ["event", true], ["event", false],
-    ] as const)("checks a discarded wider claim for the selected %s (same position: %s)", async (kind, same) => {
+      ["archive", "event", true], ["archive", "event", false], ["event", "event", true], ["event", "event", false],
+      ["archive", "record", true], ["archive", "entry", false], ["event", "record", true], ["event", "entry", false],
+    ] as const)("checks a discarded wider claim for the selected %s from %s (same record: %s)", async (kind, source, same) => {
       const input = kind === "archive" ? row : selected;
-      const kept = kind === "archive" ? log : occurrence(2);
+      const kept = kind === "archive" ? archiveAt(2) : occurrence(2);
       const records = [
         { ...selected, id: 1, timestampEpoch: center - 12_000 },
         { ...selected, id: 2, timestampEpoch: center - 11_000 },
         input,
       ];
+      const discarded: TimelineItem = source === "event" ? occurrence(same ? 2 : 0) : {
+        ...line, origin: { ...logOrigin, line: 20, recordId: 20 }, logInput: { kind: source, ordinal: 2 },
+      };
       const all = [
-        { ...occurrence(same ? 2 : 0), timestampMs: center - 12_000 },
+        { ...discarded, timestampMs: center - 12_000 },
         { ...occurrence(1), timestampMs: center - 11_000 },
         kept,
       ];

@@ -1049,6 +1049,25 @@ describe("a reply for a session that is not the one asked about", () => {
     dropped(loaded);
   });
 
+  it.each([
+    ["entry", 0], ["record", 1], ["record", 0],
+  ] as const)("checks the widened log position after %s at %i", async (kind, ordinal) => {
+    const engine = new FakeEngine({ timestamps: [CENTER] });
+    engine.items[0] = { ...logItem(7, CENTER), logInput: { kind, ordinal } };
+    const replay: TimelineItem = { ...logItem(7, CENTER), logInput: { kind: "record", ordinal: 0 } };
+    engine.tamperWindow.set(1, (reply) => ({ ...reply, items: [replay] }));
+    const loaded = await engine.load({
+      widening: { narrowHalfWidthsMs: [5_000], hasEnough: () => false },
+    });
+    expect(engine.windowCalls).toHaveLength(2);
+    if (kind === "record" && ordinal === 0) {
+      expect(loaded).toMatchObject({ complete: true, items: [replay], error: null });
+    } else {
+      dropped(loaded);
+      expect(loaded.error).toMatch(/session changed/i);
+    }
+  });
+
   const tied = itemAt(1, CENTER);
   it.each([
     ["window", 14, itemAt(1, CENTER + 6_000)],
