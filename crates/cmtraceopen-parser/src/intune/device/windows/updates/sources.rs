@@ -582,20 +582,26 @@ pub fn classify_mdm_event(event: &NormalizedWindowsEvent) -> Option<PolicyObserv
     // On 400/404 `Message5` is the CSP URI; on 813/814 `Message2` is the policy
     // area and `Message1` the policy name. An adapter that already resolved
     // those to labels can supply `cmtraceNodeUri` instead.
-    let node = named(&event.named_data, NAMED_NODE_URI)
-        .or_else(|| named(&event.named_data, "NodeUri"))
-        .or_else(|| named(&event.named_data, "CSPURI"))
-        .or_else(|| named(&event.named_data, "Area"))
-        .or_else(|| match event.event_id {
-            400 | 404 => named(&event.named_data, "Message5"),
-            813 | 814 => named(&event.named_data, "Message2"),
-            _ => None,
-        });
+    let template_node = match event.event_id {
+        400 | 404 => Some("Message5"),
+        813 | 814 => Some("Message2"),
+        _ => None,
+    };
+    let node = [NAMED_NODE_URI, "NodeUri", "CSPURI", "Area"]
+        .into_iter()
+        .chain(template_node)
+        .find_map(|key| {
+            event.named_data.iter().find(|field| {
+                field.name.eq_ignore_ascii_case(key) && !field.value.trim().is_empty()
+            })
+        })
+        .map(|field| field.value.clone());
 
-    // Scope check: either an explicit node names Update, or the rendered message
-    // does. With neither, the event is not attributable to update policy.
-    let scoped = node.as_deref().is_some_and(is_update_policy_node)
-        || event.message.as_deref().is_some_and(is_update_policy_node);
+    // Rendered text can mention Windows Update while reporting another CSP's failure.
+    let scoped = node
+        .as_deref()
+        .or(event.message.as_deref())
+        .is_some_and(is_update_policy_node);
     if !scoped {
         return None;
     }

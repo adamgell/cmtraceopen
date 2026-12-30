@@ -5351,6 +5351,52 @@ fn simultaneous_failed_and_successful_detections_cannot_be_ordered_by_evidence_i
 }
 
 #[test]
+fn malformed_detection_allows_the_install_service_but_conflicting_detection_vetoes_it() {
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let wsus = "{3DA21691-E39D-4DA6-8A4B-B43877BCB1B7}";
+    for conflict in [true, false] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        for (id, value) in [(19, wsus), (26, "not-a-guid")] {
+            let event = bundle.events.iter_mut().find(|e| e.event_id == id).unwrap();
+            if id == 26 && conflict {
+                event.named_data.push(IntuneNamedValue {
+                    name: "SERVICEGUID".into(),
+                    value: wsus.into(),
+                });
+            } else {
+                event
+                    .named_data
+                    .iter_mut()
+                    .find(|field| field.name == "serviceGuid")
+                    .unwrap()
+                    .value = value.into();
+            }
+        }
+        let snapshot = analyze_fixture(&bundle);
+        let source = &snapshot.policy_chain.effective_source;
+        assert_eq!(
+            source.configured,
+            Some(UpdateSource::WindowsUpdateForBusiness)
+        );
+        assert_eq!(source.scanned, (!conflict).then_some(UpdateSource::Wsus));
+        assert_eq!(source.matches_expectation, (!conflict).then_some(false));
+        assert_eq!(source.scanned_evidence.len(), 1);
+        assert_eq!(
+            source.scanned_evidence[0].evidence_id,
+            if conflict { "wu-26" } else { "wu-19" }
+        );
+        assert_eq!(
+            snapshot
+                .findings
+                .iter()
+                .any(|finding| finding.finding_id.ends_with("/effective-source-mismatch")),
+            !conflict
+        );
+    }
+}
+
+#[test]
 fn a_later_install_service_does_not_replace_the_explicit_detection_service() {
     let scenario = "policy-applied-update-installed-no-observed-restart";
     let mut bundle = build_bundle(
@@ -5551,6 +5597,90 @@ fn policy_conflict_and_finding_identify_the_original_uri() {
             .findings
             .iter()
             .any(|f| f.finding_id == id && f.evidence == conflict.evidence));
+    }
+}
+
+#[test]
+fn explicit_csp_uri_scopes_delivery_failure_despite_windows_update_log_text() {
+    let scenario = "csp-policy-delivery-failure";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for scoped in [true, false] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        let event = &mut bundle.events[0];
+        assert_eq!(event.event_id, 404);
+        let uri = event
+            .named_data
+            .iter_mut()
+            .find(|field| field.name == "Message5")
+            .unwrap();
+        uri.name = "CSPURI".into();
+        if !scoped {
+            uri.value = "./Device/Vendor/MSFT/BitLocker/RequireDeviceEncryption".into();
+        }
+        event.message = Some("Command failed. See WindowsUpdate.log for diagnostics.".into());
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(
+            snapshot.policy_chain.state == PolicyChainState::DeliveryFailed,
+            scoped
+        );
+        assert_eq!(
+            snapshot
+                .findings
+                .iter()
+                .any(|finding| finding.finding_id
+                    == format!("{POLICY_FINDING_PREFIX}/delivery-failed")),
+            scoped
+        );
+    }
+}
+
+#[test]
+fn blank_csp_uri_does_not_hide_the_structured_command_node() {
+    let scenario = "csp-policy-delivery-failure";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    for scoped in [false, true] {
+        let mut bundle = build_bundle(scenario, &manifest);
+        let event = &mut bundle.events[0];
+        assert_eq!(event.event_id, 404);
+        event.named_data.insert(
+            0,
+            IntuneNamedValue {
+                name: "CSPURI".into(),
+                value: " \t ".into(),
+            },
+        );
+        let node = event
+            .named_data
+            .iter_mut()
+            .find(|field| field.name == "Message5")
+            .unwrap();
+        if !scoped {
+            node.value = "./Device/Vendor/MSFT/BitLocker/RequireDeviceEncryption".into();
+        }
+        let uri = node.value.clone();
+        event.message = Some(if scoped {
+            format!("Command failed for {uri}")
+        } else {
+            "Command failed. See WindowsUpdate.log for diagnostics.".into()
+        });
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(
+            snapshot.policy_chain.state == PolicyChainState::DeliveryFailed,
+            scoped
+        );
+        if scoped {
+            assert_eq!(
+                snapshot.policy_chain.observations[0].setting_uri.as_deref(),
+                Some(uri.as_str())
+            );
+        }
+        assert_eq!(
+            snapshot
+                .findings
+                .iter()
+                .any(|finding| finding.finding_id.ends_with("/delivery-failed")),
+            scoped
+        );
     }
 }
 

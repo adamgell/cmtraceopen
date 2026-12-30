@@ -598,11 +598,17 @@ fn assess_effective_source(
     let has_detection_source = update_observations
         .iter()
         .any(|reading| detection(reading.phase) && reading.source.is_some())
-        || invalid_client_sources
-            .iter()
-            .any(|(phase, _, _)| detection(*phase));
-    let counts_for_scan =
-        |phase| detection(phase) || (!has_detection_source && phase == UpdatePhase::Install);
+        || invalid_client_sources.iter().any(|(phase, _, issue)| {
+            detection(*phase) && matches!(issue, super::sources::ServiceGuidIssue::Conflict)
+        });
+    // A malformed detection can invalidate an older detection but names no service itself.
+    let counts_for_scan = |phase| {
+        if has_detection_source {
+            detection(phase)
+        } else {
+            phase == UpdatePhase::Install
+        }
+    };
     for observation in update_observations {
         if !counts_for_scan(observation.phase) {
             continue;
