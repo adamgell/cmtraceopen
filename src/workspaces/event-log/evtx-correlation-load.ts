@@ -346,6 +346,8 @@ export interface LoadLinkedItemsInput {
   deps?: Partial<CorrelationLoadDeps>;
 }
 
+type PendingOwner = Pick<OrdinalOwner, "id" | "processId"> | null;
+
 export interface LoadedLinkedItems {
   /** Includes each occurrence, in timeline order within its origin ID. */
   items: TimelineItem[];
@@ -354,7 +356,7 @@ export interface LoadedLinkedItems {
   /** IDs still awaiting a result, including any partially returned duplicate group. */
   pendingIds: string[];
   /** Validated but unretained claims can only veto joins. Null means competing owners. */
-  pendingOrdinals: ReadonlyMap<number, string | null>;
+  pendingOrdinals: ReadonlyMap<number, PendingOwner>;
   complete: boolean;
   checkedIds: number;
   totalIds: number;
@@ -366,6 +368,7 @@ export interface LoadedLinkedItems {
 export interface OrdinalOwner {
   id: string;
   kind: "placed" | "untimed" | "archive";
+  processId: number | null;
 }
 
 /** Details rejects repeats. A submitted record cannot be both placed and untimed. */
@@ -392,13 +395,17 @@ export function conflictingOriginIds(
     disputedIds.add(id);
   }
   // Remember only the first owner per position. Replaying a page keeps the same owner.
-  function claim(ordinal: number, id: string | null, kind: OrdinalOwner["kind"]) {
+  function claim(ordinal: number, id: string | null, kind: OrdinalOwner["kind"], processId: number | null = null) {
     const prior = owners.get(ordinal);
-    const eventClaimsArchive = kind !== "archive" && submitted?.[ordinal]?.originKind === "log";
-    if (id === null || eventClaimsArchive || (prior && (prior.id !== id || prior.kind !== kind))) {
+    const input = submitted?.[ordinal];
+    const eventClaimsArchive = kind !== "archive" && input?.originKind === "log";
+    // A missing PID neither contradicts nor erases an explicit observation, including zero.
+    const expected = input?.processId ?? prior?.processId;
+    const pidConflict = processId !== null && expected != null && processId !== expected;
+    if (id === null || eventClaimsArchive || pidConflict || (prior && (prior.id !== id || prior.kind !== kind))) {
       disputedOrdinals.add(ordinal);
-    } else if (!prior) {
-      owners.set(ordinal, { id, kind });
+    } else if (!prior || (prior.processId === null && processId !== null)) {
+      owners.set(ordinal, { id, kind, processId });
     }
     if (!disputedOrdinals.has(ordinal)) return;
     if (prior && prior.kind !== "archive") veto(prior.id);
@@ -407,14 +414,18 @@ export function conflictingOriginIds(
   function visitPlaced(row: TimelineItem) {
     const id = visit(row);
     const { origin } = row;
-    if (origin.kind === "event" && origin.inputOrdinal !== undefined) claim(origin.inputOrdinal, id, "placed");
+    if (origin.kind === "event" && origin.inputOrdinal !== undefined) {
+      claim(origin.inputOrdinal, id, "placed", origin.processId);
+    }
   }
   placed.forEach(visitPlaced);
   // A complete lookup already includes every placed occurrence of its requested IDs.
   // Filter before visiting so repeats among the remaining preview rows still count.
   preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visitPlaced);
   // A pending occurrence can veto a join but cannot supply a record.
-  for (const [ordinal, id] of pendingOrdinals ?? []) claim(ordinal, id, "placed");
+  for (const [ordinal, owner] of pendingOrdinals ?? []) {
+    claim(ordinal, owner?.id ?? null, "placed", owner?.processId);
+  }
 
   function recordOrdinal({ origin, logInput }: UnplacedItem) {
     return origin.kind === "event" ? origin.inputOrdinal
@@ -428,7 +439,8 @@ export function conflictingOriginIds(
     if (ordinal === undefined) continue;
     if (untimedOrdinals.has(ordinal)) disputedOrdinals.add(ordinal);
     untimedOrdinals.add(ordinal);
-    claim(ordinal, id, row.origin.kind === "event" ? "untimed" : "archive");
+    if (row.origin.kind === "event") claim(ordinal, id, "untimed", row.origin.processId);
+    else claim(ordinal, id, "archive");
   }
   const disputedRows = new Set<UnplacedItem>();
   for (const row of unplaced) {
@@ -444,6 +456,7 @@ export function samePreviewOrigin(a: TimelineItem["origin"], b: TimelineItem["or
   // A log ID already includes the source, file, line and record number.
   if (a.kind === "log") return b.kind === "log" && a.component === b.component;
   return b.kind === "event" && a.inputOrdinal === b.inputOrdinal &&
+    (a.inputOrdinal === undefined || a.processId == null || b.processId == null || a.processId === b.processId) &&
     a.source === b.source && a.channel === b.channel && a.provider === b.provider &&
     Boolean(a.providerMissing) === Boolean(b.providerMissing) &&
     a.eventId === b.eventId && Boolean(a.eventIdMissing) === Boolean(b.eventIdMissing) &&
@@ -483,14 +496,21 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   let checkedIds = 0;
   let retainedBytes = 0;
 
-  const pendingOrdinals = new Map<number, string | null>();
+  const pendingOrdinals = new Map<number, PendingOwner>();
   function notePending(rows: readonly TimelineItem[], start = 0) {
     for (let i = start; i < rows.length; i++) {
       const origin = rows[i]?.origin;
       if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
+        const { inputOrdinal, processId } = origin;
+        const prior = pendingOrdinals.get(inputOrdinal);
+        if (prior === null) continue;
         const id = timelineOriginId(origin);
-        const prior = pendingOrdinals.get(origin.inputOrdinal);
-        pendingOrdinals.set(origin.inputOrdinal, prior === undefined || prior === id ? id : null);
+        const pidConflict = prior?.processId != null && processId !== null && prior.processId !== processId;
+        if (prior && (prior.id !== id || pidConflict)) {
+          pendingOrdinals.set(inputOrdinal, null);
+        } else if (!prior || (prior.processId === null && processId !== null)) {
+          pendingOrdinals.set(inputOrdinal, { id, processId });
+        }
       }
     }
   }

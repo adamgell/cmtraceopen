@@ -94,6 +94,9 @@ export function resolveOriginRecords(
     if (!Number.isSafeInteger(inputOrdinal) || inputOrdinal < 0) return { kind: "unresolvedInput" };
     const record = index.inputs?.[inputOrdinal];
     if (!record || !agrees(origin, record, identity)) return { kind: "unresolvedInput" };
+    if (origin.processId != null && record.processId != null && origin.processId !== record.processId) {
+      return { kind: "unresolvedInput" };
+    }
     if (recordId === 0) {
       // Native origins preserve explicit zero text separately from a missing XML number.
       if (record.eventRecordId !== 0 || !hasExactTimelineIdentity(record)) return { kind: "unresolvedInput" };

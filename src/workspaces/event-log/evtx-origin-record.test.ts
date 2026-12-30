@@ -74,6 +74,18 @@ describe("archive timeline input positions", () => {
     });
   });
 
+  it.each([
+    [0, 41, false], [41, 0, false], [0, 0, true],
+    [null, 41, true], [41, undefined, true], [41, null, true],
+  ] as const)("checks emitting process %s against submitted process %s at the cited position", (processId, submitted, matches) => {
+    const row = submitted === undefined ? original : { ...original, processId: submitted };
+    const index = buildOriginIndex([row], [row]);
+    const citation = { ...origin, processId };
+    expect(resolveOriginRecords(citation, index)).toEqual(matches
+      ? { kind: "matches", records: [row] } : { kind: "unresolvedInput" });
+    expect(soleRecordForOrigin(citation, index)).toBe(matches ? row : null);
+  });
+
   it("uses an authoritative position even without a usable record number", () => {
     const row = { ...original, eventRecordId: 0, eventRecordIdText: null };
     const unnumbered = { ...origin, recordId: 0, recordIdText: null };
@@ -96,6 +108,14 @@ describe("archive timeline navigation", () => {
     const index = buildOriginIndex([original], [original]);
     expect(resolveOriginRecords(fieldOnly, index)).toEqual({ kind: "matches", records: [original] });
     expect(soleRecordForOrigin(fieldOnly, index)).toBeNull();
+  });
+
+  it("keeps field-only candidates ambiguous across emitting processes", () => {
+    const rows = [{ ...original, processId: 0 }, { ...twin, processId: 41 }];
+    const index = buildOriginIndex(rows, rows);
+    const citation = { ...fieldOnly, processId: 41 };
+    expect(resolveOriginRecords(citation, index)).toEqual({ kind: "matches", records: rows });
+    expect(soleRecordForOrigin(citation, index)).toBeNull();
   });
 
   it("does not select the visible copy when a field competitor is hidden", () => {

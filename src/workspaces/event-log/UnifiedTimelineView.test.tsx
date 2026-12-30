@@ -478,6 +478,26 @@ describe("UnifiedTimelineView", () => {
       expect(container.textContent).not.toContain(message);
     });
 
+    it("withholds a multiline original when the displayed emitting process contradicts the submitted event", () => {
+      const message = `${"x".repeat(8_189)}\nOriginal from process 41`;
+      const inputRecords = [{ ...record, processId: 41, message }];
+      const view = (processId: number) => {
+        const entry = { ...projected, message: `${message.slice(0, 8_189)}…`, messageProjected: false,
+          origin: { ...projected.origin, recordIdText: record.eventRecordIdText, processId } };
+        return <UnifiedTimelineView {...source(entry)} inputRecords={inputRecords} />;
+      };
+      const { rerender } = render(view(41));
+      fireEvent.click(screen.getByRole("button", action));
+      expect(screen.getByRole("region", { name: "Full message" }).textContent).toBe(message);
+
+      rerender(view(42));
+      expect(screen.getByRole("listitem").title).toContain("process 42");
+      const open = screen.queryByRole("button", action);
+      if (open) fireEvent.click(open);
+      expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+      expect(open).toBeNull();
+    });
+
     it("expands a clipped native Message field from the verified event", () => {
       const value = "x".repeat(100) + row.message;
       const message = `Message: ${value.slice(0, 77)}...`;
