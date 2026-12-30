@@ -625,6 +625,9 @@ pub enum UpdateTransactionState {
 pub struct UpdatePhaseRecord {
     pub phase: UpdatePhase,
     pub outcome: UpdateOutcome,
+    /// The client event that supplied this phase, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<u32>,
     pub evidence: IntuneEvidenceRef,
     /// Whether this reading has a usable timestamp.
     pub is_placed: bool,
@@ -638,6 +641,9 @@ pub struct UpdatePhaseRecord {
 pub struct UpdateTransaction {
     pub key: UpdateKey,
     pub state: UpdateTransactionState,
+    /// The placed zero-count detection that still supports a device-wide conclusion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_empty_detection: Option<IntuneEvidenceRef>,
     /// Latest client restart reading, independent of the installation outcome.
     /// None means no reading. Unknown means the latest readings disagree.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -824,6 +830,8 @@ impl UpdateInputCoverage {
                 .is_some_and(|profile| profile.eq_ignore_ascii_case(UPDATES_EXTRACTION_PROFILE))
     }
 
+    /// Reports unknown providers and unmapped event IDs or template versions.
+    /// Unusable records and supplemental parse failures have separate counters.
     pub fn has_unknowns(&self) -> bool {
         self.unknown_provider_events > 0 || self.unmapped_event_ids > 0
     }

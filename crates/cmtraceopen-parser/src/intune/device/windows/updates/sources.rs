@@ -583,8 +583,13 @@ pub fn classify_mdm_event(event: &NormalizedWindowsEvent) -> Option<PolicyObserv
 fn read_mdm_event(
     event: &NormalizedWindowsEvent,
 ) -> Result<Option<PolicyObservation>, EventClassification> {
-    let signal =
-        mdm_event(event.event_id).ok_or(EventClassification::UnmappedEventId(event.event_id))?;
+    // The MDM table models the base templates. Check the version before
+    // interpreting template-specific Message and HexInt fields.
+    let signal = match event.event_version {
+        None | Some(0) => mdm_event(event.event_id),
+        _ => None,
+    }
+    .ok_or(EventClassification::UnmappedEventId(event.event_id))?;
     // Command templates supply a URI in Message5. PolicyManager supplies an area
     // in Message2 and may carry a setting value in Message5.
     let (uris, areas): (&[&str], &[&str]) = match event.event_id {
@@ -678,7 +683,11 @@ fn read_mdm_event(
         // GUID); `Message3` on 813/814 is the enrollment id requesting the merge.
         policy_id: named(&event.named_data, "EnrollmentID").or_else(|| match event.event_id {
             400 | 404 => named(&event.named_data, "Message1"),
-            813 | 814 => named(&event.named_data, "Message3"),
+            813 | 814 => agreed_field(&event.named_data, "Message3", |value| {
+                Some(value.to_owned())
+            })
+            .ok()
+            .flatten(),
             _ => None,
         }),
         value: named(&event.named_data, "Value").or_else(|| match event.event_id {
@@ -697,10 +706,9 @@ fn read_mdm_event(
 pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<PolicyObservation> {
     let node = report
         .setting_uri
-        .clone()
-        .or_else(|| report.setting_id.clone())
-        .or_else(|| report.display_name.clone())?;
-    if !is_update_policy_node(&node) {
+        .as_deref()
+        .or(report.setting_id.as_deref())?;
+    if !is_update_policy_node(node) {
         return None;
     }
 
@@ -734,7 +742,7 @@ pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<Polic
         source: report
             .value
             .as_deref()
-            .and_then(|value| source_hint_from_value(&node, value)),
+            .and_then(|value| source_hint_from_value(node, value)),
         named_data: report.named_data.clone(),
     })
 }

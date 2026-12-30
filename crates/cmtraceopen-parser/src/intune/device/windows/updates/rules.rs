@@ -133,13 +133,23 @@ fn client_evidence(
         }
         // The reducer has resolved same-instant disagreements. Cite the latest
         // placed reading that supports its terminal state.
-        if let Some(record) = transaction.phases.iter().rev().find(|record| {
-            record.is_placed
-                && record.supplemental.is_none()
-                && phases.contains(&record.phase)
-                && record.outcome == outcome
-        }) {
-            evidence.push(record.evidence.clone());
+        let reference = if transaction_state == UpdateTransactionState::NoApplicableUpdate {
+            transaction.active_empty_detection.as_ref()
+        } else {
+            transaction
+                .phases
+                .iter()
+                .rev()
+                .find(|record| {
+                    record.is_placed
+                        && record.supplemental.is_none()
+                        && phases.contains(&record.phase)
+                        && record.outcome == outcome
+                })
+                .map(|record| &record.evidence)
+        };
+        if let Some(reference) = reference {
+            evidence.push(reference.clone());
             // A pooled finding cannot be stronger than any transaction it cites.
             use IntuneFindingConfidence::{High, Low, Medium};
             confidence = match (confidence, &transaction.confidence) {
@@ -253,20 +263,25 @@ fn push_policy_delivery_failed(snapshot: &UpdateSnapshot, findings: &mut Vec<Int
     if snapshot.policy_chain.state != PolicyChainState::DeliveryFailed {
         return;
     }
-    let evidence = policy_evidence(snapshot, PolicySignal::DeliveryFailed);
-    if evidence.is_empty() {
+    let failed = super::reducer::policy_delivery(&snapshot.policy_chain.observations).failed;
+    let Some(first) = failed.first() else {
         return;
-    }
-    let error = snapshot
-        .policy_chain
-        .observations
+    };
+    let evidence = failed
         .iter()
-        .find(|observation| observation.signal == PolicySignal::DeliveryFailed)
-        .filter(|observation| {
-            observation.context.sensitivity
-                != crate::intune::evidence::IntuneSensitivity::Restricted
+        .map(|reading| reading.context.evidence_ref.clone())
+        .collect();
+    let error = first
+        .error
+        .as_ref()
+        .filter(|_| {
+            failed.iter().all(|reading| {
+                reading.context.sensitivity
+                    != crate::intune::evidence::IntuneSensitivity::Restricted
+                    && reading.error == first.error
+            })
         })
-        .and_then(|observation| observation.error.clone());
+        .cloned();
     findings.push(finding(
         format!("{POLICY_FINDING_PREFIX}/delivery-failed"),
         IntuneFindingSeverity::Error,
@@ -438,7 +453,11 @@ fn push_policy_applied(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFindi
     if snapshot.policy_chain.state != PolicyChainState::Applied {
         return;
     }
-    let evidence = policy_evidence(snapshot, PolicySignal::Applied);
+    let evidence: Vec<_> = super::reducer::policy_delivery(&snapshot.policy_chain.observations)
+        .applied
+        .into_iter()
+        .map(|reading| reading.context.evidence_ref.clone())
+        .collect();
     if evidence.is_empty() {
         return;
     }
@@ -734,7 +753,9 @@ fn push_reporting_mismatch(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneF
                 true
             }
             (
-                UpdateTransactionState::RebootPending | UpdateTransactionState::InProgress,
+                UpdateTransactionState::RebootPending
+                | UpdateTransactionState::InProgress
+                | UpdateTransactionState::Deferred,
                 ServiceReportedState::Pending,
             ) => true,
             // An unrecognized service vocabulary value is not a disagreement.

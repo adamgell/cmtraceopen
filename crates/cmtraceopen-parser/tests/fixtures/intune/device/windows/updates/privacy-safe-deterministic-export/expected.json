@@ -79,7 +79,7 @@
     }
   ],
   "assertions": [
-    "the default export carries no policy value and no file path",
-    "Microsoft-defined identifiers survive the export because they name no one"
+    "the serialized snapshot retains the fixture's original WSUS value",
+    "reducing the same evidence bundle twice produces identical serialized snapshots"
   ]
 }

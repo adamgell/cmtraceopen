@@ -2331,6 +2331,308 @@ fn a_wsus_url_alone_does_not_establish_active_redirection() {
     );
     assert_eq!(scanned.linkage.state, ChainLinkState::NotLinked);
 }
+fn selector_retry_bundle() -> UpdateEvidenceBundle {
+    let mut bundle = policy_delivery_retry_bundle();
+    bundle.device.expected_update_source = Some(UpdateSource::Wsus);
+    for report in &mut bundle.setting_reports {
+        report.setting_uri = Some(
+            "./Device/Vendor/MSFT/Policy/Config/Update/SetPolicyDrivenUpdateSourceForQualityUpdates"
+                .into(),
+        );
+        report.setting_id = None;
+        report.value = Some("0".into());
+    }
+    bundle
+}
+
+fn assert_retry_selector(mut bundle: UpdateEvidenceBundle, known: bool) {
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        let source = &snapshot.policy_chain.effective_source;
+        assert_eq!(source.scanned, None);
+        assert_eq!(
+            source.configured,
+            known.then_some(UpdateSource::WindowsUpdateForBusiness)
+        );
+        assert_eq!(source.matches_expectation, known.then_some(false));
+        assert_eq!(
+            snapshot
+                .findings
+                .iter()
+                .any(|finding| finding.finding_id.ends_with("/effective-source-mismatch")),
+            known
+        );
+        bundle.setting_reports.reverse();
+    }
+}
+
+#[test]
+fn a_capped_selector_failure_only_blocks_an_earlier_choice() {
+    let mut bundle = selector_retry_bundle();
+    bundle.setting_reports[0].context.access_state = IntuneAccessState::Capped;
+    assert_retry_selector(bundle.clone(), true);
+
+    let [failed, applied] = bundle.setting_reports.as_mut_slice() else {
+        panic!("expected a failure and a retry");
+    };
+    std::mem::swap(
+        &mut failed.context.source_timestamp,
+        &mut applied.context.source_timestamp,
+    );
+    let capped = failed.context.evidence_ref.clone();
+    let snapshot = analyze_fixture(&bundle);
+    assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+    assert!(!snapshot.policy_chain.evidence.contains(&capped));
+    assert!(!snapshot
+        .policy_chain
+        .effective_source
+        .configured_evidence
+        .contains(&capped));
+    assert_retry_selector(bundle, false);
+}
+
+fn later_excluded_selector_failures() -> [UpdateEvidenceBundle; 5] {
+    use IntuneAccessState::{Available, Capped, PermissionDenied};
+    use IntuneParseState::{Malformed, Parsed, Raw, Unsupported};
+
+    [
+        (Available, Malformed),
+        (Available, Raw),
+        (Available, Unsupported),
+        (PermissionDenied, Parsed),
+        (Capped, Malformed),
+    ]
+    .map(|(access, parse)| {
+        let mut bundle = selector_retry_bundle();
+        let failed = &mut bundle.setting_reports[0];
+        failed.context.access_state = access;
+        failed.context.parse_state = parse;
+        let time = failed.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T02:00:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        bundle
+    })
+}
+
+#[test]
+fn a_later_excluded_setting_failure_withholds_delivery_without_proving_failure() {
+    for mut bundle in later_excluded_selector_failures() {
+        let excluded = bundle.setting_reports[0].context.evidence_ref.clone();
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            assert_eq!(snapshot.input_coverage.unusable_records, 1);
+            assert!(snapshot
+                .input_coverage
+                .unusable_evidence
+                .contains(&excluded));
+            assert_eq!(snapshot.policy_chain.observations.len(), 1);
+            assert!(!snapshot.policy_chain.evidence.contains(&excluded));
+            assert_eq!(
+                snapshot.policy_chain.state,
+                PolicyChainState::InsufficientEvidence
+            );
+            assert!(!snapshot.findings.iter().any(|f| {
+                f.finding_id.starts_with(POLICY_FINDING_PREFIX)
+                    && (f.finding_id.ends_with("/applied")
+                        || f.finding_id.ends_with("/delivery-failed")
+                        || f.evidence.contains(&excluded))
+            }));
+            bundle.setting_reports.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_later_excluded_setting_failure_withholds_the_configured_source() {
+    for bundle in later_excluded_selector_failures() {
+        let excluded = &bundle.setting_reports[0].context.evidence_ref;
+        let source = analyze_fixture(&bundle).policy_chain.effective_source;
+        assert!(!source.configured_evidence.contains(excluded));
+        assert_retry_selector(bundle, false);
+    }
+}
+
+#[test]
+fn an_earlier_or_unrelated_malformed_failure_preserves_the_applied_selector() {
+    let mut earlier = selector_retry_bundle();
+    earlier.setting_reports[0].context.parse_state = IntuneParseState::Malformed;
+    let mut unrelated = earlier.clone();
+    let other = &mut unrelated.setting_reports[0];
+    other.setting_uri = Some(
+        "./Device/Vendor/MSFT/Policy/Config/Update/SetPolicyDrivenUpdateSourceForFeatureUpdates"
+            .into(),
+    );
+    let time = other.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    for bundle in [earlier, unrelated] {
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(snapshot.policy_chain.state, PolicyChainState::Applied);
+        assert_eq!(
+            cited_evidence(&snapshot, &format!("{POLICY_FINDING_PREFIX}/applied")),
+            ["applied-retry"]
+        );
+        assert_retry_selector(bundle, true);
+    }
+}
+
+#[test]
+fn a_tied_delivery_failure_withholds_the_configured_selector() {
+    let mut bundle = selector_retry_bundle();
+    bundle.setting_reports[0].context.source_timestamp =
+        bundle.setting_reports[1].context.source_timestamp.clone();
+    assert_retry_selector(bundle, false);
+}
+
+#[test]
+fn an_undated_delivery_failure_withholds_the_configured_selector() {
+    let mut bundle = selector_retry_bundle();
+    bundle.setting_reports[0].context.source_timestamp = None;
+    assert_retry_selector(bundle, false);
+}
+
+#[test]
+fn an_undated_unreadable_applied_selector_disputes_a_dated_choice() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    let mut bundle = selector_retry_bundle();
+    let unreadable = &mut bundle.setting_reports[0];
+    unreadable.outcome = NormalizedSettingOutcome::Applied;
+    unreadable.error = None;
+    unreadable.value = Some("unreadable".into());
+    unreadable.context.source_timestamp = None;
+    assert_retry_selector(bundle, false);
+}
+
+#[test]
+fn a_later_success_or_a_failure_on_another_selector_preserves_the_choice() {
+    assert_retry_selector(selector_retry_bundle(), true);
+    let mut bundle = selector_retry_bundle();
+    let other = &mut bundle.setting_reports[0];
+    other.context.source_timestamp = None;
+    other.setting_uri = Some(
+        "./Device/Vendor/MSFT/Policy/Config/Update/SetPolicyDrivenUpdateSourceForFeatureUpdates"
+            .into(),
+    );
+    assert_retry_selector(bundle, true);
+}
+
+#[test]
+fn an_unreadable_applied_source_selector_blocks_the_old_choice_until_restored() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    let mut bundle = privacy_setting_reports();
+    bundle.events.clear();
+    bundle.registry_facts.clear();
+    bundle.device.expected_update_source = Some(UpdateSource::Wsus);
+    let mut report = bundle.setting_reports.remove(0);
+    bundle.setting_reports.clear();
+    report.setting_uri = Some(
+        "./Device/Vendor/MSFT/Policy/Config/Update/SetPolicyDrivenUpdateSourceForQualityUpdates"
+            .into(),
+    );
+    report.setting_id = None;
+    report.named_data.clear();
+    report.outcome = NormalizedSettingOutcome::Applied;
+    report.context.source_timestamp = single_install_event().events[0]
+        .context
+        .source_timestamp
+        .clone();
+    for (step, value) in ["0", "unreadable", "0"].into_iter().enumerate() {
+        report.context.evidence_ref.evidence_id = format!("selector-{step}");
+        let time = report.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = format!("2026-07-31T00:00:0{step}Z");
+        time.normalized_utc = Some(time.raw_text.clone());
+        report.value = Some(value.into());
+        bundle.setting_reports.push(report.clone());
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let source = &snapshot.policy_chain.effective_source;
+            let known = value == "0";
+            assert_eq!(
+                source.configured,
+                known.then_some(UpdateSource::WindowsUpdateForBusiness),
+                "step {step}"
+            );
+            assert_eq!(source.matches_expectation, known.then_some(false));
+            assert_eq!(
+                snapshot
+                    .findings
+                    .iter()
+                    .any(|finding| finding.finding_id.ends_with("/effective-source-mismatch")),
+                known
+            );
+            bundle.setting_reports.reverse();
+        }
+    }
+}
+
+#[test]
+fn unsupported_mdm_template_versions_preserve_coverage_without_policy_verdicts() {
+    for (scenario, id, supported) in [
+        ("reboot-pending", 814, PolicyChainState::Applied),
+        (
+            "csp-policy-delivery-failure",
+            404,
+            PolicyChainState::DeliveryFailed,
+        ),
+    ] {
+        let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+        let mut bundle = build_bundle(scenario, &manifest);
+        bundle.events.retain(|event| event.event_id == id);
+        bundle.setting_reports.clear();
+        bundle.registry_facts.clear();
+        assert_eq!(bundle.events.len(), 1);
+        assert_eq!(analyze_fixture(&bundle).policy_chain.state, supported);
+        for version in [99, 255] {
+            bundle.events[0].event_version = Some(version);
+            let snapshot = analyze_fixture(&bundle);
+            assert!(
+                !matches!(
+                    snapshot.policy_chain.state,
+                    PolicyChainState::Applied | PolicyChainState::DeliveryFailed
+                ),
+                "event {id} version {version}"
+            );
+            assert_eq!(snapshot.input_coverage.unmapped_event_ids, 1);
+            assert_eq!(snapshot.input_coverage.unmapped_event_id_list, [id]);
+            assert_eq!(
+                cited_evidence(&snapshot, "intune/windows/updates/evidence/unknown-schema"),
+                [bundle.events[0].context.evidence_ref.evidence_id.clone()]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_setting_display_name_alone_cannot_establish_update_policy_failure() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    let mut bundle = privacy_setting_reports();
+    bundle.setting_reports.truncate(1);
+    let report = &mut bundle.setting_reports[0];
+    report.setting_id = None;
+    report.policy_id = None;
+    report.display_name = Some("WindowsUpdate".into());
+    report.named_data.clear();
+    report.value = None;
+    report.outcome = NormalizedSettingOutcome::Failed;
+    assert_eq!(
+        analyze_fixture(&bundle).policy_chain.state,
+        PolicyChainState::DeliveryFailed
+    );
+    bundle.setting_reports[0].setting_uri = None;
+    let snapshot = analyze_fixture(&bundle);
+    assert_ne!(
+        snapshot.policy_chain.state,
+        PolicyChainState::DeliveryFailed
+    );
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|finding| finding.finding_id.ends_with("/policy/delivery-failed")));
+}
+
 #[test]
 fn simultaneous_opposing_registry_values_cannot_choose_a_configured_service() {
     use cmtraceopen_parser::intune::device::windows::updates::{ChainLinkState, WSUS_POLICY_KEY};
@@ -2988,6 +3290,110 @@ fn later_install_success_must_link_to_every_earlier_failure() {
             }
         }
     }
+}
+
+#[test]
+fn pending_restart_cannot_clear_a_later_capped_install_failure() {
+    let mut bundle = install_with_later_capped_failure();
+    let failure = bundle.events.pop().unwrap();
+    let mut restart = bundle.events[0].clone();
+    restart.event_id = 21;
+    restart.event_version = None;
+    restart.context.evidence_ref.evidence_id = "wu-21".into();
+    bundle.events.push(restart);
+    assert_eq!(
+        analyze_fixture(&bundle).update_chain.transactions[0].state,
+        UpdateTransactionState::RebootPending
+    );
+    bundle.events.push(failure);
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        let chain = &snapshot.update_chain;
+        assert_eq!(chain.reboot_pending, Some(true));
+        assert_eq!(snapshot.input_coverage.unusable_records, 1);
+        assert_eq!(
+            chain.transactions[0].state,
+            UpdateTransactionState::InsufficientEvidence
+        );
+        assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+        assert_eq!(
+            cited_evidence(
+                &snapshot,
+                &format!("{UPDATE_FINDING_PREFIX}/reboot-pending")
+            ),
+            ["wu-21"]
+        );
+        bundle.events.reverse();
+    }
+}
+
+#[test]
+fn a_deferred_update_agrees_with_a_pending_service_report() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        ServiceReportedState, NAMED_DEFERRAL_REASON,
+    };
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 19);
+    let event = &mut bundle.events[0];
+    event.event_id = 43;
+    event.context.evidence_ref.evidence_id = "wu-43".into();
+    event.named_data.push(IntuneNamedValue {
+        name: NAMED_DEFERRAL_REASON.into(),
+        value: "ActiveHoursHold".into(),
+    });
+    bundle.service_reports[0].state = ServiceReportedState::Pending;
+    let snapshot = analyze_fixture(&bundle);
+    let tx = &snapshot.update_chain.transactions[0];
+    assert_eq!(tx.state, UpdateTransactionState::Deferred);
+    assert_eq!(tx.service_state, Some(ServiceReportedState::Pending));
+    assert_eq!(tx.service_evidence.len(), 1);
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.contains("/reporting-mismatch/")));
+}
+
+#[test]
+fn keyed_adapter_applicability_cannot_establish_an_empty_device_scan() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE, NAMED_UPDATE_GUID,
+    };
+    let mut bundle = failed_and_empty_scans();
+    bundle.events.retain(|event| event.event_id == 26);
+    let finding = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    let empty = analyze_fixture(&bundle);
+    assert_eq!(
+        empty.update_chain.state,
+        UpdateChainState::NoApplicableUpdate
+    );
+    assert_eq!(cited_evidence(&empty, &finding), ["wu-26"]);
+
+    let event = &mut bundle.events[0];
+    event.event_id = 9999;
+    event.event_version = None;
+    event.message = None;
+    event.context.evidence_ref.evidence_id = "adapter-one-update".into();
+    event.named_data = [
+        (NAMED_UPDATE_GUID, "{aaaaaaaa-0000-0000-0000-000000000001}"),
+        (NAMED_ADAPTER_PHASE, "applicability"),
+        (NAMED_ADAPTER_OUTCOME, "notApplicable"),
+    ]
+    .into_iter()
+    .map(|(name, value)| IntuneNamedValue {
+        name: name.into(),
+        value: value.into(),
+    })
+    .collect();
+    let snapshot = analyze_fixture(&bundle);
+    let chain = &snapshot.update_chain;
+    assert_eq!(
+        chain.transactions[0].state,
+        UpdateTransactionState::NoApplicableUpdate
+    );
+    assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+    assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding));
 }
 
 #[test]
@@ -4917,6 +5323,184 @@ fn failed_and_empty_scans() -> UpdateEvidenceBundle {
 }
 
 #[test]
+fn keyed_applicability_cannot_revive_a_superseded_empty_detection() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_UPDATE_COUNT, NAMED_UPDATE_GUID,
+    };
+    let mut bundle = adapter_applicability_and_empty_detection();
+    for event in &mut bundle.events {
+        event.named_data.push(IntuneNamedValue {
+            name: NAMED_UPDATE_GUID.into(),
+            value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+        });
+    }
+    let mut positive = bundle.events[1].clone();
+    positive.context.evidence_ref.evidence_id = "positive-count".into();
+    positive
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_COUNT)
+        .unwrap()
+        .value = "1".into();
+    bundle.events.push(positive);
+    let finding = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    for (zero_hour, active) in [(3, true), (1, false), (2, false)] {
+        for (event, hour) in bundle.events.iter_mut().zip([4, zero_hour, 2]) {
+            let time = event.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = format!("2026-07-31T{hour:02}:00:00Z");
+            time.normalized_utc = Some(time.raw_text.clone());
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("expected one keyed transaction");
+            };
+            assert_eq!(tx.phases.len(), 3);
+            assert_eq!(tx.state, UpdateTransactionState::NoApplicableUpdate);
+            let wire = serde_json::to_value(tx).unwrap();
+            let expected = active.then(|| {
+                let source = &bundle.events[1].context.evidence_ref;
+                let reference = serde_json::to_value(source).unwrap();
+                assert_eq!(reference["evidenceId"], "wu-26");
+                reference
+            });
+            assert_eq!(wire.get("activeEmptyDetection"), expected.as_ref());
+            if active {
+                assert_eq!(
+                    snapshot.update_chain.state,
+                    UpdateChainState::NoApplicableUpdate
+                );
+                assert_eq!(cited_evidence(&snapshot, &finding), ["wu-26"]);
+            } else {
+                assert_eq!(
+                    snapshot.update_chain.state,
+                    UpdateChainState::InsufficientEvidence,
+                    "zero_hour={zero_hour}"
+                );
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding));
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn keyed_applicability_cannot_revive_an_empty_detection_after_scan_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+    let mut bundle = adapter_applicability_and_empty_detection();
+    bundle
+        .events
+        .push(failed_and_empty_scans().events.remove(0));
+    for event in &mut bundle.events {
+        event.named_data.push(IntuneNamedValue {
+            name: NAMED_UPDATE_GUID.into(),
+            value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+        });
+    }
+    let finding = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    for (zero_hour, active) in [(3, true), (2, false), (1, false)] {
+        for (event, hour) in bundle.events.iter_mut().zip([4, zero_hour, 2]) {
+            let time = event.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = format!("2026-07-31T{hour:02}:00:00Z");
+            time.normalized_utc = Some(time.raw_text.clone());
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let [tx] = snapshot.update_chain.transactions.as_slice() else {
+                panic!("expected one keyed transaction");
+            };
+            assert_eq!(tx.phases.len(), 3);
+            assert_eq!(
+                snapshot.update_chain.state == UpdateChainState::NoApplicableUpdate,
+                active,
+                "zero_hour={zero_hour}"
+            );
+            assert_eq!(
+                tx.active_empty_detection.as_ref(),
+                active.then_some(&bundle.events[1].context.evidence_ref)
+            );
+            if active {
+                assert_eq!(cited_evidence(&snapshot, &finding), ["wu-26"]);
+            } else {
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding));
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
+fn adapter_applicability_and_empty_detection() -> UpdateEvidenceBundle {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE,
+    };
+    let mut bundle = failed_and_empty_scans();
+    let adapter = &mut bundle.events[0];
+    adapter.event_id = 9999;
+    adapter.event_version = None;
+    adapter.context.evidence_ref.evidence_id = "adapter-applicability".into();
+    adapter.message = None;
+    adapter.named_data = [
+        (NAMED_ADAPTER_PHASE, "applicability"),
+        (NAMED_ADAPTER_OUTCOME, "notApplicable"),
+    ]
+    .into_iter()
+    .map(|(name, value)| IntuneNamedValue {
+        name: name.into(),
+        value: value.into(),
+    })
+    .collect();
+    bundle
+}
+
+#[test]
+fn empty_detection_cites_only_the_scan_beside_keyed_adapter_applicability() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+    let mut bundle = adapter_applicability_and_empty_detection();
+    bundle.events[0].named_data.push(IntuneNamedValue {
+        name: NAMED_UPDATE_GUID.into(),
+        value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
+    });
+    let snapshot = analyze_fixture(&bundle);
+    assert_eq!(
+        snapshot.update_chain.state,
+        UpdateChainState::NoApplicableUpdate
+    );
+    let tx = &snapshot.update_chain.transactions[0];
+    assert_eq!(tx.state, UpdateTransactionState::NoApplicableUpdate);
+    assert_eq!(tx.phases[0].evidence.evidence_id, "adapter-applicability");
+    assert_eq!(
+        cited_evidence(
+            &snapshot,
+            &format!("{UPDATE_FINDING_PREFIX}/no-applicable-update")
+        ),
+        ["wu-26"]
+    );
+    let wire = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(
+        wire["updateChain"]["transactions"][0]["phases"][0]["eventId"],
+        9999
+    );
+}
+
+#[test]
+fn unkeyed_adapter_applicability_without_a_count_cannot_establish_an_empty_scan() {
+    let mut bundle = adapter_applicability_and_empty_detection();
+    bundle.events.retain(|event| event.event_id == 9999);
+    let snapshot = analyze_fixture(&bundle);
+    let chain = &snapshot.update_chain;
+    assert_eq!(chain.unkeyed_observations.len(), 1);
+    assert_eq!(
+        chain.unkeyed_observations[0].phase,
+        UpdatePhase::Applicability
+    );
+    assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/no-applicable-update")));
+}
+
+#[test]
 fn unplaced_device_scans_are_retained_without_deciding_the_chain() {
     use cmtraceopen_parser::intune::device::windows::updates::UpdateOutcome;
 
@@ -5981,6 +6565,262 @@ fn restricted_policy_delivery_errors_keep_the_failure_and_its_evidence() {
             finding.finding_id == format!("{POLICY_FINDING_PREFIX}/delivery-failed")
                 && finding.evidence.contains(&failure.context.evidence_ref)
         }));
+    }
+}
+
+fn mdm_failure_then_application() -> UpdateEvidenceBundle {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_ERROR_CODE;
+    use cmtraceopen_parser::intune::normalized::NormalizedEventLevel;
+
+    let scenario = "reboot-pending";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 814);
+    bundle.setting_reports.clear();
+    bundle.registry_facts.clear();
+    assert_eq!(bundle.events.len(), 1);
+    let mut later = bundle.events[0].clone();
+    let failed = &mut bundle.events[0];
+    failed.level = NormalizedEventLevel::Error;
+    failed.named_data.push(IntuneNamedValue {
+        name: NAMED_ERROR_CODE.into(),
+        value: "0x80070005".into(),
+    });
+    later.context.evidence_ref.evidence_id = "mdm-814-later".into();
+    later.record_id = Some(12);
+    later.context.provenance.record_number = Some(12);
+    later.context.provenance.event.as_mut().unwrap().record_id = Some(12);
+    let time = later.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T01:16:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    bundle.events.push(later);
+    bundle
+}
+
+#[test]
+fn a_later_mdm_activity_cannot_clear_an_enrollment_peers_failure() {
+    let mut bundle = mdm_failure_then_application();
+    bundle.events[0].activity_id = Some("{aaaaaaaa-0000-0000-0000-000000000001}".into());
+    bundle.events[1].activity_id = Some("{bbbbbbbb-0000-0000-0000-000000000002}".into());
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(snapshot.policy_chain.observations.len(), 2);
+        assert_eq!(
+            snapshot.policy_chain.state,
+            PolicyChainState::DeliveryFailed
+        );
+        assert_eq!(
+            cited_evidence(
+                &snapshot,
+                &format!("{POLICY_FINDING_PREFIX}/delivery-failed")
+            ),
+            ["mdm-814"]
+        );
+        bundle.events.reverse();
+    }
+}
+
+#[test]
+fn contradictory_mdm_enrollment_fields_cannot_clear_a_failure_in_either_order() {
+    let mut bundle = mdm_failure_then_application();
+    bundle.events[1].named_data.push(IntuneNamedValue {
+        name: "Message3".into(),
+        value: "00000000-0000-0000-0000-0000000000e2".into(),
+    });
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(
+            snapshot.policy_chain.state,
+            PolicyChainState::DeliveryFailed
+        );
+        assert_eq!(
+            cited_evidence(
+                &snapshot,
+                &format!("{POLICY_FINDING_PREFIX}/delivery-failed")
+            ),
+            ["mdm-814"]
+        );
+        bundle.events[1].named_data.reverse();
+    }
+}
+
+#[test]
+fn a_later_capped_setting_failure_blocks_only_the_matching_applied_retry() {
+    for (later, same_setting, expected) in [
+        (false, true, PolicyChainState::Applied),
+        (true, false, PolicyChainState::Applied),
+        (true, true, PolicyChainState::InsufficientEvidence),
+    ] {
+        let mut bundle = policy_delivery_retry_bundle();
+        let mut capped = bundle.setting_reports[0].clone();
+        capped.context.access_state = IntuneAccessState::Capped;
+        capped.context.evidence_ref.evidence_id = "capped-setting".into();
+        if later {
+            let time = capped.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = "2026-07-31T02:00:00Z".into();
+            time.normalized_utc = Some(time.raw_text.clone());
+        }
+        if !same_setting {
+            capped.setting_uri = Some(
+                "./Device/Vendor/MSFT/Policy/Config/Update/SetPolicyDrivenUpdateSourceForQualityUpdates"
+                    .into(),
+            );
+        }
+        let excluded = capped.context.evidence_ref.clone();
+        bundle.setting_reports.push(capped);
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            assert_eq!(snapshot.input_coverage.unusable_records, 1);
+            assert!(snapshot
+                .input_coverage
+                .unusable_evidence
+                .contains(&excluded));
+            assert!(!snapshot.policy_chain.evidence.contains(&excluded));
+            assert_eq!(
+                cited_evidence(
+                    &snapshot,
+                    &format!("{EVIDENCE_FINDING_PREFIX}/unusable-records")
+                ),
+                ["capped-setting"]
+            );
+            assert_eq!(
+                snapshot.policy_chain.state, expected,
+                "later={later}, same_setting={same_setting}"
+            );
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/delivery-failed")));
+            let applied = format!("{POLICY_FINDING_PREFIX}/applied");
+            if expected == PolicyChainState::Applied {
+                assert_eq!(cited_evidence(&snapshot, &applied), ["applied-retry"]);
+            } else {
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == applied));
+            }
+            bundle.setting_reports.reverse();
+        }
+    }
+}
+
+fn policy_delivery_retry_bundle() -> UpdateEvidenceBundle {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    let mut bundle = privacy_setting_reports();
+    let mut failed = bundle.setting_reports[0].clone();
+    failed.named_data.clear();
+    failed.outcome = NormalizedSettingOutcome::Failed;
+    failed.context.evidence_ref.evidence_id = "failed-setting".into();
+    let (policy, _, _) = analyze("policy-applied-update-installed-no-observed-restart");
+    let mut time = policy.policy_chain.observations[0]
+        .context
+        .source_timestamp
+        .clone()
+        .unwrap();
+    time.raw_text = "2026-07-31T01:14:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    failed.context.source_timestamp = Some(time.clone());
+
+    let mut retry = failed.clone();
+    retry.outcome = NormalizedSettingOutcome::Applied;
+    retry.error = None;
+    retry.context.evidence_ref.evidence_id = "applied-retry".into();
+    time.raw_text = "2026-07-31T01:16:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    retry.context.source_timestamp = Some(time);
+    bundle.setting_reports = vec![failed, retry];
+    bundle
+}
+
+#[test]
+fn policy_delivery_retry_supersedes_the_earlier_failure_but_keeps_its_history() {
+    let mut bundle = policy_delivery_retry_bundle();
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(snapshot.policy_chain.observations.len(), 2);
+        assert_eq!(snapshot.policy_chain.evidence.len(), 2);
+        assert_eq!(snapshot.policy_chain.state, PolicyChainState::Applied);
+        assert_eq!(
+            cited_evidence(&snapshot, &format!("{POLICY_FINDING_PREFIX}/applied")),
+            ["applied-retry"]
+        );
+        assert!(!snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with("/delivery-failed")));
+        bundle.setting_reports.reverse();
+    }
+}
+
+#[test]
+fn policy_delivery_retry_leaves_only_the_other_settings_failure_active() {
+    let mut bundle = policy_delivery_retry_bundle();
+    let mut other = bundle.setting_reports[0].clone();
+    other.context.evidence_ref.evidence_id = "other-failure".into();
+    other.setting_uri = Some(
+        "./Device/Vendor/MSFT/Policy/Config/Update/SetPolicyDrivenUpdateSourceForQualityUpdates"
+            .into(),
+    );
+    other.setting_id = None;
+    other.error = None;
+    assert_ne!(other.setting_uri, bundle.setting_reports[0].setting_uri);
+    bundle.setting_reports.push(other);
+    let resolved = &mut bundle.setting_reports[0];
+    resolved.context.sensitivity = IntuneSensitivity::Public;
+    resolved.error = Some(IntuneErrorCode {
+        raw: "0x80070005".into(),
+        hex: Some("0x80070005".into()),
+        decimal: None,
+    });
+    let id = format!("{POLICY_FINDING_PREFIX}/delivery-failed");
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(snapshot.policy_chain.observations.len(), 3);
+        assert_eq!(
+            snapshot.policy_chain.state,
+            PolicyChainState::DeliveryFailed
+        );
+        assert_eq!(cited_evidence(&snapshot, &id), ["other-failure"]);
+        let finding = snapshot
+            .findings
+            .iter()
+            .find(|f| f.finding_id == id)
+            .unwrap();
+        assert!(!finding.summary.contains("0x80070005"));
+        bundle.setting_reports.reverse();
+    }
+}
+
+#[test]
+fn policy_delivery_retry_needs_a_strictly_later_instant_to_resolve_a_conflict() {
+    for missing in [None, Some(0usize), Some(1)] {
+        let mut bundle = policy_delivery_retry_bundle();
+        bundle.setting_reports[1].context.source_timestamp =
+            bundle.setting_reports[0].context.source_timestamp.clone();
+        if let Some(index) = missing {
+            bundle.setting_reports[index].context.source_timestamp = None;
+        }
+        for id in ["applied-retry", "z-retry"] {
+            bundle.setting_reports[1].context.evidence_ref.evidence_id = id.into();
+            for _ in 0..2 {
+                let snapshot = analyze_fixture(&bundle);
+                assert_eq!(snapshot.policy_chain.observations.len(), 2);
+                assert_eq!(snapshot.policy_chain.evidence.len(), 2);
+                assert_eq!(
+                    snapshot.policy_chain.state,
+                    PolicyChainState::InsufficientEvidence,
+                    "missing={missing:?}, id={id}"
+                );
+                assert_ne!(
+                    snapshot.policy_chain.confidence,
+                    IntuneFindingConfidence::High
+                );
+                assert!(!snapshot.findings.iter().any(|f| {
+                    f.finding_id == format!("{POLICY_FINDING_PREFIX}/applied")
+                        || f.finding_id == format!("{POLICY_FINDING_PREFIX}/delivery-failed")
+                }));
+                bundle.setting_reports.reverse();
+            }
+        }
     }
 }
 
