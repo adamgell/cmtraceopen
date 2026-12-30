@@ -975,6 +975,18 @@ describe("lane geometry at a measured width", () => {
     });
   });
 
+  it("keeps same-year labels compact but gives each clock its full hover timestamp", () => {
+    pinAxisClock();
+    drawAt(exactPlot({ window: { startMs: T0, endMs: T0 + 4 * 60_000 } }), 1_200);
+    const ticks = document.querySelectorAll<HTMLElement>("[data-axis] > span");
+    expect(ticks).toHaveLength(5);
+    ticks.forEach((tick, index) => {
+      const clock = `10:${20 + index}:00`;
+      expect(tick).toHaveTextContent(new RegExp(`^${clock}$`));
+      expect.soft(tick).toHaveAttribute("title", `Oct 6 2026 ${clock}`);
+    });
+  });
+
   it("shows each distinct UTC clock once at the endpoints of a 1 ms window", () => {
     pinAxisClock();
     drawAt(exactPlot({ window: { startMs: T0, endMs: T0 + 1 } }), 1_200);
