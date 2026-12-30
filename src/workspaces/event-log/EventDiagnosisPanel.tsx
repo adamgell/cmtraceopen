@@ -126,6 +126,7 @@ interface EventDiagnosisPanelProps {
   scopeLogCount?: number;
   /** Loaded event count for comparison when only event criteria narrowed the diagnosis. */
   loadedCount?: number;
+  disputedArchiveOrdinals?: ReadonlySet<number>;
   /** Open a verified archive citation if its submitted row is still visible. */
   onShowArchiveRecord?: (record: EvtxRecord) => boolean;
   /** Narrow the view to the loaded events named by a finding. */
@@ -337,6 +338,7 @@ function FindingCard({
   scope,
   onFilter,
   records,
+  disputedArchiveOrdinals,
   onShowArchiveRecord,
 }: {
   finding: DiagnosisFinding;
@@ -348,6 +350,7 @@ function FindingCard({
   scope: FindingScope | null;
   onFilter?: (finding: DiagnosisFinding, scope: FindingScope) => void;
   records?: readonly EvtxRecord[];
+  disputedArchiveOrdinals?: ReadonlySet<number>;
   onShowArchiveRecord?: EventDiagnosisPanelProps["onShowArchiveRecord"];
 }) {
   const [checksExpanded, setChecksExpanded] = useState(false);
@@ -444,7 +447,7 @@ function FindingCard({
           {shownEvidence.map((item, index) => {
             const label = evidenceLabel(item, includeOrigin);
             const target = item.kind === "textLog" && records && onShowArchiveRecord
-              ? archiveRecordForEvidence(item.value, records) : null;
+              ? archiveRecordForEvidence(item.value, records, disputedArchiveOrdinals) : null;
             return (
               <div key={index}>
                 {label}
@@ -1114,6 +1117,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   scopeTextCount,
   scopeLogCount = 0,
   loadedCount,
+  disputedArchiveOrdinals,
   onShowArchiveRecord,
   onFilterToFinding,
   onFilterToEventId,
@@ -1259,6 +1263,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
               scope={onFilterToFinding && records ? scopeForFinding(finding, records, engineBounded) : null}
               onFilter={onFilterToFinding}
               records={records}
+              disputedArchiveOrdinals={disputedArchiveOrdinals}
               onShowArchiveRecord={onShowArchiveRecord}
             />
           ))}

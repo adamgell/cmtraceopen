@@ -41,6 +41,7 @@ import {
   EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
 } from "./evtx-timeline-paging";
+import type { EvtxRecord } from "./types";
 import {
   timelineOriginId,
   type TimelineCorrelationEdge,
@@ -375,6 +376,7 @@ export function conflictingOriginIds(
   pendingOrdinals?: LoadedLinkedItems["pendingOrdinals"],
   disputedOrdinals: Set<number> = new Set(),
   owners: Map<number, OrdinalOwner> = new Map(),
+  submitted?: readonly EvtxRecord[],
 ) {
   const seen = new Set<string>();
   const conflicts = new Set<string>();
@@ -392,7 +394,8 @@ export function conflictingOriginIds(
   // Remember only the first owner per position. Replaying a page keeps the same owner.
   function claim(ordinal: number, id: string | null, kind: OrdinalOwner["kind"]) {
     const prior = owners.get(ordinal);
-    if (id === null || (prior && (prior.id !== id || prior.kind !== kind))) {
+    const eventClaimsArchive = kind !== "archive" && submitted?.[ordinal]?.originKind === "log";
+    if (id === null || eventClaimsArchive || (prior && (prior.id !== id || prior.kind !== kind))) {
       disputedOrdinals.add(ordinal);
     } else if (!prior) {
       owners.set(ordinal, { id, kind });

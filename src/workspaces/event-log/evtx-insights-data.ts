@@ -279,9 +279,11 @@ export function buildEvidenceIndex(records: readonly EvtxRecord[]) {
 export function archiveRecordForEvidence(
   value: Pick<DiagnosisTextLogEvidence, "archiveRecordIndex" | "entryId" | "lineNumber">,
   submitted: readonly EvtxRecord[],
+  disputedArchiveOrdinals?: ReadonlySet<number>,
 ): EvtxRecord | null {
   const { archiveRecordIndex: index, entryId, lineNumber } = value;
   if (index === undefined || !Number.isSafeInteger(index) || index < 0 || index >= submitted.length) return null;
+  if (disputedArchiveOrdinals?.has(index)) return null;
   const record = submitted[index];
   if (record?.originKind !== "log" || !Number.isSafeInteger(record.id) || record.id < 0) return null;
   if (!Number.isSafeInteger(entryId) || entryId < 0 || record.eventRecordId !== entryId ||

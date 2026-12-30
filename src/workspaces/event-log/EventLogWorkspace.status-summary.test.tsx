@@ -480,7 +480,20 @@ describe("EventLogWorkspace status summary", () => {
       const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: 1, totalUnplaced: 1 };
       const preview = "Message omitted by the analysis transport limit";
       vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
-        ...result, status, initialPage: {
+        ...result, status,
+        diagnosis: {
+          ...result.diagnosis,
+          overview: { ...result.diagnosis.overview, outcome: "confirmedFailure", headline: "Enrollment failed",
+            findingCount: 1, actionableFindingCount: 1, evidenceCount: 1 },
+          findings: [{
+            findingId: "f-1", class: "confirmedFailure", severity: "error", confidence: "high",
+            title: "Enrollment failed", summary: "The provider reported a failure.",
+            evidence: [{ kind: "textLog", value: { archiveRecordIndex: 2, source: "[redacted]", filePath: "[redacted]",
+              entryId: archive.eventRecordId, lineNumber: archive.eventRecordId } }],
+            evidenceOmitted: 0, coverageGaps: [], recommendedChecks: [],
+          }],
+        },
+        initialPage: {
           ...status, offset: 0, nextOffset: 1, serializedBytes: 4_096,
           items: partial ? items.slice(1) : items.slice(0, 1),
           edgesPreview: fixtureEdges("exactPair"), coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
@@ -501,6 +514,9 @@ describe("EventLogWorkspace status summary", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(150); });
       const timeline = () => within(screen.getByRole("region", { name: "Unified timeline entries" }));
       const full = () => timeline().queryByRole("region", { name: "Full message" });
+      const finding = () => within(screen.getByRole("article", { name: "Enrollment failed" }));
+      const show = { name: /^Show in table\b/ };
+      expect(finding().getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
       expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 1, expect.any(Number));
       expect(table.origins).not.toHaveBeenCalled();
       act(() => timeline().getByRole("button", { name: "Show full message" }).click());
@@ -518,8 +534,10 @@ describe("EventLogWorkspace status summary", () => {
       }
       const expectCurrentMessage = () => {
         if (ordinal !== 2) {
+          expect(finding().getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
           expect(full()?.textContent).toBe(archive.message);
         } else {
+          expect.soft(finding().queryByRole("button", show)).toBeNull();
           expect.soft(full()).toBeNull();
           expect.soft(timeline().queryByRole("button", { name: /full message/i })).toBeNull();
           expect.soft(timeline().queryByText(preview)).toBeVisible();
@@ -534,6 +552,101 @@ describe("EventLogWorkspace status summary", () => {
       expectCurrentMessage();
       expect(table.origins).toHaveBeenCalledTimes(partial ? 2 : 1);
       expect(table.timeline).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["complete", 1], ["complete", 2], ["partial", 1], ["hidden", 1],
+    ] as const)("withdraws only a disputed archive finding outside the preview (%s, %i placed claims)", async (mode, claims) => {
+      const partial = mode === "partial";
+      const hidden = mode === "hidden";
+      vi.useFakeTimers();
+      table.visibleRows = 5;
+      onTestFinished(() => { table.visibleRows = 0; vi.useRealTimers(); });
+      const events = [1, 2, 3].map(recordFor);
+      const logs = ["agent.log", "other.log"].map((name) => ({
+        ...archivedTextLog(name), timestamp: "", timestampEpoch: null, eventId: 0,
+      }));
+      loadFiles([...events, ...logs]);
+      const columns = defaultColumnConfig();
+      const withoutLinks = { ...columns, order: columns.order.filter((id) => id !== "links") };
+      useEvtxStore.setState({ columnConfig: hidden ? withoutLinks : columns });
+      const items = events.map((record, inputOrdinal) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText } };
+      });
+      const sessionId = "00000000-0000-4000-8000-000000000970";
+      const reply = (revision: number): Awaited<ReturnType<typeof buildEventLogAnalysisSession>> => {
+        const result = sessionResult(sessionId, revision);
+        const status = { ...result.status, totalItems: 3, eventItems: 3, totalEdges: 1, totalUnplaced: 2 };
+        return {
+          status,
+          diagnosis: {
+            ...result.diagnosis,
+            overview: { ...result.diagnosis.overview, outcome: "confirmedFailure", headline: "Enrollment failed",
+              findingCount: 1, actionableFindingCount: 1, evidenceCount: 2 },
+            findings: [{
+              findingId: "f-1", class: "confirmedFailure", severity: "error", confidence: "high",
+              title: "Enrollment failed", summary: "The provider reported a failure.",
+              evidence: logs.map((log, index) => ({ kind: "textLog" as const, value: {
+                archiveRecordIndex: 3 + index, source: log.sourceLabel, filePath: "[redacted]",
+                entryId: log.eventRecordId, lineNumber: log.eventRecordId,
+              } })),
+              evidenceOmitted: 0, coverageGaps: [], recommendedChecks: [],
+            }],
+          },
+          initialPage: {
+            ...status, offset: 0, nextOffset: revision === 1 ? 1 : null, serializedBytes: 4_096,
+            items: revision === 1 ? items.slice(0, 1).map((item) => hidden
+              ? { ...item, origin: { ...item.origin, inputOrdinal: 3 } } : item) : items,
+            unplacedPreview: [],
+            edgesPreview: fixtureEdges("exactPair", 1), coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          },
+        };
+      };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce(reply(1)).mockResolvedValueOnce(reply(2));
+      table.timeline.mockReset().mockReturnValue(new Promise(() => undefined));
+      const linked = items.slice(1, partial ? 2 : 3);
+      table.origins.mockReset().mockResolvedValueOnce({
+        sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: partial ? 1 : null, nextOccurrenceOffset: 0,
+        items: linked.map((item, index) => index < linked.length - claims ? item
+          : { ...item, origin: { ...item.origin, inputOrdinal: 3 } }),
+        notFoundIds: [], omittedBy: partial ? "rows" : null, serializedBytes: 1_024,
+      }).mockReturnValue(new Promise(() => undefined));
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const card = () => within(screen.getByRole("article", { name: "Enrollment failed" }));
+      const target = { name: /^Show in table: .*agent\.log/ };
+      const other = { name: /^Show in table: .*other\.log/ };
+      const expectDispute = () => {
+        expect.soft(card().queryByRole("button", target)).toBeNull();
+        expect(card().getByRole("button", other)).not.toHaveAttribute("aria-disabled", "true");
+      };
+      await advance(150);
+      if (hidden) {
+        expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+        expectDispute();
+      } else {
+        expect(card().getByRole("button", target)).not.toHaveAttribute("aria-disabled", "true");
+      }
+      expect(table.origins).not.toHaveBeenCalled();
+      await advance(1_500);
+      if (!hidden) {
+        expect(table.origins).toHaveBeenNthCalledWith(1, sessionId, 1, [rid(2), rid(3)], 0, 0);
+        if (partial) {
+          expect(table.origins).toHaveBeenNthCalledWith(2, sessionId, 1, [rid(2), rid(3)], 1, 0);
+        }
+        expectDispute();
+        act(() => useEvtxStore.setState({ columnConfig: withoutLinks }));
+      }
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      expectDispute();
+      // Rebuild with a new event object, keeping the cited archive objects and positions unchanged.
+      act(() => useEvtxStore.setState({ records: [recordFor(1), ...events.slice(1), ...logs] }));
+      await advance(150);
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 2 });
+      expect(card().getByRole("button", target)).not.toHaveAttribute("aria-disabled", "true");
+      expect(table.origins).toHaveBeenCalledTimes(hidden ? 0 : partial ? 2 : 1);
     });
 
     it("binds Table Links to paged gap sources and retires counts on refresh", async () => {

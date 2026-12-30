@@ -37,7 +37,7 @@ import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
 import { groupedLinkedRecords } from "./evtx-group-links";
-import { sessionKeyOf } from "./evtx-correlation-load";
+import { conflictingOriginIds, sessionKeyOf } from "./evtx-correlation-load";
 import { isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
 import { buildOriginIndex } from "./evtx-origin-record";
@@ -462,7 +462,12 @@ export function EventLogWorkspace() {
     const previewEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
     const unseen = visibleCount - status.eventItems - previewEvents;
     if (unseen < 0 || unseen > status.totalUnplaced - page.unplacedPreview.length) return null;
-    return { ...currentAnalysis, visibleCount };
+    // Findings can open archive rows on the first render, even with Links hidden.
+    const firstPageDisputes = new Set<number>();
+    if (visibleCount < snapshot.records.length) {
+      conflictingOriginIds(page.items, page.unplacedPreview, [], undefined, firstPageDisputes, undefined, snapshot.records);
+    }
+    return { ...currentAnalysis, visibleCount, firstPageDisputes };
   }, [currentAnalysis, sourceMode]);
   const reportChannels = useMemo(() => {
     if (isLoading || sourceMode === null) return [];
@@ -518,6 +523,13 @@ export function EventLogWorkspace() {
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,
   });
+  const disputedArchiveOrdinals = useMemo(() => {
+    const first = linkAnalysis?.firstPageDisputes;
+    const observed = linkData.currentDisputedOrdinals;
+    if (!first?.size) return observed;
+    if (!observed) return first;
+    return new Set([...first, ...observed]);
+  }, [linkAnalysis, linkData.currentDisputedOrdinals]);
   const linksAreCurrent = linkAnalysis !== null && !linkData.updating &&
     linkData.builtFor === sessionKeyOf(linkAnalysis.status) &&
     linkData.inputRecords === linkAnalysis.snapshot.records;
@@ -1102,6 +1114,7 @@ export function EventLogWorkspace() {
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
               contextStatus={linkAnalysis?.status ?? null}
+              disputedArchiveOrdinals={disputedArchiveOrdinals}
               summary={currentAnalysis?.diagnosis ?? null}
               records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
