@@ -6,8 +6,14 @@ import { stubGroupedViewport } from "./evtx-test-dom";
 
 import { deferred } from "../../test-utils/deferred";
 
+import { useEvtxCorrelationStatusStore } from "./evtx-status-summary";
+
+const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => undefined),
+  listen: vi.fn((name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return Promise.resolve(() => undefined);
+  }),
 }));
 
 const mocks = vi.hoisted(() => ({
@@ -22,6 +28,12 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../../lib/commands", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/commands")>()),
+  startEventLogTail: async ({ channel, requestId }: { channel: string; requestId: string }) => ({
+    channel, requestId, mode: "subscription", active: true, nextSequence: 0, coverageGaps: [],
+  }),
+  stopEventLogTail: async (requestId: string, channel: string) => ({
+    channel, requestId, mode: "subscription", active: false, nextSequence: 3, coverageGaps: [],
+  }),
   closeEventLogAnalysisSession: mocks.closeAnalysis,
   queryEventLogAnalysisTimeline: mocks.queryTimeline,
   queryEventLogAnalysisEdges: mocks.queryEdges,
@@ -729,6 +741,69 @@ describe("EventLogWorkspace backend-owned analysis wiring", () => {
       title: "A finding",
       records: new Set(records),
       counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+    });
+
+    it.each([false, true])("keeps the brushed session for contiguous hidden live records (prepend=%s)", async (prepend) => {
+      vi.useFakeTimers();
+      const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      const live = (n: number, id = 0) => ({
+        ...timed(n), id, sourceLabel: "Live", timestamp: new Date(n * 1_000).toISOString(),
+      });
+      const visible = [live(2), live(3, 1)];
+      const hidden = live(prepend ? 1 : 4);
+      const later = live(5);
+      const gaps = prepend ? [{ source: "Security", kind: "accessDenied" as const, reason: "Access is denied (5)" }] : [];
+      seed(visible);
+      useEvtxStore.setState({
+        sourceMode: "live", loadedChannels: new Set(["Application"]),
+        channels: [{ name: "Application", eventCount: 2, sourceType: "live" }],
+      });
+      useEvtxStore.getState().setTimeRange({ startMs: 2_000, endMs: 4_000 });
+      const [watch] = await useEvtxStore.getState().startLiveTail();
+      useEvtxStore.setState({ tailCoverageGaps: gaps });
+      mocks.buildAnalysis.mockResolvedValueOnce(analysisResult("brushed", 2))
+        .mockResolvedValueOnce(analysisResult("missing-receipt", 2))
+        .mockResolvedValueOnce(analysisResult("cleared", 4));
+      const view = render(<EventLogWorkspace />);
+      try {
+        const emit = listeners.get("evtx-tail-batch");
+        if (!watch?.active || !emit) throw new Error("Missing active tail or batch listener");
+        const deliver = (sequence: number, record: EvtxRecord) => act(() => emit({ payload: {
+          requestId: watch.requestId, channel: watch.channel, mode: watch.mode, sequence,
+          records: [record], coverageGaps: [],
+        } }));
+        await settle();
+        const published = useEvtxCorrelationStatusStore.getState().analysis;
+        expect(published).toMatchObject({ sessionId: "brushed" });
+        expect(mocks.buildAnalysis.mock.calls[0][0]).toMatchObject({ records: visible, coverageGaps: gaps });
+
+        deliver(0, hidden);
+        const merged = prepend ? [hidden, ...visible] : [...visible, hidden];
+        const state = useEvtxStore.getState();
+        expect(state.records).toEqual(merged);
+        expect(state.records[prepend ? 1 : 0]).toBe(visible[0]);
+        expect(state.records[prepend ? 2 : 1]).toBe(visible[1]);
+        expect(state.tailCoverageGaps).toEqual(gaps);
+        expect.soft(useEvtxCorrelationStatusStore.getState().analysis).toBe(published);
+        await settle();
+        expect.soft(mocks.closeAnalysis).not.toHaveBeenCalled();
+        expect(mocks.buildAnalysis).toHaveBeenCalledTimes(1);
+
+        deliver(2, later);
+        await settle();
+        expect(mocks.closeAnalysis).toHaveBeenCalledWith("brushed");
+        expect(mocks.buildAnalysis).toHaveBeenCalledTimes(2);
+        const coverageGaps = [...gaps, expect.objectContaining({ kind: "tailReceiptMissing", tailSequence: 1 })];
+        expect(mocks.buildAnalysis.mock.calls[1][0]).toMatchObject({ records: visible, coverageGaps });
+
+        act(() => useEvtxStore.getState().setTimeRange(null));
+        await settle();
+        expect(mocks.buildAnalysis).toHaveBeenCalledTimes(3);
+        expect(mocks.buildAnalysis.mock.calls[2][0]).toMatchObject({ records: [...merged, later], coverageGaps });
+      } finally {
+        view.unmount();
+        await useEvtxStore.getState().stopLiveTail();
+      }
     });
 
     it("builds the first session from only the events in the time range", async () => {
