@@ -196,7 +196,7 @@ describe("what it shows", () => {
       expect(text.getAttribute("role")).toBe(index === 1 ? "note" : null);
       expect(text).not.toHaveAttribute("tabindex");
     });
-    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await copyFull();
     await waitFor(() => expect(onReply).toHaveBeenCalled());
     expect(writeText).toHaveBeenCalledWith(unplacedCopyText(describeUnplaced({ items: [eventItem(1), eventItem(2), logItem(7)], total: 3 })));
   });
@@ -220,7 +220,7 @@ describe("what it shows", () => {
     expect(rows[1]).toHaveTextContent("record 88001");
     expect(screen.getByText("The engine supplied a placeholder for 1 of 2 message previews.")).toBeInTheDocument();
     expect(screen.getByTestId("unplaced-omitted")).toHaveTextContent("3 omitted");
-    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await copyFull();
     await waitFor(() => expect(onReply).toHaveBeenCalled());
     for (const item of items) expect(writeText).not.toHaveBeenCalledWith(expect.stringContaining(item.message));
     expect(writeText).toHaveBeenCalledWith(
@@ -252,7 +252,7 @@ describe("what it shows", () => {
     expect(container.textContent?.includes(row.message)).toBe(false);
     expect(container.textContent?.includes("The engine supplied a placeholder for this message preview.")).toBe(true);
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await copyFull();
     await waitFor(() => expect(onReply).toHaveBeenCalled());
     expect(writeText).toHaveBeenCalledWith(unplacedCopyText(describeUnplaced({ items: [logItem(7)], total: 1 })));
 
@@ -365,20 +365,72 @@ describe("what it shows", () => {
   });
 });
 
+function openCopyChoice(trigger = screen.getByRole("button", { name: "Copy as text" })) {
+  const writes = vi.mocked(writeText).mock.calls.length;
+  fireEvent.click(trigger);
+  expect(writeText).toHaveBeenCalledTimes(writes);
+  return screen.getByRole("dialog", { name: /copy/i });
+}
+
+async function copyFull(trigger?: HTMLElement) {
+  const dialog = openCopyChoice(trigger);
+  await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+}
+
 describe("Copy as text", () => {
+  it.each(["Cancel", "Escape"])("cancels the privacy choice without writing unplaced metadata (%s)", async (action) => {
+    mount();
+    const trigger = screen.getByRole("button", { name: "Copy as text" });
+    const dialog = openCopyChoice(trigger);
+    expect(dialog).toHaveAccessibleDescription(/Full includes unmasked identifiers.*secrets/i);
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(cancel).toHaveFocus());
+    if (action === "Escape") fireEvent.keyDown(cancel, { key: "Escape" });
+    else fireEvent.click(cancel);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(trigger).toHaveFocus();
+    expect(onEscape).not.toHaveBeenCalled();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(onReply).not.toHaveBeenCalled();
+    expect(onFail).not.toHaveBeenCalled();
+  });
+
+  it.each(["list", "revision", "update"])("retires the privacy choice on a %s change", async (change) => {
+    const { rerenderWith } = mount();
+    const dialog = openCopyChoice();
+    const full = within(dialog).getByRole("button", { name: "Full" });
+    if (change === "list") rerenderWith({ list: { items: [eventItem(2)], total: 1 } });
+    else if (change === "revision") rerenderWith({ messageSource: { key: "session:2", records: [], entries: [] } });
+    else rerenderWith({ updating: true });
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    fireEvent.click(full);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
   it("copies the pane's own text and says so in the view's reply region", async () => {
     const list = { items: [logItem(7), eventItem(1)], total: 2 };
     mount({ list });
-    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    const rows = screen.getByRole("list", { name: "Unplaced entries" });
+    expect(rows).toHaveTextContent("DESKTOP-01");
+    await copyFull();
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("DESKTOP-01"));
+    expect(rows).toHaveTextContent("DESKTOP-01");
     await waitFor(() => expect(onReply).toHaveBeenCalledWith("Copied the unplaced list as text."));
     expect(vi.mocked(writeText)).toHaveBeenCalledWith(unplacedCopyText(describeUnplaced(list)));
+    const second = openCopyChoice();
+    fireEvent.click(within(second).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(second).not.toBeInTheDocument());
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(onReply).toHaveBeenCalledTimes(1);
     expect(onFail).not.toHaveBeenCalled();
   });
 
   it("reports a failed copy as a failure, not a reply", async () => {
     vi.mocked(writeText).mockRejectedValue(new Error("clipboard denied"));
     mount();
-    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await copyFull();
     await waitFor(() => expect(onFail).toHaveBeenCalledWith("Copy failed: clipboard denied"));
     expect(onReply).not.toHaveBeenCalled();
   });
@@ -390,7 +442,7 @@ describe("Copy as text", () => {
     });
     vi.mocked(writeText).mockReturnValueOnce(pending);
     const { unmount } = mount();
-    fireEvent.click(screen.getByRole("button", { name: "Copy as text" }));
+    await copyFull();
     expect(writeText).toHaveBeenCalledTimes(1);
     unmount();
     requireFixture(finish, "clipboard completion")();
@@ -422,7 +474,7 @@ describe("Copy as text", () => {
     expect(copy).not.toHaveAttribute("aria-disabled", "true");
     expect(copy).not.toHaveAttribute("title");
     expect(copy).not.toHaveAttribute("aria-description");
-    fireEvent.click(copy);
+    await copyFull(copy);
     await waitFor(() => expect(onReply).toHaveBeenCalledWith("Copied the unplaced list as text."));
   });
 
