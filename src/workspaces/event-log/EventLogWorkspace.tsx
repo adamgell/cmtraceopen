@@ -468,12 +468,12 @@ export function EventLogWorkspace() {
     const previewEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
     const unseen = visibleCount - status.eventItems - previewEvents;
     if (unseen < 0 || unseen > status.totalUnplaced - page.unplacedPreview.length) return null;
-    // Findings can open archive rows on the first render, even with Links hidden.
+    // Findings and Details can use submitted positions before Links is shown.
     const firstPageDisputes = new Set<number>();
-    if (visibleCount < snapshot.records.length) {
-      conflictingOriginIds(page.items, page.unplacedPreview, [], undefined, firstPageDisputes, undefined, snapshot.records);
-    }
-    return { ...currentAnalysis, visibleCount, firstPageDisputes };
+    const { observedProcessIds } = conflictingOriginIds(
+      page.items, page.unplacedPreview, [], undefined, firstPageDisputes, undefined, snapshot.records,
+    );
+    return { ...currentAnalysis, visibleCount, firstPageDisputes, observedProcessIds };
   }, [currentAnalysis, sourceMode]);
   const reportChannels = useMemo(() => {
     if (isLoading || sourceMode === null) return [];
@@ -541,13 +541,20 @@ export function EventLogWorkspace() {
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,
   });
-  const disputedArchiveOrdinals = useMemo(() => {
-    const first = linkAnalysis?.firstPageDisputes;
-    const observed = linkData.currentDisputedOrdinals;
-    if (!first?.size) return observed;
-    if (!observed) return first;
-    return new Set([...first, ...observed]);
-  }, [linkAnalysis, linkData.currentDisputedOrdinals]);
+  const { disputedOrdinals, observedProcessIds } = useMemo(() => {
+    if (!linkAnalysis) return { disputedOrdinals: undefined, observedProcessIds: undefined };
+    const disputedOrdinals = new Set(linkData.currentDisputedOrdinals);
+    for (const ordinal of linkAnalysis.firstPageDisputes) disputedOrdinals.add(ordinal);
+    const observed = linkData.currentObservedProcessIds;
+    if (!observed?.size) return { disputedOrdinals, observedProcessIds: linkAnalysis.observedProcessIds };
+    let merged: Map<number, number> | undefined;
+    for (const [ordinal, pid] of linkAnalysis.observedProcessIds) {
+      const known = observed.get(ordinal);
+      if (known === undefined) (merged ??= new Map(observed)).set(ordinal, pid);
+      else if (known !== pid) disputedOrdinals.add(ordinal);
+    }
+    return { disputedOrdinals, observedProcessIds: merged ?? observed };
+  }, [linkAnalysis, linkData.currentDisputedOrdinals, linkData.currentObservedProcessIds]);
   const linksAreCurrent = linkAnalysis !== null && !linkData.updating &&
     linkData.builtFor === sessionKeyOf(linkAnalysis.status) &&
     linkData.inputRecords === linkAnalysis.snapshot.records;
@@ -802,7 +809,7 @@ export function EventLogWorkspace() {
           }
           status={analysisStatus}
           initialPage={initialTimelinePage}
-          disputedArchiveOrdinals={disputedArchiveOrdinals}
+          disputedArchiveOrdinals={disputedOrdinals}
           loadPage={loadTimelinePage}
           inputRecords={currentAnalysis?.snapshot.records}
           inputEntries={currentAnalysis?.snapshot.entries}
@@ -1139,7 +1146,8 @@ export function EventLogWorkspace() {
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
               contextStatus={linkAnalysis?.status ?? null}
-              disputedArchiveOrdinals={disputedArchiveOrdinals}
+              disputedOrdinals={disputedOrdinals}
+              observedProcessIds={observedProcessIds}
               summary={currentAnalysis?.diagnosis ?? null}
               records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}

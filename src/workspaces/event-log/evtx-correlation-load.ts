@@ -41,6 +41,8 @@ import {
   EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
 } from "./evtx-timeline-paging";
+import { hasUsableTimestamp } from "./evtx-filter";
+import { buildOriginIndex, resolveOriginRecords } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
 import {
   timelineOriginId,
@@ -384,7 +386,18 @@ export function conflictingOriginIds(
   const seen = new Set<string>();
   const conflicts = new Set<string>();
   const disputedIds = new Set<string>();
-  function visit({ origin }: Pick<TimelineItem, "origin">) {
+  const observed = new Map<number, number>();
+  // Positioned provenance can be checked without a loaded record set or a field lookup.
+  const index = submitted && buildOriginIndex([], submitted);
+  function visit({ origin }: Pick<TimelineItem, "origin">, timestampMs: number | null) {
+    if (index && origin.kind === "event" && origin.inputOrdinal !== undefined) {
+      const ordinal = origin.inputOrdinal;
+      const record = index.inputs?.[ordinal];
+      // Native placement can recover a Windows timestamp from text when the epoch is absent.
+      if (record && !disputedOrdinals.has(ordinal) &&
+        ((timestampMs !== null && hasUsableTimestamp(record) && record.timestampEpoch !== timestampMs) ||
+          resolveOriginRecords(origin, index).kind === "unresolvedInput")) disputedOrdinals.add(ordinal);
+    }
     const id = timelineOriginId(origin);
     if (seen.has(id)) conflicts.add(id);
     seen.add(id);
@@ -397,26 +410,30 @@ export function conflictingOriginIds(
   // Remember only the first owner per position. Replaying a page keeps the same owner.
   function claim(ordinal: number, id: string | null, kind: OrdinalOwner["kind"], processId: number | null = null) {
     const prior = owners.get(ordinal);
-    const input = submitted?.[ordinal];
-    const eventClaimsArchive = kind !== "archive" && input?.originKind === "log";
+    const record = submitted?.[ordinal];
+    const contradictsRecord = record && (
+      (kind === "archive") !== (record.originKind === "log") ||
+      (kind !== "placed" && hasUsableTimestamp(record))
+    );
     // A missing PID neither contradicts nor erases an explicit observation, including zero.
-    const expected = input?.processId ?? prior?.processId;
+    const expected = record?.processId ?? prior?.processId;
     const pidConflict = processId !== null && expected != null && processId !== expected;
-    if (id === null || eventClaimsArchive || pidConflict || (prior && (prior.id !== id || prior.kind !== kind))) {
+    if (id === null || contradictsRecord || pidConflict || (prior && (prior.id !== id || prior.kind !== kind))) {
       disputedOrdinals.add(ordinal);
     } else if (!prior || (prior.processId === null && processId !== null)) {
       owners.set(ordinal, { id, kind, processId });
+      if (record && record.processId == null && processId !== null) observed.set(ordinal, processId);
     }
     if (!disputedOrdinals.has(ordinal)) return;
+    observed.delete(ordinal);
     if (prior && prior.kind !== "archive") veto(prior.id);
     if (id !== null && kind !== "archive") veto(id);
   }
   function visitPlaced(row: TimelineItem) {
-    const id = visit(row);
+    const id = visit(row, row.timestampMs);
     const { origin } = row;
-    if (origin.kind === "event" && origin.inputOrdinal !== undefined) {
-      claim(origin.inputOrdinal, id, "placed", origin.processId);
-    }
+    if (origin.kind !== "event" || origin.inputOrdinal === undefined) return;
+    claim(origin.inputOrdinal, id, "placed", origin.processId);
   }
   placed.forEach(visitPlaced);
   // A complete lookup already includes every placed occurrence of its requested IDs.
@@ -434,7 +451,7 @@ export function conflictingOriginIds(
   // Each untimed submission claims its own position, even when stable IDs match.
   const untimedOrdinals = new Set<number>();
   for (const row of unplaced) {
-    const id = visit(row);
+    const id = visit(row, null);
     const ordinal = recordOrdinal(row);
     if (ordinal === undefined) continue;
     if (untimedOrdinals.has(ordinal)) disputedOrdinals.add(ordinal);
@@ -447,7 +464,8 @@ export function conflictingOriginIds(
     const ordinal = recordOrdinal(row);
     if (ordinal !== undefined && disputedOrdinals.has(ordinal)) disputedRows.add(row);
   }
-  return { duplicateOriginIds: conflicts, disputedIds, disputedRows };
+  const observedProcessIds: ReadonlyMap<number, number> = observed;
+  return { duplicateOriginIds: conflicts, disputedIds, disputedRows, observedProcessIds };
 }
 
 /** The IDs already match. Check the record join independently of projected display text. */
@@ -618,6 +636,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
       ) {
         return result("error", "The event-log analysis returned an invalid origin lookup.");
       }
+      // A validated row can disprove a submitted position even when it cannot be retained.
       input.onOriginPage?.(page.items);
       if (retainedBytes + page.serializedBytes > byteBudget) {
         notePending(page.items);

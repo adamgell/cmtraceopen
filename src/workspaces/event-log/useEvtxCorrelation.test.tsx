@@ -940,7 +940,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
     const props = session.props({ inputRecords: records, initialPage, needItems: false });
     const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
     await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
-    expect(result.current.duplicateOriginIds).toEqual(rivals === 2 ? new Set(["item-1", "item-2"]) : null);
+    expect(result.current.currentDisputedOrdinals).toEqual(rivals ? new Set([3]) : undefined);
+    expect(result.current.duplicateOriginIds).toEqual(rivals ? new Set(["item-1", "item-2"].slice(0, rivals)) : null);
     expect(session.originCalls).toHaveLength(0);
     rerender({ ...props, initialPage: session.page(0, 1), needItems: true });
     await waitFor(() => expect(result.current.scan.state).toBe("complete"));
@@ -1662,7 +1663,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
       reason: "exact UserId identity group exceeds the 256-member correlation limit",
     });
 
-    it.each([0, 1])("shares 24 MiB across edges, gap sources and linked items (%i bytes over)", async (overBy) => {
+    it.each([[0, false], [1, false], [1, true]] as const)(
+      "shares 24 MiB across edges, gap sources and linked items (%i bytes over, lone rival %s)", async (overBy, rival) => {
       const session = new FakeSession({
         itemCount: 6, pairs: [[0, 1], [2, 3]], previewEdges: 1,
         gaps: [fanOut("item-4")], totalCoverageGaps: 2,
@@ -1672,6 +1674,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
       const records = session.items.map(({ origin, timestampMs }, index) => {
         if (origin.kind !== "event") throw new Error("Expected an event fixture");
         origin.inputOrdinal = overBy === 1 && index === 2 ? 0 : index;
+        // Item 2 already claims position 0. Only item 5 claims position 2, which belongs to a different event.
+        if (rival && index === 5) origin.inputOrdinal = 2;
         return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
       });
       const initialPage = session.page(0, 1);
@@ -1715,6 +1719,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
           progress: { checkedIds: 2, totalIds: 6, retainedItems: 2 },
         });
         expect(result.current.unplaced.scanComplete).toBe(false);
+        expect.soft(result.current.currentDisputedOrdinals).toEqual(new Set(rival ? [0, 2] : [0]));
         expect([...result.current.itemsById.keys()].sort()).toEqual(["item-0", "item-1"]);
         expect(result.current.model?.chains.flatMap((chain) => chain.unresolvedMemberIds).sort())
           .toEqual(["item-2", "item-3"]);
