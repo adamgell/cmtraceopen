@@ -37,13 +37,12 @@ import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
 import { groupedLinkedRecords } from "./evtx-group-links";
-import { conflictingOriginIds, sessionKeyOf } from "./evtx-correlation-load";
+import { conflictingOriginIds, recordOrdinal, sessionKeyOf, type TimedLogPositions } from "./evtx-correlation-load";
 import { isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
 import { buildOriginIndex } from "./evtx-origin-record";
 import { withholdDisputedOrigins } from "./evtx-origin-scope";
 import { unplacedCardLine } from "./evtx-unplaced";
-import { timelineOriginId } from "./unified-timeline";
 import { EvtxCorrelationProvider, matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
@@ -467,10 +466,12 @@ export function EventLogWorkspace() {
     const { status, page, snapshot } = currentAnalysis;
     if (!matchesCorrelationPage(status, page)) return null;
     const firstPageDisputes = new Set<number>();
+    const timedLogPositions: TimedLogPositions = new Map();
     const { observedProcessIds } = conflictingOriginIds(
       page.items, page.unplacedPreview, [], undefined, firstPageDisputes, undefined, snapshot.records,
+      timedLogPositions,
     );
-    return { firstPageDisputes, observedProcessIds };
+    return { firstPageDisputes, observedProcessIds, timedLogPositions };
   }, [currentAnalysis]);
   const linkAnalysis = useMemo(() => {
     if (!currentAnalysis || !firstPageClaims) return null;
@@ -479,10 +480,8 @@ export function EventLogWorkspace() {
     // Standalone log entries have their own positions outside the submitted record array.
     const outsideRecords = (ordinal: number | undefined) =>
       ordinal !== undefined && snapshot.records[ordinal] === undefined;
-    if (page.items.some(({ origin }) => origin.kind === "event" && outsideRecords(origin.inputOrdinal)) ||
-      page.unplacedPreview.some(({ origin, logInput }) => origin.kind === "event"
-        ? outsideRecords(origin.inputOrdinal)
-        : logInput?.kind === "record" && outsideRecords(logInput.ordinal))) return null;
+    if (page.items.some((row) => outsideRecords(recordOrdinal(row))) ||
+      page.unplacedPreview.some((row) => outsideRecords(recordOrdinal(row)))) return null;
     // A matching total can still substitute a Windows event for a text log.
     // Any remaining Windows events must fit the unseen part of the unplaced list.
     const visibleCount = countWindowsEvents(snapshot.records, sourceMode);
@@ -556,6 +555,7 @@ export function EventLogWorkspace() {
     buildFailure: correlationPending ? null : buildFailure,
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,
+    timedLogPositions: linkAnalysis ? firstPageClaims?.timedLogPositions : undefined,
   });
   const unplacedLine = useMemo(() => {
     if (!linkAnalysis || linkData.updating) return null;
@@ -572,24 +572,19 @@ export function EventLogWorkspace() {
   const observeTimelinePage = useCallback(({ items }: EventLogAnalysisTimelinePage) => {
     if (!currentAnalysis) return;
     const { snapshot, status } = currentAnalysis;
-    // The archive position and the event claiming it can be cited by separate replies.
+    // Later Table pages can disprove a unique archive ID before or after Links loads.
     const claims = new Set<number>();
-    const claimants = new Set<string>();
-    for (const { origin } of items) {
-      if (origin.kind === "event" && origin.inputOrdinal !== undefined &&
-          snapshot.records[origin.inputOrdinal]?.originKind === "log") {
-        claims.add(origin.inputOrdinal);
-        claimants.add(timelineOriginId(origin));
-      }
-    }
-    if (!claims.size) return;
+    const { disputedIds: claimants } = conflictingOriginIds(
+      items, [], [], undefined, claims, undefined, snapshot.records, firstPageClaims?.timedLogPositions,
+    );
+    if (!claims.size && !claimants.size) return;
     setPageDisputes((prior) => {
       if (prior?.status !== status) return { status, ordinals: claims, originIds: claimants };
       const ordinals = addPageClaims(prior.ordinals, claims);
       const originIds = addPageClaims(prior.originIds, claimants);
       return ordinals === prior.ordinals && originIds === prior.originIds ? prior : { status, ordinals, originIds };
     });
-  }, [currentAnalysis]);
+  }, [currentAnalysis, firstPageClaims]);
   const currentPageDisputes = pageDisputes?.status === currentAnalysis?.status ? pageDisputes : undefined;
   const currentPageOrdinals = currentPageDisputes?.ordinals;
   const { disputedOrdinals, observedProcessIds } = useMemo(() => {
@@ -624,15 +619,19 @@ export function EventLogWorkspace() {
     return { ...list, disputedRows };
   }, [linksAreCurrent, linkData.unplacedList, currentPageOrdinals]);
   const origins = useMemo(() => {
-    if (!linksAreCurrent || !currentPageDisputes || !linkData.origins) return linkData.origins;
+    if (!linksAreCurrent || !currentPageDisputes?.ordinals.size || !linkData.origins) return linkData.origins;
     const next = new Map(linkData.origins);
     withholdDisputedOrigins(next, linkData.inputRecords, currentPageDisputes.ordinals, currentPageDisputes.originIds);
     return next;
   }, [linksAreCurrent, currentPageDisputes, linkData.origins, linkData.inputRecords]);
-  const correlationData = useMemo(() => (
-    unplacedList === linkData.unplacedList && origins === linkData.origins
-      ? linkData : { ...linkData, unplacedList, origins }
-  ), [linkData, unplacedList, origins]);
+  const correlationData = useMemo(() => {
+    if (!linksAreCurrent || (!currentPageDisputes && !disputedOrdinals.size)) return linkData;
+    const ids = currentPageDisputes?.originIds;
+    const duplicateOriginIds = ids?.size
+      ? addPageClaims(linkData.duplicateOriginIds ?? new Set<string>(), ids)
+      : linkData.duplicateOriginIds;
+    return { ...linkData, unplacedList, origins, currentDisputedOrdinals: disputedOrdinals, duplicateOriginIds };
+  }, [linksAreCurrent, currentPageDisputes, disputedOrdinals, linkData, unplacedList, origins]);
   const tableLinks = useMemo(() => {
     if (!showTableLinks || !linksAreCurrent || linkData.stage !== "ready" || !linkData.hasItems) return undefined;
     return linkCountsByRecord(linkData.linkPartners, origins, buildOriginIndex(records, linkData.inputRecords), {

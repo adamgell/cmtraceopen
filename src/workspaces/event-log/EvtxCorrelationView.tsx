@@ -42,7 +42,7 @@ import {
   whyStatement,
 } from "./evtx-correlation-copy";
 import { chainKeyEvidence, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
-import { buildOriginIndex, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
+import { archivedIdentityMatches, buildOriginIndex, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
 import { scopeForChain } from "./evtx-origin-scope";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
@@ -65,10 +65,10 @@ import {
   type PlotMarker,
   type TimeWindow,
 } from "./evtx-correlation-view-model";
-import { useEvtxCorrelationData } from "./useEvtxCorrelation";
+import { useEvtxCorrelationData, type EvtxCorrelationData } from "./useEvtxCorrelation";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
-import { describeScopeCounts } from "./evtx-insights-data";
+import { archiveRecordForEvidence, describeScopeCounts } from "./evtx-insights-data";
 import type { EvtxRecord } from "./types";
 import type { LogEntry } from "../../types/log";
 import { EvtxUnplacedList } from "./EvtxUnplacedList";
@@ -138,6 +138,27 @@ const useStyles = makeStyles({
  */
 function loadedOriginIndex(inputs: readonly EvtxRecord[]) {
   return buildOriginIndex(useEvtxStore.getState().records, inputs);
+}
+
+function archiveRecordForMarker(marker: PlotMarker, item: TimelineItem, data: EvtxCorrelationData): EvtxRecord | null {
+  const { origin, logInput } = item;
+  if (marker.kind !== "log" || origin.kind !== "log" || logInput?.kind !== "record" ||
+      data.stage !== "ready" || data.builtFor === null || data.error !== null ||
+      data.origins?.get(marker.id) !== origin || data.duplicateOriginIds?.has(marker.id) ||
+      !Number.isSafeInteger(marker.timestampMs) || item.timestampMs !== marker.timestampMs) return null;
+
+  const record = archiveRecordForEvidence(
+    { archiveRecordIndex: logInput.ordinal, entryId: origin.recordId, lineNumber: origin.line },
+    data.inputRecords, data.currentDisputedOrdinals,
+  );
+  if (!record || record.timestampEpoch !== marker.timestampMs || !archivedIdentityMatches(origin, record) ||
+      data.inputRecords.some((row, index) => row === record && index !== logInput.ordinal)) return null;
+
+  // Grid IDs can be reassigned. Only the submitted object may own this ID at click time.
+  const { records, isLoading } = useEvtxStore.getState();
+  if (isLoading) return null;
+  const matches = records.filter((row) => row.id === record.id);
+  return matches.length === 1 && matches[0] === record ? record : null;
 }
 
 /**
@@ -866,8 +887,23 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       if (data.updating || !hasItems) return;
       const item = itemsById.get(marker.id);
       if (item === undefined) return;
-      const origin = item.origin.kind === "event" ? origins?.get(marker.id) : item.origin;
-      if (origin === undefined || Array.isArray(origin) || origin.kind === "disputed") {
+      if (item.origin.kind === "log") {
+        if (item.logInput?.kind === "entry" && data.scope !== null &&
+            item.logInput.ordinal < data.scope.textLogCount && !data.duplicateOriginIds?.has(marker.id)) {
+          reply("This standalone log line has no record in the grid, so no record is selected.");
+          return;
+        }
+        const archive = archiveRecordForMarker(marker, item, data);
+        if (!archive) {
+          reply("The original log record could not be verified, so no record is selected.");
+          return;
+        }
+        setActionMessage(null);
+        selectRecordAndShowDetails(archive.id);
+        return;
+      }
+      const origin = origins?.get(marker.id);
+      if (item.logInput !== undefined || origin === undefined || Array.isArray(origin) || origin.kind !== "event") {
         reply("This entry cannot be matched to a unique origin, so no record is selected.");
         return;
       }
@@ -879,9 +915,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         return;
       }
       const resolution = resolveOriginRecords(origin, index);
-      if (resolution.kind === "notEvent") {
-        reply("A text-log line is not an event record, so there is no record to select.");
-      } else if (resolution.kind === "noUsableIdentity") {
+      if (resolution.kind === "notEvent" || resolution.kind === "noUsableIdentity") {
         reply("This entry has no usable record identity, so no record is selected.");
       } else if (resolution.kind === "unresolvedInput" || resolution.records.length === 1) {
         reply("The original input record could not be verified, so no record is selected.");
@@ -891,7 +925,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         reply(`${resolution.records.length.toLocaleString()} loaded events match this entry, so none is selected.`);
       }
     },
-    [data.updating, data.inputRecords, hasItems, itemsById, origins, reply, setActionMessage],
+    [data, hasItems, itemsById, origins, reply, setActionMessage],
   );
 
   const filterToChain = () => {
@@ -1252,6 +1286,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
                 />
                 <EvtxCorrelationLanes
                   plot={plot}
+                  builtFor={data.builtFor}
                   timeZoneMode={timeZoneMode}
                   sizes={sizes}
                   label={lanePlotLabel(chain, plot, visibleSequence.length)}

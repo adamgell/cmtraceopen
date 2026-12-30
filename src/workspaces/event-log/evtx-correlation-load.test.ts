@@ -5,7 +5,9 @@
  * invariants the decoders in lib/commands.ts enforce (nextOffset, offsets, per-page totals), and
  * records every call, so a test can say what was NOT asked as well as what was.
  */
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { requireFixture } from "../../test-utils/require-fixture";
+import { useEvtxCorrelation } from "./useEvtxCorrelation";
 import { describe, expect, it, vi } from "vitest";
 import { EVENT_LOG_ANALYSIS_ORIGIN_ID_BATCH_SIZE, InvalidCommandResponseError } from "../../lib/commands";
 import type {
@@ -719,6 +721,228 @@ it.each([
     expect.soft(disputed).toEqual(new Set(veto ? [0] : []));
     expect.soft(result.disputedRows.has(row)).toBe(veto);
   }
+});
+
+describe("timed logInput claims", () => {
+  const file = "IntuneManagementExtension.log";
+  const record = {
+    ...recordFor(1), originKind: "log" as const, sourceLabel: file, channel: file, timestampEpoch: 0,
+  };
+  const origin = {
+    kind: "log" as const, file, source: file, line: 1, recordId: 1,
+    component: record.provider, machine: record.computer, bundle: null,
+  };
+  const timed = {
+    ...itemAt(0), origin, message: record.message, logInput: { kind: "record" as const, ordinal: 0 },
+  };
+
+  it("retains a repeated timed archive ID for retry while allowing a single row to replay", () => {
+    const submitted = [recordFor(2), record, { ...record, id: 3 }];
+    const owners = new Map<number, OrdinalOwner>();
+    const disputed = new Set<number>();
+    const read = (...rows: TimelineItem[]) =>
+      conflictingOriginIds(rows, [], [], undefined, disputed, owners, submitted);
+    const first = { ...timed, logInput: { ...timed.logInput, ordinal: 1 } };
+    const twin = { ...timed, logInput: { ...timed.logInput, ordinal: 2 } };
+    read(first);
+    const replay = read({ ...first });
+    expect(replay.duplicateOriginIds.size).toBe(0);
+    expect(replay.disputedIds.size).toBe(0);
+    expect(disputed.size).toBe(0);
+
+    const both = read(first, twin);
+    const id = timelineOriginId(origin);
+    expect(both.duplicateOriginIds).toEqual(new Set([id]));
+    expect(both.disputedIds).toEqual(new Set([id]));
+  });
+
+  it.each([[0, false], [1, true]] as const)(
+    "checks timestamp %i against a timed archive record at epoch zero", (timestampMs, mismatch) => {
+      const disputed = new Set<number>();
+      conflictingOriginIds([{ ...timed, timestampMs }], [], [], undefined, disputed, new Map(), [record]);
+      expect(disputed.has(0)).toBe(mismatch);
+    },
+  );
+
+  it.each(["record", "entry"] as const)(
+    "replays a timed %s and checks a later unplaced archive claim at the same position", (kind) => {
+      const owners = new Map<number, OrdinalOwner>();
+      const disputed = new Set<number>();
+      const row = { ...timed, logInput: { kind, ordinal: 0 } };
+      conflictingOriginIds([], [], [row], undefined, disputed, owners);
+      conflictingOriginIds([], [], [{ ...row }], undefined, disputed, owners);
+      expect(disputed.size).toBe(0);
+
+      const untimed = { origin, message: timed.message, logInput: timed.logInput, reason: "missingTimestamp" as const };
+      const later = conflictingOriginIds([], [untimed], [], undefined, disputed, owners);
+      expect(disputed.has(0)).toBe(kind === "record");
+      expect(later.disputedRows.has(untimed)).toBe(kind === "record");
+    },
+  );
+
+  function lookup(logInput: { kind: "record" | "entry"; ordinal: number }, byteBudget = 100) {
+    const session = new FakeSession({ itemCount: 2, edgeCount: 0 });
+    const counts = { eventItems: 1, logItems: 1 };
+    session.items[0] = timed;
+    const initialPage = { ...session.page(0, 1), ...counts };
+    const reply = { ...timed, logInput };
+    session.items[0] = reply;
+    return loadLinkedItems({
+      status: { ...session.status(), ...counts }, initialPage, byteBudget,
+      wantedIds: new Set([timelineOriginId(origin)]), isCancelled: never, deps: session.deps(),
+    });
+  }
+
+  it.each([["record", 0, true], ["record", 1, false], ["entry", 0, false]] as const)(
+    "checks lookup logInput %s %i against the same preview origin", async (kind, ordinal, matches) => {
+      const loaded = await lookup({ kind, ordinal });
+      expect(loaded).toMatchObject(matches
+        ? { complete: true, stoppedBy: null, items: [timed], pendingIds: [] }
+        : { complete: false, stoppedBy: "error", items: [], pendingIds: [timelineOriginId(origin)] });
+    },
+  );
+
+  it("vetoes an earlier archive position without learning owners or PIDs from a rejected lookup page", async () => {
+    const session = new FakeSession({ itemCount: 3, edgeCount: 0 });
+    const counts = { logItems: 2, eventItems: 1 };
+    const second = {
+      ...timed, origin: { ...origin, line: 2, recordId: 2 }, logInput: { ...timed.logInput, ordinal: 1 },
+    };
+    const event = itemAt(2);
+    if (event.origin.kind !== "event") throw new Error("Expected an event fixture");
+    event.origin.inputOrdinal = 2;
+    event.origin.processId = 41;
+    session.items[0] = timed;
+    session.items[1] = second;
+    session.items[2] = event;
+    const initialPage = { ...session.page(0, 2), ...counts };
+    const wanted = session.items.map(({ origin }) => timelineOriginId(origin));
+    session.failOrigins.set(0, (page) => ({ ...page, items: [timed], nextOffset: 1, omittedBy: "bytes" }));
+    session.items[1] = { ...second, logInput: timed.logInput };
+    const onOriginPage = vi.fn();
+    const loaded = await loadLinkedItems({
+      status: { ...session.status(), ...counts }, initialPage, wantedIds: new Set(wanted),
+      deps: session.deps(), isCancelled: never, onOriginPage,
+    });
+    expect(loaded).toMatchObject({ stoppedBy: "error", checkedIds: 1, items: [timed], pendingIds: wanted.slice(1) });
+    expect(onOriginPage).toHaveBeenCalledExactlyOnceWith([timed]);
+    const submitted = [
+      record, { ...record, id: 2, eventRecordId: 2, eventRecordIdText: "2" },
+      { ...recordFor(3), computer: "HOST", eventId: 100, timestampEpoch: event.timestampMs },
+    ];
+    const disputed = new Set<number>();
+    const owners = new Map<number, OrdinalOwner>();
+    const result = conflictingOriginIds(
+      loaded.items, [], initialPage.items, loaded.pendingOrdinals, disputed, owners, submitted,
+    );
+    expect(disputed.has(0)).toBe(true);
+    expect(result.disputedIds.has(timelineOriginId(origin))).toBe(true);
+    expect([...loaded.pendingOrdinals.values()].every((owner) => owner === null)).toBe(true);
+    expect(owners.has(2)).toBe(false);
+    expect(result.observedProcessIds.size).toBe(0);
+  });
+
+  it.each(["event", "log"] as const)("vetoes a %s position past the submitted records", (kind) => {
+    const event = itemAt(0);
+    if (event.origin.kind !== "event") throw new Error("Expected an event fixture");
+    event.origin.inputOrdinal = 1;
+    const row = kind === "event" ? event : { ...timed, logInput: { ...timed.logInput, ordinal: 1 } };
+    const disputed = new Set<number>();
+    const owners = new Map<number, OrdinalOwner>();
+    const result = conflictingOriginIds([row], [], [], undefined, disputed, owners, [record]);
+    expect(disputed).toEqual(new Set([1]));
+    expect(result.disputedIds.has(timelineOriginId(row.origin))).toBe(true);
+    expect(owners.has(1)).toBe(false);
+  });
+
+  it.each([1, 2])("retains timed archive disputes after %i partial lookup pages", async (pages) => {
+    const session = new FakeSession({ itemCount: 4, edgeCount: 0 });
+    const id = timelineOriginId(origin);
+    const rows = [1, 2, 3].map((ordinal) => ({ ...timed, logInput: { ...timed.logInput, ordinal } }));
+    session.items.splice(1, 3, ...rows);
+    const counts = { eventItems: 1, logItems: 3 };
+    const initialPage = { ...session.page(0, 1), ...counts };
+    const submitted = [
+      { ...recordFor(1), computer: "HOST", eventId: 100, timestampEpoch: 0 },
+      ...[2, 3, 4].map((id) => ({ ...record, id })),
+    ];
+    const disputed = new Set<number>();
+    const owners = new Map<number, OrdinalOwner>();
+    for (let call = 0; call < pages; call++) {
+      session.failOrigins.set(call, (page) => ({
+        ...page, items: [requireFixture(rows[call])], nextOffset: 0, nextOccurrenceOffset: call + 1, omittedBy: "bytes",
+      }));
+    }
+    session.failOrigins.set(pages, new InvalidCommandResponseError("invalid continuation"));
+    const loaded = await loadLinkedItems({
+      status: { ...session.status(), ...counts }, initialPage, wantedIds: new Set([id]),
+      deps: session.deps(), isCancelled: never,
+      onOriginPage: (items) => { conflictingOriginIds(items, [], [], undefined, disputed, owners, submitted); },
+    });
+    expect(session.originCalls.map((call) => call.occurrenceOffset)).toEqual(pages === 2 ? [0, 1, 2] : [0, 1]);
+    expect(loaded).toMatchObject({ complete: false, stoppedBy: "error", items: [], pendingIds: [id] });
+    expect(new Set(loaded.pendingOrdinals.keys())).toEqual(new Set(pages === 2 ? [1, 2] : [1]));
+    const result = conflictingOriginIds(
+      loaded.items, [], initialPage.items, loaded.pendingOrdinals, disputed, owners, submitted,
+    );
+    expect(result.disputedIds).toEqual(new Set(pages === 2 ? [id] : []));
+  });
+
+  it.each([1, 2])("checks the pending timed archive owner on retry at position %i", async (ordinal) => {
+    const session = new FakeSession({ itemCount: 3, edgeCount: 1 });
+    const id = timelineOriginId(origin);
+    const event = requireFixture(session.items[0]);
+    event.origin.machine = record.computer;
+    const first = { ...timed, logInput: { ...timed.logInput, ordinal: 1 } };
+    const twin = { ...timed, logInput: { ...timed.logInput, ordinal: 2 } };
+    session.items.splice(1, 2, first, twin);
+    session.edges[0] = edgeAt(0, timelineOriginId(event.origin), id);
+    const counts = { eventItems: 1, logItems: 2 };
+    session.failOrigins.set(0, (page) => ({
+      ...page, items: [event, first], nextOffset: 1, nextOccurrenceOffset: 1, omittedBy: "bytes",
+    }));
+    session.failOrigins.set(1, new InvalidCommandResponseError("invalid continuation"));
+    session.failOrigins.set(2, (page) => ({ ...page, items: [event, ordinal === 1 ? first : twin] }));
+    const options = {
+      status: { ...session.status(), ...counts }, initialPage: { ...session.page(0, 1), ...counts },
+      inputRecords: [{ ...recordFor(1), eventId: 100, timestampEpoch: 0 }, { ...record, id: 2 }, { ...record, id: 3 }],
+      scope: { visibleCount: 1, loadedCount: 1, visibleTextCount: 2, textLogCount: 0 },
+      pending: false, needItems: true, deps: session.deps(),
+    };
+    const { result, unmount } = renderHook(() => useEvtxCorrelation(options));
+    try {
+      await waitFor(() => expect(result.current.scan.error).toBe("invalid continuation"));
+      expect(result.current.itemsById.has(id)).toBe(false);
+      act(() => result.current.retry());
+      await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+      expect(session.originCalls.map((call) => call.occurrenceOffset)).toEqual([0, 1, 0]);
+      expect(result.current.itemsById.get(id)?.logInput).toEqual({ kind: "record", ordinal });
+      expect(result.current.duplicateOriginIds?.has(id)).toBe(ordinal === 2);
+    } finally {
+      unmount();
+    }
+  });
+
+  it("keeps a pending timed archive claim when a validated lookup exceeds the byte budget", async () => {
+    const loaded = await lookup({ ...timed.logInput }, 99);
+    expect(loaded).toMatchObject({ stoppedBy: "budget", items: [], pendingIds: [timelineOriginId(origin)] });
+    const disputed = new Set<number>();
+    conflictingOriginIds([timed], [], [], loaded.pendingOrdinals, disputed);
+    expect(disputed.size).toBe(0);
+    const event = itemAt(1);
+    if (event.origin.kind !== "event") throw new Error("Expected an event fixture");
+    event.origin.inputOrdinal = 0;
+    const result = conflictingOriginIds([event], [], [], loaded.pendingOrdinals);
+    expect(result.disputedIds.has(event.origin.stableId)).toBe(true);
+  });
+
+  it("vetoes an event sharing a submitted position with a timed archive log", () => {
+    const event = itemAt(0);
+    if (event.origin.kind !== "event") throw new Error("Expected an event fixture");
+    event.origin.inputOrdinal = 0;
+    const result = conflictingOriginIds([event, timed]);
+    expect(result.disputedIds.has(event.origin.stableId)).toBe(true);
+  });
 });
 
 describe("loadLinkedItems", () => {

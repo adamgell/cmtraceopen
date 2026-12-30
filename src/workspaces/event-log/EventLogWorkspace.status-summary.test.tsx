@@ -63,7 +63,8 @@ import { buildEventLogAnalysisSession } from "./event-analysis-session";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { selectVisibleRecords } from "./evtx-filter";
 import { defaultColumnConfig } from "./evtx-columns";
-import { eventItem, fixtureEdges, recordFor, rid } from "./evtx-correlation-test-fixtures";
+import { eventItem, fixtureEdges, recordFor, rid, synthetic } from "./evtx-correlation-test-fixtures";
+import { timelineOriginId } from "./unified-timeline";
 import { useEvtxStore } from "./evtx-store";
 import {
   summarizeEvtxCorrelationStatus,
@@ -1361,6 +1362,180 @@ describe("EventLogWorkspace status summary", () => {
         expect(writeText).not.toHaveBeenCalled();
         await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
         expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+      },
+    );
+
+    it.each([
+      ["first", "record", 0], ["later", "record", 0],
+      ["first", "entry", 0], ["later", "entry", 0],
+      ["first", "record", 2], ["later", "record", 2],
+    ] as const)("checks Not placed against a timed log on the %s Table page (%s %i)", async (page, kind, ordinal) => {
+      const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+      const previous = useEvtxCorrelationStore.getState();
+      table.visibleRows = 3;
+      onTestFinished(() => {
+        table.visibleRows = 0;
+        table.timeline.mockReset();
+        useEvtxCorrelationStore.setState(previous);
+      });
+      const archive = { ...archivedTextLog("archive.zip::agent.log"), id: 41, eventId: 0, eventRecordId: 7,
+        timestamp: "", timestampEpoch: null, message: "Original archive message" };
+      const event = recordFor(2);
+      const leading = eventItem(2, event.timestampEpoch);
+      if (leading.origin.kind !== "event") throw new Error("Expected an event fixture");
+      leading.origin.inputOrdinal = 1;
+      const line = logEntry(8, "other.log");
+      const timed = { ...archivedTextLog(line.filePath), id: 42, eventId: 0, eventRecordId: line.id,
+        timestampEpoch: event.timestampEpoch + 1, message: line.message };
+      loadFiles(kind === "record" ? [archive, event, timed] : [archive, event]);
+      if (kind === "entry") useLogStore.setState({ entries: [line] });
+      const placed = { timestampMs: timed.timestampEpoch, severity: "info" as const, message: line.message,
+        logInput: { kind, ordinal }, origin: { kind: "log" as const, file: line.filePath, source: line.filePath,
+          line: line.lineNumber, recordId: line.id, component: kind === "record" ? timed.provider : null,
+          machine: kind === "record" ? timed.computer : null, bundle: null } };
+      const result = sessionResult("00000000-0000-4000-8000-000000001126", 1);
+      const status = { ...result.status, totalItems: 2, eventItems: 1, logItems: 1, totalUnplaced: 1 };
+      const common = { ...status, serializedBytes: 1_024, edgesPreview: [], coverageGapsPreview: [],
+        coverageGapSources: { sources: [], totalSources: 0 } };
+      const preview = "Message omitted by the analysis transport limit";
+      const paged = page === "later";
+      table.timeline.mockReset().mockResolvedValue({
+        ...common, offset: 1, nextOffset: null, items: [placed], unplacedPreview: [],
+      });
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...common, offset: 0, nextOffset: paged ? 1 : null, items: paged ? [leading] : [leading, placed],
+          unplacedPreview: [{
+            reason: "missingTimestamp", message: preview, messageProjected: true, logInput: { kind: "record", ordinal: 0 },
+            origin: { kind: "log", file: archive.sourceLabel, source: archive.sourceLabel, line: 7, recordId: 7,
+              component: archive.provider, machine: archive.computer, bundle: null },
+          }],
+        },
+      });
+      render(<EventLogWorkspace />);
+      await waitForAnalysis();
+      const timeline = within(screen.getByRole("region", { name: "Unified timeline entries" }));
+      expect(await timeline.findByText(line.message)).toBeVisible();
+      if (paged) expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 1, expect.any(Number));
+      else expect(table.timeline).not.toHaveBeenCalled();
+      const disputed = kind === "record" && ordinal === 0;
+      const expand = { name: "Show full message" };
+      expect(timeline.getByText(preview)).toBeVisible();
+      if (disputed) expect.soft(timeline.queryByRole("button", expand)).toBeNull();
+      else expect(timeline.getByRole("button", expand)).toBeVisible();
+
+      fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      fireEvent.click(await panel.findByRole("option", { name: /^Not placed \(1\)/ }, { timeout: 3_000 }));
+      await waitFor(() => expect(panel.getByRole("listbox")).not.toHaveAttribute("aria-busy", "true"));
+      const list = within(panel.getByRole("list", { name: "Unplaced entries" }));
+      const row = within(list.getByRole("listitem"));
+      expect(row.getByText(preview)).toBeVisible();
+      const show = { name: /^Show in table\b/ };
+      if (disputed) {
+        expect.soft(row.queryByRole("button", show)).toBeNull();
+        expect.soft(row.queryByRole("button", expand)).toBeNull();
+        expect(row.queryByText(archive.message)).toBeNull();
+      } else {
+        expect(row.getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
+        fireEvent.click(row.getByRole("button", expand));
+        expect(row.getByRole("region", { name: "Full message" }).textContent).toBe(archive.message);
+      }
+    });
+
+    it.each([
+      ["event", 1, 8], ["log", 0, 8], ["log", 1, 8], ["log", 2, 8], ["log", 2, 7],
+      ["entry", 0, 7], ["entry", 0, 8], ["unpositioned log", 2, 7], ["unpositioned log", 2, 8],
+    ] as const)(
+      "rechecks a timed archive marker after a later Table page claims a %s at position %i with ID %i", async (kind, ordinal, lineId) => {
+        const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+        const previous = useEvtxCorrelationStore.getState();
+        onTestFinished(() => {
+          table.visibleRows = 0;
+          table.timeline.mockReset();
+          table.origins.mockReset();
+          vi.mocked(buildEventLogAnalysisSession).mockReset();
+          useEvtxCorrelationStore.setState(previous);
+        });
+        useEvtxCorrelationStore.setState({ selectedChainId: null, unplacedOpen: false });
+        useEvtxLayoutStore.getState().setActiveView("correlation");
+        table.visibleRows = 3;
+        const file = "agent.log";
+        const first = recordFor(1);
+        const target = { ...recordFor(7), originKind: "log" as const, eventId: 0, provider: "", computer: "",
+          sourceLabel: file, channel: file };
+        const other = { ...recordFor(8), timestampEpoch: target.timestampEpoch };
+        const isEvent = kind === "event";
+        const line = { ...logEntry(lineId, file), timestamp: target.timestampEpoch };
+        const entries = kind === "entry" ? [line] : [];
+        const records = kind === "entry" ? [first, target] : [first, target, isEvent ? other : {
+          ...target, id: 8, eventRecordId: lineId, eventRecordIdText: String(lineId), message: other.message,
+        }];
+        loadFiles(records);
+        useLogStore.setState({ entries });
+        const log = { timestampMs: target.timestampEpoch, severity: "info" as const, message: target.message,
+          logInput: { kind: "record" as const, ordinal: 1 },
+          origin: { kind: "log" as const, file, source: file, component: null, machine: null, bundle: null,
+            line: 7, recordId: 7 } };
+        const leading = eventItem(1, first.timestampEpoch);
+        const event = eventItem(8, other.timestampEpoch);
+        if (leading.origin.kind !== "event" || event.origin.kind !== "event") throw new Error("Expected event fixtures");
+        leading.origin.inputOrdinal = 0;
+        const items = [leading, log];
+        event.origin.inputOrdinal = ordinal;
+        const { logInput, ...fields } = log;
+        const later = isEvent ? event : { ...fields, message: kind === "entry" ? line.message : other.message,
+          ...(kind === "unpositioned log" ? {} : { logInput: { kind: kind === "entry" ? kind : logInput.kind, ordinal } }),
+          origin: { ...log.origin, line: lineId, recordId: lineId } };
+        const result = sessionResult("00000000-0000-4000-8000-000000001126", 1);
+        const status = { ...result.status, totalItems: 3, eventItems: isEvent ? 2 : 1, logItems: isEvent ? 1 : 2, totalEdges: 1 };
+        const common = { ...status, serializedBytes: 1_024, unplacedPreview: [], coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 } };
+        const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+          ...result, status, initialPage: { ...common, offset: 0, nextOffset: 2, items,
+            edgesPreview: [synthetic("added-log", rid(1), timelineOriginId(log.origin))] },
+        });
+        table.origins.mockReset().mockResolvedValue({
+          sessionId: status.sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: null,
+          nextOccurrenceOffset: 0, items, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+        });
+        let deliverPage!: () => void;
+        table.timeline.mockReset().mockReturnValue(new Promise((resolve) => {
+          deliverPage = () => resolve({ ...common, offset: 2, nextOffset: null, items: [later], edgesPreview: [] });
+        }));
+        render(<EventLogWorkspace />);
+        const clickMarker = async (markerKind: "event" | "log") => {
+          const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+          const figure = await panel.findByRole("figure", { name: /^Lane plot for / }, { timeout: 3_000 });
+          const marker = figure.querySelector<HTMLButtonElement>(`button[data-marker][data-kind="${markerKind}"]`);
+          if (!marker) throw new Error(`Expected the ${markerKind} marker`);
+          await act(async () => { fireEvent.click(marker); });
+        };
+        const contestsEvent = kind === "log" && ordinal === 0;
+        if (contestsEvent) {
+          await clickMarker("event");
+          expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
+        }
+        await clickMarker("log");
+        expect(build).toHaveBeenCalledWith(expect.objectContaining({ records, entries }));
+        expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+        fireEvent.click(screen.getByRole("tab", { name: "Table" }));
+        act(() => useEvtxStore.setState({ selectedRecordId: null }));
+        expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 2, expect.any(Number));
+        await act(async () => deliverPage());
+        const timeline = within(screen.getByRole("region", { name: "Unified timeline entries" }));
+        expect(await timeline.findByText(later.message)).toBeVisible();
+        fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+        if (contestsEvent) {
+          await clickMarker("event");
+          expect.soft(useEvtxStore.getState().selectedRecordId).toBeNull();
+          expect.soft(screen.getByTestId("correlation-action-status")).not.toBeEmptyDOMElement();
+        }
+        await clickMarker("log");
+        const disputed = ordinal === 1 || lineId === target.eventRecordId;
+        expect(useEvtxStore.getState().selectedRecordId).toBe(disputed ? null : target.id);
+        if (disputed) expect(screen.getByTestId("correlation-action-status")).toHaveTextContent(/could not be verified/i);
+        expect(build).toHaveBeenCalledTimes(1);
       },
     );
 
