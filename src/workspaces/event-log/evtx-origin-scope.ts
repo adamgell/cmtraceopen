@@ -1,6 +1,6 @@
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
-import { resolveOriginRecords, type buildOriginIndex, type OriginResolution } from "./evtx-origin-record";
+import { buildOriginIndex, resolveOriginRecords, type OriginResolution } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem, type TimelineOrigin, type UnplacedItem } from "./unified-timeline";
 
@@ -39,40 +39,28 @@ export function originLookup(
   return byId;
 }
 
-/** Restrict record joins without changing displayed items or accepting preview rows as matches. */
-export function markDisputedOrigins(
+/** A field candidate cannot restore an input already disputed by positional claims. */
+export function withholdDisputedOrigins(
   origins: Map<string, LookupOrigin>,
-  resolved: readonly TimelineItem[],
-  preview: readonly TimelineItem[],
-  unplaced: readonly UnplacedItem[],
-  pendingOrdinals: ReadonlySet<number>,
+  inputs: readonly EvtxRecord[],
+  disputedOrdinals: ReadonlySet<number>,
+  disputedIds: ReadonlySet<string>,
 ) {
-  const owners = new Map<number, string>();
-  const disputed = new Set<string>();
-  function visit({ origin }: Pick<TimelineItem, "origin">) {
-    if (origin.kind !== "event" || origin.inputOrdinal === undefined) return;
-    const { inputOrdinal, stableId } = origin;
-    const prior = owners.get(inputOrdinal);
-    if (prior === undefined) owners.set(inputOrdinal, stableId);
-    else if (prior !== stableId) {
-      disputed.add(prior);
-      disputed.add(stableId);
-    }
-    // Completed and pending IDs are disjoint. Only completed joins can be vetoed.
-    if (pendingOrdinals.has(inputOrdinal) && origins.has(stableId)) disputed.add(stableId);
+  if (!disputedOrdinals.size) return;
+  const disputed: EvtxRecord[] = [];
+  for (const ordinal of disputedOrdinals) {
+    const record = inputs[ordinal];
+    if (record) disputed.push(record);
   }
-  resolved.forEach(visit);
-  preview.forEach(visit);
-  unplaced.forEach(visit);
-  for (const { origin, logInput } of unplaced) {
-    if (origin.kind !== "log" || logInput?.kind !== "record") continue;
-    const owner = owners.get(logInput.ordinal);
-    if (owner !== undefined) disputed.add(owner);
+  const index = buildOriginIndex(disputed);
+  function disputedField(origin: EventOrigin) {
+    if (origin.inputOrdinal !== undefined) return false;
+    const result = resolveOriginRecords(origin, index);
+    return result.kind === "matches" && result.records.length > 0;
   }
-  for (const id of disputed) {
-    const origin = origins.get(id);
-    const claims = Array.isArray(origin) ? origin : origin?.kind === "event" ? [origin] : null;
-    if (claims) origins.set(id, { kind: "disputed", claims });
+  for (const [id, origin] of origins) {
+    const claims = Array.isArray(origin) ? origin : origin.kind === "event" ? [origin] : null;
+    if (claims && (disputedIds.has(id) || claims.some(disputedField))) origins.set(id, { kind: "disputed", claims });
   }
 }
 

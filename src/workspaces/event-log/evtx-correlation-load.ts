@@ -45,6 +45,7 @@ import {
   timelineOriginId,
   type TimelineCorrelationEdge,
   type TimelineItem,
+  type UnplacedItem,
 } from "./unified-timeline";
 
 /** The most rows one call can return (`MAX_ANALYSIS_TIMELINE_PAGE_ITEMS` in analysis_session.rs). */
@@ -335,6 +336,8 @@ export interface LoadLinkedItemsInput {
   wantedIds: ReadonlySet<string>;
   isCancelled: () => boolean;
   onProgress?: (progress: LinkedItemsProgress) => void;
+  /** Read the validated prefix once on cancellation, before an outstanding reply drains. */
+  registerCancellationSnapshot?: (read: () => LoadedLinkedItems) => void;
   /** Most serialized bytes to retain. Defaults to the timeline cache bound. */
   byteBudget?: number;
   deps?: Partial<CorrelationLoadDeps>;
@@ -347,8 +350,8 @@ export interface LoadedLinkedItems {
   notFoundIds: string[];
   /** IDs still awaiting a result, including any partially returned duplicate group. */
   pendingIds: string[];
-  /** Positions observed in validated but unretained event rows can only veto joins. */
-  pendingOrdinals: ReadonlySet<number>;
+  /** Validated but unretained claims can only veto joins. Null means competing owners. */
+  pendingOrdinals: ReadonlyMap<number, string | null>;
   complete: boolean;
   checkedIds: number;
   totalIds: number;
@@ -357,8 +360,81 @@ export interface LoadedLinkedItems {
   error: string | null;
 }
 
+export interface OrdinalOwner {
+  id: string;
+  kind: "placed" | "untimed" | "archive";
+}
+
+/** Details rejects repeats. A submitted record cannot be both placed and untimed. */
+export function conflictingOriginIds(
+  placed: readonly TimelineItem[],
+  unplaced: readonly UnplacedItem[] = [],
+  preview: readonly TimelineItem[] = [],
+  pendingOrdinals?: LoadedLinkedItems["pendingOrdinals"],
+  disputedOrdinals: Set<number> = new Set(),
+  owners: Map<number, OrdinalOwner> = new Map(),
+) {
+  const seen = new Set<string>();
+  const conflicts = new Set<string>();
+  const disputedIds = new Set<string>();
+  function visit({ origin }: Pick<TimelineItem, "origin">) {
+    const id = timelineOriginId(origin);
+    if (seen.has(id)) conflicts.add(id);
+    seen.add(id);
+    return id;
+  }
+  function veto(id: string) {
+    conflicts.add(id);
+    disputedIds.add(id);
+  }
+  // Remember only the first owner per position. Replaying a page keeps the same owner.
+  function claim(ordinal: number, id: string | null, kind: OrdinalOwner["kind"]) {
+    const prior = owners.get(ordinal);
+    if (id === null || (prior && (prior.id !== id || prior.kind !== kind))) {
+      disputedOrdinals.add(ordinal);
+    } else if (!prior) {
+      owners.set(ordinal, { id, kind });
+    }
+    if (!disputedOrdinals.has(ordinal)) return;
+    if (prior && prior.kind !== "archive") veto(prior.id);
+    if (id !== null && kind !== "archive") veto(id);
+  }
+  function visitPlaced(row: TimelineItem) {
+    const id = visit(row);
+    const { origin } = row;
+    if (origin.kind === "event" && origin.inputOrdinal !== undefined) claim(origin.inputOrdinal, id, "placed");
+  }
+  placed.forEach(visitPlaced);
+  // A complete lookup already includes every placed occurrence of its requested IDs.
+  // Filter before visiting so repeats among the remaining preview rows still count.
+  preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visitPlaced);
+  // A pending occurrence can veto a join but cannot supply a record.
+  for (const [ordinal, id] of pendingOrdinals ?? []) claim(ordinal, id, "placed");
+
+  function recordOrdinal({ origin, logInput }: UnplacedItem) {
+    return origin.kind === "event" ? origin.inputOrdinal
+      : logInput?.kind === "record" ? logInput.ordinal : undefined;
+  }
+  // Each untimed submission claims its own position, even when stable IDs match.
+  const untimedOrdinals = new Set<number>();
+  for (const row of unplaced) {
+    const id = visit(row);
+    const ordinal = recordOrdinal(row);
+    if (ordinal === undefined) continue;
+    if (untimedOrdinals.has(ordinal)) disputedOrdinals.add(ordinal);
+    untimedOrdinals.add(ordinal);
+    claim(ordinal, id, row.origin.kind === "event" ? "untimed" : "archive");
+  }
+  const disputedRows = new Set<UnplacedItem>();
+  for (const row of unplaced) {
+    const ordinal = recordOrdinal(row);
+    if (ordinal !== undefined && disputedOrdinals.has(ordinal)) disputedRows.add(row);
+  }
+  return { duplicateOriginIds: conflicts, disputedIds, disputedRows };
+}
+
 /** The IDs already match. Check the record join independently of projected display text. */
-function samePreviewOrigin(a: TimelineItem["origin"], b: TimelineItem["origin"]): boolean {
+export function samePreviewOrigin(a: TimelineItem["origin"], b: TimelineItem["origin"]): boolean {
   if (a.machine !== b.machine || a.bundle !== b.bundle) return false;
   // A log ID already includes the source, file, line and record number.
   if (a.kind === "log") return b.kind === "log" && a.component === b.component;
@@ -402,12 +478,14 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
   let checkedIds = 0;
   let retainedBytes = 0;
 
-  const pendingOrdinals = new Set<number>();
+  const pendingOrdinals = new Map<number, string | null>();
   function notePending(rows: readonly TimelineItem[], start = 0) {
     for (let i = start; i < rows.length; i++) {
       const origin = rows[i]?.origin;
       if (origin?.kind === "event" && origin.inputOrdinal !== undefined) {
-        pendingOrdinals.add(origin.inputOrdinal);
+        const id = timelineOriginId(origin);
+        const prior = pendingOrdinals.get(origin.inputOrdinal);
+        pendingOrdinals.set(origin.inputOrdinal, prior === undefined || prior === id ? id : null);
       }
     }
   }
@@ -428,6 +506,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
     return result(null, null, false);
   }
   if (ids.length === 0) return result();
+  input.registerCancellationSnapshot?.(result);
 
   const byteBudget = input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT;
   const absorb = (
