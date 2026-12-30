@@ -582,6 +582,7 @@ fn from_event_with_timestamp(
         message: compact_timeline_text(&record.message, MAX_TIMELINE_MESSAGE_BYTES).0,
         message_projected: false,
         omission: None,
+        log_input: None,
         origin,
     })
 }
@@ -1126,6 +1127,7 @@ impl TimelineBuilder {
         self.input_entry_count += 1;
         match from_log_entry(entry) {
             Ok(mut item) => {
+                item.log_input = Some(LogInput::Entry { ordinal });
                 if compact_timeline_item(&mut item) {
                     self.bounded_projection_item_count += 1;
                 }
@@ -1195,7 +1197,12 @@ impl TimelineBuilder {
                 self.retain_or_project_message(&mut item, &record.message, message_omitted);
                 match record.origin_kind {
                     EvtxOriginKind::Event => self.placed_event_count += 1,
-                    EvtxOriginKind::Log => self.placed_log_count += 1,
+                    EvtxOriginKind::Log => {
+                        item.log_input = Some(LogInput::Record {
+                            ordinal: input_record_index,
+                        });
+                        self.placed_log_count += 1;
+                    }
                 }
                 PendingEventItem::Placed(item)
             }
