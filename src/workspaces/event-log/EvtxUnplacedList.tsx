@@ -16,7 +16,8 @@
  * store can change between the two and a target that cannot be consumed would stay armed for a later
  * load. It arms the target and switches to the Log view with no reload.
  */
-import { useCallback, useLayoutEffect, useMemo, useRef, type KeyboardEvent, type Ref } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { ExportPrivacyDialog } from "../../components/dialogs/ExportPrivacyDialog";
 import { Button, tokens } from "@fluentui/react-components";
 import { Copy16Regular, Open16Regular } from "@fluentui/react-icons";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -108,9 +109,11 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
   const conflicts = useMemo(() => conflictingUnplacedInputs(list?.items ?? []), [list]);
   const view = useMemo(() => describeUnplaced(list), [list]);
   const copyRequest = useRef(0);
-  useLayoutEffect(() => () => {
-    copyRequest.current += 1;
-  }, [list, updating]);
+  const [copyTrigger, setCopyTrigger] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    setCopyTrigger(null);
+    return () => { copyRequest.current += 1; };
+  }, [list, updating, messageSource?.key]);
   const openFilePath = useLogStore((s) => s.openFilePath);
   const sourceOpenMode = useLogStore((s) => s.sourceOpenMode);
   const entries = useLogStore((s) => s.entries);
@@ -180,6 +183,8 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
   };
 
   const copy = async () => {
+    if (!copyTrigger || updating) return;
+    setCopyTrigger(null);
     const request = ++copyRequest.current;
     try {
       await writeText(unplacedCopyText(view));
@@ -194,6 +199,11 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
     if (event.key !== "Escape") return;
     // Spent here, so the workspace's own Escape handler does not also clear the time range.
     event.preventDefault();
+    if (copyTrigger) {
+      event.stopPropagation();
+      setCopyTrigger(null);
+      return;
+    }
     onEscape();
   };
 
@@ -223,10 +233,16 @@ export function EvtxUnplacedList({ ref, list, updating, messageSource, sizes, on
           disabledFocusable={updating}
           title={updating ? WAIT_FOR_UPDATE_REASON : undefined}
           aria-description={updating ? WAIT_FOR_UPDATE_REASON : undefined}
-          onClick={updating ? undefined : () => void copy()}
+          onClick={updating ? undefined : (event) => setCopyTrigger(event.currentTarget)}
         >
           Copy as text
         </Button>
+        <ExportPrivacyDialog request={!updating && copyTrigger ? {
+          title: "Copy unplaced list as text",
+          returnFocusTo: copyTrigger,
+          onCancel: () => setCopyTrigger(null),
+          onConfirm: () => void copy(),
+        } : null} />
       </div>
       <ul
         aria-label="Unplaced entries"
