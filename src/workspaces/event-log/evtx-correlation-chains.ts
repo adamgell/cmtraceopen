@@ -20,6 +20,7 @@
  *   input here.
  */
 
+import { trimUnicodeWhitespace } from "../../lib/bounded-utf8";
 import { getBaseName } from "../../lib/file-paths";
 import type { DiagnosisFindingClass } from "./types";
 import {
@@ -262,6 +263,7 @@ export function evidenceForEdge(edge: CorrelationChainEdge): CorrelationEvidence
   if (edge.right === null && !candidates) return [];
   const keys = new Set(edge.keys.map(({ kind, value }) => evidenceKey(kind, value)));
   return edge.evidence.filter(({ originId, field, value }) =>
+    trimUnicodeWhitespace(value) !== "" &&
     (originId === edge.left || originId === edge.right || candidates?.has(originId)) &&
     keys.has(evidenceKey(field, value)),
   );
@@ -277,7 +279,9 @@ export function supportedKeysForEdge(edge: CorrelationChainEdge): TimelineCorrel
 export function chainKeyEvidence(
   chain: Pick<CorrelationChain, "strength" | "keys" | "edges">,
 ) {
-  if (!isLinking(chain.strength)) return { keys: chain.keys, partial: null };
+  if (!isLinking(chain.strength)) {
+    return { keys: chain.keys.filter(({ value }) => trimUnicodeWhitespace(value) !== ""), partial: null };
+  }
   const supported = new Set<string>();
   let backed = 0;
   for (const edge of chain.edges) {

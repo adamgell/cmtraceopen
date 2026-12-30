@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import {
   buildCorrelationChains,
+  chainKeyEvidence,
   type CorrelationChain,
   type CorrelationChainStrength,
 } from "./evtx-correlation-chains";
@@ -499,6 +500,48 @@ describe("whyHeading and whyStatement", () => {
     expect(text).toContain("Why this is not a link");
     expect(text).toContain("No evidence row was loaded");
     expect(text).not.toMatch(/^Key:|enrollmentId =|Why these are linked/m);
+  });
+
+  it.each([
+    { fixture: "group3", blank: "", sibling: false },
+    { fixture: "group3", blank: " \t\u2003", sibling: true },
+    { fixture: "gappedPair", blank: " \t\u2003", sibling: false },
+    { fixture: "gappedPair", blank: "", sibling: true },
+    { fixture: "group3", blank: "\u0085", sibling: false },
+    { fixture: "group3", blank: " \t\u0085\u2003", sibling: true },
+    { fixture: "gappedPair", blank: " \t\u0085\u2003", sibling: false },
+    { fixture: "gappedPair", blank: "\u0085", sibling: true },
+  ])("omits blank reported keys for $fixture (valid sibling=$sibling) %#", ({ fixture, blank, sibling }) => {
+    const loaded = [...items, eventItem(3, T0 + 7_000)];
+    const timelineEdges: TimelineCorrelationEdge[] = fixtureEdges(fixture).map((edge) => ({
+      ...edge, key: { kind: "activityId", value: blank },
+      evidence: edge.evidence.map((row) => ({ ...row, field: "activityId", value: blank })),
+    }));
+    const valid = { kind: "sessionId" as const, value: " x " };
+    if (sibling) {
+      const edge = requireFixture(timelineEdges[0]);
+      timelineEdges.push({ ...edge, id: `${edge.id}-reported`, key: valid, evidence: [] });
+    }
+    const model = buildCorrelationChains({
+      items: loaded, timelineEdges, totalTimelineEdges: timelineEdges.length, findings: [],
+    });
+    const chain = requireFixture(model.chains[0]);
+    const header = keyHeader(chainKeyEvidence(chain).keys);
+    expect.soft(header).toEqual(sibling ? { ...valid, shortValue: valid.value, more: 0 } : null);
+    const text = chainCopyText(copyInput(chain, loaded));
+    const reported = text.split("\n").filter((line) => line.startsWith("Reported key (no link):"));
+    expect.soft(reported).toEqual(sibling ? [`Reported key (no link): sessionId ${valid.value}`] : []);
+    expect(text).toContain("Why this is not a link");
+    expect(text).toContain("No evidence row was loaded");
+    const explanation = whyStatement(chain);
+    expect(text).toContain(explanation);
+    expect.soft(explanation).not.toMatch(/includes ActivityId|Different identifiers group/);
+    if (fixture === "group3") {
+      expect(explanation).toContain("No single link between two of them is established.");
+      if (sibling) expect.soft(explanation).toContain(`includes SessionId ${valid.value}.`);
+    } else {
+      expect(explanation).toContain("A coverage gap stops a link between these 2 entries");
+    }
   });
 
   it("does not infer a secondary identifier from candidate strength", () => {

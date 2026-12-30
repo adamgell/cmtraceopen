@@ -259,7 +259,9 @@ export function whyStatement(
     case "ambiguous": {
       const group = only !== undefined
         ? `The ambiguous group of ${entries} includes ${keyKindLabel(only.kind)} ${only.value}.`
-        : `Different identifiers group these ${entries}.`;
+        : keys.length > 1
+          ? `Different identifiers group these ${entries}.`
+          : `The group of ${entries} is ambiguous.`;
       const gap = chain.coverageGaps.length > 0
         ? " A coverage gap indicates incomplete evidence for this group."
         : "";
