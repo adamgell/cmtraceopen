@@ -680,6 +680,20 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
                 });
               };
             },
+            onOriginPage: (rows) => {
+              if (cancelled() || !preview.length || cache.counts?.unplacedList.items !== preview) return;
+              // An accepted page can disprove an untimed join while the next page is pending.
+              const rivals = rows.filter(({ origin }) => {
+                if (origin.kind !== "event" || origin.inputOrdinal === undefined) return false;
+                const owner = cache.owners.get(origin.inputOrdinal);
+                return owner && owner.kind !== "placed" && !cache.disputedOrdinals.has(origin.inputOrdinal);
+              });
+              if (!rivals.length) return;
+              rememberDisputes(conflictingOriginIds(
+                rivals, preview, [], undefined, cache.disputedOrdinals, cache.owners,
+              ));
+              update({ counts: cache.counts });
+            },
             onProgress: (progress) => update({
               nextScan: {
                 state: "running", stoppedBy: null, error: null,

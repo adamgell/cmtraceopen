@@ -11,6 +11,14 @@ const table = vi.hoisted(() => ({
   visibleRows: 0, edges: vi.fn(), sources: vi.fn(), origins: vi.fn(), timeline: vi.fn(),
 }));
 
+vi.mock("@tauri-apps/api/core", async (importOriginal) => {
+  const core = await importOriginal<typeof import("@tauri-apps/api/core")>();
+  return {
+    ...core,
+    invoke: (...args: Parameters<typeof core.invoke>) =>
+      args[0] === "load_markers" ? Promise.resolve(null) : core.invoke(...args),
+  };
+});
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn().mockResolvedValue(() => undefined),
 }));
@@ -43,7 +51,6 @@ vi.mock("./SourcePicker", () => ({ SourcePicker: () => null }));
 vi.mock("./ChannelPicker", () => ({ ChannelPicker: () => null }));
 vi.mock("./EvtxFilterBar", () => ({ EvtxFilterBar: () => null }));
 vi.mock("./EvtxCoverageBanner", () => ({ EvtxCoverageBanner: () => null }));
-vi.mock("./UnifiedTimelineView", () => ({ UnifiedTimelineView: () => null }));
 
 import { StatusBar } from "../../components/layout/StatusBar";
 import { useLogStore } from "../../stores/log-store";
@@ -446,6 +453,87 @@ describe("EventLogWorkspace status summary", () => {
           errorTokenEventCount: 0,
         },
       },
+    });
+
+    it.each([
+      ["complete", 1], ["complete", 2], ["partial", 0], ["partial", 2],
+    ] as const)("withdraws archive text only for a competing Table Links ordinal (%s, %i)", async (mode, ordinal) => {
+      const partial = mode === "partial";
+      vi.useFakeTimers();
+      table.visibleRows = 3;
+      onTestFinished(() => { table.visibleRows = 0; vi.useRealTimers(); });
+      const first = recordFor(1);
+      const second = recordFor(2);
+      // A partial lookup returns rid(1) first, but the earlier timeline event is rid(2).
+      if (partial) [first.timestampEpoch, second.timestampEpoch] = [second.timestampEpoch, first.timestampEpoch];
+      const events = [first, second];
+      const archive = { ...archivedTextLog("archive.zip::agent.log"), timestamp: "", timestampEpoch: null, eventId: 0 };
+      loadFiles([...events, archive]);
+      useEvtxStore.setState({ columnConfig: defaultColumnConfig() });
+      const items = events.map((record, index) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        const inputOrdinal = index === (partial ? 0 : 1) ? ordinal : index;
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText } };
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000970", 1);
+      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: 1, totalUnplaced: 1 };
+      const preview = "Message omitted by the analysis transport limit";
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: 1, serializedBytes: 4_096,
+          items: partial ? items.slice(1) : items.slice(0, 1),
+          edgesPreview: fixtureEdges("exactPair"), coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          unplacedPreview: [{
+            reason: "missingTimestamp", message: preview, messageProjected: true, logInput: { kind: "record", ordinal: 2 },
+            origin: { kind: "log", file: archive.sourceLabel, source: archive.sourceLabel, line: archive.eventRecordId,
+              recordId: archive.eventRecordId, component: archive.provider, machine: archive.computer, bundle: null },
+          }],
+        },
+      });
+      table.timeline.mockReset().mockReturnValue(new Promise(() => undefined));
+      table.origins.mockReset().mockResolvedValueOnce({
+        sessionId: status.sessionId, revision: status.revision, offset: 0, occurrenceOffset: 0,
+        nextOffset: partial ? 1 : null, nextOccurrenceOffset: 0, items: partial ? items.slice(0, 1) : items,
+        notFoundIds: [], omittedBy: partial ? "rows" : null, serializedBytes: 1_024,
+      }).mockReturnValue(new Promise(() => undefined));
+      render(<EventLogWorkspace />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+      const timeline = () => within(screen.getByRole("region", { name: "Unified timeline entries" }));
+      const full = () => timeline().queryByRole("region", { name: "Full message" });
+      expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 1, expect.any(Number));
+      expect(table.origins).not.toHaveBeenCalled();
+      act(() => timeline().getByRole("button", { name: "Show full message" }).click());
+      expect(full()?.textContent).toBe(archive.message);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+      expect(table.origins).toHaveBeenNthCalledWith(1, status.sessionId, status.revision, [rid(1), rid(2)], 0, 0);
+      if (partial) {
+        expect(table.origins).toHaveBeenNthCalledWith(2, status.sessionId, status.revision, [rid(1), rid(2)], 1, 0);
+      } else {
+        const links = (n: number) => within(screen.getByRole("row", { name: new RegExp(`message ${n}`) }))
+          .getByRole("gridcell", { name: /^Links:/ });
+        expect(links(1)).toHaveTextContent(/^1$/);
+        expect(links(2).textContent).toBe(ordinal === 2 ? "?" : "1");
+      }
+      const expectCurrentMessage = () => {
+        if (ordinal !== 2) {
+          expect(full()?.textContent).toBe(archive.message);
+        } else {
+          expect.soft(full()).toBeNull();
+          expect.soft(timeline().queryByRole("button", { name: /full message/i })).toBeNull();
+          expect.soft(timeline().queryByText(preview)).toBeVisible();
+        }
+      };
+      expectCurrentMessage();
+      const columns = useEvtxStore.getState().columnConfig;
+      act(() => useEvtxStore.setState({
+        columnConfig: { ...columns, order: columns.order.filter((id) => id !== "links") },
+      }));
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      expectCurrentMessage();
+      expect(table.origins).toHaveBeenCalledTimes(partial ? 2 : 1);
+      expect(table.timeline).toHaveBeenCalledTimes(1);
     });
 
     it("binds Table Links to paged gap sources and retires counts on refresh", async () => {
