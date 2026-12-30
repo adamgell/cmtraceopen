@@ -625,32 +625,39 @@ describe("DsregcmdWorkspace fixtures", () => {
       const revision = useDsregcmdStore.getState().resultRevision;
       render(<DsregcmdWorkspace />);
       const reveal = () => fireEvent.click(screen.getByRole("button", { name: "Show raw input" }));
-      reveal();
-      expect(screen.getByDisplayValue(first)).toBeVisible();
-
       const current = transition === "replacement" || transition === "beginAnalysis"
         ? "Synthetic raw capture B" : first;
+      const panel = () => screen.getByRole("region", { name: "Raw input" });
+      const expectHidden = () => {
+        expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+        expect(document.body).not.toHaveTextContent(first);
+        expect(document.body).not.toHaveTextContent(current);
+      };
+      expectHidden();
+      reveal();
+      expect(within(panel()).getByText(first)).toBeVisible();
+
       if (transition === "Event Logs") {
         act(() => store.setActiveTab("event-logs"));
-        expect(screen.queryByDisplayValue(first)).toBeNull();
+        expectHidden();
         fireEvent.click(screen.getByRole("button", { name: "Back to analysis" }));
       } else {
         if (transition === "beginAnalysis") {
           const source = context.source;
           assert.isNotNull(source);
           act(() => store.beginAnalysis(source));
-          expect(screen.queryByDisplayValue(first)).toBeNull();
+          expectHidden();
         }
         act(() => store.setResults(current, result, context));
         expect(useDsregcmdStore.getState().resultRevision).toBeGreaterThan(revision);
       }
 
-      expect(screen.queryByDisplayValue(current)).toBeNull();
-      expect(screen.queryByDisplayValue(first)).toBeNull();
+      expectHidden();
       reveal();
-      expect(screen.getByDisplayValue(current)).toBeVisible();
+      expect(within(panel()).getByText(current)).toBeVisible();
+      expect(panel().querySelector("mark")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Hide raw input" }));
-      expect(screen.queryByDisplayValue(current)).toBeNull();
+      expectHidden();
       expect(screen.getByRole("button", { name: "Show raw input" })).toBeVisible();
     },
   );
@@ -689,6 +696,61 @@ describe("DsregcmdWorkspace export boundary", () => {
     expect(save).not.toHaveBeenCalled();
     expect(writeText).not.toHaveBeenCalled();
   }
+
+  it("#865 jumps to exact raw lines in input order without exporting", () => {
+    const result = analysisResult();
+    const [prt, domain] = result.diagnostics;
+    const [update, time] = prt.evidence;
+    const [domainLine] = domain.evidence;
+    const lines = [
+      `AzureAdJoined : ${domainLine}`, `  ${time.replace(":", "  :")}`, "",
+      `AzureAd${domainLine}`, `User Identity : ${CLEARTEXT_STATUS_UPN} : ${update}`,
+      update, `  ${update.replace(":", "\t:")}`, update.toLowerCase(), update.split(":")[0],
+    ];
+    const raw = lines.slice(0, 3).join("\r\n") + "\n" + lines.slice(3).join("\r");
+    const store = useDsregcmdStore.getState();
+    store.setResults(raw, result, sourceContext());
+    render(<DsregcmdWorkspace />);
+    const finding = (title: string) => {
+      const card = screen.getAllByRole("article").find((node) => within(node).queryByText(title));
+      assert.isDefined(card);
+      return within(card);
+    };
+    const action = { name: "View raw lines" };
+    expect(finding(domain.title).queryByRole("button", action)).toBeNull();
+    expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+    expect(document.body).not.toHaveTextContent(CLEARTEXT_STATUS_UPN);
+    const jump = finding(prt.title).getByRole("button", action);
+    const scroll = vi.fn();
+    const previous = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+    try {
+      fireEvent.click(jump);
+    } finally {
+      if (previous) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", previous);
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+    const panel = () => screen.getByRole("region", { name: "Raw input" });
+    const rows = within(panel()).getAllByRole("listitem");
+    expect(rows.map((row) => row.firstElementChild?.textContent)).toEqual(lines.map((_, i) => String(i + 1)));
+    expect(rows.map((row) => row.lastElementChild?.textContent)).toEqual(lines);
+    expect(Array.from(panel().querySelectorAll("mark"), (mark) => mark.textContent))
+      .toEqual([lines[1], lines[5], lines[6]]);
+    expect(rows[1]).toHaveFocus();
+    expect(scroll.mock.contexts).toContain(rows[1]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide raw input" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show raw input" }));
+    expect(panel().querySelector("mark")).toBeNull();
+    fireEvent.click(jump);
+    expect(panel().querySelectorAll("mark")).toHaveLength(3);
+    act(() => store.setResults("AzureAdJoined : YES", result, sourceContext()));
+    expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+    expect(document.body).not.toHaveTextContent(CLEARTEXT_STATUS_UPN);
+    expect(screen.queryByRole("button", action)).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expectNoExport();
+  });
 
   async function openStatusChoice(trigger: HTMLElement) {
     fireEvent.click(trigger);

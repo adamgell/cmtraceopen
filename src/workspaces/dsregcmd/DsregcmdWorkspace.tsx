@@ -6,9 +6,10 @@ import {
   useState,
   type ReactElement,
 } from "react";
-import { Button, Textarea, tokens } from "@fluentui/react-components";
+import { Button, tokens } from "@fluentui/react-components";
 import { ArrowLeft16Regular } from "@fluentui/react-icons";
-import { getLogListMetrics, LOG_MONOSPACE_FONT_FAMILY } from "../../lib/log-accessibility";
+import { getLogListMetrics } from "../../lib/log-accessibility";
+import { DsregcmdRawInput, indexRawInput } from "./DsregcmdRawInput";
 import { useUiStore } from "../../stores/ui-store";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -64,8 +65,12 @@ export function DsregcmdWorkspace() {
     action: "copy" | "save";
     trigger: HTMLElement | null;
   } | null>(null);
-  const [revealedRevision, setRevealedRevision] = useState<number | null>(null);
-  const showRawInput = revealedRevision === resultRevision;
+  const raw = useMemo(() => indexRawInput(rawInput), [rawInput]);
+  const [rawReveal, setRawReveal] = useState<{
+    revision: number;
+    highlighted?: ReadonlySet<number>;
+  } | null>(null);
+  const showRawInput = rawReveal?.revision === resultRevision;
   const showNotReported = useDsregcmdStore((s) => s.showNotReported);
   const setShowNotReported = useDsregcmdStore((s) => s.setShowNotReported);
   const activeTab = useDsregcmdStore((s) => s.activeTab);
@@ -128,8 +133,8 @@ export function DsregcmdWorkspace() {
   const showEventLogs = activeTab === "event-logs" && !!result?.eventLogAnalysis;
 
   useLayoutEffect(() => {
-    if (!hasResult || showEventLogs) setRevealedRevision(null);
-  }, [hasResult, showEventLogs]);
+    if (!hasResult || showEventLogs || !showRawInput) setRawReveal(null);
+  }, [hasResult, showEventLogs, showRawInput]);
 
   // Scroll-spy: the current nav item follows the first section whose top sits
   // in the upper band of the scroll container.
@@ -486,7 +491,7 @@ export function DsregcmdWorkspace() {
             onStatusExport={requestStatusExport}
             onSaveExport={handleSaveExport}
             onShowRawInput={() => {
-              setRevealedRevision(resultRevision);
+              setRawReveal({ revision: resultRevision });
               navigateToSection("export");
             }}
           />
@@ -513,7 +518,16 @@ export function DsregcmdWorkspace() {
               }}
             >
               {findings.map((issue) => (
-                <IssueCard key={issue.id} issue={issue} />
+                <IssueCard
+                  key={issue.id}
+                  issue={issue}
+                  onViewRaw={raw.hasMatch(issue.evidence)
+                    ? () => setRawReveal({
+                        revision: resultRevision,
+                        highlighted: raw.matchingLines(issue.evidence),
+                      })
+                    : undefined}
+                />
               ))}
             </div>
           )}
@@ -827,26 +841,17 @@ export function DsregcmdWorkspace() {
             </Button>
             <Button
               appearance={showRawInput ? "primary" : "secondary"}
-              onClick={() => setRevealedRevision(showRawInput ? null : resultRevision)}
+              aria-expanded={showRawInput}
+              onClick={() => setRawReveal(showRawInput ? null : { revision: resultRevision })}
             >
               {showRawInput ? "Hide raw input" : "Show raw input"}
             </Button>
           </div>
           {showRawInput && (
-            <Textarea
-              readOnly
-              value={rawInput}
-              style={{
-                marginTop: "12px",
-                width: "100%",
-                minHeight: "220px",
-                resize: "vertical",
-                fontFamily: LOG_MONOSPACE_FONT_FAMILY,
-                fontSize: "12px",
-                padding: "10px",
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                backgroundColor: tokens.colorNeutralBackground2,
-              }}
+            <DsregcmdRawInput
+              lines={raw.lines}
+              highlighted={rawReveal.highlighted}
+              fontSize={fontSize}
             />
           )}
         </SectionFrame>
