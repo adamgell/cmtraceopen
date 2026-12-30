@@ -2898,13 +2898,48 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     }
   }
 
+  const snapshot = (builtFor: string, offsets: number[]) => {
+    const edges = offsets.flatMap((offset) => fixtureEdges("exactPair", offset));
+    const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000));
+    return makeData({ builtFor, edges, items });
+  };
+
+  it.each([
+    ["pending", false], ["published", false], ["original returns", false],
+    ["pending", true], ["published", true], ["original returns", true], ["ended", true],
+  ] as const)("handles a delayed selection after an empty revision (%s, retry=%s)", (mode, retry) => {
+    vi.useFakeTimers();
+    const settle = () => act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    const { update } = show(snapshot("session:1", [10]));
+    update(snapshot("session:2", []));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBeNull();
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent("Could not keep the previous selection.");
+    if (mode === "published") {
+      settle();
+      expect(announcer()).toHaveTextContent(/^0 chains\. Could not keep the previous selection\.?$/);
+    }
+
+    if (retry) {
+      update({ ...UNAVAILABLE_CORRELATION, stage: "pending" });
+      settle();
+      expect(announcer()).toHaveTextContent(/^Reading correlation edges/);
+      expect(announcer()).not.toHaveTextContent("Could not keep the previous selection");
+      expect(screen.queryByTestId("correlation-notices")).toBeNull();
+      if (mode === "ended") update(UNAVAILABLE_CORRELATION);
+    }
+    const next = snapshot("session:3", [mode === "original returns" ? 10 : 20]);
+    update(next);
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", requireFixture(next.model?.chains[0]).id);
+    settle();
+    const message = "Could not keep the previous selection. Another row was selected automatically";
+    if (mode === "pending") expect(announcer()).toHaveTextContent(message);
+    else expect(announcer()).toHaveTextContent(/^1 chain$/);
+    if (mode === "original returns" || mode === "ended") expect(screen.queryByText(/^Could not keep the previous selection/)).toBeNull();
+    else expect(screen.getByTestId("correlation-notices")).toHaveTextContent(message);
+  });
+
   it("retires the automatic selection notice when another chain opens externally", () => {
     vi.useFakeTimers();
-    const snapshot = (builtFor: string, offsets: number[]) => {
-      const edges = offsets.flatMap((offset) => fixtureEdges("exactPair", offset));
-      const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000));
-      return makeData({ builtFor, edges, items });
-    };
     const initial = snapshot("session:1", [10, 20, 30]);
     const { update } = show(initial);
     const lost = requireFixture(initial.model?.chains[1]).id;
@@ -2920,7 +2955,11 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expectAutomaticSelectionNotice();
     update(snapshot("session:3", [10, 30]));
     expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(replacement);
-    expectAutomaticSelectionNotice();
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    const notice = screen.getByTestId("correlation-notices");
+    expect(notice).toBeVisible();
+    expect(notice).toHaveTextContent("Could not keep the previous selection. Another row was selected automatically.");
+    expect(announcer()).toHaveTextContent(/^2 chains$/);
 
     for (const id of [other, replacement]) {
       act(() => openCorrelationView(id));
@@ -2987,6 +3026,11 @@ describe("the live region (acceptance 22)", () => {
     view.update(makeData({ items: [], edges: [], builtFor }));
     expect(screen.getByText("No correlation chains were found in this session.")).toBeInTheDocument();
     expect(announcer()).not.toHaveTextContent("1 chain");
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBeNull();
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent(/^0 chains\. Could not keep the previous selection\.?$/);
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent("Could not keep the previous selection.");
+    view.update(makeData({ items: [], edges: [], builtFor: "old:3" }));
     act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
     expect(announcer()).toHaveTextContent(/^0 chains$/);
   });
