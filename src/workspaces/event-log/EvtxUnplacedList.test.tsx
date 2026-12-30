@@ -607,6 +607,35 @@ describe("Open in Log Viewer: verified input identity", () => {
       expect(container.textContent).not.toContain(input.message);
     });
 
+    it("withdraws only the expanded archive row disputed by Links outside the list", () => {
+      const prefix = "m".repeat(8189);
+      const first = { ...target, id: other.id, message: `${prefix} first original` };
+      const second = { ...target, message: `${prefix} second original` };
+      const disputed = { ...cited, message: `${prefix}…` };
+      const independent = { ...archived, message: `${prefix}…` };
+      const initial = { items: [disputed, independent], total: 2 };
+      const expand = { name: "Show full message" };
+      const full = { name: "Full message" };
+      useEvtxStore.setState({ records: [second, first] });
+      const { rerenderWith } = mount({
+        list: initial, messageSource: { ...messageSource, records: [first, second] },
+      });
+      const row = (index: number) => within(requireFixture(screen.getAllByRole("listitem")[index], `archive row ${index}`));
+      expect(row(0).getByRole("button", show)).toBeEnabled();
+      fireEvent.click(row(0).getByRole("button", expand));
+      expect(row(0).getByRole("region", full).textContent === second.message).toBe(true);
+
+      rerenderWith({ list: { ...initial, disputedRows: new Set([disputed]) } });
+      expect.soft(row(0).queryByRole("button", show)).toBeNull();
+      expect.soft(row(0).queryByRole("button", { name: /^(Show|Hide) full message$/ })).toBeNull();
+      expect.soft(row(0).queryByRole("region", full)).toBeNull();
+      expect.soft(row(0).queryByText(disputed.message)).toBeVisible();
+      fireEvent.click(row(1).getByRole("button", expand));
+      expect(row(1).getByRole("region", full).textContent === first.message).toBe(true);
+      fireEvent.click(row(1).getByRole("button", show));
+      expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
+    });
+
     it("withdraws archive actions for a duplicate ordinal and restores distinct same-line inputs", () => {
       const prefix = "m".repeat(8189);
       const first = { ...target, id: other.id, message: `${prefix} first original` };
