@@ -84,6 +84,8 @@ export function DsregcmdWorkspace() {
   // while the event-log view shows so "Back to analysis" can return there.
   const analysisScrollTopRef = useRef(0);
   const restoreFocusOnBackRef = useRef(false);
+  const backButtonRef = useRef<HTMLButtonElement>(null);
+  const focusBackRevision = useRef<number | null>(null);
 
   const fontSize = useUiStore((s) => getLogListMetrics(s.logListFontSize).fontSize);
   const findings = useMemo(
@@ -131,6 +133,12 @@ export function DsregcmdWorkspace() {
 
   const hasResult = result !== null;
   const showEventLogs = activeTab === "event-logs" && !!result?.eventLogAnalysis;
+
+  useLayoutEffect(() => {
+    const requested = focusBackRevision.current === resultRevision;
+    focusBackRevision.current = null;
+    if (showEventLogs && requested) backButtonRef.current?.focus({ preventScroll: true });
+  }, [showEventLogs, resultRevision]);
 
   useLayoutEffect(() => {
     if (!hasResult || showEventLogs || !showRawInput) setRawReveal(null);
@@ -446,6 +454,7 @@ export function DsregcmdWorkspace() {
             }}
           >
             <Button
+              ref={backButtonRef}
               appearance="subtle"
               size="small"
               icon={<ArrowLeft16Regular />}
@@ -519,8 +528,12 @@ export function DsregcmdWorkspace() {
             >
               {findings.map((issue) => (
                 <IssueCard
-                  key={issue.id}
+                  key={`${resultRevision}:${issue.id}`}
                   issue={issue}
+                  onOpenEvents={result.eventLogAnalysis ? (fromKeyboard) => {
+                    focusBackRevision.current = fromKeyboard ? resultRevision : null;
+                    setActiveTab("event-logs");
+                  } : undefined}
                   onViewRaw={raw.hasMatch(issue.evidence)
                     ? () => setRawReveal({
                         revision: resultRevision,

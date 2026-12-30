@@ -281,8 +281,18 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
     const stalePrtContent = within(stalePrtCard);
     expect(stalePrtContent.getByText("Evidence")).toBeInTheDocument();
-    expect(stalePrtContent.getByText("Next checks")).toBeInTheDocument();
-    expect(stalePrtContent.getByText("Suggested fixes")).toBeInTheDocument();
+    const store = useDsregcmdStore.getState();
+    const result = store.result;
+    assert.isNotNull(result);
+    const [prt] = result.diagnostics;
+    expect(stalePrtCard).toHaveTextContent(`Next: ${prt.nextChecks[0]}`);
+    const name = `Suggested fixes (${prt.suggestedFixes.length})`;
+    fireEvent.click(stalePrtContent.getByRole("button", { name, expanded: false }));
+    for (const fix of prt.suggestedFixes) expect(stalePrtContent.getByText(fix)).toBeVisible();
+    act(() => { store.setResults(store.rawInput, result, store.sourceContext); });
+    const refreshed = screen.getAllByRole("article").find((card) => within(card).queryByText(prt.title));
+    assert.isDefined(refreshed);
+    expect(within(refreshed).getByRole("button", { name, expanded: false })).toBeVisible();
   });
 
   it.each(["capture", "file"] as const)(
@@ -446,6 +456,52 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(osGroup().queryByText(/All fields in this group/)).not.toBeInTheDocument();
     expect(osGroup().queryByText("Product Name")).not.toBeInTheDocument();
     expect(screen.getByText("Proxy Enabled").parentElement).toHaveTextContent("No");
+  });
+
+  it("#863 opens Event Logs from a finding while retaining its verified raw action", () => {
+    const result = analysisResult();
+    const [prt] = result.diagnostics;
+    useDsregcmdStore.getState().setResults(prt.evidence[0], result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const cards = screen.getAllByRole("article");
+    const finding = cards.find((card) => within(card).queryByText(prt.title));
+    assert.isDefined(finding);
+    expect(within(finding).getByRole("button", { name: "View raw lines" })).toBeVisible();
+    for (const card of cards) {
+      expect(within(card).getByRole("button", { name: "Open event logs" })).toBeVisible();
+      expect(within(card).queryByRole("button", { name: /(?:related|linked) events?/i })).toBeNull();
+    }
+
+    const open = within(finding).getByRole("button", { name: "Open event logs" });
+    open.focus();
+    expect(open).toHaveFocus();
+    // JSDOM needs the native button's keyboard activation click supplied explicitly.
+    fireEvent.keyDown(open, { key: "Enter" });
+    fireEvent.click(open, { detail: 0 });
+    const back = screen.getByRole("button", { name: "Back to analysis" });
+    expect(back).toBeVisible();
+    expect(back).toHaveFocus();
+    expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("All");
+    expect(screen.getByText("PRT refresh failed")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+  });
+
+  it("#863 omits finding event actions without event-log analysis and keeps matched raw lines", () => {
+    const result = analysisResult();
+    const [prt] = result.diagnostics;
+    useDsregcmdStore.getState().setResults(
+      prt.evidence[0], { ...result, eventLogAnalysis: null }, sourceContext(),
+    );
+    render(<DsregcmdWorkspace />);
+
+    const cards = screen.getAllByRole("article");
+    const finding = cards.find((card) => within(card).queryByText(prt.title));
+    assert.isDefined(finding);
+    expect(within(finding).getByRole("button", { name: "View raw lines" })).toBeVisible();
+    for (const card of cards) {
+      expect(within(card).queryByRole("button", { name: /open event logs|(?:related|linked) events?/i })).toBeNull();
+    }
   });
 
   it("DSREG-005 shows the Event Logs surface with channel and severity filters", () => {
