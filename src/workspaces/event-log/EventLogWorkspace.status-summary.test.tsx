@@ -1312,6 +1312,228 @@ describe("EventLogWorkspace status summary", () => {
       expect(panel.getByTestId("unplaced-pane")).toHaveTextContent("70 items carry no timestamp");
     });
 
+    it.each(["linked", "empty"] as const)("opens Chains from Table with Links hidden and reuses the current session (%s)", async (mode) => {
+      const records = (mode === "linked" ? [1, 2, 3, 4, 5] : [1]).map(recordFor);
+      loadFiles(records);
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter((id) => id !== "links") } });
+      const result = sessionResult("00000000-0000-4000-8000-000000000841", 1);
+      const edges = mode === "linked" ? [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryGroup3", 2)] : [];
+      const status = { ...result.status, totalItems: records.length, eventItems: records.length, totalEdges: edges.length };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096,
+          items: records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
+          unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      table.edges.mockReset().mockResolvedValue({ ...status, offset: 0, nextOffset: null, edges, serializedBytes: 2_048 });
+      render(<EventLogWorkspace />);
+      const published = await waitForAnalysis();
+      expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      expect(table.edges).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("tab", { name: /^Chains\b/ }));
+      const name = mode === "linked" ? "Chains 2" : "Chains 0";
+      const chains = within(await screen.findByRole("tabpanel", { name }, { timeout: 3_000 }));
+      expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
+      const action = { name: "Open in correlation view" };
+      if (mode === "empty") {
+        expect(await chains.findByText("No linked events. Correlation requires a shared identifier; time proximity alone is not a link.")).toBeVisible();
+        expect(chains.queryByRole("button", action)).toBeNull();
+      } else {
+        const candidate = await chains.findByRole("article", { name: "103 · message 3" });
+        expect(chains.getAllByRole("article")).toEqual([chains.getByRole("article", { name: "101 · message 1" }), candidate]);
+        const open = within(candidate).getByRole("button", action);
+        open.focus();
+        fireEvent.click(open);
+
+        const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        const selected = await panel.findByRole("option", { name: "Candidate, 103 · message 3, 3 entries" }, { timeout: 3_000 });
+        expect(selected).toHaveAttribute("aria-selected", "true");
+        expect(panel.getByRole("region", { name: "Sequence" })).toHaveTextContent("message 5");
+        expect(screen.getByRole("tab", { name: "Correlation" })).toHaveFocus();
+        expect(screen.getByRole("tab", { name: "Chains 2" })).toHaveAttribute("aria-selected", "true");
+        expect(table.edges).toHaveBeenCalledTimes(1);
+      }
+      expect(correlation().analysis).toBe(published);
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["archive", 0], ["archive", 2], ["event", 1], ["event", 2],
+    ] as const)("rechecks Chains table scope after a later %s claims record position %i", async (kind, ordinal) => {
+      table.visibleRows = 3;
+      onTestFinished(() => {
+        table.visibleRows = 0;
+        table.timeline.mockReset();
+        table.origins.mockReset();
+        vi.mocked(buildEventLogAnalysisSession).mockReset();
+      });
+      const first = recordFor(1);
+      const second = recordFor(2);
+      const file = "agent.log";
+      const third = kind === "event" ? { ...second, id: 8 } : { ...recordFor(8), originKind: "log" as const,
+        eventId: 0, provider: "", computer: "", sourceLabel: file, channel: file };
+      loadFiles([first, second, third]);
+      useEvtxLayoutStore.getState().setRailTab("chains");
+      const items = [first, second].map(({ eventRecordId, timestampEpoch }, inputOrdinal) => {
+        const item = eventItem(eventRecordId, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+      const original = items[1];
+      if (!original) throw new Error("Expected the second event");
+      const later = kind === "event" ? {
+        ...original, origin: { ...original.origin, stableId: `${rid(2)}-1`, inputOrdinal: ordinal },
+      } : { timestampMs: third.timestampEpoch, severity: "info" as const, message: third.message,
+        logInput: { kind: "record" as const, ordinal }, origin: { kind: "log" as const, file, source: file,
+          component: null, machine: null, bundle: null, line: 8, recordId: 8 } };
+      const result = sessionResult("00000000-0000-4000-8000-000000000841", 3);
+      const edgesPreview = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 3, eventItems: kind === "event" ? 3 : 2,
+        logItems: kind === "event" ? 0 : 1, totalEdges: edgesPreview.length };
+      const common = { ...status, serializedBytes: 1_024, unplacedPreview: [], coverageGapsPreview: [],
+        coverageGapSources: { sources: [], totalSources: 0 } };
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+        ...result, status, initialPage: { ...common, offset: 0, nextOffset: 2, items, edgesPreview },
+      });
+      table.origins.mockReset().mockResolvedValue({
+        sessionId: status.sessionId, revision: status.revision, offset: 0, occurrenceOffset: 0, nextOffset: null,
+        nextOccurrenceOffset: 0, items, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+      });
+      let deliverPage!: () => void;
+      table.timeline.mockReset().mockReturnValue(new Promise((resolve) => {
+        deliverPage = () => resolve({ ...common, offset: 2, nextOffset: null, items: [later], edgesPreview: [] });
+      }));
+      render(<EventLogWorkspace />);
+      const chains = () => within(screen.getByRole("tabpanel", { name: /^Chains\b/ }));
+      const show = { name: "Show in table" };
+      expect(await chains().findByRole("button", show, { timeout: 3_000 })).toBeVisible();
+      expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 2, expect.any(Number));
+      await act(async () => deliverPage());
+      const timeline = within(screen.getByRole("region", { name: "Unified timeline entries" }));
+      await waitFor(() => expect(timeline.getAllByText(third.message)).toHaveLength(kind === "event" ? 2 : 1));
+      fireEvent.click(chains().getByRole("button", show));
+      const scope = useEvtxStore.getState().recordScope;
+      expect(scope?.kind).toBe("chain");
+      expect(scope?.records.has(first)).toBe(ordinal !== 0);
+      expect(scope?.records.has(third)).toBe(false);
+      expect(scope?.records.has(second)).toBe(ordinal !== 1);
+      expect(scope?.records.size).toBe(ordinal === 2 ? 2 : 1);
+    });
+
+    function renderChainsPreview(records: ReturnType<typeof recordFor>[], edgesPreview: ReturnType<typeof fixtureEdges>) {
+      const result = sessionResult("00000000-0000-4000-8000-000000000841", 2);
+      const status = { ...result.status, totalItems: records.length, eventItems: records.length, totalEdges: edgesPreview.length };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, edgesPreview,
+          items: records.map(({ eventRecordId, timestampEpoch }, inputOrdinal) => {
+            const item = eventItem(eventRecordId, timestampEpoch);
+            if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+            return { ...item, origin: { ...item.origin, inputOrdinal } };
+          }),
+          unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      useEvtxLayoutStore.getState().setRailTab("chains");
+      render(<EventLogWorkspace />);
+      return within(screen.getByRole("tabpanel", { name: /^Chains\b/ }));
+    }
+
+    it("shows only the chosen rail chain's submitted members in Table and focuses its tab", async () => {
+      const first = recordFor(3);
+      const middle = recordFor(4);
+      const last = recordFor(5);
+      const between = { ...recordFor(2), timestampEpoch: first.timestampEpoch + 500 };
+      const submitted = [recordFor(1), first, between, middle, last];
+      // A hidden predecessor shifts every submitted ordinal. The Exact pair overlaps the Candidate span.
+      loadFiles([recordFor(6), ...submitted]);
+      useEvtxStore.setState({ filterEventIds: "101-105" });
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      const chains = renderChainsPreview(submitted, [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryGroup3", 2)]);
+      const card = await chains.findByRole("article", { name: "103 · message 3" }, { timeout: 3_000 });
+      const show = within(card).getByRole("button", { name: "Show in table" });
+      show.focus();
+      fireEvent.click(show);
+
+      const { recordScope, timeRange, filterEventIds } = useEvtxStore.getState();
+      expect(recordScope).toMatchObject({
+        kind: "chain", title: "103 · message 3",
+        counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+      });
+      expect(recordScope?.references).toEqual([[first], [middle], [last]]);
+      expect(recordScope?.records.size).toBe(3);
+      for (const member of [first, middle, last]) expect(recordScope?.records.has(member)).toBe(true);
+      expect(recordScope?.records.has(between)).toBe(false);
+      expect(timeRange).toBeNull();
+      expect(filterEventIds).toBe("101-105");
+      expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "table", railTab: "chains" });
+      expect(screen.getByRole("tab", { name: "Table", selected: true })).toHaveFocus();
+    });
+
+    it("keeps the current view and explains when neither rail chain member can be verified", async () => {
+      // The timeline fixture names provider P. Matching IDs and times cannot repair a different provider.
+      const submitted = [recordFor(1), recordFor(2)].map(row => ({ ...row, provider: "Other provider" }));
+      loadFiles(submitted);
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      const chains = renderChainsPreview(submitted, fixtureEdges("exactPair"));
+      const card = await chains.findByRole("article", { name: "101 · message 1" }, { timeout: 3_000 });
+      const show = within(card).getByRole("button", { name: "Show in table" });
+      show.focus();
+      fireEvent.click(show);
+
+      expect(useEvtxStore.getState()).toMatchObject({ recordScope: null, timeRange: null, selectedRecordId: null });
+      expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab: "chains" });
+      expect(show).toHaveFocus();
+      const alert = chains.getByRole("alert");
+      expect(alert).toHaveTextContent("2 entries of this chain could not be matched to a record.");
+      expect(alert).not.toHaveTextContent(/not loaded/i);
+    });
+
+    it.each([
+      ["unbacked", "The loaded evidence does not establish an exact link between these 2 entries."],
+      ["partial", "Loaded evidence supports 1 of 2 pairs."],
+    ] as const)("qualifies %s pair evidence on the chain card itself", async (mode, qualification) => {
+      const records = (mode === "partial" ? [1, 2, 3] : [1, 2]).map(recordFor);
+      loadFiles(records);
+      const edges = fixtureEdges("exactPair");
+      for (const edge of edges) edge.evidence = [];
+      if (mode === "partial") edges.push(...fixtureEdges("secondaryPair", 1));
+      const chains = renderChainsPreview(records, edges);
+      const card = await chains.findByRole("article", { name: "101 · message 1" }, { timeout: 3_000 });
+      expect(within(card).getByText(qualification)).toBeVisible();
+      expect(card).not.toHaveTextContent(/ActivityId|matches across|identifier values link/i);
+    });
+
+    it.each(["event filter", "log time range"] as const)("keeps the source coverage warning beside the %s disclosure in Chains", async (mode) => {
+      const first = recordFor(1);
+      loadFiles(mode === "event filter" ? [first, recordFor(2)] : [first]);
+      const gap = { source: "Security", kind: "accessDenied" as const, reason: "Access denied" };
+      useEvtxStore.setState({ coverageDetails: [gap] });
+      if (mode === "event filter") {
+        useEvtxStore.setState({ filterEventIds: String(first.eventId) });
+      } else {
+        // The brush keeps every Windows event but excludes the untimed open log entry.
+        useLogStore.setState({ entries: [logEntry(7, "C:\\Logs\\Intune\\a.log")] });
+        useEvtxStore.setState({ timeRange: { startMs: first.timestampEpoch, endMs: first.timestampEpoch + 1_000 } });
+      }
+      const chains = renderChainsPreview([first], []);
+      await chains.findByRole("list", {}, { timeout: 3_000 });
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        records: [first], entries: [], coverageGaps: [gap],
+      }));
+      expect(screen.getByRole("tab", { name: "Chains", selected: true })).toBeVisible();
+      expect(chains.queryByText(/^No linked events\./)).toBeNull();
+      expect(chains.getByText("Some event data may be missing. Check coverage in Insights.")).toBeVisible();
+      expect(chains.getByText(mode === "event filter"
+        ? "Links and strengths are computed over the 1 event visible. Events outside the view can make an Exact link ambiguous."
+        : "Correlation is limited to the current filters.")).toBeVisible();
+    });
+
     it("reviews current unplaced lines from Insights and withdraws the action during a rebuild", async () => {
       const records = [recordFor(1), recordFor(2)];
       const line = logEntry(7, "C:\\Logs\\Intune\\a.log");
