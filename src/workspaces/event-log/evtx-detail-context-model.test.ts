@@ -193,6 +193,15 @@ describe("Details binding to session inputs", () => {
       .toEqual([...others.slice(1), target]);
   });
 
+  it("withdraws center preference when Links disputes the submitted position outside this window", async () => {
+    const { window } = await read([...others, target]);
+    const bind = (ordinal: number) =>
+      bindDetailContext(window, window.sessionKey, loaded, submitted, selected, visible, new Set([ordinal]));
+
+    expect(bind(loaded.indexOf(selected))?.selected).toBe(target);
+    expect(bind(submitted.indexOf(selected))).toEqual({ rows: others, nearestProven: true, selected: null });
+  });
+
   it("drops stale sessions, different center instants and selections absent by reference from either input", async () => {
     const { window } = await read([target]);
     const key = window.sessionKey;
