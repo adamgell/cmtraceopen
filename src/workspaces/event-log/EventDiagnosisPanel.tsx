@@ -3,8 +3,8 @@
  *
  * Every piece of finding text shown here comes from the diagnosis summary the engine produced.
  * The panel only arranges it: it never writes a finding, a verdict or a recommendation of its own
- * (soul.md: evidence first). The counts come from `overview`, which is authoritative; the arrays
- * are bounded previews, so a preview is never presented as a total.
+ * (soul.md: evidence first). Diagnosis totals come from `overview`. Chain counts come from
+ * the shared timeline model because diagnosis relations are a bounded projection.
  *
  * The two actions that narrow the view are handlers the caller supplies, so the panel itself reads
  * no store: "Filter to {n} events" on a finding (`onFilterToFinding`, which receives the loaded
@@ -12,7 +12,6 @@
  * click (`onFilterToEventId`). Without a handler there is no link and no button.
  *
  * Deferred, with the phase that owns each (that phase's change must touch this file):
- * - "Open correlation view": Phase 10 (Correlation view).
  * - "{n} nearby, not linked": Phase 10c (Chains tab data).
  *
  * The coverage note (item 2) comes from the loaded sources rather than the diagnosis, so it shows
@@ -37,7 +36,8 @@ import { ArrowRight12Regular } from "@fluentui/react-icons";
 import { LOG_MONOSPACE_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
-import { openUnplacedList } from "./evtx-correlation-store";
+import type { CorrelationChainModel } from "./evtx-correlation-chains";
+import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { evtxRailTabId } from "./evtx-layout-store";
 import { useCoverageClaim } from "./evtx-coverage-claims";
 import { listedCoverageKeys } from "./evtx-coverage";
@@ -46,7 +46,6 @@ import { useRailTextColors } from "./evtx-rail-text";
 import { ARCHIVE_NO_MATCH, ARCHIVE_OPEN_FAILED, useArchiveActionKey } from "./useArchiveAction";
 import {
   archiveRecordForEvidence,
-  correlationBreakdown,
   describeScopeCounts,
   eventEvidenceLabel,
   evidenceSpansSources,
@@ -103,6 +102,7 @@ const CLASS_LABELS: Record<DiagnosisFindingClass, string> = {
 
 interface EventDiagnosisPanelProps {
   summary: DiagnosisSummary | null;
+  chainCounts?: CorrelationChainModel["counts"] | null;
   unplacedLine?: string | null;
   unplacedListUpdating?: boolean;
   /** Original ordered input of the displayed diagnosis. */
@@ -942,54 +942,42 @@ function TopEventIdsCard({
 }
 
 function CorrelationSummaryCard({
-  summary,
+  counts,
   unplacedLine,
   unplacedListUpdating,
   sizes,
-  stale,
 }: {
-  summary: DiagnosisSummary;
+  counts: CorrelationChainModel["counts"] | null;
   unplacedLine: string | null;
   unplacedListUpdating: boolean;
   sizes: RailSizes;
-  stale: boolean;
 }) {
   const { cardSecondary } = useRailTextColors();
-  const breakdown = correlationBreakdown(summary);
-  const total = summary.overview.correlationCount;
-  const preview = summary.correlations.length;
-  const hasRelations = total > 0 || preview > 0;
-  if (!hasRelations && !unplacedLine) return null;
+  if (!counts && !unplacedLine) return null;
   const lineStyle = { fontSize: `${sizes.small}px`, color: tokens.colorNeutralForeground2 };
   const mutedStyle = { fontSize: `${sizes.small}px`, color: cardSecondary };
   return (
-    <RailCard title="Correlations" sizes={sizes} stale={stale}>
-      {hasRelations && (breakdown.complete ? (
+    <RailCard title="Correlations" sizes={sizes}>
+      {counts && (
         <div style={lineStyle}>
-          <Count value={breakdown.correlations} />{" "}
-          {breakdown.correlations === 1 ? "correlation" : "correlations"}
-        </div>
-      ) : (
-        // The overview total counts relations of every status, so it is not a correlation count.
-        <div style={mutedStyle}>
-          Showing the first <Count value={preview} /> of <Count value={total} /> relations
-        </div>
-      ))}
-      {preview > 0 && (
-        <div style={lineStyle}>
-          <Count value={breakdown.exact} /> exact {"·"} <Count value={breakdown.candidate} />{" "}
-          candidate {"·"} <Count value={breakdown.ambiguous} /> ambiguous
+          <Count value={counts.exact} /> exact {"·"} <Count value={counts.candidate} />{" "}
+          candidate {"·"} <Count value={counts.ambiguous} /> ambiguous
         </div>
       )}
-      {breakdown.coverageBlocked > 0 && (
+      {counts && counts.coverageBlocked > 0 && (
         <div style={mutedStyle}>
-          <Count value={breakdown.coverageBlocked} /> coverage blocked
+          <Count value={counts.coverageBlocked} /> coverage blocked
         </div>
       )}
       {unplacedLine && <div style={lineStyle}>{unplacedLine}</div>}
       {unplacedLine && !unplacedListUpdating && (
         <button ref={returnFocusOnReviewButtonRemoval} type="button" style={linkButtonStyle} onClick={openUnplacedList}>
           Review unplaced lines
+        </button>
+      )}
+      {counts && !unplacedListUpdating && (
+        <button ref={returnFocusOnReviewButtonRemoval} type="button" style={linkButtonStyle} onClick={() => openCorrelationView()}>
+          Open correlation view
         </button>
       )}
     </RailCard>
@@ -1132,6 +1120,7 @@ function Disclosure({
 
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   summary,
+  chainCounts = null,
   unplacedLine = null,
   unplacedListUpdating = false,
   records,
@@ -1332,9 +1321,8 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
       {recordCards}
 
       <CorrelationSummaryCard
-        summary={summary}
+        counts={updating || error ? null : chainCounts}
         sizes={sizes}
-        stale={updating}
         unplacedLine={updating ? null : unplacedLine}
         unplacedListUpdating={unplacedListUpdating}
       />

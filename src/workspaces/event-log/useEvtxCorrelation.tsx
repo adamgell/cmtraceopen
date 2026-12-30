@@ -161,6 +161,7 @@ export interface CorrelationCounts {
   model: CorrelationChainModel;
   builtFor: string;
   edges: CorrelationEdgeState;
+  gaps: CorrelationGaps;
   linkPartners: ReadonlyMap<string, number>;
   /** An earlier session's counts, shown while the newest is loaded. */
   updating: boolean;
@@ -339,6 +340,8 @@ interface SessionCache extends RevisionEvidence {
 export interface UseEvtxCorrelationOptions {
   /** Disable all reads and hide the model while no consumer needs correlation. */
   enabled?: boolean;
+  /** Insights alone uses complete previews or cached edges without starting a page read. */
+  allowEdgePaging?: boolean;
   /** The published session, or null while none is. */
   status: EventLogAnalysisSessionStatus | null;
   /**
@@ -420,16 +423,20 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       setDisputes(undefined);
     }
 
-    if (!enabled) {
-      if (key === null || cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) cacheRef.current = null;
-      // A failed origin or gap read can reuse edges retained at the byte limit.
-      const cache = cacheRef.current;
-      const gaps = cache?.counts?.gaps;
-      retryRef.current = cache?.edges?.stoppedBy === "error";
-      if (cache && (cache.detail?.scan.stoppedBy === "error" ||
-        gaps?.sourceLoadFailed || gaps?.sourcePageRejected)) {
-        cache.detail = undefined;
+    const cached = cacheRef.current;
+    const needsPage = initialPage !== null && initialPage.edgesPreview.length !== initialPage.totalEdges &&
+      !(cached?.page === initialPage && cached.key === key && cached.edges?.complete);
+    const idle = !enabled || (options.allowEdgePaging === false && needsPage);
+    // Retry failed lookups when item demand returns, keeping edges and byte-limit stops.
+    if (cached?.detail && (idle || !needItems)) {
+      const { scan, gaps } = cached.detail;
+      if (scan.stoppedBy === "error" || gaps.sourceLoadFailed || gaps.sourcePageRejected) {
+        cached.detail = undefined;
       }
+    }
+    if (idle) {
+      if (key === null || cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) cacheRef.current = null;
+      retryRef.current = cacheRef.current?.edges?.stoppedBy === "error";
       setRun(EMPTY_RUN);
       return stop;
     }
@@ -552,9 +559,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       }));
       return stop;
     }
+    const publishCounts = (counts: ModelState) => {
+      // Retain older detail only while an item consumer is waiting for its replacement.
+      if (needItems) update({ counts, phase: "scanning", error: null });
+      else update({ ...EMPTY_RUN, counts, phase: "edgesOnly" });
+    };
     if (!needItems && cache.counts !== undefined) {
-      const counts = cache.counts;
-      setRun((previous) => ({ ...previous, phase: "edgesOnly", counts, nextScan: null, error: null }));
+      publishCounts(cache.counts);
       return stop;
     }
     // Until this session's own model is in, the previous ones stay and `updating` says so.
@@ -641,7 +652,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           };
           cache.counts = counts;
         }
-        update({ counts, phase: needItems ? "scanning" : "edgesOnly", error: null });
+        publishCounts(counts);
         if (!needItems) return;
 
         const previous = cache.itemsFor === loadedEdges ? cache.items : undefined;
@@ -860,7 +871,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     // The same revision can reuse its first page while the status total changes
     // whether that page's unplaced count is corroborated.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, sessionId, revision, status?.totalUnplaced, initialPage, unplacedTotal, pending, needItems, settleMs, retryNonce]);
+  }, [enabled, options.allowEdgePaging, sessionId, revision, status?.totalUnplaced, initialPage, unplacedTotal, pending, needItems, settleMs, retryNonce]);
 
   const retry = useCallback(() => {
     retryRef.current = true;
@@ -940,14 +951,16 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
               model: run.counts.model,
               builtFor: run.counts.builtFor,
               edges: run.counts.edges,
+              gaps: run.counts.gaps,
               linkPartners: run.counts.linkPartners,
-              updating: run.counts.builtFor !== key,
+              updating: run.counts.builtFor !== key ||
+                (options.inputRecords !== undefined && run.counts.inputRecords !== options.inputRecords),
             },
       updating: primary !== null && primary.builtFor !== key,
       error: run.error && run.error.key === key ? run.error.message : null,
       retry,
     };
-  }, [enabled, run, key, needItems, retry, pending, buildFailure, current]);
+  }, [enabled, run, key, needItems, retry, pending, buildFailure, current, options.inputRecords]);
 }
 
 const EvtxCorrelationContext = createContext<EvtxCorrelationData>(UNAVAILABLE_CORRELATION);

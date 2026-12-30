@@ -162,6 +162,14 @@ export function EvtxInsightsRail({
 
   const activeTab = railTab;
   const chainCount = chains?.count ?? null;
+  const data = chains?.data;
+  const counts = data?.counts;
+  // New edge counts can arrive before the displayed list belongs to this revision.
+  const summaryModel = data?.stage === "edgesOnly" || data?.stage === "scanning"
+    ? data.error === null && counts && !counts.updating && counts.edges.complete &&
+      counts.edges.error === null && counts.model.edgeInputComplete &&
+      !counts.gaps.global && !counts.gaps.previewCut ? counts.model : null
+    : chains?.canCount ? chains.model : null;
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
@@ -347,6 +355,7 @@ export function EvtxInsightsRail({
       >
         <EventDiagnosisPanel
           summary={shownSummary}
+          chainCounts={sameSummary && summaryModel && summaryModel.totalCount > 0 ? summaryModel.counts : null}
           unplacedLine={unplacedLine}
           unplacedListUpdating={unplacedListUpdating}
           records={insightsActive ? shown?.records : undefined}

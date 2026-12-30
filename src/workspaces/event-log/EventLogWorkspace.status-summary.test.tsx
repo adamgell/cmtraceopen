@@ -1239,7 +1239,7 @@ describe("EventLogWorkspace status summary", () => {
         return analysis;
       });
 
-    it("shows the current unplaced total while Correlation retains an older list and waits to offer Review", async () => {
+    it.each(["Correlation", "Table"] as const)("shows the current unplaced total while Correlation retains an older list and waits to offer Review (%s)", async (destination) => {
       const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
       const previous = useEvtxCorrelationStore.getState();
       onTestFinished(() => {
@@ -1253,7 +1253,7 @@ describe("EventLogWorkspace status summary", () => {
       const sessionId = "00000000-0000-4000-8000-000000000840";
       const reply = (revision: number, totalUnplaced: number) => {
         const result = sessionResult(sessionId, revision);
-        const edgesPreview = fixtureEdges("exactPair");
+        const edgesPreview = fixtureEdges(revision === 1 ? "exactPair" : "secondaryPair");
         const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: edgesPreview.length, totalUnplaced };
         const unplacedPreview = entries.slice(0, Math.min(totalUnplaced, 5)).map((line, ordinal) => ({
           reason: "missingTimestamp" as const, message: line.message, logInput: { kind: "entry" as const, ordinal },
@@ -1303,28 +1303,49 @@ describe("EventLogWorkspace status summary", () => {
       expect(diagnosis()).not.toHaveTextContent("2 log lines could not be placed");
       expect.soft(diagnosis()).toHaveTextContent(current);
       expect.soft(within(diagnosis()).queryByRole("button", review)).toBeNull();
+      const card = () => within(diagnosis()).getByRole("region", { name: "Correlations" });
+      const open = { name: "Open correlation view" };
+      expect.soft(card()).toHaveTextContent("0 exact · 1 candidate · 0 ambiguous");
+      expect(card()).not.toHaveTextContent("1 exact · 0 candidate");
+      expect(within(card()).queryByRole("button", open)).toBeNull();
 
+      if (destination === "Table") {
+        const columns = defaultColumnConfig();
+        act(() => useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } }));
+        fireEvent.click(screen.getByRole("tab", { name: "Table" }));
+        expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+        await act(async () => finishLookup());
+        expect(card()).toHaveTextContent(current);
+        expect(card()).toHaveTextContent("0 exact · 1 candidate · 0 ambiguous");
+        expect(await within(card()).findByRole("button", review)).toBeVisible();
+        expect(within(card()).getByRole("button", open)).toBeVisible();
+        expect(table.origins).toHaveBeenCalledTimes(1);
+        return;
+      }
       await act(async () => finishLookup());
       const next = await panel.findByRole("option", { name: /^Not placed \(70\)/ });
-      expect(within(diagnosis()).getByRole("region", { name: "Correlations" })).toHaveTextContent(current);
+      expect(card()).toHaveTextContent(current);
+      expect(within(card()).getByRole("button", open)).toBeVisible();
       fireEvent.click(within(diagnosis()).getByRole("button", review));
       expect(next).toHaveAttribute("aria-selected", "true");
       expect(panel.getByTestId("unplaced-pane")).toHaveTextContent("70 items carry no timestamp");
     });
 
-    it.each(["linked", "empty"] as const)("opens Chains from Table with Links hidden and reuses the current session (%s)", async (mode) => {
-      const records = (mode === "linked" ? [1, 2, 3, 4, 5] : [1]).map(recordFor);
+    it.each(["linked", "empty", "cached", "blocked"] as const)("opens Chains from Table with Links hidden and reuses the current session (%s)", async (mode) => {
+      const records = (mode === "empty" ? [1] : mode === "blocked" ? [1, 2] : [1, 2, 3, 4, 5]).map(recordFor);
       loadFiles(records);
       const columns = defaultColumnConfig();
       useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter((id) => id !== "links") } });
       const result = sessionResult("00000000-0000-4000-8000-000000000841", 1);
-      const edges = mode === "linked" ? [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryGroup3", 2)] : [];
+      const edges = mode === "empty" ? [] : mode === "blocked" ? fixtureEdges("gappedPair")
+        : [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryGroup3", 2)];
       const status = { ...result.status, totalItems: records.length, eventItems: records.length, totalEdges: edges.length };
       vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
         ...result, status, initialPage: {
           ...status, offset: 0, nextOffset: null, serializedBytes: 4_096,
           items: records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
-          unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          unplacedPreview: [], edgesPreview: mode === "blocked" ? edges : [],
+          coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
         },
       });
       table.edges.mockReset().mockResolvedValue({ ...status, offset: 0, nextOffset: null, edges, serializedBytes: 2_048 });
@@ -1334,13 +1355,40 @@ describe("EventLogWorkspace status summary", () => {
       expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
       expect(table.edges).not.toHaveBeenCalled();
 
+      const card = () => screen.getByRole("region", { name: "Correlations" });
+      const openView = { name: "Open correlation view" };
+      if (mode === "blocked") {
+        await waitFor(() => expect(card()).toHaveTextContent("1 coverage blocked"));
+        fireEvent.click(within(card()).getByRole("button", openView));
+        const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        expect(await panel.findByRole("option", { name: /^Coverage blocked, .*2 entries$/ }, { timeout: 3_000 })).toBeVisible();
+        await waitFor(() => expect(panel.getByRole("listbox")).not.toHaveAttribute("aria-busy", "true"));
+        expect(screen.getByRole("tab", { name: "Chains" })).toBeVisible();
+        expect(card()).toHaveTextContent("1 coverage blocked");
+        expect(within(card()).getByRole("button", openView)).toBeVisible();
+        expect(table.edges).not.toHaveBeenCalled();
+        expect(correlation().analysis).toBe(published);
+        return;
+      }
+
       fireEvent.click(screen.getByRole("tab", { name: /^Chains\b/ }));
-      const name = mode === "linked" ? "Chains 2" : "Chains 0";
+      const name = mode === "empty" ? "Chains 0" : "Chains 2";
       const chains = within(await screen.findByRole("tabpanel", { name }, { timeout: 3_000 }));
       expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
       expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
       const action = { name: "Open in correlation view" };
-      if (mode === "empty") {
+      if (mode === "cached") {
+        expect(table.edges).toHaveBeenCalledTimes(1);
+        const reads = [table.edges, table.origins, table.sources, table.timeline];
+        for (const query of reads) query.mockClear();
+        vi.useFakeTimers();
+        onTestFinished(() => { vi.useRealTimers(); });
+        fireEvent.click(screen.getByRole("tab", { name: /^Insights/ }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+        expect(card()).toHaveTextContent("1 exact · 1 candidate · 0 ambiguous");
+        expect(within(card()).getByRole("button", openView)).toBeVisible();
+        for (const query of reads) expect(query).not.toHaveBeenCalled();
+      } else if (mode === "empty") {
         expect(await chains.findByText("No linked events. Correlation requires a shared identifier; time proximity alone is not a link.")).toBeVisible();
         expect(chains.queryByRole("button", action)).toBeNull();
       } else {
@@ -1534,7 +1582,27 @@ describe("EventLogWorkspace status summary", () => {
         : "Correlation is limited to the current filters.")).toBeVisible();
     });
 
+    it("summarizes two linked pairs as one candidate chain in Insights and opens the current analysis", async () => {
+      const records = [1, 2, 3].map(recordFor);
+      loadFiles(records);
+      useEvtxStore.setState({ columnConfig: defaultColumnConfig() });
+      const chains = renderChainsPreview(records, [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryPair", 1)]);
+      expect(await chains.findByRole("article", {}, { timeout: 3_000 })).toBeVisible();
+      const published = await waitForAnalysis();
+      fireEvent.click(screen.getByRole("tab", { name: /^Insights/ }));
+      const diagnosis = within(screen.getByRole("region", { name: "Operational diagnosis" }));
+      const card = await diagnosis.findByRole("region", { name: "Correlations" });
+      expect(card).toHaveTextContent("0 exact · 1 candidate · 0 ambiguous");
+      fireEvent.click(within(card).getByRole("button", { name: "Open correlation view" }));
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      expect(await panel.findByRole("option", { name: /^Candidate, .*3 entries$/ })).toBeVisible();
+      expect(correlation().analysis).toBe(published);
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+    });
+
     it("reviews current unplaced lines from Insights and withdraws the action during a rebuild", async () => {
+      const reads = [table.edges, table.origins, table.sources, table.timeline];
+      for (const query of reads) query.mockClear();
       const records = [recordFor(1), recordFor(2)];
       const line = logEntry(7, "C:\\Logs\\Intune\\a.log");
       loadFiles(records);
@@ -1562,6 +1630,10 @@ describe("EventLogWorkspace status summary", () => {
       const card = within(diagnosis()).getByRole("region", { name: "Correlations" });
       const summary = "1 log line could not be placed: no timestamp";
       expect(card).toHaveTextContent(summary);
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      await waitFor(() => expect(card).toHaveTextContent("1 exact · 0 candidate · 0 ambiguous"));
+      expect(within(card).getByRole("button", { name: "Open correlation view" })).toBeVisible();
+      for (const query of reads) expect(query).not.toHaveBeenCalled();
       fireEvent.click(within(card).getByRole("button", { name: "Review unplaced lines" }));
 
       const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
@@ -1572,12 +1644,14 @@ describe("EventLogWorkspace status summary", () => {
       expect(correlation().analysis).toBe(published);
       expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
 
-      fireEvent.click(panel.getByRole("option", { name: /^Exact, .*2 entries$/ }));
+      fireEvent.click(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 }));
       fireEvent.click(screen.getByRole("tab", { name: "Table" }));
       act(() => useLogStore.setState({ entries: [] }));
       expect(diagnosis()).toHaveAttribute("aria-busy", "true");
       expect(diagnosis()).not.toHaveTextContent(summary);
       expect(within(diagnosis()).queryByText("Review unplaced lines")).toBeNull();
+      expect(diagnosis()).not.toHaveTextContent("1 exact · 0 candidate · 0 ambiguous");
+      expect(within(diagnosis()).queryByRole("button", { name: "Open correlation view" })).toBeNull();
     });
 
     it("reuses one session and confirms chain copies with Table Links hidden", async () => {
@@ -2067,6 +2141,49 @@ describe("EventLogWorkspace status summary", () => {
       await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
       expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
     });
+
+    it.each(["global", "truncated", "local"] as const)(
+      "checks %s coverage before showing Insights counts with Table Links hidden", async (mode) => {
+        vi.useFakeTimers();
+        onTestFinished(() => { vi.useRealTimers(); });
+        const records = [1, 2, 3].map(recordFor);
+        loadFiles(records);
+        const columns = defaultColumnConfig();
+        useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+        const result = sessionResult("00000000-0000-4000-8000-000000000839", 1);
+        const edgesPreview = fixtureEdges("exactPair");
+        const gap = mode === "global" ? { source: "correlation", reason: "edge budget" }
+          : { source: rid(3), reason: "exact UserId identity group exceeds the 256-member correlation limit" };
+        const totalCoverageGaps = mode === "truncated" ? 2 : 1;
+        const status = { ...result.status, totalItems: 3, eventItems: 3, totalEdges: edgesPreview.length, totalCoverageGaps };
+        vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, edgesPreview, unplacedPreview: [],
+            items: records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
+            coverageGapsPreview: [gap], coverageGapSources: { sources: [{ source: gap.source }], totalSources: totalCoverageGaps },
+          },
+        });
+        const reads = [table.edges, table.origins, table.sources, table.timeline];
+        for (const query of reads) query.mockClear();
+        render(<EventLogWorkspace />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        const diagnosis = screen.getByRole("region", { name: "Operational diagnosis" });
+        // Let the deferred edge model publish before checking absence. No item consumer is active.
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+        expect(correlation().analysis).toMatchObject({ sessionId: status.sessionId, revision: 1 });
+        expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
+        expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+        for (const query of reads) expect(query).not.toHaveBeenCalled();
+        const open = { name: "Open correlation view" };
+        if (mode === "local") {
+          expect(diagnosis).toHaveTextContent("1 exact · 0 candidate · 0 ambiguous");
+          expect(within(diagnosis).getByRole("button", open)).toBeVisible();
+        } else {
+          expect.soft(diagnosis).not.toHaveTextContent("1 exact · 0 candidate · 0 ambiguous");
+          expect(within(diagnosis).queryByRole("button", open)).toBeNull();
+        }
+      },
+    );
 
     it.each(["current", "wrong revision"] as const)(
       "shows the verified unplaced total in Insights with an empty preview and Table Links hidden (%s)", async (mode) => {

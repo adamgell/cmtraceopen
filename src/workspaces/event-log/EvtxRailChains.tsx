@@ -38,7 +38,7 @@ export function railChainsFor(
 ) {
   const model = current && data.stage === "ready" && data.hasItems && data.error === null
     ? data.model : null;
-  if (!model) return { data, model: null, count: null, notices: [] };
+  if (!model) return { data, model: null, count: null, canCount: false, notices: [] };
 
   const scope = scopeDisclosure(data.scope);
   const gap = coverageGapNotice(data.gaps) ?? (data.gaps.originIds.size > 0
@@ -67,7 +67,7 @@ export function railChainsFor(
     ? linked : null;
   const cap = renderCapNotice({ ...model, shown: model.chains.length });
   if (cap) notices.push(cap);
-  return { data, model, count, notices };
+  return { data, model, count, canCount, notices };
 }
 
 export type RailChains = ReturnType<typeof railChainsFor>;
