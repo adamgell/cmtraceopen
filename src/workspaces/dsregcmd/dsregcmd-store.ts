@@ -55,6 +55,7 @@ interface DsregcmdState {
   resultRevision: number;
 
   activeTab: DsregcmdTabId;
+  linkedEventView: { title: string; ids: ReadonlySet<number> } | null;
   /** Section the scroll-spy (or a nav click) last marked as current. */
   activeSection: DsregcmdSectionId;
   /** Section a nav click asked the workspace to scroll to once it is mounted. */
@@ -73,7 +74,7 @@ interface DsregcmdState {
   ) => void;
   failAnalysis: (error: unknown) => void;
   clear: () => void;
-  setActiveTab: (tab: DsregcmdTabId) => void;
+  setActiveTab: (tab: DsregcmdTabId, linkedView?: DsregcmdState["linkedEventView"]) => void;
   setActiveSection: (section: DsregcmdSectionId) => void;
   /** Return to the analysis view and scroll to `section`. */
   navigateToSection: (section: DsregcmdSectionId) => void;
@@ -85,6 +86,7 @@ interface DsregcmdState {
 }
 
 const initialEventLogView = {
+  linkedEventView: null,
   eventLogFilterChannel: "All",
   eventLogFilterSeverity: "All",
   selectedEventLogEntryId: null,
@@ -107,6 +109,7 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
   beginAnalysis: (source, detail = null) =>
     set({
       result: null,
+      linkedEventView: null,
       rawInput: "",
       sourceContext: {
         ...emptySourceContext,
@@ -168,6 +171,7 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
 
       return {
         result: null,
+        linkedEventView: null,
         rawInput: "",
         analysisState: {
           phase: "error",
@@ -195,13 +199,17 @@ export const useDsregcmdStore = create<DsregcmdState>((set) => ({
       ...initialEventLogView,
     }),
 
-  setActiveTab: (tab) => set({ activeTab: tab }),
+  setActiveTab: (tab, linkedView = null) => set({
+    activeTab: tab,
+    linkedEventView: tab === "event-logs" ? linkedView : null,
+  }),
 
   setActiveSection: (section) => set({ activeSection: section }),
 
   navigateToSection: (section) =>
     set({
       activeTab: "analysis",
+      linkedEventView: null,
       activeSection: section,
       pendingScrollSection: section,
     }),

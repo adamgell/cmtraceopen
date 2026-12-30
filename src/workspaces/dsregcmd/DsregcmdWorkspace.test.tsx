@@ -526,7 +526,7 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
   });
 
-  it("#863 isolates linked entries from existing filters and clears the scope on Back or a new result", () => {
+  it.each(["Back or a new result", "one sidebar click"] as const)("#863 isolates linked entries from existing filters and clears the scope on %s", (exit) => {
     const result = analysisResult();
     const events = result.eventLogAnalysis;
     assert.isNotNull(events);
@@ -565,7 +565,12 @@ describe("DsregcmdWorkspace fixtures", () => {
     store.setResults(issue.evidence[0], result, sourceContext());
     store.setEventLogFilterChannel("AadOperational");
     store.setEventLogFilterSeverity("Error");
-    render(<DsregcmdWorkspace />);
+    render(
+      <>
+        {exit === "one sidebar click" && <DsregcmdSidebar />}
+        <DsregcmdWorkspace />
+      </>,
+    );
 
     const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
     const entries = () => within(screen.getByRole("list", { name: "Event log entries" }));
@@ -574,11 +579,18 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(entries().getByText(events.entries[2].message)).toBeVisible();
     expect(entries().queryByText(unrelated.message)).toBeNull();
 
-    click("Back to analysis");
-    click("Open event logs");
+    if (exit === "one sidebar click") {
+      const nav = within(screen.getByRole("navigation", { name: "Source and sections" }));
+      fireEvent.click(nav.getByRole("link", { name: /^Event logs/ }));
+    } else {
+      click("Back to analysis");
+      click("Open event logs");
+    }
     expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("AadOperational");
     expect(screen.getByRole("combobox", { name: "Severity:" })).toHaveValue("Error");
+    expect(screen.getByText("1 of 3 entries")).toBeVisible();
     expect(entries().getByRole("listitem")).toHaveTextContent(unrelated.message);
+    if (exit === "one sidebar click") return;
 
     click("Back to analysis");
     click("View 2 linked events");

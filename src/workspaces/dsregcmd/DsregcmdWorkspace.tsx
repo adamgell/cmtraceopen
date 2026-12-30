@@ -86,11 +86,7 @@ export function DsregcmdWorkspace() {
   const restoreFocusOnBackRef = useRef(false);
   const backButtonRef = useRef<HTMLButtonElement>(null);
   const focusBackRevision = useRef<number | null>(null);
-  const [linkedView, setLinkedView] = useState<{
-    revision: number;
-    title: string;
-    ids: ReadonlySet<number>;
-  } | null>(null);
+  const linkedView = useDsregcmdStore((s) => s.linkedEventView);
 
   const fontSize = useUiStore((s) => getLogListMetrics(s.logListFontSize).fontSize);
   const findings = useMemo(
@@ -156,10 +152,6 @@ export function DsregcmdWorkspace() {
 
   const hasResult = result !== null;
   const showEventLogs = activeTab === "event-logs" && !!result?.eventLogAnalysis;
-
-  useLayoutEffect(() => {
-    if (linkedView && (!showEventLogs || linkedView.revision !== resultRevision)) setLinkedView(null);
-  }, [linkedView, showEventLogs, resultRevision]);
 
   useLayoutEffect(() => {
     const requested = focusBackRevision.current === resultRevision;
@@ -495,7 +487,7 @@ export function DsregcmdWorkspace() {
           </div>
           <DsregcmdEventLogSurface
             eventLogAnalysis={result.eventLogAnalysis}
-            linkedView={linkedView?.revision === resultRevision ? linkedView : null}
+            linkedView={linkedView}
           />
         </div>
       ) : (
@@ -562,10 +554,10 @@ export function DsregcmdWorkspace() {
                   issue={issue}
                   linkedEventCount={linkedEvents.get(issue.id)?.size ?? 0}
                   onOpenEvents={result.eventLogAnalysis ? (fromKeyboard) => {
+                    if (!isCurrentAnalysis()) return;
                     const ids = linkedEvents.get(issue.id);
-                    setLinkedView(ids ? { revision: resultRevision, title: issue.title, ids } : null);
                     focusBackRevision.current = fromKeyboard ? resultRevision : null;
-                    setActiveTab("event-logs");
+                    setActiveTab("event-logs", ids ? { title: issue.title, ids } : null);
                   } : undefined}
                   onViewRaw={raw.hasMatch(issue.evidence)
                     ? () => setRawReveal({
