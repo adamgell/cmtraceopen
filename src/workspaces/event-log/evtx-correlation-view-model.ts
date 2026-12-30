@@ -25,6 +25,7 @@ import {
   evidenceId,
   type CorrelationChain,
   type CorrelationChainEdge,
+  type CorrelationChainModel,
   type CorrelationChainStrength,
   type CorrelationEvidenceRow,
 } from "./evtx-correlation-chains";
@@ -874,6 +875,27 @@ export function reconcileSelection(
     return { selectedId, lost: false };
   }
   return { selectedId: chains[0]?.id ?? null, lost: selectedId !== null };
+}
+
+export interface ListedRows {
+  rows: readonly CorrelationChain[];
+  pastCapId: string | null;
+}
+
+/** Append a selected row omitted by the render cap without moving the visible rows. */
+export function listedRows(
+  model: Pick<CorrelationChainModel, "chains" | "rowsByMember">,
+  selectedId: string | null,
+): ListedRows {
+  const { chains, rowsByMember } = model;
+  if (selectedId !== null && !chains.some((row) => row.id === selectedId)) {
+    for (const rows of rowsByMember.values()) {
+      for (const row of rows) {
+        if (row.id === selectedId) return { rows: [...chains, row], pastCapId: row.id };
+      }
+    }
+  }
+  return { rows: chains, pastCapId: null };
 }
 
 /** Distinct partners by strength and the identifier kinds on each member's own links. */

@@ -29,6 +29,7 @@ import {
   keyHeader,
   laneKeyOf,
   levelOfSeverity,
+  listedRows,
   memberLinkSummary,
   middleTruncate,
   placeInWindow,
@@ -1245,6 +1246,37 @@ describe("reconcileSelection", () => {
   it("selects nothing when there are no chains, and still reports a loss", () => {
     expect(reconcileSelection([], null)).toEqual({ selectedId: null, lost: false });
     expect(reconcileSelection([], "gone")).toEqual({ selectedId: null, lost: true });
+  });
+});
+
+describe("listedRows", () => {
+  const timelineEdges = Array.from({ length: 102 }, (_, i) =>
+    synthetic(`pair-${i}`, rid(2 * i + 1), rid(2 * i + 2), i < 100 ? "exact" : "candidate"),
+  );
+  const model = buildCorrelationChains({
+    items: [], timelineEdges, totalTimelineEdges: timelineEdges.length, findings: [],
+  });
+
+  it("appends only the selected omitted row once, preserving the 100 visible rows", () => {
+    const visible = [...model.chains];
+    expect(visible).toHaveLength(100);
+    expect(model.omittedCount).toBe(2);
+    const selected = requireFixture(model.rowsByMember.get(rid(203))?.[0]);
+    const listed = listedRows(model, selected.id);
+    expect(listed.pastCapId).toBe(selected.id);
+    expect(listed.rows).toEqual([...visible, selected]);
+    expect(listed.rows[100]).toBe(selected);
+    expect(model.chains).toEqual(visible);
+    expect(reconcileSelection(listed.rows, selected.id)).toEqual({ selectedId: selected.id, lost: false });
+  });
+
+  it("adds nothing for a visible, absent or missing selection", () => {
+    for (const id of [requireFixture(model.chains[40]).id, null, "gone"]) {
+      const listed = listedRows(model, id);
+      expect(listed.rows).toBe(model.chains);
+      expect(listed.pastCapId).toBeNull();
+      expect(reconcileSelection(listed.rows, id).lost).toBe(id === "gone");
+    }
   });
 });
 

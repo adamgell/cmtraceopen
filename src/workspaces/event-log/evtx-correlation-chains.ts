@@ -172,11 +172,21 @@ export interface CorrelationChainModel {
    * labelled ambiguous or coverage blocked is not here: the weakest label already vetoed it.
    */
   linkedPairs: CorrelationLinkedPair[];
+  /** Original rows in model order, including unresolved members and rows beyond the display cap. */
+  rowsByMember: ReadonlyMap<string, readonly CorrelationChain[]>;
   /**
    * Reduced pairs that cannot link two entries: fewer than 2 distinct member ids, or an exact or
    * candidate relation with a missing, blank or repeated endpoint. Counted once per reduced pair.
    */
   ignoredRelationCount: number;
+}
+
+/** The model orders each member’s rows strongest first. */
+export function strongestRowOf(
+  rowsByMember: CorrelationChainModel["rowsByMember"],
+  memberId: string,
+): CorrelationChain | null {
+  return rowsByMember.get(memberId)?.[0] ?? null;
 }
 
 /** Code-unit order, so a sort does not depend on the locale. The one comparator of the correlation modules. */
@@ -219,14 +229,19 @@ interface Relation extends CorrelationChainEdge {
 
 type LinkedRelation = Relation & CorrelationLinkedPair;
 
+// JavaScript whitespace includes BOM but excludes NEXT LINE (U+0085).
+function hasNonblankId(id: string): boolean {
+  return /[^\s\u0085]/u.test(id);
+}
+
 function isLinkedRelation(relation: Relation): relation is LinkedRelation {
   const { left, right, strength } = relation;
   return (
     isLinking(strength) &&
     right !== null &&
     left !== right &&
-    left.trim() !== "" &&
-    right.trim() !== ""
+    hasNonblankId(left) &&
+    hasNonblankId(right)
   );
 }
 
@@ -764,7 +779,18 @@ export function buildCorrelationChains(
     ambiguous: 0,
     coverageBlocked: 0,
   };
-  for (const row of rows) counts[row.strength] += 1;
+  const rowsByMember = new Map<string, CorrelationChain[]>();
+  for (const row of rows) {
+    counts[row.strength] += 1;
+    for (const members of [row.memberIds, row.unresolvedMemberIds]) {
+      for (const id of members) {
+        if (!hasNonblankId(id)) continue;
+        const listed = rowsByMember.get(id);
+        if (listed) listed.push(row);
+        else rowsByMember.set(id, [row]);
+      }
+    }
+  }
 
   const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
   const totalIsValid =
@@ -782,6 +808,7 @@ export function buildCorrelationChains(
     counts,
     // `links` is already one relation per pair and in pair-key order; this is the uncapped list.
     linkedPairs: links.map(({ left, right, strength }) => ({ left, right, strength })),
+    rowsByMember,
     ignoredRelationCount,
   };
 }

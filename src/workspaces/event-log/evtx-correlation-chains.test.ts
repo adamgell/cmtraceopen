@@ -5,6 +5,7 @@ import {
   buildCorrelationChains,
   buildReportChains,
   linkedTimelinePairs,
+  strongestRowOf,
   timelineLinkObservation,
   type CorrelationChain,
   type CorrelationChainInput,
@@ -551,16 +552,18 @@ describe("collapse key clauses", () => {
   });
 });
 
+const blankMemberIds = ["", "   ", "\u2003", "\uFEFF", "\u0085", " \uFEFF\u0085\t"];
+
 describe("contradicting observations on one pair", () => {
-  it("keeps a blank bridge from reconnecting a vetoed pair in the report and on screen", () => {
+  it.each(blankMemberIds)("keeps a blank bridge %j from reconnecting a vetoed pair in the report and on screen", (blank) => {
     const timelineEdges = [
       tEdge("direct", "a", "b", "exact"),
-      tEdge("left", "a", "   ", "exact"),
+      tEdge("left", "a", blank, "exact"),
       tEdge("valid", "b", "c", "exact"),
-      tEdge("right", "   ", "b", "candidate"),
+      tEdge("right", blank, "b", "candidate"),
       tEdge("veto", "b", "a", "ambiguous"),
     ];
-    expect(build({ timelineEdges }).linkedPairs).toEqual([{ left: "b", right: "c", strength: "exact" }]);
+    expect.soft(build({ timelineEdges }).linkedPairs).toEqual([{ left: "b", right: "c", strength: "exact" }]);
     expect(buildReportChains(timelineEdges)).toEqual([
       { members: ["b", "c"], strength: "exact", edgeOffsets: [2] },
     ]);
@@ -794,6 +797,55 @@ describe("ordering", () => {
   });
 });
 
+describe("rowsByMember", () => {
+  it("excludes blank candidates from a blocked row's index without rewriting valid IDs", () => {
+    const model = build({
+      timelineEdges: [{
+        ...gappedExact("blocked", "a", "b"),
+        candidateIds: [...blankMemberIds, " a ", "\u0085a\uFEFF"],
+      }],
+    });
+    expect(model.counts.coverageBlocked).toBe(1);
+    expect([...model.rowsByMember.keys()].sort()).toEqual([" a ", "a", "b", "\u0085a\uFEFF"]);
+  });
+
+  it("indexes original rows in model order across strengths and same-strength ties", () => {
+    const edges = [
+      gappedExact("blocked", "a", "x"),
+      tEdge("later", "a", "z", "ambiguous", { candidateIds: ["y"] }),
+      tEdge("earlier", "a", "c", "ambiguous", { candidateIds: ["d"] }),
+      tEdge("pair", "a", "b", "exact"),
+      tEdge("other", "e", "f", "candidate"),
+    ];
+    for (const timelineEdges of [edges, [...edges].reverse()]) {
+      const model = build({ timelineEdges, items: [eventItem("a", 0)] });
+      expect(model.counts).toEqual({ exact: 1, candidate: 1, ambiguous: 2, coverageBlocked: 1 });
+      const rows = model.rowsByMember.get("a") ?? [];
+      expect(rows.map(allMembers)).toEqual([["a", "b"], ["a", "c", "d"], ["a", "y", "z"], ["a", "x"]]);
+      for (const id of new Set(model.chains.flatMap(allMembers))) {
+        const expected = model.chains.filter((row) => allMembers(row).includes(id));
+        const indexed = model.rowsByMember.get(id);
+        expect(indexed).toHaveLength(expected.length);
+        expected.forEach((row, i) => expect(indexed?.[i]).toBe(row));
+        expect(strongestRowOf(model.rowsByMember, id)).toBe(expected[0]);
+      }
+      expect(strongestRowOf(new Map([["a", [...rows].reverse()]]), "a")).toBe(rows[rows.length - 1]);
+    }
+  });
+
+  it("leaves ignored endpoints and unrelated items out of the index", () => {
+    const model = build({
+      items: [eventItem("unrelated", 0)],
+      timelineEdges: [tEdge("missing", "a", null, "exact"), tEdge("self", "b", "b", "candidate"),
+        tEdge("blank", "c", " ", "exact")],
+    });
+    expect(model.ignoredRelationCount).toBe(3);
+    expect(model.rowsByMember.size).toBe(0);
+    expect(strongestRowOf(model.rowsByMember, "a")).toBeNull();
+    expect(strongestRowOf(new Map([["a", []]]), "a")).toBeNull();
+  });
+});
+
 describe("render cap", () => {
   it("caps rows at 100 and reports the omitted count", () => {
     const edges = Array.from({ length: 130 }, (_, i) =>
@@ -805,6 +857,18 @@ describe("render cap", () => {
     expect(model.totalCount).toBe(130);
     expect(model.omittedCount).toBe(30);
     expect(model.counts.exact).toBe(130);
+    expect(model.rowsByMember.size).toBe(260);
+    const indexed = new Set<CorrelationChain>();
+    for (let i = 0; i < 130; i += 1) {
+      const row = strongestRowOf(model.rowsByMember, `l${i}`);
+      if (!row) throw new Error(`Missing row for l${i}`);
+      expect(row.strength).toBe("exact");
+      expect(allMembers(row)).toEqual([`l${i}`, `r${i}`]);
+      expect(strongestRowOf(model.rowsByMember, `r${i}`)).toBe(row);
+      indexed.add(row);
+    }
+    expect(indexed.size).toBe(130);
+    for (const row of model.chains) expect(indexed.has(row)).toBe(true);
   });
 
   it("omits nothing at or under the cap", () => {
@@ -1588,7 +1652,7 @@ describe("linkedPairs, the uncapped reduced pair list the links index counts fro
     expect(pairsOf(model)).toEqual(["e+f:exact"]);
   });
 
-  it.each(["", "   ", "\u2003"])("ignores blank endpoints %j without merging distinct IDs", (blank) => {
+  it.each(blankMemberIds)("ignores blank endpoints %j without merging distinct IDs", (blank) => {
     const timelineEdges = [
       tEdge("e1", "a", "b", "exact"),
       tEdge("e2", " a ", "b", "candidate"),
