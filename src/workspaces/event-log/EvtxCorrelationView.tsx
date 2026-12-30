@@ -546,10 +546,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const rankingIncomplete = (model?.omittedCount ?? 0) > 0 && (!hasItems || scan.state === "incomplete");
   const selectionPending = data.updating || model?.edgeInputComplete === false || rankingIncomplete;
   const awaitingSelection = reconciled.lost && selectionPending;
-  const chain = useMemo(
-    () => showPane || awaitingSelection ? null : model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
-    [showPane, awaitingSelection, model, reconciled.selectedId],
+  const selectedChain = useMemo(
+    () => awaitingSelection ? null : model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
+    [awaitingSelection, model, reconciled.selectedId],
   );
+  const chain = showPane ? null : selectedChain;
   // Revisions can change the counts before publication. A different analysis cannot inherit a loss.
   const analysisKey = data.builtFor?.slice(0, data.builtFor.lastIndexOf(":"));
   const [loss, setLoss] = useState<SelectionLoss | null>(null);
@@ -589,10 +590,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // The zoom band's window is view-local and belongs to its chain: another chain starts from its own
   // default. It reaches the plot as `undefined` for that default (null would mean no window at all)
   // and is never the time-range criterion.
-  const [zoom, setZoom] = useState<ZoomState | null>(null);
-  const defaultWindow = chain === null ? null : defaultLaneWindow(chain.startMs, chain.endMs);
-  const zoomChainId = chain !== null && defaultWindow !== null ? chain.id : null;
-  const zoomWindow = zoomWindowFor(zoom, zoomChainId);
+  const [zoom, setZoom] = useState<(ZoomState & { analysisKey: string | undefined }) | null>(null);
+  const defaultWindow = selectedChain === null ? null : defaultLaneWindow(selectedChain.startMs, selectedChain.endMs);
+  const zoomChainId = selectedChain !== null && defaultWindow !== null ? selectedChain.id : null;
+  const zoomWindow = zoom?.analysisKey === analysisKey ? zoomWindowFor(zoom, zoomChainId) : null;
   const defaultStartMs = defaultWindow?.startMs;
   const defaultEndMs = defaultWindow?.endMs;
   const bandWindow: TimeWindow | null = zoomWindow ?? defaultWindow;
@@ -603,9 +604,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       // cancelled with Escape, or a move that lands exactly on it, must not freeze the plot at a
       // concrete window and stop it following the default when a live rebuild changes it.
       const isDefault = next !== null && next.startMs === defaultStartMs && next.endMs === defaultEndMs;
-      setZoom(next === null || isDefault ? null : { chainId: zoomChainId, window: next });
+      setZoom(next === null || isDefault ? null : { analysisKey, chainId: zoomChainId, window: next });
     },
-    [zoomChainId, defaultStartMs, defaultEndMs],
+    [analysisKey, zoomChainId, defaultStartMs, defaultEndMs],
   );
   const plot = useMemo(
     () =>
@@ -622,10 +623,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         : null,
     [chain, model, hasItems, itemsById, narrowed, gaps, nearby, zoomWindow],
   );
-  // Keep the band only while the same chain retains a loaded position.
+  // Keep the band only while the same chain retains a loaded position in this analysis.
   useEffect(() => {
     setZoom(null);
-  }, [zoomChainId]);
+  }, [analysisKey, zoomChainId]);
   const detachedMarkerRef = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
     if (plot !== null) return;
@@ -1243,6 +1244,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
                   ref={bindPane}
                   chains={model.chains}
                   selectedId={chain.id}
+                  analysisKey={analysisKey}
                   window={bandWindow}
                   onWindowChange={onBandChange}
                   timeZoneMode={timeZoneMode}
