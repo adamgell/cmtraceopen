@@ -1012,14 +1012,40 @@ fn build_update_chain(
         buckets.entry(key).or_default().push(observation);
     }
 
-    // A zero on another key or without a key cannot establish recovery
-    // for a failed service in this transaction. Check before selecting either
-    // kind of device-wide empty citation.
-    if scans.empty_at.is_some()
-        && buckets
-            .values()
-            .any(|group| scan_signals(group, true).blocks_empty)
-    {
+    let mut keyed_scans: BTreeMap<_, _> = buckets
+        .iter()
+        .map(|(key, group)| (key.clone(), scan_signals(group, true)))
+        .collect();
+    let mut blocked = keyed_scans.values().any(|scope| scope.blocks_empty);
+    for event in bundle.events.iter().filter(|event| {
+        event.event_id == 25
+            && !record_can_be_read(&event.context)
+            && event
+                .provider
+                .eq_ignore_ascii_case(WINDOWS_UPDATE_CLIENT_PROVIDER)
+    }) {
+        let Some(failure) = super::sources::classify_update_client_event(event) else {
+            continue;
+        };
+        // Excluded records can veto a zero, never establish a failure or donate an identity.
+        let local = super::sources::failure_identity(&failure)
+            .and_then(|key| target(&key))
+            .and_then(|key| keyed_scans.get_mut(&key));
+        let scope = local.as_deref().unwrap_or(&scans);
+        let recovered = matches!(
+            (context_instant(&event.context), verified_scan_service(&failure)),
+            (Some(at), service @ Some(_)) if scope.empty_at.or(scans.empty_at).is_some_and(|zero| at < zero)
+                && scope.successes.get(&service).is_some_and(|retry| at < *retry)
+                && (!has_update_scope(&failure) || local.is_some())
+        );
+        if !recovered {
+            blocked = true;
+            if let Some(scope) = local {
+                scope.empty_at = None;
+            }
+        }
+    }
+    if blocked {
         scans.empty_at = None;
         scans.no_applicable_update = None;
     }
@@ -1038,7 +1064,8 @@ fn build_update_chain(
         .map(|(key, group)| {
             let matched = reports.get(&key).map(Vec::as_slice).unwrap_or_default();
             let failures = blockers.get(&key).map(Vec::as_slice).unwrap_or_default();
-            let mut tx = build_transaction(key, &group, matched, failures);
+            let scope = &keyed_scans[&key];
+            let mut tx = build_transaction(key, &group, matched, failures, scope);
             tx.active_empty_detection = tx
                 .active_empty_detection
                 .filter(|reference| current_empty(&group, reference));
@@ -1105,6 +1132,7 @@ struct DeviceSignals {
 }
 
 struct DeviceScans {
+    successes: BTreeMap<Option<String>, RecordedInstant>,
     empty_at: Option<RecordedInstant>,
     blocks_empty: bool,
     scan_failed: Option<IntuneEvidenceRef>,
@@ -1125,11 +1153,39 @@ fn positive_detection(reading: &UpdateObservation) -> bool {
         && super::sources::agreed_update_count(&reading.named_data).is_some_and(|n| n > 0)
 }
 
+fn has_update_scope(reading: &UpdateObservation) -> bool {
+    use super::sources::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION, NAMED_UPDATE_TITLE,
+    };
+    reading.key.is_identified()
+        || reading.named_data.iter().any(|field| {
+            [
+                NAMED_UPDATE_GUID,
+                NAMED_KB_ARTICLE_IDS,
+                NAMED_UPDATE_REVISION,
+                NAMED_UPDATE_TITLE,
+            ]
+            .iter()
+            .any(|name| field.name.eq_ignore_ascii_case(name))
+        })
+}
+
+fn verified_scan_service(reading: &UpdateObservation) -> Option<String> {
+    use super::sources::{nonzero_guid_body, NAMED_SERVICE_GUID};
+    // The classifier checks the client template and agreement of every copy.
+    reading.source.as_ref()?;
+    let field = reading
+        .named_data
+        .iter()
+        .find(|v| v.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID))?;
+    nonzero_guid_body(field.value.trim()).map(str::to_ascii_lowercase)
+}
+
 /// Compare ordered client readings before keyed phases lose their times.
 /// A count describes applicability. A successful scan also establishes health
 /// for its own service, even when the count cannot be read.
 fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) -> DeviceScans {
-    use super::sources::{agreed_update_count, nonzero_guid_body, NAMED_SERVICE_GUID};
+    use super::sources::{agreed_update_count, NAMED_SERVICE_GUID};
 
     let mut failures = BTreeMap::new();
     let mut unresolved_failure = None;
@@ -1144,13 +1200,17 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
         .filter(|r| r.is_update_client_evidence())
     {
         let unkeyed = !reading.key.is_identified();
+        // Losing an adapter's supplied update identity cannot broaden its scope.
+        let unresolved_scope = unkeyed && reading.event_id != Some(26) && has_update_scope(reading);
         let failed = reading.phase == UpdatePhase::Scan && reading.outcome == UpdateOutcome::Failed;
-        let succeeded =
-            reading.phase == UpdatePhase::Scan && reading.outcome == UpdateOutcome::Succeeded;
+        let succeeded = !unresolved_scope
+            && reading.phase == UpdatePhase::Scan
+            && reading.outcome == UpdateOutcome::Succeeded;
         let empty = matches!(
             reading.phase,
             UpdatePhase::Scan | UpdatePhase::Applicability
         ) && reading.outcome == UpdateOutcome::NotApplicable
+            && !unresolved_scope
             && (unkeyed || reading.event_id == Some(26))
             && agreed_update_count(&reading.named_data) == Some(0);
         let positive = positive_detection(reading);
@@ -1181,7 +1241,9 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
             .named_data
             .iter()
             .find(|field| field.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
-        if field.is_some() && reading.source.is_none() {
+        // A service match alone cannot resolve a failure whose supplied
+        // update identity is disputed.
+        if (failed && unresolved_scope) || (field.is_some() && reading.source.is_none()) {
             // A positive event 26 with an unverifiable service cannot be
             // placed on a service timeline for a later zero to resolve.
             unplaced_contrary |= positive && reading.event_id == Some(26);
@@ -1190,9 +1252,7 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
             }
             continue;
         }
-        let service = field
-            .and_then(|field| nonzero_guid_body(field.value.trim()))
-            .map(str::to_ascii_lowercase);
+        let service = verified_scan_service(reading);
         if let Some(id) = &service {
             if positive {
                 pending_positive.insert(id.clone(), at);
@@ -1230,6 +1290,7 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
         .filter(|(at, _)| Some(*at) == empty_at)
         .map(|(_, reference)| reference.clone());
     DeviceScans {
+        successes,
         empty_at,
         blocks_empty,
         scan_failed,
@@ -1301,6 +1362,7 @@ fn build_transaction(
     observations: &[UpdateObservation],
     service_reports: &[&UpdateServiceReport],
     excluded_failures: &[InstallFailure],
+    scans: &DeviceScans,
 ) -> UpdateTransaction {
     let phases: Vec<UpdatePhaseRecord> = observations
         .iter()
@@ -1326,7 +1388,7 @@ fn build_transaction(
     sort_evidence(&mut evidence);
     sort_evidence(&mut corroborating);
 
-    let (mut state, active_empty_detection) = transaction_state(observations);
+    let (mut state, active_empty_detection) = transaction_state(observations, scans);
     let unresolved = match state {
         UpdateTransactionState::Installed | UpdateTransactionState::RebootPending => {
             !install_failures_cleared(observations, excluded_failures)
@@ -1341,7 +1403,12 @@ fn build_transaction(
     if unresolved {
         state = UpdateTransactionState::InsufficientEvidence;
     }
-    let error = terminal_error(observations, state);
+    let active_scan_failure = if state == UpdateTransactionState::ScanFailed {
+        scans.scan_failed.clone()
+    } else {
+        None
+    };
+    let error = terminal_error(observations, state, scans);
     let readings_are_placed = phases
         .iter()
         .filter(|phase| phase.supplemental.is_none())
@@ -1380,6 +1447,7 @@ fn build_transaction(
         key,
         state,
         active_empty_detection,
+        active_scan_failure,
         restart_outcome: latest_restart_outcome(observations),
         phases,
         error,
@@ -1405,15 +1473,14 @@ fn build_transaction(
 /// hidden requirements.
 fn transaction_state(
     observations: &[UpdateObservation],
+    scans: &DeviceScans,
 ) -> (UpdateTransactionState, Option<IntuneEvidenceRef>) {
     use super::sources::agreed_update_count;
 
     // Read the ordered client observations while counts and times are available.
-    let mut last_scan_success = None;
     let mut last_scan_failure = None;
     let mut last_positive_detection = None;
     let mut last_empty_detection = None;
-    let mut last_adapter_applicability = None;
     for reading in observations
         .iter()
         .filter(|r| r.is_update_client_evidence())
@@ -1425,26 +1492,18 @@ fn transaction_state(
             last_positive_detection = Some(at);
         }
         match (reading.phase, reading.outcome) {
-            (UpdatePhase::Scan, UpdateOutcome::Succeeded) => last_scan_success = Some(at),
             (UpdatePhase::Scan, UpdateOutcome::Failed) => last_scan_failure = Some(at),
-            (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
-                if reading.event_id != Some(26) {
-                    last_adapter_applicability = Some(at);
-                } else if agreed_update_count(&reading.named_data) == Some(0) {
-                    last_empty_detection = Some((at, &reading.context.evidence_ref));
-                }
+            (UpdatePhase::Applicability, UpdateOutcome::NotApplicable)
+                if reading.event_id == Some(26)
+                    && agreed_update_count(&reading.named_data) == Some(0) =>
+            {
+                last_empty_detection = Some((at, &reading.context.evidence_ref));
             }
             _ => {}
         }
     }
-    let select = |include_empty| {
-        terminal_state(
-            observations,
-            last_scan_success,
-            last_positive_detection,
-            include_empty,
-        )
-    };
+    let select =
+        |include_empty| terminal_state(observations, scans, last_positive_detection, include_empty);
     let state = select(true);
     let active_empty_detection = last_empty_detection
         .filter(|(at, _)| {
@@ -1453,20 +1512,26 @@ fn transaction_state(
                 && Some(*at) > last_scan_failure
         })
         .map(|(_, evidence)| evidence.clone());
-    // Undated contrary evidence or an unresolved service can invalidate the zero.
-    // Check whether the update independently reaches the same verdict.
-    if active_empty_detection.is_some() && scan_signals(observations, true).empty_at.is_none() {
-        if last_adapter_applicability.is_some() && select(false) == state {
-            return (state, None);
+    if active_empty_detection.is_some() {
+        // A detection cannot establish recovery from an installation failure.
+        let independent = select(false);
+        if independent == UpdateTransactionState::InstallFailed {
+            return (independent, None);
         }
-        return (UpdateTransactionState::InsufficientEvidence, None);
+        if scans.empty_at.is_none() {
+            return if independent == state {
+                (state, None)
+            } else {
+                (UpdateTransactionState::InsufficientEvidence, None)
+            };
+        }
     }
     (state, active_empty_detection)
 }
 
 fn terminal_state(
     observations: &[UpdateObservation],
-    last_scan_success: Option<RecordedInstant>,
+    scans: &DeviceScans,
     last_positive_detection: Option<RecordedInstant>,
     include_empty: bool,
 ) -> UpdateTransactionState {
@@ -1489,23 +1554,26 @@ fn terminal_state(
         }
         let next = match (observation.phase, observation.outcome) {
             (_, UpdateOutcome::Deferred) => UpdateTransactionState::Deferred,
-            (UpdatePhase::Scan, UpdateOutcome::Failed)
-            | (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
-                let (opponent, verdict) = if observation.phase == UpdatePhase::Scan {
-                    (last_scan_success, UpdateTransactionState::ScanFailed)
-                } else {
-                    (
-                        last_positive_detection,
-                        UpdateTransactionState::NoApplicableUpdate,
-                    )
-                };
-                if opponent == instant {
-                    return UpdateTransactionState::InsufficientEvidence;
-                }
-                if opponent > instant {
+            (UpdatePhase::Scan, UpdateOutcome::Failed) => {
+                if !scans.blocks_empty {
                     continue;
                 }
-                verdict
+                let Some(active) = &scans.scan_failed else {
+                    return UpdateTransactionState::InsufficientEvidence;
+                };
+                if active != &observation.context.evidence_ref {
+                    continue;
+                }
+                UpdateTransactionState::ScanFailed
+            }
+            (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
+                if last_positive_detection == instant {
+                    return UpdateTransactionState::InsufficientEvidence;
+                }
+                if last_positive_detection > instant {
+                    continue;
+                }
+                UpdateTransactionState::NoApplicableUpdate
             }
             (UpdatePhase::Download, UpdateOutcome::Failed) => {
                 UpdateTransactionState::DownloadFailed
@@ -1582,12 +1650,28 @@ pub(super) fn latest_restart_outcome(observations: &[UpdateObservation]) -> Opti
 fn terminal_error(
     observations: &[UpdateObservation],
     state: UpdateTransactionState,
+    scans: &DeviceScans,
 ) -> Option<crate::intune::evidence::IntuneErrorCode> {
     let wanted_phase = match state {
         UpdateTransactionState::ScanFailed => UpdatePhase::Scan,
         UpdateTransactionState::DownloadFailed => UpdatePhase::Download,
         UpdateTransactionState::InstallFailed => UpdatePhase::Install,
         _ => return None,
+    };
+    let active_scan = if wanted_phase == UpdatePhase::Scan {
+        let reference = scans.scan_failed.as_ref()?;
+        let active = observations.iter().rev().find(|reading| {
+            reading.is_update_client_evidence()
+                && reading.phase == UpdatePhase::Scan
+                && reading.outcome == UpdateOutcome::Failed
+                && &reading.context.evidence_ref == reference
+        })?;
+        Some((
+            context_instant(&active.context)?,
+            verified_scan_service(active),
+        ))
+    } else {
+        None
     };
     let mut failures = observations.iter().rev().filter_map(|observation| {
         if !observation.is_update_client_evidence()
@@ -1597,6 +1681,31 @@ fn terminal_error(
             return None;
         }
         let instant = context_instant(&observation.context)?;
+        if let Some((at, active_service)) = &active_scan {
+            if instant != *at {
+                return None;
+            }
+            let service = verified_scan_service(observation);
+            if service.is_none()
+                && observation.named_data.iter().any(|field| {
+                    field
+                        .name
+                        .eq_ignore_ascii_case(super::sources::NAMED_SERVICE_GUID)
+                })
+            {
+                return Some((instant, None));
+            }
+            if scans
+                .successes
+                .get(&service)
+                .is_some_and(|retry| *retry >= instant)
+            {
+                return None;
+            }
+            if &service != active_service {
+                return Some((instant, None));
+            }
+        }
         // Transactions retain the failure but lose its sensitivity context.
         // Keep its instant so an older code cannot stand in for it.
         let error = if observation.context.sensitivity == IntuneSensitivity::Restricted {
@@ -1951,7 +2060,8 @@ mod tests {
         let placed = reading_at("download", "failed", "wu-31", "2026-01-01T02:00:00Z");
 
         // Canonical order: the unplaceable reading sorts first.
-        let (state, _) = transaction_state(&[unreadable, placed]);
+        let readings = [unreadable, placed];
+        let (state, _) = transaction_state(&readings, &scan_signals(&readings, true));
 
         assert_eq!(
             state,

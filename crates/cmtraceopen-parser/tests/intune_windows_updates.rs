@@ -3394,6 +3394,31 @@ fn keyed_adapter_applicability_cannot_establish_an_empty_device_scan() {
     );
     assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
     assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding));
+
+    bundle.events[0].named_data.push(IntuneNamedValue {
+        name: "updateCount".into(),
+        value: "0".into(),
+    });
+    for (second, agrees) in [
+        ("AAAAAAAA-0000-0000-0000-000000000001", true),
+        ("{bbbbbbbb-0000-0000-0000-000000000002}", false),
+    ] {
+        let mut input = bundle.clone();
+        input.events[0].named_data.push(IntuneNamedValue {
+            name: "UPDATEGUID".into(),
+            value: second.into(),
+        });
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&input);
+            let chain = &snapshot.update_chain;
+            assert_eq!(chain.evidence.len(), 1);
+            assert_eq!(chain.transactions.len(), usize::from(agrees));
+            assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+            assert!(chain.active_unkeyed_scan.is_none());
+            assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding));
+            input.events[0].named_data.reverse();
+        }
+    }
 }
 
 #[test]
@@ -5270,6 +5295,68 @@ fn simultaneous_install_conflict_cannot_establish_a_service_mismatch() {
 }
 
 #[test]
+fn a_later_wsus_zero_cannot_resolve_a_windows_update_install_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_SERVICE_GUID, NAMED_UPDATE_GUID,
+    };
+    let scenario = "install-failure-with-servicing-corroboration";
+    let mut bundle = build_bundle(
+        scenario,
+        &load_json(&scenario_root(scenario).join("manifest.json")),
+    );
+    bundle
+        .events
+        .retain(|e| e.context.evidence_ref.evidence_id == "wu-20");
+    let failure = &mut bundle.events[0];
+    failure.event_version = Some(1);
+    failure
+        .named_data
+        .retain(|v| !v.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+    failure.named_data.push(IntuneNamedValue {
+        name: NAMED_SERVICE_GUID.into(),
+        value: "9482f4b4-e343-43b6-b170-9a65bc822c77".into(),
+    });
+    let mut zero = keyed_zero_with_scan_peer(2).events.remove(1);
+    zero.named_data.retain(|v| v.name != NAMED_UPDATE_GUID);
+    zero.named_data.push(
+        failure
+            .named_data
+            .iter()
+            .find(|v| v.name == NAMED_UPDATE_GUID)
+            .unwrap()
+            .clone(),
+    );
+    let original = analyze_fixture(&bundle);
+    let error = original.update_chain.transactions[0]
+        .error
+        .as_ref()
+        .unwrap();
+    bundle.events.push(zero);
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        let chain = &snapshot.update_chain;
+        let [tx] = chain.transactions.as_slice() else {
+            panic!("expected one update")
+        };
+        assert_eq!(tx.evidence.len(), 2);
+        assert_eq!(tx.state, UpdateTransactionState::InstallFailed);
+        assert_eq!(chain.state, UpdateChainState::InstallFailed);
+        assert_eq!(tx.error.as_ref(), Some(error));
+        assert!(tx.active_empty_detection.is_none());
+        let id = format!("{UPDATE_FINDING_PREFIX}/install-failed/{}", tx.key.label());
+        assert!(cited_evidence(&snapshot, &id)
+            .iter()
+            .any(|id| id == "wu-20"));
+        assert!(!snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with("/no-applicable-update")
+                || f.finding_id.contains("/installed/")));
+        bundle.events.reverse();
+    }
+}
+
+#[test]
 fn an_install_failure_without_usable_time_does_not_decide_the_update() {
     let scenario = "install-failure-with-servicing-corroboration";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
@@ -5364,6 +5451,55 @@ fn failed_and_empty_scans() -> UpdateEvidenceBundle {
         .unwrap();
     bundle.events.push(empty);
     bundle
+}
+
+#[test]
+fn a_capped_scan_failure_can_withhold_but_cannot_establish_a_scan_verdict() {
+    let empty = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    for (hour, resolved) in [
+        (Some(0), true),
+        (Some(2), false),
+        (Some(1), false),
+        (None, false),
+    ] {
+        let mut bundle = failed_and_empty_scans();
+        let zero = bundle.events[1].context.source_timestamp.as_mut().unwrap();
+        zero.raw_text = "2026-07-31T01:00:00Z".into();
+        zero.normalized_utc = Some(zero.raw_text.clone());
+        let failure = &mut bundle.events[0].context;
+        failure.access_state = IntuneAccessState::Capped;
+        let capped = failure.evidence_ref.clone();
+        if let Some(hour) = hour {
+            let time = failure.source_timestamp.as_mut().unwrap();
+            time.raw_text = format!("2026-07-31T{hour:02}:00:00Z");
+            time.normalized_utc = Some(time.raw_text.clone());
+        } else {
+            failure.source_timestamp = None;
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+            assert!(!chain.evidence.contains(&capped));
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/scan-failed")));
+            if resolved {
+                assert_eq!(chain.state, UpdateChainState::NoApplicableUpdate);
+                assert_eq!(cited_evidence(&snapshot, &empty), ["wu-26"]);
+            } else {
+                assert_eq!(
+                    chain.state,
+                    UpdateChainState::InsufficientEvidence,
+                    "hour={hour:?}"
+                );
+                assert!(chain.active_unkeyed_scan.is_none());
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == empty));
+            }
+            bundle.events.reverse();
+        }
+    }
 }
 
 #[test]
@@ -5611,6 +5747,280 @@ fn same_update_scan_pair(zero_hour: u8) -> UpdateEvidenceBundle {
         .clone();
     bundle.events[0].named_data.push(key);
     bundle
+}
+
+#[test]
+fn conflicting_articles_cannot_broaden_a_scan_failure_to_device_scope() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+    for second in ["KB5000001", "KB5000002"] {
+        let mut bundle = keyed_zero_with_scan_peer(3);
+        let failure = &mut bundle.events[0];
+        failure.context.access_state = IntuneAccessState::Capped;
+        let capped = failure.context.evidence_ref.clone();
+        for (name, value) in [
+            (NAMED_UPDATE_GUID, "{bbbbbbbb-0000-0000-0000-000000000002}"),
+            (NAMED_UPDATE_REVISION, "1"),
+            (NAMED_KB_ARTICLE_IDS, "KB5000001"),
+            (NAMED_KB_ARTICLE_IDS, second),
+        ] {
+            failure.named_data.push(IntuneNamedValue {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        for _ in 0..2 {
+            let mut readable = bundle.clone();
+            readable
+                .events
+                .iter_mut()
+                .find(|e| e.event_id == 25)
+                .unwrap()
+                .context
+                .access_state = IntuneAccessState::Available;
+            let snapshot = analyze_fixture(&readable);
+            let chain = &snapshot.update_chain;
+            assert!(chain.evidence.contains(&capped));
+            assert_eq!(chain.evidence.len(), 2);
+            assert!(!snapshot.input_coverage.unusable_evidence.contains(&capped));
+            assert!(
+                matches!(
+                    chain.state,
+                    UpdateChainState::ScanFailed | UpdateChainState::InsufficientEvidence
+                ),
+                "second={second}, state={:?}",
+                chain.state
+            );
+            assert!(chain
+                .transactions
+                .iter()
+                .all(|tx| tx.active_empty_detection.is_none()));
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/no-applicable-update")));
+            if second == "KB5000001" {
+                assert_eq!(chain.state, UpdateChainState::ScanFailed);
+            }
+            if chain.state == UpdateChainState::ScanFailed {
+                assert_eq!(
+                    cited_evidence(&snapshot, &format!("{UPDATE_FINDING_PREFIX}/scan-failed")),
+                    ["wu-25"]
+                );
+            }
+
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+            assert!(!chain.evidence.contains(&capped));
+            assert_eq!(chain.transactions.len(), 1);
+            assert_eq!(
+                chain.state,
+                UpdateChainState::InsufficientEvidence,
+                "second={second}"
+            );
+            assert!(chain.transactions[0].active_empty_detection.is_none());
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/no-applicable-update")
+                    || f.finding_id.ends_with("/scan-failed")));
+            for event in &mut bundle.events {
+                event.named_data.reverse();
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn tied_failures_on_one_scan_service_require_agreement_on_the_error() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_ERROR_CODE;
+    let failed = format!("{UPDATE_FINDING_PREFIX}/scan-failed");
+    for second in ["0x8024402C", "0x80070005"] {
+        for (first_id, second_id) in [("a-25", "z-25"), ("z-25", "a-25")] {
+            let mut bundle = same_update_scan_pair(3);
+            bundle.events[1] = bundle.events[0].clone();
+            for (event, (id, code)) in bundle
+                .events
+                .iter_mut()
+                .zip([(first_id, "0x8024402C"), (second_id, second)])
+            {
+                event.context.evidence_ref.evidence_id = id.into();
+                event
+                    .named_data
+                    .iter_mut()
+                    .find(|v| v.name.eq_ignore_ascii_case(NAMED_ERROR_CODE))
+                    .unwrap()
+                    .value = code.into();
+            }
+            for _ in 0..2 {
+                let snapshot = analyze_fixture(&bundle);
+                let chain = &snapshot.update_chain;
+                let [tx] = chain.transactions.as_slice() else {
+                    panic!("expected one update")
+                };
+                assert_eq!(tx.evidence.len(), 2);
+                assert_eq!(tx.state, UpdateTransactionState::ScanFailed);
+                assert_eq!(chain.state, UpdateChainState::ScanFailed);
+                assert!(!cited_evidence(&snapshot, &failed).is_empty());
+                if second == "0x8024402C" {
+                    assert_eq!(
+                        tx.error.as_ref().and_then(|e| e.hex.as_deref()),
+                        Some(second)
+                    );
+                } else {
+                    assert!(tx.error.is_none(), "first={first_id} second={second_id}");
+                }
+                bundle.events.reverse();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_capped_wsus_failure_cannot_be_cleared_by_a_windows_update_zero() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_SERVICE_GUID;
+    let empty = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    for same in [true, false] {
+        let mut bundle = same_update_scan_pair(3);
+        bundle.events[0].context.access_state = IntuneAccessState::Capped;
+        let capped = bundle.events[0].context.evidence_ref.clone();
+        if !same {
+            bundle.events[1]
+                .named_data
+                .iter_mut()
+                .find(|v| v.name == NAMED_SERVICE_GUID)
+                .unwrap()
+                .value = "9482f4b4-e343-43b6-b170-9a65bc822c77".into();
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            let [tx] = chain.transactions.as_slice() else {
+                panic!("expected one readable update")
+            };
+            assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+            assert!(!chain.evidence.contains(&capped));
+            assert_eq!(tx.evidence.len(), 1);
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/scan-failed")));
+            if same {
+                assert_eq!(chain.state, UpdateChainState::NoApplicableUpdate);
+                assert_eq!(cited_evidence(&snapshot, &empty), ["wu-26"]);
+            } else {
+                assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+                assert_eq!(tx.state, UpdateTransactionState::InsufficientEvidence);
+                assert!(tx.active_empty_detection.is_none());
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == empty));
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn tied_scan_failures_cite_only_the_service_without_recovery() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_SERVICE_GUID, NAMED_UPDATE_COUNT,
+    };
+    let failed = format!("{UPDATE_FINDING_PREFIX}/scan-failed");
+    for (active, resolved) in [("z-25", "a-25"), ("a-25", "z-25")] {
+        let mut bundle = same_update_scan_pair(3);
+        bundle.events[0].context.evidence_ref.evidence_id = resolved.into();
+        bundle.events[1]
+            .named_data
+            .iter_mut()
+            .find(|v| v.name == NAMED_UPDATE_COUNT)
+            .unwrap()
+            .value = "1".into();
+        let mut windows = bundle.events[0].clone();
+        windows.context.evidence_ref.evidence_id = active.into();
+        windows
+            .named_data
+            .iter_mut()
+            .find(|v| v.name == NAMED_SERVICE_GUID)
+            .unwrap()
+            .value = "9482f4b4-e343-43b6-b170-9a65bc822c77".into();
+        bundle.events.push(windows);
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            let [tx] = chain.transactions.as_slice() else {
+                panic!("expected one update")
+            };
+            assert_eq!(tx.evidence.len(), 3);
+            assert_eq!(
+                tx.state,
+                UpdateTransactionState::ScanFailed,
+                "active={active}"
+            );
+            assert_eq!(chain.state, UpdateChainState::ScanFailed);
+            assert_eq!(cited_evidence(&snapshot, &failed), [active]);
+            let mut replay: UpdateSnapshot =
+                serde_json::from_value(serde_json::to_value(&snapshot).unwrap()).unwrap();
+            replay.findings.clear();
+            replay.findings = derive_findings(&replay);
+            assert_eq!(cited_evidence(&replay, &failed), [active]);
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_positive_scan_cannot_clear_another_services_failure_after_installation() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_SERVICE_GUID, NAMED_UPDATE_COUNT, NAMED_UPDATE_GUID,
+    };
+    for same in [true, false] {
+        let mut bundle = same_update_scan_pair(3);
+        let scan = &mut bundle.events[1];
+        scan.named_data
+            .iter_mut()
+            .find(|v| v.name == NAMED_UPDATE_COUNT)
+            .unwrap()
+            .value = "1".into();
+        if !same {
+            scan.named_data
+                .iter_mut()
+                .find(|v| v.name == NAMED_SERVICE_GUID)
+                .unwrap()
+                .value = "9482f4b4-e343-43b6-b170-9a65bc822c77".into();
+        }
+        let mut install = single_install_event().events.remove(0);
+        install.message = None;
+        install.named_data.retain(|v| v.name == NAMED_UPDATE_GUID);
+        let time = install.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T01:00:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        bundle.events.push(install);
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            let [tx] = chain.transactions.as_slice() else {
+                panic!("expected one update")
+            };
+            assert_eq!(tx.evidence.len(), 3);
+            let failed = format!("{UPDATE_FINDING_PREFIX}/scan-failed");
+            if same {
+                assert_eq!(tx.state, UpdateTransactionState::Installed);
+                assert_eq!(chain.state, UpdateChainState::Installed);
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == failed));
+            } else {
+                assert_eq!(tx.state, UpdateTransactionState::ScanFailed);
+                assert_eq!(chain.state, UpdateChainState::ScanFailed);
+                assert_eq!(cited_evidence(&snapshot, &failed), ["wu-25"]);
+                assert!(!snapshot
+                    .findings
+                    .iter()
+                    .any(|f| f.finding_id.contains("/installed/")));
+            }
+            bundle.events.reverse();
+        }
+    }
 }
 
 #[test]

@@ -644,6 +644,9 @@ pub struct UpdateTransaction {
     /// The placed zero-count detection that still supports a device-wide conclusion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_empty_detection: Option<IntuneEvidenceRef>,
+    /// The placed scan failure still unresolved on its own service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_scan_failure: Option<IntuneEvidenceRef>,
     /// Latest client restart reading, independent of the installation outcome.
     /// None means no reading. Unknown means the latest readings disagree.
     #[serde(skip_serializing_if = "Option::is_none")]

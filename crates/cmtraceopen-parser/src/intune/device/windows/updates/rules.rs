@@ -130,8 +130,8 @@ fn client_evidence(
         if transaction.state != transaction_state {
             continue;
         }
-        // The reducer has resolved same-instant disagreements. Cite the latest
-        // placed reading that supports its terminal state.
+        // Keyed phase records omit service IDs. Check the reducer's selected
+        // reference against the retained client evidence, including on replay.
         let reference = if transaction_state == UpdateTransactionState::NoApplicableUpdate {
             transaction.active_empty_detection.as_ref()
         } else {
@@ -140,7 +140,8 @@ fn client_evidence(
                 .iter()
                 .rev()
                 .find(|record| {
-                    record.is_placed
+                    transaction.active_scan_failure.as_ref() == Some(&record.evidence)
+                        && record.is_placed
                         && record.supplemental.is_none()
                         && phases.contains(&record.phase)
                         && record.outcome == outcome
