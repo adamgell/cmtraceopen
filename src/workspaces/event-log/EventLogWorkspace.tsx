@@ -32,6 +32,7 @@ import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import { EvtxInsightsRail } from "./EvtxInsightsRail";
+import { railChainsFor } from "./EvtxRailChains";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
@@ -530,7 +531,8 @@ export function EventLogWorkspace() {
     };
   }, [linkAnalysis, sourceMode, remoteMachine, loadGeneration, visibleInput, reportChannels]);
   const showTableLinks = activeView === "table" && columnOrder.includes("links") && Boolean(linkAnalysis?.visibleCount);
-  const needsCorrelation = activeView === "correlation" || showTableLinks;
+  const showRailChains = useEvtxLayoutStore((s) => s.panels.insights && s.railTab === "chains");
+  const needsCorrelation = activeView === "correlation" || showTableLinks || showRailChains;
   const linkScope = useMemo(() => {
     if (!needsCorrelation || !linkAnalysis) return null;
     const { snapshot, visibleCount } = linkAnalysis;
@@ -644,6 +646,12 @@ export function EventLogWorkspace() {
       : linkData.duplicateOriginIds;
     return { ...linkData, unplacedList, origins, currentDisputedOrdinals: disputedOrdinals, duplicateOriginIds };
   }, [linksAreCurrent, currentPageDisputes, disputedOrdinals, linkData, unplacedList, origins]);
+  const railChains = needsCorrelation
+    ? railChainsFor(correlationData, linksAreCurrent && !correlationPending, {
+        missing: readState !== "events" || loadError !== null || diagnosisCoverageGaps.length > 0,
+        filtered: analysisRecords.length < records.length || sourceScoped || timeRange !== null,
+      }, unplacedLine)
+    : null;
   const tableLinks = useMemo(() => {
     if (!showTableLinks || !linksAreCurrent || linkData.stage !== "ready" || !linkData.hasItems) return undefined;
     return linkCountsByRecord(linkData.linkPartners, origins, buildOriginIndex(records, linkData.inputRecords), {
@@ -1233,6 +1241,7 @@ export function EventLogWorkspace() {
           {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
+              chains={railChains}
               contextStatus={linkAnalysis?.status ?? null}
               unplacedLine={unplacedLine}
               unplacedListUpdating={linkData.updating}

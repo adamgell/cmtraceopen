@@ -29,7 +29,7 @@ function showDetails(): void {
   layout.setPanel("insights", true);
 }
 
-function isUniqueArchiveTarget(target: EvtxRecord, records: readonly EvtxRecord[]): boolean {
+export function isUniqueArchiveTarget(target: EvtxRecord, records: readonly EvtxRecord[]): boolean {
   if (target.originKind !== "log" || !Number.isSafeInteger(target.id) || target.id < 0) return false;
   // A filter can hide a second row with the same grid ID.
   let found = false;
