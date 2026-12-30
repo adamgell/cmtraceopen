@@ -8,12 +8,11 @@
  *
  * The backend answers the closed interval `[centerMs - halfWidthMs, centerMs + halfWidthMs]` with
  * the longest byte-bounded prefix of it and says how many in-window items it left out
- * (`omittedItems`) and where they begin (`nextOffset`). Ordinary continuations use the next offset.
- * Details may spend its last attempt on a centered window or a page spanning the known center offset.
- * Any skipped rows remain unread and prevent a claim of complete coverage across the gap.
- *
- *   remaining = omittedItems; offset = nextOffset
- *   while remaining > 0: page(offset, min(limit, remaining)); remaining -= rows read
+ * (`omittedItems`) and where they begin (`nextOffset`). Continuations normally use the next offset.
+ * If a full page would still miss the first in-window row at or after the center, the dock starts
+ * its last affordable page there, keeping the requested width. Details may instead read a narrower
+ * window or a page spanning the center. A small reply can leave room to fill the gap before it.
+ * Any skipped rows still unread prevent a claim of complete coverage across the gap.
  *
  * It never windows again from the last timestamp it read: rows tied on that timestamp would be read
  * twice or not at all.
@@ -450,15 +449,23 @@ async function readCorrelationWindow(
       const merged = result(narrower.stoppedBy, narrower.error);
       return gapBeforeProbe || narrower.hasUnreadGap ? { ...merged, hasUnreadGap: true } : merged;
     }
-    // One slot can reach the selected entry but cannot establish the end of its tie.
-    // Keep preceding neighbors in the same page when the prefix has too few at its last timestamp.
-    const at: number = narrowest && lastReply && remaining > limit && slotsFromCenter === 1
-      ? Math.max(offset, centerOffset - DETAIL_CONTEXT_ROW_CAP)
-      : offset;
-    const clip = Math.min(limit, (pending?.offset ?? first.offset + windowItems) - at);
+    const needsCenter = input.widening === undefined && !pending &&
+      slotsFromCenter <= 0 && first.windowItemsBeforeCenter < windowItems;
+    let at: number = offset;
+    if (narrowest && lastReply && remaining > limit && slotsFromCenter === 1) {
+      // One slot can reach the selected entry but cannot establish the end of its tie.
+      // Keep preceding neighbors in the same page when the prefix has too few at its last timestamp.
+      at = Math.max(offset, centerOffset - DETAIL_CONTEXT_ROW_CAP);
+    }
+    let clip = 0;
     let page: EventLogAnalysisTimelinePage;
     try {
-      page = await request(() => deps.queryTimelinePage(status.sessionId, at, clip));
+      page = await request(() => {
+        // request has charged this attempt. A retry can now be the last chance to reach the center.
+        if (needsCenter && (lastReply || calls === maxCalls)) at = centerOffset;
+        clip = Math.min(limit, (pending?.offset ?? first.offset + windowItems) - at);
+        return deps.queryTimelinePage(status.sessionId, at, clip);
+      });
     } catch (error) {
       if (error instanceof CorrelationLoadCancelled) throw error;
       if (error instanceof InvalidCommandResponseError) return dropped(messageOf(error), calls);
@@ -489,9 +496,9 @@ async function readCorrelationWindow(
     retainedBytes += page.serializedBytes;
     const after = first.offset + windowItems - pageEnd;
     if (at !== offset) {
-      // The page started before the center. Only passing it or reaching the window end closes the tie.
+      // The page started at or before the center offset. Passing the timestamp or reaching the window end closes the tie.
       centerComplete = after === 0 || page.items.some((item) => item.timestampMs > centerMs);
-      if (centerComplete) {
+      if (centerComplete && narrowest) {
         const centered = page.items.filter((item) => item.timestampMs === centerMs);
         if (centered.length >= DETAIL_CONTEXT_ROW_CAP) {
           const point: LoadedCorrelationWindow = {
@@ -499,7 +506,7 @@ async function readCorrelationWindow(
             items: centered, windowItems: centered.length, omittedItems: 0, complete: true, stoppedBy: null,
             centerComplete: true, error: null, calls, retainedBytes,
           };
-          if (narrowest?.hasEnough(point)) return point;
+          if (narrowest.hasEnough(point)) return point;
         }
       }
       pending = { offset: at, items: page.items };

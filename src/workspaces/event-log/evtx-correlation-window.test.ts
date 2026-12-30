@@ -867,6 +867,77 @@ describe("a window the first reply cut short", () => {
 });
 
 describe("a read that stops before it has the window", () => {
+  it.each([
+    { tie: 1, calls: 6, stoppedBy: "callLimit", limits: {} },
+    { tie: 1_001, calls: 6, stoppedBy: "callLimit", limits: {} },
+    { tie: 1, calls: 2, stoppedBy: "callLimit", limits: { maxCalls: 2 } },
+    { tie: 1, calls: 2, stoppedBy: "budget", limits: { byteBudget: 2 * EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT } },
+  ])("reaches the center on the last ordinary page ($tie tied rows, $calls calls, $stoppedBy)", async ({ tie, calls, stoppedBy, limits }) => {
+    const earlier = Array.from({ length: 6_000 }, (_, i) => CENTER - 6_000 + i);
+    const engine = new FakeEngine({
+      timestamps: [CENTER - 75_001, ...earlier, ...Array<number>(tie).fill(CENTER), CENTER + 1, CENTER + 75_001],
+    });
+    if (stoppedBy === "budget") engine.bytesPerReply = EVENT_LOG_ANALYSIS_PAGE_BYTE_LIMIT;
+    const loaded = await engine.load(limits);
+
+    expect(engine.windowCalls).toEqual([{ startMs: CENTER - 75_000, endMs: CENTER + 75_000, limit: 1_000 }]);
+    expect(engine.pageCalls).toHaveLength(calls - 1);
+    const last = engine.pageCalls[calls - 2];
+    if (!last) throw new Error("Missing final timeline page");
+    const page = engine.page(last.offset, last.limit).items;
+    // The first row is outside the window, so the center has an absolute offset of 6,001.
+    expect(page.find((item) => item.timestampMs === CENTER)).toEqual(engine.items[1 + earlier.length]);
+    expect(last.limit).toBeLessThanOrEqual(1_000);
+    expect(last.offset + last.limit).toBeLessThanOrEqual(engine.items.length - 1);
+    const prefix = engine.items.slice(1, 1 + (calls - 1) * 1_000);
+    expect(loaded.items.map(idOf)).toEqual([...prefix, ...page].map(idOf));
+    const windowItems = earlier.length + tie + 1;
+    expect(loaded).toMatchObject({
+      halfWidthMs: 75_000, startMs: CENTER - 75_000, endMs: CENTER + 75_000,
+      windowItems, omittedItems: windowItems - prefix.length - page.length, hasUnreadGap: true,
+      complete: false, calls, retainedBytes: calls * engine.bytesPerReply, stoppedBy, error: null,
+    });
+    if (tie === 1) {
+      expect(loaded.items[loaded.items.length - 1]).toEqual(engine.items[engine.items.length - 2]);
+      expect(loaded.centerComplete).toBe(true);
+    } else {
+      expect(loaded.centerComplete).not.toBe(true);
+    }
+  });
+
+  it.each([
+    { failedPage: 3, offsets: [1_000, 2_000, 3_000, 4_000, 6_000] },
+    { failedPage: 2, offsets: [1_000, 2_000, 3_000, 3_000, 6_000] },
+  ])("reserves the sixth ordinary attempt for the center after page index $failedPage fails", async ({ failedPage, offsets }) => {
+    const engine = new FakeEngine({ timestamps: [...Array<number>(6_000).fill(CENTER - 1), CENTER] });
+    engine.tamperPage.set(failedPage, new Error("transient page"));
+    const loaded = await engine.load();
+
+    expect(engine.sleeps).toEqual([100]);
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual(offsets);
+    expect(engine.pageCalls[4]?.limit).toBe(1);
+    expect(loaded.items.map(idOf)).toEqual([...engine.items.slice(0, 4_000), ...engine.items.slice(6_000)].map(idOf));
+    expect(loaded).toMatchObject({
+      halfWidthMs: 75_000, windowItems: 6_001, omittedItems: 2_000, hasUnreadGap: true,
+      centerComplete: true, complete: false, calls: 6, retainedBytes: 5 * engine.bytesPerReply,
+      stoppedBy: "callLimit", error: null,
+    });
+  });
+
+  it("keeps the ordinary prefix contiguous when every row precedes the center", async () => {
+    const engine = new FakeEngine({ timestamps: Array<number>(6_001).fill(CENTER - 1) });
+    const loaded = await engine.load();
+    expect(engine.windowCalls).toHaveLength(1);
+    expect(engine.pageCalls.map(({ offset }) => offset)).toEqual([1_000, 2_000, 3_000, 4_000, 5_000]);
+    expect(loaded.items.map(idOf)).toEqual(engine.items.slice(0, 6_000).map(idOf));
+    expect(loaded.hasUnreadGap).toBeUndefined();
+    expect(loaded).toMatchObject({
+      windowItems: 6_001, omittedItems: 1, complete: false, calls: 6,
+      retainedBytes: 6 * engine.bytesPerReply, stoppedBy: "callLimit", error: null,
+    });
+  });
+
   it("stops at the call limit and says exactly how many in-window items it did not read", async () => {
     const engine = new FakeEngine({ timestamps: everySecond(2_500), replyCap: 100 });
     const loaded = await engine.load({ halfWidthMs: 5_000_000 });
