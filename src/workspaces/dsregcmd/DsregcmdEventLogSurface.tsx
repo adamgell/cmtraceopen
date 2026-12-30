@@ -43,9 +43,10 @@ function getFileName(path: string): string {
 
 interface DsregcmdEventLogSurfaceProps {
   eventLogAnalysis: EventLogAnalysis;
+  linkedView?: { title: string; ids: ReadonlySet<number> } | null;
 }
 
-export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSurfaceProps) {
+export function DsregcmdEventLogSurface({ eventLogAnalysis, linkedView }: DsregcmdEventLogSurfaceProps) {
   const filterChannel = useDsregcmdStore((s) => s.eventLogFilterChannel);
   const filterSeverity = useDsregcmdStore((s) => s.eventLogFilterSeverity);
   const selectedEntryId = useDsregcmdStore((s) => s.selectedEventLogEntryId);
@@ -59,6 +60,7 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
 
   const filteredEntries = useMemo(() => {
     return eventLogAnalysis.entries.filter((entry) => {
+      if (linkedView) return linkedView.ids.has(entry.id);
       if (filterChannel !== "All") {
         const entryKey = channelKey(entry.channel);
         const filterKey = typeof filterChannel === "string" ? filterChannel : channelKey(filterChannel);
@@ -67,7 +69,7 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
       if (filterSeverity !== "All" && entry.severity !== filterSeverity) return false;
       return true;
     });
-  }, [eventLogAnalysis.entries, filterChannel, filterSeverity]);
+  }, [eventLogAnalysis.entries, filterChannel, filterSeverity, linkedView]);
 
   const virtualizer = useVirtualizer({
     count: filteredEntries.length,
@@ -113,6 +115,14 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      {linkedView ? (
+        <div role="status" style={{
+          padding: "6px 12px", flexShrink: 0, overflowWrap: "anywhere",
+          backgroundColor: tokens.colorNeutralBackground2, borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
+        }}>
+          {filteredEntries.length} linked {filteredEntries.length === 1 ? "event" : "events"} for <strong>{linkedView.title}</strong>
+        </div>
+      ) : (<>
       {/* Filter bar */}
       <div
         style={{
@@ -224,6 +234,8 @@ export function DsregcmdEventLogSurface({ eventLogAnalysis }: DsregcmdEventLogSu
           );
         })}
       </div>
+
+      </>)}
 
       {/* Virtualized entries */}
       <div

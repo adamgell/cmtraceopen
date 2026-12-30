@@ -458,6 +458,137 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.getByText("Proxy Enabled").parentElement).toHaveTextContent("No");
   });
 
+  it.each([
+    [0, "Open event logs", false],
+    [1, "View 1 linked event", false],
+    [2, "View 2 linked events", false],
+    [1, "View 1 linked event", true],
+  ] as const)("#863 counts %i distinct available analyzer links (%s, duplicate entry=%s)", (count, label, duplicate) => {
+    const result = analysisResult();
+    const events = result.eventLogAnalysis;
+    assert.isNotNull(events);
+    const issue = {
+      ...buildDiagnostic({ id: "drs-discovery-code", severity: "Error", evidence: ["Client ErrorCode : 0x801c0021"] }),
+      title: "Discovery failed", relatedErrorCodes: ["0x801c0021"],
+    };
+    const [prt] = result.diagnostics;
+    result.diagnostics = [issue, prt];
+    const first = events.entries[0];
+    first.message = "Discovery failed: 0x801C0021";
+    events.entries.push({ ...first, id: 17, severity: "Warning", message: "Discovery retry: 0x801C0021" });
+    events.totalEntryCount = 2;
+    events.warningEntryCount = 1;
+    events.channelSummaries[0].entryCount = 2;
+    events.channelSummaries[0].warningCount = 1;
+    if (events.liveQuery) events.liveQuery.channels[0].entryCount = 2;
+    const link = {
+      eventLogEntryId: first.id, linkedDiagnosticId: issue.id, linkedIntuneEventId: null,
+      correlationKind: "ErrorCodeMatch", timeDeltaSecs: null,
+    } as const;
+    const second = { ...link, eventLogEntryId: 17 };
+    events.correlationLinks = [
+      { ...link, eventLogEntryId: first.eventId },
+      { ...second, linkedDiagnosticId: "other-rule" },
+      { ...second, correlationKind: "TimeWindowChannelMatch" },
+      { ...second, linkedDiagnosticId: null, linkedIntuneEventId: 7 },
+    ];
+    if (count > 0) events.correlationLinks.push(link, { ...link });
+    if (count === 2 || duplicate) events.correlationLinks.push(second);
+    if (duplicate) {
+      events.entries.push({ ...first, severity: "Information", message: "Unrelated information" });
+      events.totalEntryCount++;
+      events.channelSummaries[0].entryCount++;
+      if (events.liveQuery) events.liveQuery.channels[0].entryCount++;
+    }
+    useDsregcmdStore.getState().setResults(issue.evidence[0], result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const finding = (title: string) => {
+      const card = screen.getAllByRole("article").find((node) => within(node).queryByText(title));
+      assert.isDefined(card);
+      return within(card);
+    };
+    const card = finding(issue.title);
+    expect(card.getByRole("button", { name: "View raw lines" })).toBeVisible();
+    expect(finding(prt.title).getByRole("button", { name: "Open event logs" })).toBeVisible();
+    expect(finding(prt.title).queryByRole("button", { name: /linked events?/i })).toBeNull();
+    const open = card.getByRole("button", { name: label });
+    expect(card.getAllByRole("button", { name: /open event logs|linked events?/i })).toHaveLength(1);
+    open.focus();
+    fireEvent.keyDown(open, { key: "Enter" });
+    fireEvent.click(open, { detail: 0 });
+    expect(screen.getByRole("button", { name: "Back to analysis" })).toHaveFocus();
+    if (duplicate) {
+      const entries = within(screen.getByRole("list", { name: "Event log entries" }));
+      expect(entries.getByRole("listitem")).toHaveTextContent(events.entries[1].message);
+    } else {
+      expect(screen.getByText(first.message)).toBeVisible();
+    }
+  });
+
+  it("#863 isolates linked entries from existing filters and clears the scope on Back or a new result", () => {
+    const result = analysisResult();
+    const events = result.eventLogAnalysis;
+    assert.isNotNull(events);
+    const issue = {
+      ...buildDiagnostic({ id: "drs-discovery-code", severity: "Error", evidence: ["Client ErrorCode : 0x801c0021"] }),
+      relatedErrorCodes: ["0x801c0021"],
+    };
+    result.diagnostics = [issue, result.diagnostics[0]];
+    const [unrelated] = events.entries;
+    const system = events.liveQuery?.channels.find((channel) => channel.channel === "SystemLog");
+    assert.isDefined(system);
+    const { channel, channelDisplay, sourceFile } = system;
+    events.entries.push(
+      { ...unrelated, id: 17, channel, channelDisplay, sourceFile, message: "Discovery failed: 0x801C0021" },
+      { ...unrelated, id: 23, severity: "Warning", message: "Discovery retry: 0x801C0021" },
+    );
+    events.totalEntryCount = 3;
+    events.errorEntryCount = 2;
+    events.warningEntryCount = 1;
+    events.channelSummaries[0].entryCount = 2;
+    events.channelSummaries[0].warningCount = 1;
+    events.channelSummaries.push({
+      channel, channelDisplay, sourceFile, entryCount: 1, errorCount: 1, warningCount: 0, timestampBounds: events.timestampBounds,
+    });
+    if (events.liveQuery) {
+      events.liveQuery.channels[0].entryCount = 2;
+      events.liveQuery.channelsWithResultsCount = 2;
+      system.status = "Success";
+      system.entryCount = 1;
+    }
+    events.correlationLinks = [17, 23].map((eventLogEntryId) => ({
+      eventLogEntryId, linkedDiagnosticId: issue.id, linkedIntuneEventId: null,
+      correlationKind: "ErrorCodeMatch", timeDeltaSecs: null,
+    }));
+    const store = useDsregcmdStore.getState();
+    store.setResults(issue.evidence[0], result, sourceContext());
+    store.setEventLogFilterChannel("AadOperational");
+    store.setEventLogFilterSeverity("Error");
+    render(<DsregcmdWorkspace />);
+
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const entries = () => within(screen.getByRole("list", { name: "Event log entries" }));
+    click("View 2 linked events");
+    expect(entries().getByText(events.entries[1].message)).toBeVisible();
+    expect(entries().getByText(events.entries[2].message)).toBeVisible();
+    expect(entries().queryByText(unrelated.message)).toBeNull();
+
+    click("Back to analysis");
+    click("Open event logs");
+    expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("AadOperational");
+    expect(screen.getByRole("combobox", { name: "Severity:" })).toHaveValue("Error");
+    expect(entries().getByRole("listitem")).toHaveTextContent(unrelated.message);
+
+    click("Back to analysis");
+    click("View 2 linked events");
+    const next = analysisResult();
+    assert.isNotNull(next.eventLogAnalysis);
+    next.eventLogAnalysis.entries[0].message = "Replacement capture entry";
+    act(() => store.setResults("replacement", next, sourceContext()));
+    expect(entries().getByRole("listitem")).toHaveTextContent("Replacement capture entry");
+  });
+
   it("#863 opens Event Logs from a finding while retaining its verified raw action", () => {
     const result = analysisResult();
     const [prt] = result.diagnostics;
