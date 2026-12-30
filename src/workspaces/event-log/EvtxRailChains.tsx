@@ -15,7 +15,10 @@ import {
 } from "./evtx-correlation-copy";
 import { chainKeyEvidence } from "./evtx-correlation-chains";
 import { openCorrelationView } from "./evtx-correlation-store";
-import { chainAccessibleName, chainTitle, entriesText, spanText } from "./evtx-correlation-view-model";
+import { chainAccessibleName, chainTitle, entriesText, levelOfSeverity, spanText } from "./evtx-correlation-view-model";
+import { EvtxKindChip } from "./EvtxKindChip";
+import { chipForOriginKind } from "./evtx-kind-chip-value";
+import { eventDateKey, formatClock, timeZoneLabel } from "./evtx-time";
 import { evtxViewTabId } from "./evtx-layout-store";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
@@ -65,8 +68,10 @@ export function railChainsFor(
 
 export type RailChains = ReturnType<typeof railChainsFor>;
 
+const STEP_LIMIT = 6;
+
 export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
-  const { strengths } = useEvtxVisualTokens();
+  const { strengths, levels } = useEvtxVisualTokens();
   const text = useRailTextColors();
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const font = getLogListMetrics(useUiStore((s) => s.logListFontSize)).fontSize;
@@ -111,6 +116,20 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
         const span = spanText(chain.startMs, chain.endMs, timeZoneMode);
         const partial = unresolvedNotice(chain, chains.data.unplaced);
         const evidence = linked ? chainKeyEvidence(chain) : null;
+        const entries = evidence?.partial === null && !chains.data.updating
+          ? chain.memberIds : [];
+        const steps = entries.slice(0, STEP_LIMIT).flatMap((id) => {
+          const item = chains.data.itemsById.get(id);
+          if (!item) return [];
+          return [{
+            id,
+            timestampMs: item.timestampMs,
+            level: levelOfSeverity(item.severity),
+            kind: item.origin.kind,
+            message: item.message,
+            messageProjected: item.messageProjected,
+          }];
+        });
         return (
           <article
             key={chain.id}
@@ -143,6 +162,54 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
               </span>
             )}
             {evidence?.partial && <span>{whyStatement(chain, evidence)}</span>}
+            {steps.length > 0 && (
+              <ol aria-label="Entries in recorded time order" style={{
+                display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "4px", listStyle: "none", margin: 0, padding: 0,
+                fontSize: `${Math.max(10, font - 2)}px`,
+              }}>
+                {steps.map((step, index) => {
+                  const previous = steps[index - 1];
+                  const day = eventDateKey(step.timestampMs, timeZoneMode);
+                  const zone = timeZoneLabel(timeZoneMode, step.timestampMs);
+                  const showContext = !previous || eventDateKey(previous.timestampMs, timeZoneMode) !== day ||
+                    timeZoneLabel(timeZoneMode, previous.timestampMs) !== zone;
+                  return (
+                    <li key={step.id} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2px 6px", minWidth: 0 }}>
+                      {showContext && (
+                        <span style={{ flexBasis: "100%", fontSize: caption, color: text.cardSecondary, fontFamily: tokens.fontFamilyNumeric }}>
+                          {day} {zone}
+                        </span>
+                      )}
+                      <span role="img" aria-label={step.level} title={step.level} style={{
+                        width: "8px", height: "8px", flexShrink: 0, borderRadius: "50%", backgroundColor: levels[step.level].dotColor,
+                      }} />
+                      <span style={{ fontSize: caption, color: text.cardSecondary, fontFamily: tokens.fontFamilyNumeric,
+                        fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
+                        {formatClock(step.timestampMs, timeZoneMode, true)}
+                      </span>
+                      <EvtxKindChip chip={chipForOriginKind(step.kind)} />
+                      <span title={step.message} style={{ flex: "1 1 10ch", minWidth: 0, overflowWrap: "anywhere",
+                        display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
+                        {step.message}
+                      </span>
+                      {step.messageProjected && (
+                        <span style={{ flexBasis: "100%", fontSize: caption, color: text.cardSecondary }}>
+                          Projected message
+                        </span>
+                      )}
+                      {previous?.timestampMs === step.timestampMs && (
+                        <span style={{ flexBasis: "100%", fontSize: caption, color: text.cardSecondary }}>
+                          Same timestamp as the entry above. Their order is not established.
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+            {entries.length > steps.length && (
+              <span style={{ fontSize: caption, color: text.cardSecondary }}>+{(entries.length - steps.length).toLocaleString()} more</span>
+            )}
             {partial && <span style={{ color: text.cardSecondary }}>{partial}</span>}
             {linked && (
               <>

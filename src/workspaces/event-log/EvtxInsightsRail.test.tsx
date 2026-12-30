@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, isInaccessible, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -16,6 +16,9 @@ import {
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
 import { evtxRailPanelId, evtxViewTabId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
+import { railChainsFor } from "./EvtxRailChains";
+import { T0, eventItem, fixtureEdges, idsOf, makeData, numberOf, recordFor, rid, synthetic, type DataOptions } from "./evtx-correlation-test-fixtures";
+import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 import { evtxMarkerFileKey } from "./evtx-marker-adapter";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
@@ -236,6 +239,133 @@ describe("EvtxInsightsRail", () => {
     fireEvent.click(close);
 
     expect(tab("Insights 1")).toHaveFocus();
+  });
+
+  describe("Chains steps", () => {
+    function show(options: DataOptions, current = true) {
+      const records = options.items.flatMap(({ origin, timestampMs, message }) => origin.kind === "event"
+        ? [{ ...recordFor(origin.recordId), timestampEpoch: timestampMs, message }] : []);
+      useEvtxStore.setState({ records, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      const data = { ...makeData(options), inputRecords: records };
+      const chains = railChainsFor(data, current, { missing: false, filtered: false }, null);
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+      return within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+    }
+
+    it.each(["exact", "candidate"] as const)("shows %s steps in recorded time order with kind, level and message", (strength) => {
+      const file = "C:\\Logs\\AppEnforce.log";
+      const line: TimelineItem = {
+        timestampMs: T0 + 3_000, severity: "warning", message: "log line 9",
+        origin: { kind: "log", file, component: null, line: 9, source: file, machine: null, bundle: null, recordId: 9 },
+      };
+      const id = timelineOriginId(line.origin);
+      const panel = show({
+        items: [eventItem(1, T0 + 6_000, "info", "last ok"), line, eventItem(3, T0, "error", "first failed")],
+        edges: [synthetic("e1", rid(1), id, strength), synthetic("e2", id, rid(3), strength)],
+      });
+      const card = within(panel.getByRole("article"));
+      const steps = within(card.getByRole("list")).getAllByRole("listitem");
+      expect(steps).toHaveLength(3);
+      const expected = [
+        ["10:20:00", "Error", "Windows event", "EVT", "first failed"],
+        ["10:20:03", "Warning", "Text log line", "LOG", "log line 9"],
+        ["10:20:06", "Information", "Windows event", "EVT", "last ok"],
+      ] as const;
+      expected.forEach(([clock, level, kind, chip, message], index) => {
+        const step = steps[index];
+        if (!step) throw new Error("Missing chain step");
+        const row = within(step);
+        expect(row.getByText(clock)).toBeVisible();
+        expect(row.getByRole("img", { name: level })).toBeVisible();
+        expect(row.getByRole("img", { name: kind })).toHaveTextContent(chip);
+        expect(row.getByText(message)).toBeVisible();
+      });
+    });
+
+    it("renders six steps without reading the seventh message from an assembled chain", () => {
+      const ids = Array.from({ length: 100 }, (_, i) => i + 1);
+      const records = ids.map(recordFor);
+      const data = makeData({
+        edges: ids.slice(1).map((n) => synthetic(`e${n}`, rid(n - 1), rid(n))),
+        items: ids.map((n) => eventItem(n, T0 + n * 1_000)),
+      });
+      const chains = railChainsFor({ ...data, inputRecords: records }, true, { missing: false, filtered: false }, null);
+      const seventh = data.itemsById.get(rid(7));
+      if (!seventh) throw new Error("Missing seventh chain member");
+      const read = vi.fn().mockReturnValue(seventh.message);
+      Object.defineProperty(seventh, "message", { get: read });
+      useEvtxStore.setState({ records, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+      const card = within(screen.getByRole("article"));
+      expect(card.getAllByRole("listitem")).toHaveLength(6);
+      expect(card.getByText("message 6")).toBeVisible();
+      expect(card.getByText("+94 more")).toBeVisible();
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it("flags only the projected step when a genuine message has identical text", () => {
+      const message = "Message omitted by the analysis transport limit";
+      const panel = show({
+        edges: fixtureEdges("exactPair"),
+        items: [
+          { ...eventItem(1, T0, "info", message), messageProjected: true },
+          { ...eventItem(2, T0 + 1_000, "info", message), messageProjected: false },
+        ],
+      });
+      const [projected, genuine] = within(panel.getByRole("article")).getAllByRole("listitem");
+      if (!projected || !genuine) throw new Error("Missing chain steps");
+      expect(within(projected).getByText(message)).toBeVisible();
+      expect(within(genuine).getByText(message)).toBeVisible();
+      const flag = within(projected).getByText("Projected message");
+      expect(flag).toBeVisible();
+      expect(isInaccessible(flag)).toBe(false);
+      expect(within(genuine).queryByText("Projected message")).toBeNull();
+    });
+
+    it("counts only loaded steps beyond six and keeps missing positions separate", () => {
+      const ids = Array.from({ length: 9 }, (_, i) => i + 1);
+      const panel = show({
+        edges: ids.slice(1).map((n) => synthetic(`e${n}`, rid(n - 1), rid(n))),
+        items: ids.slice(0, 8).reverse().map((n) => eventItem(n, T0 + n * 1_000)),
+      });
+      const card = within(panel.getByRole("article"));
+      const steps = within(card.getByRole("list")).getAllByRole("listitem");
+      expect(steps).toHaveLength(6);
+      steps.forEach((step, index) => expect(step).toHaveTextContent(`message ${index + 1}`));
+      expect(card.getByText("+2 more")).toBeVisible();
+      expect(card.getByText(/1 of 9 entries has no loaded timeline position/)).toBeVisible();
+      expect(card.queryByText(/no timestamp/i)).toBeNull();
+    });
+
+    it("withholds steps for ambiguous, blocked, unsupported and unpositioned rows", () => {
+      const edges = [
+        ...fixtureEdges("pairAndGroupDisjoint").map((edge) => edge.strength === "exact" ? { ...edge, evidence: [] } : edge),
+        ...fixtureEdges("gappedPair", 10),
+      ];
+      const panel = show({
+        edges: [...edges, ...fixtureEdges("exactPair", 20)],
+        items: idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000)),
+      });
+      const cards = panel.getAllByRole("article");
+      expect(cards).toHaveLength(4);
+      expect(panel.getByText("Ambiguous")).toBeVisible();
+      expect(panel.getByText("Coverage blocked")).toBeVisible();
+      expect(panel.getByText(/does not establish an exact link/)).toBeVisible();
+      expect(panel.getByText("No loaded timeline position")).toBeVisible();
+      for (const card of cards) expect(within(card).queryByRole("list")).toBeNull();
+      expect(panel.queryByText(/no timestamp/i)).toBeNull();
+    });
+
+    it("withholds steps from a retained model while the next input loads", () => {
+      const panel = show({
+        items: [eventItem(1, T0), eventItem(2, T0 + 1_000)], edges: fixtureEdges("exactPair"), updating: true,
+      }, false);
+      expect(panel.getByRole("status")).toHaveTextContent("Updating correlation");
+      expect(panel.queryByRole("listitem")).toBeNull();
+      expect(panel.queryByText("message 1")).toBeNull();
+    });
   });
 
   it("restores Chains without a count or an empty-result claim when analysis is unavailable", () => {
