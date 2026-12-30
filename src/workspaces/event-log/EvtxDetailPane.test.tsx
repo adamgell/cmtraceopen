@@ -275,7 +275,7 @@ describe("EvtxDetailPane rail layout", () => {
 
   beforeEach(() => {
     invoke.mockReset();
-    invoke.mockResolvedValue([]);
+    invoke.mockImplementation(async (command: string) => (command === "load_markers" ? null : []));
     useEvtxStore.getState().reset();
     useEvtxStore.setState({ records: [FULL], selectedRecordId: FULL.id, timeZoneMode: "utc" });
     useEvtxLayoutStore.setState(sanitizeLayout({ railTab: "details" }));
@@ -285,11 +285,14 @@ describe("EvtxDetailPane rail layout", () => {
     });
   });
 
-  it("reads the nearest 12 only for visible timed Details and marks the exact occurrence", async () => {
+  it.each([false, true, "prefix"] as const)("reads the nearest 12 only for visible timed Details and marks the exact occurrence (ambiguous: %s)", async (ambiguous) => {
     const { T0, eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
-    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
-    const status = { sessionId: "00000000-0000-4000-8000-000000000968", revision: 2, totalItems: 14 };
+    const reader = await import("./evtx-correlation-window");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS, loadCorrelationWindow } = reader;
+    const prefix = ambiguous === "prefix";
     const offsets = [-5000, -2000, -1600, -1200, -800, -400, 0, 0, 400, 800, 1200, 1600, 5000];
+    if (prefix) offsets.push(5000);
+    const status = { sessionId: "00000000-0000-4000-8000-000000000968", revision: 2, totalItems: offsets.length + 1 };
     // The two center occurrences share a stable ID. Only the second is selected.
     const timed = offsets.map((offset, id) => ({
       ...recordFor(id === 7 ? 7 : id + 1), id, timestampEpoch: T0 + offset, message: `message ${id + 1}`,
@@ -300,7 +303,10 @@ describe("EvtxDetailPane rail layout", () => {
     const items: TimelineItem[] = timed.map((row) => {
       const item = eventItem(row.eventRecordId, row.timestampEpoch, "info", row.message);
       if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
-      return { ...item, origin: { ...item.origin, inputOrdinal: submitted.indexOf(row) } };
+      const ordinal = submitted.indexOf(row);
+      // Both center rows claim the selected occurrence only in the ambiguous case.
+      const inputOrdinal = ambiguous && row.id === 6 ? ordinal + 1 : ordinal;
+      return { ...item, origin: { ...item.origin, inputOrdinal } };
     });
     // Separate log input from the AgentExecutor exemplar in evtx-detail-context-model.test.ts.
     const file = "C:\\Logs\\AgentExecutor.log";
@@ -312,10 +318,13 @@ describe("EvtxDetailPane rail layout", () => {
     const { themeId, logListFontSize } = useUiStore.getState();
     useEvtxStore.setState({ records: loaded, selectedRecordId: 7 });
     useEvtxLayoutStore.getState().setPanel("insights", false);
+    const bounded = prefix ? vi.spyOn(reader, "loadCorrelationWindow").mockImplementation(
+      input => loadCorrelationWindow({ ...input, limit: 14, maxCalls: 1 }),
+    ) : undefined;
     const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
-      ...status, startMs: T0 - 5_000, endMs: T0 + 5_000, items, offset: 0, nextOffset: null,
-      totalItems: items.length, windowItems: items.length, windowItemsBeforeCenter: 6,
-      omittedItems: 0, serializedBytes: 4_096,
+      ...status, startMs: T0 - 5_000, endMs: T0 + 5_000, items: items.slice(0, 14),
+      offset: 0, nextOffset: prefix ? 14 : null, windowItems: items.length, windowItemsBeforeCenter: 6,
+      omittedItems: prefix ? 1 : 0, serializedBytes: 4_096,
     });
     vi.useFakeTimers();
     const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
@@ -341,6 +350,16 @@ describe("EvtxDetailPane rail layout", () => {
       const context = screen.getByRole("region", { name: "Context ±5 min" });
       const rows = within(context).getAllByRole("listitem");
       expect(rows).toHaveLength(12);
+      const notice = "The selected record could not be identified in this window.";
+      if (ambiguous) {
+        expect(within(context).queryByRole("listitem", { current: true })).toBeNull();
+        expect(within(context).queryByText("Selected")).toBeNull();
+        expect(within(context).queryAllByRole("img", { name: /link to selected event/i })).toHaveLength(0);
+        expect(context).not.toHaveTextContent(/partial context|could not read context|no timeline entries/i);
+        expect(within(context).getByText(notice)).toBeVisible();
+        return;
+      }
+      expect(within(context).queryByText(notice)).toBeNull();
       const selected = within(context).getByRole("listitem", { current: true });
       expect(selected).toBe(rows[6]);
       expect(selected).toBeVisible();
@@ -391,6 +410,76 @@ describe("EvtxDetailPane rail layout", () => {
       act(() => {
         useEvtxStore.setState({ timeZoneMode: "utc" });
         useUiStore.setState({ themeId, logListFontSize });
+      });
+      bounded?.mockRestore();
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])("opens the full correlation timeline from Details with Enter without linking nearby events (Not placed open: %s)", async (unplacedOpen) => {
+    const { EvtxViewBar } = await import("./EvtxViewBar");
+    const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+    const { eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const records = [recordFor(1), recordFor(2)];
+    const items = records.map((record, inputOrdinal) => {
+      const item = eventItem(record.eventRecordId, record.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal } };
+    });
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: 2 };
+    const previous = useEvtxStore.getState();
+    const layout = useEvtxLayoutStore.getState();
+    const selection = useEvtxCorrelationStore.getState();
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => ({
+        ...status, sessionId, startMs, endMs, items, offset: 0, nextOffset: null,
+        windowItems: 2, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 1_024,
+      }),
+    );
+    vi.useFakeTimers();
+    let view: ReturnType<typeof render> | undefined;
+    try {
+      useEvtxStore.setState({ records, selectedRecordId: records[0].id });
+      layout.setActiveView("table");
+      selection.selectChain("previous-chain");
+      if (unplacedOpen) selection.showUnplaced();
+      expect(useEvtxCorrelationStore.getState().unplacedOpen).toBe(unplacedOpen);
+      view = render(<>
+        <EvtxViewBar nowEpoch={records[1].timestampEpoch} />
+        <EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />
+      </>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+      const rows = context.getAllByRole("listitem");
+      expect(rows).toHaveLength(2);
+      expect(context.getByRole("listitem", { current: true })).toBe(rows[0]);
+      for (const row of rows) {
+        expect(within(row).getAllByRole("img")).toEqual([within(row).getByRole("img", { name: "Windows event" })]);
+        expect(within(row).queryByRole("link")).toBeNull();
+      }
+      const tab = screen.getByRole("tab", { name: "Correlation", selected: false });
+      const open = context.getByRole("button", { name: "Open full correlation timeline" });
+      expect(open).toBeInstanceOf(HTMLButtonElement);
+      expect(open).toBeEnabled();
+      act(() => open.focus());
+      expect(open).toHaveFocus();
+      const enter = { key: "Enter", code: "Enter" };
+      // jsdom omits the native button's default keyboard click.
+      if (fireEvent.keyDown(open, enter)) fireEvent.click(open, { detail: 0 });
+      fireEvent.keyUp(document.activeElement ?? open, enter);
+      expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
+      expect(tab).toHaveAttribute("aria-selected", "true");
+      expect(tab).toHaveFocus();
+      expect(useEvtxCorrelationStore.getState()).toMatchObject({ selectedChainId: "previous-chain", unplacedOpen: false });
+      expect(useEvtxStore.getState().selectedRecordId).toBe(records[0].id);
+    } finally {
+      view?.unmount();
+      act(() => {
+        useEvtxStore.setState(previous);
+        useEvtxLayoutStore.setState(layout);
+        useEvtxCorrelationStore.setState(selection);
       });
       query.mockRestore();
       vi.useRealTimers();

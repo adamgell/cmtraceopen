@@ -538,13 +538,24 @@ export function EventLogWorkspace() {
     () => findRecordById(linkAnalysis?.snapshot.records ?? NO_EVENTS, dockSelectionId),
     [linkAnalysis, dockSelectionId],
   );
+  const [detailStatus, setDetailStatus] = useState<EventLogAnalysisSessionStatus | null>(null);
+  const requestDetailLinks = useCallback((selectedId: string, peers: ReadonlySet<string>) => {
+    if (!linkAnalysis) return;
+    const { status, page } = linkAnalysis;
+    if (page.edgesPreview.length === status.totalEdges && !page.edgesPreview.some(({ fromId, toId }) =>
+      toId !== null && ((fromId === selectedId && peers.has(toId)) || (toId === selectedId && peers.has(fromId))),
+    )) return;
+    setDetailStatus(status);
+    return () => setDetailStatus(null);
+  }, [linkAnalysis]);
   const detailLinkDemand = useMemo(() => linkAnalysis && ({
-    key: sessionKeyOf(linkAnalysis.status),
+    request: requestDetailLinks, key: sessionKeyOf(linkAnalysis.status),
     submitted: linkAnalysis.snapshot.records, preview: linkAnalysis.page.items,
     edgePreview: linkAnalysis.page.edgesPreview.length === linkAnalysis.status.totalEdges
       ? linkAnalysis.page.edgesPreview : undefined,
-  }), [linkAnalysis]);
+  }), [linkAnalysis, requestDetailLinks]);
   const needItems = activeView === "correlation" || showTableLinks || visibleRailTab === "chains" ||
+    (visibleRailTab === "details" && detailStatus === linkAnalysis?.status) ||
     (dockRecord !== null && hasUsableTimestamp(dockRecord));
   const needsCorrelation = needItems || (visibleRailTab === "insights" && linkAnalysis !== null &&
     linkAnalysis.status.totalEdges > 0);
