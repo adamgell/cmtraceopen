@@ -218,6 +218,18 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
   });
 
+  it("#862 preserves the PRT acronym in a qualified verdict tooltip", () => {
+    const result = analysisResult();
+    result.derived.captureConfidence = "medium";
+    useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext("file"));
+    render(<DsregcmdWorkspace />);
+
+    const status = within(screen.getByRole("list", { name: "Status" }));
+    expect(status.getByText("PRT").parentElement).toHaveAttribute(
+      "aria-description", expect.stringMatching(/^Based on this capture, PRT looks stale/),
+    );
+  });
+
   it("#863 ranks Findings by severity and preserves engine order within ties", () => {
     seedReady(false);
     const store = useDsregcmdStore.getState();
