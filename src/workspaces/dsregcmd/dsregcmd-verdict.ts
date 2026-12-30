@@ -1,5 +1,6 @@
 import {
   hasEnrollmentMissingOnJoined,
+  isEntraJoined,
   selectTopFindings,
 } from "./dsregcmd-formatters";
 import type {
@@ -53,10 +54,7 @@ export function getVerdictTone(result: DsregcmdAnalysisResult): VerdictTone {
   if (diagnostics.some((item) => item.severity === "Warning")) {
     return "warning";
   }
-  return derived.joinType === "EntraIdJoined" ||
-    derived.joinType === "HybridEntraIdJoined"
-    ? "healthy"
-    : "neutral";
+  return isEntraJoined(derived.joinType) ? "healthy" : "neutral";
 }
 
 /** MDM chip state. The first matching rule wins (spec 8.4). */

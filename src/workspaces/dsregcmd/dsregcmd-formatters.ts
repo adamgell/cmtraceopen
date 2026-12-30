@@ -343,6 +343,10 @@ export function toneForEnterprisePrt(
   return "neutral";
 }
 
+export function isEntraJoined(joinType: DsregcmdAnalysisResult["derived"]["joinType"]): boolean {
+  return joinType === "EntraIdJoined" || joinType === "HybridEntraIdJoined";
+}
+
 export function toneForJoinType(
   joinType: DsregcmdAnalysisResult["derived"]["joinType"],
 ): FactRow["tone"] {
@@ -444,7 +448,7 @@ export function getDisplayPhaseAssessment(
     return {
       phase: "unknown",
       label: "No Active Issue",
-      tone: "good",
+      tone: isEntraJoined(result.derived.joinType) ? "good" : "neutral",
       summary:
         "Current evidence does not show an active failure phase in this capture.",
     };
