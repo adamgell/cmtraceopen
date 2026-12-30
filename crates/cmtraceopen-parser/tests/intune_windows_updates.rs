@@ -907,6 +907,23 @@ fn analysis_distinguishes_known_service_guids() {
 }
 
 #[test]
+fn analysis_matches_a_raw_wsus_expectation_to_the_named_scan() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let guid = "{3DA21691-E39D-4DA6-8A4B-B43877BCB1B7}";
+    bundle.device.expected_update_source = Some(UpdateSource::Unknown(guid.into()));
+    let snapshot = analyze_fixture(&bundle);
+    let source = &snapshot.policy_chain.effective_source;
+    assert_eq!(source.scanned, Some(UpdateSource::Wsus));
+    assert_eq!(source.matches_expectation, Some(true));
+    assert!(!snapshot
+        .findings
+        .iter()
+        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+}
+
+#[test]
 fn analysis_preserves_unestablished_workload_ownership() {
     let scenario = "co-management-workload-not-owned-by-intune";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
@@ -919,6 +936,48 @@ fn analysis_preserves_unestablished_workload_ownership() {
         assert_eq!(snapshot.policy_chain.workload_owner, expected);
         assert_eq!(snapshot.device.update_workload_owner, Some(expected));
     }
+}
+
+#[test]
+fn analysis_requires_agreement_between_named_workload_owners() {
+    let scenario = "co-management-workload-not-owned-by-intune";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let typed = bundle.device.update_workload_owner.take().expect("typed owner");
+    bundle.device.named_data.clear();
+    let unknown = analyze_fixture(&bundle).policy_chain.workload_owner;
+    bundle.device.named_data = vec![
+        IntuneNamedValue {
+            name: "coManagementUpdateWorkloadOwner".into(),
+            value: "ConfigMgr".into(),
+        },
+        IntuneNamedValue {
+            name: "COMANAGEMENTUPDATEWORKLOADOWNER".into(),
+            value: "Intune".into(),
+        },
+    ];
+    let observations = [false, true].map(|reverse| {
+        if reverse {
+            bundle.device.named_data.reverse();
+        }
+        bundle.device.update_workload_owner = Some(typed.clone());
+        let control = analyze_fixture(&bundle);
+        assert_eq!(control.policy_chain.workload_owner, typed);
+        assert_eq!(control.device.update_workload_owner, Some(typed.clone()));
+        bundle.device.update_workload_owner = None;
+        let snapshot = analyze_fixture(&bundle);
+        let asserted = snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with("/workload-not-owned-by-intune"));
+        (
+            snapshot.policy_chain.workload_owner,
+            snapshot.policy_chain.state == PolicyChainState::NotOwnedByIntune,
+            asserted,
+        )
+    });
+    let expected = (unknown, false, false);
+    assert_eq!(observations, [expected.clone(), expected]);
 }
 
 fn check_restricted_workload_owner(typed: bool) {
