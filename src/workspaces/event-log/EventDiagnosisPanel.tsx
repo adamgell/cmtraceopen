@@ -13,7 +13,6 @@
  *
  * Deferred, with the phase that owns each (that phase's change must touch this file):
  * - "Open correlation view": Phase 10 (Correlation view).
- * - "Review unplaced lines": Phase 10b (unplaced list).
  * - "{n} nearby, not linked": Phase 10c (Chains tab data).
  *
  * The coverage note (item 2) comes from the loaded sources rather than the diagnosis, so it shows
@@ -38,6 +37,8 @@ import { ArrowRight12Regular } from "@fluentui/react-icons";
 import { LOG_MONOSPACE_FONT_FAMILY, getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
 import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
+import { openUnplacedList } from "./evtx-correlation-store";
+import { evtxRailTabId } from "./evtx-layout-store";
 import { useCoverageClaim } from "./evtx-coverage-claims";
 import { listedCoverageKeys } from "./evtx-coverage";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
@@ -102,6 +103,7 @@ const CLASS_LABELS: Record<DiagnosisFindingClass, string> = {
 
 interface EventDiagnosisPanelProps {
   summary: DiagnosisSummary | null;
+  unplacedLine?: string | null;
   /** Original ordered input of the displayed diagnosis. */
   records?: readonly EvtxRecord[];
   /** The rail can publish chart rows independently while the first diagnosis builds. */
@@ -297,6 +299,16 @@ const linkButtonStyle = {
   font: "inherit",
   color: tokens.colorBrandForeground1,
 } as const;
+
+function returnFocusOnReviewButtonRemoval(button: HTMLButtonElement | null) {
+  if (!button) return;
+  return () => {
+    const { ownerDocument } = button;
+    if (ownerDocument.activeElement === button) {
+      ownerDocument.getElementById(evtxRailTabId("insights"))?.focus();
+    }
+  };
+}
 
 function returnFocusOnArchiveButtonRemoval(button: HTMLButtonElement | null) {
   if (!button) return;
@@ -930,10 +942,12 @@ function TopEventIdsCard({
 
 function CorrelationSummaryCard({
   summary,
+  unplacedLine,
   sizes,
   stale,
 }: {
   summary: DiagnosisSummary;
+  unplacedLine: string | null;
   sizes: RailSizes;
   stale: boolean;
 }) {
@@ -941,11 +955,13 @@ function CorrelationSummaryCard({
   const breakdown = correlationBreakdown(summary);
   const total = summary.overview.correlationCount;
   const preview = summary.correlations.length;
+  const hasRelations = total > 0 || preview > 0;
+  if (!hasRelations && !unplacedLine) return null;
   const lineStyle = { fontSize: `${sizes.small}px`, color: tokens.colorNeutralForeground2 };
   const mutedStyle = { fontSize: `${sizes.small}px`, color: cardSecondary };
   return (
     <RailCard title="Correlations" sizes={sizes} stale={stale}>
-      {breakdown.complete ? (
+      {hasRelations && (breakdown.complete ? (
         <div style={lineStyle}>
           <Count value={breakdown.correlations} />{" "}
           {breakdown.correlations === 1 ? "correlation" : "correlations"}
@@ -955,7 +971,7 @@ function CorrelationSummaryCard({
         <div style={mutedStyle}>
           Showing the first <Count value={preview} /> of <Count value={total} /> relations
         </div>
-      )}
+      ))}
       {preview > 0 && (
         <div style={lineStyle}>
           <Count value={breakdown.exact} /> exact {"·"} <Count value={breakdown.candidate} />{" "}
@@ -966,6 +982,14 @@ function CorrelationSummaryCard({
         <div style={mutedStyle}>
           <Count value={breakdown.coverageBlocked} /> coverage blocked
         </div>
+      )}
+      {unplacedLine && (
+        <>
+          <div style={lineStyle}>{unplacedLine}</div>
+          <button ref={returnFocusOnReviewButtonRemoval} type="button" style={linkButtonStyle} onClick={openUnplacedList}>
+            Review unplaced lines
+          </button>
+        </>
       )}
     </RailCard>
   );
@@ -1107,6 +1131,7 @@ function Disclosure({
 
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   summary,
+  unplacedLine = null,
   records,
   chartRecords = records,
   updating = false,
@@ -1304,9 +1329,12 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
 
       {recordCards}
 
-      {(summary.overview.correlationCount > 0 || summary.correlations.length > 0) && (
-        <CorrelationSummaryCard summary={summary} sizes={sizes} stale={updating} />
-      )}
+      <CorrelationSummaryCard
+        summary={summary}
+        sizes={sizes}
+        stale={updating}
+        unplacedLine={updating ? null : unplacedLine}
+      />
 
       {(hasDetails || events.omitted > 0) && (
         <Disclosure

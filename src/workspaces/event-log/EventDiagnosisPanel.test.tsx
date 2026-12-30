@@ -870,6 +870,7 @@ describe("EventDiagnosisPanel", () => {
       render(<EventDiagnosisPanel summary={summary} />);
       const card = screen.getByRole("region", { name: "Correlations" });
       expect(card).toHaveTextContent("1 correlation");
+      expect(within(card).queryByRole("button", { name: "Review unplaced lines" })).toBeNull();
       expect(card).toHaveTextContent("0 exact \u00b7 1 candidate \u00b7 0 ambiguous");
     });
 
