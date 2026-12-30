@@ -541,6 +541,88 @@ describe("Not placed in Correlation", () => {
     expect(announcer()).not.toHaveTextContent(/Not placed/);
   });
 
+  describe("Not placed loss announcements", () => {
+    const notice = "Nothing is listed under Not placed any more";
+    const one = { items: unplacedItems(1), total: 1 };
+    const none = { items: [], total: 0 };
+    const settle = () => act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    const open = () => {
+      fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+      expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+    };
+
+    it("names no replacement when no chains remain", () => {
+      vi.useFakeTimers();
+      const { update } = show(makeData({ items: [], edges: [], builtFor: "session:1", unplacedList: one }));
+      open();
+      update(makeData({ items: [], edges: [], builtFor: "session:2", unplacedList: none }));
+      expect(screen.queryByRole("listbox")).toBeNull();
+      settle();
+      expect(announcer()).toHaveTextContent(notice);
+      expect(announcer()).not.toHaveTextContent(/showing/i);
+    });
+
+    it("retires the notice when the analysis ends before publication", () => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "session:1", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "session:2", unplacedList: none }));
+      update(UNAVAILABLE_CORRELATION);
+      settle();
+      update(pairData({ builtFor: "session:3", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(/^1 chain$/);
+    });
+
+    it.each([
+      ["work:a:3", true],
+      ["work:b:1", false],
+    ] as const)("scopes pending loss to its analysis on refresh to %s", (builtFor, sameAnalysis) => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "work:a:1", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "work:a:2", unplacedList: none }));
+      update(pairData({ builtFor, unplacedList: none }));
+      settle();
+      if (sameAnalysis) expect(announcer()).toHaveTextContent(notice);
+      else expect(announcer()).toHaveTextContent(/^1 chain$/);
+    });
+
+    it("drops the pending notice when items return before publication", () => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "session:1", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "session:2", unplacedList: none }));
+      expect(screen.queryByTestId("unplaced-pane")).toBeNull();
+      update(pairData({ builtFor: "session:3", unplacedList: one }));
+      settle();
+      expect(screen.getByRole("option", { name: /^Not placed/ })).toBeVisible();
+      expect(announcer()).toHaveTextContent(/^1 chain$/);
+      update(pairData({ builtFor: "session:4", unplacedList: none }));
+      settle();
+      expect(announcer()).not.toHaveTextContent(notice);
+    });
+
+    it("announces a second loss after the operator reopens the pane", () => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "session:1", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "session:2", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(`1 chain. ${notice}, showing a chain`);
+      update(pairData({ builtFor: "session:3", unplacedList: one }));
+      open();
+      expect(announcer()).not.toHaveTextContent(notice);
+      update(mixedData({ builtFor: "session:4", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(/^2 chains/);
+      expect(announcer()).toHaveTextContent(`${notice}, showing a chain`);
+      update(mixedData({ builtFor: "session:5", unplacedList: none }));
+      settle();
+      expect(announcer()).not.toHaveTextContent(notice);
+    });
+  });
+
   it("can open an unknown count even when the model has no chains", () => {
     show({ ...makeData({ items: [], edges: [] }), unplacedList: { items: [], total: null } });
     fireEvent.click(screen.getByRole("option", { name: /^Not placed \(count unknown\)/ }));

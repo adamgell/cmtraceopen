@@ -547,6 +547,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // A pending model cannot establish loss. A returning chain clears its notice
   // without taking selection back from the replacement.
   const [fallback, setFallback] = useState<{ lostId: string; replacementId: string } | null>(null);
+  // builtFor ends with ":revision". A refresh may update the chain count before
+  // the notice is spoken, but another analysis must never inherit the notice.
+  const analysisKey = data.builtFor?.slice(0, data.builtFor.lastIndexOf(":"));
+  const [unplacedLoss, setUnplacedLoss] = useState<{ analysisKey: string | undefined; announced: boolean } | null>(null);
   const superseded = fallback !== null && (unplacedOpen || selectedChainId !== fallback.replacementId);
   const returned = fallback !== null && model?.chains.some((row) => row.id === fallback.lostId);
   const selectionLost = fallback !== null && chain?.id === fallback.replacementId && !superseded && !returned && !selectionPending;
@@ -556,7 +560,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     if (superseded) setFallback(null);
     if (model === null || data.updating || awaitingSelection) return;
     if (unplacedOpen) {
-      if (!showPane) selectChain(reconciled.selectedId);
+      if (!showPane) {
+        setUnplacedLoss({ analysisKey, announced: false });
+        selectChain(reconciled.selectedId);
+      }
       return;
     }
     if (reconciled.selectedId !== selectedChainId) {
@@ -566,7 +573,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     } else if (returned) {
       setFallback(null);
     }
-  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectChain, returned, superseded, unplacedOpen, showPane]);
+  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectChain, returned, superseded, unplacedOpen, showPane, analysisKey]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:
@@ -708,6 +715,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const pickChain = useCallback(
     (chainId: string | null) => {
       setFallback(null);
+      setUnplacedLoss(null);
       selectChain(chainId);
     },
     [selectChain],
@@ -742,12 +750,33 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       .filter((part): part is string => part !== null)
       .join(". ");
   }, [model, chainLabel, groupLabels, selectionLost, data.updating, data.error, data.stage, gapNotice]);
+  const showingChain = chain?.strength === "exact" || chain?.strength === "candidate";
+  const lossApplies = unplacedLoss !== null && unplacedLoss.analysisKey === analysisKey && model !== null && !unplacedPresent;
+  const unplacedNotice = lossApplies && !selectionPending
+    ? `Nothing is listed under Not placed any more${showingChain ? ", showing a chain" : ""}`
+    : null;
   const scopedAnnouncement = useMemo(
-    () => ({ builtFor: data.builtFor, text: announcement }),
-    [data.builtFor, announcement],
+    () => ({
+      builtFor: data.builtFor,
+      text: unplacedNotice === null ? announcement : `${announcement}. ${unplacedNotice}`,
+      hasUnplacedNotice: unplacedNotice !== null,
+    }),
+    [data.builtFor, announcement, unplacedNotice],
   );
   const published = useThrottledValue(scopedAnnouncement, CORRELATION_ANNOUNCE_MS);
-  const spoken = published.builtFor === data.builtFor ? published.text : "";
+  // The throttle publishes the exact input object. Keep a loss until that publication,
+  // then leave it in the region only for the lifetime of that announcement.
+  const currentPublication = published === scopedAnnouncement;
+  useLayoutEffect(() => {
+    if (unplacedLoss === null) return;
+    if (!lossApplies || (unplacedLoss.announced && !currentPublication)) {
+      setUnplacedLoss(null);
+    } else if (!unplacedLoss.announced && unplacedNotice !== null && currentPublication) {
+      setUnplacedLoss({ ...unplacedLoss, announced: true });
+    }
+  }, [unplacedLoss, lossApplies, unplacedNotice, currentPublication]);
+  const spoken = published.builtFor === data.builtFor && (!published.hasUnplacedNotice || currentPublication)
+    ? published.text : "";
 
   const optionId = (index: number) => `${uid}-chain-${index}`;
   const selectedId = chain?.id;
