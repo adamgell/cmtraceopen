@@ -87,16 +87,26 @@ describe("EvtxInsightsRail", () => {
 
   afterEach(cleanup);
 
-  it("renders the Insights and Details tabs only, Insights first and selected", () => {
+  it("lists Insights, Chains and Details in order and opens Chains on request", () => {
     render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
 
     const list = screen.getByRole("tablist", { name: "Rail tabs" });
-    const tabs = within(list).getAllByRole("tab");
-    expect(tabs).toHaveLength(2);
+    const chains = tab("Chains");
+    expect(within(list).getAllByRole("tab")).toEqual([tab("Insights 1"), chains, tab("Details")]);
     expect(tab("Insights 1")).toHaveAttribute("aria-selected", "true");
+    expect(chains).toHaveAttribute("aria-selected", "false");
     expect(tab("Details")).toHaveAttribute("aria-selected", "false");
-    // The Chains tab is built in Phase 10c.
-    expect(screen.queryByRole("tab", { name: /Chains/ })).toBeNull();
+
+    fireEvent.click(chains);
+
+    expect(useEvtxLayoutStore.getState().railTab).toBe("chains");
+    expect(chains).toHaveAttribute("aria-selected", "true");
+    const panel = screen.getByRole("tabpanel", { name: "Chains" });
+    expect(panel).toBeVisible();
+    expect(panel).toHaveAttribute("id", evtxRailPanelId("chains"));
+    expect(panel).toHaveAttribute("aria-labelledby", chains.id);
+    expect(chains).toHaveAttribute("aria-controls", panel.id);
+    expect(screen.getByLabelText("Operational diagnosis", { selector: "section" })).not.toBeVisible();
   });
 
   it("counts actionable findings from the authoritative total on the Insights tab", () => {
@@ -228,12 +238,18 @@ describe("EvtxInsightsRail", () => {
     expect(tab("Insights 1")).toHaveFocus();
   });
 
-  it("shows Insights when the persisted tab is Chains, which does not exist yet", () => {
+  it("restores Chains without a count or an empty-result claim when analysis is unavailable", () => {
     useEvtxLayoutStore.setState({ railTab: "chains" });
-    render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
+    useEvtxStore.setState({ records: [] });
+    render(<EvtxInsightsRail summary={null} records={[]} />);
 
-    expect(tab("Insights 1")).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByLabelText("Operational diagnosis")).toBeInTheDocument();
+    expect(tab("Chains")).toHaveAttribute("aria-selected", "true");
+    expect(tab("Insights")).toHaveAttribute("aria-selected", "false");
+    const panel = screen.getByRole("tabpanel", { name: "Chains" });
+    expect(panel).toBeVisible();
+    expect(panel).toHaveTextContent("No event analysis is available. Load events to see correlation.");
+    expect(panel).not.toHaveTextContent("No linked events.");
+    expect(within(panel).queryByRole("button", { name: /Open in correlation view/i })).toBeNull();
   });
 
   it("shows the empty details prompt when Details is opened with no selection", () => {

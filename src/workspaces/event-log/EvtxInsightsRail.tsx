@@ -1,11 +1,10 @@
 /**
  * The right-hand rail of the Event Logs workbench (spec sections 5.2 and 8.13).
  *
- * The Details tab shows the selected Windows event ID or “Log entry” for archived text. The Chains tab
- * id already exists in the layout store (Phase 10c builds it); `RAIL_TABS` is the one list to add
- * it to, and a persisted `chains` selection shows Insights until then.
+ * The Details tab shows the selected Windows event ID or “Log entry” for archived text.
+ * Chains shows the workspace's current correlation model.
  *
- * The Insights panel stays mounted (hidden) while Details is active, so a row click does not reset
+ * The Insights panel stays mounted (hidden) across tab changes, so a row click does not reset
  * its disclosures or its scroll position, and a finding card can be focused from the Details
  * callout. The Details body mounts on demand and scrolls itself under its fixed header.
  */
@@ -25,7 +24,9 @@ import { EventDiagnosisPanel, displayedFindings } from "./EventDiagnosisPanel";
 import { parseEventIdSelectors, type EvtxQuickFilter } from "./evtx-filter";
 import type { FindingScope } from "./evtx-insights-data";
 import { EvtxDetailPane } from "./EvtxDetailPane";
+import { EvtxRailChains, type RailChains } from "./EvtxRailChains";
 import {
+  EVTX_RAIL_TAB_IDS,
   evtxRailPanelId,
   evtxRailTabId,
   useEvtxLayoutStore,
@@ -40,6 +41,7 @@ import { DERIVATION_THROTTLE_MS, useThrottledRecords } from "./evtx-throttle";
 import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 
 interface EvtxInsightsRailProps {
+  chains?: RailChains | null;
   /** Validated timeline session for the submitted records, in their original order. */
   contextStatus?: DetailContextStatus | null;
   unplacedLine?: string | null;
@@ -65,8 +67,6 @@ interface EvtxInsightsRailProps {
   summaryCoverageInput?: readonly string[] | null;
 }
 
-/** Tabs the rail can show today, in order. Phase 10c adds "chains" between the two. */
-const RAIL_TABS: readonly EvtxRailTabId[] = ["insights", "details"];
 
 /**
  * The one event ID a quick filter is showing, or null: the applied filter is in Event IDs mode, shows
@@ -115,6 +115,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 }
 
 export function EvtxInsightsRail({
+  chains = null,
   contextStatus = null,
   unplacedLine = null,
   disputedOrdinals,
@@ -156,7 +157,8 @@ export function EvtxInsightsRail({
     if (emptyDetails) setRailTab("insights");
   }, [isLoading, railTab, selectedRecordId, setRailTab]);
 
-  const activeTab: EvtxRailTabId = RAIL_TABS.includes(railTab) ? railTab : "insights";
+  const activeTab = railTab;
+  const chainCount = chains?.count ?? null;
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
@@ -282,7 +284,14 @@ export function EvtxInsightsRail({
         )}
       </>
     ),
-    chains: "Chains",
+    chains: (
+      <>
+        Chains
+        {chainCount !== null && (
+          <> <Count value={chainCount} size={countSize} color={railText.secondary} /></>
+        )}
+      </>
+    ),
     details: selectedRecord ? recordDetailsLabel(selectedRecord) : "Details",
   };
 
@@ -300,9 +309,10 @@ export function EvtxInsightsRail({
           paddingLeft: "6px",
           borderBottom: `1px solid ${tokens.colorNeutralStroke2}`,
           flexShrink: 0,
+          flexWrap: "wrap",
         }}
       >
-        {RAIL_TABS.map((tab) => (
+        {EVTX_RAIL_TAB_IDS.map((tab) => (
           <Tab
             key={tab}
             id={evtxRailTabId(tab)}
@@ -340,8 +350,6 @@ export function EvtxInsightsRail({
           updating={updating}
           error={error}
           scopeCount={shown?.scopeCount ?? null}
-          // The panel is on screen only while the rail is shown on the tab that renders it (a
-          // persisted tab this build lacks renders Insights, so it counts as Insights here).
           visible={insightsActive}
           coverageInput={shown?.coverageInput ?? null}
           scopeTextCount={shown?.scopeTextCount ?? 0}
@@ -355,6 +363,17 @@ export function EvtxInsightsRail({
           activeEventId={activeEventId}
         />
       </div>
+      {activeTab === "chains" && (
+        <div
+          role="tabpanel"
+          id={evtxRailPanelId("chains")}
+          aria-labelledby={evtxRailTabId("chains")}
+          tabIndex={0}
+          style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "12px", overflowWrap: "anywhere" }}
+        >
+          <EvtxRailChains chains={chains} />
+        </div>
+      )}
       {activeTab === "details" && (
         <div
           role="tabpanel"
