@@ -153,6 +153,7 @@ export interface UnifiedTimelineSource {
   status?: EventLogAnalysisSessionStatus | null;
   initialPage?: EventLogAnalysisTimelinePage | null;
   disputedArchiveOrdinals?: ReadonlySet<number> | null;
+  onValidatedPage?: (page: EventLogAnalysisTimelinePage) => void;
   loadPage?: (
     offset: number,
     limit: number,
@@ -180,6 +181,7 @@ export function useUnifiedTimelinePaging({
   status = null,
   initialPage: incomingPage = null,
   disputedArchiveOrdinals,
+  onValidatedPage,
   loadPage,
   firstVirtualIndex,
   lastVirtualIndex,
@@ -396,6 +398,7 @@ export function useUnifiedTimelinePaging({
           throw new Error("The event-log analysis returned the wrong timeline page.");
         }
         // A validated claim survives eviction, even if the viewport moved during this request.
+        onValidatedPage?.(page);
         const claims = placedClaims(watchedRef.current, page.items);
         if (claims.size > 0) {
           setObservedClaims((previous) => new Set([...previous, ...claims]));
@@ -482,6 +485,7 @@ export function useUnifiedTimelinePaging({
   }, [
     failedPage,
     loadPage,
+    onValidatedPage,
     loadedPages,
     requestRevision,
     status,

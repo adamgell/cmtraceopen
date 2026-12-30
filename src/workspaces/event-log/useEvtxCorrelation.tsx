@@ -715,9 +715,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
               const records = options.inputRecords;
               if (records && rows.some(({ origin }) => origin.kind === "event" &&
                 origin.inputOrdinal !== undefined && records[origin.inputOrdinal] === undefined)) {
-                // Keep earlier vetoes, but never publish this lookup or reuse its previous detail.
                 preservePrefix?.();
-                setRun((state) => state.detail?.builtFor === sessionKey ? { ...state, detail: null } : state);
+                // A rejected reply can contradict an archive position. Never learn an owner or PID from it.
+                const conflicts = conflictingOriginIds(
+                  rows, preview, [], undefined, cache.disputedOrdinals, new Map(cache.owners), records,
+                );
+                rememberDisputes({ ...conflicts, observedProcessIds: new Map() });
+                update({ counts: cache.counts, detail: null });
                 throw new Error("The origin lookup does not match this session or its inputs.");
               }
               // An unfinished group can already contradict a submitted record or a placed owner.

@@ -458,11 +458,97 @@ describe("EventLogWorkspace status summary", () => {
       },
     });
 
+    it.each(["matching", "wrong kind", "outside input", "mixed conflict", "mixed unrelated", "paged conflict", "paged unrelated"] as const)(
+      "withdraws only disputed archive actions when correlation rejects a reply (%s)", async (kind) => {
+        onTestFinished(() => { vi.mocked(buildEventLogAnalysisSession).mockReset(); });
+        const mixed = kind.startsWith("mixed");
+        const paged = kind.startsWith("paged");
+        const wrongCount = kind === "wrong kind" || paged;
+        const events = mixed ? [recordFor(1), recordFor(2), recordFor(3)] : [recordFor(1)];
+        const position = events.length;
+        const archive = { ...archivedTextLog("archive.zip::agent.log"), id: 7, eventRecordId: 7, eventId: 0,
+          timestampEpoch: null, timestamp: "" };
+        loadFiles([...events, archive]);
+        const result = sessionResult("00000000-0000-4000-8000-000000000970", 1);
+        const items = (wrongCount ? [1, 2] : [1]).map((n) => {
+          const item = eventItem(n, recordFor(n).timestampEpoch);
+          return { ...item, origin: { ...item.origin, inputOrdinal: kind === "outside input" || (kind === "paged unrelated" && n === 2) ? 2 : n - 1 } };
+        });
+        const eventItems = wrongCount ? 2 : events.length;
+        const status = { ...result.status, totalItems: eventItems, eventItems, totalUnplaced: wrongCount ? 0 : 1,
+          totalEdges: mixed ? 1 : 0 };
+        if (paged) {
+          table.visibleRows = 2;
+          onTestFinished(() => { table.visibleRows = 0; table.timeline.mockReset(); });
+          table.timeline.mockReset().mockResolvedValue({
+            ...status, offset: 1, nextOffset: null, serializedBytes: 1_024, items: items.slice(1),
+            edgesPreview: [], unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          });
+        }
+        if (mixed) {
+          table.origins.mockReset().mockResolvedValue({
+            sessionId: status.sessionId, revision: status.revision, offset: 0, occurrenceOffset: 0,
+            nextOffset: null, nextOccurrenceOffset: 0, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+            items: events.slice(1).map(({ eventRecordId, timestampEpoch }) => {
+              const item = eventItem(eventRecordId, timestampEpoch);
+              if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+              const inputOrdinal = eventRecordId === 3 ? 4 : kind === "mixed conflict" ? position : 1;
+              return { ...item, origin: { ...item.origin, inputOrdinal } };
+            }),
+          });
+        }
+        vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: mixed || paged ? 1 : null, serializedBytes: 4_096, items: items.slice(0, paged ? 1 : items.length),
+            edgesPreview: mixed ? fixtureEdges("exactPair", 1) : [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+            unplacedPreview: wrongCount ? [] : [{
+              reason: "missingTimestamp", message: archive.message, logInput: { kind: "record", ordinal: position },
+              origin: { kind: "log", file: archive.sourceLabel, source: archive.sourceLabel, line: 7,
+                recordId: 7, component: archive.provider, machine: archive.computer, bundle: null },
+            }],
+          },
+          diagnosis: {
+            ...result.diagnosis,
+            overview: { ...result.diagnosis.overview, outcome: "confirmedFailure", headline: "Enrollment failed",
+              findingCount: 1, actionableFindingCount: 1, evidenceCount: 1 },
+            findings: [{
+              findingId: "f-1", class: "confirmedFailure", severity: "error", confidence: "high",
+              title: "Enrollment failed", summary: "The provider reported a failure.",
+              evidence: [{ kind: "textLog", value: { archiveRecordIndex: position, source: archive.sourceLabel,
+                filePath: archive.sourceLabel, entryId: 7, lineNumber: 7 } }],
+              evidenceOmitted: 0, coverageGaps: [], recommendedChecks: [],
+            }],
+          },
+        });
+        render(<EventLogWorkspace />);
+        const finding = within(await screen.findByRole("article", { name: "Enrollment failed" }, { timeout: 3_000 }));
+        if (mixed) {
+          fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+          const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+          expect(await panel.findByRole("button", { name: /Retry/i }, { timeout: 3_000 })).toBeVisible();
+          expect(table.origins).toHaveBeenCalledWith(status.sessionId, 1, [rid(2), rid(3)], 0, 0);
+        }
+        if (paged) {
+          const timeline = within(screen.getByRole("region", { name: "Unified timeline entries" }));
+          expect(await timeline.findByText("message 2")).toBeVisible();
+          expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 1, expect.any(Number));
+        }
+        const show = finding.queryByRole("button", { name: /^Show in table\b/ });
+        if (kind === "wrong kind" || kind.endsWith("conflict")) expect(show).toBeNull();
+        else expect(show).toBeVisible();
+      },
+    );
+
     it.each([
       ["complete", 1], ["complete", 2], ["partial", 0], ["partial", 2],
       ["retained", 0], ["retained", 2], ["retained hidden", 0], ["retained hidden", 2],
-    ] as const)("withdraws archive text only for a competing Table Links ordinal (%s, %i)", async (mode, ordinal) => {
-      const partial = mode !== "complete";
+      ["later page", 1], ["later page", 2], ["copy warning", 2],
+      ["chain filter", 1], ["chain filter", 2],
+    ] as const)("withdraws archive text only for a competing Table ordinal (%s, %i)", async (mode, ordinal) => {
+      const copyWarning = mode === "copy warning";
+      const filterChain = mode === "chain filter";
+      const paged = mode === "later page" || copyWarning || filterChain;
+      const partial = mode !== "complete" && !paged;
       const prior = mode.startsWith("retained") ? [recordFor(3), recordFor(4)] : null;
       if (!prior) vi.useFakeTimers();
       table.visibleRows = 3;
@@ -473,13 +559,17 @@ describe("EventLogWorkspace status summary", () => {
       });
       const first = recordFor(1);
       const second = recordFor(2);
+      if (copyWarning) second.processId = null;
       // A partial lookup returns rid(1) first, but the earlier timeline event is rid(2).
       if (partial) [first.timestampEpoch, second.timestampEpoch] = [second.timestampEpoch, first.timestampEpoch];
       const events = [first, second];
       const archive = { ...archivedTextLog("archive.zip::agent.log"), timestamp: "", timestampEpoch: null, eventId: 0 };
-      loadFiles(prior ?? [...events, archive]);
+      // The edge joins events 1 and 2. The archive precedes the third submitted event.
+      const extra = copyWarning || filterChain ? [recordFor(3)] : [];
+      const submitted = [...events, archive, ...extra];
+      loadFiles(prior ?? submitted);
       const initialColumns = defaultColumnConfig();
-      useEvtxStore.setState({ columnConfig: mode === "retained hidden"
+      useEvtxStore.setState({ columnConfig: paged || mode === "retained hidden"
         ? { ...initialColumns, order: initialColumns.order.filter((id) => id !== "links") } : initialColumns });
       if (prior) {
         useEvtxLayoutStore.getState().setActiveView("correlation");
@@ -494,14 +584,17 @@ describe("EventLogWorkspace status summary", () => {
           },
         });
       }
-      const items = events.map((record, index) => {
+      const claimant = partial ? 0 : copyWarning ? 2 : 1;
+      const items = [...events, ...extra].map((record, index) => {
         const item = eventItem(record.eventRecordId, record.timestampEpoch);
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
-        const inputOrdinal = index === (partial ? 0 : 1) ? ordinal : index;
+        if (copyWarning && record === second) item.origin.processId = 41;
+        const inputOrdinal = !filterChain && index === claimant ? ordinal : submitted.indexOf(record);
         return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText } };
       });
       const result = sessionResult("00000000-0000-4000-8000-000000000970", 1);
-      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: 1, totalUnplaced: 1 };
+      const edgesPreview = mode === "later page" ? [] : fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: items.length, eventItems: items.length, totalEdges: edgesPreview.length, totalUnplaced: 1 };
       const preview = "Message omitted by the analysis transport limit";
       const queueReplacement = () => vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
         ...result, status,
@@ -520,7 +613,7 @@ describe("EventLogWorkspace status summary", () => {
         initialPage: {
           ...status, offset: 0, nextOffset: 1, serializedBytes: 4_096,
           items: partial ? items.slice(1) : items.slice(0, 1),
-          edgesPreview: fixtureEdges("exactPair"), coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          edgesPreview, coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
           unplacedPreview: [{
             reason: "missingTimestamp", message: preview, messageProjected: true, logInput: { kind: "record", ordinal: 2 },
             origin: { kind: "log", file: archive.sourceLabel, source: archive.sourceLabel, line: archive.eventRecordId,
@@ -528,12 +621,24 @@ describe("EventLogWorkspace status summary", () => {
           }],
         },
       });
-      table.timeline.mockReset().mockReturnValue(new Promise(() => undefined));
-      table.origins.mockReset().mockResolvedValueOnce({
+      let deliverPage!: () => void;
+      table.timeline.mockReset().mockReturnValue(new Promise((resolve) => {
+        deliverPage = () => resolve({
+          ...status, offset: 1, nextOffset: null, serializedBytes: 1_024,
+          items: items.slice(1).map((item) => filterChain && item.origin.stableId === rid(2)
+            ? { ...item, origin: { ...item.origin, inputOrdinal: ordinal } } : item),
+          edgesPreview: [], unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        });
+      }));
+      const lookup = {
         sessionId: status.sessionId, revision: status.revision, offset: 0, occurrenceOffset: 0,
-        nextOffset: partial ? 1 : null, nextOccurrenceOffset: 0, items: partial ? items.slice(0, 1) : items,
+        nextOffset: partial ? 1 : null, nextOccurrenceOffset: 0, items: items.slice(0, partial ? 1 : 2),
         notFoundIds: [], omittedBy: partial ? "rows" : null, serializedBytes: 1_024,
-      }).mockReturnValue(new Promise(() => undefined));
+      };
+      let finishLookup!: () => void;
+      table.origins.mockReset().mockReturnValueOnce(copyWarning
+        ? new Promise((resolve) => { finishLookup = () => resolve(lookup); })
+        : Promise.resolve(lookup)).mockReturnValue(new Promise(() => undefined));
       if (!prior) queueReplacement();
       render(<EventLogWorkspace />);
       const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -558,9 +663,17 @@ describe("EventLogWorkspace status summary", () => {
         expect(full()?.textContent).toBe(archive.message);
       }
 
+      if (paged) {
+        expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
+        expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+        expect(timeline().getAllByText("Loading timeline row…")).toHaveLength(items.length - 1);
+        await act(async () => deliverPage());
+      }
       await advance(1_500);
-      expect(table.origins).toHaveBeenNthCalledWith(1, status.sessionId, status.revision, [rid(1), rid(2)], 0, 0);
-      if (partial) {
+      if (!paged) expect(table.origins).toHaveBeenNthCalledWith(1, status.sessionId, status.revision, [rid(1), rid(2)], 0, 0);
+      if (paged) {
+        expect(timeline().getByText(second.message)).toBeVisible();
+      } else if (partial) {
         expect(table.origins).toHaveBeenNthCalledWith(2, status.sessionId, status.revision, [rid(1), rid(2)], 1, 0);
       } else {
         const links = (n: number) => within(screen.getByRole("row", { name: new RegExp(`message ${n}`) }))
@@ -598,7 +711,69 @@ describe("EventLogWorkspace status summary", () => {
       }));
       expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
       expectCurrentMessage();
-      expect(table.origins).toHaveBeenCalledTimes(partial ? 2 : 1);
+      if (paged) {
+        vi.useRealTimers();
+        const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+        const previous = useEvtxCorrelationStore.getState();
+        onTestFinished(() => { useEvtxCorrelationStore.setState(previous); });
+        fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+        const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        if (filterChain) {
+          fireEvent.click(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 }));
+          const filter = () => panel.getByRole("button", { name: "Filter table to chain" });
+          await waitFor(() => expect(filter()).not.toHaveAttribute("aria-disabled", "true"), { timeout: 3_000 });
+          expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, status.revision, [rid(1), rid(2)], 0, 0);
+          expect(table.timeline).toHaveBeenCalledTimes(1);
+          fireEvent.click(filter());
+          const scope = useEvtxStore.getState().recordScope;
+          expect(scope?.kind).toBe("chain");
+          expect(scope?.records.has(first)).toBe(true);
+          expect.soft(scope?.records.has(second)).toBe(ordinal === 1);
+          expect.soft(scope?.records.size).toBe(ordinal === 1 ? 2 : 1);
+          expect(scope?.counts.unresolved ?? 0).toBe(ordinal === 1 ? 0 : 1);
+          return;
+        }
+        fireEvent.click(await panel.findByRole("option", { name: /^Not placed \(1\)/ }, { timeout: 3_000 }));
+        const listbox = panel.getByRole("listbox");
+        if (copyWarning) {
+          await waitFor(() => expect(table.origins).toHaveBeenCalledExactlyOnceWith(
+            status.sessionId, status.revision, [rid(1), rid(2)], 0, 0,
+          ), { timeout: 3_000 });
+          expect(listbox).toHaveAttribute("aria-busy", "true");
+          expect(listbox).toHaveTextContent("No loaded timeline position");
+        } else {
+          await waitFor(() => expect(listbox).not.toHaveAttribute("aria-busy", "true"), { timeout: 3_000 });
+        }
+        const list = within(panel.getByRole("list", { name: "Unplaced entries" }));
+        const row = within(list.getByRole("listitem"));
+        expect(row.getByText(preview)).toBeVisible();
+        if (ordinal === 2) {
+          expect.soft(row.queryByRole("button", show)).toBeNull();
+          expect.soft(row.queryByRole("button", { name: /full message/i })).toBeNull();
+          expect.soft(row.queryByText(archive.message)).toBeNull();
+        } else {
+          expect(row.getByRole("button", show)).not.toHaveAttribute("aria-disabled", "true");
+          fireEvent.click(row.getByRole("button", { name: "Show full message" }));
+          expect(row.getByRole("region", { name: "Full message" }).textContent).toBe(archive.message);
+        }
+        if (copyWarning) {
+          vi.mocked(writeText).mockClear();
+          const pane = within(panel.getByRole("region", { name: "Items without a timestamp" }));
+          fireEvent.click(pane.getByRole("button", { name: "Copy as text" }));
+          const warning = { name: /Copy unplaced list as text/i };
+          const dialog = screen.getByRole("dialog", warning);
+          expect(dialog).toHaveAccessibleDescription(/Full includes unmasked identifiers.*secrets/i);
+          expect(writeText).not.toHaveBeenCalled();
+          await act(async () => finishLookup());
+          await waitFor(() => expect(listbox).not.toHaveAttribute("aria-busy", "true"));
+          expect(listbox).toBeInTheDocument();
+          expect(listbox).not.toHaveTextContent("No loaded timeline position");
+          expect(writeText).not.toHaveBeenCalled();
+          expect(screen.getByRole("dialog", warning)).toBe(dialog);
+          expect(dialog).toBeVisible();
+        }
+      }
+      expect(table.origins).toHaveBeenCalledTimes(mode === "later page" ? 0 : partial ? 2 : 1);
       expect(table.timeline).toHaveBeenCalledTimes(1);
     });
 
