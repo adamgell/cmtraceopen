@@ -80,6 +80,38 @@ async function installReplay() {
   return { ipc, captures: Object.values(loadEngineReplays(parsed)), append, finalize, query, diagnose, chunks, replies, firstPage };
 }
 
+it("captures backed exact, ambiguous and coverage-blocked correlations in the full replay", async () => {
+  const { replies, firstPage } = await installReplay();
+  const { assertUnifiedTimelineShape, timelineOriginId } = await import("../../../src/workspaces/event-log/unified-timeline");
+  const { buildReportChains, timelineEdgeStrength } = await import("../../../src/workspaces/event-log/evtx-correlation-chains");
+  const { items, edges } = assertUnifiedTimelineShape({
+    items: replies.timelinePages.flatMap(({ page }) => page.items),
+    unplaced: firstPage.unplacedPreview,
+    edges: firstPage.edgesPreview,
+    coverageGaps: firstPage.coverageGapsPreview,
+  });
+  expect(firstPage.totalEdges).toBe(replies.finalize.totalEdges);
+  expect(edges).toHaveLength(firstPage.totalEdges);
+  const origins = new Set(items.map(({ origin }) => timelineOriginId(origin)));
+  const backed = edges.filter(({ fromId, toId, candidateIds, key, evidence }) => {
+    const members = new Set([fromId, ...candidateIds]);
+    if (toId !== null) members.add(toId);
+    const cited = new Set(evidence.map(({ originId }) => originId));
+    return members.size >= 2 && [...members].every(id => origins.has(id)) &&
+      key.value.trim() !== "" && cited.has(fromId) && (toId === null || cited.has(toId)) &&
+      evidence.every(({ originId, field, value }) =>
+        members.has(originId) && field === key.kind && value === key.value);
+  });
+  const backedPairs = new Set(backed.filter(({ toId }) => toId !== null));
+  expect(buildReportChains(edges).some(({ strength, edgeOffsets }) =>
+    strength === "exact" && edgeOffsets.length > 0 &&
+    edgeOffsets.every(offset => backedPairs.has(edges[offset])),
+  )).toBe(true);
+  expect(backed.map(timelineEdgeStrength)).toEqual(expect.arrayContaining([
+    "ambiguous", "coverageBlocked",
+  ]));
+});
+
 it("looks up original timeline occurrences only in the finalized capture", async () => {
   const { ipc, captures, append, finalize } = await installReplay();
   const lookup = ipc.evtx_query_analysis_timeline_origins;

@@ -87,6 +87,16 @@ export const ENGINE_SESSION_ID = "00000000-0000-4000-8000-000000000828";
 
 const DM_PROVIDER = "Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider";
 
+// Enrollment times in seconds after the fixture's base time, paired by index.
+const ENROLL_TRIGGERED_AT = [82312, 82558, 83200, 84059, 79794, 76194, 72594, 68994, 57994, 44994, 29994, 20000, 10000];
+const ENROLL_FAILED_AT = [82318, 82565, 83207, 84065, 79800, 76200, 72600, 69000, 58000, 45000, 30000];
+
+interface FixtureIdentity {
+  activityId?: string;
+  sessionId?: string;
+  eventDataActivityId?: string;
+}
+
 interface GeneratedEvent {
   chKey: ChannelKey;
   id: string;
@@ -95,6 +105,7 @@ interface GeneratedEvent {
   msg: string;
   s: number;
   rec: number;
+  identity?: FixtureIdentity;
 }
 
 function generateEvents(): GeneratedEvent[] {
@@ -168,8 +179,8 @@ function generateEvents(): GeneratedEvent[] {
     ["aad", "1104", "Information", "Microsoft-Windows-AAD", "AAD Cloud AP plugin call Plugin initialize returned success.", 90, spread],
     ["aad", "1081", "Information", "Microsoft-Windows-AAD", "OAuth response received for resource https://enrollment.manage.microsoft.com/.", 60, spread],
     ["aad", "1097", "Warning", "Microsoft-Windows-AAD", "Http request status: 400. Method: POST.", 36, late],
-    ["dm", "76", "Error", DM_PROVIDER, "Auto MDM Enroll: Failed", 11, at([82318, 82565, 83207, 84065, 79800, 76200, 72600, 69000, 58000, 45000, 30000])],
-    ["dm", "72", "Information", DM_PROVIDER, "MDM Enroll: auto-enrollment triggered by policy", 13, at([82312, 82558, 83200, 84059, 79794, 76194, 72594, 68994, 57994, 44994, 29994, 20000, 10000])],
+    ["dm", "76", "Error", DM_PROVIDER, "Auto MDM Enroll: Failed", 11, at(ENROLL_FAILED_AT)],
+    ["dm", "72", "Information", DM_PROVIDER, "MDM Enroll: auto-enrollment triggered by policy", 13, at(ENROLL_TRIGGERED_AT)],
     ["dm", "813", "Information", DM_PROVIDER, "MDM PolicyManager: Set policy int, Area: (DeviceLock).", 50, spread],
     ["dm", "404", "Error", DM_PROVIDER, "MDM ConfigurationManager: Command failure status. Configuration Source: (MDM).", 3, late],
   ];
@@ -187,7 +198,50 @@ function generateEvents(): GeneratedEvent[] {
   ev.forEach((e, i) => {
     e.rec = 88213 + (ev.length - i) * 3;
   });
+  assignCorrelationIdentity(ev);
   return ev;
+}
+
+const syntheticGuid = (series: number, n: number): string =>
+  `{00000839-000${series}-4000-8000-00000000000${n}}`;
+
+/** Give existing records identity evidence for three exact pairs, a blocked pair and an ambiguous group. */
+function assignCorrelationIdentity(events: GeneratedEvent[]): void {
+  const dm = (id: string, s: number): GeneratedEvent => {
+    const found = events.find((e) => e.chKey === "dm" && e.id === id && e.s === s);
+    if (!found) throw new Error(`[event-logs fixture] no DeviceManagement ${id} at ${s} s`);
+    return found;
+  };
+  const used = new Set<GeneratedEvent>();
+  const give = (event: GeneratedEvent, identity: FixtureIdentity): void => {
+    if (used.has(event)) throw new Error("[event-logs fixture] a record was given two identities");
+    used.add(event);
+    event.identity = identity;
+  };
+
+  for (let pair = 0; pair < 3; pair += 1) {
+    const activityId = syntheticGuid(1, pair + 1);
+    give(dm("72", ENROLL_TRIGGERED_AT[pair]), { activityId });
+    give(dm("76", ENROLL_FAILED_AT[pair]), { activityId });
+  }
+
+  // The shared session has a coverage gap because the first record's ActivityIDs disagree.
+  const sessionId = "fixture-session-alpha";
+  give(dm("72", ENROLL_TRIGGERED_AT[3]), {
+    sessionId,
+    activityId: syntheticGuid(3, 1),
+    eventDataActivityId: syntheticGuid(3, 2),
+  });
+  give(dm("76", ENROLL_FAILED_AT[3]), { sessionId });
+
+  const groupActivityId = syntheticGuid(2, 1);
+  const anchor = ENROLL_FAILED_AT[10];
+  const first = dm("72", ENROLL_TRIGGERED_AT[10]);
+  const second = dm("76", anchor);
+  const third = events
+    .filter((e) => e.chKey === "dm" && !used.has(e) && e !== first && e !== second)
+    .sort((a, b) => Math.abs(a.s - anchor) - Math.abs(b.s - anchor) || a.rec - b.rec)[0];
+  for (const member of [first, second, third]) give(member, { activityId: groupActivityId });
 }
 
 function xmlEscape(value: string): string {
@@ -207,6 +261,17 @@ function toRecord(e: GeneratedEvent): EvtxRecord & { timestampEpoch: number } {
   const channel = CHANNELS[e.chKey].name;
   const epoch = BASE_EPOCH_MS + e.s * 1000;
   const timestamp = new Date(epoch).toISOString();
+  const identity = e.identity;
+  const correlationXml =
+    identity?.activityId === undefined ? "" : `<Correlation ActivityID="${identity.activityId}"/>`;
+  const identityFields: { name: string; value: string }[] = [];
+  if (identity?.sessionId !== undefined) identityFields.push({ name: "SessionId", value: identity.sessionId });
+  if (identity?.eventDataActivityId !== undefined) {
+    identityFields.push({ name: "ActivityId", value: identity.eventDataActivityId });
+  }
+  const identityXml = identityFields
+    .map((field) => `<Data Name="${field.name}">${xmlEscape(field.value)}</Data>`)
+    .join("");
   return {
     id: 0,
     eventRecordId: e.rec,
@@ -219,12 +284,12 @@ function toRecord(e: GeneratedEvent): EvtxRecord & { timestampEpoch: number } {
     level: e.lvl,
     computer: COMPUTER,
     message: e.msg,
-    eventData: [{ name: "Data", value: e.msg }],
+    eventData: [{ name: "Data", value: e.msg }, ...identityFields],
     rawXml:
       `<Event><System><Provider Name="${e.prov}"/><EventID>${e.id}</EventID>` +
       `<EventRecordID>${e.rec}</EventRecordID><TimeCreated SystemTime="${timestamp}"/>` +
-      `<Channel>${channel}</Channel><Computer>${COMPUTER}</Computer></System>` +
-      `<EventData><Data>${xmlEscape(e.msg)}</Data></EventData></Event>`,
+      `${correlationXml}<Channel>${channel}</Channel><Computer>${COMPUTER}</Computer></System>` +
+      `<EventData><Data>${xmlEscape(e.msg)}</Data>${identityXml}</EventData></Event>`,
     sourceLabel: channelPath(e.chKey),
     originKind: "event",
     task: null,
@@ -234,6 +299,8 @@ function toRecord(e: GeneratedEvent): EvtxRecord & { timestampEpoch: number } {
     userSid: null,
     keywords: null,
     mapped: [],
+    ...(identity?.activityId === undefined ? {} : { activityId: identity.activityId }),
+    ...(identity?.sessionId === undefined ? {} : { sessionId: identity.sessionId }),
   };
 }
 
