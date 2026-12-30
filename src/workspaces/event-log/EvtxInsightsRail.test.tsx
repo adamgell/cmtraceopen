@@ -380,8 +380,61 @@ describe("EvtxInsightsRail", () => {
           expect(card).not.toHaveAttribute("aria-current");
           expect(card).not.toHaveAccessibleName(/contains the selected entry/);
         }
+        fireEvent.click(within(card).getByRole("button", { name: "Show in table" }));
+        const scope = useEvtxStore.getState().recordScope;
+        const verified = mode === "verified" || mode === "other twin";
+        expect(scope?.kind).toBe("chain");
+        expect(scope?.records.has(inputRecords[0]!)).toBe(true);
+        expect(scope?.records.has(twin)).toBe(false);
+        expect(scope?.records.has(target)).toBe(verified);
+        expect(scope?.records.size).toBe(verified ? 2 : 1);
+        expect(scope?.counts.ambiguous).toBe(0);
+        if (mode === "replacement") {
+          expect((scope?.counts.unresolved ?? 0) + (scope?.counts.notLoaded ?? 0)).toBe(1);
+        } else {
+          expect(scope?.counts.notLoaded).toBe(0);
+          expect(scope?.counts.unresolved ?? 0).toBe(verified ? 0 : 1);
+        }
       },
     );
+
+    it.each(["record", "entry"] as const)("scopes a text-only chain by submitted position (%s)", (kind) => {
+      const file = "agent.log";
+      const originals = [7, 8].map(n => ({ ...recordFor(n), originKind: "log" as const, eventId: 0,
+        provider: "", computer: "", channel: file, sourceLabel: file }));
+      const twin = { ...originals[0]!, id: 42 };
+      const inputRecords = [...originals, twin];
+      const items = originals.map(({ eventRecordId, timestampEpoch, message }, ordinal): TimelineItem => ({
+        origin: { kind: "log", file, source: file, line: eventRecordId, recordId: eventRecordId,
+          component: null, machine: null, bundle: null },
+        logInput: { kind, ordinal }, timestampMs: timestampEpoch, severity: "info", message,
+      }));
+      const edges = [synthetic("logs", timelineOriginId(items[0]!.origin), timelineOriginId(items[1]!.origin))];
+      const scope = { visibleCount: 0, loadedCount: 0, visibleTextCount: 3, textLogCount: kind === "entry" ? 2 : 0 };
+      const data = { ...makeData({ items, edges, scope }), inputRecords };
+      const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
+      useEvtxStore.setState({ sourceMode: "files", records: [...inputRecords].reverse(),
+        selectedChannels: new Set([file]), timeWindow: "all" });
+      useEvtxLayoutStore.setState({ activeView: "grouped", railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={inputRecords} chains={chains} />);
+      const card = within(screen.getByRole("article"));
+      fireEvent.click(card.getByRole("button", { name: "Show in table" }));
+      const applied = useEvtxStore.getState().recordScope;
+      if (kind === "entry") {
+        expect(applied).toBeNull();
+        expect(useEvtxLayoutStore.getState().activeView).toBe("grouped");
+        const alert = card.getByRole("alert");
+        expect(alert).toHaveTextContent("2 entries of this chain could not be matched to a record.");
+        expect(alert).not.toHaveTextContent(/not loaded/i);
+        return;
+      }
+      expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+      expect(applied?.records.size).toBe(2);
+      for (const row of originals) expect(applied?.records.has(row)).toBe(true);
+      expect(applied?.records.has(twin)).toBe(false);
+      expect(applied?.references).toHaveLength(2);
+      expect(applied?.counts.unresolved ?? 0).toBe(0);
+    });
 
     it("withdraws the selected Chain only when its submitted event is disputed outside the lookup", () => {
       const pair = positionedPair();

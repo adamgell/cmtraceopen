@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
-import { showChainInTable } from "./evtx-correlation-actions";
+import { archiveChainRecord, showChainInTable } from "./evtx-correlation-actions";
 import {
   coverageGapNotice,
   edgeErrorNotice,
@@ -21,8 +21,7 @@ import { EvtxKindChip } from "./EvtxKindChip";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { eventDateKey, formatClock, timeZoneLabel } from "./evtx-time";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
-import { archiveRecordForEvidence } from "./evtx-insights-data";
-import { archivedIdentityMatches, buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
+import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { isUniqueArchiveTarget } from "./evtx-select-record";
 import { useRailTextColors } from "./evtx-rail-text";
 import type { EvtxRecord } from "./types";
@@ -97,13 +96,7 @@ function selectedCardId(
       const item = data.itemsById.get(id);
       const input = item?.logInput;
       if (!item || input?.kind !== "record" || data.inputRecords[input.ordinal] !== record) continue;
-      if (memberId !== null || item.origin !== origin || data.duplicateOriginIds?.has(id) ||
-          disputedOrdinals?.has(input.ordinal) || !Number.isSafeInteger(item.timestampMs) ||
-          item.timestampMs !== record.timestampEpoch || !archivedIdentityMatches(origin, record) ||
-          archiveRecordForEvidence(
-            { archiveRecordIndex: input.ordinal, entryId: origin.recordId, lineNumber: origin.line },
-            data.inputRecords, data.currentDisputedOrdinals,
-          ) !== record) return null;
+      if (memberId !== null || archiveChainRecord(data, id, disputedOrdinals) !== record) return null;
       memberId = id;
       continue;
     }
@@ -333,7 +326,7 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals }: {
                     Open in correlation view
                   </ChainAction>
                   <ChainAction onClick={() => {
-                    const reason = showChainInTable(chain, chains.data);
+                    const reason = showChainInTable(chain, chains.data, disputedOrdinals);
                     setFailure(reason === null ? null : { chainId: chain.id, text: reason });
                   }}>
                     Show in table
