@@ -845,34 +845,42 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect.soft(scope.records).toEqual(records.slice(0, archive ? 1 : 2));
   });
 
-  it("withholds a third claimant after a shorter preview drops both placed rivals", async () => {
+  it.each([
+    { scenario: "withholds a third claimant", rivals: 2, fieldOnly: false },
+    { scenario: "withholds a rival to a dropped first owner", rivals: 1, fieldOnly: false },
+    { scenario: "withholds a field match at a disputed position", rivals: 2, fieldOnly: true },
+    { scenario: "keeps a repeated owner", rivals: 0, fieldOnly: false },
+    { scenario: "keeps an undisputed field candidate", rivals: 0, fieldOnly: true },
+  ])("$scenario after a shorter preview", async ({ rivals, fieldOnly }) => {
     const { buildOriginIndex } = await import("./evtx-origin-record");
     const { linkCountsByRecord, recordLinkStatus } = await import("./evtx-origin-links");
     const { scopeForChain } = await import("./evtx-origin-scope");
     const session = new FakeSession({ itemCount: 4, pairs: [[0, 3]] });
     const records = session.items.map(({ origin, timestampMs }, index) => {
       if (origin.kind !== "event") throw new Error("Expected an event fixture");
-      origin.inputOrdinal = index === 0 ? 0 : 3;
+      if (index !== 3 || !fieldOnly) origin.inputOrdinal = index > 0 && index <= rivals ? 3 : index;
       return { ...recordFor(origin.recordId), id: index + 1, computer: "HOST",
         eventId: origin.eventId, timestampEpoch: timestampMs };
     });
-    const props = session.props({ inputRecords: records, initialPage: session.page(0, 3), needItems: false });
+    const initialPage = session.page(0, rivals === 0 ? 4 : rivals + 1);
+    const props = session.props({ inputRecords: records, initialPage, needItems: false });
     const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
     await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
-    expect(result.current.duplicateOriginIds).toEqual(new Set(["item-1", "item-2"]));
+    expect(result.current.duplicateOriginIds).toEqual(rivals === 2 ? new Set(["item-1", "item-2"]) : null);
     expect(session.originCalls).toHaveLength(0);
     rerender({ ...props, initialPage: session.page(0, 1), needItems: true });
     await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(session.originCalls.map(({ originIds }) => originIds)).toEqual([["item-0", "item-3"]]);
     const data = result.current;
     const index = buildOriginIndex(records, data.inputRecords);
     const links = linkCountsByRecord(data.linkPartners, data.origins, index, {
       records, edgeInputComplete: data.edges.complete, scanComplete: true, gaps: data.gaps,
     });
     expect(recordLinkStatus(links, requireFixture(records[0]))).toMatchObject({ kind: "linked", count: 1 });
-    expect.soft(recordLinkStatus(links, requireFixture(records[3])).kind).toBe("unknown");
+    expect.soft(recordLinkStatus(links, requireFixture(records[3])).kind).toBe(rivals || fieldOnly ? "unknown" : "linked");
     const scope = scopeForChain(requireFixture(data.model?.chains[0]), data.origins, index,
       { edgeInputComplete: data.edges.complete });
-    expect.soft(scope.records).toEqual([records[0]]);
+    expect.soft(scope.records).toEqual(rivals ? [records[0]] : [records[0], records[3]]);
   });
 
   it("withholds a pending rival after cancellation drops the preview owner on a shorter retry", async () => {

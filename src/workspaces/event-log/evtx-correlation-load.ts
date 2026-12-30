@@ -360,47 +360,57 @@ export interface LoadedLinkedItems {
   error: string | null;
 }
 
+export interface OrdinalOwner {
+  id: string;
+  kind: "placed" | "untimed" | "archive";
+}
+
 /** Details rejects repeats. A submitted record cannot be both placed and untimed. */
 export function conflictingOriginIds(
   placed: readonly TimelineItem[],
   unplaced: readonly UnplacedItem[] = [],
   preview: readonly TimelineItem[] = [],
   pendingOrdinals?: LoadedLinkedItems["pendingOrdinals"],
-  // Accumulate only the disputed input positions across pages of this revision.
   disputedOrdinals: Set<number> = new Set(),
+  owners: Map<number, OrdinalOwner> = new Map(),
 ) {
   const seen = new Set<string>();
-  const owners = new Map<number, string>();
   const conflicts = new Set<string>();
   const disputedIds = new Set<string>();
   function visit({ origin }: Pick<TimelineItem, "origin">) {
     const id = timelineOriginId(origin);
     if (seen.has(id)) conflicts.add(id);
     seen.add(id);
-    if (origin.kind !== "event" || origin.inputOrdinal === undefined) return;
-    const prior = owners.get(origin.inputOrdinal);
-    if (prior === undefined) owners.set(origin.inputOrdinal, id);
-    else {
-      conflicts.add(prior);
-      conflicts.add(id);
-      if (prior !== id) {
-        disputedOrdinals.add(origin.inputOrdinal);
-        disputedIds.add(prior);
-        disputedIds.add(id);
-      }
-    }
+    return id;
   }
-  placed.forEach(visit);
+  function veto(id: string) {
+    conflicts.add(id);
+    disputedIds.add(id);
+  }
+  // Remember only the first owner per position. Replaying a page keeps the same owner.
+  function claim(ordinal: number, id: string | null, kind: OrdinalOwner["kind"]) {
+    const prior = owners.get(ordinal);
+    if (id === null || (prior && (prior.id !== id || prior.kind !== kind))) {
+      disputedOrdinals.add(ordinal);
+    } else if (!prior) {
+      owners.set(ordinal, { id, kind });
+    }
+    if (!disputedOrdinals.has(ordinal)) return;
+    if (prior && prior.kind !== "archive") veto(prior.id);
+    if (id !== null && kind !== "archive") veto(id);
+  }
+  function visitPlaced(row: TimelineItem) {
+    const id = visit(row);
+    const { origin } = row;
+    if (origin.kind === "event" && origin.inputOrdinal !== undefined) claim(origin.inputOrdinal, id, "placed");
+  }
+  placed.forEach(visitPlaced);
   // A complete lookup already includes every placed occurrence of its requested IDs.
   // Filter before visiting so repeats among the remaining preview rows still count.
-  preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visit);
-  function veto(ordinal: number) {
-    const owner = owners.get(ordinal);
-    if (owner !== undefined) {
-      conflicts.add(owner);
-      disputedIds.add(owner);
-    }
-  }
+  preview.filter(({ origin }) => !seen.has(timelineOriginId(origin))).forEach(visitPlaced);
+  // A pending occurrence can veto a join but cannot supply a record.
+  for (const [ordinal, id] of pendingOrdinals ?? []) claim(ordinal, id, "placed");
+
   function recordOrdinal({ origin, logInput }: UnplacedItem) {
     return origin.kind === "event" ? origin.inputOrdinal
       : logInput?.kind === "record" ? logInput.ordinal : undefined;
@@ -408,30 +418,18 @@ export function conflictingOriginIds(
   // Each untimed submission claims its own position, even when stable IDs match.
   const untimedOrdinals = new Set<number>();
   for (const row of unplaced) {
+    const id = visit(row);
     const ordinal = recordOrdinal(row);
     if (ordinal === undefined) continue;
-    if (owners.has(ordinal) || pendingOrdinals?.has(ordinal) || untimedOrdinals.has(ordinal)) {
-      disputedOrdinals.add(ordinal);
-    }
+    if (untimedOrdinals.has(ordinal)) disputedOrdinals.add(ordinal);
     untimedOrdinals.add(ordinal);
+    claim(ordinal, id, row.origin.kind === "event" ? "untimed" : "archive");
   }
   const disputedRows = new Set<UnplacedItem>();
   for (const row of unplaced) {
-    visit(row);
     const ordinal = recordOrdinal(row);
     if (ordinal !== undefined && disputedOrdinals.has(ordinal)) disputedRows.add(row);
   }
-  // A split lookup can repeat the preview owner. A rival remains disputed even
-  // if a shorter retry drops that owner before the pending group completes.
-  for (const [ordinal, id] of pendingOrdinals ?? []) {
-    const owner = owners.get(ordinal);
-    if (id === null || (owner !== undefined && owner !== id)) disputedOrdinals.add(ordinal);
-    if (id !== null && disputedOrdinals.has(ordinal)) {
-      conflicts.add(id);
-      disputedIds.add(id);
-    }
-  }
-  for (const ordinal of disputedOrdinals) veto(ordinal);
   return { duplicateOriginIds: conflicts, disputedIds, disputedRows };
 }
 

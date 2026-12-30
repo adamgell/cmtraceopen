@@ -1,6 +1,6 @@
 import type { CorrelationChain } from "./evtx-correlation-chains";
 import { countScopeReferences, type EvtxRecordScopeCounts } from "./evtx-filter";
-import { resolveOriginRecords, type buildOriginIndex, type OriginResolution } from "./evtx-origin-record";
+import { buildOriginIndex, resolveOriginRecords, type OriginResolution } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem, type TimelineOrigin, type UnplacedItem } from "./unified-timeline";
 
@@ -37,6 +37,31 @@ export function originLookup(
   for (const item of placed) add(item.origin);
   for (const item of unplaced) add(item.origin);
   return byId;
+}
+
+/** A field candidate cannot restore an input already disputed by positional claims. */
+export function withholdDisputedOrigins(
+  origins: Map<string, LookupOrigin>,
+  inputs: readonly EvtxRecord[],
+  disputedOrdinals: ReadonlySet<number>,
+  disputedIds: ReadonlySet<string>,
+) {
+  if (!disputedOrdinals.size) return;
+  const disputed: EvtxRecord[] = [];
+  for (const ordinal of disputedOrdinals) {
+    const record = inputs[ordinal];
+    if (record) disputed.push(record);
+  }
+  const index = buildOriginIndex(disputed);
+  function disputedField(origin: EventOrigin) {
+    if (origin.inputOrdinal !== undefined) return false;
+    const result = resolveOriginRecords(origin, index);
+    return result.kind === "matches" && result.records.length > 0;
+  }
+  for (const [id, origin] of origins) {
+    const claims = Array.isArray(origin) ? origin : origin.kind === "event" ? [origin] : null;
+    if (claims && (disputedIds.has(id) || claims.some(disputedField))) origins.set(id, { kind: "disputed", claims });
+  }
 }
 
 /** A contradictory slot or a hidden competing copy cannot establish a unique match. */

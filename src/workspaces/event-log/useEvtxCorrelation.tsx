@@ -66,6 +66,7 @@ import {
   type LoadedEdges,
   type LoadedLinkedItems,
   type LinkedItemsProgress,
+  type OrdinalOwner,
 } from "./evtx-correlation-load";
 import {
   gapsClearCompleteness,
@@ -74,7 +75,7 @@ import {
   type CorrelationGaps,
 } from "./evtx-correlation-gaps";
 import { linkPartnerCounts } from "./evtx-origin-links";
-import { originLookup, type OriginLookup } from "./evtx-origin-scope";
+import { originLookup, withholdDisputedOrigins, type OriginLookup } from "./evtx-origin-scope";
 import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
 import type { UnplacedEvidence } from "./evtx-correlation-view-model";
@@ -317,6 +318,7 @@ interface RevisionEvidence {
   key: string;
   disputedOriginIds: Set<string>;
   disputedOrdinals: Set<number>;
+  owners: Map<number, OrdinalOwner>;
 }
 
 /** What a session has already given, so toggling `needItems` does not reload the edges. */
@@ -405,7 +407,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     }
 
     if (!enabled) {
-      if (key === null || cacheRef.current?.page !== initialPage) cacheRef.current = null;
+      if (key === null || cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) cacheRef.current = null;
       // A failed origin or gap read can reuse edges retained at the byte limit.
       const cache = cacheRef.current;
       const gaps = cache?.counts?.gaps;
@@ -432,7 +434,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     if (cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) {
       if (revisionRef.current?.key !== key) {
         revisionRef.current = {
-          key, disputedOriginIds: new Set(), disputedOrdinals: new Set(),
+          key, disputedOriginIds: new Set(), disputedOrdinals: new Set(), owners: new Map(),
         };
       }
       cacheRef.current = { ...revisionRef.current, page: initialPage };
@@ -535,7 +537,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     let previewDuplicates: ReadonlySet<string> | undefined;
     if (matchesCorrelationPage(status, initialPage)) {
       const conflicts = conflictingOriginIds(
-        initialPage.items, preview, [], undefined, cache.disputedOrdinals,
+        initialPage.items, preview, [], undefined, cache.disputedOrdinals, cache.owners,
       );
       previewDuplicates = conflicts.duplicateOriginIds;
       rememberDisputes(conflicts);
@@ -661,7 +663,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
                 const before = cache.counts;
                 rememberDisputes(conflictingOriginIds(
                   previous ? previous.items.concat(items) : items, preview, initialPage.items,
-                  pendingOrdinals, cache.disputedOrdinals,
+                  pendingOrdinals, cache.disputedOrdinals, cache.owners,
                 ));
                 const saved = cache.counts;
                 if (!saved || saved === before) return;
@@ -718,7 +720,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           unplaced.unplacedIds.delete(timelineOriginId(origin));
         }
         const conflicts = conflictingOriginIds(
-          resolvedItems, initialPage.unplacedPreview, initialPage.items, linked.pendingOrdinals, cache.disputedOrdinals,
+          resolvedItems, initialPage.unplacedPreview, initialPage.items,
+          linked.pendingOrdinals, cache.disputedOrdinals, cache.owners,
         );
         const { duplicateOriginIds } = conflicts;
         const origins = originLookup(resolvedItems, resolvedUnplaced);
@@ -732,12 +735,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         rememberDisputes(conflicts);
         counts = cache.counts ?? counts;
         // Keep the display model intact and restrict only the join to submitted records.
-        for (const id of cache.disputedOriginIds) {
-          duplicateOriginIds.add(id);
-          const origin = origins.get(id);
-          const claims = Array.isArray(origin) ? origin : origin?.kind === "event" ? [origin] : null;
-          if (claims) origins.set(id, { kind: "disputed", claims });
-        }
+        for (const id of cache.disputedOriginIds) duplicateOriginIds.add(id);
+        withholdDisputedOrigins(origins, counts.inputRecords, cache.disputedOrdinals, cache.disputedOriginIds);
         const detail: ModelState = {
           builtFor: sessionKey,
           model: full,
