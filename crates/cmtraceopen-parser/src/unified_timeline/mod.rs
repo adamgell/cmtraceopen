@@ -230,6 +230,9 @@ pub struct TimelineItem {
     pub omission: Option<TimelineOmission>,
     /// Which file or channel this came from, so a row on a merged timeline stays attributable.
     pub origin: TimelineOrigin,
+    /// Text rows use their source array and position. Events carry origin.inputOrdinal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_input: Option<LogInput>,
 }
 
 impl TimelineItem {
@@ -267,7 +270,7 @@ pub fn timeline_rows<'a>(
 /// Maximum UTF-8 bytes in a timeline message preview.
 pub const MAX_TIMELINE_MESSAGE_BYTES: usize = 8 * 1024;
 
-/// Original input position for an unplaced text row, before timeline sorting.
+/// Original input position for a text row, before timeline sorting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LogInput {
@@ -576,24 +579,24 @@ impl UnifiedTimeline {
     pub fn clear_invalid_input_positions(&mut self) {
         let records = self.input_record_count;
         let entries = self.input_entry_count;
-        let check_event = |origin: &mut TimelineOrigin, log: Option<LogInput>| {
-            if let TimelineOrigin::Event { input_ordinal, .. } = origin {
-                *input_ordinal = input_ordinal.filter(|&i| log.is_none() && i < records);
-            }
-        };
-        for item in &mut self.items {
-            check_event(&mut item.origin, None);
-        }
-        for row in &mut self.unplaced {
-            if matches!(row.origin, TimelineOrigin::Log { .. }) {
-                row.log_input = row.log_input.filter(|&input| match input {
+        let check = |origin: &mut TimelineOrigin, log: &mut Option<LogInput>| match origin {
+            TimelineOrigin::Log { .. } => {
+                *log = log.filter(|&input| match input {
                     LogInput::Record { ordinal } => ordinal < records,
                     LogInput::Entry { ordinal } => ordinal < entries,
                 });
-            } else {
-                // A conflicting text claim also invalidates the event position.
-                check_event(&mut row.origin, row.log_input.take());
             }
+            TimelineOrigin::Event { input_ordinal, .. } => {
+                // A conflicting text claim also invalidates the event position.
+                let mixed = log.take().is_some();
+                *input_ordinal = input_ordinal.filter(|&i| !mixed && i < records);
+            }
+        };
+        for item in &mut self.items {
+            check(&mut item.origin, &mut item.log_input);
+        }
+        for row in &mut self.unplaced {
+            check(&mut row.origin, &mut row.log_input);
         }
     }
 
@@ -2456,6 +2459,7 @@ pub fn from_log_entry(entry: &LogEntry) -> Result<TimelineItem, Box<UnplacedItem
             message_projected: false,
             omission: None,
             origin,
+            log_input: None,
         }),
         None => Err(Box::new(UnplacedItem::missing_timestamp(
             origin,
@@ -2490,12 +2494,16 @@ pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
         retain_unplaced_preview(row, &mut remaining);
     }
     for (index, entry) in entries.iter().enumerate() {
+        let log_input = Some(LogInput::Entry {
+            ordinal: first_entry + index,
+        });
         match from_log_entry(entry) {
-            Ok(item) => placed.push(item),
+            Ok(mut item) => {
+                item.log_input = log_input;
+                placed.push(item);
+            }
             Err(mut row) => {
-                row.log_input = Some(LogInput::Entry {
-                    ordinal: first_entry + index,
-                });
+                row.log_input = log_input;
                 retain_unplaced_preview(&mut row, &mut remaining);
                 unplaced.push(*row);
             }
@@ -2963,6 +2971,7 @@ mod tests {
             message: message.to_string(),
             message_projected: false,
             omission: None,
+            log_input: None,
             origin: TimelineOrigin::Event {
                 stable_id: "Live/Microsoft-Windows-DeviceManagement-Enterprise-Diagnostics-Provider/Admin#1"
                     .to_string(),
