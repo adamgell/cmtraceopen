@@ -4,6 +4,7 @@ import {
   enrollmentGuidKey,
   getDisplayPhaseAssessment,
   getMdmVisibilityLabel,
+  qualifyByCaptureConfidence,
   selectTopFindings,
   toneForMdmVisibility,
   toneForPrtState,
@@ -15,6 +16,21 @@ import {
   buildDerived,
   buildDiagnostic,
 } from "./dsregcmd-test-builders";
+
+it.each([
+  ["MDM visibility: Present", "MDM visibility: Present"],
+  ["NGC readiness: Configured", "NGC readiness: Configured"],
+  ["Windows Hello for Business is already configured for the current user.",
+    "Windows Hello for Business is already configured for the current user."],
+  ["Primary Refresh Token presence was derived from SSO state.",
+    "Primary Refresh Token presence was derived from SSO state."],
+  ["Device auth status: SUCCESS", "device auth status: SUCCESS"],
+  ["The SSO state reports no Primary Refresh Token for this sign-in.",
+    "the SSO state reports no Primary Refresh Token for this sign-in."],
+])("qualifyByCaptureConfidence preserves names and sentence case in %s", (text, clause) => {
+  expect(qualifyByCaptureConfidence("high", text)).toBe(text);
+  expect(qualifyByCaptureConfidence("low", text)).toBe(`Based on this capture, ${clause}`);
+});
 
 type MdmDerived = Pick<
   DsregcmdAnalysisResult["derived"],
