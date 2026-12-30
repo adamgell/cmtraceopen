@@ -27,6 +27,7 @@ interface EvtxDetailContextProps {
   status: DetailContextStatus | null;
   loaded: readonly EvtxRecord[];
   submitted: readonly EvtxRecord[];
+  disputedOrdinals?: ReadonlySet<number>;
   selection: EvtxRecord;
   headingStyle: CSSProperties;
 }
@@ -42,7 +43,9 @@ function relativeTime(ms: number): string {
   return Math.abs(ms) < 1_000 ? `${sign}${ms} ms` : `${sign}${ms / 1_000} s`;
 }
 
-export function EvtxDetailContext({ status, loaded, submitted, selection, headingStyle }: EvtxDetailContextProps) {
+export function EvtxDetailContext({
+  status, loaded, submitted, disputedOrdinals, selection, headingStyle,
+}: EvtxDetailContextProps) {
   const visible = useEvtxLayoutStore((s) => s.panels.insights && s.railTab === "details");
   const text = useRailTextColors();
   const visuals = useEvtxVisualTokens();
@@ -59,8 +62,8 @@ export function EvtxDetailContext({ status, loaded, submitted, selection, headin
   });
   const key = sessionKeyOf(status);
   const context = useMemo(
-    () => active ? bindDetailContext(window, key, loaded, submitted, selection, displayable) : null,
-    [active, window, key, loaded, submitted, selection],
+    () => active ? bindDetailContext(window, key, loaded, submitted, selection, displayable, disputedOrdinals) : null,
+    [active, window, key, loaded, submitted, selection, disputedOrdinals],
   );
   if (!active || centerMs === null) return null;
 

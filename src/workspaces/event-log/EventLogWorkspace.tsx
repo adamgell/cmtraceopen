@@ -462,11 +462,9 @@ export function EventLogWorkspace() {
     const previewEvents = page.unplacedPreview.filter(({ origin }) => origin.kind === "event").length;
     const unseen = visibleCount - status.eventItems - previewEvents;
     if (unseen < 0 || unseen > status.totalUnplaced - page.unplacedPreview.length) return null;
-    // Findings can open archive rows on the first render, even with Links hidden.
+    // Findings and Details can use submitted positions before Links is shown.
     const firstPageDisputes = new Set<number>();
-    if (visibleCount < snapshot.records.length) {
-      conflictingOriginIds(page.items, page.unplacedPreview, [], undefined, firstPageDisputes, undefined, snapshot.records);
-    }
+    conflictingOriginIds(page.items, page.unplacedPreview, [], undefined, firstPageDisputes, undefined, snapshot.records);
     return { ...currentAnalysis, visibleCount, firstPageDisputes };
   }, [currentAnalysis, sourceMode]);
   const reportChannels = useMemo(() => {
@@ -523,7 +521,7 @@ export function EventLogWorkspace() {
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,
   });
-  const disputedArchiveOrdinals = useMemo(() => {
+  const disputedOrdinals = useMemo(() => {
     const first = linkAnalysis?.firstPageDisputes;
     const observed = linkData.currentDisputedOrdinals;
     if (!first?.size) return observed;
@@ -1114,7 +1112,7 @@ export function EventLogWorkspace() {
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
               contextStatus={linkAnalysis?.status ?? null}
-              disputedArchiveOrdinals={disputedArchiveOrdinals}
+              disputedOrdinals={disputedOrdinals}
               summary={currentAnalysis?.diagnosis ?? null}
               records={currentAnalysis ? currentAnalysis.snapshot.records : analysisRecords}
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}

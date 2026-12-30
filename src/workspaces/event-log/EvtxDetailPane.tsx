@@ -93,6 +93,7 @@ interface EvtxDetailPaneProps {
   onRequestFindingFocus?: (finding: DiagnosisFinding) => void;
   /** Original record order for the diagnosis, independent of navigation and chart rows. */
   submittedRecords?: readonly EvtxRecord[];
+  disputedOrdinals?: ReadonlySet<number>;
   /** Published analysis session for these submitted records. */
   contextStatus?: DetailContextStatus | null;
 }
@@ -120,6 +121,7 @@ export function EvtxDetailPane({
   findings = NO_FINDINGS,
   onRequestFindingFocus,
   submittedRecords = NO_RECORDS,
+  disputedOrdinals,
   contextStatus = null,
 }: EvtxDetailPaneProps) {
   const markersByFile = useMarkerStore((s) => s.markersByFile);
@@ -726,6 +728,7 @@ export function EvtxDetailPane({
               status={contextStatus}
               loaded={records}
               submitted={submittedRecords}
+              disputedOrdinals={disputedOrdinals}
               selection={record}
               headingStyle={sectionHeading}
             />

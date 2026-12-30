@@ -695,18 +695,17 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             },
             onOriginPage: (rows) => {
               if (cancelled() || cache.counts?.unplacedList.items !== preview) return;
-              // The archive citation may be outside the preview while the next page is pending.
-              const rivals = rows.filter(({ origin }) => {
-                if (origin.kind !== "event" || origin.inputOrdinal === undefined) return false;
-                const ordinal = origin.inputOrdinal;
-                if (cache.disputedOrdinals.has(ordinal)) return false;
-                const owner = cache.owners.get(ordinal);
-                return (owner && owner.kind !== "placed") || options.inputRecords?.[ordinal]?.originKind === "log";
-              });
-              if (!rivals.length) return;
-              rememberDisputes(conflictingOriginIds(
-                rivals, preview, [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
-              ));
+              // An unfinished group can already contradict a submitted record or a placed owner.
+              const conflicts = conflictingOriginIds(
+                rows, [], [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
+              );
+              if (!conflicts.disputedIds.size) return;
+              if (preview.length && cache.disputedOrdinals.size > publishedSize) {
+                conflicts.disputedRows = conflictingOriginIds(
+                  [], preview, [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
+                ).disputedRows;
+              }
+              rememberDisputes(conflicts);
               update({ counts: cache.counts });
             },
             onProgress: (progress) => update({
