@@ -336,6 +336,8 @@ export interface LoadLinkedItemsInput {
   wantedIds: ReadonlySet<string>;
   isCancelled: () => boolean;
   onProgress?: (progress: LinkedItemsProgress) => void;
+  /** Newly validated origin rows, including any unfinished occurrence group. */
+  onOriginPage?: (rows: readonly TimelineItem[]) => void;
   /** Read the validated prefix once on cancellation, before an outstanding reply drains. */
   registerCancellationSnapshot?: (read: () => LoadedLinkedItems) => void;
   /** Most serialized bytes to retain. Defaults to the timeline cache bound. */
@@ -597,6 +599,7 @@ export async function loadLinkedItems(input: LoadLinkedItemsInput): Promise<Load
         notePending(page.items);
         return result("budget");
       }
+      input.onOriginPage?.(page.items);
       absorb(page.items, page.notFoundIds, page.serializedBytes, start + end, page.nextOccurrenceOffset);
       if (page.nextOffset === null) break;
       offset = page.nextOffset;
