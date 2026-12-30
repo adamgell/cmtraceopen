@@ -15,6 +15,7 @@ import {
 } from "./EvtxInsightsRail";
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
 import { evtxRailPanelId, evtxViewTabId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { evtxMarkerFileKey } from "./evtx-marker-adapter";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
@@ -106,6 +107,58 @@ describe("EvtxInsightsRail", () => {
       />,
     );
     expect(tab("Insights 712")).toBeInTheDocument();
+  });
+
+  describe("Review unplaced lines", () => {
+    const records = [{ ...RECORD, timestamp: "", timestampEpoch: null }];
+    const line = "1 timeline item could not be placed: no timestamp";
+    const review = { name: "Review unplaced lines" };
+
+    beforeEach(() => {
+      useEvtxStore.setState({ records });
+      useEvtxCorrelationStore.getState().selectChain("saved-chain");
+    });
+    afterEach(() => { useEvtxCorrelationStore.getState().selectChain(null); });
+
+    it("opens the unplaced pane from zero correlations and preserves the chain and rail tab", () => {
+      render(<EvtxInsightsRail summary={SUMMARY} records={records} unplacedLine={line} />);
+      const card = within(screen.getByRole("region", { name: "Correlations" }));
+      expect(card.getByText(line)).toBeVisible();
+      fireEvent.click(card.getByRole("button", review));
+      expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab: "insights" });
+      expect(useEvtxCorrelationStore.getState()).toMatchObject({ unplacedOpen: true, selectedChainId: "saved-chain" });
+    });
+
+    it("omits the empty card without an unplaced line", () => {
+      render(<EvtxInsightsRail summary={SUMMARY} records={records} unplacedLine={null} />);
+      expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
+      expect(screen.queryByRole("button", review)).toBeNull();
+    });
+
+    it.each([
+      ["pending", "review"], ["replaced inputs", "review"],
+      ["pending", "outside"], ["replaced inputs", "outside"],
+    ] as const)("withdraws the action for a stale diagnosis (%s, focus on %s)", (state, owner) => {
+      render(<button type="button">Outside Insights</button>);
+      const outside = screen.getByRole("button", { name: "Outside Insights" });
+      const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={records} unplacedLine={line} />);
+      const button = screen.getByRole("button", review);
+      expect(button).toBeVisible();
+      button.focus();
+      expect(button).toHaveFocus();
+      if (owner === "outside") {
+        outside.focus();
+        expect(outside).toHaveFocus();
+      }
+      rerender(state === "pending"
+        ? <EvtxInsightsRail summary={null} records={records} pending />
+        : <EvtxInsightsRail summary={SUMMARY} records={[...records]} unplacedLine={line} />);
+      expect(screen.getByText("Enrollment failed")).toBeInTheDocument();
+      expect(screen.queryByRole("button", review)).toBeNull();
+      expect(owner === "review" ? tab("Insights") : outside).toHaveFocus();
+      expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+      expect(useEvtxCorrelationStore.getState().unplacedOpen).toBe(false);
+    });
   });
 
   it("shows no count while the diagnosis is pending", () => {

@@ -41,6 +41,7 @@ import { conflictingOriginIds, sessionKeyOf } from "./evtx-correlation-load";
 import { isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
 import { buildOriginIndex } from "./evtx-origin-record";
+import { unplacedCardLine } from "./evtx-unplaced";
 import { EvtxCorrelationProvider, matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
@@ -541,6 +542,13 @@ export function EventLogWorkspace() {
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,
   });
+  const unplacedLine = useMemo(() => {
+    if (!linkAnalysis || linkData.updating) return null;
+    return unplacedCardLine({
+      items: linkAnalysis.page.unplacedPreview,
+      total: linkAnalysis.status.totalUnplaced,
+    });
+  }, [linkAnalysis, linkData.updating]);
   const { disputedOrdinals, observedProcessIds } = useMemo(() => {
     if (!linkAnalysis) return { disputedOrdinals: undefined, observedProcessIds: undefined };
     const disputedOrdinals = new Set(linkData.currentDisputedOrdinals);
@@ -1146,6 +1154,7 @@ export function EventLogWorkspace() {
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
               contextStatus={linkAnalysis?.status ?? null}
+              unplacedLine={unplacedLine}
               disputedOrdinals={disputedOrdinals}
               observedProcessIds={observedProcessIds}
               summary={currentAnalysis?.diagnosis ?? null}

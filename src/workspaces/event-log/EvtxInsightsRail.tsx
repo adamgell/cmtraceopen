@@ -42,6 +42,7 @@ import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 interface EvtxInsightsRailProps {
   /** Validated timeline session for the submitted records, in their original order. */
   contextStatus?: DetailContextStatus | null;
+  unplacedLine?: string | null;
   disputedOrdinals?: ReadonlySet<number>;
   observedProcessIds?: ReadonlyMap<number, number>;
   summary: DiagnosisSummary | null;
@@ -115,6 +116,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 
 export function EvtxInsightsRail({
   contextStatus = null,
+  unplacedLine = null,
   disputedOrdinals,
   observedProcessIds,
   summary,
@@ -332,6 +334,7 @@ export function EvtxInsightsRail({
       >
         <EventDiagnosisPanel
           summary={shownSummary}
+          unplacedLine={unplacedLine}
           records={insightsActive ? shown?.records : undefined}
           chartRecords={cardRecords}
           updating={updating}

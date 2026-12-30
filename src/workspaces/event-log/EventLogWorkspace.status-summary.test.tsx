@@ -938,6 +938,52 @@ describe("EventLogWorkspace status summary", () => {
         return analysis;
       });
 
+    it("reviews current unplaced lines from Insights and withdraws the action during a rebuild", async () => {
+      const records = [recordFor(1), recordFor(2)];
+      const line = logEntry(7, "C:\\Logs\\Intune\\a.log");
+      loadFiles(records);
+      useLogStore.setState({ entries: [line] });
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter((id) => id !== "links") } });
+      const result = sessionResult("00000000-0000-4000-8000-000000000840", 1);
+      const edgesPreview = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: edgesPreview.length, totalUnplaced: 1 };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, edgesPreview,
+          items: records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
+          unplacedPreview: [{
+            reason: "missingTimestamp", message: line.message, logInput: { kind: "entry", ordinal: 0 },
+            origin: { kind: "log", file: line.filePath, source: line.filePath, line: line.lineNumber,
+              recordId: line.id, component: null, machine: null, bundle: null },
+          }],
+          coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      render(<EventLogWorkspace />);
+      const published = await waitForAnalysis();
+      const diagnosis = () => screen.getByRole("region", { name: "Operational diagnosis" });
+      const card = within(diagnosis()).getByRole("region", { name: "Correlations" });
+      const summary = "1 log line could not be placed: no timestamp";
+      expect(card).toHaveTextContent(summary);
+      fireEvent.click(within(card).getByRole("button", { name: "Review unplaced lines" }));
+
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      const pane = await panel.findByTestId("unplaced-pane", {}, { timeout: 3_000 });
+      expect(panel.getByRole("option", { name: /^Not placed \(1\)/ })).toHaveAttribute("aria-selected", "true");
+      expect(pane).toHaveTextContent("a.log");
+      expect(pane).toHaveTextContent("line 7");
+      expect(correlation().analysis).toBe(published);
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(panel.getByRole("option", { name: /^Exact, .*2 entries$/ }));
+      fireEvent.click(screen.getByRole("tab", { name: "Table" }));
+      act(() => useLogStore.setState({ entries: [] }));
+      expect(diagnosis()).toHaveAttribute("aria-busy", "true");
+      expect(diagnosis()).not.toHaveTextContent(summary);
+      expect(within(diagnosis()).queryByText("Review unplaced lines")).toBeNull();
+    });
+
     it("reuses one session and confirms chain copies with Table Links hidden", async () => {
       const records = [recordFor(1), recordFor(2)];
       loadFiles(records);
@@ -984,6 +1030,43 @@ describe("EventLogWorkspace status summary", () => {
       expect(table.edges).toHaveBeenCalledTimes(1);
       expect(table.origins).not.toHaveBeenCalled();
       expect(table.timeline).not.toHaveBeenCalled();
+    });
+
+    it("keeps the workspace time range while the Correlation zoom slider handles Escape and navigation", async () => {
+      const records = [1, 2, 3, 4, 5].map(recordFor);
+      loadFiles(records);
+      const startMs = recordFor(1).timestampEpoch;
+      const range = { startMs, endMs: startMs + 60_000 };
+      useEvtxStore.getState().setTimeRange(range);
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      const result = sessionResult("00000000-0000-4000-8000-000000000840", 1);
+      const edgesPreview = fixtureEdges("pairAndGroupDisjoint");
+      const status = { ...result.status, totalItems: 5, eventItems: 5, totalEdges: edgesPreview.length };
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, edgesPreview,
+          items: records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
+          unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      render(<EventLogWorkspace />);
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      fireEvent.click(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 }));
+      const band = await panel.findByRole("slider", { name: "Zoom window of the lane plot" });
+      band.focus();
+      expect(band).toHaveFocus();
+      expect(fireEvent.keyDown(band, { key: "Escape" })).toBe(false);
+      expect(useEvtxStore.getState().timeRange).toEqual(range);
+      const initial = band.getAttribute("aria-valuenow");
+      fireEvent.keyDown(band, { key: "ArrowRight" });
+      expect(band.getAttribute("aria-valuenow")).not.toBe(initial);
+      expect(useEvtxStore.getState().timeRange).toEqual(range);
+      fireEvent.keyDown(band, { key: "Home" });
+      expect(band.getAttribute("aria-valuenow")).toBe(initial);
+      expect(useEvtxStore.getState().timeRange).toEqual(range);
+      band.blur();
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(useEvtxStore.getState().timeRange).toBeNull();
     });
 
     it.each(["rejected build", "dropped input", "out-of-range position", "unplaced event", "archived record"])(
@@ -1100,6 +1183,49 @@ describe("EventLogWorkspace status summary", () => {
       await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
       expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
     });
+
+    it.each(["current", "wrong revision"] as const)(
+      "shows the verified unplaced total in Insights with an empty preview and Table Links hidden (%s)", async (mode) => {
+        vi.useFakeTimers();
+        onTestFinished(() => { vi.useRealTimers(); });
+        const records = [recordFor(1), recordFor(2)];
+        const entries = Array.from({ length: 101 }, (_, i) => logEntry(i + 1, "C:\\Logs\\Intune\\a.log"));
+        loadFiles(records);
+        useLogStore.setState({ entries });
+        const columns = defaultColumnConfig();
+        useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter((id) => id !== "links") } });
+        const result = sessionResult("00000000-0000-4000-8000-000000000840", 1);
+        const status = { ...result.status, totalItems: 2, eventItems: 2,
+          totalEdges: fixtureEdges("exactPair").length, totalUnplaced: entries.length };
+        vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, revision: mode === "current" ? status.revision : 2,
+            offset: 0, nextOffset: null, serializedBytes: 4_096,
+            items: records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
+            unplacedPreview: [], edgesPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          },
+        });
+        table.edges.mockClear();
+        render(<EventLogWorkspace />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+        expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
+        expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+        expect(buildEventLogAnalysisSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ entries }));
+        expect(table.edges).not.toHaveBeenCalled();
+        const diagnosis = screen.getByRole("region", { name: "Operational diagnosis" });
+        const review = "Review unplaced lines";
+        if (mode === "wrong revision") {
+          expect(diagnosis).not.toHaveTextContent("101 timeline items");
+          expect(within(diagnosis).queryByText(review)).toBeNull();
+          return;
+        }
+        const card = within(diagnosis).getByRole("region", { name: "Correlations" });
+        expect(card).toHaveTextContent("101 timeline items could not be placed");
+        expect(card).not.toHaveTextContent("101 log lines");
+        expect(within(card).getByRole("button", { name: review })).toBeVisible();
+      },
+    );
 
     it("shows only the open log entries submitted for diagnosis in the Insights scope", async () => {
       const scoped = [
