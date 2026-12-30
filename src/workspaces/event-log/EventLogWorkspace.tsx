@@ -41,11 +41,10 @@ import { conflictingOriginIds, sessionKeyOf } from "./evtx-correlation-load";
 import { isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
 import { buildOriginIndex } from "./evtx-origin-record";
-import { matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
+import { EvtxCorrelationProvider, matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
 import {
-  EVTX_VIEW_LABELS,
   EVTX_VIEW_PANEL_ID,
   evtxViewTabId,
   MAX_RAIL_WIDTH,
@@ -124,9 +123,7 @@ const DOCK_SLOTS: Record<"correlation", () => ReactNode> = {
 const EVTX_RAIL_ID = "evtx-insights-rail";
 const EVTX_DOCK_ID = "evtx-correlation-dock";
 
-function ViewPlaceholder({ view }: { view: EvtxViewId }) {
-  return <RegionPlaceholder title={`${EVTX_VIEW_LABELS[view]} view`} />;
-}
+const EvtxCorrelationView = lazy(() => import("./EvtxCorrelationView"));
 
 function RegionPlaceholder({ title, loading }: { title: string; loading?: boolean }) {
   const f = useUiStore((s) => s.logListFontSize);
@@ -423,7 +420,9 @@ export function EventLogWorkspace() {
     [coverageDetails, sourceManifest, coverageGaps, tailCoverageGaps],
   );
 
-  const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
+  const [analysisAttempt, setAnalysisAttempt] = useState(0);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const diagnosisError = analysisError === null ? null : `Operational diagnosis could not be built: ${analysisError}`;
   const [analysis, setAnalysis] = useState<{
     snapshot: EventLogAnalysisSnapshot;
     diagnosis: DiagnosisSummary;
@@ -434,7 +433,7 @@ export function EventLogWorkspace() {
   const analysisStatus = analysis?.status ?? null;
   const initialTimelinePage = analysis?.page ?? null;
   const [timelinePending, setTimelinePending] = useState(false);
-  const [timelineError, setTimelineError] = useState<string | null>(null);
+  const timelineError = analysisError === null ? null : `Unified timeline could not be built: ${analysisError}`;
   const analysisPumpRef = useRef<EventLogAnalysisPump>({
     mounted: false,
     revision: 0,
@@ -456,6 +455,13 @@ export function EventLogWorkspace() {
     const { status, page, snapshot } = currentAnalysis;
     if (!matchesCorrelationPage(status, page) ||
       status.totalItems + status.totalUnplaced !== snapshot.records.length + snapshot.entries.length) return null;
+    // Standalone log entries have their own positions outside the submitted record array.
+    const outsideRecords = (ordinal: number | undefined) =>
+      ordinal !== undefined && snapshot.records[ordinal] === undefined;
+    if (page.items.some(({ origin }) => origin.kind === "event" && outsideRecords(origin.inputOrdinal)) ||
+      page.unplacedPreview.some(({ origin, logInput }) => origin.kind === "event"
+        ? outsideRecords(origin.inputOrdinal)
+        : logInput?.kind === "record" && outsideRecords(logInput.ordinal))) return null;
     // A matching total can still substitute a Windows event for a text log.
     // Any remaining Windows events must fit the unseen part of the unplaced list.
     const visibleCount = countWindowsEvents(snapshot.records, sourceMode);
@@ -507,19 +513,31 @@ export function EventLogWorkspace() {
       return markdown;
     };
   }, [linkAnalysis, sourceMode, remoteMachine, loadGeneration, visibleInput, reportChannels]);
-  const showTableLinks = activeView === "table" && columnOrder.includes("links");
+  const showTableLinks = activeView === "table" && columnOrder.includes("links") && Boolean(linkAnalysis?.visibleCount);
+  const needsCorrelation = activeView === "correlation" || showTableLinks;
   const linkScope = useMemo(() => {
-    if (!showTableLinks || !linkAnalysis) return null;
+    if (!needsCorrelation || !linkAnalysis) return null;
     const { snapshot, visibleCount } = linkAnalysis;
-    if (!visibleCount) return null;
     return {
       visibleCount, visibleTextCount: snapshot.records.length - visibleCount,
       loadedCount: countWindowsEvents(records, sourceMode), textLogCount: snapshot.entries.length,
       ...(snapshot.logsScoped ? { textLogsScoped: true as const } : {}),
     };
-  }, [linkAnalysis, records, showTableLinks, sourceMode]);
+  }, [linkAnalysis, records, needsCorrelation, sourceMode]);
+  const correlationPending = timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis);
+  const correlationError = analysisError ?? (currentAnalysis && !linkAnalysis
+    ? "The analysis reply does not match this session or its inputs." : null);
+  const buildFailure = useMemo(() => correlationError === null ? null : {
+    error: correlationError,
+    retry: () => {
+      setAnalysisError(null);
+      setTimelinePending(true);
+      setAnalysisAttempt((attempt) => attempt + 1);
+    },
+  }, [correlationError]);
   const linkData = useEvtxCorrelation({
-    enabled: linkScope !== null, needItems: true, scope: linkScope, pending: timelinePending,
+    enabled: needsCorrelation, needItems: true, scope: linkScope, pending: correlationPending,
+    buildFailure: correlationPending ? null : buildFailure,
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,
   });
@@ -534,12 +552,12 @@ export function EventLogWorkspace() {
     linkData.builtFor === sessionKeyOf(linkAnalysis.status) &&
     linkData.inputRecords === linkAnalysis.snapshot.records;
   const tableLinks = useMemo(() => {
-    if (!linkScope || !linksAreCurrent || linkData.stage !== "ready" || !linkData.hasItems) return undefined;
+    if (!showTableLinks || !linksAreCurrent || linkData.stage !== "ready" || !linkData.hasItems) return undefined;
     return linkCountsByRecord(linkData.linkPartners, linkData.origins, buildOriginIndex(records, linkData.inputRecords), {
       records, edgeInputComplete: linkData.edges.complete, scanComplete: linkData.scan.state === "complete",
       gaps: linkData.gaps,
     });
-  }, [linksAreCurrent, linkData, linkScope, records]);
+  }, [linksAreCurrent, linkData, showTableLinks, records]);
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
     members: ReadonlySet<EvtxRecord>;
@@ -611,10 +629,9 @@ export function EventLogWorkspace() {
       pump.publishedSessionId = null;
     }
 
-    setDiagnosisError(null);
+    setAnalysisError(null);
     setAnalysis(null);
     setLinks(undefined);
-    setTimelineError(null);
     // Chain counts come from the analysis session just discarded. Phase 10 publishes the next
     // ones through evtx-status-summary once it has built the chain model; until the new session
     // is named below, the store holds none.
@@ -704,10 +721,7 @@ export function EventLogWorkspace() {
           const message =
             error instanceof Error ? error.message : String(error);
           setTimelinePending(false);
-          setDiagnosisError(
-            `Operational diagnosis could not be built: ${message}`,
-          );
-          setTimelineError(`Unified timeline could not be built: ${message}`);
+          setAnalysisError(message);
         })
         .finally(() => {
           pump.running = false;
@@ -717,6 +731,7 @@ export function EventLogWorkspace() {
 
     schedule();
   }, [
+    analysisAttempt,
     analysisRecords,
     diagnosisCoverageGaps,
     analysisEntries,
@@ -787,8 +802,7 @@ export function EventLogWorkspace() {
           }
           status={analysisStatus}
           initialPage={initialTimelinePage}
-          disputedRows={linksAreCurrent && linkData.unplacedList?.items === initialTimelinePage?.unplacedPreview
-            ? linkData.unplacedList?.disputedRows : undefined}
+          disputedArchiveOrdinals={disputedArchiveOrdinals}
           loadPage={loadTimelinePage}
           inputRecords={currentAnalysis?.snapshot.records}
           inputEntries={currentAnalysis?.snapshot.entries}
@@ -889,7 +903,18 @@ export function EventLogWorkspace() {
       render: () => <EvtxSwimlaneView records={contextRecords} loading={isLoading} />,
     },
     charts: { keepAlive: false, render: renderChartsView },
-    correlation: { keepAlive: false, render: () => <ViewPlaceholder view="correlation" /> },
+    correlation: {
+      keepAlive: false,
+      render: () => (
+        <EvtxCorrelationProvider value={linkData}>
+          <EvtxCorrelationView messageSource={linkAnalysis && linksAreCurrent && linkData.builtFor ? {
+            key: linkData.builtFor,
+            records: linkAnalysis.snapshot.records,
+            entries: linkAnalysis.snapshot.entries,
+          } : undefined} />
+        </EvtxCorrelationProvider>
+      ),
+    },
   };
 
   // The one polite live region for newly reported gaps, whichever surface shows them. It is the
@@ -1120,7 +1145,7 @@ export function EventLogWorkspace() {
               navigationRecords={activeView === "grouped" ? groupedRecords : analysisRecords}
               scopeLogCount={analysisEntries.length}
               sourceScoped={sourceScoped}
-              pending={timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis)}
+              pending={correlationPending}
               error={diagnosisError}
               summaryCoverageInput={currentAnalysis?.coverageInput ?? null}
             />
