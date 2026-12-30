@@ -7,7 +7,7 @@
  */
 import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { tokens } from "@fluentui/react-components";
 import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import { contrastRatio } from "../../lib/color-contrast";
@@ -40,6 +40,13 @@ import {
 
 const rid = (n: number) => `source4:Live|machine10:DESKTOP-01|channel6:System|record${n}`;
 const T0 = Date.UTC(2026, 9, 6, 10, 20, 0);
+
+function pinAxisClock(now = T0) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(now);
+}
+
 const VIEW = { edgeInputComplete: true, narrowed: false, gaps: classifyCoverageGaps([], 0) };
 const SIZES = correlationSizes(14);
 
@@ -296,6 +303,7 @@ describe("the lanes and markers", () => {
     [300, [0, 2, 4]],
     [640, [0, 1, 2, 3, 4]],
   ] as const)("fits large clocks on a %i px lane axis without moving ticks", (width, indices) => {
+    pinAxisClock();
     const measured = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
     try {
       const plot = exactPlot();
@@ -308,6 +316,7 @@ describe("the lanes and markers", () => {
   });
 
   it("draws five axis ticks in the chosen time zone", () => {
+    pinAxisClock();
     const plot = exactPlot();
     draw(plot);
     const ticks = Array.from((document.querySelector("[data-axis]") as HTMLElement).children).map((n) => n.textContent);
@@ -931,7 +940,27 @@ describe("lane geometry at a measured width", () => {
     expect(new Set(labels).size).toBe(5);
   });
 
+  it("names the full date and seconds on each prior-year tick within one UTC day", () => {
+    pinAxisClock(Date.UTC(2027, 1, 1, 12));
+    drawAt(exactPlot({ window: { startMs: T0, endMs: T0 + 4 * 60_000 } }), 1_200);
+    const labels = Array.from(document.querySelectorAll("[data-axis] > span"), (tick) => tick.textContent);
+    expect(labels).toEqual([20, 21, 22, 23, 24].map((minute) => `Oct 6 2026 10:${minute}:00`));
+  });
+
+  it("keeps the prior-year date and three UTC clocks at their original positions on a 200 px axis", () => {
+    pinAxisClock(Date.UTC(2027, 1, 1, 12));
+    drawAt(exactPlot({ window: { startMs: T0, endMs: T0 + 4 * 60_000 } }), 200);
+    const figure = within(screen.getByRole("figure"));
+    expect(figure.getByText(/Oct 6 2026/)).toBeVisible();
+    for (const [left, clock] of [["0%", "10:20:00"], ["50%", "10:22:00"], ["100%", "10:24:00"]] as const) {
+      const tick = figure.getByText(clock, { selector: "[data-axis] > span" });
+      expect(tick).toBeVisible();
+      expect(tick.style.left).toBe(left);
+    }
+  });
+
   it("shows each distinct UTC clock once at the endpoints of a 1 ms window", () => {
+    pinAxisClock();
     drawAt(exactPlot({ window: { startMs: T0, endMs: T0 + 1 } }), 1_200);
     const ticks = Array.from(document.querySelectorAll<HTMLElement>("[data-axis] > span"), (tick) =>
       [tick.style.left, tick.textContent],
