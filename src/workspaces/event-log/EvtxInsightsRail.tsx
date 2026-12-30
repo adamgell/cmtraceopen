@@ -42,7 +42,7 @@ import type { DiagnosisFinding, DiagnosisSummary, EvtxRecord } from "./types";
 interface EvtxInsightsRailProps {
   /** Validated timeline session for the submitted records, in their original order. */
   contextStatus?: DetailContextStatus | null;
-  disputedArchiveOrdinals?: ReadonlySet<number>;
+  disputedOrdinals?: ReadonlySet<number>;
   summary: DiagnosisSummary | null;
   /** The visible records the summary was built from. */
   records: readonly EvtxRecord[];
@@ -114,7 +114,7 @@ function Count({ value, size, color }: { value: number; size: number; color: str
 
 export function EvtxInsightsRail({
   contextStatus = null,
-  disputedArchiveOrdinals,
+  disputedOrdinals,
   summary,
   records,
   navigationRecords = records,
@@ -199,6 +199,7 @@ export function EvtxInsightsRail({
   if (error || (!summary && !pending)) lastBuildRef.current = null;
   const shown = summary || (pending && !error) ? lastBuildRef.current : null;
   const shownSummary = shown?.summary ?? null;
+  const shownDisputes = shown?.summary === summary && shown.records === records ? disputedOrdinals : undefined;
   const updating = pending || isLoading || (shown !== null && shown.records !== records);
 
   // Throttle the cards and Same ID series. Details navigation follows the grid immediately.
@@ -340,7 +341,7 @@ export function EvtxInsightsRail({
           scopeTextCount={shown?.scopeTextCount ?? 0}
           scopeLogCount={shown?.scopeLogCount ?? 0}
           loadedCount={shown?.loadedCount}
-          disputedArchiveOrdinals={shown?.summary === summary && shown.records === records ? disputedArchiveOrdinals : undefined}
+          disputedArchiveOrdinals={shownDisputes}
           onShowArchiveRecord={showArchiveRecord}
           onFilterToFinding={filterToFinding}
           onFilterToEventId={filterToEventId}
@@ -363,6 +364,7 @@ export function EvtxInsightsRail({
               focusRequest.current = { findings, index: findings.indexOf(finding) };
             }}
             contextStatus={shown && !updating ? contextStatus : null}
+            disputedOrdinals={shownDisputes}
             submittedRecords={updating ? NO_RECORDS : shown?.records}
           />
         </div>

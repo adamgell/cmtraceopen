@@ -97,6 +97,7 @@ export function bindDetailContext(
   submitted: readonly EvtxRecord[],
   selectedRecord: EvtxRecord | null,
   displayable: Displayable,
+  disputedOrdinals?: ReadonlySet<number>,
 ) {
   if (!window || window.sessionKey !== sessionKey || !selectedRecord ||
     selectedRecord.timestampEpoch !== window.centerMs) return null;
@@ -109,7 +110,8 @@ export function bindDetailContext(
   const passedCenter = !window.hasUnreadGap && last && last.timestampMs > window.centerMs;
   let candidate: TimelineItem | null = null;
   if ((window.complete || window.centerComplete || passedCenter) &&
-    submitted.lastIndexOf(selectedRecord) === ordinal && !window.offCenterEventOrdinals?.has(ordinal)) {
+    submitted.lastIndexOf(selectedRecord) === ordinal && !window.offCenterEventOrdinals?.has(ordinal) &&
+    !disputedOrdinals?.has(ordinal)) {
     if (selectedRecord.originKind === "log") {
       candidate = archivedCenterItem(window, submitted, ordinal);
     } else {
