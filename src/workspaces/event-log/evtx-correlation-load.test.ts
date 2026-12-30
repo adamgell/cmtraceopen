@@ -15,10 +15,13 @@ import type {
   EventLogAnalysisTimelinePage,
 } from "../../lib/commands";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
+import { recordFor } from "./evtx-correlation-test-fixtures";
 import { classifyCoverageGaps, gapsClearCompleteness } from "./evtx-correlation-gaps";
 import {
   CORRELATION_EDGE_PAGE_SIZE,
   CorrelationLoadCancelled,
+  conflictingOriginIds,
+  type OrdinalOwner,
   edgeEndpointIds,
   knownTotal,
   loadAnalysisEdges,
@@ -684,6 +687,40 @@ describe("a reply that arrives after the load was superseded is never returned",
   });
 });
 
+it.each([[0, 41], [41, 0]])("remembers placed PID %i across a missing PID before %i", (first, last) => {
+  const owners = new Map<number, OrdinalOwner>();
+  const disputed = new Set<number>();
+  const submitted = [{ ...recordFor(1), computer: "HOST", eventId: 100, timestampEpoch: 0 }];
+  for (const processId of [first, null, last]) {
+    const item = itemAt(0);
+    if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+    item.origin.inputOrdinal = 0;
+    item.origin.processId = processId;
+    const result = conflictingOriginIds([item], [], [], undefined, disputed, owners, submitted);
+    expect(result.disputedIds).toEqual(new Set(processId === last ? ["item-0"] : []));
+    expect(disputed).toEqual(new Set(processId === last ? [0] : []));
+  }
+});
+
+it.each([
+  { submittedPid: null, reads: [[0, false], [null, false], [41, true]] },
+  { submittedPid: 41, reads: [[0, true], [null, true]] },
+  { submittedPid: 0, reads: [[0, false], [null, false], [0, false]] },
+] as const)("retains untimed PID evidence across reads with submitted PID $submittedPid", ({ submittedPid, reads }) => {
+  const owners = new Map<number, OrdinalOwner>();
+  const disputed = new Set<number>();
+  const submitted = [{ ...recordFor(1), computer: "HOST", eventId: 100, timestampEpoch: null, processId: submittedPid }];
+  const { origin, message } = itemAt(0);
+  if (origin.kind !== "event") throw new Error("Expected an event fixture");
+  for (const [processId, veto] of reads) {
+    const row = { origin: { ...origin, inputOrdinal: 0, processId }, message, reason: "missingTimestamp" as const };
+    const result = conflictingOriginIds([], [row], [], undefined, disputed, owners, submitted);
+    expect.soft(result.disputedIds).toEqual(new Set(veto ? ["item-0"] : []));
+    expect.soft(disputed).toEqual(new Set(veto ? [0] : []));
+    expect.soft(result.disputedRows.has(row)).toBe(veto);
+  }
+});
+
 describe("loadLinkedItems", () => {
   it("looks up distant endpoints at the same revision and reports missing IDs", async () => {
     const session = new FakeSession({ itemCount: 100_001, edgeCount: 0, revision: 7 });
@@ -866,12 +903,12 @@ describe("loadLinkedItems", () => {
       expect(session.originCalls).toHaveLength(1);
     });
 
-    it.each([{ provider: "AnotherProvider" }, { inputOrdinal: 2 }])(
+    it.each([{ provider: "AnotherProvider" }, { inputOrdinal: 2 }, { processId: 42 }, { processId: 0 }])(
       "rejects a same-count preview substitution with %j before retaining any result", async (change) => {
         const session = new FakeSession({ itemCount: 2_500, edgeCount: 0 });
         const item = requireFixture(session.items[1]);
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
-        const origin = { ...item.origin, inputOrdinal: 1 };
+        const origin = { ...item.origin, inputOrdinal: 1, processId: 41 };
         session.items[1] = { ...item, origin };
         session.failOrigins.set(0, (page) => ({
           ...page, items: [{ ...item, origin: { ...origin, ...change } }],
@@ -887,6 +924,24 @@ describe("loadLinkedItems", () => {
         expect(session.originCalls).toHaveLength(1);
       },
     );
+
+    it.each([
+      [41, 41], [0, 0], [null, 41], [41, null], [null, null],
+    ] as const)("accepts preview PID %s and preserves lookup PID %s", async (preview, lookup) => {
+      const session = new FakeSession({ itemCount: 2, edgeCount: 0 });
+      const item = requireFixture(session.items[0]);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const origin = { ...item.origin, inputOrdinal: 0, processId: preview };
+      session.items[0] = { ...item, origin };
+      const initialPage = session.page(0, 1);
+      session.items[0] = { ...item, origin: { ...origin, processId: lookup } };
+      const loaded = await fromSession(session, [origin.stableId], { initialPage });
+      expect(session.originCalls).toHaveLength(1);
+      expect(loaded).toMatchObject({
+        complete: true, checkedIds: 1, pendingIds: [],
+        items: [{ origin: { inputOrdinal: 0, processId: lookup } }],
+      });
+    });
 
     function splitPreviewPair(secondOrdinal: number) {
       const { session, first, id } = duplicateSession(1);
