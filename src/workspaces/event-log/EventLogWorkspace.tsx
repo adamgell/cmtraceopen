@@ -531,8 +531,11 @@ export function EventLogWorkspace() {
     };
   }, [linkAnalysis, sourceMode, remoteMachine, loadGeneration, visibleInput, reportChannels]);
   const showTableLinks = activeView === "table" && columnOrder.includes("links") && Boolean(linkAnalysis?.visibleCount);
-  const showRailChains = useEvtxLayoutStore((s) => s.panels.insights && s.railTab === "chains");
-  const needsCorrelation = activeView === "correlation" || showTableLinks || showRailChains;
+  const visibleRailTab = useEvtxLayoutStore((s) => s.panels.insights ? s.railTab : null);
+  const needItems = activeView === "correlation" || showTableLinks || visibleRailTab === "chains";
+  // Insights can use a complete first reply or edges already loaded for this revision.
+  const needsCorrelation = needItems || (visibleRailTab === "insights" && linkAnalysis !== null &&
+    linkAnalysis.status.totalEdges > 0);
   const linkScope = useMemo(() => {
     if (!needsCorrelation || !linkAnalysis) return null;
     const { snapshot, visibleCount } = linkAnalysis;
@@ -554,7 +557,7 @@ export function EventLogWorkspace() {
     },
   }, [correlationError]);
   const linkData = useEvtxCorrelation({
-    enabled: needsCorrelation, needItems: true, scope: linkScope, pending: correlationPending,
+    enabled: needsCorrelation, needItems, allowEdgePaging: needItems, scope: linkScope, pending: correlationPending,
     buildFailure: correlationPending ? null : buildFailure,
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,

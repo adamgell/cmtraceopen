@@ -21,7 +21,6 @@ import { CoverageClaimsProvider } from "./evtx-coverage-claims";
 import { coverageInputKeys } from "./evtx-coverage";
 import { DETAIL_RENDER_CAP, OUTCOME_LABELS, EventDiagnosisPanel } from "./EventDiagnosisPanel";
 import type {
-  DiagnosisCorrelationEdge,
   DiagnosisCoverageGap,
   DiagnosisFinding,
   DiagnosisSummary,
@@ -263,9 +262,8 @@ describe("EventDiagnosisPanel", () => {
     expect(screen.getByTestId("overview-counts")).toHaveTextContent(
       "1 actionable finding, 1 source coverage gap",
     );
-    expect(screen.getByRole("region", { name: "Correlations" })).toHaveTextContent(
-      "1 correlation",
-    );
+    expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open correlation view" })).toBeNull();
     expect(screen.getByText("Issues detected")).toBeTruthy();
     expect(screen.getByText("Evidence contains confirmed operational failure(s).")).toBeTruthy();
   });
@@ -866,44 +864,46 @@ describe("EventDiagnosisPanel", () => {
   });
 
   describe("correlation summary", () => {
-    it("reports the authoritative total with a per-status breakdown of the preview", () => {
-      render(<EventDiagnosisPanel summary={summary} />);
+    it.each([1, 849])("keeps diagnosis-only relations in details when the overview reports %i", (correlationCount) => {
+      render(<EventDiagnosisPanel summary={{ ...summary, overview: { ...summary.overview, correlationCount } }} />);
+      expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
+      const details = within(expand("Show diagnosis details"));
+      expect(details.getByText("Correlation: candidate (candidateIdentifier) event-1 → text-1")).toBeVisible();
+      expect(details.getByText("Correlation evidence: event-1 activityId=activity-1")).toBeVisible();
+    });
+
+    it("shows the timeline breakdown alongside a bounded diagnosis preview", () => {
+      render(<EventDiagnosisPanel
+        summary={{ ...summary, overview: { ...summary.overview, correlationCount: 849 } }}
+        chainCounts={{ exact: 2, candidate: 3, ambiguous: 4, coverageBlocked: 0 }}
+      />);
       const card = screen.getByRole("region", { name: "Correlations" });
-      expect(card).toHaveTextContent("1 correlation");
+      expect(card).toHaveTextContent("2 exact · 3 candidate · 4 ambiguous");
+      expect(card).not.toHaveTextContent(/849|Showing the first|coverage blocked/);
+      expect(within(card).getByRole("button", { name: "Open correlation view" })).toBeVisible();
       expect(within(card).queryByRole("button", { name: "Review unplaced lines" })).toBeNull();
-      expect(card).toHaveTextContent("0 exact \u00b7 1 candidate \u00b7 0 ambiguous");
     });
 
-    it("says when the breakdown covers only a preview and states no correlation total", () => {
-      render(
-        <EventDiagnosisPanel
-          summary={{ ...summary, overview: { ...summary.overview, correlationCount: 849 } }}
-        />,
-      );
+    it("keeps the verified unplaced line when incomplete timeline counts are withheld", () => {
+      const line = "1 log line could not be placed: no timestamp";
+      render(<EventDiagnosisPanel summary={summary} chainCounts={null} unplacedLine={line} />);
       const card = screen.getByRole("region", { name: "Correlations" });
-      expect(card).toHaveTextContent("Showing the first 1 of 849 relations");
-      expect(card).not.toHaveTextContent(/849 correlations/);
+      expect(card).toHaveTextContent(line);
+      expect(card).not.toHaveTextContent(/exact|candidate|ambiguous|coverage blocked|1 correlation/);
+      expect(within(card).getByRole("button", { name: "Review unplaced lines" })).toBeVisible();
+      expect(within(card).queryByRole("button", { name: "Open correlation view" })).toBeNull();
     });
 
-    it("never counts a coverage-blocked relation as a correlation", () => {
-      const edge = (status: DiagnosisCorrelationEdge["status"], id: string) => ({
-        ...summary.correlations[0],
-        status,
-        left: id,
-      });
-      render(
-        <EventDiagnosisPanel
-          summary={{
-            ...summary,
-            correlations: [edge("exact", "a"), edge("coverageBlocked", "b"), edge("coverageBlocked", "c")],
-            overview: { ...summary.overview, correlationCount: 3 },
-          }}
-        />,
-      );
+    it("separates coverage-blocked rows and holds navigation while the list catches up", () => {
+      render(<EventDiagnosisPanel summary={summary} unplacedListUpdating
+        chainCounts={{ exact: 1, candidate: 0, ambiguous: 0, coverageBlocked: 2 }}
+        unplacedLine="1 log line could not be placed: no timestamp"
+      />);
       const card = screen.getByRole("region", { name: "Correlations" });
-      expect(card).toHaveTextContent(/^Correlations1 correlation1 exact/);
+      expect(card).toHaveTextContent("1 exact · 0 candidate · 0 ambiguous");
       expect(card).toHaveTextContent("2 coverage blocked");
       expect(card).not.toHaveTextContent("3 correlations");
+      expect(within(card).queryByRole("button")).toBeNull();
     });
   });
 
@@ -1116,14 +1116,18 @@ describe("EventDiagnosisPanel", () => {
       },
     };
 
-    it("dims every one of them and clears the marks when the build lands", () => {
-      const { rerender } = render(<EventDiagnosisPanel summary={bounded} updating />);
+    it("dims retained diagnosis counts and withdraws chain counts until the build lands", () => {
+      const chainCounts = { exact: 1, candidate: 2, ambiguous: 0, coverageBlocked: 0 };
+      const { rerender } = render(<EventDiagnosisPanel summary={bounded} chainCounts={chainCounts} updating />);
       busy(screen.getByText(/Coverage gaps/, { selector: "summary" }).closest("details"));
-      busy(screen.getByRole("region", { name: "Correlations" }));
+      expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Open correlation view" })).toBeNull();
       busy(screen.getByText("2 actionable findings omitted."));
       busy(screen.getByText(/Show diagnosis details/, { selector: "summary" }).closest("details"));
 
-      rerender(<EventDiagnosisPanel summary={bounded} />);
+      rerender(<EventDiagnosisPanel summary={bounded} chainCounts={chainCounts} />);
+      expect(screen.getByRole("region", { name: "Correlations" })).toHaveTextContent("1 exact · 2 candidate · 0 ambiguous");
+      expect(screen.getByRole("button", { name: "Open correlation view" })).toBeVisible();
       for (const element of [
         screen.getByText(/Coverage gaps/, { selector: "summary" }).closest("details"),
         screen.getByRole("region", { name: "Correlations" }),
@@ -1155,11 +1159,9 @@ describe("EventDiagnosisPanel", () => {
       ]) {
         expect(effectiveOpacity(screen.getByText(text)), text).toBeCloseTo(0.6, 5);
       }
-      const card = screen.getByRole("region", { name: "Correlations" });
-      const preview = within(card).getByText(
-        (_, el) => el?.textContent?.replace(/\s+/g, " ").trim() === "Showing the first 1 of 5 relations",
-      );
-      expect(effectiveOpacity(preview)).toBeCloseTo(0.6, 5);
+      const evidence = screen.getByText("Correlation evidence: event-1 activityId=activity-1");
+      expect(effectiveOpacity(evidence)).toBeCloseTo(0.6, 5);
+      expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
       // The rows inside a stale disclosure carry no dimming of their own.
       expect(screen.getByText("3 coverage gaps omitted.").style.opacity).toBe("");
       expect(screen.getByText("2 actionable findings omitted.").style.opacity).toBe("0.6");

@@ -191,6 +191,7 @@ export function makeCounts(options: DataOptions): NonNullable<EvtxCorrelationDat
       error: null,
       ...options.edgeState,
     },
+    gaps: options.gaps ?? CLEAR_GAPS,
     linkPartners: linkPartnerCounts(model.linkedPairs),
     updating: options.updating ?? false,
   };

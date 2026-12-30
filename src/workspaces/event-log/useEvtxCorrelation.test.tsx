@@ -1758,7 +1758,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
           },
         },
       });
-      const { result } = renderHook(() => useEvtxCorrelation(props));
+      const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
       await waitFor(() => expect(result.current.stage).toBe("ready"));
       expect(result.current.edges).toMatchObject({ complete: true, loaded: 2 });
       expect(result.current.gaps.originIds).toEqual(new Set(["item-4", "item-5"]));
@@ -1788,6 +1788,13 @@ describe("items (the Correlation view and the Chains tab)", () => {
       };
       expectPartial();
       const calls = session.originCalls.length;
+      rerender({ ...props, needItems: false, allowEdgePaging: false });
+      await act(async () => undefined);
+      expect(session.originCalls).toHaveLength(calls);
+      rerender(props);
+      await act(async () => undefined);
+      expect(session.originCalls).toHaveLength(calls);
+      expectPartial();
       act(() => result.current.retry());
       await waitFor(() => {
         expect(session.originCalls.length).toBeGreaterThan(calls);
@@ -1796,6 +1803,50 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(session.edgeCalls).toHaveLength(1);
       expectPartial();
     });
+
+    it.each(["origin", "source"] as const)(
+      "retries a failed %s lookup after a counts-only interval", async (kind) => {
+        const session = new FakeSession({
+          itemCount: 4, pairs: [[2, 3]], previewEdges: 0,
+          ...(kind === "source" ? { gaps: [fanOut("item-0")], totalCoverageGaps: 2 } : {}),
+        });
+        if (kind === "origin") session.failOriginReplies.remaining = 3;
+        let sourceCalls = 0;
+        const active = session.props({
+          needItems: true, initialPage: session.page(0, 1),
+          deps: {
+            ...session.deps(),
+            queryGapSources: async (sessionId, revision, offset) => {
+              if (++sourceCalls <= 3) throw new Error("Source page unavailable");
+              return { sessionId, revision, offset, totalSources: 2, sources: [{ source: "item-1" }] };
+            },
+          },
+        });
+        const { result, rerender } = renderHook((props: UseEvtxCorrelationOptions) => useEvtxCorrelation(props), {
+          initialProps: active,
+        });
+        await waitFor(() => expect(result.current.stage).toBe("ready"));
+        const reads = () => [session.edgeCalls.length, session.originCalls.length, sourceCalls];
+        const failed = kind === "origin" ? [1, 3, 0] : [1, 1, 3];
+        expect(reads()).toEqual(failed);
+        if (kind === "origin") expect(result.current.scan.stoppedBy).toBe("error");
+        else expect(result.current.gaps).toMatchObject({ previewCut: true, sourceLoadFailed: true });
+
+        rerender({ ...active, needItems: false, allowEdgePaging: false });
+        await act(async () => undefined);
+        expect(reads()).toEqual(failed);
+        expect(result.current.counts?.edges.complete).toBe(true);
+        rerender(active);
+        await waitFor(() => {
+          expect(reads()).toEqual(kind === "origin" ? [1, 4, 0] : [1, 2, 4]);
+          expect(result.current.stage).toBe("ready");
+        });
+        expect(result.current.scan.state).toBe("complete");
+        expect(result.current.gaps.previewCut).toBe(false);
+        expect(result.current.itemsById.has("item-3")).toBe(true);
+        if (kind === "source") expect(result.current.origins?.has("item-1")).toBe(true);
+      },
+    );
 
     it("retries failed gap sources while retaining the known pair", async () => {
       const session = new FakeSession({

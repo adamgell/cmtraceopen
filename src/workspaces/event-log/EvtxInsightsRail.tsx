@@ -162,6 +162,16 @@ export function EvtxInsightsRail({
 
   const activeTab = railTab;
   const chainCount = chains?.count ?? null;
+  const data = chains?.data;
+  const counts = data?.counts;
+  const budgetLimited = data?.stage === "ready" && data.scan.state === "incomplete" && data.scan.stoppedBy === "budget";
+  // Complete edge counts can precede the list or outlive a budget-limited item scan.
+  const summaryModel = data?.stage === "edgesOnly" || data?.stage === "scanning" ||
+    (budgetLimited && chains?.model != null && !data.updating && data.scan.error === null && counts?.builtFor === data.builtFor)
+    ? data.error === null && counts && !counts.updating && counts.edges.complete &&
+      counts.edges.error === null && counts.model.edgeInputComplete &&
+      !counts.gaps.global && !counts.gaps.previewCut ? counts.model : null
+    : chains?.canCount ? chains.model : null;
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
@@ -347,8 +357,9 @@ export function EvtxInsightsRail({
       >
         <EventDiagnosisPanel
           summary={shownSummary}
+          chainCounts={sameSummary && summaryModel && summaryModel.totalCount > 0 ? summaryModel.counts : null}
           unplacedLine={unplacedLine}
-          unplacedListUpdating={unplacedListUpdating}
+          unplacedListUpdating={unplacedListUpdating || budgetLimited}
           records={insightsActive ? shown?.records : undefined}
           chartRecords={cardRecords}
           updating={updating}
