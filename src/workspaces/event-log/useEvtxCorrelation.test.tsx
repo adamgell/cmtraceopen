@@ -556,6 +556,47 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.origins?.get("item-1")).toEqual(failure.origin);
   });
 
+  it.each([
+    [0, 41, false], [0, 41, true], [41, 0, false], [41, 0, true],
+    [0, null, false], [0, null, true], [0, 0, false],
+  ] as const)("checks repeated placed process IDs %s and %s at one position (reversed: %s)", async (pid, other, reversed) => {
+    const { buildOriginIndex, soleRecordForOrigin } = await import("./evtx-origin-record");
+    const { linkCountsByRecord, recordLinkStatus } = await import("./evtx-origin-links");
+    const { scopeForChain } = await import("./evtx-origin-scope");
+    const session = new FakeSession({ itemCount: 2, pairs: [[0, 1]] });
+    const records = session.items.map(({ origin, timestampMs }, index) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = index;
+      if (index === 1) origin.processId = pid;
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId,
+        timestampEpoch: timestampMs, processId: origin.processId };
+    });
+    const first = requireFixture(session.items[1]);
+    if (first.origin.kind !== "event") throw new Error("Expected an event fixture");
+    const copy: TimelineItem = { ...first, origin: { ...first.origin, processId: other } };
+    first.severity = "error"; // The matching occurrence wins display preference in either order.
+    session.items.splice(reversed ? 1 : 2, 0, copy);
+    const props = session.props({ needItems: true, inputRecords: records });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(session.originCalls).toEqual([]);
+    const data = result.current;
+    const index = buildOriginIndex(records, data.inputRecords);
+    const links = linkCountsByRecord(data.linkPartners, data.origins, index, {
+      records, edgeInputComplete: data.edges.complete, scanComplete: true, gaps: data.gaps,
+    });
+    const conflict = other !== null && other !== pid;
+    expect(recordLinkStatus(links, requireFixture(records[0]))).toMatchObject({ kind: "linked", count: 1 });
+    expect.soft(recordLinkStatus(links, requireFixture(records[1])).kind).toBe(conflict ? "unknown" : "linked");
+    const scope = scopeForChain(requireFixture(data.model?.chains[0]), data.origins, index,
+      { edgeInputComplete: data.edges.complete });
+    expect.soft(scope.records).toEqual(conflict ? [records[0]] : records);
+    expect(data.itemsById.get("item-1")?.origin).toEqual(first.origin);
+    const origin = data.origins?.get("item-1");
+    const original = !Array.isArray(origin) && origin?.kind === "event" ? soleRecordForOrigin(origin, index) : null;
+    expect.soft(original).toBe(conflict ? null : records[1]);
+  });
+
   it.each([false, true])("leaves a shared ID unresolved when providers disagree (reversed: %s)", async (reversed) => {
     const session = new FakeSession({ itemCount: 4, pairs: [[1, 3]] });
     const first = itemAt(1);
@@ -608,6 +649,39 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(unplaced.unplacedListComplete).toBe(true);
     expect(unplaced.unplacedIds.has("item-1")).toBe(false);
     expect(unplaced.unplacedIds.has("item-20")).toBe(true);
+  });
+
+  it.each([0, 41, null])("respects preview process ID %s when the completed lookup omits it", async (processId) => {
+    const { buildOriginIndex } = await import("./evtx-origin-record");
+    const { linkCountsByRecord, recordLinkStatus } = await import("./evtx-origin-links");
+    const { scopeForChain } = await import("./evtx-origin-scope");
+    const session = new FakeSession({ itemCount: 2, pairs: [[0, 1]] });
+    const records = session.items.map(({ origin, timestampMs }, index) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = index;
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId,
+        timestampEpoch: timestampMs, processId: index === 0 ? 41 : null };
+    });
+    const first = requireFixture(session.items[0]);
+    if (first.origin.kind !== "event") throw new Error("Expected an event fixture");
+    const initialPage = {
+      ...session.page(0, 1),
+      items: [{ ...first, origin: { ...first.origin, processId } }],
+    };
+    const props = session.props({ needItems: true, inputRecords: records, initialPage });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(session.originCalls).toHaveLength(1);
+    const data = result.current;
+    const index = buildOriginIndex(records, data.inputRecords);
+    const links = linkCountsByRecord(data.linkPartners, data.origins, index, {
+      records, edgeInputComplete: data.edges.complete, scanComplete: true, gaps: data.gaps,
+    });
+    expect(recordLinkStatus(links, requireFixture(records[1]))).toMatchObject({ kind: "linked", count: 1 });
+    expect.soft(recordLinkStatus(links, requireFixture(records[0])).kind).toBe(processId === 0 ? "unknown" : "linked");
+    const scope = scopeForChain(requireFixture(data.model?.chains[0]), data.origins, index,
+      { edgeInputComplete: data.edges.complete });
+    expect.soft(scope.records).toEqual(processId === 0 ? [records[1]] : records);
   });
 
   it("looks up the endpoints across a large timeline", async () => {
@@ -951,28 +1025,46 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(scope.references).toEqual([[records[0]], records.slice(1)]);
   });
 
-  it("keeps both legitimate matches after retrying a split origin already in the preview", async () => {
+  it.each([
+    ["preview", null], ["error", 41], ["error", null], ["budget", 41], ["budget", null],
+  ] as const)("preserves position evidence after retrying a split origin (%s, retry PID %s)", async (mode, retryPid) => {
+    const checkPid = mode !== "preview";
+    const budget = mode === "budget";
     const { buildOriginIndex } = await import("./evtx-origin-record");
     const { scopeForChain } = await import("./evtx-origin-scope");
-    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1]] });
+    const session = new FakeSession({
+      itemCount: 3, pairs: budget ? [[0, 1], [1, 0]] : [[0, 1]], previewEdges: budget ? 0 : 1,
+    });
     session.items[2] = itemAt(1);
     const records = session.items.map(({ origin, timestampMs }, index) => {
       if (origin.kind !== "event") throw new Error("Expected an event fixture");
-      origin.inputOrdinal = index;
+      origin.inputOrdinal = checkPid && index === 2 ? 1 : index;
+      if (checkPid && index > 0) origin.processId = retryPid;
       return { ...recordFor(origin.recordId), id: index + 1, computer: "HOST",
-        eventId: origin.eventId, timestampEpoch: timestampMs };
+        eventId: origin.eventId, timestampEpoch: timestampMs, processId: checkPid && index === 1 ? 41 : null };
     });
+    const firstPage = session.items.slice(0, 2);
+    if (checkPid) {
+      const item = requireFixture(session.items[1]);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      firstPage[1] = { ...item, origin: { ...item.origin, processId: 0 } };
+    }
     let interrupted = true;
+    const deps = session.deps();
+    const edgePage = requireFixture(deps.queryEdgePage);
+    const pageBytes = 8 * 1024 * 1024;
     const props = session.props({
-      needItems: true, inputRecords: records, initialPage: session.page(0, 2),
+      needItems: true, inputRecords: records, initialPage: session.page(0, checkPid ? 1 : 2),
       deps: {
-        ...session.deps(),
+        ...deps,
+        // Two full edge pages plus the preview leave less than 8 MiB for the first origin reply.
+        queryEdgePage: async (id, offset) => ({ ...await edgePage(id, offset, 1), serializedBytes: pageBytes }),
         queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
           expect(ids).toEqual(["item-0", "item-1"]);
           const page = { sessionId, revision, offset, occurrenceOffset, notFoundIds: [] };
           if (offset === 0) return {
-            ...page, items: session.items.slice(0, 2), nextOffset: 1, nextOccurrenceOffset: 1,
-            omittedBy: "rows", serializedBytes: 200,
+            ...page, items: interrupted ? firstPage : session.items.slice(0, 2), nextOffset: 1, nextOccurrenceOffset: 1,
+            omittedBy: "rows", serializedBytes: budget && interrupted ? pageBytes : 200,
           };
           expect([offset, occurrenceOffset]).toEqual([1, 1]);
           if (interrupted) throw new Error("split continuation down");
@@ -982,8 +1074,14 @@ describe("items (the Correlation view and the Chains tab)", () => {
       },
     });
     const { result } = renderHook(() => useEvtxCorrelation(props));
-    await waitFor(() => expect(result.current.scan.error).toBe("split continuation down"));
-    expect(result.current.scan.progress).toMatchObject({ checkedIds: 1, retainedItems: 1 });
+    if (budget) {
+      await waitFor(() => expect(result.current.scan.stoppedBy).toBe("budget"));
+      expect(result.current.scan.progress).toMatchObject({ checkedIds: 0, retainedItems: 0 });
+    } else {
+      await waitFor(() => expect(result.current.scan.error).toBe("split continuation down"));
+      expect(result.current.scan.progress).toMatchObject({ checkedIds: 1, retainedItems: 1 });
+    }
+    if (checkPid) expect.soft(result.current.currentDisputedOrdinals?.has(1)).toBe(true);
     interrupted = false;
     act(() => result.current.retry());
     await waitFor(() => expect(result.current.scan.state).toBe("complete"));
@@ -991,9 +1089,15 @@ describe("items (the Correlation view and the Chains tab)", () => {
     const origins = requireFixture(data.origins);
     expect(origins.get("item-0")).toEqual(requireFixture(session.items[0]).origin);
     expect(data.duplicateOriginIds).toEqual(new Set(["item-1"]));
-    expect.soft(origins.get("item-1")).toEqual(session.items.slice(1).map(({ origin }) => origin));
     const scope = scopeForChain(requireFixture(data.model?.chains[0]), origins,
       buildOriginIndex(records, data.inputRecords), { edgeInputComplete: data.edges.complete });
+    if (checkPid) {
+      expect.soft(data.currentDisputedOrdinals?.has(1)).toBe(true);
+      expect.soft(origins.get("item-1")).toMatchObject({ kind: "disputed" });
+      expect.soft(scope.records).toEqual([records[0]]);
+      return;
+    }
+    expect.soft(origins.get("item-1")).toEqual(session.items.slice(1).map(({ origin }) => origin));
     expect.soft(scope.references).toEqual([[records[0]], records.slice(1)]);
     expect.soft(scope.records).toEqual(records);
   });
