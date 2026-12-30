@@ -572,6 +572,31 @@ pub struct UnifiedTimeline {
 }
 
 impl UnifiedTimeline {
+    /// Clear invalid claims before sorting or extending either submitted input.
+    pub fn clear_invalid_input_positions(&mut self) {
+        let records = self.input_record_count;
+        let entries = self.input_entry_count;
+        let check_event = |origin: &mut TimelineOrigin, log: Option<LogInput>| {
+            if let TimelineOrigin::Event { input_ordinal, .. } = origin {
+                *input_ordinal = input_ordinal.filter(|&i| log.is_none() && i < records);
+            }
+        };
+        for item in &mut self.items {
+            check_event(&mut item.origin, None);
+        }
+        for row in &mut self.unplaced {
+            if matches!(row.origin, TimelineOrigin::Log { .. }) {
+                row.log_input = row.log_input.filter(|&input| match input {
+                    LogInput::Record { ordinal } => ordinal < records,
+                    LogInput::Entry { ordinal } => ordinal < entries,
+                });
+            } else {
+                // A conflicting text claim also invalidates the event position.
+                check_event(&mut row.origin, row.log_input.take());
+            }
+        }
+    }
+
     /// True when everything supplied was placed.
     pub fn is_complete(&self) -> bool {
         self.unplaced.is_empty()
@@ -2455,6 +2480,7 @@ fn retain_unplaced_preview(row: &mut UnplacedItem, remaining: &mut usize) {
 
 /// Appends parsed log entries without losing existing placed or unplaced records.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry]) {
+    timeline.clear_invalid_input_positions();
     let first_entry = timeline.input_entry_count;
     timeline.input_entry_count += entries.len();
     let mut placed = std::mem::take(&mut timeline.items);
@@ -2837,8 +2863,8 @@ pub fn merge_projected(
 }
 
 fn merge_ordered(
-    mut items: Vec<TimelineItem>,
-    mut unplaced: Vec<UnplacedItem>,
+    items: Vec<TimelineItem>,
+    unplaced: Vec<UnplacedItem>,
     input_record_count: usize,
     input_entry_count: usize,
     preserve_log_order: bool,
@@ -2879,7 +2905,16 @@ fn merge_ordered(
         }
     }
 
-    items.sort_by(|left, right| {
+    let mut timeline = UnifiedTimeline {
+        input_record_count,
+        input_entry_count,
+        preserve_log_order,
+        items,
+        unplaced,
+        ..UnifiedTimeline::default()
+    };
+    timeline.clear_invalid_input_positions();
+    timeline.items.sort_by(|left, right| {
         left.timestamp_ms
             .cmp(&right.timestamp_ms)
             .then_with(|| projected_cmp(&left.origin, &right.origin))
@@ -2891,15 +2926,10 @@ fn merge_ordered(
                 }
             })
     });
-    unplaced.sort_by(|left, right| projected_cmp(&left.origin, &right.origin));
-    UnifiedTimeline {
-        input_record_count,
-        input_entry_count,
-        preserve_log_order,
-        items,
-        unplaced,
-        ..UnifiedTimeline::default()
-    }
+    timeline
+        .unplaced
+        .sort_by(|left, right| projected_cmp(&left.origin, &right.origin));
+    timeline
 }
 
 /// Converts and merges a slice of log entries, collecting the ones that cannot be placed.
