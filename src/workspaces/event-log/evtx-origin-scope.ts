@@ -53,14 +53,14 @@ export function withholdDisputedOrigins(
     if (record) disputed.push(record);
   }
   const index = buildOriginIndex(disputed);
-  function disputedField(origin: EventOrigin) {
-    if (origin.inputOrdinal !== undefined) return false;
+  function disputedClaim(origin: EventOrigin) {
+    if (origin.inputOrdinal !== undefined) return disputedOrdinals.has(origin.inputOrdinal);
     const result = resolveOriginRecords(origin, index);
     return result.kind === "matches" && result.records.length > 0;
   }
   for (const [id, origin] of origins) {
     const claims = Array.isArray(origin) ? origin : origin.kind === "event" ? [origin] : null;
-    if (claims && (disputedIds.has(id) || claims.some(disputedField))) origins.set(id, { kind: "disputed", claims });
+    if (claims && (disputedIds.has(id) || claims.some(disputedClaim))) origins.set(id, { kind: "disputed", claims });
   }
 }
 

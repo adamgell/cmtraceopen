@@ -15,7 +15,7 @@ import type {
 } from "../../lib/commands";
 import { buildCorrelationChains } from "./evtx-correlation-chains";
 import type { CorrelationLoadDeps } from "./evtx-correlation-load";
-import { recordFor } from "./evtx-correlation-test-fixtures";
+import { recordFor, synthetic } from "./evtx-correlation-test-fixtures";
 import { describeUnplaced, unplacedCopyText } from "./evtx-unplaced";
 import type { EvtxRecord } from "./types";
 import {
@@ -783,6 +783,61 @@ describe("items (the Correlation view and the Chains tab)", () => {
     // The failed lookup returned no evidence about either requested endpoint.
     expect(result.current.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1200", "item-5"]);
   });
+
+  it.each([[false, 3], [true, 3], [false, 2], [true, 2]] as const)(
+    "retains a shifted archive veto from a rejected lookup until revision change (preview %s, position %i)",
+    async (previewB, ordinal) => {
+      const session = new FakeSession({ itemCount: 2, pairs: [], previewEdges: 1 });
+      const events = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        origin.inputOrdinal = inputOrdinal;
+        return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
+      });
+      const b = requireFixture(session.items[1]);
+      const file = "agent.log";
+      const archive = { ...recordFor(7), originKind: "log" as const, eventId: 0, provider: "", computer: "",
+        sourceLabel: file, channel: file };
+      const inputRecords = [...events, archive, { ...archive, id: 8 }];
+      const log = { ...itemAt(2), timestampMs: archive.timestampEpoch, message: archive.message,
+        logInput: { kind: "record" as const, ordinal: 2 },
+        origin: { kind: "log" as const, file, source: file, line: 7, recordId: 7, component: null, machine: null, bundle: null } };
+      const twin = { ...log, logInput: { ...log.logInput, ordinal: 3 } };
+      const id = timelineOriginId(log.origin);
+      session.items.push(log, twin);
+      session.edges.push(synthetic("archive", "item-1", id));
+      const wrong = { ...b, origin: { ...b.origin, inputOrdinal: previewB ? 0 : 99, processId: 41 } };
+      const replies = [[wrong, ordinal === 3 ? twin : log], [b, log], [b, twin]];
+      const positions = new Map([[id, log.logInput]]);
+      const props = (revision: number) => {
+        const counts = { revision, eventItems: 2, logItems: 2 };
+        return session.props({
+          needItems: true, inputRecords, timedLogPositions: revision === 1 ? positions : new Map(),
+          status: { ...session.status(), ...counts }, initialPage: { ...session.page(0, previewB ? 2 : 1), ...counts },
+          deps: { ...session.deps(), queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+            expect([ids, offset, occurrenceOffset]).toEqual([["item-1", id], 0, 0]);
+            return { sessionId, revision, offset, occurrenceOffset, items: requireFixture(replies.shift()),
+              nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null, notFoundIds: [], serializedBytes: 200 };
+          } },
+        });
+      };
+      const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), {
+        initialProps: props(1),
+      });
+      await waitFor(() => expect(previewB ? result.current.scan.error : result.current.error)
+        .toMatch(previewB ? /invalid origin lookup/ : /does not match this session/));
+      expect(result.current.itemsById.has(id)).toBe(false);
+      expect(result.current.currentObservedProcessIds?.size ?? 0).toBe(0);
+      expect([...positions]).toEqual([[id, log.logInput]]);
+      act(() => result.current.retry());
+      await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+      expect(result.current.itemsById.get(id)?.logInput).toEqual(log.logInput);
+      expect.soft(result.current.duplicateOriginIds?.has(id)).toBe(ordinal === 3);
+      rerender(props(2));
+      await waitFor(() => expect(result.current).toMatchObject({ builtFor: `${session.id}:2`, scan: { state: "complete" } }));
+      expect(result.current.itemsById.get(id)?.logInput).toEqual(twin.logInput);
+      expect(result.current.duplicateOriginIds?.has(id)).toBe(false);
+    },
+  );
 
   it.each(["retry", "cancelled", "counts preview"])("keeps a placed owner disputed after a shorter origin retry until the revision changes (%s)", async (change) => {
     const countsOnly = change === "counts preview";

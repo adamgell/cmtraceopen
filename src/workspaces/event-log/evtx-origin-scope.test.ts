@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildOriginIndex } from "./evtx-origin-record";
-import { originLookup, scopeForChain } from "./evtx-origin-scope";
+import { originLookup, scopeForChain, withholdDisputedOrigins } from "./evtx-origin-scope";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem, type TimelineOrigin, type UnplacedItem } from "./unified-timeline";
 
@@ -79,11 +79,20 @@ describe("archive chain record scope", () => {
     expect(scope.counts).toMatchObject({ unresolved: 1, notLoaded: 0 });
   });
 
+  const log: TimelineOrigin = {
+    kind: "log", file: "C:\\Logs\\a.log", component: null, line: 3,
+    source: "a.cpp", machine: null, bundle: null, recordId: 3,
+  };
+
+  it("withholds event position zero when only a later log ID names the dispute", () => {
+    const other = { ...second, stableId: "other" };
+    const lookup = originLookup([placed(first), placed(other)], []);
+    withholdDisputedOrigins(lookup, inputs, new Set([0]), new Set([timelineOriginId(log)]));
+    expect(lookup.get(first.stableId)).toEqual({ kind: "disputed", claims: [first] });
+    expect(lookup.get(other.stableId)).toBe(other);
+  });
+
   it("separates unread and unloaded members, resolves unplaced events and omits text on partial edges", () => {
-    const log: TimelineOrigin = {
-      kind: "log", file: "C:\\Logs\\a.log", component: null, line: 3,
-      source: "a.cpp", machine: null, bundle: null, recordId: 3,
-    };
     const untimed = { ...second, stableId: "untimed" };
     const lookup = originLookup([placed(first), placed(log)], [unplaced(untimed)]);
     const scope = scopeForChain(
