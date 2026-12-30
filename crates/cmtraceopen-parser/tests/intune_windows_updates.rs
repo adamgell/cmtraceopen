@@ -5335,6 +5335,44 @@ fn simultaneous_install_conflict_cannot_establish_a_service_mismatch() {
 }
 
 #[test]
+fn conflicting_error_fields_on_one_download_failure_cannot_choose_a_code() {
+    let scenario = "download-failure";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.retain(|event| event.event_id == 31);
+    assert_eq!(bundle.events.len(), 1);
+    bundle.events[0].named_data.push(IntuneNamedValue {
+        name: "ERRORCODE".into(),
+        value: "0x80070005".into(),
+    });
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(
+            snapshot.update_chain.state,
+            UpdateChainState::DownloadFailed
+        );
+        let tx = &snapshot.update_chain.transactions[0];
+        assert_eq!(tx.state, UpdateTransactionState::DownloadFailed);
+        assert!(tx.error.is_none());
+        let id = format!("{UPDATE_FINDING_PREFIX}/download-failed/{}", tx.key.label());
+        assert_eq!(cited_evidence(&snapshot, &id), ["wu-31"]);
+        let finding = snapshot
+            .findings
+            .iter()
+            .find(|f| f.finding_id == id)
+            .unwrap();
+        for code in ["0x80D02002", "0x80070005"] {
+            assert!(!finding.summary.contains(code));
+            assert!(!finding
+                .recommended_checks
+                .iter()
+                .any(|check| check.contains(code)));
+        }
+        bundle.events[0].named_data.reverse();
+    }
+}
+
+#[test]
 fn a_later_wsus_zero_cannot_resolve_a_download_failure() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_ERROR_CODE, NAMED_UPDATE_GUID,
@@ -8070,6 +8108,47 @@ fn mdm_failure_then_application() -> UpdateEvidenceBundle {
     time.normalized_utc = Some(time.raw_text.clone());
     bundle.events.push(later);
     bundle
+}
+
+fn check_mdm_814_error_fields(extra: &str, expected: Option<&str>) {
+    let mut bundle = mdm_failure_then_application();
+    bundle.events.truncate(1);
+    bundle.events[0].named_data.push(IntuneNamedValue {
+        name: "ERRORCODE".into(),
+        value: extra.into(),
+    });
+    let id = format!("{POLICY_FINDING_PREFIX}/delivery-failed");
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(
+            snapshot.policy_chain.state,
+            PolicyChainState::DeliveryFailed
+        );
+        let failure = &snapshot.policy_chain.observations[0];
+        assert_eq!(failure.signal, PolicySignal::DeliveryFailed);
+        assert_eq!(
+            failure.error.as_ref().and_then(|e| e.hex.as_deref()),
+            expected
+        );
+        assert_eq!(cited_evidence(&snapshot, &id), ["mdm-814"]);
+        assert!(!snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with("/policy/applied")));
+        bundle.events[0].named_data.reverse();
+    }
+}
+
+#[test]
+fn a_blank_mdm_error_field_cannot_hide_a_delivery_failure() {
+    for extra in ["  ", "0x80070005"] {
+        check_mdm_814_error_fields(extra, Some("0x80070005"));
+    }
+}
+
+#[test]
+fn disputed_mdm_error_codes_cannot_establish_application() {
+    check_mdm_814_error_fields("0x82B00003", None);
 }
 
 #[test]

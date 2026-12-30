@@ -385,6 +385,33 @@ pub fn error_code(raw: &str) -> Option<IntuneErrorCode> {
     })
 }
 
+// Err means an error was reported but the fields disagree on its code.
+fn named_error(values: &[IntuneNamedValue], names: &[&str]) -> Result<Option<IntuneErrorCode>, ()> {
+    let mut codes = values
+        .iter()
+        .filter(|field| {
+            names
+                .iter()
+                .any(|name| field.name.eq_ignore_ascii_case(name))
+        })
+        .filter_map(|field| error_code(&field.value));
+    let Some(mut chosen) = codes.next() else {
+        return Ok(None);
+    };
+    for other in codes {
+        if chosen.raw == other.raw {
+            continue;
+        }
+        if checked_error_hex(&chosen).ok_or(())? != checked_error_hex(&other).ok_or(())? {
+            return Err(());
+        }
+        if other.raw < chosen.raw {
+            chosen = other;
+        }
+    }
+    Ok(Some(chosen))
+}
+
 /// A supplied hex field must independently represent a Windows error code.
 pub(super) fn checked_error_hex(code: &IntuneErrorCode) -> Option<&str> {
     let hex = code.hex.as_deref()?;
@@ -643,29 +670,30 @@ fn read_mdm_event(
         return Ok(None);
     }
 
-    let error = named(&event.named_data, "Result")
-        .or_else(|| named(&event.named_data, NAMED_ERROR_CODE))
-        // `HexInt1` is the HRESULT on 400/404 and the int value on 813; it is
-        // only read as an error for the failure ids.
-        .or_else(|| match event.event_id {
-            400 | 404 => named(&event.named_data, "HexInt1"),
-            _ => None,
-        })
-        .or_else(|| {
-            event
+    // HexInt1 holds the HRESULT on 400/404 and the setting value on 813.
+    let error_fields: &[&str] = match event.event_id {
+        400 | 404 => &["Result", NAMED_ERROR_CODE, "HexInt1"],
+        _ => &["Result", NAMED_ERROR_CODE],
+    };
+    let (reported_error, error) = match named_error(&event.named_data, error_fields) {
+        Ok(Some(code)) => (true, Some(code)),
+        Err(()) => (true, None),
+        Ok(None) => {
+            let code = event
                 .message
                 .as_deref()
                 .and_then(|message| hresult_re().find(message))
-                .map(|found| found.as_str().to_owned())
-        })
-        .and_then(|raw| error_code(&raw));
+                .and_then(|found| error_code(found.as_str()));
+            (code.is_some(), code)
+        }
+    };
 
     // An id mapped as Applied that nonetheless carries an error and an error
     // level is a failure. Trusting the id alone would report a delivery failure
     // as a successful application.
     let signal = match signal {
         PolicySignal::Applied
-            if error.is_some()
+            if reported_error
                 && matches!(
                     event.level,
                     NormalizedEventLevel::Error | NormalizedEventLevel::Critical
@@ -939,7 +967,9 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
         outcome = UpdateOutcome::NotApplicable;
     }
 
-    let error = named(&event.named_data, NAMED_ERROR_CODE).and_then(|raw| error_code(&raw));
+    let error = named_error(&event.named_data, &[NAMED_ERROR_CODE])
+        .ok()
+        .flatten();
 
     // Active hours can postpone a required restart without clearing the requirement.
     let outcome = if phase != UpdatePhase::Reboot
