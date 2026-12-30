@@ -363,7 +363,7 @@ export function EvtxInsightsRail({
           activeEventId={activeEventId}
         />
       </div>
-      {activeTab === "chains" && (
+      {railVisible && activeTab === "chains" && (
         <div
           role="tabpanel"
           id={evtxRailPanelId("chains")}

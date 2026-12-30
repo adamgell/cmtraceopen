@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
@@ -20,7 +20,7 @@ import { ConnectorSwatch, LegendItem } from "./EvtxCorrelationLegendParts";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { eventDateKey, formatClock, timeZoneLabel } from "./evtx-time";
-import { evtxViewTabId } from "./evtx-layout-store";
+import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { useRailTextColors } from "./evtx-rail-text";
 import type { EvtxRecord } from "./types";
@@ -106,6 +106,26 @@ function selectedCardId(
     }
   }
   return null;
+}
+
+function ChainAction({ children, onClick }: { children: string; onClick: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const button = ref.current;
+    if (!button) return;
+    return () => {
+      if (button.ownerDocument.activeElement !== button || !button.ownerDocument.hasFocus()) return;
+      const { panels, railTab } = useEvtxLayoutStore.getState();
+      if (panels.insights && railTab === "chains") {
+        button.closest<HTMLElement>('[role="tabpanel"]')?.focus({ preventScroll: true });
+      }
+    };
+  }, []);
+  return (
+    <Button ref={ref} size="small" appearance="subtle" style={{ maxWidth: "100%", whiteSpace: "normal" }} onClick={onClick}>
+      {children}
+    </Button>
+  );
 }
 
 export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals }: {
@@ -283,29 +303,19 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals }: {
             {linked && (
               <>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
-                  <Button
-                    size="small"
-                    appearance="subtle"
-                    style={{ maxWidth: "100%", whiteSpace: "normal" }}
-                    onClick={() => {
-                      setFailure(null);
-                      openCorrelationView(chain.id);
-                      document.getElementById(evtxViewTabId("correlation"))?.focus();
-                    }}
-                  >
+                  <ChainAction onClick={() => {
+                    setFailure(null);
+                    openCorrelationView(chain.id);
+                    document.getElementById(evtxViewTabId("correlation"))?.focus();
+                  }}>
                     Open in correlation view
-                  </Button>
-                  <Button
-                    size="small"
-                    appearance="subtle"
-                    style={{ maxWidth: "100%", whiteSpace: "normal" }}
-                    onClick={() => {
-                      const reason = showChainInTable(chain, chains.data);
-                      setFailure(reason === null ? null : { chainId: chain.id, text: reason });
-                    }}
-                  >
+                  </ChainAction>
+                  <ChainAction onClick={() => {
+                    const reason = showChainInTable(chain, chains.data);
+                    setFailure(reason === null ? null : { chainId: chain.id, text: reason });
+                  }}>
                     Show in table
-                  </Button>
+                  </ChainAction>
                 </div>
                 {failure?.chainId === chain.id && <span role="alert">{failure.text}</span>}
               </>

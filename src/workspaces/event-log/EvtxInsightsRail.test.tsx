@@ -473,6 +473,78 @@ describe("EvtxInsightsRail", () => {
       expect(panel.queryByText(/no timestamp/i)).toBeNull();
     });
 
+    function pairRail() {
+      const records = [recordFor(2), recordFor(1)];
+      useEvtxStore.setState({ records });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      const data = { ...makeData(positionedPair()), inputRecords: records };
+      const rail = (current: boolean) => {
+        const chains = railChainsFor(data, current, { missing: false, filtered: false }, null);
+        return <EvtxInsightsRail summary={null} records={records} chains={chains} />;
+      };
+      return { data, rail };
+    }
+
+    it.each(["Show in table", "Open in correlation view", "outside"])(
+      "preserves focus when refreshing Chains with focus on %s", (owner) => {
+        const { rail } = pairRail();
+        render(<button type="button">Outside Chains</button>);
+        const outside = screen.getByRole("button", { name: "Outside Chains" });
+        const { rerender } = render(rail(true));
+        const action = screen.getByRole("button", { name: owner === "outside" ? "Show in table" : owner });
+        action.focus();
+        expect(action).toHaveFocus();
+        if (owner === "outside") {
+          outside.focus();
+          expect(outside).toHaveFocus();
+        }
+        rerender(rail(false));
+        const panel = screen.getByRole("tabpanel", { name: "Chains" });
+        expect(panel).toBeVisible();
+        expect(action).not.toBeInTheDocument();
+        expect(tab("Chains")).toHaveAttribute("aria-selected", "true");
+        expect(owner === "outside" ? outside : panel).toHaveFocus();
+      },
+    );
+
+    it.each(["blur", "background"])("leaves focus alone when refreshing Chains after %s", (mode) => {
+      const { rail } = pairRail();
+      const { rerender } = render(rail(true));
+      const action = screen.getByRole("button", { name: "Show in table" });
+      action.focus();
+      expect(action).toHaveFocus();
+      if (mode === "blur") action.blur();
+      const active = vi.spyOn(document, "hasFocus").mockReturnValue(mode !== "background");
+      try {
+        rerender(rail(false));
+        expect(action).not.toBeInTheDocument();
+        expect(screen.getByRole("tabpanel", { name: "Chains" })).toBeVisible();
+        expect(document.activeElement).toBe(document.body);
+      } finally {
+        active.mockRestore();
+      }
+    });
+
+    it("skips hidden Chains cards and message reads across selection changes until the rail reopens", () => {
+      const { data, rail } = pairRail();
+      const first = data.itemsById.get(rid(1));
+      if (!first) throw new Error("Missing first chain member");
+      const read = vi.fn().mockReturnValue(first.message);
+      Object.defineProperty(first, "message", { get: read });
+      useEvtxLayoutStore.getState().setPanel("insights", false);
+      render(rail(true));
+      act(() => useEvtxStore.setState({ selectedRecordId: 1 }));
+      expect.soft(document.getElementById(evtxRailPanelId("chains"))?.querySelector("article") ?? null).toBeNull();
+      expect.soft(read).not.toHaveBeenCalled();
+      expect(useEvtxLayoutStore.getState().railTab).toBe("chains");
+
+      act(() => useEvtxLayoutStore.getState().setPanel("insights", true));
+      const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
+      expect(within(panel).getByRole("article")).toHaveAttribute("aria-current", "true");
+      expect(within(panel).getByText("message 1")).toBeVisible();
+      expect(read).toHaveBeenCalled();
+    });
+
     it("withholds steps from a retained model while the next input loads", () => {
       const panel = show({
         items: [eventItem(1, T0), eventItem(2, T0 + 1_000)], edges: fixtureEdges("exactPair"), updating: true,
