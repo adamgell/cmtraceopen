@@ -3149,15 +3149,46 @@ fn install_with_later_capped_failure() -> UpdateEvidenceBundle {
     bundle
 }
 
+fn install_pair_with_adapter(adapter: Option<usize>) -> UpdateEvidenceBundle {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE,
+    };
+    let mut bundle = install_with_later_capped_failure();
+    if let Some(index) = adapter {
+        let event = &mut bundle.events[index];
+        let outcome = match event.event_id {
+            19 => "succeeded",
+            20 => "failed",
+            _ => unreachable!(),
+        };
+        event.event_id = 9999;
+        event.event_version = None;
+        for (name, value) in [
+            (NAMED_ADAPTER_PHASE, "install"),
+            (NAMED_ADAPTER_OUTCOME, outcome),
+        ] {
+            event.named_data.push(IntuneNamedValue {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+    }
+    bundle
+}
+
 #[test]
 fn a_conflicting_article_does_not_erase_a_matching_install_failure() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_REVISION,
     };
 
-    for access in [IntuneAccessState::Available, IntuneAccessState::Capped] {
+    for (access, adapter) in [
+        (IntuneAccessState::Available, None),
+        (IntuneAccessState::Capped, None),
+        (IntuneAccessState::Available, Some(1)),
+    ] {
         for other in ["", "KB5000002"] {
-            let mut bundle = install_with_later_capped_failure();
+            let mut bundle = install_pair_with_adapter(adapter);
             let failure = &mut bundle.events[1];
             failure.context.access_state = access.clone();
             for value in ["KB5000001", other] {
@@ -3201,13 +3232,17 @@ fn a_conflicting_article_does_not_erase_a_matching_install_failure() {
 fn unplaced_conflicting_install_outcomes_cannot_confirm_a_terminal_state() {
     use UpdateTransactionState::{InstallFailed, Installed, InsufficientEvidence};
 
-    for (unplaced, same_result, expected) in [
-        (1, false, InsufficientEvidence),
-        (0, false, InsufficientEvidence),
-        (1, true, Installed),
-        (0, true, InstallFailed),
+    for (unplaced, same_result, adapter, expected) in [
+        (1, false, None, InsufficientEvidence),
+        (0, false, None, InsufficientEvidence),
+        (1, true, None, Installed),
+        (0, true, None, InstallFailed),
+        (1, false, Some(1), InsufficientEvidence),
+        (0, false, Some(0), InsufficientEvidence),
+        (1, false, Some(0), InsufficientEvidence),
+        (0, false, Some(1), InsufficientEvidence),
     ] {
-        let mut bundle = install_with_later_capped_failure();
+        let mut bundle = install_pair_with_adapter(adapter);
         bundle.events[1].context.access_state = IntuneAccessState::Available;
         bundle.events[1].activity_id = Some("{aaaaaaaa-0000-0000-0000-000000000001}".into());
         bundle.events[unplaced].context.source_timestamp = None;
@@ -3221,7 +3256,7 @@ fn unplaced_conflicting_install_outcomes_cannot_confirm_a_terminal_state() {
             assert_eq!(tx.evidence.len(), 2);
             assert_eq!(
                 tx.state, expected,
-                "unplaced={unplaced}, same_result={same_result}"
+                "unplaced={unplaced}, same_result={same_result}, adapter={adapter:?}"
             );
             if !same_result {
                 assert!(tx.error.is_none());
@@ -3239,7 +3274,12 @@ fn unplaced_conflicting_install_outcomes_cannot_confirm_a_terminal_state() {
 fn later_install_success_must_link_to_every_earlier_failure() {
     let same = "BBBBBBBB-0000-0000-0000-000000000002";
     let other = "{aaaaaaaa-0000-0000-0000-000000000001}";
-    for readable in [false, true] {
+    for (readable, adapter) in [
+        (false, None),
+        (true, None),
+        (true, Some(0)),
+        (true, Some(1)),
+    ] {
         for (activity, add_linked_failure, cleared) in [
             (Some(same), false, true),
             (Some(other), false, false),
@@ -3249,7 +3289,7 @@ fn later_install_success_must_link_to_every_earlier_failure() {
             (Some(other), true, false),
             (Some(same), true, true),
         ] {
-            let mut bundle = install_with_later_capped_failure();
+            let mut bundle = install_pair_with_adapter(adapter);
             let failure = &mut bundle.events[1];
             let time = failure.context.source_timestamp.as_mut().unwrap();
             time.raw_text = "2026-07-31T01:14:00Z".into();

@@ -70,7 +70,9 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         match classify_event(event) {
             EventClassification::Policy(observation) => policy_observations.push(*observation),
             EventClassification::Update(observation) => {
-                if observation.event_id == Some(20) && !observation.key.is_identified() {
+                if is_client_install(&observation, UpdateOutcome::Failed)
+                    && !observation.key.is_identified()
+                {
                     record_blocker(&observation);
                 }
                 if observation.source.is_none() {
@@ -1298,6 +1300,12 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
     }
 }
 
+fn is_client_install(reading: &UpdateObservation, outcome: UpdateOutcome) -> bool {
+    reading.is_update_client_evidence()
+        && reading.phase == UpdatePhase::Install
+        && reading.outcome == outcome
+}
+
 struct InstallFailure {
     at: Option<RecordedInstant>,
     activity_id: Option<String>,
@@ -1312,7 +1320,7 @@ fn install_failures_cleared(
         .map(|failure| (failure.at, failure.activity_id.as_deref()));
     let readable = observations
         .iter()
-        .filter(|reading| reading.is_update_client_evidence() && reading.event_id == Some(20))
+        .filter(|reading| is_client_install(reading, UpdateOutcome::Failed))
         .map(|reading| {
             (
                 context_instant(&reading.context),
@@ -1337,7 +1345,7 @@ fn install_failures_cleared(
         if pending.is_empty() {
             return true;
         }
-        if !reading.is_update_client_evidence() || reading.event_id != Some(19) {
+        if !is_client_install(reading, UpdateOutcome::Succeeded) {
             continue;
         }
         let (Some(at), Some(id)) = (
@@ -1394,8 +1402,7 @@ fn build_transaction(
             !install_failures_cleared(observations, excluded_failures)
         }
         UpdateTransactionState::InstallFailed => observations.iter().any(|reading| {
-            reading.is_update_client_evidence()
-                && reading.event_id == Some(19)
+            is_client_install(reading, UpdateOutcome::Succeeded)
                 && context_instant(&reading.context).is_none()
         }),
         _ => false,
