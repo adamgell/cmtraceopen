@@ -104,6 +104,7 @@ const CLASS_LABELS: Record<DiagnosisFindingClass, string> = {
 interface EventDiagnosisPanelProps {
   summary: DiagnosisSummary | null;
   unplacedLine?: string | null;
+  unplacedListUpdating?: boolean;
   /** Original ordered input of the displayed diagnosis. */
   records?: readonly EvtxRecord[];
   /** The rail can publish chart rows independently while the first diagnosis builds. */
@@ -943,11 +944,13 @@ function TopEventIdsCard({
 function CorrelationSummaryCard({
   summary,
   unplacedLine,
+  unplacedListUpdating,
   sizes,
   stale,
 }: {
   summary: DiagnosisSummary;
   unplacedLine: string | null;
+  unplacedListUpdating: boolean;
   sizes: RailSizes;
   stale: boolean;
 }) {
@@ -983,13 +986,11 @@ function CorrelationSummaryCard({
           <Count value={breakdown.coverageBlocked} /> coverage blocked
         </div>
       )}
-      {unplacedLine && (
-        <>
-          <div style={lineStyle}>{unplacedLine}</div>
-          <button ref={returnFocusOnReviewButtonRemoval} type="button" style={linkButtonStyle} onClick={openUnplacedList}>
-            Review unplaced lines
-          </button>
-        </>
+      {unplacedLine && <div style={lineStyle}>{unplacedLine}</div>}
+      {unplacedLine && !unplacedListUpdating && (
+        <button ref={returnFocusOnReviewButtonRemoval} type="button" style={linkButtonStyle} onClick={openUnplacedList}>
+          Review unplaced lines
+        </button>
       )}
     </RailCard>
   );
@@ -1132,6 +1133,7 @@ function Disclosure({
 export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   summary,
   unplacedLine = null,
+  unplacedListUpdating = false,
   records,
   chartRecords = records,
   updating = false,
@@ -1334,6 +1336,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
         sizes={sizes}
         stale={updating}
         unplacedLine={updating ? null : unplacedLine}
+        unplacedListUpdating={unplacedListUpdating}
       />
 
       {(hasDetails || events.omitted > 0) && (
