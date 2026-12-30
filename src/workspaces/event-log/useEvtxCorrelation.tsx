@@ -170,6 +170,8 @@ export interface CorrelationCounts {
 export interface EvtxCorrelationData {
   /** Vetoes for the current submitted records, retained when the Links model is hidden. */
   currentDisputedOrdinals?: ReadonlySet<number>;
+  /** Explicit PIDs observed at positions whose submitted events omit the PID. */
+  currentObservedProcessIds?: ReadonlyMap<number, number>;
   /** How far the NEWEST session has got. The fields below describe `model`, which may be older. */
   stage: CorrelationStage;
   /** The `sessionId:revision` `model` was built for, or null. */
@@ -374,7 +376,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   const [disputes, setDisputes] = useState<{
     key: string;
     records: typeof options.inputRecords;
-    ordinals: ReadonlySet<number>;
+    ordinals?: ReadonlySet<number>;
+    processIds?: ReadonlyMap<number, number>;
   }>();
   const [retryNonce, setRetryNonce] = useState(0);
   const generationRef = useRef(0);
@@ -467,10 +470,24 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     const sessionKey = key;
     let publishedSize = cache.disputedOrdinals.size;
 
-    const rememberDisputes = ({ disputedIds, disputedRows }: ReturnType<typeof conflictingOriginIds>) => {
-      if (cache.disputedOrdinals.size > publishedSize) {
+    const rememberDisputes = ({ disputedIds, disputedRows, observedProcessIds }: ReturnType<typeof conflictingOriginIds>) => {
+      const ordinals = cache.disputedOrdinals.size > publishedSize ? new Set(cache.disputedOrdinals) : undefined;
+      if (ordinals || observedProcessIds.size) {
         publishedSize = cache.disputedOrdinals.size;
-        setDisputes({ key: sessionKey, records: options.inputRecords, ordinals: new Set(cache.disputedOrdinals) });
+        setDisputes((previous) => {
+          const current = previous?.key === sessionKey && previous.records === options.inputRecords ? previous : undefined;
+          let processIds = current?.processIds;
+          if (observedProcessIds.size) {
+            if (processIds) {
+              const next = new Map(processIds);
+              for (const [ordinal, pid] of observedProcessIds) next.set(ordinal, pid);
+              processIds = next;
+            } else {
+              processIds = observedProcessIds;
+            }
+          }
+          return { key: sessionKey, records: options.inputRecords, ordinals: ordinals ?? current?.ordinals, processIds };
+        });
       }
       for (const id of disputedIds) cache.disputedOriginIds.add(id);
       // Details still needs the vetoes when retry releases the partial item model.
@@ -703,18 +720,20 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
                 setRun((state) => state.detail?.builtFor === sessionKey ? { ...state, detail: null } : state);
                 throw new Error("The origin lookup does not match this session or its inputs.");
               }
-              // The archive citation may be outside the preview while the next page is pending.
-              const rivals = rows.filter(({ origin }) => {
-                if (origin.kind !== "event" || origin.inputOrdinal === undefined) return false;
-                const ordinal = origin.inputOrdinal;
-                if (cache.disputedOrdinals.has(ordinal)) return false;
-                const owner = cache.owners.get(ordinal);
-                return (owner && owner.kind !== "placed") || options.inputRecords?.[ordinal]?.originKind === "log";
-              });
-              if (!rivals.length) return;
-              rememberDisputes(conflictingOriginIds(
-                rivals, preview, [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
-              ));
+              // An unfinished group can already contradict a submitted record or a placed owner.
+              const conflicts = conflictingOriginIds(
+                rows, [], [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
+              );
+              if (!conflicts.disputedIds.size) {
+                if (conflicts.observedProcessIds.size) rememberDisputes(conflicts);
+                return;
+              }
+              if (preview.length && cache.disputedOrdinals.size > publishedSize) {
+                conflicts.disputedRows = conflictingOriginIds(
+                  [], preview, [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
+                ).disputedRows;
+              }
+              rememberDisputes(conflicts);
               update({ counts: cache.counts });
             },
             onProgress: (progress) => update({
@@ -861,11 +880,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   }
 
   const buildFailure = options.buildFailure;
-  const currentDisputedOrdinals = disputes && disputes.key === key && disputes.records === options.inputRecords
-    ? disputes.ordinals : undefined;
+  const current = disputes && disputes.key === key && disputes.records === options.inputRecords ? disputes : undefined;
   return useMemo<EvtxCorrelationData>(() => {
-    if (!enabled) return currentDisputedOrdinals
-      ? { ...UNAVAILABLE_CORRELATION, currentDisputedOrdinals } : UNAVAILABLE_CORRELATION;
+    const currentDisputedOrdinals = current?.ordinals;
+    const currentObservedProcessIds = current?.processIds;
+    if (!enabled) return current
+      ? { ...UNAVAILABLE_CORRELATION, currentDisputedOrdinals, currentObservedProcessIds } : UNAVAILABLE_CORRELATION;
     if (key === null && buildFailure) {
       return { ...UNAVAILABLE_CORRELATION, stage: "pending", ...buildFailure };
     }
@@ -881,6 +901,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     return {
       stage,
       currentDisputedOrdinals,
+      currentObservedProcessIds,
       builtFor: primary?.builtFor ?? null,
       model: primary?.model ?? null,
       hasItems: primary?.hasItems ?? false,
@@ -910,7 +931,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: run.error && run.error.key === key ? run.error.message : null,
       retry,
     };
-  }, [enabled, run, key, needItems, retry, pending, buildFailure, currentDisputedOrdinals]);
+  }, [enabled, run, key, needItems, retry, pending, buildFailure, current]);
 }
 
 const EvtxCorrelationContext = createContext<EvtxCorrelationData>(UNAVAILABLE_CORRELATION);

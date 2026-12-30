@@ -697,6 +697,168 @@ describe("EventLogWorkspace status summary", () => {
       expect(table.origins).toHaveBeenCalledTimes(hidden ? 0 : partial ? 2 : 1);
     });
 
+    it.each([
+      [10, "lookup pair"], [12, "lookup pair"], [12, "preview pair"],
+      [12, "preview"], [12, "lookup"], [12, "pending"], [12, "pending after owner"],
+      [12, "preview PID conflict", { page: 0, window: 41, preferred: false }],
+      [12, "preview PID match", { page: 0, window: 0, preferred: true }],
+      [12, "preview PID missing", { page: null, window: 41, preferred: true }],
+      [12, "preview PID absent in window", { page: 0, window: null, preferred: true }],
+    ] as const)("rechecks Details tie preference for disputed ordinal %i (%s)", async (
+      ordinal, mode, pid?: { page: number | null; window: number | null; preferred: boolean },
+    ) => {
+      const firstPage = mode.startsWith("preview");
+      const pending = mode.startsWith("pending");
+      const edgeOffset = pid || mode === "pending after owner" ? 13 : 1;
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const center = recordFor(1).timestampEpoch;
+      // With a known owner, the preview contains all thirteen ties. The lookup endpoints follow that window.
+      const records = Array.from({ length: edgeOffset === 13 ? 15 : 13 }, (_, i) => ({
+        ...recordFor(i + 1), timestampEpoch: i < 13 ? center : center + 10_000,
+        processId: null,
+      }));
+      const items = records.map((record, inputOrdinal) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        if (pid && inputOrdinal === ordinal) item.origin.processId = pid.window;
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText } };
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000843", 1);
+      const status = { ...result.status, totalItems: items.length, eventItems: items.length, totalEdges: 1 };
+      const claim = (item: (typeof items)[number]) => ({ ...item, origin: { ...item.origin, inputOrdinal: ordinal } });
+      const preview = firstPage && !pid
+        ? items.slice(0, mode === "preview" ? 1 : 2).map(claim)
+        : items.slice(0, edgeOffset).map((item, i) => pid && i === ordinal
+          ? { ...item, origin: { ...item.origin, processId: pid.page } } : item);
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: preview.length, serializedBytes: 4_096, items: preview, unplacedPreview: [],
+          edgesPreview: fixtureEdges("exactPair", edgeOffset), coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      table.timeline.mockReset().mockReturnValue(new Promise(() => undefined));
+      table.origins.mockReset().mockResolvedValueOnce({
+        sessionId: status.sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: pending ? 1 : null, nextOccurrenceOffset: 0,
+        items: items.slice(edgeOffset, edgeOffset + (pending ? 1 : 2))
+          .map((item, i) => i === 0 || mode === "lookup pair" ? claim(item) : item),
+        notFoundIds: [], omittedBy: pending ? "rows" : null, serializedBytes: 1_024,
+      }).mockReturnValue(new Promise(() => undefined));
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
+        ...status, startMs: center - 5_000, endMs: center + 5_000, items: items.slice(0, 13), offset: 0, nextOffset: null,
+        windowItems: 13, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 4_096,
+      });
+      vi.useFakeTimers();
+      onTestFinished(() => { query.mockRestore(); vi.useRealTimers(); });
+      loadFiles(records);
+      const columns = defaultColumnConfig();
+      const hidden = { ...columns, order: columns.order.filter((id) => id !== "links") };
+      useEvtxStore.setState({ selectedRecordId: 13, columnConfig: hidden });
+      useEvtxLayoutStore.getState().setRailTab("details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const check = (preferred: boolean) => {
+        const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        const rows = context.getAllByRole("listitem");
+        expect(rows).toHaveLength(12);
+        expect.soft(rows[11]).toHaveTextContent(preferred ? "message 13" : "message 12");
+        expect.soft(context.queryByRole("listitem", { current: true })).toBe(preferred ? rows[11] : null);
+        expect(useEvtxStore.getState().selectedRecordId).toBe(13);
+      };
+      await advance(150);
+      await advance(1_500);
+      expect(table.origins).not.toHaveBeenCalled();
+      if (firstPage) {
+        expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+        check(pid?.preferred ?? false);
+        expect(query).toHaveBeenCalledTimes(1);
+        expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+        return;
+      }
+      check(true);
+      act(() => useEvtxStore.setState({ columnConfig: columns }));
+      await advance(1_500);
+      const ids = [rid(edgeOffset + 1), rid(edgeOffset + 2)];
+      expect(table.origins).toHaveBeenNthCalledWith(1, status.sessionId, 1, ids, 0, 0);
+      if (pending) expect(table.origins).toHaveBeenNthCalledWith(2, status.sessionId, 1, ids, 1, 0);
+      check(ordinal !== 12);
+      act(() => useEvtxStore.setState({ columnConfig: hidden }));
+      await advance(1_500);
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      check(ordinal !== 12);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+      expect(table.origins).toHaveBeenCalledTimes(pending ? 2 : 1);
+    });
+
+    it.each([
+      [0, 41, false], [41, 41, true], [null, 41, true], [0, null, true],
+    ] as const)("rechecks Details tie after late Links PID %s against window PID %s", async (linksPid, windowPid, preferred) => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const center = recordFor(1).timestampEpoch;
+      const records = Array.from({ length: 13 }, (_, i) => ({
+        ...recordFor(i + 1), timestampEpoch: center, processId: null,
+      }));
+      const items = records.map((record, inputOrdinal) => {
+        const item = eventItem(record.eventRecordId, center);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: {
+          ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText,
+          processId: inputOrdinal === 12 ? windowPid : null,
+        } };
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000843", 1);
+      const status = { ...result.status, totalItems: 13, eventItems: 13, totalEdges: 1 };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: 12, serializedBytes: 4_096, items: items.slice(0, 12), unplacedPreview: [],
+          edgesPreview: fixtureEdges("exactPair", 11), coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      table.timeline.mockReset().mockReturnValue(new Promise(() => undefined));
+      table.origins.mockReset().mockResolvedValueOnce({
+        sessionId: status.sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
+        items: items.slice(11).map((item) => item.origin.inputOrdinal === 12
+          ? { ...item, origin: { ...item.origin, processId: linksPid } } : item),
+        notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+      });
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
+        ...status, startMs: center - 5_000, endMs: center + 5_000, items, offset: 0, nextOffset: null,
+        windowItems: 13, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 4_096,
+      });
+      vi.useFakeTimers();
+      onTestFinished(() => { query.mockRestore(); vi.useRealTimers(); });
+      loadFiles(records);
+      const columns = defaultColumnConfig();
+      const hidden = { ...columns, order: columns.order.filter((id) => id !== "links") };
+      useEvtxStore.setState({ selectedRecordId: 13, columnConfig: hidden });
+      useEvtxLayoutStore.getState().setRailTab("details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const check = (current: boolean) => {
+        const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        const rows = context.getAllByRole("listitem");
+        expect(rows).toHaveLength(12);
+        expect.soft(rows[11]).toHaveTextContent(current ? "message 13" : "message 12");
+        expect.soft(context.queryByRole("listitem", { current: true })).toBe(current ? rows[11] : null);
+        expect(useEvtxStore.getState().selectedRecordId).toBe(13);
+      };
+      await advance(150);
+      await advance(1_500);
+      expect(table.origins).not.toHaveBeenCalled();
+      check(true);
+      act(() => useEvtxStore.setState({ columnConfig: columns }));
+      await advance(1_500);
+      expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, [rid(12), rid(13)], 0, 0);
+      check(preferred);
+      act(() => useEvtxStore.setState({ columnConfig: hidden }));
+      await advance(1_500);
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      check(preferred);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+      expect(table.origins).toHaveBeenCalledTimes(1);
+    });
+
     it("binds Table Links to paged gap sources and retires counts on refresh", async () => {
       vi.useFakeTimers();
       table.visibleRows = 4;

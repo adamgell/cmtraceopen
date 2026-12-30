@@ -1,5 +1,49 @@
 import { expect, it } from "vitest";
-import { loadLinkedItems } from "./evtx-correlation-load";
+import { conflictingOriginIds, loadLinkedItems } from "./evtx-correlation-load";
+import { eventItem, recordFor, rid } from "./evtx-correlation-test-fixtures";
+
+it.each([
+  [0, null, true], [null, null, false],
+  [0, 1, true], [0, 0, false],
+] as const)("checks a lone event claim against submitted time %s and timeline time %s", (timestampEpoch, timestampMs, disputed) => {
+  const record = { ...recordFor(1), timestampEpoch };
+  const item = eventItem(1, timestampMs ?? 0);
+  if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+  const origin = { ...item.origin, inputOrdinal: 0, recordIdText: record.eventRecordIdText };
+  const untimed = { origin, reason: "missingTimestamp" as const, message: item.message };
+  const ordinals = new Set<number>();
+  const conflicts = conflictingOriginIds(
+    timestampMs === null ? [] : [{ ...item, origin }], timestampMs === null ? [untimed] : [],
+    [], undefined, ordinals, undefined, [record],
+  );
+  expect(ordinals).toEqual(new Set(disputed ? [0] : []));
+  expect(conflicts.disputedIds.has(rid(1))).toBe(disputed);
+  expect(conflicts.disputedRows.has(untimed)).toBe(disputed && timestampMs === null);
+});
+
+it.each([
+  ["log", "event", null, true], ["log", "event", 0, true],
+  ["event", "log", null, true], ["log", "log", 0, true], ["log", "log", null, false],
+] as const)("checks an untimed %s claim on submitted %s at %s independently of entry zero",
+  (kind, originKind, timestampEpoch, disputed) => {
+    const file = "archive.zip::AgentExecutor.log";
+    const record = { ...recordFor(19), originKind, timestampEpoch, sourceLabel: file, provider: "AgentExecutor" };
+    const log = { kind: "log" as const, file, source: file, component: record.provider,
+      line: 19, recordId: 19, machine: record.computer, bundle: null };
+    const event = eventItem(19, 0).origin;
+    if (event.kind !== "event") throw new Error("Expected an event fixture");
+    const untimed = { reason: "missingTimestamp" as const, message: record.message };
+    const row = kind === "log"
+      ? { ...untimed, origin: log, logInput: { kind: "record" as const, ordinal: 0 } }
+      : { ...untimed, origin: { ...event, inputOrdinal: 0, source: file, provider: record.provider } };
+    const entry = { ...untimed, logInput: { kind: "entry" as const, ordinal: 0 },
+      origin: { ...log, file: "AgentExecutor.log", source: "AgentExecutor.log", machine: null } };
+    const ordinals = new Set<number>();
+    const conflicts = conflictingOriginIds([], [row, entry], [], undefined, ordinals, undefined, [record]);
+    expect.soft(ordinals).toEqual(new Set(disputed ? [0] : []));
+    expect.soft(conflicts.disputedRows.has(row)).toBe(disputed);
+    expect(conflicts.disputedRows.has(entry)).toBe(false);
+  });
 
 it("rejects a missing origin already placed on the same revision's first page", async () => {
   const sessionId = "00000000-0000-4000-8000-000000000839";
