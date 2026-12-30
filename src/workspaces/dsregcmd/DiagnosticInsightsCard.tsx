@@ -109,8 +109,9 @@ function FindingDetails({ label, items }: { label: string; items: readonly strin
   );
 }
 
-export function IssueCard({ issue, onViewRaw, onOpenEvents }: {
+export function IssueCard({ issue, onViewRaw, onOpenEvents, linkedEventCount = 0 }: {
   issue: DsregcmdDiagnosticInsight;
+  linkedEventCount?: number;
   onViewRaw?: () => void;
   onOpenEvents?: (fromKeyboard: boolean) => void;
 }) {
@@ -172,7 +173,9 @@ export function IssueCard({ issue, onViewRaw, onOpenEvents }: {
               {onOpenEvents && (
                 <Button appearance="subtle" size="small" onClick={(event) => onOpenEvents(event.detail === 0)}
                   style={{ color: tokens.colorBrandForeground1, fontSize: "inherit" }}>
-                  Open event logs
+                  {linkedEventCount > 0
+                    ? `View ${linkedEventCount} linked event${linkedEventCount === 1 ? "" : "s"}`
+                    : "Open event logs"}
                 </Button>
               )}
             </div>

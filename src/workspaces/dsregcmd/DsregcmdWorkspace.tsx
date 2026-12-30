@@ -86,12 +86,31 @@ export function DsregcmdWorkspace() {
   const restoreFocusOnBackRef = useRef(false);
   const backButtonRef = useRef<HTMLButtonElement>(null);
   const focusBackRevision = useRef<number | null>(null);
+  const linkedView = useDsregcmdStore((s) => s.linkedEventView);
 
   const fontSize = useUiStore((s) => getLogListMetrics(s.logListFontSize).fontSize);
   const findings = useMemo(
     () => sortDiagnostics(result?.diagnostics ?? []),
     [result?.diagnostics],
   );
+  const linkedEvents = useMemo(() => {
+    const events = result?.eventLogAnalysis;
+    const byDiagnostic = new Map<string, Set<number>>();
+    if (!events?.correlationLinks.length) return byDiagnostic;
+    const occurrences = new Map<number, number>();
+    for (const { id } of events.entries) {
+      occurrences.set(id, (occurrences.get(id) ?? 0) + 1);
+    }
+    for (const link of events.correlationLinks) {
+      const { linkedDiagnosticId, eventLogEntryId } = link;
+      if (link.correlationKind !== "ErrorCodeMatch" || link.linkedIntuneEventId !== null ||
+        !linkedDiagnosticId || occurrences.get(eventLogEntryId) !== 1) continue;
+      const ids = byDiagnostic.get(linkedDiagnosticId) ?? new Set<number>();
+      ids.add(eventLogEntryId);
+      byDiagnostic.set(linkedDiagnosticId, ids);
+    }
+    return byDiagnostic;
+  }, [result?.eventLogAnalysis]);
   const {
     errorCount,
     warningCount,
@@ -466,7 +485,10 @@ export function DsregcmdWorkspace() {
               Back to analysis
             </Button>
           </div>
-          <DsregcmdEventLogSurface eventLogAnalysis={result.eventLogAnalysis} />
+          <DsregcmdEventLogSurface
+            eventLogAnalysis={result.eventLogAnalysis}
+            linkedView={linkedView}
+          />
         </div>
       ) : (
       <div
@@ -530,9 +552,12 @@ export function DsregcmdWorkspace() {
                 <IssueCard
                   key={`${resultRevision}:${issue.id}`}
                   issue={issue}
+                  linkedEventCount={linkedEvents.get(issue.id)?.size ?? 0}
                   onOpenEvents={result.eventLogAnalysis ? (fromKeyboard) => {
+                    if (!isCurrentAnalysis()) return;
+                    const ids = linkedEvents.get(issue.id);
                     focusBackRevision.current = fromKeyboard ? resultRevision : null;
-                    setActiveTab("event-logs");
+                    setActiveTab("event-logs", ids ? { title: issue.title, ids } : null);
                   } : undefined}
                   onViewRaw={raw.hasMatch(issue.evidence)
                     ? () => setRawReveal({
