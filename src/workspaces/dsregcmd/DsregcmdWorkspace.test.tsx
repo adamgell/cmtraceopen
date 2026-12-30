@@ -271,7 +271,19 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.queryByText("MDM Signals")).toBeNull();
     expect(screen.getByRole("heading", { level: 2, name: "Findings" })).toBeVisible();
     expect(screen.getByText("4 · ranked by severity")).toBeVisible();
-    expect(screen.getByText("How to read the verdict")).toBeVisible();
+    const guide = screen.getByRole("button", { name: "How to read this page" });
+    const exports = screen.getByRole("region", { name: "Export" });
+    expect(exports.compareDocumentPosition(guide) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByText("Explainer")).toBeNull();
+    expect(guide).toHaveAttribute("aria-expanded", "false");
+    const notes = ["How to read the verdict", "When the capture may mislead", "Suggested next step"];
+    for (const note of notes) expect(screen.queryByText(note)).toBeNull();
+    fireEvent.click(guide);
+    expect(guide).toHaveAttribute("aria-expanded", "true");
+    for (const note of notes) expect(screen.getByText(note)).toBeVisible();
+    fireEvent.click(guide);
+    expect(guide).toHaveAttribute("aria-expanded", "false");
+    for (const note of notes) expect(screen.queryByText(note)).toBeNull();
     expect(screen.queryByText("What the health cards mean")).not.toBeInTheDocument();
     const stalePrtCard = screen.getAllByRole("article").find(
       (card) => within(card).queryByText("Azure AD PRT appears stale") !== null,
