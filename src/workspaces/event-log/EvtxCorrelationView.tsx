@@ -86,7 +86,13 @@ export const CORRELATION_ANNOUNCE_MS = 5_000;
 const LIST_WIDTH_PX = 250;
 const NO_ANALYSIS_TEXT = "No event analysis is available. Load events to see correlation.";
 const READING_EDGES_TEXT = "Reading correlation edges...";
-const SELECTION_FALLBACK_TEXT = "Could not keep the previous selection. Another row was selected automatically";
+const SELECTION_LOST_TEXT = "Could not keep the previous selection";
+const SELECTION_FALLBACK_TEXT = `${SELECTION_LOST_TEXT}. Another row was selected automatically`;
+
+type SelectionLoss = {
+  analysisKey: string | undefined;
+  speech: "pending" | "published" | "done";
+} & ({ kind: "unplaced" } | { kind: "chain"; lostId: string; replacementId: string | null });
 
 /** A reply to something the operator did, or the failure of it (a failure is announced as an alert). */
 interface ActionMessage {
@@ -544,29 +550,35 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     () => showPane || awaitingSelection ? null : model?.chains.find((row) => row.id === reconciled.selectedId) ?? null,
     [showPane, awaitingSelection, model, reconciled.selectedId],
   );
-  // A pending model cannot establish loss. A returning chain clears its notice
-  // without taking selection back from the replacement.
-  const [fallback, setFallback] = useState<{ lostId: string; replacementId: string } | null>(null);
-  const superseded = fallback !== null && (unplacedOpen || selectedChainId !== fallback.replacementId);
-  const returned = fallback !== null && model?.chains.some((row) => row.id === fallback.lostId);
-  const selectionLost = fallback !== null && chain?.id === fallback.replacementId && !superseded && !returned && !selectionPending;
+  // Revisions can change the counts before publication. A different analysis cannot inherit a loss.
+  const analysisKey = data.builtFor?.slice(0, data.builtFor.lastIndexOf(":"));
+  const [loss, setLoss] = useState<SelectionLoss | null>(null);
+  const lossApplies = loss !== null && model !== null && loss.analysisKey === analysisKey && !unplacedOpen &&
+    (loss.kind === "unplaced" ? !unplacedPresent :
+      selectedChainId === loss.replacementId && !model.chains.some((row) => row.id === loss.lostId));
+  const selectionNotice = lossApplies && !selectionPending && loss.kind === "chain" &&
+    (chain?.id ?? null) === loss.replacementId
+    ? chain === null ? SELECTION_LOST_TEXT : SELECTION_FALLBACK_TEXT
+    : null;
   useEffect(() => {
     const current = useEvtxCorrelationStore.getState();
     if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen) return;
-    if (superseded) setFallback(null);
-    if (model === null || data.updating || awaitingSelection) return;
+    if (model === null || data.updating || awaitingSelection || showPane) return;
     if (unplacedOpen) {
-      if (!showPane) selectChain(reconciled.selectedId);
+      setLoss({ kind: "unplaced", analysisKey, speech: "pending" });
+    } else if (reconciled.selectedId === selectedChainId) {
       return;
+    } else if (selectedChainId !== null) {
+      setLoss({ kind: "chain", analysisKey, speech: "pending", lostId: selectedChainId, replacementId: reconciled.selectedId });
+    } else if (lossApplies && loss.kind === "chain") {
+      // A later revision supplied the first replacement. Preserve any publication already recorded.
+      setLoss((active) => active?.kind === "chain" && active.analysisKey === analysisKey &&
+        active.lostId === loss.lostId && active.replacementId === null
+        ? { ...active, replacementId: reconciled.selectedId }
+        : active);
     }
-    if (reconciled.selectedId !== selectedChainId) {
-      setFallback(selectedChainId !== null && reconciled.selectedId !== null
-        ? { lostId: selectedChainId, replacementId: reconciled.selectedId } : null);
-      selectChain(reconciled.selectedId);
-    } else if (returned) {
-      setFallback(null);
-    }
-  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectChain, returned, superseded, unplacedOpen, showPane]);
+    selectChain(reconciled.selectedId);
+  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectChain, unplacedOpen, showPane, analysisKey, lossApplies, loss]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:
@@ -707,7 +719,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   }, [chain, showPane, data.builtFor, data.updating]);
   const pickChain = useCallback(
     (chainId: string | null) => {
-      setFallback(null);
+      setLoss(null);
       selectChain(chainId);
     },
     [selectChain],
@@ -735,19 +747,43 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       chainLabel,
       groupLabels || null,
       model.edgeInputComplete ? null : "Correlation edges are partial",
-      selectionLost ? SELECTION_FALLBACK_TEXT : null,
       data.updating ? "Updating" : null,
       model.chains.length === 0 ? gapNotice : null,
     ]
       .filter((part): part is string => part !== null)
       .join(". ");
-  }, [model, chainLabel, groupLabels, selectionLost, data.updating, data.error, data.stage, gapNotice]);
+  }, [model, chainLabel, groupLabels, data.updating, data.error, data.stage, gapNotice]);
+  const showingChain = chain?.strength === "exact" || chain?.strength === "candidate";
+  const lossNotice = !lossApplies || selectionPending || loss.speech === "done" ? null
+    : loss.kind === "chain" ? selectionNotice
+    : `Nothing is listed under Not placed any more${showingChain ? ", showing a chain" : ""}`;
   const scopedAnnouncement = useMemo(
-    () => ({ builtFor: data.builtFor, text: announcement }),
-    [data.builtFor, announcement],
+    () => ({
+      builtFor: data.builtFor,
+      text: lossNotice === null ? announcement : `${announcement}. ${lossNotice}`,
+      hasLossNotice: lossNotice !== null,
+    }),
+    [data.builtFor, announcement, lossNotice],
   );
   const published = useThrottledValue(scopedAnnouncement, CORRELATION_ANNOUNCE_MS);
-  const spoken = published.builtFor === data.builtFor ? published.text : "";
+  // The throttle publishes the exact input object. Retire speech when that publication
+  // changes, keeping a valid selection notice visible until the choice changes.
+  const currentPublication = published === scopedAnnouncement;
+  // A retry can temporarily release the model and its key before the same analysis returns.
+  const lossSuspended = model === null && data.stage === "pending" && data.builtFor === null &&
+    !unplacedOpen && (loss?.kind !== "chain" || selectedChainId === loss.replacementId);
+  useLayoutEffect(() => {
+    if (loss === null) return;
+    if (!lossApplies && !lossSuspended) {
+      setLoss(null);
+    } else if (loss.speech === "pending" && lossNotice !== null && currentPublication) {
+      setLoss({ ...loss, speech: "published" });
+    } else if (loss.speech === "published" && !currentPublication) {
+      setLoss({ ...loss, speech: "done" });
+    }
+  }, [loss, lossApplies, lossSuspended, lossNotice, currentPublication]);
+  const spoken = published.builtFor === data.builtFor && (!published.hasLossNotice || currentPublication)
+    ? published.text : "";
 
   const optionId = (index: number) => `${uid}-chain-${index}`;
   const selectedId = chain?.id;
@@ -1005,7 +1041,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     edgeErrorNotice(edges.error),
     gapNotice,
     scanNotice(scan),
-    selectionLost ? `${SELECTION_FALLBACK_TEXT}.` : null,
+    selectionNotice === null ? null : `${selectionNotice}.`,
     ...(scope === null ? [] : [scope.strengthNote, scope.textLogNote]),
     renderCapNotice({
       shown: model.chains.length,

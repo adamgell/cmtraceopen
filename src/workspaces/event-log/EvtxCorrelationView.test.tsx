@@ -267,6 +267,30 @@ describe("the overview strip in the view (spec 8.11)", () => {
     expect(slider().getAttribute("aria-valuetext")).toBe(first);
   });
 
+  it("follows the refreshed default after Escape cancels a band drag", () => {
+    const edges = [...fixtureEdges("exactPair"), ...fixtureEdges("exactPair", 10)];
+    const data = (start: number, builtFor: string) => makeData({
+      edges, builtFor,
+      items: [eventItem(1, start), eventItem(2, start + 1_000),
+        eventItem(11, T0 + 20_000), eventItem(12, T0 + 21_000)],
+    });
+    const view = show(data(T0, "session:1"));
+    const box = slider();
+    box.getBoundingClientRect = () => new DOMRect(0, 0, 720, 48);
+    const body = requireFixture(box.querySelector('[data-part="body"]'));
+    const initial = axisLabels();
+    fireEvent.pointerDown(body, { clientX: 100, button: 0, buttons: 1, isPrimary: true, pointerId: 1 });
+    fireEvent.pointerMove(box, { clientX: 220, buttons: 1, pointerId: 1 });
+    expect(axisLabels()).not.toEqual(initial);
+    expect(fireEvent.keyDown(box, { key: "Escape" })).toBe(false);
+    fireEvent.pointerUp(box, { clientX: 220, button: 0, pointerId: 1 });
+    expect(axisLabels()).toEqual(initial);
+    // The old range still fits, so clamping cannot account for the change.
+    view.update(data(T0 - 2_000, "session:2"));
+    expect(slider()).toHaveAttribute("aria-valuenow", String(T0 - 6_500));
+    expect(axisLabels()).not.toEqual(initial);
+  });
+
   it("keeps the band, in absolute time, through a live rebuild of the same chain", () => {
     const view = show(mixedData());
     for (let press = 0; press < 3; press += 1) fireEvent.keyDown(slider(), { key: "ArrowRight" });
@@ -499,6 +523,104 @@ describe("Not placed in Correlation", () => {
     const empty = screen.getByText("No correlation chains were found in this session.");
     if (target === "outside") expect(outside).toHaveFocus();
     else expect([empty, screen.getByTestId("correlation-view")]).toContain(document.activeElement);
+  });
+
+  it("announces once when an empty Not placed list returns the operator to a chain", () => {
+    vi.useFakeTimers();
+    const { update } = show(pairData({ builtFor: "session:1", unplacedList: { items: unplacedItems(1), total: 1 } }));
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+    expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+    const empty = { items: [], total: 0 };
+    update(pairData({ builtFor: "session:2", unplacedList: empty }));
+    expect(screen.queryByTestId("unplaced-pane")).toBeNull();
+    expect(screen.getByRole("option", { selected: true })).toHaveAccessibleName(/^Exact/);
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent("Nothing is listed under Not placed any more, showing a chain");
+    update(pairData({ builtFor: "session:3", unplacedList: empty }));
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).not.toHaveTextContent(/Not placed/);
+  });
+
+  describe("Not placed loss announcements", () => {
+    const notice = "Nothing is listed under Not placed any more";
+    const one = { items: unplacedItems(1), total: 1 };
+    const none = { items: [], total: 0 };
+    const settle = () => act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    const open = () => {
+      fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
+      expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
+    };
+
+    it("names no replacement when no chains remain", () => {
+      vi.useFakeTimers();
+      const { update } = show(makeData({ items: [], edges: [], builtFor: "session:1", unplacedList: one }));
+      open();
+      update(makeData({ items: [], edges: [], builtFor: "session:2", unplacedList: none }));
+      expect(screen.queryByRole("listbox")).toBeNull();
+      settle();
+      expect(announcer()).toHaveTextContent(notice);
+      expect(announcer()).not.toHaveTextContent(/showing/i);
+    });
+
+    it("retires the notice when the analysis ends before publication", () => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "session:1", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "session:2", unplacedList: none }));
+      update(UNAVAILABLE_CORRELATION);
+      settle();
+      update(pairData({ builtFor: "session:3", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(/^1 chain$/);
+    });
+
+    it.each([
+      ["work:a:3", true],
+      ["work:b:1", false],
+    ] as const)("scopes pending loss to its analysis on refresh to %s", (builtFor, sameAnalysis) => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "work:a:1", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "work:a:2", unplacedList: none }));
+      update(pairData({ builtFor, unplacedList: none }));
+      settle();
+      if (sameAnalysis) expect(announcer()).toHaveTextContent(notice);
+      else expect(announcer()).toHaveTextContent(/^1 chain$/);
+    });
+
+    it("drops the pending notice when items return before publication", () => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "session:1", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "session:2", unplacedList: none }));
+      expect(screen.queryByTestId("unplaced-pane")).toBeNull();
+      update(pairData({ builtFor: "session:3", unplacedList: one }));
+      settle();
+      expect(screen.getByRole("option", { name: /^Not placed/ })).toBeVisible();
+      expect(announcer()).toHaveTextContent(/^1 chain$/);
+      update(pairData({ builtFor: "session:4", unplacedList: none }));
+      settle();
+      expect(announcer()).not.toHaveTextContent(notice);
+    });
+
+    it("announces a second loss after the operator reopens the pane", () => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "session:1", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "session:2", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(`1 chain. ${notice}, showing a chain`);
+      update(pairData({ builtFor: "session:3", unplacedList: one }));
+      open();
+      expect(announcer()).not.toHaveTextContent(notice);
+      update(mixedData({ builtFor: "session:4", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(/^2 chains/);
+      expect(announcer()).toHaveTextContent(`${notice}, showing a chain`);
+      update(mixedData({ builtFor: "session:5", unplacedList: none }));
+      settle();
+      expect(announcer()).not.toHaveTextContent(notice);
+    });
   });
 
   it("can open an unknown count even when the model has no chains", () => {
@@ -2776,13 +2898,48 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     }
   }
 
+  const snapshot = (builtFor: string, offsets: number[]) => {
+    const edges = offsets.flatMap((offset) => fixtureEdges("exactPair", offset));
+    const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000));
+    return makeData({ builtFor, edges, items });
+  };
+
+  it.each([
+    ["pending", false], ["published", false], ["original returns", false],
+    ["pending", true], ["published", true], ["original returns", true], ["ended", true],
+  ] as const)("handles a delayed selection after an empty revision (%s, retry=%s)", (mode, retry) => {
+    vi.useFakeTimers();
+    const settle = () => act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    const { update } = show(snapshot("session:1", [10]));
+    update(snapshot("session:2", []));
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBeNull();
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent("Could not keep the previous selection.");
+    if (mode === "published") {
+      settle();
+      expect(announcer()).toHaveTextContent(/^0 chains\. Could not keep the previous selection\.?$/);
+    }
+
+    if (retry) {
+      update({ ...UNAVAILABLE_CORRELATION, stage: "pending" });
+      settle();
+      expect(announcer()).toHaveTextContent(/^Reading correlation edges/);
+      expect(announcer()).not.toHaveTextContent("Could not keep the previous selection");
+      expect(screen.queryByTestId("correlation-notices")).toBeNull();
+      if (mode === "ended") update(UNAVAILABLE_CORRELATION);
+    }
+    const next = snapshot("session:3", [mode === "original returns" ? 10 : 20]);
+    update(next);
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", requireFixture(next.model?.chains[0]).id);
+    settle();
+    const message = "Could not keep the previous selection. Another row was selected automatically";
+    if (mode === "pending") expect(announcer()).toHaveTextContent(message);
+    else expect(announcer()).toHaveTextContent(/^1 chain$/);
+    if (mode === "original returns" || mode === "ended") expect(screen.queryByText(/^Could not keep the previous selection/)).toBeNull();
+    else expect(screen.getByTestId("correlation-notices")).toHaveTextContent(message);
+  });
+
   it("retires the automatic selection notice when another chain opens externally", () => {
     vi.useFakeTimers();
-    const snapshot = (builtFor: string, offsets: number[]) => {
-      const edges = offsets.flatMap((offset) => fixtureEdges("exactPair", offset));
-      const items = idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000));
-      return makeData({ builtFor, edges, items });
-    };
     const initial = snapshot("session:1", [10, 20, 30]);
     const { update } = show(initial);
     const lost = requireFixture(initial.model?.chains[1]).id;
@@ -2798,7 +2955,11 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     expectAutomaticSelectionNotice();
     update(snapshot("session:3", [10, 30]));
     expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(replacement);
-    expectAutomaticSelectionNotice();
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    const notice = screen.getByTestId("correlation-notices");
+    expect(notice).toBeVisible();
+    expect(notice).toHaveTextContent("Could not keep the previous selection. Another row was selected automatically.");
+    expect(announcer()).toHaveTextContent(/^2 chains$/);
 
     for (const id of [other, replacement]) {
       act(() => openCorrelationView(id));
@@ -2865,6 +3026,11 @@ describe("the live region (acceptance 22)", () => {
     view.update(makeData({ items: [], edges: [], builtFor }));
     expect(screen.getByText("No correlation chains were found in this session.")).toBeInTheDocument();
     expect(announcer()).not.toHaveTextContent("1 chain");
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBeNull();
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent(/^0 chains\. Could not keep the previous selection\.?$/);
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent("Could not keep the previous selection.");
+    view.update(makeData({ items: [], edges: [], builtFor: "old:3" }));
     act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
     expect(announcer()).toHaveTextContent(/^0 chains$/);
   });
