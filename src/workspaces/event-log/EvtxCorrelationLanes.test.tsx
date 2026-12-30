@@ -13,8 +13,8 @@ import fixtureDocument from "./__fixtures__/correlation-edges.json";
 import { contrastRatio } from "../../lib/color-contrast";
 import { getAllThemes } from "../../lib/themes";
 import { useUiStore } from "../../stores/ui-store";
+import { CONNECTOR_STYLES } from "./EvtxCorrelationLegendParts";
 import {
-  CONNECTOR_STYLES,
   CORRELATION_LANE_LABEL_PX,
   CORRELATION_MARKER_HIT_PX,
   CORRELATION_MARKER_PX,

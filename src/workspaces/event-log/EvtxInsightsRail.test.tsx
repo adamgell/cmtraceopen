@@ -268,6 +268,39 @@ describe("EvtxInsightsRail", () => {
       return { items, edges: fixtureEdges("exactPair") };
     }
 
+    it("shows only the two link strengths in one accessible Chains legend for a pair", () => {
+      const panel = show(positionedPair());
+      const legend = panel.getByRole("group", { name: /legend/i });
+      const exact = within(legend).getByText("Exact match");
+      const candidate = within(legend).getByText("Candidate identity");
+      for (const label of [exact, candidate]) {
+        expect(label).toBeVisible();
+        expect(isInaccessible(label)).toBe(false);
+      }
+      expect(legend).toHaveTextContent(/^Exact match\s*Candidate identity$/);
+      expect(panel.queryByText(/not linked/i)).toBeNull();
+      expect(legend.querySelectorAll("svg")).toHaveLength(2);
+      const solid = exact.querySelector('svg[aria-hidden="true"] line');
+      expect(solid).toHaveAttribute("stroke-width", "2.5");
+      expect(solid).not.toHaveAttribute("stroke-dasharray");
+      const dashed = candidate.querySelector('svg[aria-hidden="true"] line');
+      expect(dashed).toHaveAttribute("stroke-width", "1.5");
+      expect(dashed).toHaveAttribute("stroke-dasharray", "5 4");
+
+      fireEvent.click(tab("Details"));
+      const details = screen.getByRole("tabpanel", { name: "Details" });
+      expect(details).toHaveTextContent("Select a record to view details.");
+      expect(within(details).queryByRole("group", { name: /legend/i })).toBeNull();
+      expect(details).not.toHaveTextContent(/Exact match|Candidate identity|Not linked/);
+    });
+
+    it("omits the strength legend when the ready model has no chains", () => {
+      const panel = show({ items: [eventItem(1, T0)], edges: [] });
+      expect(panel.getByRole("status")).toHaveTextContent(/No linked events|No chains were found/);
+      expect(panel.queryByRole("group", { name: /legend/i })).toBeNull();
+      expect(panel.queryByText(/Exact match|Candidate identity|Not linked/)).toBeNull();
+    });
+
     it.each(getAllThemes())("keeps both EVT outlines at 3:1 on the selected Exact card in $id", (theme) => {
       const { themeId } = useUiStore.getState();
       useUiStore.setState({ themeId: theme.id });

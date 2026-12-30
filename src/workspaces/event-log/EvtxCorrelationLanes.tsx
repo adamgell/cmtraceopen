@@ -21,7 +21,8 @@
  *
  * Colors come from the visual tokens and the theme; text sizes from the log list font size.
  */
-import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { CONNECTOR_STYLES, ConnectorSwatch, LegendItem } from "./EvtxCorrelationLegendParts";
 import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-components";
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
 import { getLogListMetrics } from "../../lib/log-accessibility";
@@ -37,11 +38,6 @@ export const CORRELATION_LANE_LABEL_PX = 184;
 export const CORRELATION_MARKER_HIT_PX = 24;
 /** Spec 8.11: the lane plot is 240 px tall. */
 export const CORRELATION_PLOT_HEIGHT_PX = 240;
-/** Spec 8.11: an exact connector is 2.5 px solid, a candidate one 1.5 px dashed `5 4`. */
-export const CONNECTOR_STYLES = {
-  exact: { width: 2.5, dash: undefined },
-  candidate: { width: 1.5, dash: "5 4" },
-} as const;
 /** Spec 8.11: a pinned entry's fill is drawn at 55% opacity. Only the fill. */
 export const PINNED_FILL_OPACITY = 0.55;
 
@@ -789,15 +785,6 @@ export function EvtxCorrelationLanes({
   );
 }
 
-function LegendItem({ children, label, color, size }: { children: ReactNode; label: string; color: string; size: number }) {
-  return (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: `${size}px`, color }}>
-      {children}
-      {label}
-    </span>
-  );
-}
-
 /**
  * The key to the plot (spec 8.11 header): a solid line for exact, a dashed one for candidate, the
  * dotted outline for an entry that is not linked (only when such a marker is drawn), and the two
@@ -807,19 +794,6 @@ function LegendItem({ children, label, color, size }: { children: ReactNode; lab
 export function CorrelationLegend({ plot, sizes }: { plot: ChainPlot; sizes: CorrelationSizes }) {
   const visuals = useEvtxVisualTokens();
   const { cardSecondary } = useRailTextColors();
-  const swatch = (strength: "exact" | "candidate") => (
-    <svg aria-hidden="true" width="28" height="6" style={{ flexShrink: 0 }}>
-      <line
-        x1="0"
-        x2="28"
-        y1="3"
-        y2="3"
-        strokeWidth={CONNECTOR_STYLES[strength].width}
-        strokeDasharray={CONNECTOR_STYLES[strength].dash}
-        style={{ stroke: visuals.strengths[strength].border, vectorEffect: "non-scaling-stroke" }}
-      />
-    </svg>
-  );
   const shape = (radius: string, outlined: boolean) => (
     <span
       aria-hidden="true"
@@ -844,10 +818,10 @@ export function CorrelationLegend({ plot, sizes }: { plot: ChainPlot; sizes: Cor
       style={{ display: "flex", flexWrap: "wrap", columnGap: "14px", rowGap: "4px" }}
     >
       <LegendItem label="exact" color={cardSecondary} size={sizes.label}>
-        {swatch("exact")}
+        <ConnectorSwatch strength="exact" />
       </LegendItem>
       <LegendItem label="candidate" color={cardSecondary} size={sizes.label}>
-        {swatch("candidate")}
+        <ConnectorSwatch strength="candidate" />
       </LegendItem>
       {plot.showsNotLinkedLegend && (
         <LegendItem label={`${plot.notLinkedLabel.toLowerCase()} (no line)`} color={cardSecondary} size={sizes.label}>

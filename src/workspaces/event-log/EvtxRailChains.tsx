@@ -16,6 +16,7 @@ import {
 import { chainKeyEvidence } from "./evtx-correlation-chains";
 import { openCorrelationView } from "./evtx-correlation-store";
 import { chainAccessibleName, chainTitle, entriesText, levelOfSeverity, spanText } from "./evtx-correlation-view-model";
+import { ConnectorSwatch, LegendItem } from "./EvtxCorrelationLegendParts";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { eventDateKey, formatClock, timeZoneLabel } from "./evtx-time";
@@ -116,7 +117,8 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals }: {
   const text = useRailTextColors();
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const font = getLogListMetrics(useUiStore((s) => s.logListFontSize)).fontSize;
-  const caption = `${Math.max(10, font - 3)}px`;
+  const captionSize = Math.max(10, font - 3);
+  const caption = `${captionSize}px`;
   const data = chains?.data;
   const current = chains?.model ? chains.data : null;
   const selectedId = useMemo(
@@ -147,6 +149,20 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals }: {
         <ul style={{ margin: 0, paddingLeft: "18px", color: text.secondary }}>
           {notices.map((notice) => <li key={notice}>{notice}</li>)}
         </ul>
+      )}
+      {model.chains.length > 0 && (
+        <div
+          role="group"
+          aria-label="Legend"
+          style={{ display: "flex", flexWrap: "wrap", columnGap: "14px", rowGap: "4px" }}
+        >
+          <LegendItem label="Exact match" color={text.secondary} size={captionSize}>
+            <ConnectorSwatch strength="exact" />
+          </LegendItem>
+          <LegendItem label="Candidate identity" color={text.secondary} size={captionSize}>
+            <ConnectorSwatch strength="candidate" />
+          </LegendItem>
+        </div>
       )}
       {model.chains.length === 0 && (
         <div role="status">
