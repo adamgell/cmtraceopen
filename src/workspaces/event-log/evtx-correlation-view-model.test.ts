@@ -590,6 +590,35 @@ describe("buildChainPlot", () => {
     expect(whyRows(chain, mapOf(items))).toEqual([]);
   });
 
+  it.each(["", "   ", "\t\u2003", "\u0085", " \t\u0085\u2003"])("withholds blank activity evidence %j even when both endpoints agree", (value) => {
+    const items = [eventItem(1, T0), eventItem(2, T0 + 1_000)];
+    const itemsById = mapOf(items);
+    const valid = requireFixture(fixtureEdges("exactPair")[0]);
+    const blank = synthetic("ba", rid(2), rid(1), "exact", {
+      key: { kind: "relatedActivityId", value },
+      evidence: [
+        { originId: rid(1), field: "activityId", value },
+        { originId: rid(2), field: "relatedActivityId", value },
+      ],
+    });
+    const chain = chainOf([blank], items);
+    const plot = buildChainPlot({ ...VIEW, chain, itemsById });
+    expect.soft(evidenceForEdge(requireFixture(chain.edges[0]))).toEqual([]);
+    expect.soft(plot.connectors).toEqual([]);
+    expect.soft(plot.undrawnEdges[0]?.reason).toBe("noEvidence");
+    expect.soft(whyRows(chain, itemsById)).toEqual([]);
+    expect.soft(memberLinkSummary(chain).size).toBe(0);
+
+    const mixed = chainOf([blank, valid], items);
+    const supported = buildChainPlot({ ...VIEW, chain: mixed, itemsById });
+    expect(supported.connectors).toHaveLength(1);
+    const connector = requireFixture(supported.connectors[0]);
+    expect.soft(connector.evidence).toHaveLength(valid.evidence.length);
+    expect(connector.evidence).toEqual(expect.arrayContaining(valid.evidence));
+    expect.soft(memberLinkSummary(mixed).get(rid(1))?.kinds).toEqual([valid.key.kind]);
+    expect.soft(whyRows(mixed, itemsById).map((row) => row.value)).toEqual([valid.key.value, valid.key.value]);
+  });
+
   it("keeps shared activity evidence on the pair that supplied it", () => {
     const items = [eventItem(1, T0), eventItem(2, T0 + 1_000), eventItem(3, T0 + 2_000)];
     const ab = requireFixture(fixtureEdges("exactPair")[0]);
