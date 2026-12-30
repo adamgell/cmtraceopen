@@ -1270,6 +1270,353 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(scope.records).toEqual([records[1]]);
   });
 
+  it.each([
+    ["x", "complete"], ["y", "complete"],
+    ["x", "pending"], ["y", "pending"],
+    ["x", "pending without submitted activity"], ["y", "pending without submitted activity"],
+    ["x", "pending recovered"], ["y", "pending recovered"], ["x", "shifted recovered"], ["x", "lookup shifted recovered"],
+    ["x", "delayed Details"], ["y", "delayed Details"],
+    ["x", "not found"], ["y", "not found"],
+  ] as const)("retains window evidence after a partial lookup reports activity %s outside the preview (%s)", async (activityId, mode) => {
+    const pending = mode !== "complete";
+    const { loadCorrelationWindow } = await import("./evtx-correlation-window");
+    const { bindDetailContext, detailLinkTargets, detailLinks, DETAIL_CONTEXT_HALF_WIDTH_MS } =
+      await import("./evtx-detail-context-model");
+    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1], [1, 2]] });
+    const exact = requireFixture(session.edges[0]);
+    exact.key.value = "x";
+    for (const row of exact.evidence) row.value = "x";
+    const other = requireFixture(session.edges[1]);
+    requireFixture(other.evidence[0]).field = "relatedActivityId";
+    const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = inputOrdinal;
+      origin.activityId = inputOrdinal < 2 ? "x" : other.key.value;
+      if (inputOrdinal === 1) origin.relatedActivityId = other.key.value;
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs,
+        ...(inputOrdinal === 1 && mode.endsWith("recovered")
+          ? { timestampEpoch: null, timestamp: new Date(timestampMs).toISOString() }
+          : pending && mode !== "pending without submitted activity" && inputOrdinal === 1 ? { activityId: "x" } : {}),
+      };
+    });
+    const selected = requireFixture(records[0]);
+    const peer = requireFixture(session.items[1]);
+    if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
+    const firstPeer = { ...peer, origin: { ...peer.origin, activityId } };
+    if (mode === "lookup shifted recovered") firstPeer.timestampMs++;
+    const status = session.status();
+    const window = await loadCorrelationWindow({
+      status, centerMs: requireFixture(session.items[0]).timestampMs, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, isCancelled: () => false,
+      deps: { queryWindow: async (_id, startMs, endMs) => ({
+        ...status, startMs, endMs, offset: 0, nextOffset: null, items: session.items, windowItems: 3,
+        windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 300,
+      }) },
+    });
+    const context = bindDetailContext(window, window.sessionKey, records, records, selected, () => true);
+    const targets = detailLinkTargets(context, window, records, records);
+    expect(targets?.peers.get("item-1")).toBe(peer);
+    const deps = session.deps();
+    const clean = requireFixture(deps.queryOriginItems);
+    let interrupted = true;
+    const props = session.props({
+      needItems: true, inputRecords: records, initialPage: session.page(0, 1),
+      deps: { ...deps, queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+        if (!interrupted && mode === "not found") return {
+          sessionId, revision, offset, occurrenceOffset, nextOffset: null, nextOccurrenceOffset: 0,
+          items: [requireFixture(session.items[0]), requireFixture(session.items[2])],
+          notFoundIds: ["item-1"], omittedBy: null, serializedBytes: 200,
+        };
+        if (!interrupted) return clean(sessionId, revision, ids, offset, occurrenceOffset);
+        expect(ids).toEqual(["item-0", "item-1", "item-2"]);
+        if (offset === (pending ? 1 : 2)) {
+          expect(occurrenceOffset).toBe(pending ? 1 : 0);
+          throw new Error("continuation down");
+        }
+        return { sessionId, revision, offset, occurrenceOffset, items: [requireFixture(session.items[0]), firstPeer],
+          nextOffset: pending ? 1 : 2, nextOccurrenceOffset: pending ? 1 : 0,
+          omittedBy: pending ? "rows" : "bytes", notFoundIds: [], serializedBytes: 200 };
+      } },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.scan.error).toBe("continuation down"));
+    if (pending) {
+      expect(result.current.scan.progress).toMatchObject({ checkedIds: 1, retainedItems: 1 });
+      expect(result.current.itemsById.has("item-1")).toBe(false);
+    } else expect(result.current.itemsById.get("item-1")).toEqual(firstPeer);
+    if (mode !== "delayed Details") {
+      const conflicts = new Set<string>();
+      let firstTargets = targets;
+      if (mode === "shifted recovered") {
+        const first = { ...window, items: window.items.map(item => item === peer
+          ? { ...item, timestampMs: item.timestampMs + 1 } : item) };
+        const details = bindDetailContext(first, first.sessionKey, records, records, selected, () => true);
+        firstTargets = detailLinkTargets(details, first, records, records, undefined, undefined, conflicts);
+      }
+      expect(detailLinks(firstTargets, result.current, conflicts).size).toBe(0);
+      if (conflicts.size) act(() => result.current.rememberLinkConflicts?.(conflicts));
+    }
+    interrupted = false;
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    if (mode === "not found") {
+      const { activeDockChain } = await import("./evtx-correlation-dock-model");
+      const { bindWindowSelection } = await import("./evtx-detail-context-model");
+      const binding = bindWindowSelection(window, window.sessionKey, records, records, selected, () => true);
+      const data = result.current;
+      expect(data.itemsById.has("item-1")).toBe(false);
+      expect(data.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1"]);
+      expect(activeDockChain(binding, data)).toBe(activityId === "x" ? data.model?.chains[0] : null);
+      return;
+    }
+    expect(result.current.itemsById.get("item-1")).toEqual(peer);
+    const linked = activityId === "x" && mode !== "shifted recovered" && mode !== "lookup shifted recovered";
+    expect.soft(detailLinks(targets, result.current).get(peer)).toBe(linked ? "exact" : undefined);
+    if (mode.endsWith("recovered")) {
+      const { activeDockChain } = await import("./evtx-correlation-dock-model");
+      const { bindWindowSelection } = await import("./evtx-detail-context-model");
+      const binding = bindWindowSelection(window, window.sessionKey, records, records, selected, () => true);
+      expect(activeDockChain(binding, result.current)).toBe(linked ? result.current.model?.chains[0] : null);
+    }
+  });
+
+  it.each([
+    ["cached window", false], ["cached window", true],
+    ["missing peer", false], ["missing peer", true],
+    ["rival first", true], ["rival last", true],
+    ["fieldless first", true], ["fieldless last", true],
+    ["twin prefix", false], ["twin prefix", true],
+    ["short edges", false], ["short edges", true],
+    ["preview start", false], ["preview start", true],
+  ] as const)("checks earlier endpoint evidence after %s (disagrees %s)", async (mode, disagrees) => {
+    const { activeDockChain } = await import("./evtx-correlation-dock-model");
+    const { bindDetailContext, bindWindowSelection, detailLinkTargets, detailLinks, DETAIL_CONTEXT_HALF_WIDTH_MS } =
+      await import("./evtx-detail-context-model");
+    const { loadCorrelationWindow } = await import("./evtx-correlation-window");
+    const process = mode === "preview start";
+    const start = "1970-01-01T00:16:00Z";
+    const session = new FakeSession({ itemCount: 4, pairs: [[0, 1], [2, 3]],
+      previewEdges: mode === "cached window" ? 0 : 1 });
+    const edge = requireFixture(session.edges[0]);
+    edge.key = process ? { kind: "processStart", value: `42|${start}` } : { kind: "activityId", value: "x" };
+    edge.evidence = edge.evidence.map(({ originId }) => ({ originId, field: edge.key.kind, value: edge.key.value }));
+    const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = inputOrdinal;
+      if (inputOrdinal >= 2) origin.activityId = "k1";
+      else if (!process) origin.activityId = "x";
+      else {
+        origin.processId = 42;
+        if (inputOrdinal === 0) origin.processStartTime = start;
+      }
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
+    });
+    const selected = requireFixture(records[0]);
+    const peer = requireFixture(session.items[1]);
+    if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
+    if (mode === "twin prefix") {
+      records.push({ ...requireFixture(records[1]), id: 5 });
+      session.items.splice(2, 0, { ...peer, origin: { ...peer.origin, inputOrdinal: 4, stableId: "twin" } });
+    }
+    const observed = { ...peer, origin: { ...peer.origin, ...(process
+      ? { processStartTime: disagrees ? "1970-01-01T00:16:01Z" : start }
+      : { activityId: disagrees ? "y" : "x" }) } };
+    const status = session.status();
+    const window = await loadCorrelationWindow({
+      status, centerMs: selected.timestampEpoch, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, isCancelled: () => false,
+      deps: { queryWindow: async (_, startMs, endMs) => ({
+        ...status, startMs, endMs, offset: 0, nextOffset: null, items: session.items.slice(), windowItems: status.totalItems,
+        windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 400,
+      }) },
+    });
+    const binding = bindWindowSelection(window, window.sessionKey, records, records, selected, () => true);
+    const context = bindDetailContext(window, window.sessionKey, records, records, selected, () => true);
+    const targets = detailLinkTargets(context, window, records, records);
+    expect(targets?.peers.get("item-1")).toBe(peer);
+    const initialPage = session.page(0, process ? 2 : 1);
+    if (process) initialPage.items[1] = observed;
+    if (mode === "short edges") {
+      session.failEdgePages.remaining = 3;
+      session.items[1] = observed;
+    }
+    const props = session.props({ needItems: true, initialPage, inputRecords: records });
+    const fieldless = mode === "fieldless first" || mode === "fieldless last";
+    const beforeLookup = mode === "missing peer" || mode === "rival first" || mode === "rival last" ||
+      fieldless || mode === "twin prefix";
+    const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), {
+      initialProps: beforeLookup ? { ...props, enabled: false, needItems: false } : props,
+    });
+    const remember = (entry: TimelineItem, first = {
+      ...window, items: window.items.map(item => item === peer ? entry : item),
+    }) => {
+      const details = bindDetailContext(first, first.sessionKey, records, records, selected, () => true);
+      const rows = requireFixture(detailLinkTargets(details, first, records, records)).verifiedRows;
+      expect(rows.has(entry)).toBe(true);
+      act(() => result.current.rememberLinkConflicts?.(new Set(), undefined, rows));
+    };
+    if (beforeLookup) {
+      const rival = { ...peer, origin: { ...peer.origin, stableId: "rival",
+        activityId: fieldless ? null : peer.origin.activityId } };
+      if (mode === "twin prefix") {
+        for (const inputOrdinal of [1, disagrees ? 4 : 1]) {
+          const entry = { ...peer, origin: { ...peer.origin, inputOrdinal } };
+          const prefix = await loadCorrelationWindow({
+            status, centerMs: selected.timestampEpoch, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
+            limit: 2, maxCalls: 1, isCancelled: () => false,
+            deps: { queryWindow: async (_, startMs, endMs) => ({
+              ...status, startMs, endMs, offset: 0, nextOffset: 2, windowItems: status.totalItems,
+              items: [requireFixture(session.items[0]), entry], windowItemsBeforeCenter: 0,
+              omittedItems: status.totalItems - 2, serializedBytes: 200,
+            }) },
+          });
+          expect(prefix).toMatchObject({ complete: false, stoppedBy: "callLimit" });
+          remember(entry, prefix);
+        }
+      } else {
+        if (mode === "rival first" || mode === "fieldless first") remember(rival);
+        remember(fieldless ? peer : observed);
+        if (mode === "rival last" || mode === "fieldless last") remember(rival);
+      }
+      expect(session.originCalls).toHaveLength(0);
+      // FakeSession reports requested IDs absent from this index in notFoundIds.
+      if (mode === "missing peer") session.items[1] = rival;
+      rerender(props);
+    }
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    if (mode === "missing peer") {
+      expect(session.originCalls).toHaveLength(1);
+      expect(result.current.scan.state).toBe("complete");
+      expect(result.current.itemsById.has("item-1")).toBe(false);
+      const chain = requireFixture(result.current.model?.chains.find(row => row.memberIds.includes("item-0")));
+      expect(chain.unresolvedMemberIds).toEqual(["item-1"]);
+      expect(activeDockChain(binding, result.current)).toBe(disagrees ? null : chain);
+      return;
+    }
+    if (mode === "cached window") {
+      expect(detailLinks(targets, result.current).get(peer)).toBe("exact");
+      expect(activeDockChain(binding, result.current)).not.toBeNull();
+      rerender({ ...props, enabled: false, needItems: false });
+      expect(result.current.model).toBeNull();
+      remember(observed);
+      rerender(props);
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      expect(session.edgeCalls).toHaveLength(1);
+      expect(session.originCalls).toHaveLength(1);
+    } else if (mode === "short edges") {
+      expect(result.current.edges).toMatchObject({ loaded: 1, complete: false, error: "edges down" });
+      expect(result.current.itemsById.get("item-1")).toEqual(observed);
+      expect(detailLinks(targets, result.current).size).toBe(0);
+      expect(activeDockChain(binding, result.current)).toBeNull();
+      session.items[1] = peer;
+      act(() => result.current.retry());
+      await waitFor(() => expect(result.current.edges.complete && result.current.stage === "ready").toBe(true));
+    }
+    expect(result.current.itemsById.get("item-1")).toEqual(peer);
+    if (!process) expect.soft(detailLinks(targets, result.current).get(peer)).toBe(disagrees ? undefined : "exact");
+    expect(activeDockChain(binding, result.current)?.strength).toBe(disagrees ? undefined : "exact");
+  });
+
+  it("keeps a preview and lookup activity contradiction after a clean retry of the same revision", async () => {
+    const { detailLinks } = await import("./evtx-detail-context-model");
+    const session = new FakeSession({ itemCount: 4, pairs: [[0, 1], [1, 2]] });
+    const exact = requireFixture(session.edges[0]);
+    exact.key.value = "x";
+    for (const row of exact.evidence) row.value = "x";
+    const related = requireFixture(session.edges[1]);
+    requireFixture(related.evidence[0]).field = "relatedActivityId";
+    const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = inputOrdinal;
+      origin.activityId = inputOrdinal < 2 ? "x" : related.key.value;
+      if (inputOrdinal === 1) origin.relatedActivityId = related.key.value;
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
+    });
+    const peer = requireFixture(session.items[0]);
+    const selected = requireFixture(session.items[1]);
+    const independent = requireFixture(session.items[2]);
+    if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
+    const contradictory = { ...peer, origin: { ...peer.origin, activityId: "y" } };
+    const deps = session.deps();
+    const cleanLookup = requireFixture(deps.queryOriginItems);
+    let interrupted = true;
+    const props = session.props({
+      needItems: true, inputRecords: records, initialPage: session.page(0, 2),
+      deps: {
+        ...deps,
+        queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+          if (!interrupted) return cleanLookup(sessionId, revision, ids, offset, occurrenceOffset);
+          expect(ids).toEqual(["item-0", "item-1", "item-2"]);
+          if (offset === 2) throw new Error("activity continuation down");
+          return {
+            sessionId, revision, offset, occurrenceOffset, items: [contradictory, selected],
+            nextOffset: 2, nextOccurrenceOffset: 0, omittedBy: "bytes", notFoundIds: [], serializedBytes: 200,
+          };
+        },
+      },
+    });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.scan.error).toBe("activity continuation down"));
+    expect(result.current.itemsById.get("item-0")).toEqual(contradictory);
+
+    interrupted = false;
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.itemsById.get("item-0")).toEqual(peer);
+    const links = detailLinks({
+      selected, selectedId: "item-1", submitted: records, observedProcessIds: undefined,
+      sessionKey: `${session.id}:${session.revision}`,
+      peers: new Map([["item-0", peer], ["item-2", independent]]),
+      verifiedRows: new Set([peer, selected, independent]),
+    }, result.current);
+    expect(links.get(independent)).toBe("exact");
+    expect(links.has(peer)).toBe(false);
+  });
+
+  it("keeps a paged activity conflict through a shorter clean retry until the revision changes", async () => {
+    const session = new FakeSession({ itemCount: 4, pairs: [[0, 1]] });
+    const flagged = itemAt(1);
+    if (flagged.origin.kind !== "event") throw new Error("Expected an event fixture");
+    flagged.origin.identityConflicts = ["activityId"];
+    const deps = session.deps();
+    const cleanLookup = requireFixture(deps.queryOriginItems);
+    let interrupted = true;
+    const props = session.props({
+      needItems: true, initialPage: session.page(0, 1),
+      deps: {
+        ...deps,
+        queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+          if (!interrupted) return cleanLookup(sessionId, revision, ids, offset, occurrenceOffset);
+          expect(ids).toEqual(["item-0", "item-1"]);
+          if (offset === 1) {
+            expect(occurrenceOffset).toBe(2);
+            throw new Error("activity continuation down");
+          }
+          return {
+            sessionId, revision, offset, occurrenceOffset, items: [...session.items.slice(0, 2), flagged],
+            nextOffset: 1, nextOccurrenceOffset: 2, omittedBy: "rows", notFoundIds: [], serializedBytes: 300,
+          };
+        },
+      },
+    });
+    const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
+    await waitFor(() => expect(result.current.scan.error).toBe("activity continuation down"));
+    expect(result.current.scan.progress).toMatchObject({ checkedIds: 1, retainedItems: 1 });
+    expect(result.current.itemsById.has("item-1")).toBe(false);
+    expect.soft(result.current.linkIdentity?.conflictingIds).toEqual(new Set(["item-1"]));
+
+    interrupted = false;
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.itemsById.get("item-1")).toEqual(session.items[1]);
+    expect.soft(result.current.linkIdentity?.conflictingIds).toEqual(new Set(["item-1"]));
+
+    const next = new FakeSession({ id: session.id, revision: session.revision + 1, itemCount: 4, pairs: [[0, 1]] });
+    rerender(next.props({ needItems: true, initialPage: next.page(0, 1) }));
+    await waitFor(() => expect(result.current).toMatchObject({
+      builtFor: `${next.id}:${next.revision}`, scan: { state: "complete" },
+    }));
+    expect(result.current.linkIdentity?.conflictingIds).toEqual(new Set());
+  });
+
   it("withholds a partially read duplicate origin when the continuation fails", async () => {
     const session = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], unplacedCount: 1 });
     const completed = requireFixture(session.items[5]);

@@ -123,6 +123,7 @@ export interface CorrelationChain {
   unresolvedMemberIds: string[];
   /** Total members, resolved and unresolved. Drives the "{n} entries" label and the row order. */
   memberCount: number;
+  rejectedEvidence?: boolean;
   edges: CorrelationChainEdge[];
   keys: TimelineCorrelationKey[];
   evidence: CorrelationEvidenceRow[];
@@ -142,6 +143,8 @@ export interface CorrelationLinkedPair {
   right: string;
   /** The reduced label of this pair, after every observation of it was combined. */
   strength: "exact" | "candidate";
+  /** Resolved pairs retain both endpoint citations from each supporting observation at this strength. */
+  endpointObservations?: readonly (readonly CorrelationEvidenceRow[])[];
 }
 
 export interface CorrelationChainModel {
@@ -214,6 +217,8 @@ function isLinking(
 
 /** One reduced relation: every observation of one ordered pair, combined. */
 interface Relation extends CorrelationChainEdge {
+  rejectedEvidence?: boolean;
+  endpointObservations?: CorrelationLinkedPair["endpointObservations"];
   gaps: TimelineCoverageGap[];
 }
 
@@ -315,6 +320,7 @@ function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
         : [],
   };
   relation.evidence = evidenceForEdge(relation);
+  if (relation.evidence.length !== edge.evidence.length) relation.rejectedEvidence = true;
   return relation;
 }
 
@@ -342,6 +348,22 @@ function uniqueSortedStrings(values: Iterable<string>): string[] {
   return [...new Set(values)].sort(compareStrings);
 }
 
+function citesBothEndpoints(r: Relation) {
+  return !r.rejectedEvidence && r.evidence.some((row) => row.originId === r.left) &&
+    r.evidence.some((row) => row.originId === r.right);
+}
+
+/** Veto evidence for lookup pages before both endpoint items have been resolved. */
+export function* supportedEndpointRows(edges: readonly TimelineCorrelationEdge[], pairs: readonly CorrelationLinkedPair[] = groupRelations(edges).links) {
+  const strengths = new Map(pairs.map(({ left, right, strength }) => [keyOf(left, right), strength] as const));
+  for (const edge of edges) {
+    const { left, right } = orderEndpoints(edge.fromId, edge.toId);
+    if (right === null || strengths.get(keyOf(left, right)) !== timelineEdgeStrength(edge)) continue;
+    const observation = classifyTimelineEdge(edge);
+    if (citesBothEndpoints(observation)) yield* observation.evidence;
+  }
+}
+
 function combine(relations: readonly Relation[]): Relation {
   const first = relations[0] as Relation;
   let strength = first.strength;
@@ -350,10 +372,21 @@ function combine(relations: readonly Relation[]): Relation {
       strength = relation.strength;
     }
   }
+  // Each observation was filtered against its own key. Keep both citations together.
+  const proofs: CorrelationEvidenceRow[][] = [];
+  if (isLinking(strength)) {
+    for (const r of relations) {
+      if (r.strength === strength && citesBothEndpoints(r)) proofs.push(r.evidence);
+    }
+  }
   return {
     left: first.left,
     right: first.right,
     strength,
+    ...(!proofs.length && relations.some(r => r.strength === strength && r.rejectedEvidence)
+      ? { rejectedEvidence: true } : {}),
+    ...(proofs.length ? { endpointObservations: proofs.length === 1 ? proofs :
+      uniqueSorted(proofs, (rows) => JSON.stringify(rows.map(evidenceId).sort(compareStrings))) } : {}),
     candidateIds: uniqueSortedStrings(relations.flatMap((r) => r.candidateIds)),
     // Each observation's evidence was validated against its own key before reduction.
     ...(isLinking(strength) && relations.some((r) => r.evidence.length === 0)
@@ -598,6 +631,7 @@ function toRow(
     memberIds: resolved,
     unresolvedMemberIds: unresolved,
     memberCount: all.length,
+    ...(isLinking(strength) && relations.some(r => r.rejectedEvidence) ? { rejectedEvidence: true } : {}),
     edges: relations.map((relation) => ({
       left: relation.left,
       right: relation.right,
@@ -781,7 +815,10 @@ export function buildCorrelationChains(
       : 0,
     counts,
     // `links` is already one relation per pair and in pair-key order; this is the uncapped list.
-    linkedPairs: links.map(({ left, right, strength }) => ({ left, right, strength })),
+    linkedPairs: links.map(({ left, right, strength, endpointObservations }) => ({
+      left, right, strength,
+      ...(endpointObservations && itemsById.has(left) && itemsById.has(right) ? { endpointObservations } : {}),
+    })),
     ignoredRelationCount,
   };
 }

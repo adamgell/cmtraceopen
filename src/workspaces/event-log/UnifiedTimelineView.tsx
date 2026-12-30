@@ -297,8 +297,8 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                 {edge.candidateIds.length > 0 && (
                   <span>candidate IDs: {edge.candidateIds.join(", ")}</span>
                 )}
-                {edge.evidence.slice(0, EDGE_EVIDENCE_ROWS_SHOWN).map((evidence) => (
-                  <span key={`${edge.id}-${evidence.originId}-${evidence.field}`}>
+                {edge.evidence.slice(0, EDGE_EVIDENCE_ROWS_SHOWN).map((evidence, index) => (
+                  <span key={`evidence-${index}`}>
                     {evidence.field}: {evidence.value} ({evidence.originId})
                   </span>
                 ))}

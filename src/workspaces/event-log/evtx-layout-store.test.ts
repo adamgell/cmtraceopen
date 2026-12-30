@@ -37,6 +37,8 @@ describe("evtx-layout-store", () => {
     expect(state.railTab).toBe("insights");
     expect(state.railWidth).toBe(DEFAULT_RAIL_WIDTH);
     expect(state.dockHeight).toBe(DEFAULT_DOCK_HEIGHT);
+    expect(state.dockWindowMs).toBe(75_000);
+    expect(state.dockCollapsed).toBe(false);
   });
 
   it("sets the view, the rail tab and individual panels", () => {
@@ -50,9 +52,10 @@ describe("evtx-layout-store", () => {
     expect(state.panels).toEqual({ channels: false, insights: true, dock: false });
   });
 
-  it("refuses to show a panel that has no content yet", () => {
+  it("opens and toggles the dock independently of Insights", () => {
     const store = useEvtxLayoutStore.getState();
     store.setPanel("dock", true);
+    expect(useEvtxLayoutStore.getState().panels.dock).toBe(true);
     store.togglePanel("dock");
     store.togglePanel("insights");
     store.togglePanel("insights");
@@ -102,13 +105,18 @@ describe("evtx-layout-store", () => {
     expect(clampDockHeight("x")).toBe(DEFAULT_DOCK_HEIGHT);
   });
 
-  it("persists exactly the five layout keys and nothing else", () => {
-    useEvtxLayoutStore.getState().setPanel("channels", false);
+  it("persists the chosen dock window and leaves collapse transient", () => {
+    const store = useEvtxLayoutStore.getState();
+    store.setPanel("channels", false);
+    store.setDockWindowMs(120_000);
+    store.setDockCollapsed(true);
+    expect(useEvtxLayoutStore.getState().dockCollapsed).toBe(true);
     const stored = JSON.parse(localStorage.getItem(EVTX_LAYOUT_STORAGE_KEY) ?? "{}");
     expect(stored.version).toBe(2);
     expect(Object.keys(stored.state).sort()).toEqual(
-      ["activeView", "dockHeight", "panels", "railTab", "railWidth"],
+      ["activeView", "dockHeight", "dockWindowMs", "panels", "railTab", "railWidth"],
     );
+    expect(stored.state.dockWindowMs).toBe(120_000);
     expect(stored.state.panels.channels).toBe(false);
   });
 
@@ -122,8 +130,8 @@ describe("evtx-layout-store", () => {
     });
     const state = useEvtxLayoutStore.getState();
     expect(state.activeView).toBe("charts");
-    // The dock has no content yet, so a persisted true is forced back to false.
-    expect(state.panels).toEqual({ channels: false, insights: true, dock: false });
+    expect(state.panels).toEqual({ channels: false, insights: true, dock: true });
+    expect(state.dockWindowMs).toBe(75_000);
     expect(state.railTab).toBe("chains");
     expect(state.railWidth).toBe(400);
     expect(state.dockHeight).toBe(250);
@@ -176,38 +184,31 @@ describe("evtx-layout-store", () => {
       expect(useEvtxLayoutStore.getState().activeView).toBe("grouped");
     });
 
-    it("keeps the dock unavailable, whatever the envelope says", async () => {
+    it("restores an open dock only from the current version", async () => {
       await rehydrateFrom(stored(true, true), 2);
-      expect(useEvtxLayoutStore.getState().panels.dock).toBe(false);
+      expect(useEvtxLayoutStore.getState().panels.dock).toBe(true);
+      reset();
       await rehydrateFrom(stored(true, true), 1);
       expect(useEvtxLayoutStore.getState().panels.dock).toBe(false);
     });
   });
 
-  // Guard for the ship-a-panel rule (see EVTX_PANELS_AVAILABLE): the phase that ships a panel flips
-  // its availability and its default together AND bumps EVTX_LAYOUT_VERSION, with no migrate. The
-  // bump is what makes a stored layout forget the old `false`. This writes an envelope at the
-  // CURRENT version that holds `false` for the one panel not shipped yet (dock). The store accepts
-  // that envelope, so it reaches `merge` and must come back as the current default. If a phase
-  // flips the dock's two flags without the bump, `false` is still a valid stored choice and
-  // survives, which fails here.
-  //
-  // `activeView` and `channels` are the positive control. Neither equals its default, so they
-  // prove the envelope was applied and not dropped. `dock: false` alone proves nothing: it equals
-  // today's default, which is how an envelope at version 1 (dropped by a version 2 store) once let
-  // this test compare the defaults with themselves.
-  //
-  // When the dock ships, aim this case at the next unshipped panel, or remove it, in the same
-  // change that edits the pin below.
-  it("resolves a current-version stored false to the current default for a panel not yet shipped", async () => {
+  it.each([30_000, 75_000, 120_000, 300_000])("restores a dock window of %i ms", async (dockWindowMs) => {
     await rehydrateFrom({
       activeView: "grouped",
       panels: { channels: false, insights: true, dock: false },
+      dockWindowMs,
     });
     const state = useEvtxLayoutStore.getState();
     expect(state.activeView).toBe("grouped");
     expect(state.panels.channels).toBe(false);
-    expect(state.panels.dock).toBe(sanitizeLayout(undefined).panels.dock);
+    expect(state.panels.dock).toBe(false);
+    expect(state.dockWindowMs).toBe(dockWindowMs);
+  });
+
+  it.each([60_000, "120000", null])("rejects an unsupported stored dock window of %j", async (dockWindowMs) => {
+    await rehydrateFrom({ dockWindowMs });
+    expect(useEvtxLayoutStore.getState().dockWindowMs).toBe(75_000);
   });
 
   // Written out in full on purpose, not read from the store: flipping a default or the version has

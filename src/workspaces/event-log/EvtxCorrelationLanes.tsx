@@ -89,10 +89,10 @@ function laneHeightFor(sizes: CorrelationSizes): number {
 const pct = (x: number) => `${x * 100}%`;
 
 /** The glyph inside a marker's box: the ring, the fill and (for a log line) the rounded square. */
-function MarkerGlyph({ marker, visuals }: { marker: PlotMarker; visuals: EvtxVisualTokens }) {
+function MarkerGlyph({ marker, visuals, compact }: { marker: PlotMarker; visuals: EvtxVisualTokens; compact: boolean }) {
   const dot = visuals.levels[marker.level].dotColor;
   const radius = marker.kind === "event" ? "50%" : "3px";
-  const size = `${CORRELATION_MARKER_PX}px`;
+  const size = `${compact ? 12 : CORRELATION_MARKER_PX}px`;
   if (marker.role === "nearby") {
     return (
       <span
@@ -452,6 +452,7 @@ function ConnectorLine({
 }
 
 export interface EvtxCorrelationLanesProps {
+  compact?: boolean;
   plot: ChainPlot;
   /** Session and revision that own a press on a marker button. */
   builtFor?: string | null;
@@ -471,6 +472,7 @@ export interface EvtxCorrelationLanesProps {
 
 /** The lane plot. A chain with no placed entry draws a sentence instead, never an empty frame. */
 export function EvtxCorrelationLanes({
+  compact = false,
   plot,
   builtFor,
   timeZoneMode,
@@ -649,7 +651,7 @@ export function EvtxCorrelationLanes({
         {hiddenLines > 0 && `${hiddenLines} ${hiddenLines === 1 ? "line is" : "lines are"} hidden to avoid overlap at this width.`}
       </figcaption>
       <div style={{ display: "flex" }}>
-        <div style={{ width: `${CORRELATION_LANE_LABEL_PX}px`, flexShrink: 0 }}>
+        <div style={{ width: `${compact ? 170 : CORRELATION_LANE_LABEL_PX}px`, flexShrink: 0 }}>
           {lanes.map(({ lane, height }) => (
             <div
               key={lane.key}
@@ -760,7 +762,7 @@ export function EvtxCorrelationLanes({
                           onClick={() => onActivate?.(marker)}
                           onKeyDown={(event) => onKeyDown(event, orderIndex)}
                         >
-                          <MarkerGlyph marker={marker} visuals={visuals} />
+                          <MarkerGlyph marker={marker} visuals={visuals} compact={compact} />
                         </button>
                         <MarkerLabel
                           marker={marker}

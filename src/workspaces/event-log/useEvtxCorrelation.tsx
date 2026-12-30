@@ -48,6 +48,7 @@ import type {
 import {
   buildCorrelationChains,
   itemsByOriginId,
+  supportedEndpointRows,
   type ChainFindingCoverage,
   type CorrelationChainModel,
 } from "./evtx-correlation-chains";
@@ -76,7 +77,9 @@ import {
   UNKNOWN_CORRELATION_GAPS,
   type CorrelationGaps,
 } from "./evtx-correlation-gaps";
+import { citedLinkClaims, consistentLinkIdentity, rememberPositionClaim, rememberSubmittedConflicts, submittedEventTime, type PositionClaim } from "./evtx-detail-context-model";
 import { linkPartnerCounts } from "./evtx-origin-links";
+import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { originLookup, withholdDisputedOrigins, type OriginLookup } from "./evtx-origin-scope";
 import { EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT } from "./evtx-timeline-paging";
 import type { ScopeDisclosureInput } from "./evtx-correlation-copy";
@@ -157,6 +160,8 @@ export interface CorrelationEdgeState {
 
 /** The counts-only model of the newest session, for a consumer that needs no items. */
 export interface CorrelationCounts {
+  /** Supported paged citations can disprove a window claim before origin lookup finishes. */
+  pagedClaims?: ReturnType<typeof citedLinkClaims>;
   /** Built from edges alone: correct counts and row count, no titles, spans or positions. */
   model: CorrelationChainModel;
   builtFor: string;
@@ -186,6 +191,15 @@ export interface EvtxCorrelationData {
   hasItems: boolean;
   /** The items `model` was built with, by origin id. Empty until `hasItems`. */
   itemsById: ReadonlyMap<string, TimelineItem>;
+  /** First-page identity claims can veto a direct link without disputing the selected occurrence. */
+  linkIdentity?: {
+    preview: readonly TimelineItem[];
+    conflictingIds: ReadonlySet<string>;
+    conflictingFields?: ReadonlyMap<number, readonly string[]>;
+    unresolvedFields?: ReadonlyMap<string, ReadonlySet<string>>;
+  };
+  rememberLinkConflicts?: (ids: ReadonlySet<string>, fields?: ReadonlyMap<number, readonly string[]>,
+    pendingRows?: ReadonlySet<TimelineItem>) => void;
   /** The placed items' origins and the unplaced origins `model` was built from: the join's input. */
   origins: OriginLookup;
   /** IDs repeated or claiming a contested input ordinal before origin lookup collapsed occurrences. */
@@ -276,12 +290,14 @@ export const UNAVAILABLE_CORRELATION: EvtxCorrelationData = {
 
 /** One model with everything that was true when it was built, so nothing is paired across runs. */
 interface ModelState {
+  pagedClaims?: CorrelationCounts["pagedClaims"];
   builtFor: string;
   model: CorrelationChainModel;
   hasItems: boolean;
   itemsById: ReadonlyMap<string, TimelineItem>;
   origins: OriginLookup;
   duplicateOriginIds?: ReadonlySet<string>;
+  linkIdentity?: EvtxCorrelationData["linkIdentity"];
   inputRecords: readonly EvtxRecord[];
   edges: CorrelationEdgeState;
   gaps: CorrelationGaps;
@@ -320,10 +336,31 @@ const EMPTY_RUN: RunState = {
 /** Evidence that survives shorter retries without retaining earlier pages or rows. */
 interface RevisionEvidence {
   key: string;
+  identityConflictIds: Set<string>;
+  conflictingFields: Map<number, readonly string[]>;
+  positionClaims: Map<number, PositionClaim>;
+  firstOrdinalById: Map<string, number>;
   disputedOriginIds: Set<string>;
   disputedOrdinals: Set<number>;
   owners: Map<number, OrdinalOwner>;
   timedLogPositions?: TimedLogPositions;
+}
+
+function snapshotLinkIdentity(
+  evidence: RevisionEvidence, preview: readonly TimelineItem[], itemsById: EvtxCorrelationData["itemsById"],
+) {
+  const unresolvedFields = new Map<string, Set<string>>();
+  for (const [ordinal, fields] of evidence.conflictingFields) {
+    const owner = evidence.owners.get(ordinal);
+    const id = evidence.positionClaims.get(ordinal)?.stableId ??
+      (owner?.kind === "placed" && owner.archiveTimestampMs === undefined ? owner.id : undefined);
+    if (id === undefined || itemsById.has(id)) continue;
+    const names = unresolvedFields.get(id) ?? new Set<string>();
+    for (const field of fields) names.add(field);
+    unresolvedFields.set(id, names);
+  }
+  return { preview, conflictingIds: new Set(evidence.identityConflictIds),
+    conflictingFields: new Map(evidence.conflictingFields), unresolvedFields };
 }
 
 /** What a session has already given, so toggling `needItems` does not reload the edges. */
@@ -423,11 +460,19 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       setDisputes(undefined);
     }
 
+    if (key !== null && revisionRef.current?.key !== key) {
+      revisionRef.current = {
+        key, identityConflictIds: new Set(), conflictingFields: new Map(),
+        positionClaims: new Map(), firstOrdinalById: new Map(),
+        disputedOriginIds: new Set(), disputedOrdinals: new Set(),
+        owners: options.owners ?? new Map(),
+        timedLogPositions: options.inputRecords ? options.timedLogPositions ?? new Map() : undefined,
+      };
+    }
     const cached = cacheRef.current;
     const needsPage = initialPage !== null && initialPage.edgesPreview.length !== initialPage.totalEdges &&
       !(cached?.page === initialPage && cached.key === key && cached.edges?.complete);
     const idle = !enabled || (options.allowEdgePaging === false && needsPage);
-    // Retry failed lookups when item demand returns, keeping edges and byte-limit stops.
     if (cached?.detail && (idle || !needItems)) {
       const { scan, gaps } = cached.detail;
       if (scan.stoppedBy === "error" || gaps.sourceLoadFailed || gaps.sourcePageRejected) {
@@ -441,7 +486,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       return stop;
     }
 
-    if (status === null || initialPage === null || key === null) {
+    if (status === null || initialPage === null || key === null || revisionRef.current === null) {
       // A gap while the session is rebuilt keeps the last models; the end of data clears them.
       cacheRef.current = null;
       setRun((previous) =>
@@ -453,12 +498,6 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     }
 
     if (cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) {
-      if (revisionRef.current?.key !== key) {
-        revisionRef.current = {
-          key, disputedOriginIds: new Set(), disputedOrdinals: new Set(), owners: options.owners ?? new Map(),
-          timedLogPositions: options.inputRecords ? options.timedLogPositions ?? new Map() : undefined,
-        };
-      }
       cacheRef.current = { ...revisionRef.current, page: initialPage };
     }
     const cache = cacheRef.current;
@@ -578,9 +617,41 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: null,
     }));
 
+    // Compare validated pages before interruption or a byte limit can discard their claims.
+    // Retain only bounded identity fields and vetoes across interrupted loads.
+    const previewEvents = new Map<string, Extract<TimelineItem["origin"], { kind: "event" }>>();
+    const rememberIdentityConflicts = (
+      rows: readonly TimelineItem[], fromPreview = false, cited?: ReturnType<typeof citedLinkClaims>,
+    ) => {
+      for (const { origin, timestampMs } of rows) {
+        if (origin.kind !== "event") continue;
+        const ordinal = origin.inputOrdinal;
+        if (ordinal !== undefined) {
+          const record = options.inputRecords?.[ordinal];
+          const time = record && record.originKind !== "log" ? submittedEventTime(record) : null;
+          if (record && record.timestampEpoch === null && time !== null && time !== timestampMs &&
+            soleRecordForOrigin(origin, buildOriginIndex([record], options.inputRecords)) === record) {
+            cache.identityConflictIds.add(origin.stableId);
+          }
+          if (status.totalEdges > 0 && record && time === timestampMs &&
+            soleRecordForOrigin(origin, buildOriginIndex([record], options.inputRecords)) === record) {
+            rememberSubmittedConflicts(cache.conflictingFields, ordinal, record, origin);
+            rememberPositionClaim(cache.positionClaims, cache.firstOrdinalById, origin,
+              cache.conflictingFields, cache.identityConflictIds, cited ?? cache.counts?.pagedClaims);
+          }
+        }
+        const id = origin.stableId;
+        const first = previewEvents.get(id);
+        if (origin.identityConflicts?.length || (first && !consistentLinkIdentity([first, origin]))) {
+          cache.identityConflictIds.add(id);
+        }
+        if (fromPreview && !first) previewEvents.set(id, origin);
+      }
+    };
     // Record conflicting positions before a shorter retry can replace this preview.
     let previewDuplicates: ReadonlySet<string> | undefined;
     if (matchesCorrelationPage(status, initialPage)) {
+      rememberIdentityConflicts(initialPage.items, true);
       const conflicts = conflictingOriginIds(
         initialPage.items, preview, [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
         cache.timedLogPositions,
@@ -650,6 +721,18 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             unplacedList,
             linkPartners: linkPartnerCounts(model.linkedPairs),
           };
+          cache.counts = counts;
+        }
+        // Only the complete reduction can establish which pairs survived all observations.
+        const cited = counts.pagedClaims ?? (needItems && loadedEdges.complete && counts.model.edgeInputComplete &&
+          loadedEdges.edges.length > 0
+          ? citedLinkClaims(supportedEndpointRows(loadedEdges.edges, counts.model.linkedPairs)) : undefined);
+        if (cited && !counts.pagedClaims) {
+          for (const [ordinal, claim] of cache.positionClaims) {
+            const expected = cited.get(claim.stableId);
+            if (expected) rememberSubmittedConflicts(cache.conflictingFields, ordinal, expected, claim);
+          }
+          counts = { ...counts, pagedClaims: cited };
           cache.counts = counts;
         }
         publishCounts(counts);
@@ -746,6 +829,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
                 update({ counts: cache.counts, detail: null });
                 throw new Error("The origin lookup does not match this session or its inputs.");
               }
+              rememberIdentityConflicts(rows, false, cited);
               // An unfinished group can already contradict a submitted record or a placed owner.
               const conflicts = conflictingOriginIds(
                 rows, [], [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
@@ -824,6 +908,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           builtFor: sessionKey,
           model: full,
           duplicateOriginIds,
+          linkIdentity: snapshotLinkIdentity(cache, initialPage.items, itemsById),
           hasItems: true,
           itemsById,
           inputRecords: counts.inputRecords,
@@ -911,8 +996,43 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   return useMemo<EvtxCorrelationData>(() => {
     const currentDisputedOrdinals = current?.ordinals;
     const currentObservedProcessIds = current?.processIds;
-    if (!enabled) return current
-      ? { ...UNAVAILABLE_CORRELATION, currentDisputedOrdinals, currentObservedProcessIds } : UNAVAILABLE_CORRELATION;
+    const rememberLinkConflicts: NonNullable<EvtxCorrelationData["rememberLinkConflicts"]> = (ids, fields, pendingRows) => {
+      const evidence = revisionRef.current;
+      if (!evidence || evidence.key !== key || !status?.totalEdges) return;
+      const before = evidence.identityConflictIds.size;
+      if (pendingRows?.size) {
+        const combined = new Map(fields);
+        const cached = cacheRef.current;
+        const cited = cached?.key === key ? cached.counts?.pagedClaims : undefined;
+        for (const { origin } of pendingRows) {
+          if (origin.kind === "event") rememberPositionClaim(
+            evidence.positionClaims, evidence.firstOrdinalById, origin, combined, evidence.identityConflictIds, cited,
+          );
+        }
+        fields = combined;
+      }
+      for (const id of ids) evidence.identityConflictIds.add(id);
+      let changed = evidence.identityConflictIds.size !== before;
+      for (const [ordinal, names] of fields ?? []) {
+        const prior = evidence.conflictingFields.get(ordinal) ?? [];
+        const added = names.filter(name => !prior.includes(name));
+        if (!added.length) continue;
+        evidence.conflictingFields.set(ordinal, [...prior, ...added]);
+        changed = true;
+      }
+      if (!changed) return;
+      const cache = cacheRef.current;
+      const identity = cache?.detail?.linkIdentity;
+      if (!identity || !cache?.detail || cache.identityConflictIds !== evidence.identityConflictIds) return;
+      const linkIdentity = snapshotLinkIdentity(evidence, identity.preview, cache.detail.itemsById);
+      cache.detail = { ...cache.detail, linkIdentity };
+      setRun((previous) => previous.detail?.linkIdentity === identity
+        ? { ...previous, detail: { ...previous.detail, linkIdentity } }
+        : previous);
+    };
+    if (!enabled) return key === null ? UNAVAILABLE_CORRELATION : {
+      ...UNAVAILABLE_CORRELATION, currentDisputedOrdinals, currentObservedProcessIds, rememberLinkConflicts,
+    };
     if (key === null && buildFailure) {
       return { ...UNAVAILABLE_CORRELATION, stage: "pending", ...buildFailure };
     }
@@ -933,6 +1053,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       model: primary?.model ?? null,
       hasItems: primary?.hasItems ?? false,
       itemsById: primary?.itemsById ?? NO_ITEMS,
+      linkIdentity: primary?.linkIdentity,
+      rememberLinkConflicts,
       origins: primary === null ? NO_ORIGINS : primary.origins,
       duplicateOriginIds: primary?.duplicateOriginIds ?? null,
       inputRecords: primary?.inputRecords ?? NO_INPUT_RECORDS,
@@ -950,6 +1072,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           : {
               model: run.counts.model,
               builtFor: run.counts.builtFor,
+              pagedClaims: run.counts.pagedClaims,
               edges: run.counts.edges,
               gaps: run.counts.gaps,
               linkPartners: run.counts.linkPartners,
@@ -960,7 +1083,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       error: run.error && run.error.key === key ? run.error.message : null,
       retry,
     };
-  }, [enabled, run, key, needItems, retry, pending, buildFailure, current, options.inputRecords]);
+  }, [enabled, run, key, needItems, retry, pending, buildFailure, current, options.inputRecords, status?.totalEdges]);
 }
 
 const EvtxCorrelationContext = createContext<EvtxCorrelationData>(UNAVAILABLE_CORRELATION);

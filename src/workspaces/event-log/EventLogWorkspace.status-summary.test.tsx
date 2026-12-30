@@ -1105,6 +1105,121 @@ describe("EventLogWorkspace status summary", () => {
       expect(table.origins).not.toHaveBeenCalled();
     });
 
+    it.each(["neither", "dock", "details", "submitted", "blank submitted", "conflicting citation", 41, 42] as const)("shares identity disputes across Details and the dock (%s)", async (flag) => {
+      const previewPid = typeof flag === "number" ? flag : null;
+      const start = "2026-10-06T10:19:00Z";
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const center = recordFor(1).timestampEpoch;
+      const records = Array.from({ length: 12 }, (_, i) => ({
+        ...recordFor(i + 1), timestampEpoch: center + i * 100,
+        activityId: previewPid === null && i < 2 ? "x" : null,
+        processStartTime: previewPid !== null && i < 2 ? start : null,
+      }));
+      const items = records.map(({ id, timestampEpoch, activityId, processStartTime, eventRecordIdText }, inputOrdinal) => {
+        const item = eventItem(id, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, activityId, processStartTime, recordIdText: eventRecordIdText } };
+      });
+      const sessionId = "00000000-0000-4000-8000-000000000843";
+      const publish = (revision: number) => {
+        const edges = fixtureEdges("exactPair");
+        const preview = previewPid === null ? items : items.slice(0, 2).map((item, index) => ({
+          ...item, origin: { ...item.origin, processId: index === 0 ? 42 : previewPid },
+        }));
+        if (previewPid !== null) {
+          for (const edge of edges) {
+            edge.key = { kind: "processStart", value: `42|${start}` };
+            edge.evidence = edge.evidence.map(({ originId }) => ({ originId, field: edge.key.kind, value: edge.key.value }));
+          }
+          table.origins.mockReset().mockResolvedValueOnce({
+            sessionId, revision, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
+            items: items.slice(0, 2), notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+          });
+        }
+        if (flag === "conflicting citation" && revision === 1) {
+          edges[0].evidence.push({ originId: rid(2), field: "activityId", value: "y" });
+        }
+        const result = sessionResult(sessionId, revision);
+        const status = { ...result.status, totalItems: 12, eventItems: 12, totalEdges: edges.length };
+        vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: preview.length < items.length ? preview.length : null,
+            serializedBytes: 4_096, items: preview, edgesPreview: edges,
+            unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          },
+        });
+        return status;
+      };
+      let status = publish(1);
+      let firstRead = true;
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+        async (_, startMs, endMs) => {
+          const surface = endMs - startMs === 150_000 ? "dock" : "details";
+          const rows = firstRead && surface === flag ? items.map(item => item.origin.recordId === 2
+            ? { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } } : item) : items;
+          return { ...status, startMs, endMs, items: rows, offset: 0, nextOffset: null,
+            windowItems: rows.length, omittedItems: 0, serializedBytes: 4_096,
+            windowItemsBeforeCenter: rows.filter(item => item.timestampMs < (startMs + endMs) / 2).length };
+        },
+      );
+      vi.useFakeTimers();
+      onTestFinished(() => { query.mockRestore(); vi.useRealTimers(); });
+      const submitted = flag === "submitted" ? "y" : flag === "blank submitted" ? " " : null;
+      loadFiles(submitted === null ? records : records.map(row =>
+        row.id === 2 ? { ...row, activityId: submitted } : row));
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ selectedRecordId: 1, columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+      const layout = useEvtxLayoutStore.getState();
+      layout.setRailTab("details");
+      layout.setPanel("dock", true);
+      render(<EventLogWorkspace />);
+      await act(async () => { await import("./EvtxCorrelationDock"); });
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const check = (linked: boolean) => {
+        const details = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(details.getAllByRole("listitem")).toHaveLength(12);
+        expect(details.getByRole("listitem", { current: true })).toHaveTextContent("message 1");
+        expect(details.getByText("message 2")).toBeVisible();
+        const dock = within(screen.getByRole("region", { name: "Correlation dock" }));
+        const badge = dock.queryByText("Exact");
+        const open = dock.queryByRole("button", { name: "Open in Correlation view" });
+        if (linked) {
+          expect(badge).toBeVisible();
+          expect(open).toBeEnabled();
+        } else {
+          expect.soft(badge).toBeNull();
+          expect.soft(open).toBeNull();
+        }
+      };
+      await advance(150);
+      await advance(1_500);
+      for (const width of [5_000, 75_000]) {
+        expect(query).toHaveBeenCalledWith(sessionId, center - width, center + width, expect.any(Number));
+      }
+      if (previewPid !== null) {
+        expect(table.origins).toHaveBeenCalledExactlyOnceWith(sessionId, 1, [rid(1), rid(2)], 0, 0);
+        check(previewPid === 42);
+        return;
+      }
+      check(flag === "neither");
+      if (flag === "neither") return;
+      firstRead = false;
+      for (const id of [3, 1]) {
+        act(() => useEvtxStore.getState().setSelectedRecordId(id));
+        await advance(1_500);
+      }
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 1 });
+      check(false);
+      status = publish(2);
+      act(() => useEvtxStore.getState().setSelectedRecordId(null));
+      act(() => useEvtxStore.setState({ records: records.map(row => row.id === 12 ? { ...row } : row) }));
+      await advance(150);
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 2 });
+      act(() => useEvtxStore.getState().setSelectedRecordId(1));
+      await advance(1_500);
+      check(true);
+    });
+
     it("binds Table Links to paged gap sources and retires counts on refresh", async () => {
       vi.useFakeTimers();
       table.visibleRows = 4;
@@ -2140,6 +2255,75 @@ describe("EventLogWorkspace status summary", () => {
       expect(writeText).not.toHaveBeenCalled();
       await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
       expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+    });
+
+    it("pages linked items only for the expanded dock with Table Links hidden and Insights selected", async () => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const records = [recordFor(1), recordFor(2)];
+      const items = records.map(({ id, timestampEpoch }, inputOrdinal) => {
+        const item = eventItem(id, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+      loadFiles(records);
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ selectedRecordId: 1,
+        columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+      const result = sessionResult("00000000-0000-4000-8000-000000000842", 1);
+      const edges = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: edges.length };
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: 1, serializedBytes: 4_096, items: items.slice(0, 1),
+          edgesPreview: [], unplacedPreview: [], coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      table.edges.mockReset().mockResolvedValue({ ...status, offset: 0, nextOffset: null, edges, serializedBytes: 512 });
+      table.origins.mockReset().mockResolvedValue({
+        sessionId: status.sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: null,
+        nextOccurrenceOffset: 0, items, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+      });
+      const center = records[0]!.timestampEpoch;
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
+        ...status, startMs: center - 75_000, endMs: center + 75_000, items, offset: 0, nextOffset: null,
+        windowItems: 2, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 4_096,
+      });
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        query.mockRestore();
+        table.edges.mockReset();
+        table.origins.mockReset();
+        useEvtxLayoutStore.setState({ dockCollapsed: false });
+        vi.useRealTimers();
+      });
+      const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+      const expectIdle = () => {
+        for (const read of [table.edges, table.origins, query]) expect(read).not.toHaveBeenCalled();
+      };
+      render(<EventLogWorkspace />);
+      await settle();
+      await settle();
+      expect(correlation().analysis).toMatchObject({ sessionId: status.sessionId, revision: 1 });
+      expectIdle();
+      act(() => {
+        useEvtxLayoutStore.getState().setPanel("dock", true);
+        useEvtxLayoutStore.getState().setDockCollapsed(true);
+      });
+      await act(async () => { await import("./EvtxCorrelationDock"); });
+      await settle();
+      expectIdle();
+      fireEvent.click(screen.getByRole("button", { name: "Expand correlation" }));
+      await settle();
+      await settle();
+      expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: /^Insights/, selected: true })).toBeVisible();
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(table.edges).toHaveBeenCalledTimes(1);
+      expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, [rid(1), rid(2)], 0, 0);
+      expect(screen.getByRole("button", { name: "Open in Correlation view" })).toBeEnabled();
+      expect(build).toHaveBeenCalledTimes(1);
     });
 
     it.each(["global", "truncated", "local"] as const)(

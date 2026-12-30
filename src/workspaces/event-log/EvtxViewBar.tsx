@@ -78,7 +78,8 @@ import {
   type EvtxGroupField,
 } from "./evtx-filter";
 import {
-  EVTX_PANELS_AVAILABLE,
+  EVTX_PANEL_IDS,
+  evtxPanelToggleId,
   EVTX_VIEW_IDS,
   EVTX_VIEW_LABELS,
   EVTX_VIEW_PANEL_ID,
@@ -99,20 +100,11 @@ const VIEW_ICONS: Record<EvtxViewId, FluentIcon> = {
   correlation: Flowchart20Regular,
 };
 
-const PANEL_TOGGLES: ReadonlyArray<{
-  id: EvtxPanelId;
-  label: string;
-  /** Shown (as the toggle's description) while the panel cannot be shown. */
-  unavailableReason: string;
-}> = [
-  { id: "channels", label: "Channels", unavailableReason: "No event log channels loaded" },
-  { id: "insights", label: "Insights", unavailableReason: "" },
-  {
-    id: "dock",
-    label: "Correlation dock",
-    unavailableReason: "Available when the correlation dock ships",
-  },
-];
+const PANEL_LABELS: Record<EvtxPanelId, string> = {
+  channels: "Channels",
+  insights: "Insights",
+  dock: "Correlation dock",
+};
 
 const useStyles = makeStyles({
   // The tablist clips to its rounded corners, so the focus ring is drawn INSIDE each tab
@@ -622,13 +614,12 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
         <span style={{ fontSize: labelFontSize, color: tokens.colorNeutralForeground2 }}>
           Panels
         </span>
-        {PANEL_TOGGLES.map(({ id, label, unavailableReason }) => {
-          const available =
-            EVTX_PANELS_AVAILABLE[id] && (id !== "channels" || channelCount > 0);
-          // An unavailable panel is never shown as pressed, even from a stale persisted value.
+        {EVTX_PANEL_IDS.map((id) => {
+          const available = id !== "channels" || channelCount > 0;
           const checked = available && panels[id];
           const toggle = (
             <ToggleButton
+              id={evtxPanelToggleId(id)}
               shape="rounded"
               size="small"
               checked={checked}
@@ -640,7 +631,7 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
               className={checked ? styles.toggleChecked : undefined}
               style={{ ...small, fontWeight: checked ? 600 : 400 }}
             >
-              {label}
+              {PANEL_LABELS[id]}
             </ToggleButton>
           );
           // The tooltip shows on hover and focus and supplies the toggle's accessible description,
@@ -650,7 +641,7 @@ export function EvtxViewBar({ nowEpoch, renderReport }: EvtxViewBarProps) {
               {toggle}
             </span>
           ) : (
-            <Tooltip key={id} content={unavailableReason} relationship="description">
+            <Tooltip key={id} content="No event log channels loaded" relationship="description">
               {toggle}
             </Tooltip>
           );

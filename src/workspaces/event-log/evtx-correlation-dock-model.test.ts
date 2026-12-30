@@ -1,0 +1,403 @@
+import { describe, expect, it } from "vitest";
+import { CORRELATION_CHAIN_RENDER_LIMIT } from "./evtx-correlation-chains";
+import { activeDockChain, buildDockPlot } from "./evtx-correlation-dock-model";
+import { eventItem, makeData, recordFor, rid, synthetic } from "./evtx-correlation-test-fixtures";
+import type { LoadedCorrelationWindow } from "./evtx-correlation-window";
+import { bindWindowSelection } from "./evtx-detail-context-model";
+import type { EvtxRecord } from "./types";
+import { timelineOriginId, type TimelineItem } from "./unified-timeline";
+
+const selected = recordFor(2);
+const records = [recordFor(1), selected];
+const centerMs = selected.timestampEpoch;
+
+function positioned(n: number) {
+  const item = eventItem(n, recordFor(n).timestampEpoch);
+  if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+  return { ...item, origin: { ...item.origin, inputOrdinal: n - 1 } };
+}
+
+function bind(item: TimelineItem = positioned(2), inputs: readonly EvtxRecord[] = records, complete = true,
+  peers: TimelineItem[] = []) {
+  const window: LoadedCorrelationWindow = {
+    sessionKey: "session:1", centerMs, halfWidthMs: 75_000, startMs: centerMs - 75_000, endMs: centerMs + 75_000,
+    items: [...peers, item], windowItems: peers.length + (complete ? 1 : 2), omittedItems: complete ? 0 : 1,
+    complete, stoppedBy: complete ? null : "callLimit", error: null, calls: 1, retainedBytes: 1_024,
+  };
+  return bindWindowSelection(window, window.sessionKey, inputs, inputs, inputs[1] ?? null, () => true);
+}
+
+function links(item: TimelineItem = positioned(2), edges = [synthetic("pair", rid(1), rid(2))],
+  inputRecords: readonly EvtxRecord[] = records) {
+  return { ...makeData({ items: [positioned(1), item], edges }), inputRecords };
+}
+
+describe("dock lane projection", () => {
+  // Six-character channel names keep the fixture's length-prefixed stable IDs valid.
+  const channels = ["Linked", "System", "Alpha1", "Alpha2", "Alpha3", "Alpha4", "Alpha5"];
+  const id = (n: number) => rid(n).replace("System", channels[n - 1]!);
+  const edge = (a: number, b: number, strength: "exact" | "candidate" = "exact") =>
+    synthetic(`${a}-${b}`, id(a), id(b), strength);
+
+  function scene(count: number, edges: ReturnType<typeof synthetic>[]) {
+    const inputs = channels.slice(0, count).map((channel, i) => ({ ...recordFor(i + 1), channel }));
+    const rows = () => inputs.map(({ channel }, i) => {
+      const item = positioned(i + 1);
+      return { ...item, origin: { ...item.origin, channel, stableId: id(i + 1) } };
+    });
+    const window: LoadedCorrelationWindow = {
+      sessionKey: "session:1", centerMs, halfWidthMs: 75_000, startMs: centerMs - 75_000, endMs: centerMs + 75_000,
+      items: rows(), windowItems: count, omittedItems: 0, complete: true,
+      stoppedBy: null, error: null, calls: 1, retainedBytes: 1_024,
+    };
+    const data = { ...makeData({ items: rows(), edges }), inputRecords: inputs };
+    const binding = (hidden?: TimelineItem) => bindWindowSelection(
+      window, window.sessionKey, inputs, inputs, inputs[1] ?? null, (item) => item !== hidden,
+    );
+    return { window, data, binding };
+  }
+
+  it("keeps the selected and linked lanes ahead of five other sources in the actual read window", () => {
+    const { data, binding } = scene(7, [edge(1, 2)]);
+    const plot = buildDockPlot(binding(), data);
+    expect(plot?.window).toMatchObject({ startMs: centerMs - 75_000, endMs: centerMs + 75_000 });
+    expect(plot?.lanes).toHaveLength(5);
+    expect(plot?.lanes.slice(0, 2).map((lane) => lane.label)).toEqual(["System", "Linked"]);
+    expect(plot?.nearby).toHaveLength(3);
+    expect(plot?.omittedNearby).toBe(2);
+    expect(plot?.connectors).toHaveLength(1);
+  });
+
+  it("draws only supported edges of the selected chain, including its indirect candidate edge", () => {
+    const { data, binding } = scene(5, [edge(1, 2), edge(1, 3, "candidate"), edge(4, 5)]);
+    const plot = buildDockPlot(binding(), data);
+    expect(plot?.connectors).toHaveLength(2);
+    for (const [peer, strength] of [[2, "exact"], [3, "candidate"]] as const) {
+      const link = plot?.connectors.find((connector) => connector.strength === strength);
+      expect(new Set([link?.left, link?.right])).toEqual(new Set([id(1), id(peer)]));
+      expect(link?.evidence.length).toBeGreaterThan(0);
+    }
+    expect(new Set(plot?.nearby.map((marker) => marker.id))).toEqual(new Set([id(4), id(5)]));
+    expect(plot?.nearby.map((marker) => marker.linkLabel)).toEqual(["Nearby", "Nearby"]);
+    expect(plot?.notLinkedLabel).toBe("Nearby");
+  });
+
+  it.each([[1, "dispute"], [0, "dispute"], [1, "PID"], [0, "PID"]] as const)(
+    "retains the veto at ordinal %i from a current %s while older links are displayed", (ordinal, reason) => {
+      const { window, data, binding } = scene(3, [edge(1, 2)]);
+      const item = window.items[ordinal]!;
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      if (reason === "PID") item.origin.processId = 41;
+      const selection = binding();
+      expect(selection?.selected).toBe(window.items[1]);
+      const refreshing = { ...data, builtFor: "session:0", updating: true };
+      const plot = buildDockPlot(selection, {
+        ...refreshing,
+        ...(reason === "dispute"
+          ? { currentDisputedOrdinals: new Set([ordinal]) }
+          : { currentObservedProcessIds: new Map([[ordinal, 0]]) }),
+      });
+      if (ordinal === 1) expect(plot).toBeNull();
+      else {
+        expect(plot?.nearby.map((marker) => marker.id)).toEqual([id(3)]);
+        expect(plot?.connectors).toEqual([]);
+      }
+    },
+  );
+
+  it.each(["hidden", "disputed", "time", "position", "unsupported"])("withholds a connector for a %s endpoint", (mode) => {
+    const pair = edge(1, 2);
+    if (mode === "unsupported") pair.evidence = [];
+    const { window, data, binding } = scene(3, [pair]);
+    const member = data.itemsById.get(id(1));
+    if (member?.origin.kind !== "event") throw new Error("Expected a placed member");
+    if (mode === "time") member.timestampMs += 1;
+    if (mode === "position") member.origin.inputOrdinal = 2;
+    if (mode === "disputed") data.currentDisputedOrdinals = new Set([0]);
+    const plot = buildDockPlot(binding(mode === "hidden" ? window.items[0] : undefined), data);
+    expect(plot?.connectors).toEqual([]);
+  });
+
+  it("leaves no connector pointing to a member beyond the five displayed lanes", () => {
+    const { data, binding } = scene(6, [1, 3, 4, 5, 6].map((n) => edge(2, n)));
+    const plot = buildDockPlot(binding(), data);
+    expect(plot?.lanes).toHaveLength(5);
+    const drawn = new Set(plot?.lanes.flatMap((lane) => lane.markers.map((marker) => marker.id)));
+    expect(drawn.has(id(2))).toBe(true);
+    expect(plot?.connectors).toHaveLength(4);
+    expect(plot?.connectors.every(({ left, right }) => drawn.has(left) && drawn.has(right))).toBe(true);
+  });
+
+  it("shows time context without borrowing another chain or creating a proximity link", () => {
+    const { data, binding } = scene(3, [edge(1, 3)]);
+    const selection = binding();
+    expect(activeDockChain(selection, data)).toBeNull();
+    const plot = buildDockPlot(selection, data);
+    expect(plot?.lanes).toHaveLength(3);
+    expect(plot?.connectors).toEqual([]);
+  });
+});
+
+describe("active dock chain", () => {
+  function activityPair(computer: string, mode: "visible" | "duplicate" | "shifted" | "offscreen" | "recovered" = "visible") {
+    const peer = positioned(1);
+    const focus = positioned(2);
+    peer.origin.machine = computer;
+    peer.origin.stableId = rid(1).replace("10:DESKTOP-01", `${computer.length}:${computer}`);
+    peer.origin.activityId = focus.origin.activityId = "x";
+    if (mode === "offscreen") peer.timestampMs = centerMs - 75_001;
+    const inputRecords = [
+      { ...recordFor(1), computer, activityId: "x", timestampEpoch: mode === "recovered" ? null : peer.timestampMs,
+        timestamp: mode === "recovered" ? new Date(peer.timestampMs).toISOString() : "" },
+      { ...selected, activityId: "x" },
+    ];
+    const edge = synthetic("direct", peer.origin.stableId, focus.origin.stableId);
+    edge.key.value = "x";
+    for (const row of edge.evidence) row.value = "x";
+    const data = { ...makeData({ items: [peer, focus], edges: [edge] }), inputRecords };
+    const observed = { ...peer, origin: { ...peer.origin } };
+    if (mode === "shifted") observed.timestampMs++;
+    const peers = mode === "offscreen" ? [] : [observed];
+    if (mode === "duplicate") peers.push({ ...peer, origin: { ...peer.origin } });
+    const binding = bind(focus, inputRecords, true, peers);
+    expect(binding?.selected).toBe(focus);
+    expect(data.model?.chains[0]?.strength).toBe("exact");
+    return { data, binding };
+  }
+
+  it.each(["duplicate", "shifted", "offscreen"] as const)("checks a %s dock window peer before opening", mode => {
+    const { data, binding } = activityPair("DESKTOP-01", mode);
+    expect.soft(activeDockChain(binding, data)).toBe(mode === "offscreen" ? data.model?.chains[0] : null);
+    expect(buildDockPlot(binding, data)?.connectors).toEqual([]);
+  });
+
+  it.each([["desktop-01.", true], ["DESKTOP-02", false]] as const)(
+    "checks the dock activity machine scope for %s", (computer, linked) => {
+      const { data, binding } = activityPair(computer);
+      expect(binding?.nearbyCandidates()).toHaveLength(1);
+      expect.soft(activeDockChain(binding, data)).toBe(linked ? data.model?.chains[0] : null);
+      expect(buildDockPlot(binding, data)?.connectors).toHaveLength(linked ? 1 : 0);
+    },
+  );
+
+  it.each(["exact", "candidate"] as const)("returns the first rendered %s member across independent reads", (strength) => {
+    const binding = bind();
+    const data = links(positioned(2), [
+      synthetic("other", rid(2), rid(3), "ambiguous"), synthetic("pair", rid(1), rid(2), strength),
+    ]);
+    expect(binding?.selected).toBeDefined();
+    expect(binding?.selected?.origin).not.toBe(data.itemsById.get(rid(2))?.origin);
+    expect(data.model?.chains[0]?.strength).toBe(strength);
+    expect(activeDockChain(binding, data)).toBe(data.model?.chains[0]);
+  });
+
+  it.each([
+    ["secondary", "desktop-01|s", "valid"],
+    ["secondary", "desktop-01|s", "disputed peer"],
+    ["secondary", "desktop-01|s", "duplicate peer"],
+    ["secondary", "desktop-02|s", "wrong machine"],
+    ["providerChannelEventRecord", "4:Live|1:p|6:system|101|1:1", "valid"],
+    ["providerChannelEventRecord", "4:Live|1:p|6:system|101|1:2", "wrong record"],
+  ] as const)("checks dock peer %s citation %s (%s)", (kind, value, mode) => {
+    const twin = { ...recordFor(1), id: 2, computer: "desktop-01.", timestampEpoch: centerMs };
+    const inputs = [recordFor(1), twin];
+    const item = positioned(1);
+    item.timestampMs = centerMs;
+    item.origin.inputOrdinal = 1;
+    item.origin.machine = twin.computer;
+    item.origin.stableId = rid(1).replace("10:DESKTOP-01", "11:desktop-01.");
+    const edge = synthetic("direct", rid(1), item.origin.stableId);
+    edge.key = { kind, value };
+    edge.evidence = edge.evidence.map(({ originId }) => ({ originId, field: kind, value }));
+    if (kind === "secondary") {
+      edge.strength = "candidate";
+      edge.confidence = "low";
+    }
+    const data = links(item, [edge], inputs);
+    if (mode === "disputed peer") data.currentDisputedOrdinals = new Set([0]);
+    if (mode === "duplicate peer") data.duplicateOriginIds = new Set([rid(1)]);
+    const binding = bind(item, inputs);
+    expect(binding?.selected).toBe(item);
+    expect(data.model?.linkedPairs[0]?.endpointObservations).toEqual([edge.evidence]);
+    expect(activeDockChain(binding, data)).toBe(mode === "valid" ? data.model?.chains[0] : null);
+  });
+
+  it("withholds the dock action when an unresolved peer has an identity veto", () => {
+    const edge = synthetic("pair", rid(1), rid(2));
+    const item = positioned(2);
+    item.origin.activityId = edge.key.value;
+    const binding = bind(item);
+    const data = { ...makeData({ items: [item], edges: [edge] }), inputRecords: records };
+    expect(binding?.selected).toBe(item);
+    expect(data.model?.chains[0]).toMatchObject({ memberIds: [rid(2)], unresolvedMemberIds: [rid(1)] });
+    const conflictingIds = new Set([rid(1)]);
+    expect.soft(activeDockChain(binding, data, conflictingIds)).toBeNull();
+    expect.soft(activeDockChain(binding, {
+      ...data, linkIdentity: { preview: [item], conflictingIds },
+    })).toBeNull();
+  });
+
+  it("withholds an unfinished peer with only a cited field dispute", () => {
+    const edge = synthetic("pair", rid(1), rid(2));
+    const item = positioned(2);
+    item.origin.activityId = edge.key.value;
+    const data = makeData({ items: [item], edges: [edge], scan: { state: "incomplete", stoppedBy: "error" } });
+    expect(data.itemsById.has(rid(1))).toBe(false);
+    expect(data.model?.chains[0]?.unresolvedMemberIds).toEqual([rid(1)]);
+    expect(activeDockChain(bind(item), {
+      ...data, inputRecords: records,
+      linkIdentity: { preview: [item], conflictingIds: new Set(), conflictingFields: new Map([[0, ["activityId"]]]) },
+    })).toBeNull();
+  });
+
+  it("refuses stale, contested and unavailable origins even when the display row survives", () => {
+    const binding = bind();
+    const data = links();
+    const origins = new Map(data.origins ?? []);
+    origins.set(rid(2), { kind: "disputed", claims: [positioned(2).origin] });
+    for (const change of [
+      { builtFor: "session:2" }, { updating: true }, { origins: null }, { origins },
+      { currentDisputedOrdinals: new Set([1]) }, { duplicateOriginIds: new Set([rid(2)]) },
+      { inputRecords: [records[0]!, { ...selected }] },
+    ]) expect(activeDockChain(binding, { ...data, ...change })).toBeNull();
+  });
+
+  it("requires a completed center tie and the same verified event position, identity and time", () => {
+    const item = positioned(2);
+    const unpositioned = eventItem(2, centerMs);
+    expect(activeDockChain(bind(item, records, false), links())).toBeNull();
+    expect(activeDockChain(bind(unpositioned), links())).toBeNull();
+    for (const other of [
+      unpositioned, { ...item, timestampMs: centerMs + 1 },
+      { ...item, origin: { ...item.origin, inputOrdinal: 0 } },
+      { ...item, origin: { ...item.origin, provider: "Other" } },
+    ]) expect(activeDockChain(bind(), links(other))).toBeNull();
+  });
+
+  it.each([41, 0, null])("rechecks window PID %s against newly observed PID zero", (pid) => {
+    const item = positioned(2);
+    item.origin.processId = pid;
+    const binding = bind(item);
+    const data = { ...links(), currentObservedProcessIds: new Map([[1, 0]]) };
+    expect(binding?.selected).toBe(item);
+    expect(activeDockChain(binding, data)).toBe(pid === 41 ? null : data.model?.chains[0]);
+  });
+
+  it.each([41, 42])("checks positioned preview PID %i when lookup and window omit it", pid => {
+    const start = "2026-10-06T10:19:00Z";
+    const peer = positioned(1);
+    const focus = positioned(2);
+    peer.origin.processStartTime = focus.origin.processStartTime = start;
+    focus.origin.processId = 42;
+    const preview = { ...peer, origin: { ...peer.origin, processId: pid } };
+    const edge = synthetic("process", rid(1), rid(2));
+    edge.key = { kind: "processStart", value: `42|${start}` };
+    edge.evidence = edge.evidence.map(({ originId }) => ({ originId, field: edge.key.kind, value: edge.key.value }));
+    const data = { ...makeData({ items: [peer, focus], edges: [edge] }), inputRecords: records,
+      linkIdentity: { preview: [preview], conflictingIds: new Set<string>() },
+      currentObservedProcessIds: new Map([[preview.origin.inputOrdinal, pid]]),
+    };
+    const binding = bind(focus, records, true, [peer]);
+    expect(binding?.selected).toBe(focus);
+    expect(data.model?.chains[0]?.strength).toBe("exact");
+    expect(activeDockChain(binding, data)).toBe(pid === 42 ? data.model?.chains[0] : null);
+  });
+
+  function archiveFixture() {
+    const file = "Agent.log";
+    const inputs = [recordFor(1), { ...selected, originKind: "log" as const, sourceLabel: file, channel: file }];
+    const log = (kind: "record" | "entry", line = 2): TimelineItem => ({
+      ...eventItem(2, centerMs), logInput: { kind, ordinal: 1 },
+      origin: { kind: "log", file, source: file, line, recordId: line, component: "P", machine: "DESKTOP-01", bundle: null },
+    });
+    const edges = [synthetic("archive", rid(1), timelineOriginId(log("record").origin))];
+    return { inputs, log, edges };
+  }
+
+  it("keeps a peer whose native timestamp was recovered from text", () => {
+    const { data, binding } = activityPair("DESKTOP-01", "recovered");
+    expect.soft(activeDockChain(binding, data)).toBe(data.model?.chains[0]);
+    expect(buildDockPlot(binding, data)?.connectors).toHaveLength(1);
+  });
+
+  it("retains a duplicate archived peer veto after a clean window retry", async () => {
+    const { bindDetailContext, detailLinkTargets } = await import("./evtx-detail-context-model");
+    const { inputs, log, edges } = archiveFixture();
+    const event = positioned(1);
+    const data = links(log("record"), edges, inputs);
+    const read = (copies: number, kind: "record" | "entry" = "record") => {
+      const items = [event, ...Array.from({ length: copies }, () => log(kind))];
+      const window: LoadedCorrelationWindow = {
+        sessionKey: "session:1", centerMs: event.timestampMs, halfWidthMs: 75_000,
+        startMs: event.timestampMs - 75_000, endMs: event.timestampMs + 75_000,
+        items, windowItems: items.length, omittedItems: 0, complete: true,
+        stoppedBy: null, error: null, calls: 1, retainedBytes: 1_024,
+      };
+      return bindWindowSelection(window, window.sessionKey, inputs, inputs, inputs[0] ?? null, () => true);
+    };
+    expect(activeDockChain(read(1), data)).toBe(data.model?.chains[0]);
+    const standalone = read(1, "entry");
+    expect(standalone?.selected).toBe(event);
+    expect(buildDockPlot(standalone, data)?.connectors).toEqual([]);
+    expect.soft(activeDockChain(standalone, data)).toBeNull();
+    const preview = [event, log("record")];
+    for (const kind of ["record", "entry"] as const) {
+      const window = read(1, kind)?.window;
+      if (!window) throw new Error("Expected a bound event window");
+      const details = bindDetailContext(window, window.sessionKey, inputs, inputs, inputs[0] ?? null, () => true);
+      const early = new Set<string>();
+      detailLinkTargets(details, window, inputs, inputs, undefined, undefined, early, preview);
+      expect.soft(early.has(timelineOriginId(log("record").origin))).toBe(kind === "entry");
+      const retry = { ...data, linkIdentity: { preview, conflictingIds: early } };
+      expect.soft(activeDockChain(read(1), retry)).toBe(kind === "entry" ? null : data.model?.chains[0]);
+    }
+    const duplicate = read(2);
+    expect(duplicate?.selected).toBe(event);
+    const conflictingIds = new Set<string>();
+    detailLinkTargets(duplicate, duplicate?.window ?? null, inputs, inputs, undefined, undefined, conflictingIds);
+    expect.soft(activeDockChain(duplicate, data, conflictingIds)).toBeNull();
+    expect.soft(conflictingIds.has(timelineOriginId(log("record").origin))).toBe(true);
+    expect(activeDockChain(read(1), { ...data, linkIdentity: { preview: [event], conflictingIds } })).toBeNull();
+  });
+
+  it.each(["visible", "hidden", "different ID"])("checks a standalone window peer (%s) before opening the archive chain", (mode) => {
+    const { inputs, log, edges } = archiveFixture();
+    const archive = log("record");
+    const peer = log("entry", mode === "different ID" ? 3 : 2);
+    const window: LoadedCorrelationWindow = {
+      sessionKey: "session:1", centerMs, halfWidthMs: 75_000, startMs: centerMs - 75_000, endMs: centerMs + 75_000,
+      items: [archive, peer], windowItems: 2, omittedItems: 0, complete: true,
+      stoppedBy: null, error: null, calls: 1, retainedBytes: 1_024,
+    };
+    const binding = bindWindowSelection(window, window.sessionKey, inputs, inputs, inputs[1] ?? null,
+      (item) => mode !== "hidden" || item !== peer);
+    const data = links(log("record"), edges, inputs);
+    expect(binding?.selected).toBe(archive);
+    expect(activeDockChain(binding, data)).toBe(mode === "different ID" ? data.model?.chains[0] : null);
+  });
+
+  it("distinguishes a timed archive from the same standalone line at the same ordinal", () => {
+    const { inputs, log, edges } = archiveFixture();
+    const binding = bind(log("record"), inputs);
+    const data = links(log("record"), edges, inputs);
+    expect(binding?.selected?.logInput?.kind).toBe("record");
+    expect(activeDockChain(binding, data)).toBe(data.model?.chains[0]);
+    expect(activeDockChain(binding, links(log("entry"), edges, inputs))).toBeNull();
+    expect(activeDockChain(bind(log("entry"), inputs), data)).toBeNull();
+  });
+
+  it("cannot open absent, ambiguous, coverage-blocked or capped rows", () => {
+    const binding = bind();
+    const blocked = synthetic("blocked", rid(1), rid(2));
+    blocked.coverage = { state: "gap", gap: { source: "Live", reason: "missing channel" } };
+    for (const edges of [[], [blocked], [synthetic("ambiguous", rid(1), rid(2), "ambiguous")]]) {
+      expect(activeDockChain(binding, links(positioned(2), edges))).toBeNull();
+    }
+    const stronger = Array.from({ length: CORRELATION_CHAIN_RENDER_LIMIT }, (_, n) =>
+      synthetic(`other-${n}`, `left-${n}`, `right-${n}`));
+    const data = links(positioned(2), [...stronger, synthetic("omitted", rid(1), rid(2), "candidate")]);
+    expect(data.model?.omittedCount).toBe(1);
+    expect(data.model?.linkedPairs.some(({ left, right }) => left === rid(2) || right === rid(2))).toBe(true);
+    expect(activeDockChain(binding, data)).toBeNull();
+  });
+});

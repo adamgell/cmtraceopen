@@ -23,7 +23,7 @@
  * `evtx-throttle.ts` is not used: it is a throttle, not a debounce, and stays as it is.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
+import type { CorrelationWindowStatus } from "./evtx-correlation-window";
 import type { EvtxRecord } from "./types";
 import { CorrelationLoadCancelled, messageOf, sessionKeyOf } from "./evtx-correlation-load";
 import {
@@ -40,10 +40,11 @@ const CORRELATION_SELECTION_SETTLE_MS = 150;
 
 interface UseEvtxCorrelationWindowOptions {
   /** The published session, or null while none is. */
-  status: Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision"> | null;
+  status: CorrelationWindowStatus | null;
   /** The selected event's instant, or null when there is nothing to read around (none, or untimed). */
   centerMs: number | null;
   halfWidthMs: number;
+  expectedTotalItems?: number;
   widening?: CorrelationWindowWidening & { selection: EvtxRecord };
   /** The surface is shown and expanded. A collapsed or hidden one reads nothing. */
   active: boolean;
@@ -64,11 +65,12 @@ interface EvtxCorrelationWindowState {
 interface CorrelationWindowRead {
   window: LoadedCorrelationWindow;
   requestedWidthMs: number;
+  countsKey: string;
   selection: EvtxRecord | null;
 }
 
 export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOptions): EvtxCorrelationWindowState {
-  const { status, centerMs, halfWidthMs, active, widening } = options;
+  const { status, centerMs, halfWidthMs, active, widening, expectedTotalItems } = options;
   const selection = widening?.selection ?? null;
   const selectionSettleMs = options.selectionSettleMs ?? CORRELATION_SELECTION_SETTLE_MS;
   const sessionSettleMs = options.sessionSettleMs ?? CORRELATION_SETTLE_MS;
@@ -80,9 +82,10 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
   const generationRef = useRef(0);
   const readRef = useRef<CorrelationWindowRead | null>(null);
   const sessionRef = useRef<{ key: string; readyAt: number } | null>(null);
+  const countsKey = [expectedTotalItems, status?.eventItems, status?.logItems].join(":");
   const request = useMemo(
-    () => ({ active, key, centerMs, halfWidthMs, selection }),
-    [active, key, centerMs, halfWidthMs, selection],
+    () => ({ active, key, centerMs, halfWidthMs, selection, countsKey }),
+    [active, key, centerMs, halfWidthMs, selection, countsKey],
   );
   const retryRef = useRef<{ request: typeof request; pending: boolean } | null>(null);
 
@@ -115,6 +118,7 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
       !retrying &&
       previous !== null &&
       previous.requestedWidthMs === halfWidthMs &&
+      previous.countsKey === countsKey &&
       previous.selection === selection &&
       previous.window.windowItems !== null &&
       previous.window.stoppedBy !== "error" &&
@@ -140,9 +144,10 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
           isCancelled: cancelled,
           deps,
           widening,
+          expectedTotalItems,
         });
         if (cancelled()) return;
-        const completed = { window: result, requestedWidthMs: halfWidthMs, selection };
+        const completed = { window: result, requestedWidthMs: halfWidthMs, selection, countsKey };
         readRef.current = completed;
         setRead(completed);
         setReading(false);
@@ -165,7 +170,7 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
           calls: 0,
         };
         readRef.current = null;
-        setRead({ window: failed, requestedWidthMs: halfWidthMs, selection });
+        setRead({ window: failed, requestedWidthMs: halfWidthMs, selection, countsKey });
         setReading(false);
       }
     })();
@@ -182,5 +187,6 @@ export function useEvtxCorrelationWindow(options: UseEvtxCorrelationWindowOption
     setRetryNonce((nonce) => nonce + 1);
   }, [request]);
 
-  return { window: read?.selection === selection ? read.window : null, reading, retry };
+  const matches = read !== null && read.selection === selection && read.countsKey === countsKey;
+  return { window: matches ? read.window : null, reading, retry };
 }

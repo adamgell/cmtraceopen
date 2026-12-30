@@ -1,0 +1,237 @@
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Button, Dropdown, Option, tokens } from "@fluentui/react-components";
+import { ChevronDown12Regular, ChevronUp12Regular, Dismiss12Regular } from "@fluentui/react-icons";
+import type { PublishedWindowStatus } from "./evtx-correlation-window";
+import type { LogEntry } from "../../types/log";
+import { bundleOfSource } from "./evtx-collector-bundle";
+import { useUiStore } from "../../stores/ui-store";
+import { EvtxCorrelationLanes, correlationSizes } from "./EvtxCorrelationLanes";
+import { chainKeyEvidence } from "./evtx-correlation-chains";
+import { edgeInputNotice, keyKindLabel, unresolvedNotice, whyStatement } from "./evtx-correlation-copy";
+import { activeDockChain, buildDockPlot, dockEdgesComplete } from "./evtx-correlation-dock-model";
+import { sessionKeyOf } from "./evtx-correlation-load";
+import { openCorrelationView } from "./evtx-correlation-store";
+import { chainTitle, keyHeader, type PlotMarker } from "./evtx-correlation-view-model";
+import { bindWindowSelection } from "./evtx-detail-context-model";
+import { useWindowLinks } from "./EvtxDetailContext";
+import { hasUsableTimestamp } from "./evtx-filter";
+import { findRecordById, recordDetailsLabel } from "./evtx-insights-data";
+import { EVTX_DOCK_WINDOW_OPTIONS_MS, evtxPanelToggleId, evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
+import { useEvtxStore } from "./evtx-store";
+import { formatClock, formatEventTime, timeZoneLabel } from "./evtx-time";
+import { useEvtxVisualTokens } from "./evtx-visual-tokens";
+import type { EvtxRecord } from "./types";
+import { useEvtxCorrelationData } from "./useEvtxCorrelation";
+import { useEvtxCorrelationWindow } from "./useEvtxCorrelationWindow";
+
+function windowLabel(ms: number): string {
+  return ms % 60_000 === 0 ? `±${ms / 60_000} min` : `±${ms / 1_000} s`;
+}
+
+interface DockProps {
+  status: PublishedWindowStatus | null;
+  submitted: readonly EvtxRecord[];
+  submittedEntries?: readonly LogEntry[];
+  disputedOrdinals?: ReadonlySet<number>;
+  observedProcessIds?: ReadonlyMap<number, number>;
+}
+
+export default function EvtxCorrelationDock({
+  status, submitted, submittedEntries, disputedOrdinals, observedProcessIds,
+}: DockProps) {
+  const controlsId = useId();
+  const bodyId = useId();
+  const sizes = correlationSizes(useUiStore((s) => s.logListFontSize));
+  const font = sizes.f;
+  const visuals = useEvtxVisualTokens();
+  const visible = useEvtxLayoutStore((s) => s.panels.dock);
+  const loaded = useEvtxStore((s) => s.records);
+  const selectedId = useEvtxStore((s) => s.selectedRecordId);
+  const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
+  const selection = useMemo(() => findRecordById(loaded, selectedId), [loaded, selectedId]);
+  const centerMs = selection && hasUsableTimestamp(selection) ? selection.timestampEpoch : null;
+  const data = useEvtxCorrelationData();
+  const halfWidthMs = useEvtxLayoutStore((s) => s.dockWindowMs);
+  const collapsed = useEvtxLayoutStore((s) => s.dockCollapsed);
+  const setWindow = useEvtxLayoutStore((s) => s.setDockWindowMs);
+  const setCollapsed = useEvtxLayoutStore((s) => s.setDockCollapsed);
+  const active = useMemo(() => visible && !collapsed && status !== null && centerMs !== null &&
+    selection !== null && submitted.includes(selection), [visible, collapsed, status, centerMs, selection, submitted]);
+  const read = useEvtxCorrelationWindow({ status, centerMs, halfWidthMs, active, expectedTotalItems: status?.totalItems });
+  const key = sessionKeyOf(status);
+  const window = active && !read.reading && read.window?.sessionKey === key &&
+    read.window.centerMs === centerMs && read.window.halfWidthMs === halfWidthMs ? read.window : null;
+  const binding = useMemo(() => bindWindowSelection(
+    window, key, loaded, submitted, selection,
+    ({ logInput, origin, timestampMs }) => {
+      if (logInput?.kind !== "entry") return true;
+      if (origin.kind !== "log" || !Number.isSafeInteger(logInput.ordinal) || logInput.ordinal < 0) return false;
+      const entry = submittedEntries?.[logInput.ordinal];
+      if (!entry || entry.timestamp === null || entry.timestamp !== timestampMs) return false;
+      const source = entry.sourceFile ?? entry.filePath;
+      return origin.recordId === entry.id && origin.line === entry.lineNumber &&
+        origin.file === entry.filePath && origin.source === source &&
+        origin.component === entry.component && origin.machine === null &&
+        origin.bundle === (bundleOfSource(source) ?? bundleOfSource(entry.filePath));
+    },
+    disputedOrdinals, observedProcessIds,
+  ), [window, key, loaded, submitted, selection, submittedEntries, disputedOrdinals, observedProcessIds]);
+  const selectedMarkerId = binding?.uniqueSelectedId();
+  const edgeNotice = window && !data.updating && data.builtFor === key && data.inputRecords === submitted &&
+    data.model && !dockEdgesComplete(data)
+    ? edgeInputNotice(data.model) ?? "Correlation evidence is incomplete." : null;
+  const { conflicts } = useWindowLinks(binding, window, loaded, submitted, disputedOrdinals, observedProcessIds);
+  const plot = useMemo(() => buildDockPlot(binding, data, conflicts), [binding, data, conflicts]);
+  const chain = useMemo(() => activeDockChain(binding, data, conflicts), [binding, data, conflicts]);
+  const evidence = useMemo(() => chain && chainKeyEvidence(chain), [chain]);
+  const header = evidence && keyHeader(evidence.keys);
+  const badge = chain && visuals.strengths[chain.strength];
+  const [inspected, inspect] = useState<PlotMarker | null>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const detached = useRef<HTMLButtonElement | null>(null);
+  const openButton = useRef<HTMLButtonElement | null>(null);
+  const retryButton = useRef<HTMLButtonElement | null>(null);
+  const bindAction = (button: typeof openButton, node: HTMLElement | null) => {
+    const prior = button.current;
+    if (!node && prior && prior.ownerDocument.activeElement === prior && prior.ownerDocument.hasFocus()) {
+      detached.current = prior;
+    }
+    button.current = node instanceof HTMLButtonElement ? node : null;
+  };
+  const focusHeader = () => toggle.current?.focus({ preventScroll: true });
+  useLayoutEffect(() => {
+    const previous = detached.current;
+    detached.current = null;
+    if (!previous || previous.isConnected) return;
+    const doc = previous.ownerDocument;
+    if (doc.hasFocus() && (!doc.activeElement || doc.activeElement === doc.body)) focusHeader();
+  });
+  const markerName = (marker: PlotMarker) => [
+    marker.entry, marker.level, formatEventTime(marker.timestampMs, timeZoneMode), marker.message,
+    marker.linkLabel ?? (marker.id === selectedMarkerId ? "Selected" : "Chain entry"),
+  ].join(", ");
+  const notice = !selection ? "Select an entry to see its time window."
+    : centerMs === null ? selection.originKind === "log"
+      ? "This log entry has no timestamp; it cannot be placed."
+      : "This event has no timestamp; it cannot be placed."
+    : !status ? "No current analysis is available."
+    : !active ? "The selected entry is outside the current analysis."
+    : !window ? "Reading the correlation window…"
+    : !window.complete ? "Incomplete window. Some entries may be missing."
+    : !plot ? "The selected entry could not be verified in this window."
+    : window.items.length === 1 ? `No other entries in this view within ${windowLabel(halfWidthMs)}.` : null;
+  const close = () => {
+    useEvtxLayoutStore.getState().setPanel("dock", false);
+    document.getElementById(evtxPanelToggleId("dock"))?.focus();
+  };
+
+  return (
+    <section aria-label="Correlation dock">
+      <div style={{
+        display: "flex", alignItems: "center", gap: "10px", padding: "6px 12px",
+        position: "sticky", top: 0, zIndex: 1, minWidth: "max-content",
+        backgroundColor: tokens.colorNeutralBackground2, color: tokens.colorNeutralForeground1,
+      }}>
+        <span style={{ fontSize: `${font - 1}px`, fontWeight: 600 }}>Correlation</span>
+        <span style={{ fontSize: sizes.lane, marginRight: "auto", fontFamily: tokens.fontFamilyNumeric }}>
+          {selection && centerMs !== null && (
+            <>around {recordDetailsLabel(selection)} · {formatClock(centerMs, timeZoneMode, true)} {timeZoneLabel(timeZoneMode, centerMs)}
+              {plot && ` · ${plot.lanes.length} ${plot.lanes.length === 1 ? "source" : "sources"} shown`}</>
+          )}
+        </span>
+        <div id={controlsId} hidden={collapsed}>
+          {!collapsed && (
+            <Dropdown
+              aria-label="Correlation window"
+              size="small"
+              style={{ minWidth: "96px" }}
+              button={{ style: { fontSize: `${font - 2}px` } }}
+              value={windowLabel(halfWidthMs)}
+              selectedOptions={[String(halfWidthMs)]}
+              onOptionSelect={(_, data) => {
+                if (data.optionValue !== undefined) setWindow(Number(data.optionValue));
+              }}
+            >
+              {EVTX_DOCK_WINDOW_OPTIONS_MS.map((ms) => (
+                <Option key={ms} value={String(ms)} text={windowLabel(ms)} style={{ fontSize: `${font - 2}px` }}>
+                  {windowLabel(ms)}
+                </Option>
+              ))}
+            </Dropdown>
+          )}
+        </div>
+        {chain && (
+          <Button key={`${key}:${chain.id}`} size="small" ref={(node) => bindAction(openButton, node)} onClick={() => {
+            openCorrelationView(chain.id);
+            document.getElementById(evtxViewTabId("correlation"))?.focus();
+          }}>Open in Correlation view</Button>
+        )}
+        <Button
+          ref={toggle}
+          size="small"
+          appearance="subtle"
+          icon={collapsed ? <ChevronUp12Regular /> : <ChevronDown12Regular />}
+          aria-label={collapsed ? "Expand correlation" : "Collapse correlation"}
+          aria-expanded={!collapsed}
+          aria-controls={`${controlsId} ${bodyId}`}
+          onClick={() => setCollapsed(!collapsed)}
+        />
+        <Button
+          size="small"
+          appearance="subtle"
+          icon={<Dismiss12Regular />}
+          aria-label="Close correlation dock"
+          onClick={close}
+        />
+      </div>
+      <div id={bodyId} hidden={collapsed} style={{ margin: "0 12px 8px", fontSize: sizes.lane, overflowWrap: "anywhere" }}>
+        {!collapsed && (
+          <>
+            {notice && <div role="status">{notice}</div>}
+            {edgeNotice && <div role="status">{edgeNotice}</div>}
+            {window?.error && (
+              <Button size="small" ref={(node) => bindAction(retryButton, node)} onClick={read.retry}>
+                Retry window
+              </Button>
+            )}
+            {plot && (
+              <>
+                <EvtxCorrelationLanes compact plot={plot} builtFor={key} timeZoneMode={timeZoneMode}
+                  sizes={{ ...sizes, lane: sizes.label }} label={`Correlation window ${windowLabel(halfWidthMs)}`}
+                  markerName={markerName} onActivate={inspect} onEscape={focusHeader} detachedMarkerRef={detached} />
+                {inspected && plot.lanes.some((lane) => lane.markers.includes(inspected)) && (
+                  <div role="status">{markerName(inspected)}</div>
+                )}
+                {(plot.omittedMarkers + plot.omittedNearby > 0 || plot.omittedConnectors > 0) && (
+                  <div>{plot.omittedMarkers + plot.omittedNearby} {plot.omittedMarkers + plot.omittedNearby === 1 ? "marker" : "markers"} and{" "}
+                    {plot.omittedConnectors} {plot.omittedConnectors === 1 ? "connector" : "connectors"} omitted.</div>
+                )}
+                {chain && badge && evidence && (
+                  <div style={{ marginTop: 4 }}>
+                    <span style={{ padding: "1px 6px", borderRadius: 8, fontWeight: 700, fontSize: sizes.label,
+                      color: badge.foreground, backgroundColor: badge.background,
+                      border: `1px ${badge.borderStyle} ${badge.border}` }}>{badge.label}</span>{" "}
+                    <strong>{chainTitle(chain)}</strong>{" "}
+                    {header && <code title={header.value}>key: {keyKindLabel(header.kind)} {header.shortValue}
+                      {header.more > 0 && ` +${header.more} more`}</code>}
+                    {evidence.partial ? <div>{whyStatement(chain, evidence)}</div> : (
+                      <ol aria-label="Chain entries in this window" style={{ margin: "4px 0", paddingLeft: 20 }}>
+                        {plot.members.slice(0, 4).map((marker) => (
+                          <li key={marker.id}>{formatClock(marker.timestampMs, timeZoneMode, true)} · {marker.entry} · {marker.message}</li>
+                        ))}
+                      </ol>
+                    )}
+                    {plot.members.length > 4 && !evidence.partial && <div>+{plot.members.length - 4} more shown on the plot</div>}
+                    {unresolvedNotice(chain, data.unplaced)}
+                  </div>
+                )}
+                {plot.nearby.length > 0 && <div>Also nearby: {plot.nearby.slice(0, 4).map((marker) => marker.entry).join(" · ")}
+                  {plot.nearby.length > 4 && ` +${plot.nearby.length - 4} more`}</div>}
+              </>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}

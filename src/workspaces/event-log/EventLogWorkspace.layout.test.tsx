@@ -80,6 +80,11 @@ const region = (name: string) =>
   document.querySelector<HTMLElement>(`[data-evtx-region="${name}"]`);
 const requireRegion = (name: string) => requireElement(region(name), `the ${name} region`);
 
+function stubMissingResizeObserver() {
+  vi.stubGlobal("ResizeObserver", undefined);
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+}
+
 describe("EventLogWorkspace three-column shell", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -110,9 +115,39 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(region("rail")).toHaveStyle({ width: "340px" });
     expect(region("dock")).not.toBeNull();
     expect(region("dock")).not.toBeVisible();
-    for (const note of screen.queryAllByText(/Not implemented in this phase/)) {
-      expect(note).not.toBeVisible();
+    expect(screen.getByRole("button", { name: "Correlation dock" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("opens the correlation dock, changes its window, collapses, expands and closes it", async () => {
+    render(<EventLogWorkspace />);
+    const toggle = screen.getByRole("button", { name: "Correlation dock" });
+    expect(toggle).toBeEnabled();
+    expect(toggle).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    const slot = requireRegion("dock");
+    expect(slot).toBeVisible();
+    const dock = within(slot);
+    const windowName = { name: "Correlation window" };
+    const dropdown = await dock.findByRole("combobox", windowName, { timeout: 3_000 });
+    expect(dropdown).toHaveTextContent("±75 s");
+    const collapse = dock.getByRole("button", { name: "Collapse correlation", expanded: true });
+    fireEvent.click(dropdown);
+    for (const name of ["±30 s", "±75 s", "±2 min", "±5 min"]) {
+      expect(await screen.findByRole("option", { name })).toBeVisible();
     }
+    fireEvent.click(screen.getByRole("option", { name: "±2 min" }));
+    expect(dropdown).toHaveTextContent("±2 min");
+    fireEvent.click(collapse);
+    expect(slot).toBeVisible();
+    expect(dock.queryByRole("separator", { name: "Resize correlation dock" })).toBeNull();
+    fireEvent.click(dock.getByRole("button", { name: "Expand correlation", expanded: false }));
+    expect(dock.getByRole("separator", { name: "Resize correlation dock" })).toBeVisible();
+    expect(dock.getByRole("combobox", windowName)).toHaveTextContent("±2 min");
+    fireEvent.click(dock.getByRole("button", { name: "Close correlation dock" }));
+    expect(slot).not.toBeVisible();
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(toggle).toHaveFocus();
   });
 
   it("caps the channel region and the rail on the body row's own children, not on a sized wrapper", () => {
@@ -133,6 +168,7 @@ describe("EventLogWorkspace three-column shell", () => {
   });
 
   it("reports the rail's rendered width and caps its maximum when the row is narrow", () => {
+    stubMissingResizeObserver();
     // A 600 px row caps the rail at 240 px, below the 280 px minimum and the 340 px stored width.
     const restore = stubLayout({ "evtx-insights-rail": 240 }, 600);
     try {
@@ -211,6 +247,7 @@ describe("EventLogWorkspace three-column shell", () => {
   });
 
   it("keeps stepping the rail with ArrowLeft when ResizeObserver is unavailable and a width is measured", () => {
+    stubMissingResizeObserver();
     expect(typeof ResizeObserver).toBe("undefined");
     const restore = stubLayout({ "evtx-insights-rail": "style" }, 1440);
     try {
@@ -250,6 +287,58 @@ describe("EventLogWorkspace three-column shell", () => {
     act(() => useEvtxLayoutStore.getState().setDockHeight(5000));
     expect(region("dock")).toBe(dock);
     expect(dock).toHaveStyle({ height: "450px" });
+  });
+
+  it("bounds End by the short main body and restores the requested dock height when space returns", () => {
+    stubMissingResizeObserver();
+    vi.stubGlobal("innerHeight", 600);
+    useEvtxLayoutStore.getState().setDockHeight(250);
+    useEvtxLayoutStore.getState().setPanel("dock", true);
+    render(<EventLogWorkspace />);
+    const main = requireRegion("main");
+    const dock = requireRegion("dock");
+    const panel = screen.getByRole("tabpanel", { name: "Table" });
+    const handle = within(dock).getByRole("separator", { name: "Resize correlation dock" });
+    // jsdom supplies no layout. Only 200px remain below the bars.
+    const resizeBody = (height: number) => {
+      Object.defineProperty(main, "clientHeight", { configurable: true, value: height });
+      act(() => { window.dispatchEvent(new Event("resize")); });
+    };
+    resizeBody(200);
+    fireEvent.keyDown(handle, { key: "End" });
+    const max = Number(handle.getAttribute("aria-valuemax"));
+    expect.soft(max).toBeLessThan(main.clientHeight);
+    expect(handle).toHaveAttribute("aria-valuenow", String(max));
+    const room = main.clientHeight - parseFloat(dock.style.height);
+    const floor = parseFloat(panel.style.minHeight) || 0;
+    const scrolls = ["auto", "scroll"].includes(main.style.overflowY || main.style.overflow);
+    expect.soft((room > 0 && room >= floor) || (scrolls && floor > 0)).toBe(true);
+    expect.soft(useEvtxLayoutStore.getState().dockHeight).toBe(250);
+
+    vi.stubGlobal("innerHeight", 1300);
+    resizeBody(900);
+    expect(dock).toHaveStyle({ height: "250px" });
+    expect(handle).toHaveAttribute("aria-valuenow", "250");
+  });
+
+  it("restores the requested dock height on rerender without ResizeObserver or a viewport change", () => {
+    stubMissingResizeObserver();
+    vi.stubGlobal("innerHeight", 800);
+    useEvtxLayoutStore.getState().setDockHeight(250);
+    useEvtxLayoutStore.getState().setPanel("dock", true);
+    const { rerender } = render(<EventLogWorkspace />);
+    const main = requireRegion("main");
+    const dock = requireRegion("dock");
+    const handle = within(dock).getByRole("separator", { name: "Resize correlation dock" });
+    Object.defineProperty(main, "clientHeight", { configurable: true, value: 200 });
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    expect(parseFloat(dock.style.height)).toBeLessThan(200);
+    expect(useEvtxLayoutStore.getState().dockHeight).toBe(250);
+
+    Object.defineProperty(main, "clientHeight", { configurable: true, value: 900 });
+    rerender(<EventLogWorkspace />);
+    expect(dock).toHaveStyle({ height: "250px" });
+    expect(handle).toHaveAttribute("aria-valuenow", "250");
   });
 
   it("keeps the stored dock height when the viewport caps it and a resize changes nothing", () => {
@@ -304,9 +393,9 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(region("channels")).not.toBeVisible();
     expect(region("rail")).toHaveStyle({ width: "400px" });
     expect(region("dock")).toHaveStyle({ height: "250px" });
-    // The dock has no content yet, so it stays hidden whatever the envelope says.
     expect(region("rail")).toBeVisible();
-    expect(region("dock")).not.toBeVisible();
+    expect(region("dock")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Correlation dock" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("links the layout tabs and the tabpanel in both directions", () => {
