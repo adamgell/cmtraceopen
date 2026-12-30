@@ -462,9 +462,11 @@ describe("EventLogWorkspace status summary", () => {
       ["complete", 1], ["complete", 2], ["partial", 0], ["partial", 2],
       ["retained", 0], ["retained", 2], ["retained hidden", 0], ["retained hidden", 2],
       ["later page", 1], ["later page", 2], ["copy warning", 2],
+      ["chain filter", 1], ["chain filter", 2],
     ] as const)("withdraws archive text only for a competing Table ordinal (%s, %i)", async (mode, ordinal) => {
       const copyWarning = mode === "copy warning";
-      const paged = mode === "later page" || copyWarning;
+      const filterChain = mode === "chain filter";
+      const paged = mode === "later page" || copyWarning || filterChain;
       const partial = mode !== "complete" && !paged;
       const prior = mode.startsWith("retained") ? [recordFor(3), recordFor(4)] : null;
       if (!prior) vi.useFakeTimers();
@@ -481,9 +483,10 @@ describe("EventLogWorkspace status summary", () => {
       if (partial) [first.timestampEpoch, second.timestampEpoch] = [second.timestampEpoch, first.timestampEpoch];
       const events = [first, second];
       const archive = { ...archivedTextLog("archive.zip::agent.log"), timestamp: "", timestampEpoch: null, eventId: 0 };
-      // Only the third event competes with the archive. The edge joins events 1 and 2.
-      const extra = copyWarning ? [recordFor(3)] : [];
-      loadFiles(prior ?? [...events, archive, ...extra]);
+      // The edge joins events 1 and 2. The archive precedes the third submitted event.
+      const extra = copyWarning || filterChain ? [recordFor(3)] : [];
+      const submitted = [...events, archive, ...extra];
+      loadFiles(prior ?? submitted);
       const initialColumns = defaultColumnConfig();
       useEvtxStore.setState({ columnConfig: paged || mode === "retained hidden"
         ? { ...initialColumns, order: initialColumns.order.filter((id) => id !== "links") } : initialColumns });
@@ -505,7 +508,7 @@ describe("EventLogWorkspace status summary", () => {
         const item = eventItem(record.eventRecordId, record.timestampEpoch);
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
         if (copyWarning && record === second) item.origin.processId = 41;
-        const inputOrdinal = index === claimant ? ordinal : index;
+        const inputOrdinal = !filterChain && index === claimant ? ordinal : submitted.indexOf(record);
         return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText } };
       });
       const result = sessionResult("00000000-0000-4000-8000-000000000970", 1);
@@ -540,7 +543,9 @@ describe("EventLogWorkspace status summary", () => {
       let deliverPage!: () => void;
       table.timeline.mockReset().mockReturnValue(new Promise((resolve) => {
         deliverPage = () => resolve({
-          ...status, offset: 1, nextOffset: null, serializedBytes: 1_024, items: items.slice(1),
+          ...status, offset: 1, nextOffset: null, serializedBytes: 1_024,
+          items: items.slice(1).map((item) => filterChain && item.origin.stableId === rid(2)
+            ? { ...item, origin: { ...item.origin, inputOrdinal: ordinal } } : item),
           edgesPreview: [], unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
         });
       }));
@@ -632,6 +637,21 @@ describe("EventLogWorkspace status summary", () => {
         onTestFinished(() => { useEvtxCorrelationStore.setState(previous); });
         fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
         const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        if (filterChain) {
+          fireEvent.click(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 }));
+          const filter = () => panel.getByRole("button", { name: "Filter table to chain" });
+          await waitFor(() => expect(filter()).not.toHaveAttribute("aria-disabled", "true"), { timeout: 3_000 });
+          expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, status.revision, [rid(1), rid(2)], 0, 0);
+          expect(table.timeline).toHaveBeenCalledTimes(1);
+          fireEvent.click(filter());
+          const scope = useEvtxStore.getState().recordScope;
+          expect(scope?.kind).toBe("chain");
+          expect(scope?.records.has(first)).toBe(true);
+          expect.soft(scope?.records.has(second)).toBe(ordinal === 1);
+          expect.soft(scope?.records.size).toBe(ordinal === 1 ? 2 : 1);
+          expect(scope?.counts.unresolved ?? 0).toBe(ordinal === 1 ? 0 : 1);
+          return;
+        }
         fireEvent.click(await panel.findByRole("option", { name: /^Not placed \(1\)/ }, { timeout: 3_000 }));
         const listbox = panel.getByRole("listbox");
         if (copyWarning) {

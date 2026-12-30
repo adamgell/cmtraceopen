@@ -41,7 +41,9 @@ import { conflictingOriginIds, sessionKeyOf } from "./evtx-correlation-load";
 import { isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
 import { buildOriginIndex } from "./evtx-origin-record";
+import { withholdDisputedOrigins } from "./evtx-origin-scope";
 import { unplacedCardLine } from "./evtx-unplaced";
+import { timelineOriginId } from "./unified-timeline";
 import { EvtxCorrelationProvider, matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
 import { EvtxResizeHandle } from "./EvtxResizeHandle";
 import { effectiveResizeRange, proposeResize, useRowCappedSize } from "./use-row-capped-size";
@@ -250,6 +252,14 @@ function useClearTimeRangeOnEscape(): void {
 
 function countWindowsEvents(rows: readonly EvtxRecord[], sourceMode: EvtxSourceMode): number {
   return sourceMode === "live" ? rows.length : rows.reduce((n, row) => n + Number(isWindowsEvent(row)), 0);
+}
+
+function addPageClaims<T>(prior: ReadonlySet<T>, claims: ReadonlySet<T>): ReadonlySet<T> {
+  let next: Set<T> | undefined;
+  for (const claim of claims) {
+    if (!prior.has(claim)) (next ??= new Set(prior)).add(claim);
+  }
+  return next ?? prior;
 }
 
 function hasSameRecordMembership<T>(left: readonly T[], right: readonly T[]): boolean {
@@ -552,28 +562,31 @@ export function EventLogWorkspace() {
   const [pageDisputes, setPageDisputes] = useState<{
     status: EventLogAnalysisSessionStatus;
     ordinals: ReadonlySet<number>;
+    originIds: ReadonlySet<string>;
   }>();
   const observeTimelinePage = useCallback(({ items }: EventLogAnalysisTimelinePage) => {
     if (!linkAnalysis) return;
     const { snapshot, status } = linkAnalysis;
-    // An archive finding can cite a submitted row outside the unplaced preview.
+    // The archive position and the event claiming it can be cited by separate replies.
     const claims = new Set<number>();
+    const claimants = new Set<string>();
     for (const { origin } of items) {
       if (origin.kind === "event" && origin.inputOrdinal !== undefined &&
           snapshot.records[origin.inputOrdinal]?.originKind === "log") {
         claims.add(origin.inputOrdinal);
+        claimants.add(timelineOriginId(origin));
       }
     }
     if (!claims.size) return;
     setPageDisputes((prior) => {
-      if (prior?.status !== status) return { status, ordinals: claims };
-      const ordinals = new Set(prior.ordinals);
-      for (const ordinal of claims) ordinals.add(ordinal);
-      return ordinals.size === prior.ordinals.size ? prior : { status, ordinals };
+      if (prior?.status !== status) return { status, ordinals: claims, originIds: claimants };
+      const ordinals = addPageClaims(prior.ordinals, claims);
+      const originIds = addPageClaims(prior.originIds, claimants);
+      return ordinals === prior.ordinals && originIds === prior.originIds ? prior : { status, ordinals, originIds };
     });
   }, [linkAnalysis]);
-  const currentPageOrdinals = pageDisputes && pageDisputes.status === linkAnalysis?.status
-    ? pageDisputes.ordinals : undefined;
+  const currentPageDisputes = pageDisputes?.status === linkAnalysis?.status ? pageDisputes : undefined;
+  const currentPageOrdinals = currentPageDisputes?.ordinals;
   const { disputedOrdinals, observedProcessIds } = useMemo(() => {
     if (!linkAnalysis) return { disputedOrdinals: undefined, observedProcessIds: undefined };
     const disputedOrdinals = new Set(linkData.currentDisputedOrdinals);
@@ -605,16 +618,23 @@ export function EventLogWorkspace() {
     if (disputedRows.size === (list.disputedRows?.size ?? 0)) return list;
     return { ...list, disputedRows };
   }, [linksAreCurrent, linkData.unplacedList, currentPageOrdinals]);
+  const origins = useMemo(() => {
+    if (!linksAreCurrent || !currentPageDisputes || !linkData.origins) return linkData.origins;
+    const next = new Map(linkData.origins);
+    withholdDisputedOrigins(next, linkData.inputRecords, currentPageDisputes.ordinals, currentPageDisputes.originIds);
+    return next;
+  }, [linksAreCurrent, currentPageDisputes, linkData.origins, linkData.inputRecords]);
   const correlationData = useMemo(() => (
-    unplacedList === linkData.unplacedList ? linkData : { ...linkData, unplacedList }
-  ), [linkData, unplacedList]);
+    unplacedList === linkData.unplacedList && origins === linkData.origins
+      ? linkData : { ...linkData, unplacedList, origins }
+  ), [linkData, unplacedList, origins]);
   const tableLinks = useMemo(() => {
     if (!showTableLinks || !linksAreCurrent || linkData.stage !== "ready" || !linkData.hasItems) return undefined;
-    return linkCountsByRecord(linkData.linkPartners, linkData.origins, buildOriginIndex(records, linkData.inputRecords), {
+    return linkCountsByRecord(linkData.linkPartners, origins, buildOriginIndex(records, linkData.inputRecords), {
       records, edgeInputComplete: linkData.edges.complete, scanComplete: linkData.scan.state === "complete",
       gaps: linkData.gaps,
     });
-  }, [linksAreCurrent, linkData, showTableLinks, records]);
+  }, [linksAreCurrent, linkData, origins, showTableLinks, records]);
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
     members: ReadonlySet<EvtxRecord>;
