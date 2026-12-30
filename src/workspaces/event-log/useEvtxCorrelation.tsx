@@ -62,6 +62,7 @@ import {
   loadLinkedItems,
   modelEdgeTotal,
   sessionKeyOf,
+  timelineTotalsMatch,
   type CorrelationLoadDeps,
   type LoadedEdges,
   type LoadedLinkedItems,
@@ -96,10 +97,7 @@ export function matchesCorrelationPage(
 ): boolean {
   if (
     !status.finalized || page.sessionId !== status.sessionId || page.revision !== status.revision ||
-    page.offset !== 0 || page.totalItems !== status.totalItems ||
-    page.eventItems !== status.eventItems || page.logItems !== status.logItems ||
-    page.totalUnplaced !== status.totalUnplaced || page.totalEdges !== status.totalEdges ||
-    page.totalCoverageGaps !== status.totalCoverageGaps ||
+    page.offset !== 0 || !timelineTotalsMatch(status, page) ||
     [status.totalItems, status.eventItems, status.logItems, status.totalUnplaced,
       status.totalEdges, status.totalCoverageGaps].some((count) => knownTotal(count) === null) ||
     status.totalItems !== status.eventItems + status.logItems ||

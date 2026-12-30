@@ -81,6 +81,15 @@ export class CorrelationLoadCancelled extends Error {
   }
 }
 
+export function timelineTotalsMatch(
+  status: EventLogAnalysisSessionStatus,
+  page: EventLogAnalysisTimelinePage,
+): boolean {
+  return page.totalItems === status.totalItems && page.eventItems === status.eventItems &&
+    page.logItems === status.logItems && page.totalUnplaced === status.totalUnplaced &&
+    page.totalEdges === status.totalEdges && page.totalCoverageGaps === status.totalCoverageGaps;
+}
+
 /** A total that can be trusted as a count, or null. Never 0 for "not known". */
 export function knownTotal(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0

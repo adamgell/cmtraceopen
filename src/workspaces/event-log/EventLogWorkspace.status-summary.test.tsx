@@ -1036,8 +1036,13 @@ describe("EventLogWorkspace status summary", () => {
     });
 
     it.each([
-      [0, 41, false], [0, 0, true], [0, null, true], [null, 41, true],
-    ] as const)("checks a Table PID of %s against a subsequent Details window PID of %s", async (pagePid, windowPid, preferred) => {
+      [0, 41, null, false], [0, 0, null, true], [0, null, null, true], [null, 41, null, true],
+      [0, 41, { totalItems: 14, eventItems: 14, nextOffset: 13 }, true],
+      [0, 41, { eventItems: 12, logItems: 1 }, true],
+      [0, 41, { totalUnplaced: 1 }, true],
+      [0, 41, { totalEdges: 1 }, true],
+      [0, 41, { totalCoverageGaps: 1 }, true],
+    ] as const)("checks Table PID %s against Details PID %s with page overrides %j", async (pagePid, windowPid, mismatch, preferred) => {
       const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
       const center = recordFor(1).timestampEpoch;
       const records = Array.from({ length: 13 }, (_, i) => ({
@@ -1058,7 +1063,7 @@ describe("EventLogWorkspace status summary", () => {
       });
       table.origins.mockReset();
       table.timeline.mockReset().mockResolvedValue({
-        ...common, offset: 12, nextOffset: null,
+        ...common, offset: 12, nextOffset: null, ...mismatch,
         items: items.slice(12).map((item) => ({ ...item, origin: { ...item.origin, processId: pagePid } })),
       });
       const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
@@ -1082,7 +1087,8 @@ describe("EventLogWorkspace status summary", () => {
       await advance(1_500);
       expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 12, expect.any(Number));
       const timeline = within(screen.getByRole("region", { name: "Unified timeline entries" }));
-      expect(timeline.getByText("message 13")).toBeVisible();
+      if (mismatch === null) expect(timeline.getByText("message 13")).toBeVisible();
+      else expect.soft(timeline.queryByText("message 13")).toBeNull();
       expect(query).not.toHaveBeenCalled();
       act(() => {
         useEvtxStore.setState({ selectedRecordId: 13 });

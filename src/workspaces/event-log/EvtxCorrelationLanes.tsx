@@ -571,6 +571,11 @@ export function EvtxCorrelationLanes({
     buttons.current.get(target.id)?.focus();
   };
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    // A held activation key can follow focus to a replacement marker.
+    if (event.repeat && (event.key === " " || event.key === "Enter")) {
+      event.preventDefault();
+      return;
+    }
     switch (event.key) {
       case "ArrowRight":
         event.preventDefault();

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { EventLogAnalysisSessionStatus, EventLogAnalysisTimelinePage } from "../../lib/commands";
-import { knownTotal, recordOrdinal } from "./evtx-correlation-load";
+import { knownTotal, recordOrdinal, timelineTotalsMatch } from "./evtx-correlation-load";
 import {
   EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
@@ -388,7 +388,7 @@ export function useUnifiedTimelinePaging({
         ) {
           throw new Error("The event-log analysis session changed while paging.");
         }
-        if (page.offset !== offset) {
+        if (page.offset !== offset || !timelineTotalsMatch(status, page)) {
           throw new Error("The event-log analysis returned the wrong timeline page.");
         }
         // A validated claim survives eviction, even if the viewport moved during this request.

@@ -2410,6 +2410,35 @@ describe("selecting a timed archive row from the plot", () => {
     },
   );
 
+  it("cancels repeated Space on a replacement archive marker until a fresh press", () => {
+    const twin = { ...target, id: 43 };
+    const { snapshot, update } = showPlot([target, twin], archived, { builtFor: "work:a:1" });
+    const key = { key: " ", code: "Space" };
+    const first = archiveMarker();
+    act(() => first.focus());
+    expect(fireEvent.keyDown(first, key)).toBe(true);
+    update({ ...snapshot, updating: true });
+    update({ ...snapshot, builtFor: "work:b:1", inputRecords: [requireFixture(snapshot.inputRecords[0]), twin, target] });
+    const next = archiveMarker();
+    expect(next).not.toBe(first);
+    expect(next).toHaveFocus();
+
+    const finish = (repeat: boolean) => {
+      const down = fireEvent.keyDown(next, { ...key, repeat });
+      const up = fireEvent.keyUp(next, key);
+      // jsdom omits the native click following an uncancelled Space gesture.
+      if (down && up && document.activeElement === next) fireEvent.click(next, { detail: 0 });
+      return down;
+    };
+    expect.soft(finish(true)).toBe(false);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    expect(next).toHaveFocus();
+    expect(finish(false)).toBe(true);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(twin.id);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  });
+
   it("opens Details for the unique submitted archive object in a reordered grid", () => {
     fireEvent.click(plot([target], archived));
     expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
