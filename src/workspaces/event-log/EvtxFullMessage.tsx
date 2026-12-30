@@ -9,6 +9,7 @@ import {
 import { bundleOfSource } from "./evtx-collector-bundle";
 import { archiveRecordForEvidence } from "./evtx-insights-data";
 import { archivedIdentityMatches, type buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
+import { messagePreviewProps } from "./evtx-unplaced";
 import type { EvtxRecord } from "./types";
 import { isEventOrigin, type UnplacedItem } from "./unified-timeline";
 
@@ -142,8 +143,13 @@ export function standaloneLogEntry(row: MessageInput["row"], entries: MessageInp
   return nativeMatches ? entry : null;
 }
 
-export function messagePreview(message: string) {
-  return <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{message}</div>;
+export function messagePreview(row: UnplacedItem) {
+  if (!row.message) return null;
+  return (
+    <div {...messagePreviewProps(row)} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+      {row.message}
+    </div>
+  );
 }
 
 export const FullMessage = memo(function FullMessage(input: MessageInput & {
@@ -156,7 +162,7 @@ export const FullMessage = memo(function FullMessage(input: MessageInput & {
   const { row, records, entries } = input;
   const archive = useMemo(() => archivedLogRecord(row, records), [row, records]);
   const read = useMemo(() => localMessage({ row, records, entries }, archive), [row, records, entries, archive]);
-  const preview = input.preview ?? messagePreview(row.message);
+  const preview = input.preview ?? messagePreview(row);
   return (
     <>
       {input.renderActions?.(archive)}
