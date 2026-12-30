@@ -658,10 +658,24 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             registerCancellationSnapshot: (read) => {
               preservePrefix = () => {
                 const { items, pendingOrdinals } = read();
+                const before = cache.counts;
                 rememberDisputes(conflictingOriginIds(
                   previous ? previous.items.concat(items) : items, preview, initialPage.items,
                   pendingOrdinals, cache.disputedOrdinals,
                 ));
+                const saved = cache.counts;
+                if (!saved || saved === before) return;
+                // A gap or session switch can leave these counts on screen after the cache is retired.
+                setRun((state) => {
+                  const shown = state.counts;
+                  if (shown?.builtFor !== saved.builtFor || shown.model !== saved.model) return state;
+                  const { duplicateOriginIds, unplacedList: { disputedRows } } = saved;
+                  return { ...state, counts: {
+                    ...shown,
+                    ...(duplicateOriginIds ? { duplicateOriginIds } : {}),
+                    ...(disputedRows ? { unplacedList: { ...shown.unplacedList, disputedRows } } : {}),
+                  } };
+                });
               };
             },
             onProgress: (progress) => update({

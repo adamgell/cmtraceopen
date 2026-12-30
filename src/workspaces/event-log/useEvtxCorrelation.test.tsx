@@ -993,6 +993,9 @@ describe("items (the Correlation view and the Chains tab)", () => {
       if (change === "pending gap") {
         rerender({ ...props, status: null, initialPage: null, pending: true });
         expect(result.current.stage).toBe("pending");
+        expect(result.current.hasItems).toBe(false);
+        checkRows();
+        expect.soft(result.current.duplicateOriginIds).toEqual(new Set(["item-1", "item-10000"]));
         currentPage = structuredClone(initialPage);
       } else {
         rerender({ ...props, needItems: false });
