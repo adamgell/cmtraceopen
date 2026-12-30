@@ -92,7 +92,7 @@ describe("archive chain record scope", () => {
     expect(lookup.get(other.stableId)).toBe(other);
   });
 
-  it("separates unread and unloaded members, resolves unplaced events and omits text on partial edges", () => {
+  it("counts unread and unmappable log members as unresolved while retaining unloaded and unplaced event references on partial edges", () => {
     const untimed = { ...second, stableId: "untimed" };
     const lookup = originLookup([placed(first), placed(log)], [unplaced(untimed)]);
     const scope = scopeForChain(
@@ -102,6 +102,6 @@ describe("archive chain record scope", () => {
     expect(scope.records).toHaveLength(1);
     expect(scope.records[0]).toBe(twin);
     expect(scope.references).toEqual([[], [twin]]);
-    expect(scope.counts).toEqual({ notLoaded: 1, unresolved: 1, ambiguous: 0, noUsableIdentity: 0, bounded: true });
+    expect(scope.counts).toEqual({ notLoaded: 1, unresolved: 2, ambiguous: 0, noUsableIdentity: 0, bounded: true });
   });
 });
