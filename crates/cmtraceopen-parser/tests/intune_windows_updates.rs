@@ -5295,6 +5295,83 @@ fn simultaneous_install_conflict_cannot_establish_a_service_mismatch() {
 }
 
 #[test]
+fn a_later_wsus_zero_cannot_resolve_a_download_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ERROR_CODE, NAMED_UPDATE_GUID,
+    };
+    let read =
+        |name: &str| build_bundle(name, &load_json(&scenario_root(name).join("manifest.json")));
+    let base = read("download-failure");
+    let failure = base.events.iter().find(|e| e.event_id == 31).unwrap();
+    let mut zero = keyed_zero_with_scan_peer(2).events.remove(1);
+    zero.context.evidence_ref.evidence_id = "later-wsus-zero".into();
+    zero.named_data.retain(|v| v.name != NAMED_UPDATE_GUID);
+    zero.named_data.push(
+        failure
+            .named_data
+            .iter()
+            .find(|v| v.name == NAMED_UPDATE_GUID)
+            .unwrap()
+            .clone(),
+    );
+    let mut retry = read("maintenance-deadline-deferral")
+        .events
+        .into_iter()
+        .find(|e| e.event_id == 41)
+        .unwrap();
+    retry.named_data.clone_from(&failure.named_data);
+    retry.named_data.retain(|v| v.name != NAMED_ERROR_CODE);
+    let time = retry.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:10:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    for isolated in [false, true] {
+        let mut bundle = base.clone();
+        if isolated {
+            bundle.events.retain(|e| e.event_id == 31);
+        }
+        bundle.events.push(zero.clone());
+        let mut recovered = bundle.clone();
+        recovered.events.push(retry.clone());
+        for (mut input, resolved) in [(recovered, true), (bundle, false)] {
+            for _ in 0..2 {
+                let snapshot = analyze_fixture(&input);
+                let chain = &snapshot.update_chain;
+                let [tx] = chain.transactions.as_slice() else {
+                    panic!("expected one update")
+                };
+                let id = format!("{UPDATE_FINDING_PREFIX}/download-failed/{}", tx.key.label());
+                if resolved {
+                    assert_eq!(tx.state, UpdateTransactionState::InProgress);
+                    assert_eq!(chain.state, UpdateChainState::InProgress);
+                    assert!(tx.error.is_none());
+                    assert!(!snapshot.findings.iter().any(|f| f.finding_id == id));
+                } else {
+                    assert_eq!(
+                        tx.state,
+                        UpdateTransactionState::DownloadFailed,
+                        "isolated={isolated}"
+                    );
+                    assert_eq!(chain.state, UpdateChainState::DownloadFailed);
+                    assert_eq!(
+                        tx.error.as_ref().and_then(|e| e.hex.as_deref()),
+                        Some("0x80D02002")
+                    );
+                    assert!(cited_evidence(&snapshot, &id)
+                        .iter()
+                        .any(|id| id == "wu-31"));
+                }
+                assert!(tx.active_empty_detection.is_none());
+                assert!(!snapshot
+                    .findings
+                    .iter()
+                    .any(|f| f.finding_id.ends_with("/no-applicable-update")));
+                input.events.reverse();
+            }
+        }
+    }
+}
+
+#[test]
 fn a_later_wsus_zero_cannot_resolve_a_windows_update_install_failure() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_SERVICE_GUID, NAMED_UPDATE_GUID,
@@ -5451,6 +5528,51 @@ fn failed_and_empty_scans() -> UpdateEvidenceBundle {
         .unwrap();
     bundle.events.push(empty);
     bundle
+}
+
+#[test]
+fn only_a_supported_capped_event_16_can_withhold_an_earlier_empty_scan() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_SERVICE_GUID;
+    let empty = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
+    for version in [1, 0] {
+        let mut bundle = failed_and_empty_scans();
+        let zero = bundle.events[1].context.source_timestamp.as_mut().unwrap();
+        zero.raw_text = "2026-07-31T01:00:00Z".into();
+        zero.normalized_utc = Some(zero.raw_text.clone());
+        let failure = &mut bundle.events[0];
+        failure.event_id = 16;
+        failure.event_version = Some(version);
+        failure.message = None;
+        failure
+            .named_data
+            .retain(|v| !v.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+        failure.context.access_state = IntuneAccessState::Capped;
+        failure.context.evidence_ref.evidence_id = "wu-16".into();
+        let capped = failure.context.evidence_ref.clone();
+        let time = failure.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T02:00:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+            assert!(!chain.evidence.contains(&capped));
+            assert_eq!(chain.unkeyed_observations.len(), 1);
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id.ends_with("/scan-failed")));
+            if version == 0 {
+                assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+                assert!(chain.active_unkeyed_scan.is_none());
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == empty));
+            } else {
+                assert_eq!(chain.state, UpdateChainState::NoApplicableUpdate);
+                assert_eq!(cited_evidence(&snapshot, &empty), ["wu-26"]);
+            }
+            bundle.events.reverse();
+        }
+    }
 }
 
 #[test]

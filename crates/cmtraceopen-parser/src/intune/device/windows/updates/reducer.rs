@@ -1018,7 +1018,7 @@ fn build_update_chain(
         .collect();
     let mut blocked = keyed_scans.values().any(|scope| scope.blocks_empty);
     for event in bundle.events.iter().filter(|event| {
-        event.event_id == 25
+        matches!(event.event_id, 16 | 25)
             && !record_can_be_read(&event.context)
             && event
                 .provider
@@ -1513,9 +1513,12 @@ fn transaction_state(
         })
         .map(|(_, evidence)| evidence.clone());
     if active_empty_detection.is_some() {
-        // A detection cannot establish recovery from an installation failure.
+        // A detection cannot establish recovery from a download or installation failure.
         let independent = select(false);
-        if independent == UpdateTransactionState::InstallFailed {
+        if matches!(
+            independent,
+            UpdateTransactionState::DownloadFailed | UpdateTransactionState::InstallFailed
+        ) {
             return (independent, None);
         }
         if scans.empty_at.is_none() {
