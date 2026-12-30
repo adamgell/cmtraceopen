@@ -336,10 +336,14 @@ fn imported_enterprise_mgmt_absence_requires_a_successful_query() {
         "aAaA\u{200b}aAaA-1111-2222-3333-bBbBbBbBbBbB",
         "\u{200b}aAaAaAaA-1111-2222-3333-bBbBbBbBbBbB",
         "aAaAaAaA-1111-2222-3333-bBbBbBbBbBbB\u{200b}",
+        "\u{fffd}aAaAaAaA-1111-2222-3333-bBbBbBbBbBbB",
+        "aAaAaAaA-1111-2222-3333-bBbBbBbBbBbB\u{fffd}",
         "aAaAaAaA-11G11-2222-3333-bBbBbBbBbBbB",
         "aAaA\u{200b}aAaA111122223333bBbBbBbBbBbB",
         "\u{200b}aAaAaAaA111122223333bBbBbBbBbBbB",
         "aAaAaAaA111122223333bBbBbBbBbBbB\u{200b}",
+        "\u{fffd}aAaAaAaA111122223333bBbBbBbBbBbB",
+        "aAaAaAaA111122223333bBbBbBbBbBbB\u{fffd}",
         "aAaAaAaA11G1122223333bBbBbBbBbBbB",
     ] {
         std::fs::write(&export, format!("{root}\r\n[{ENROLLMENTS}\\{child}]\r\n")).unwrap();
