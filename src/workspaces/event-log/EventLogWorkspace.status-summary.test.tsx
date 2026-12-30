@@ -889,6 +889,53 @@ describe("EventLogWorkspace status summary", () => {
       },
     );
 
+    it("opens both same-line archive records from a reversed Not placed preview", async () => {
+      const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+      const previous = useEvtxCorrelationStore.getState();
+      table.visibleRows = 2;
+      onTestFinished(() => { table.visibleRows = 0; useEvtxCorrelationStore.setState(previous); });
+      const file = "archive.zip::agent.log";
+      const first = { ...archivedTextLog(file), id: 41, eventId: 0, eventRecordId: 7,
+        timestamp: "", timestampEpoch: null, message: "First archive message" };
+      const second = { ...first, id: 42, message: "Second archive message" };
+      loadFiles([first, second]);
+      const result = sessionResult("00000000-0000-4000-8000-000000000970", 1);
+      const status = { ...result.status, totalUnplaced: 2 };
+      const unplacedPreview = [first, second].map((record, ordinal) => ({
+        reason: "missingTimestamp" as const, message: record.message, logInput: { kind: "record" as const, ordinal },
+        origin: { kind: "log" as const, file, source: file, line: 7, recordId: 7,
+          component: record.provider, machine: record.computer, bundle: null },
+      })).reverse();
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 1_024, items: [], edgesPreview: [],
+          unplacedPreview, coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      render(<EventLogWorkspace />);
+      await waitForAnalysis();
+      expect(build.mock.calls[0]?.[0].records).toEqual([first, second]);
+
+      for (const [index, target] of [second, first].entries()) {
+        fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+        const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+        fireEvent.click(await panel.findByRole("option", { name: /^Not placed \(2\)/ }, { timeout: 3_000 }));
+        const list = within(panel.getByRole("list", { name: "Unplaced entries" }));
+        const row = list.getAllByRole("listitem")[index];
+        if (!row) throw new Error("Missing unplaced archive row");
+        expect(row).toHaveTextContent(target.message);
+        await act(async () => {
+          fireEvent.click(within(row).getByRole("button", { name: /^Show in table:/ }));
+        });
+        expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+        expect(screen.getByRole("tab", { name: "Table", selected: true })).toHaveFocus();
+        const grid = within(screen.getByRole("grid", { name: /^Event log timeline/ }));
+        expect(grid.getByRole("row", { selected: true })).toHaveTextContent(target.message);
+        expect(screen.getByRole("region", { name: "Event log details" })).toHaveTextContent(target.message);
+      }
+      expect(build).toHaveBeenCalledTimes(1);
+    });
+
     it("requires explicit Correlation Retry before copying after an out-of-range origin lookup", async () => {
       const records = [recordFor(1), recordFor(2)];
       loadFiles(records);
