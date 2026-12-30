@@ -7,6 +7,7 @@ import { eventItem, makeData, recordFor, rid, synthetic } from "./evtx-correlati
 import { DEFAULT_CORRELATION_WINDOW_DEPS as deps } from "./evtx-correlation-window";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
+import { timelineOriginId } from "./unified-timeline";
 import { EvtxCorrelationProvider } from "./useEvtxCorrelation";
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -31,16 +32,22 @@ function show(partial = false, scenario?: "wrong total" | "event overdraw" | "ba
   if (scenario === "six lanes") {
     timed.splice(2, 1, ...[3, 5, 6, 7].map((n) => ({ ...recordFor(n), channel: `Alpha${n}` })));
   }
-  const records = [...timed, { ...recordFor(4), timestampEpoch: null }];
+  const placed = timed.map(record => ({ ...record, activityId: record.id === 120 ? null : "key-pair" }));
+  const records = [...placed, { ...recordFor(4), timestampEpoch: null }];
   useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false, timeZoneMode: "utc" });
-  const items = timed.map(({ id, timestampEpoch, channel }, inputOrdinal) => {
+  const items = placed.map(({ id, timestampEpoch, channel, activityId }, inputOrdinal) => {
     const item = eventItem(id, timestampEpoch);
     if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
-    return { ...item, origin: { ...item.origin, channel, inputOrdinal, stableId: rid(id).replace("System", channel) } };
+    return { ...item, origin: { ...item.origin, channel, inputOrdinal, activityId, stableId: rid(id).replace("System", channel) } };
   });
-  const edges = [synthetic("pair", rid(1), items[1]!.origin.stableId)];
+  const linkedItem = items[1];
+  if (!linkedItem) throw new Error("Expected a linked event fixture");
+  const edges = [synthetic("pair", rid(1), linkedItem.origin.stableId)];
   if (scenario === "six lanes") {
-    for (const item of items.slice(2)) edges.push(synthetic(`pair-${item.origin.recordId}`, rid(1), item.origin.stableId));
+    for (const item of items.slice(2)) {
+      const edge = synthetic("pair", rid(1), item.origin.stableId);
+      edges.push({ ...edge, id: `pair-${item.origin.recordId}` });
+    }
   }
   const totalEdges = edges.length + Number(scenario === "partial edges");
   const scope = { visibleCount: records.length, loadedCount: records.length, textLogCount: 0 };
@@ -48,14 +55,20 @@ function show(partial = false, scenario?: "wrong total" | "event overdraw" | "ba
   const status = { sessionId: "session", revision: 1, totalItems: items.length };
   const query = vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => {
     const rows = items.filter((item) => item.timestampMs >= startMs && item.timestampMs <= endMs);
-    const offset = items.indexOf(rows[0]!);
+    const firstRow = rows[0];
+    if (!firstRow) throw new Error("Expected a window fixture row");
+    const offset = items.indexOf(firstRow);
     const taken = partial ? 1 : rows.length;
     const replyItems: ReturnType<typeof eventItem>[] = rows.slice(0, taken);
-    if (scenario === "bad entry") replyItems[1] = {
-      ...rows[1]!, message: "Impossible neighbor", logInput: { kind: "entry", ordinal: 999 },
-      origin: { kind: "log", file: "Ghost.log", source: "Ghost.log", line: 1, recordId: 1,
-        component: null, machine: null, bundle: null },
-    };
+    if (scenario === "bad entry") {
+      const neighbor = rows[1];
+      if (!neighbor) throw new Error("Expected a neighboring fixture row");
+      replyItems[1] = {
+        ...neighbor, message: "Impossible neighbor", logInput: { kind: "entry", ordinal: 999 },
+        origin: { kind: "log", file: "Ghost.log", source: "Ghost.log", line: 1, recordId: 1,
+          component: null, machine: null, bundle: null },
+      };
+    }
     return { ...status, totalItems: scenario === "wrong total" ? 4 : status.totalItems,
       startMs, endMs, offset, windowItems: rows.length,
       windowItemsBeforeCenter: rows.filter((item) => item.timestampMs < (startMs + endMs) / 2).length,
@@ -86,9 +99,10 @@ it("draws the selected chain in its 75-second window and opens that chain", asyn
   expect(query).toHaveBeenCalledWith("session", center - 75_000, center + 75_000, expect.any(Number));
   const plot = within(screen.getByTestId("lane-plot"));
   for (const n of [1, 2]) expect(plot.getByRole("button", { name: new RegExp(`message ${n},`) })).toBeVisible();
-  const chain = data.model!.chains[0]!;
+  const chain = data.model?.chains[0];
+  if (!chain?.title) throw new Error("Expected a titled fixture chain");
   expect(dock()).toHaveTextContent("Exact");
-  expect(dock()).toHaveTextContent(chain.title!);
+  expect(dock()).toHaveTextContent(chain.title);
   expect(dock()).toHaveTextContent("key-pair");
   fireEvent.click(screen.getByRole("button", open));
   expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
@@ -167,10 +181,11 @@ it("excludes a standalone neighbor outside the submitted log inputs", async () =
   expect(dock()).not.toHaveTextContent("Ghost.log");
 });
 
-it.each(["valid", "untimed", "wrong source", "wrong timestamp"] as const)(
+it.each(["valid", "untimed", "wrong source", "wrong timestamp", "linked", "linked wrong source"] as const)(
   "checks a standalone neighbor against its submitted entry (%s)", async (mode) => {
     prepareDock();
-    const center = recordFor(1);
+    const linked = mode === "linked" || mode === "linked wrong source";
+    const center = { ...recordFor(1), ...(linked ? { activityId: "key-pair" } : {}) };
     const other = recordFor(2);
     const untimed = mode === "untimed";
     const records = untimed ? [center, other] : [center];
@@ -179,7 +194,7 @@ it.each(["valid", "untimed", "wrong source", "wrong timestamp"] as const)(
       id: 1, lineNumber: 1, message: "Standalone neighbor", component: null,
       timestamp: untimed ? null : other.timestampEpoch + Number(mode === "wrong timestamp"),
       timestampDisplay: null, severity: "Info", thread: null, threadDisplay: null,
-      sourceFile: null, format: "Ccm", timezoneOffset: null,
+      sourceFile: mode === "linked wrong source" ? "Actual.log" : null, format: "Ccm", timezoneOffset: null,
       filePath: mode === "wrong source" ? "Actual.log" : "Ghost.log",
     }];
     const status = { sessionId: "session", revision: 1, totalItems: 2,
@@ -197,10 +212,36 @@ it.each(["valid", "untimed", "wrong source", "wrong timestamp"] as const)(
       ...status, startMs, endMs, offset: 0, windowItems: 2, windowItemsBeforeCenter: 0,
       items: [selected, neighbor], omittedItems: 0, serializedBytes: 1024, nextOffset: null,
     }));
-    render(<EvtxCorrelationDock status={status} submitted={records} submittedEntries={submittedEntries} />);
+    const view = <EvtxCorrelationDock status={status} submitted={records} submittedEntries={submittedEntries} />;
+    if (linked) {
+      const edge = synthetic("pair", rid(1), timelineOriginId(neighbor.origin));
+      selected.origin.activityId = edge.key.value;
+      const items = [selected, neighbor].map(item => ({ ...item, origin: { ...item.origin } }));
+      const data = { ...makeData({ items, edges: [edge],
+        scope: { visibleCount: 1, loadedCount: 1, textLogCount: 1 } }), inputRecords: records };
+      expect(data.model?.linkedPairs[0]?.endpointObservations).toEqual([edge.evidence]);
+      render(<EvtxCorrelationProvider value={data}>{view}</EvtxCorrelationProvider>);
+    } else render(view);
     await settle();
     expect(query).toHaveBeenCalledTimes(1);
     expect(dock()).not.toHaveTextContent("Reading the correlation window");
+    if (linked) {
+      const panel = within(dock());
+      expect(panel.getByRole("button", { name: /message 1,/ })).toBeVisible();
+      const badge = panel.queryByText("Exact");
+      const action = panel.queryByRole("button", open);
+      const peer = panel.queryByRole("button", { name: /Standalone neighbor,/ });
+      if (mode === "linked") {
+        expect(peer).toBeVisible();
+        expect(badge).toBeVisible();
+        expect(action).toBeEnabled();
+      } else {
+        expect(peer).toBeNull();
+        expect.soft(badge).toBeNull();
+        expect.soft(action).toBeNull();
+      }
+      return;
+    }
     const marker = within(dock()).queryByRole("button", { name: /Standalone neighbor, Nearby/ });
     if (mode === "valid") {
       expect(marker).toBeVisible();

@@ -41,8 +41,8 @@ const PANELS: readonly EvtxPanelId[] = ["channels", "insights", "dock"];
  * should do the same in both, and the chips show them go. This differs from applying a saved filter,
  * which leaves them, and from a Top IDs click, which keeps the scope.
  *
- * A view with no layout leaves the layout alone. A panel this build cannot show yet stays off
- * (`setPanel` refuses it).
+ * A view with no layout leaves the layout alone. A saved layout restores the active view and
+ * panel visibility. Opening the dock expands it and keeps the locally chosen time window.
  */
 export function applyView(view: EvtxViewBody): void {
   const store = useEvtxStore.getState();

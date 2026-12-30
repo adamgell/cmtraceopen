@@ -1105,8 +1105,8 @@ describe("EventLogWorkspace status summary", () => {
       expect(table.origins).not.toHaveBeenCalled();
     });
 
-    it.each(["neither", "dock", "details", "submitted", "blank submitted", "conflicting citation", 41, 42] as const)("shares identity disputes across Details and the dock (%s)", async (flag) => {
-      const previewPid = typeof flag === "number" ? flag : null;
+    it.each(["neither", "dock", "details", "submitted", "blank submitted", "conflicting citation", 41, 42, "preview PID only"] as const)("shares identity disputes across Details and the dock (%s)", async (flag) => {
+      const previewPid = flag === "preview PID only" ? 42 : typeof flag === "number" ? flag : null;
       const start = "2026-10-06T10:19:00Z";
       const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
       const center = recordFor(1).timestampEpoch;
@@ -1114,11 +1114,12 @@ describe("EventLogWorkspace status summary", () => {
         ...recordFor(i + 1), timestampEpoch: center + i * 100,
         activityId: previewPid === null && i < 2 ? "x" : null,
         processStartTime: previewPid !== null && i < 2 ? start : null,
+        processId: previewPid !== null && i < 2 && (i === 0 || flag !== "preview PID only") ? 42 : null,
       }));
-      const items = records.map(({ id, timestampEpoch, activityId, processStartTime, eventRecordIdText }, inputOrdinal) => {
+      const items = records.map(({ id, timestampEpoch, activityId, processId, processStartTime, eventRecordIdText }, inputOrdinal) => {
         const item = eventItem(id, timestampEpoch);
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
-        return { ...item, origin: { ...item.origin, inputOrdinal, activityId, processStartTime, recordIdText: eventRecordIdText } };
+        return { ...item, origin: { ...item.origin, inputOrdinal, activityId, processId, processStartTime, recordIdText: eventRecordIdText } };
       });
       const sessionId = "00000000-0000-4000-8000-000000000843";
       const publish = (revision: number) => {
@@ -1198,7 +1199,7 @@ describe("EventLogWorkspace status summary", () => {
       }
       if (previewPid !== null) {
         expect(table.origins).toHaveBeenCalledExactlyOnceWith(sessionId, 1, [rid(1), rid(2)], 0, 0);
-        check(previewPid === 42);
+        check(flag === 42);
         return;
       }
       check(flag === "neither");
@@ -2259,11 +2260,12 @@ describe("EventLogWorkspace status summary", () => {
 
     it("pages linked items only for the expanded dock with Table Links hidden and Insights selected", async () => {
       const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
-      const records = [recordFor(1), recordFor(2)];
-      const items = records.map(({ id, timestampEpoch }, inputOrdinal) => {
+      const centerRecord = { ...recordFor(1), activityId: "x" };
+      const records = [centerRecord, { ...recordFor(2), activityId: "x" }];
+      const items = records.map(({ id, timestampEpoch, activityId }, inputOrdinal) => {
         const item = eventItem(id, timestampEpoch);
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
-        return { ...item, origin: { ...item.origin, inputOrdinal } };
+        return { ...item, origin: { ...item.origin, inputOrdinal, activityId } };
       });
       loadFiles(records);
       const columns = defaultColumnConfig();
@@ -2284,7 +2286,7 @@ describe("EventLogWorkspace status summary", () => {
         sessionId: status.sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: null,
         nextOccurrenceOffset: 0, items, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
       });
-      const center = records[0]!.timestampEpoch;
+      const center = centerRecord.timestampEpoch;
       const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
         ...status, startMs: center - 75_000, endMs: center + 75_000, items, offset: 0, nextOffset: null,
         windowItems: 2, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 4_096,

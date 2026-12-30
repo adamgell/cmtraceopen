@@ -273,29 +273,24 @@ export function machine({ origin }: TimelineItem) {
   return identityValue("scope", (origin.machine ?? "").replace(/[.\p{White_Space}]+$/u, ""));
 }
 
-export function dockCitationVetoed(row: CorrelationEvidenceRow, data: EvtxCorrelationData) {
-  const { originId, field, value } = row;
+export function dockCitationVetoed(
+  row: CorrelationEvidenceRow, data: EvtxCorrelationData, occurrences: ReadonlyMap<string, TimelineItem>,
+) {
+  const { originId, field } = row;
   const item = data.itemsById.get(originId);
   if (!item) return data.linkIdentity?.unresolvedFields?.get(originId)?.has(field) === true;
   const { origin } = item;
   if (origin.kind !== "event" || origin.inputOrdinal === undefined) return false;
+  const sighted = occurrences.get(originId);
+  if (sighted?.origin.kind === "event" && !citationAgrees(row, [sighted.origin], sighted)) return true;
   const ordinal = origin.inputOrdinal;
-  if (data.linkIdentity?.conflictingFields?.get(ordinal)?.includes(field)) return true;
-  const key = field === "processStart" ? "processStartTime" : CITED_FIELDS.find(name => name === field);
-  if (!key) return !citationAgrees(row, [origin], item);
   const record = data.inputRecords[ordinal];
-  const split = value.indexOf("|");
-  const expected = identityValue(key, key === "processStartTime" ? value.slice(split + 1) : value);
-  const claims: LinkClaim[] = [origin];
-  if (record) claims.push(record);
-  const observed = data.currentObservedProcessIds?.get(ordinal);
-  if (key === "processStartTime" && observed !== undefined) claims.push({ processId: observed });
-  return claims.some(claim => {
-    if (key === "processStartTime" && claim.processId != null &&
-      (claim.processId <= 0 || String(claim.processId) !== value.slice(0, split))) return true;
-    const raw = claim[key];
-    return raw != null && (expected === null || identityValue(key, raw) !== expected);
-  });
+  if (field === "processStart") {
+    const observed = data.currentObservedProcessIds?.get(ordinal);
+    if ((observed !== undefined && observed !== origin.processId) ||
+      (record?.processId != null && record.processId !== origin.processId)) return true;
+  }
+  return !citationAgrees(row, record ? [origin, record] : [origin], item, data.linkIdentity?.conflictingFields);
 }
 
 function citationAgrees(
@@ -526,15 +521,23 @@ export function bindWindowSelection(
   const selected = candidate && displayable(candidate) ? candidate : null;
   const disputed = new Set<number>();
   const { duplicateOriginIds } = conflictingOriginIds(window.items, [], [], undefined, disputed, undefined, submitted);
-  const occurrences = new Map(window.items.map(item => [timelineOriginId(item.origin), item]));
+  const occurrences: ReadonlyMap<string, TimelineItem> = new Map(window.items.map(item => [timelineOriginId(item.origin), item]));
   const verifiedMember = (item: TimelineItem) => {
     const { origin } = item;
     const id = timelineOriginId(origin);
     const observed = occurrences.get(id);
     if (duplicateOriginIds.has(id) || (observed && !sameWindowOccurrence(item, observed))) return false;
-    if (origin.kind === "log") return true;
-    if (origin.inputOrdinal === undefined || disputed.has(origin.inputOrdinal)) return false;
-    const record = submitted[origin.inputOrdinal];
+    if (!observed && window.complete && item.timestampMs >= window.startMs && item.timestampMs <= window.endMs) return false;
+    if (origin.kind === "log" && item.logInput?.kind === "entry") return displayable(observed ?? item);
+    const position = recordOrdinal(item);
+    if (position === undefined || disputed.has(position) || disputedOrdinals?.has(position)) return false;
+    if (origin.kind === "log") {
+      const archive = archiveRecordForEvidence(
+        { archiveRecordIndex: position, entryId: origin.recordId, lineNumber: origin.line }, submitted,
+      );
+      return !!archive && archive.timestampEpoch === item.timestampMs && archivedIdentityMatches(origin, archive);
+    }
+    const record = submitted[position];
     return !!record && !record.computerMissing && submittedEventTime(record) === item.timestampMs &&
       (record.timestampEpoch !== null || observed !== undefined) && soleRecordForOrigin(origin, index) === record;
   };
@@ -578,7 +581,7 @@ export function bindWindowSelection(
     verifiedId = window.items.some((item) => item !== selected && timelineOriginId(item.origin) === id) ? null : id;
     return verifiedId;
   };
-  return { selected, nearbyCandidates, uniqueSelectedId, verifiedMember, duplicateOriginIds,
+  return { selected, nearbyCandidates, uniqueSelectedId, verifiedMember, duplicateOriginIds, occurrences,
     window, sessionKey: window.sessionKey, inputRecords: submitted };
 }
 

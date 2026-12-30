@@ -1282,14 +1282,17 @@ describe("EvtxViewStrip Import views...", () => {
     );
   });
 
-  it("takes in nothing a hostile file asks for: no transient criteria, no built-in, no id", async () => {
+  it("imports dock visibility from a hostile file while stripping unknown panels, local preferences and transient state", async () => {
     const hostile = {
       name: "Hostile",
       id: ENROLLMENT_TRIAGE_ID,
       builtIn: true,
       timeRange: { startMs: 1, endMs: 2 },
       criteria: { ...bodyOf("x").criteria, recordScope: { kind: "finding" }, scopeRecordIds: [1] },
-      layout: { activeView: "table", panels: { channels: true, insights: true, dock: true }, timeRange: 1 },
+      layout: {
+        activeView: "table", panels: { channels: true, insights: true, dock: true, unknownPanel: true },
+        dockCollapsed: true, dockWindowMs: 120_000, timeRange: 1,
+      },
     };
     // The second view is complete, with a __proto__ key written in (JSON.parse makes it an own property).
     const proto = JSON.stringify({ name: "Proto", criteria: bodyOf("x").criteria, layout: null }).replace(
@@ -1302,10 +1305,15 @@ describe("EvtxViewStrip Import views...", () => {
     const views = useEvtxViewStore.getState().views;
     expect(views.map((v) => v.name)).toEqual(["Hostile", "Proto"]);
     expect(views.every((v) => v.id !== ENROLLMENT_TRIAGE_ID)).toBe(true);
-    expect(views[0].layout?.panels.dock).toBe(false);
+    expect(views[0].layout).toStrictEqual({
+      activeView: "table", panels: { channels: true, insights: true, dock: true },
+    });
+    expect(useEvtxLayoutStore.getState().panels.dock).toBe(false);
     expect(JSON.stringify(views)).not.toMatch(TRANSIENT);
     expect(JSON.stringify(views)).not.toMatch(/builtIn|polluted/);
-    expect(localStorage.getItem(EVTX_VIEWS_STORAGE_KEY)).not.toMatch(TRANSIENT);
+    const stored = localStorage.getItem(EVTX_VIEWS_STORAGE_KEY);
+    expect(stored).not.toMatch(TRANSIENT);
+    expect(stored).not.toMatch(/unknownPanel|dockCollapsed|dockWindowMs/);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(listViews(views).filter((v) => v.builtIn)).toHaveLength(1);
   });

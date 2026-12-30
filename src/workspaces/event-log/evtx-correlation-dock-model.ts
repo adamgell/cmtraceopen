@@ -1,4 +1,4 @@
-import type { CorrelationChain } from "./evtx-correlation-chains";
+import { projectChainEvidence, type CorrelationChain } from "./evtx-correlation-chains";
 import { recordOrdinal, samePreviewOrigin } from "./evtx-correlation-load";
 import { scopeDisclosure } from "./evtx-correlation-copy";
 import { buildChainPlot, type ChainPlot } from "./evtx-correlation-view-model";
@@ -53,8 +53,7 @@ export function activeDockChain(
   };
   const chain = data.model.chains.find((row) =>
     (row.strength === "exact" || row.strength === "candidate") && row.memberIds.includes(id) &&
-    !row.rejectedEvidence && (row.unresolvedMemberIds.length === 0 || data.scan.state === "complete") &&
-    !row.unresolvedMemberIds.some(disputed) && !row.evidence.some(citation => dockCitationVetoed(citation, data)));
+    !row.rejectedEvidence && row.unresolvedMemberIds.length === 0);
   if (!chain) return null;
   let scope: string | null = null;
   for (const member of chain.memberIds) {
@@ -65,7 +64,7 @@ export function activeDockChain(
     if (!host || (scope !== null && scope !== host)) return null;
     scope = host;
   }
-  return chain;
+  return projectChainEvidence(chain, row => dockCitationVetoed(row, data, binding.occurrences));
 }
 
 export function buildDockPlot(

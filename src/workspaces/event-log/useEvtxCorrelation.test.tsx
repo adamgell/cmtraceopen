@@ -1365,7 +1365,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
       const data = result.current;
       expect(data.itemsById.has("item-1")).toBe(false);
       expect(data.model?.chains[0]?.unresolvedMemberIds).toEqual(["item-1"]);
-      expect(activeDockChain(binding, data)).toBe(activityId === "x" ? data.model?.chains[0] : null);
+      expect.soft(detailLinks(targets, data).get(peer)).toBeUndefined();
+      expect(activeDockChain(binding, data)).toBeNull();
       return;
     }
     expect(result.current.itemsById.get("item-1")).toEqual(peer);
@@ -1406,7 +1407,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       else if (!process) origin.activityId = "x";
       else {
         origin.processId = 42;
-        if (inputOrdinal === 0) origin.processStartTime = start;
+        origin.processStartTime = start;
       }
       return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
     });
@@ -1488,7 +1489,8 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(result.current.itemsById.has("item-1")).toBe(false);
       const chain = requireFixture(result.current.model?.chains.find(row => row.memberIds.includes("item-0")));
       expect(chain.unresolvedMemberIds).toEqual(["item-1"]);
-      expect(activeDockChain(binding, result.current)).toBe(disagrees ? null : chain);
+      expect.soft(detailLinks(targets, result.current).get(peer)).toBeUndefined();
+      expect(activeDockChain(binding, result.current)).toBeNull();
       return;
     }
     if (mode === "cached window") {
@@ -1511,7 +1513,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
       await waitFor(() => expect(result.current.edges.complete && result.current.stage === "ready").toBe(true));
     }
     expect(result.current.itemsById.get("item-1")).toEqual(peer);
-    if (!process) expect.soft(detailLinks(targets, result.current).get(peer)).toBe(disagrees ? undefined : "exact");
+    expect.soft(detailLinks(targets, result.current).get(peer)).toBe(disagrees ? undefined : "exact");
     expect(activeDockChain(binding, result.current)?.strength).toBe(disagrees ? undefined : "exact");
   });
 

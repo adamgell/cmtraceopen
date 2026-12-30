@@ -109,6 +109,8 @@ export interface CorrelationChainEdge {
   candidateIds: string[];
   /** Rows validated against their own observation before pair reduction. */
   evidence: CorrelationEvidenceRow[];
+  /** Complete observations when the merged evidence alone cannot identify their original keys. */
+  observations?: PairedObservation[];
 }
 
 export interface CorrelationChain {
@@ -364,6 +366,11 @@ export function* supportedEndpointRows(edges: readonly TimelineCorrelationEdge[]
   }
 }
 
+interface PairedObservation {
+  key: TimelineCorrelationKey;
+  rows: CorrelationEvidenceRow[];
+}
+
 function combine(relations: readonly Relation[]): Relation {
   const first = relations[0] as Relation;
   let strength = first.strength;
@@ -374,17 +381,24 @@ function combine(relations: readonly Relation[]): Relation {
   }
   // Each observation was filtered against its own key. Keep both citations together.
   const proofs: CorrelationEvidenceRow[][] = [];
+  const mixed: PairedObservation[] = [];
   if (isLinking(strength)) {
     for (const r of relations) {
-      if (r.strength === strength && citesBothEndpoints(r)) proofs.push(r.evidence);
+      const [key] = r.keys;
+      if (!key || r.strength !== strength || !citesBothEndpoints(r)) continue;
+      proofs.push(r.evidence);
+      if (relations.length > 1) mixed.push({ key, rows: r.evidence });
     }
   }
+  const observations = mixed.length < 2 ? mixed : uniqueSorted(mixed, ({ key, rows }) =>
+    JSON.stringify([relationKeyId(key), ...rows.map(evidenceId).sort(compareStrings)]));
   return {
+    ...(observations.length && (observations.length > 1 || proofs.length !== relations.length)
+      ? { observations } : {}),
     left: first.left,
     right: first.right,
     strength,
-    ...(!proofs.length && relations.some(r => r.strength === strength && r.rejectedEvidence)
-      ? { rejectedEvidence: true } : {}),
+    ...(isLinking(strength) && proofs.length === 0 ? { rejectedEvidence: true } : {}),
     ...(proofs.length ? { endpointObservations: proofs.length === 1 ? proofs :
       uniqueSorted(proofs, (rows) => JSON.stringify(rows.map(evidenceId).sort(compareStrings))) } : {}),
     candidateIds: uniqueSortedStrings(relations.flatMap((r) => r.candidateIds)),
@@ -404,6 +418,38 @@ function combine(relations: readonly Relation[]): Relation {
       relations.flatMap((r) => r.gaps),
       gapId,
     ),
+  };
+}
+
+/** Project a verified chain without changing the shared report or screen evidence. */
+export function projectChainEvidence(
+  chain: CorrelationChain, vetoed: (row: CorrelationEvidenceRow) => boolean,
+): CorrelationChain | null {
+  let edges: CorrelationChainEdge[] | undefined;
+  for (const [index, edge] of chain.edges.entries()) {
+    if (!edge.observations) {
+      if (!edge.evidence.length || edge.evidence.some(vetoed)) return null;
+      continue;
+    }
+    const blocked = new Set<string>();
+    for (const { rows } of edge.observations) {
+      for (const row of rows) {
+        if (vetoed(row)) blocked.add(keyOf(row.originId, row.field));
+      }
+    }
+    const observations = edge.observations.filter(({ rows }) =>
+      rows.every(row => !blocked.has(keyOf(row.originId, row.field))));
+    if (!observations.length) return null;
+    const keys = uniqueSorted(observations.map(o => o.key), relationKeyId);
+    const evidence = uniqueSorted(observations.flatMap(o => o.rows), evidenceId);
+    if (keys.length === edge.keys.length && evidence.length === edge.evidence.length) continue;
+    edges ??= chain.edges.slice();
+    edges[index] = { ...edge, observations, keys, supportedKeys: keys, evidence };
+  }
+  if (!edges) return chain;
+  return { ...chain, edges,
+    keys: uniqueSorted(edges.flatMap(edge => edge.keys), relationKeyId),
+    evidence: uniqueSorted(edges.flatMap(edge => edge.evidence), evidenceId),
   };
 }
 
@@ -638,6 +684,7 @@ function toRow(
       strength: relation.strength,
       keys: relation.keys,
       ...(relation.supportedKeys && { supportedKeys: relation.supportedKeys }),
+      ...(relation.observations && { observations: relation.observations }),
       candidateIds: relation.candidateIds,
       evidence: relation.evidence,
     })),
