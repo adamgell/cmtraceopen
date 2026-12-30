@@ -911,16 +911,22 @@ fn analysis_matches_a_raw_wsus_expectation_to_the_named_scan() {
     let scenario = "effective-wsus-source-when-wufb-expected";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
     let mut bundle = build_bundle(scenario, &manifest);
-    let guid = "{3DA21691-E39D-4DA6-8A4B-B43877BCB1B7}";
-    bundle.device.expected_update_source = Some(UpdateSource::Unknown(guid.into()));
-    let snapshot = analyze_fixture(&bundle);
-    let source = &snapshot.policy_chain.effective_source;
-    assert_eq!(source.scanned, Some(UpdateSource::Wsus));
-    assert_eq!(source.matches_expectation, Some(true));
-    assert!(!snapshot
-        .findings
-        .iter()
-        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+    for (guid, agrees) in [
+        ("9482f4b4-e343-43b6-b170-9a65bc822c77", false),
+        ("{3DA21691-E39D-4DA6-8A4B-B43877BCB1B7}", true),
+    ] {
+        bundle.device.expected_update_source = Some(UpdateSource::Unknown(guid.into()));
+        let snapshot = analyze_fixture(&bundle);
+        let source = &snapshot.policy_chain.effective_source;
+        assert_eq!(source.expected, bundle.device.expected_update_source);
+        assert_eq!(source.scanned, Some(UpdateSource::Wsus));
+        assert_eq!(source.matches_expectation, Some(agrees), "{guid}");
+        let mismatch = snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with("/effective-source-mismatch"));
+        assert_eq!(mismatch, !agrees, "{guid}");
+    }
 }
 
 #[test]
@@ -943,7 +949,11 @@ fn analysis_requires_agreement_between_named_workload_owners() {
     let scenario = "co-management-workload-not-owned-by-intune";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
     let mut bundle = build_bundle(scenario, &manifest);
-    let typed = bundle.device.update_workload_owner.take().expect("typed owner");
+    let typed = bundle
+        .device
+        .update_workload_owner
+        .take()
+        .expect("typed owner");
     bundle.device.named_data.clear();
     let unknown = analyze_fixture(&bundle).policy_chain.workload_owner;
     bundle.device.named_data = vec![
@@ -956,16 +966,13 @@ fn analysis_requires_agreement_between_named_workload_owners() {
             value: "Intune".into(),
         },
     ];
-    let observations = [false, true].map(|reverse| {
-        if reverse {
-            bundle.device.named_data.reverse();
-        }
+    let observe = |bundle: &mut UpdateEvidenceBundle| {
         bundle.device.update_workload_owner = Some(typed.clone());
-        let control = analyze_fixture(&bundle);
+        let control = analyze_fixture(bundle);
         assert_eq!(control.policy_chain.workload_owner, typed);
         assert_eq!(control.device.update_workload_owner, Some(typed.clone()));
         bundle.device.update_workload_owner = None;
-        let snapshot = analyze_fixture(&bundle);
+        let snapshot = analyze_fixture(bundle);
         let asserted = snapshot
             .findings
             .iter()
@@ -975,9 +982,19 @@ fn analysis_requires_agreement_between_named_workload_owners() {
             snapshot.policy_chain.state == PolicyChainState::NotOwnedByIntune,
             asserted,
         )
-    });
-    let expected = (unknown, false, false);
-    assert_eq!(observations, [expected.clone(), expected]);
+    };
+    for (other, expected) in [
+        ("SCCM", (typed.clone(), true, true)),
+        ("UnrecognizedOwner", (unknown.clone(), false, false)),
+        ("Intune", (unknown, false, false)),
+    ] {
+        bundle.device.named_data[1].value = other.into();
+        let forward = observe(&mut bundle);
+        bundle.device.named_data.reverse();
+        let reverse = observe(&mut bundle);
+        bundle.device.named_data.reverse();
+        assert_eq!([forward, reverse], [expected.clone(), expected], "{other}");
+    }
 }
 
 fn check_restricted_workload_owner(typed: bool) {

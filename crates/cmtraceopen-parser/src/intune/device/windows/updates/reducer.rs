@@ -650,6 +650,13 @@ fn assess_effective_source(
 /// expectation of one is satisfied by the other. Unrecognized service GUIDs
 /// compare without braces or case differences. Other pairs must match exactly.
 fn sources_agree(expected: &UpdateSource, effective: &UpdateSource) -> bool {
+    let service = |source: &UpdateSource| match source {
+        UpdateSource::Unknown(raw) => super::sources::source_for_service_id(raw),
+        _ => None,
+    };
+    let (left, right) = (service(expected), service(effective));
+    let expected = left.as_ref().unwrap_or(expected);
+    let effective = right.as_ref().unwrap_or(effective);
     if let (UpdateSource::Unknown(a), UpdateSource::Unknown(b)) = (expected, effective) {
         if let (Some(a), Some(b)) = (
             super::sources::nonzero_guid_body(a),

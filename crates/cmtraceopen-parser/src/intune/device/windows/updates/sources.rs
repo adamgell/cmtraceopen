@@ -801,15 +801,27 @@ fn source_hint_from_value(node: &str, value: &str) -> Option<UpdateSource> {
     }
 }
 
-/// Read co-management workload ownership out of a supplied fact.
+/// Named co-management facts establish ownership only when all readings agree.
 pub fn workload_owner_from(named_data: &[IntuneNamedValue]) -> Option<UpdateWorkloadOwner> {
-    let raw = named(named_data, "coManagementUpdateWorkloadOwner")?;
-    Some(match raw.trim().to_ascii_lowercase().as_str() {
-        "intune" => UpdateWorkloadOwner::Intune,
-        "configurationmanager" | "sccm" | "configmgr" => UpdateWorkloadOwner::ConfigurationManager,
-        "notcomanaged" => UpdateWorkloadOwner::NotCoManaged,
-        _ => UpdateWorkloadOwner::Unknown(raw),
-    })
+    let mut owners = named_data
+        .iter()
+        .filter(|field| {
+            field
+                .name
+                .eq_ignore_ascii_case("coManagementUpdateWorkloadOwner")
+        })
+        .map(
+            |field| match field.value.trim().to_ascii_lowercase().as_str() {
+                "intune" => UpdateWorkloadOwner::Intune,
+                "configurationmanager" | "sccm" | "configmgr" => {
+                    UpdateWorkloadOwner::ConfigurationManager
+                }
+                "notcomanaged" => UpdateWorkloadOwner::NotCoManaged,
+                _ => UpdateWorkloadOwner::Unknown(field.value.clone()),
+            },
+        );
+    let first = owners.next()?;
+    owners.all(|owner| owner == first).then_some(first)
 }
 
 // ── Update chain classification ─────────────────────────────────────────────
