@@ -187,6 +187,60 @@ test.describe("event-logs screenshots", () => {
           }
           return captured.page;
         };
+        overrides["evtx_query_analysis_timeline_origins"] = (args: {
+          sessionId: string;
+          revision: number;
+          originIds: string[];
+          offset: number;
+          occurrenceOffset: number;
+        }) => {
+          const command = "evtx_query_analysis_timeline_origins";
+          const replies = finalized(command, args);
+          const encoder = new TextEncoder();
+          const byteLimit = 8 * 1024 * 1024;
+          if (args.revision !== replies.finalize.revision || args.offset !== 0 ||
+              args.occurrenceOffset !== 0 || !Array.isArray(args.originIds) ||
+              args.originIds.length > 10_000 ||
+              args.originIds.some(id => typeof id !== "string" || !id.trim()) ||
+              encoder.encode(JSON.stringify(args)).length > byteLimit) {
+            throw stale(command, "unexpected revision, cursor or origin request");
+          }
+          // All six scopes share a session ID. Only the finalized scope owns these rows.
+          type Rows = (typeof replies.timelinePages)[number]["page"]["items"];
+          const byId = new Map<string, Rows>();
+          let loaded = 0;
+          for (const { page } of replies.timelinePages) {
+            if (page.sessionId !== args.sessionId || page.revision !== args.revision || page.offset !== loaded) {
+              throw stale(command, "stale or discontinuous captured timeline");
+            }
+            for (const item of page.items) {
+              if (item.origin.kind !== "event") throw stale(command, "unexpected non-event origin");
+              const id = item.origin.stableId;
+              const group = byId.get(id);
+              if (group) group.push(item);
+              else byId.set(id, [item]);
+            }
+            loaded += page.items.length;
+          }
+          if (loaded !== replies.finalize.totalItems) throw stale(command, "incomplete captured timeline");
+          const ids = [...new Set(args.originIds)];
+          const items = ids.flatMap(id => byId.get(id) ?? []);
+          const notFoundIds = ids.filter(id => !byId.has(id));
+          if (items.length + notFoundIds.length > 10_000) {
+            throw stale(command, "lookup requires an uncaptured continuation");
+          }
+          const response = {
+            sessionId: args.sessionId, revision: args.revision, offset: 0, occurrenceOffset: 0,
+            nextOffset: null, nextOccurrenceOffset: 0, omittedBy: null, items, notFoundIds, serializedBytes: 0,
+          };
+          // Including the byte count can change the number of digits in the count itself.
+          for (;;) {
+            const bytes = encoder.encode(JSON.stringify(response)).length;
+            if (bytes > byteLimit) throw stale(command, "lookup exceeds the captured page byte limit");
+            if (bytes === response.serializedBytes) return response;
+            response.serializedBytes = bytes;
+          }
+        };
         overrides["evtx_diagnose_analysis_session"] = (args: {
           sessionId: string;
           coverageGaps: unknown[];
