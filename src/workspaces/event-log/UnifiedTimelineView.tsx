@@ -3,6 +3,7 @@ import type { LogEntry } from "../../types/log";
 import type { EvtxRecord } from "./types";
 import { buildOriginIndex } from "./evtx-origin-record";
 import { conflictingUnplacedInputs, FullMessage, messagePreview } from "./EvtxFullMessage";
+import { messagePreviewProps, unplacedMessageNotice } from "./evtx-unplaced";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { Button, tokens } from "@fluentui/react-components";
@@ -123,6 +124,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
     0,
     EVENT_LOG_TIMELINE_PREVIEW_ITEM_LIMIT,
   );
+  const messageNotice = unplacedMessageNotice(unplacedPreview);
   const unplacedOmittedCount = unplacedCount - unplacedPreview.length;
   const records = useMemo(() => inputRecords && buildOriginIndex(inputRecords, inputRecords), [inputRecords]);
   const renderMessage = (row: UnifiedTimeline["unplaced"][number]) => {
@@ -133,7 +135,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
         {current && !conflicts.has(row) && !hasPlacedClaim(row) ? (
           <FullMessage key={`${status?.sessionId}:${status?.revision}`}
             row={row} records={records} entries={inputEntries} fitToContainer />
-        ) : messagePreview(row.message)}
+        ) : messagePreview(row)}
       </div>
     );
   };
@@ -429,6 +431,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                   </div>
                 ))}
               </div>
+              {messageNotice && <div style={{ fontSize: `${smallFontSize}px` }}>{messageNotice}</div>}
               {unplacedOmittedCount > 0 && (
                 <div style={{ marginTop: "12px", fontSize: `${smallFontSize}px` }}>
                   Showing the first {unplacedPreview.length.toLocaleString()} of{" "}
@@ -563,7 +566,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                         whiteSpace: "nowrap",
                         color: tokens.colorNeutralForeground1,
                       }}
-                      title={item.message}
+                      {...messagePreviewProps(item, item.message)}
                     >
                       {item.message}
                     </span>
@@ -590,6 +593,7 @@ export function UnifiedTimelineView({ pending = false, inputRecords, inputEntrie
                     {renderMessage(unplaced)}
                   </div>
                 ))}
+                {messageNotice && <div>{messageNotice}</div>}
                 {unplacedOmittedCount > 0 && (
                   <div style={{ padding: "4px 0" }}>
                     Showing the first {unplacedPreview.length.toLocaleString()} of{" "}
