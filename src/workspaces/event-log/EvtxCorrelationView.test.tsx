@@ -2417,6 +2417,9 @@ describe("selecting a timed archive row from the plot", () => {
     const first = archiveMarker();
     act(() => first.focus());
     expect(fireEvent.keyDown(first, key)).toBe(true);
+    expect.soft(fireEvent.keyDown(first, { ...key, repeat: true })).toBe(false);
+    expect(useEvtxStore.getState().selectedRecordId).toBeNull();
+    expect(first).toHaveFocus();
     update({ ...snapshot, updating: true });
     update({ ...snapshot, builtFor: "work:b:1", inputRecords: [requireFixture(snapshot.inputRecords[0]), twin, target] });
     const next = archiveMarker();
