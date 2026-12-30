@@ -1178,6 +1178,49 @@ fn restored_log_inputs_continue_after_parser_and_native_appends() {
 }
 
 #[test]
+fn restored_append_clears_stale_record_claims_before_reusing_their_positions() {
+    let [first, second, next] =
+        [1_000, 2_000, 3_000].map(|time| record(time, "same event", EvtxLevel::Information));
+    let [a, b, c] = ["A", "B", "C"].map(|message| {
+        let mut row = record(None, message, EvtxLevel::Information);
+        row.origin_kind = EvtxOriginKind::Log;
+        row
+    });
+    let mut wire = serde_json::to_value(build(&[], &[first, a, second, b])).unwrap();
+    // Only positions 0 and 1 belong to the restored input.
+    wire["inputRecordCount"] = serde_json::json!(2);
+    let mut restored: UnifiedTimeline = serde_json::from_value(wire).unwrap();
+    append(&mut restored, &[], &[next, c]);
+
+    assert_eq!(restored.input_record_count, 4);
+    let events: Vec<_> = restored
+        .items
+        .iter()
+        .map(|row| match &row.origin {
+            TimelineOrigin::Event { input_ordinal, .. } => *input_ordinal,
+            _ => panic!("expected event"),
+        })
+        .collect();
+    let archives = ["A", "B", "C"].map(|message| {
+        restored
+            .unplaced
+            .iter()
+            .find(|row| row.message == message)
+            .unwrap()
+            .log_input
+    });
+    assert_eq!(events, [Some(0), None, Some(2)]);
+    assert_eq!(
+        archives,
+        [
+            Some(LogInput::Record { ordinal: 1 }),
+            None,
+            Some(LogInput::Record { ordinal: 3 })
+        ]
+    );
+}
+
+#[test]
 fn restored_timeline_requires_input_record_count_before_append() {
     let first = record(1_000, "same event", EvtxLevel::Information);
     let next = record(2_000, "same event", EvtxLevel::Information);

@@ -1435,6 +1435,7 @@ pub fn build(entries: &[LogEntry], records: &[EvtxRecord]) -> UnifiedTimeline {
 ///
 /// Preserve both input counts from [`build`] when filtering or merging a selection.
 pub fn append(timeline: &mut UnifiedTimeline, entries: &[LogEntry], records: &[EvtxRecord]) {
+    timeline.clear_invalid_input_positions();
     let prior_counts = timeline.projection;
     let retained: usize = timeline
         .items
