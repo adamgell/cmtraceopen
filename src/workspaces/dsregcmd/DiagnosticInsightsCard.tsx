@@ -115,21 +115,23 @@ export function IssueCard({ issue, onViewRaw, onOpenEvents }: {
   onOpenEvents?: (fromKeyboard: boolean) => void;
 }) {
   const fontSize = useUiStore((s) => getLogListMetrics(s.logListFontSize).fontSize);
-  const status = useUiStore((s) => getThemeById(s.themeId).severityPalette.status);
-  const severityColor = issue.severity === "Error" ? status.error.foreground
-    : issue.severity === "Warning" ? status.warning.foreground : tokens.colorPaletteBlueForeground2;
+  const palette = useUiStore((s) => getThemeById(s.themeId).severityPalette);
+  const tone = issue.severity === "Error" ? palette.error : issue.severity === "Warning" ? palette.warning : null;
+  const severityStyle = tone
+    ? { color: tone.text, backgroundColor: tone.background }
+    : { color: tokens.colorPaletteBlueForeground2 };
   const [next, ...additional] = issue.nextChecks;
 
   return (
     <article style={{
       display: "flex", flexDirection: "column", gap: 8, minWidth: 0, overflowWrap: "anywhere",
-      border: `1px solid ${tokens.colorNeutralStroke2}`, borderTop: `3px solid ${severityColor}`,
+      border: `1px solid ${tokens.colorNeutralStroke2}`, borderTop: `3px solid ${severityStyle.color}`,
       backgroundColor: tokens.colorNeutralBackground1, color: tokens.colorNeutralForeground2,
       padding: "14px 16px", borderRadius: 6, fontSize: fontSize - 1, lineHeight: 1.5,
     }}>
       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: 8 }}>
         <span style={{
-          color: severityColor, fontSize: Math.max(10, fontSize - 3), fontWeight: 700,
+          ...severityStyle, fontSize: Math.max(10, fontSize - 3), fontWeight: 700,
           textTransform: "uppercase", letterSpacing: "0.08em",
         }}>
           {issue.severity}
