@@ -257,7 +257,7 @@ pub fn load_enrollment_evidence(bundle_path: &Path) -> Option<DsregcmdEnrollment
             .expect("valid registry hex row")
     });
     static GUID_EDGES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^[\[\]\p{Cf}]*[0-9A-Fa-f].*[0-9A-Fa-f][\[\]\p{Cf}]*$")
+        regex::Regex::new(r"^[\[\]\p{Cf}\u{FFFD}]*[0-9A-Fa-f].*[0-9A-Fa-f][\[\]\p{Cf}\u{FFFD}]*$")
             .expect("valid damaged GUID boundaries")
     });
     let mut continuing_hex = false;
