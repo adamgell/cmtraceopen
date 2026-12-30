@@ -1168,6 +1168,79 @@ describe("EventLogWorkspace status summary", () => {
         return analysis;
       });
 
+    it("shows the current unplaced total while Correlation retains an older list and waits to offer Review", async () => {
+      const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
+      const previous = useEvtxCorrelationStore.getState();
+      onTestFinished(() => {
+        useEvtxCorrelationStore.setState(previous);
+        table.origins.mockReset();
+        vi.mocked(buildEventLogAnalysisSession).mockReset();
+      });
+      const records = [recordFor(1), recordFor(2)];
+      const items = records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch));
+      const entries = Array.from({ length: 70 }, (_, i) => logEntry(i + 1, "agent.log"));
+      const sessionId = "00000000-0000-4000-8000-000000000840";
+      const reply = (revision: number, totalUnplaced: number) => {
+        const result = sessionResult(sessionId, revision);
+        const edgesPreview = fixtureEdges("exactPair");
+        const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: edgesPreview.length, totalUnplaced };
+        const unplacedPreview = entries.slice(0, Math.min(totalUnplaced, 5)).map((line, ordinal) => ({
+          reason: "missingTimestamp" as const, message: line.message, logInput: { kind: "entry" as const, ordinal },
+          origin: { kind: "log" as const, file: line.filePath, source: line.filePath, line: line.lineNumber,
+            recordId: line.id, component: null, machine: null, bundle: null },
+        }));
+        return { ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: revision === 1 ? null : 1, serializedBytes: 4_096,
+          items: revision === 1 ? items : items.slice(0, 1), edgesPreview, unplacedPreview,
+          coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        } };
+      };
+      loadFiles(records);
+      useLogStore.setState({ entries: entries.slice(0, 2) });
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce(reply(1, 2)).mockResolvedValueOnce(reply(2, 70));
+      let finishLookup!: () => void;
+      table.origins.mockReset().mockReturnValueOnce(new Promise((resolve) => {
+        finishLookup = () => resolve({
+          sessionId, revision: 2, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
+          items, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+        });
+      }));
+      render(<EventLogWorkspace />);
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      const diagnosis = () => screen.getByRole("region", { name: "Operational diagnosis" });
+      const review = { name: "Review unplaced lines" };
+      const oldList = { name: /^Not placed \(2\)/ };
+      const current = "70 timeline items could not be placed: no timestamp";
+      expect(await panel.findByRole("option", oldList, { timeout: 3_000 })).toBeVisible();
+      await waitFor(() => expect(panel.getByRole("listbox")).not.toHaveAttribute("aria-busy", "true"));
+      expect(diagnosis()).toHaveTextContent("2 log lines could not be placed");
+      expect(within(diagnosis()).getByRole("button", review)).toBeVisible();
+
+      act(() => useLogStore.setState({ entries }));
+      expect(diagnosis()).toHaveAttribute("aria-busy", "true");
+      expect(diagnosis()).not.toHaveTextContent("could not be placed");
+      expect(within(diagnosis()).queryByRole("button", review)).toBeNull();
+
+      await waitFor(() => expect(table.origins).toHaveBeenCalledExactlyOnceWith(
+        sessionId, 2, [rid(1), rid(2)], 0, 0,
+      ), { timeout: 3_000 });
+      expect(panel.getByRole("listbox")).toHaveAttribute("aria-busy", "true");
+      expect(panel.getByRole("option", oldList)).toBeVisible();
+      expect(diagnosis()).not.toHaveAttribute("aria-busy", "true");
+      expect(diagnosis()).toHaveTextContent("70 open log entries");
+      expect(diagnosis()).not.toHaveTextContent("2 log lines could not be placed");
+      expect.soft(diagnosis()).toHaveTextContent(current);
+      expect.soft(within(diagnosis()).queryByRole("button", review)).toBeNull();
+
+      await act(async () => finishLookup());
+      const next = await panel.findByRole("option", { name: /^Not placed \(70\)/ });
+      expect(within(diagnosis()).getByRole("region", { name: "Correlations" })).toHaveTextContent(current);
+      fireEvent.click(within(diagnosis()).getByRole("button", review));
+      expect(next).toHaveAttribute("aria-selected", "true");
+      expect(panel.getByTestId("unplaced-pane")).toHaveTextContent("70 items carry no timestamp");
+    });
+
     it("reviews current unplaced lines from Insights and withdraws the action during a rebuild", async () => {
       const records = [recordFor(1), recordFor(2)];
       const line = logEntry(7, "C:\\Logs\\Intune\\a.log");
