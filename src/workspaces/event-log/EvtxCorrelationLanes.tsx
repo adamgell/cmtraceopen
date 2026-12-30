@@ -26,7 +26,7 @@ import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-com
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useRailTextColors } from "./evtx-rail-text";
-import { eventDateKey, formatClock, formatDayClock, formatEventTime, timeRangeNeedsYear, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
+import { eventDateKey, formatClock, formatEventDay, formatEventTime, timeRangeNeedsYear, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import type { ChainPlot, PlotConnector, PlotLane, PlotMarker } from "./evtx-correlation-view-model";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 
@@ -596,21 +596,28 @@ export function EvtxCorrelationLanes({
   const hiddenLines = routes.filter((points) => points === null).length;
   const tickLast = plot.ticks.length - 1;
   const { startMs, endMs } = plot.window;
-  const showDate = eventDateKey(startMs, timeZoneMode) !== eventDateKey(endMs, timeZoneMode) ||
-    timeRangeNeedsYear(startMs, endMs, timeZoneMode, Date.now());
+  const day = eventDateKey(startMs, timeZoneMode);
+  const sameDay = eventDateKey(endMs, timeZoneMode) === day &&
+    plot.ticks.every((tick) => eventDateKey(tick, timeZoneMode) === day);
+  const showDate = !sameDay || timeRangeNeedsYear(startMs, endMs, timeZoneMode, Date.now());
   const subsecond = endMs - startMs < tickLast * 1_000;
   const offsetChanges = timeZoneLabel(timeZoneMode, startMs) !== timeZoneLabel(timeZoneMode, endMs);
-  const tickLabels = plot.ticks.map((tick) => {
-    const clock = showDate
-      ? formatDayClock(tick, timeZoneMode, true, true)
-      : formatClock(tick, timeZoneMode, true);
+  const clocks = plot.ticks.map((tick) => {
     const fraction = subsecond ? formatEventTime(tick, timeZoneMode).slice(-4) : "";
     const zone = offsetChanges ? ` ${timeZoneLabel(timeZoneMode, tick)}` : "";
-    return clock + fraction + zone;
+    return formatClock(tick, timeZoneMode, true) + fraction + zone;
   });
+  const fullLabels = showDate
+    ? plot.ticks.map((tick, index) => `${formatEventDay(tick, timeZoneMode, true)} ${clocks[index]}`)
+    : clocks;
+  const widest = (labels: string[]) => textWidth(Math.max(8, ...labels.map((label) => label.length)), sizes.tick);
   // Endpoints face inward, so a centered neighbour needs another half label of clearance.
-  const clockWidth = textWidth(Math.max(8, ...tickLabels.map((label) => label.length)), sizes.tick);
-  const spacing = 1.5 * clockWidth + 8;
+  const spacingFor = (width: number) => 1.5 * width + 8;
+  const fullWidth = widest(fullLabels);
+  const shareDate = showDate && sameDay && axisWidth > 0 && axisWidth < tickLast * spacingFor(fullWidth);
+  const tickLabels = shareDate ? clocks : fullLabels;
+  const clockWidth = shareDate ? widest(clocks) : fullWidth;
+  const spacing = spacingFor(clockWidth);
   const showTick = (index: number) => {
     // Fractional tick positions can resolve to the same millisecond on the clock.
     if (index > 0 && tickLabels[index] === tickLabels[index - 1]) return false;
@@ -662,6 +669,14 @@ export function EvtxCorrelationLanes({
               {lane.label}
             </div>
           ))}
+          {shareDate && (
+            <div style={{
+              marginTop: "2px", paddingRight: "8px", textAlign: "right",
+              fontSize: `${sizes.tick}px`, fontFamily: tokens.fontFamilyNumeric, color: cardSecondary,
+            }}>
+              {formatEventDay(startMs, timeZoneMode, true)}
+            </div>
+          )}
         </div>
         <div style={{ flex: 1, minWidth: 0, padding: "0 12px" }}>
           <div style={{ position: "relative", height: `${trackHeight}px` }}>

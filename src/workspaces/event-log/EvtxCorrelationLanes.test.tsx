@@ -947,6 +947,18 @@ describe("lane geometry at a measured width", () => {
     expect(labels).toEqual([20, 21, 22, 23, 24].map((minute) => `Oct 6 2026 10:${minute}:00`));
   });
 
+  it("keeps the prior-year date and three UTC clocks at their original positions on a 200 px axis", () => {
+    pinAxisClock(Date.UTC(2027, 1, 1, 12));
+    drawAt(exactPlot({ window: { startMs: T0, endMs: T0 + 4 * 60_000 } }), 200);
+    const figure = within(screen.getByRole("figure"));
+    expect(figure.getByText(/Oct 6 2026/)).toBeVisible();
+    for (const [left, clock] of [["0%", "10:20:00"], ["50%", "10:22:00"], ["100%", "10:24:00"]] as const) {
+      const tick = figure.getByText(clock, { selector: "[data-axis] > span" });
+      expect(tick).toBeVisible();
+      expect(tick.style.left).toBe(left);
+    }
+  });
+
   it("shows each distinct UTC clock once at the endpoints of a 1 ms window", () => {
     pinAxisClock();
     drawAt(exactPlot({ window: { startMs: T0, endMs: T0 + 1 } }), 1_200);

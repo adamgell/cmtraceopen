@@ -142,6 +142,12 @@ export function formatClock(epochMs: number, mode: EvtxTimeZoneMode, withSeconds
   return withSeconds ? `${hhmm}:${pad(clock.seconds)}` : hhmm;
 }
 
+/** The calendar day in the chosen zone, such as `Oct 16` or `Oct 16 2026`. */
+export function formatEventDay(epochMs: number, mode: EvtxTimeZoneMode, withYear = false): string {
+  const { year, month, day } = wallClock(epochMs, mode);
+  return withYear ? `${MONTH_ABBREVIATIONS[month]} ${day} ${year}` : `${MONTH_ABBREVIATIONS[month]} ${day}`;
+}
+
 /**
  * A clock reading with its day, `Oct 16 22:00` (`Oct 16 22:00:05` with `withSeconds`), in the chosen
  * zone. For labels that sit on a span longer than a day, where a bare `22:00` would not say which one.
@@ -154,9 +160,7 @@ export function formatDayClock(
   withSeconds = false,
   withYear = false,
 ): string {
-  const { year, month, day } = wallClock(epochMs, mode);
-  const date = withYear ? `${MONTH_ABBREVIATIONS[month]} ${day} ${year}` : `${MONTH_ABBREVIATIONS[month]} ${day}`;
-  return `${date} ${formatClock(epochMs, mode, withSeconds)}`;
+  return `${formatEventDay(epochMs, mode, withYear)} ${formatClock(epochMs, mode, withSeconds)}`;
 }
 
 /** Between the two times of a range label: an en dash, the spec's glyph (section 8.4). */
