@@ -232,6 +232,27 @@ describe("what it shows", () => {
     expect(useUiStore.getState().activeView).toBe("log");
   });
 
+  it("expands shuffled standalone previews by their submitted log ordinal", () => {
+    const prefix = "x".repeat(9 * 1024);
+    const entries = [1, 2, 3].map((n) => ({
+      ...entry(FILE, 7), message: prefix + logItem(n).message,
+    }));
+    const ordinals = [2, 0, 1];
+    const items = ordinals.map((ordinal): UnplacedItem => ({
+      ...logItem(7), logInput: { kind: "entry", ordinal },
+      message: "Message omitted by the preview limit", messageProjected: true,
+    }));
+    mount({ list: { items, total: items.length }, messageSource: { key: "session:1", records: [], entries } });
+    const rows = screen.getAllByRole("listitem");
+    for (const [index, ordinal] of ordinals.entries()) {
+      const row = within(requireFixture(rows[index], `preview row ${index}`));
+      const original = requireFixture(entries[ordinal], `submitted entry ${ordinal}`);
+      fireEvent.click(row.getByRole("button", { name: "Show full message" }));
+      const full = row.getByRole("region", { name: "Full message" });
+      expect(full.textContent?.slice(prefix.length)).toBe(original.message.slice(prefix.length));
+    }
+  });
+
   it("opens the exact local message over 8 MiB, keeps it out of copies and withdraws it on refresh", async () => {
     const row: UnplacedItem = {
       ...logItem(7), logInput: { kind: "entry", ordinal: 0 },
@@ -263,6 +284,40 @@ describe("what it shows", () => {
     expect(screen.getByText(row.message)).toBeVisible();
     expect(container.textContent?.includes(original.message)).toBe(false);
     expect(screen.queryByRole("button", show)).toBeNull();
+  });
+
+  it("reuses an expanded native Message on unrelated renders and closes it on revision change", () => {
+    const item = eventItem(1);
+    const { origin } = item;
+    if (origin.kind !== "event") throw new Error("Expected the Windows event fixture");
+    const value = "x".repeat(100) + item.message;
+    const message = `Message: ${value.slice(0, 77)}...`;
+    let reads = 0;
+    const record = {
+      id: 1, eventRecordId: origin.recordId, eventRecordIdText: origin.recordIdText,
+      timestamp: "", timestampEpoch: null, provider: origin.provider, channel: origin.channel,
+      eventId: origin.eventId, level: "Information" as const, computer: origin.machine ?? "",
+      sourceLabel: origin.source, message, rawXml: "",
+      eventData: [{ name: "Message", get value() { reads += 1; return value; } }],
+    };
+    const preview = { ...item, origin: { ...origin, inputOrdinal: 0 }, message };
+    const messageSource = { key: "session:1", records: [record], entries: [] };
+    const { container, rerenderWith } = mount({ list: { items: [preview], total: 1 }, messageSource });
+    reads = 0;
+    fireEvent.click(screen.getByRole("button", { name: "Show full message" }));
+    const full = screen.getByRole("region", { name: "Full message" });
+    expect(full.textContent).toBe(`Message: ${value}`);
+    expect(reads).toBeGreaterThan(0);
+
+    reads = 0;
+    rerenderWith({ onReply: vi.fn() });
+    expect(screen.getByRole("region", { name: "Full message" })).toBe(full);
+    expect.soft(reads).toBe(0);
+
+    rerenderWith({ messageSource: { ...messageSource, key: "session:2" } });
+    expect(screen.queryByRole("region", { name: "Full message" })).toBeNull();
+    expect(screen.getByText(message)).toBeVisible();
+    expect(container.textContent).not.toContain(value);
   });
 
   it("expands the exact projected event over 8 MiB only for a verified session occurrence", () => {
