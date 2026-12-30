@@ -1,3 +1,4 @@
+import { tokens } from "@fluentui/react-components";
 import { act, cleanup, fireEvent, isInaccessible, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -23,6 +24,10 @@ import { evtxMarkerFileKey } from "./evtx-marker-adapter";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { useMarkerStore } from "../../stores/marker-store";
+import { useUiStore } from "../../stores/ui-store";
+import { contrastRatio } from "../../lib/color-contrast";
+import { getAllThemes } from "../../lib/themes";
+import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { DiagnosisSummary, DiagnosisTextLogEvidence, EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
@@ -252,6 +257,83 @@ describe("EvtxInsightsRail", () => {
       render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
       return within(screen.getByRole("tabpanel", { name: /^Chains/ }));
     }
+
+    function positionedPair(): DataOptions {
+      // Submission order differs from the recorded time order of the two steps.
+      const items = [2, 1].map((n, inputOrdinal) => {
+        const item = eventItem(n, T0 + n * 1_000);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+      return { items, edges: fixtureEdges("exactPair") };
+    }
+
+    it.each(getAllThemes())("keeps both EVT outlines at 3:1 on the selected Exact card in $id", (theme) => {
+      const { themeId } = useUiStore.getState();
+      useUiStore.setState({ themeId: theme.id });
+      try {
+        useEvtxStore.setState({ selectedRecordId: 1 });
+        const card = show(positionedPair()).getByRole("article");
+        expect(within(card).getByText("Exact")).toBeVisible();
+        expect(card).toHaveAttribute("aria-current", "true");
+        expect(card).toHaveAccessibleName(/, contains the selected entry$/);
+        const visuals = buildEvtxVisualTokens(theme);
+        expect(card.style.backgroundColor).toBe(visuals.selection.background);
+        const badge = within(card).getByText("Exact");
+        // Match the selected Correlation row. The normal Exact fill is identical to the card.
+        expect(badge.style.backgroundColor).toBe(tokens.colorNeutralBackground1);
+        expect(contrastRatio(
+          resolveToken(badge.style.color, theme),
+          resolveToken(badge.style.backgroundColor, theme),
+        )).toBeGreaterThanOrEqual(4.5);
+        const dots = within(card).getAllByRole("img", { name: "Information" });
+        expect(dots).toHaveLength(2);
+        for (const dot of dots) expect(dot.style.outline).toBe(`1px solid ${visuals.markOutline("selected")}`);
+        const chips = within(card).getAllByRole("img", { name: "Windows event" });
+        expect(chips).toHaveLength(2);
+        for (const chip of chips) {
+          expect(chip).toHaveTextContent("EVT");
+          expect(chip.style.outlineStyle).toBe("solid");
+          expect(chip.style.outlineWidth).toBe("1px");
+          expect(chip.style.outlineOffset).toBe("-1px");
+          expect(chip).toHaveAttribute("title", "Windows event");
+          expect(chip.style.outlineColor).toBe(visuals.markOutline("selected"));
+          expect(contrastRatio(
+            resolveToken(chip.style.outlineColor, theme),
+            resolveToken(card.style.backgroundColor, theme),
+          )).toBeGreaterThanOrEqual(3);
+        }
+      } finally {
+        act(() => useUiStore.setState({ themeId }));
+      }
+    });
+
+    it("withdraws the selected Chain only when its submitted event is disputed outside the lookup", () => {
+      const pair = positionedPair();
+      const records = [recordFor(2), recordFor(1)];
+      useEvtxStore.setState({ records, selectedRecordId: 1 });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      const data = { ...makeData(pair), inputRecords: records };
+      const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
+      const rail = (ordinal: number) => (
+        <EvtxInsightsRail summary={SUMMARY} records={records} chains={chains} disputedOrdinals={new Set([ordinal])} />
+      );
+      const { rerender } = render(rail(0));
+      const card = () => within(screen.getByRole("tabpanel", { name: /^Chains/ })).getByRole("article");
+      expect(card()).toHaveAttribute("aria-current", "true");
+      rerender(rail(1));
+      expect(card()).not.toHaveAttribute("aria-current");
+      expect(card()).not.toHaveAccessibleName(/contains the selected entry/);
+      expect(within(card()).getAllByRole("listitem")).toHaveLength(2);
+    });
+
+    it("withholds the selection when the steps are loaded but the origin lookup is unavailable", () => {
+      useEvtxStore.setState({ selectedRecordId: 1 });
+      const card = show({ ...positionedPair(), unplaced: { unplacedListComplete: false } }).getByRole("article");
+      expect(within(card).getAllByRole("listitem")).toHaveLength(2);
+      expect(card).not.toHaveAttribute("aria-current");
+      expect(card).not.toHaveAccessibleName(/contains the selected entry/);
+    });
 
     it.each(["exact", "candidate"] as const)("shows %s steps in recorded time order with kind, level and message", (strength) => {
       const file = "C:\\Logs\\AppEnforce.log";

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
@@ -20,7 +20,9 @@ import { EvtxKindChip } from "./EvtxKindChip";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { eventDateKey, formatClock, timeZoneLabel } from "./evtx-time";
 import { evtxViewTabId } from "./evtx-layout-store";
+import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { useRailTextColors } from "./evtx-rail-text";
+import type { EvtxRecord } from "./types";
 import { useEvtxStore } from "./evtx-store";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxCorrelationData } from "./useEvtxCorrelation";
@@ -70,13 +72,57 @@ export type RailChains = ReturnType<typeof railChainsFor>;
 
 const STEP_LIMIT = 6;
 
-export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
-  const { strengths, levels } = useEvtxVisualTokens();
+function selectedCardId(
+  data: EvtxCorrelationData,
+  record: EvtxRecord,
+  disputedOrdinals: ReadonlySet<number> | undefined,
+): string | null {
+  if (data.updating || !data.model || !data.origins || record.timestampEpoch === null) return null;
+  const claimsRecord = ({ inputOrdinal }: { inputOrdinal?: number }) =>
+    inputOrdinal !== undefined && data.inputRecords[inputOrdinal] === record;
+  // Only the selected loaded object needs membership verification. Keep the original input order.
+  const index = buildOriginIndex([record], data.inputRecords);
+  let memberId: string | null = null;
+  for (const [id, origin] of data.origins) {
+    if (Array.isArray(origin) || origin.kind === "disputed") {
+      const claims = Array.isArray(origin) ? origin : origin.claims;
+      if (claims.some(claimsRecord)) return null;
+      continue;
+    }
+    if (origin.kind !== "event" || origin.inputOrdinal === undefined || !claimsRecord(origin)) continue;
+    if (memberId !== null || data.duplicateOriginIds?.has(id) ||
+        disputedOrdinals?.has(origin.inputOrdinal) || data.currentDisputedOrdinals?.has(origin.inputOrdinal) ||
+        data.itemsById.get(id)?.timestampMs !== record.timestampEpoch || soleRecordForOrigin(origin, index) !== record) {
+      return null;
+    }
+    memberId = id;
+  }
+  if (memberId === null) return null;
+  // The shared model already orders the strongest rows first.
+  for (const chain of data.model.chains) {
+    if ((chain.strength === "exact" || chain.strength === "candidate") && chain.memberIds.includes(memberId)) {
+      return chain.id;
+    }
+  }
+  return null;
+}
+
+export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals }: {
+  chains: RailChains | null;
+  selectedRecord: EvtxRecord | null;
+  disputedOrdinals?: ReadonlySet<number>;
+}) {
+  const { strengths, levels, selection, markOutline } = useEvtxVisualTokens();
   const text = useRailTextColors();
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const font = getLogListMetrics(useUiStore((s) => s.logListFontSize)).fontSize;
   const caption = `${Math.max(10, font - 3)}px`;
   const data = chains?.data;
+  const current = chains?.model ? chains.data : null;
+  const selectedId = useMemo(
+    () => current && selectedRecord ? selectedCardId(current, selectedRecord, disputedOrdinals) : null,
+    [current, selectedRecord, disputedOrdinals],
+  );
   const [failure, setFailure] = useState<{ chainId: string; text: string } | null>(null);
   useLayoutEffect(() => {
     setFailure(null);
@@ -110,6 +156,8 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
         </div>
       )}
       {model.chains.map((chain) => {
+        const selected = chain.id === selectedId;
+        const secondary = selected ? selection.foreground : text.cardSecondary;
         const badge = strengths[chain.strength];
         const Icon = badge.Icon;
         const linked = chain.strength === "exact" || chain.strength === "candidate";
@@ -133,31 +181,35 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
         return (
           <article
             key={chain.id}
-            aria-label={chainAccessibleName(chain)}
+            aria-current={selected || undefined}
+            aria-label={`${chainAccessibleName(chain)}${selected ? ", contains the selected entry" : ""}`}
             style={{
               display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: linked ? "6px" : "3px",
               padding: linked ? "10px 12px" : "6px 12px", borderRadius: "6px",
               border: `1px solid ${tokens.colorNeutralStroke2}`,
-              backgroundColor: tokens.colorNeutralBackground1, color: tokens.colorNeutralForeground1,
+              backgroundColor: selected ? selection.background : tokens.colorNeutralBackground1,
+              color: selected ? selection.foreground : tokens.colorNeutralForeground1,
+              boxShadow: selected ? `inset 3px 0 0 ${selection.border}` : undefined,
             }}
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px", flexWrap: "wrap" }}>
               <span style={{
                 display: "inline-flex", alignItems: "center", gap: "3px", padding: "1px 6px",
                 borderRadius: "8px", fontSize: caption, fontWeight: 700,
-                color: badge.foreground, backgroundColor: badge.background,
+                color: badge.foreground,
+                backgroundColor: selected && chain.strength === "exact" ? tokens.colorNeutralBackground1 : badge.background,
                 border: `1px ${badge.borderStyle} ${badge.border}`,
               }}>
                 {Icon && <Icon aria-hidden="true" />}
                 {badge.label}
               </span>
-              <span style={{ color: text.cardSecondary, fontSize: caption, fontFamily: tokens.fontFamilyNumeric }}>
+              <span style={{ color: secondary, fontSize: caption, fontFamily: tokens.fontFamilyNumeric }}>
                 {span ?? "No loaded timeline position"}
               </span>
             </div>
             <strong style={{ fontWeight: 600 }}>{chainTitle(chain)}</strong>
             {linked && (
-              <span style={{ fontFamily: tokens.fontFamilyNumeric, color: text.cardSecondary, fontSize: caption }}>
+              <span style={{ fontFamily: tokens.fontFamilyNumeric, color: secondary, fontSize: caption }}>
                 {entriesText(chain.memberCount)}
               </span>
             )}
@@ -176,14 +228,15 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
                   return (
                     <li key={step.id} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2px 6px", minWidth: 0 }}>
                       {showContext && (
-                        <span style={{ flexBasis: "100%", fontSize: caption, color: text.cardSecondary, fontFamily: tokens.fontFamilyNumeric }}>
+                        <span style={{ flexBasis: "100%", fontSize: caption, color: secondary, fontFamily: tokens.fontFamilyNumeric }}>
                           {day} {zone}
                         </span>
                       )}
                       <span role="img" aria-label={step.level} title={step.level} style={{
                         width: "8px", height: "8px", flexShrink: 0, borderRadius: "50%", backgroundColor: levels[step.level].dotColor,
+                        outline: selected ? `1px solid ${markOutline("selected")}` : undefined,
                       }} />
-                      <span style={{ fontSize: caption, color: text.cardSecondary, fontFamily: tokens.fontFamilyNumeric,
+                      <span style={{ fontSize: caption, color: secondary, fontFamily: tokens.fontFamilyNumeric,
                         fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
                         {formatClock(step.timestampMs, timeZoneMode, true)}
                       </span>
@@ -193,12 +246,12 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
                         {step.message}
                       </span>
                       {step.messageProjected && (
-                        <span style={{ flexBasis: "100%", fontSize: caption, color: text.cardSecondary }}>
+                        <span style={{ flexBasis: "100%", fontSize: caption, color: secondary }}>
                           Projected message
                         </span>
                       )}
                       {previous?.timestampMs === step.timestampMs && (
-                        <span style={{ flexBasis: "100%", fontSize: caption, color: text.cardSecondary }}>
+                        <span style={{ flexBasis: "100%", fontSize: caption, color: secondary }}>
                           Same timestamp as the entry above. Their order is not established.
                         </span>
                       )}
@@ -208,9 +261,9 @@ export function EvtxRailChains({ chains }: { chains: RailChains | null }) {
               </ol>
             )}
             {entries.length > steps.length && (
-              <span style={{ fontSize: caption, color: text.cardSecondary }}>+{(entries.length - steps.length).toLocaleString()} more</span>
+              <span style={{ fontSize: caption, color: secondary }}>+{(entries.length - steps.length).toLocaleString()} more</span>
             )}
-            {partial && <span style={{ color: text.cardSecondary }}>{partial}</span>}
+            {partial && <span style={{ color: secondary }}>{partial}</span>}
             {linked && (
               <>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>

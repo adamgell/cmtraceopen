@@ -371,7 +371,7 @@ export function EvtxInsightsRail({
           tabIndex={0}
           style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "12px", overflowWrap: "anywhere" }}
         >
-          <EvtxRailChains chains={chains} />
+          <EvtxRailChains chains={chains} selectedRecord={selectedRecord ?? null} disputedOrdinals={shownDisputes} />
         </div>
       )}
       {activeTab === "details" && (
