@@ -990,6 +990,7 @@ fn build_update_chain(
         }
     }
 
+    let mut scans = device_level_signals(&observations);
     let mut buckets: BTreeMap<UpdateKey, Vec<UpdateObservation>> = BTreeMap::new();
     let mut unkeyed = Vec::new();
     // Iterate the already sorted readings, not the keys, to retain chronology.
@@ -1011,17 +1012,49 @@ fn build_update_chain(
         buckets.entry(key).or_default().push(observation);
     }
 
+    // A zero on another key or without a key cannot establish recovery
+    // for a failed service in this transaction. Check before selecting either
+    // kind of device-wide empty citation.
+    if scans.empty_at.is_some()
+        && buckets
+            .values()
+            .any(|group| scan_signals(group, true).blocks_empty)
+    {
+        scans.empty_at = None;
+        scans.no_applicable_update = None;
+    }
+    let latest_empty = scans.empty_at;
+    let current_empty = |group: &[UpdateObservation], reference: &IntuneEvidenceRef| {
+        latest_empty.is_some()
+            && group.iter().any(|reading| {
+                reading.is_update_client_evidence()
+                    && reading.outcome == UpdateOutcome::NotApplicable
+                    && &reading.context.evidence_ref == reference
+                    && context_instant(&reading.context) == latest_empty
+            })
+    };
     let mut transactions: Vec<UpdateTransaction> = buckets
         .into_iter()
         .map(|(key, group)| {
             let matched = reports.get(&key).map(Vec::as_slice).unwrap_or_default();
             let failures = blockers.get(&key).map(Vec::as_slice).unwrap_or_default();
-            build_transaction(key, &group, matched, failures)
+            let mut tx = build_transaction(key, &group, matched, failures);
+            tx.active_empty_detection = tx
+                .active_empty_detection
+                .filter(|reference| current_empty(&group, reference));
+            tx
         })
         .collect();
     transactions.sort_by_key(|transaction| transaction.key.label());
 
-    let device_signals = device_level_signals(&unkeyed);
+    let device_signals = DeviceSignals {
+        scans,
+        restart_outcome: latest_restart_outcome(&unkeyed),
+        placed_pending_restart: has_placed_pending_restart(&unkeyed),
+        client_evidence_present: unkeyed
+            .iter()
+            .any(UpdateObservation::is_update_client_evidence),
+    };
     let state = chain_state(&transactions, &device_signals);
 
     let reboot_pending = reboot_pending_flag(
@@ -1043,80 +1076,143 @@ fn build_update_chain(
         .collect();
     sort_evidence(&mut evidence);
 
+    let active_unkeyed_scan = match state {
+        UpdateChainState::ScanFailed => device_signals.scans.scan_failed,
+        UpdateChainState::NoApplicableUpdate
+            if !transactions
+                .iter()
+                .any(|tx| tx.active_empty_detection.is_some()) =>
+        {
+            device_signals.scans.no_applicable_update
+        }
+        _ => None,
+    };
     UpdateChain {
         state,
         transactions,
         unkeyed_observations: unkeyed,
+        active_unkeyed_scan,
         reboot_pending,
         evidence,
     }
 }
 
-/// Device-wide readings that carry no update identity.
-///
-/// A scan failure or a pending restart is a statement about the device, not
-/// about a particular update, so it legitimately has no key. Attaching it to
-/// whichever update happened to be in flight would be the time-only correlation
-/// the issue forbids.
-pub(super) struct DeviceSignals {
-    pub(super) scan_failed: Option<IntuneEvidenceRef>,
-    pub(super) no_applicable_update: Option<IntuneEvidenceRef>,
+struct DeviceSignals {
+    scans: DeviceScans,
     restart_outcome: Option<UpdateOutcome>,
     placed_pending_restart: bool,
     client_evidence_present: bool,
 }
 
-pub(super) fn device_level_signals(unkeyed: &[UpdateObservation]) -> DeviceSignals {
-    let mut signals = DeviceSignals {
-        scan_failed: None,
-        no_applicable_update: None,
-        restart_outcome: latest_restart_outcome(unkeyed),
-        placed_pending_restart: has_placed_pending_restart(unkeyed),
-        client_evidence_present: false,
-    };
-    let mut scan_time = None;
-    let mut scan_outcome = None;
-    for observation in unkeyed {
-        if !observation.is_update_client_evidence() {
+struct DeviceScans {
+    empty_at: Option<RecordedInstant>,
+    blocks_empty: bool,
+    scan_failed: Option<IntuneEvidenceRef>,
+    no_applicable_update: Option<IntuneEvidenceRef>,
+}
+
+fn device_level_signals(observations: &[UpdateObservation]) -> DeviceScans {
+    scan_signals(observations, false)
+}
+
+/// Compare ordered client readings before keyed phases lose their times.
+/// A count describes applicability. A successful scan also establishes health
+/// for its own service, even when the count cannot be read.
+fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) -> DeviceScans {
+    use super::sources::{agreed_update_count, nonzero_guid_body, NAMED_SERVICE_GUID};
+
+    let mut failures = BTreeMap::new();
+    let mut unresolved_failure = None;
+    let mut successes = BTreeMap::new();
+    let mut empty_at = None;
+    let mut unkeyed_empty = None;
+    let mut contrary = None;
+    let mut unplaced_contrary = false;
+    for reading in observations
+        .iter()
+        .filter(|r| r.is_update_client_evidence())
+    {
+        let unkeyed = !reading.key.is_identified();
+        let failed = reading.phase == UpdatePhase::Scan && reading.outcome == UpdateOutcome::Failed;
+        let succeeded =
+            reading.phase == UpdatePhase::Scan && reading.outcome == UpdateOutcome::Succeeded;
+        let empty = matches!(
+            reading.phase,
+            UpdatePhase::Scan | UpdatePhase::Applicability
+        ) && reading.outcome == UpdateOutcome::NotApplicable
+            && (unkeyed || reading.event_id == Some(26))
+            && agreed_update_count(&reading.named_data) == Some(0);
+        if !failed && !succeeded && !empty {
             continue;
         }
-        signals.client_evidence_present = true;
-        let reference = &observation.context.evidence_ref;
-        match (observation.phase, observation.outcome) {
-            (
-                UpdatePhase::Scan,
-                UpdateOutcome::Failed | UpdateOutcome::Succeeded | UpdateOutcome::NotApplicable,
-            )
-            | (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
-                if observation.outcome == UpdateOutcome::NotApplicable
-                    && super::sources::agreed_update_count(&observation.named_data) != Some(0)
-                {
-                    continue;
-                }
-                // Event 26 with zero updates is also a successful detection.
-                // Only a later instant can resolve contradictory outcomes.
-                let Some(instant) = context_instant(&observation.context) else {
-                    continue;
-                };
-                if scan_time == Some(instant) {
-                    if scan_outcome != Some(observation.outcome) {
-                        signals.scan_failed = None;
-                        signals.no_applicable_update = None;
-                    }
-                    continue;
-                }
-                scan_time = Some(instant);
-                scan_outcome = Some(observation.outcome);
-                signals.scan_failed =
-                    (observation.outcome == UpdateOutcome::Failed).then(|| reference.clone());
-                signals.no_applicable_update = (observation.outcome
-                    == UpdateOutcome::NotApplicable)
-                    .then(|| reference.clone());
+        let opposes_empty = failed
+            || (succeeded && agreed_update_count(&reading.named_data).is_some_and(|n| n > 0));
+        let Some(at) = context_instant(&reading.context) else {
+            unplaced_contrary |= opposes_empty;
+            continue;
+        };
+        let reference = &reading.context.evidence_ref;
+        if opposes_empty {
+            contrary = Some(at);
+        } else if empty {
+            empty_at = Some(at);
+            if unkeyed {
+                unkeyed_empty = Some((at, reference));
             }
-            _ => {}
+        }
+
+        // Keyed failures belong only to their own transaction. Device-level
+        // failures can also be resolved by a keyed success on a verified service.
+        let in_scope = within_transaction || unkeyed;
+        // The classifier validates the template and all repeated GUIDs. Only
+        // genuinely absent fields may share the unnamed service history.
+        let field = reading
+            .named_data
+            .iter()
+            .find(|field| field.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+        if field.is_some() && reading.source.is_none() {
+            if failed && in_scope {
+                unresolved_failure = Some((at, reference));
+            }
+            continue;
+        }
+        let service = field
+            .and_then(|field| nonzero_guid_body(field.value.trim()))
+            .map(str::to_ascii_lowercase);
+        if failed {
+            if in_scope {
+                failures.insert(service, (at, reference));
+            }
+        } else if in_scope || service.is_some() {
+            successes.insert(service, at);
         }
     }
-    signals
+
+    // A tie proves neither failure nor recovery. Only a strictly later
+    // success on the same service permits an empty device conclusion.
+    let blocks_empty = unresolved_failure.is_some()
+        || failures
+            .iter()
+            .any(|(service, (at, _))| Some(at) >= successes.get(service));
+    let scan_failed = failures
+        .into_iter()
+        .filter_map(|(service, (at, reference))| {
+            (Some(&at) > successes.get(&service)).then_some((at, reference))
+        })
+        .chain(unresolved_failure)
+        .max()
+        .map(|(_, reference)| reference.clone());
+    let empty_at =
+        empty_at.filter(|at| !unplaced_contrary && !blocks_empty && Some(*at) > contrary);
+    let no_applicable_update = unkeyed_empty
+        .filter(|(at, _)| Some(*at) == empty_at)
+        .map(|(_, reference)| reference.clone());
+    DeviceScans {
+        empty_at,
+        blocks_empty,
+        scan_failed,
+        no_applicable_update,
+    }
 }
 
 struct InstallFailure {
@@ -1295,6 +1391,7 @@ fn transaction_state(
     let mut last_scan_failure = None;
     let mut last_positive_detection = None;
     let mut last_empty_detection = None;
+    let mut last_adapter_applicability = None;
     for reading in observations
         .iter()
         .filter(|r| r.is_update_client_evidence())
@@ -1302,19 +1399,22 @@ fn transaction_state(
         let Some(at) = context_instant(&reading.context) else {
             continue;
         };
-        if reading.phase == UpdatePhase::Scan {
-            match reading.outcome {
-                UpdateOutcome::Succeeded => last_scan_success = Some(at),
-                UpdateOutcome::Failed => last_scan_failure = Some(at),
-                _ => {}
+        match (reading.phase, reading.outcome) {
+            (UpdatePhase::Scan, UpdateOutcome::Succeeded) => {
+                last_scan_success = Some(at);
+                if agreed_update_count(&reading.named_data).is_some_and(|n| n > 0) {
+                    last_positive_detection = Some(at);
+                }
             }
-        }
-        if reading.event_id == Some(26) {
-            match agreed_update_count(&reading.named_data) {
-                Some(0) => last_empty_detection = Some((at, &reading.context.evidence_ref)),
-                Some(_) => last_positive_detection = Some(at),
-                None => {}
+            (UpdatePhase::Scan, UpdateOutcome::Failed) => last_scan_failure = Some(at),
+            (UpdatePhase::Applicability, UpdateOutcome::NotApplicable) => {
+                if reading.event_id != Some(26) {
+                    last_adapter_applicability = Some(at);
+                } else if agreed_update_count(&reading.named_data) == Some(0) {
+                    last_empty_detection = Some((at, &reading.context.evidence_ref));
+                }
             }
+            _ => {}
         }
     }
     let state = terminal_state(observations, last_scan_success, last_positive_detection);
@@ -1325,6 +1425,17 @@ fn transaction_state(
                 && Some(*at) > last_scan_failure
         })
         .map(|(_, evidence)| evidence.clone());
+    // An unresolved service blocks the device zero. A later adapter reading
+    // can independently establish applicability for this update alone.
+    if active_empty_detection.is_some()
+        && last_scan_failure.is_some()
+        && scan_signals(observations, true).blocks_empty
+    {
+        if last_adapter_applicability > last_empty_detection.map(|(at, _)| at) {
+            return (state, None);
+        }
+        return (UpdateTransactionState::InsufficientEvidence, None);
+    }
     (state, active_empty_detection)
 }
 
@@ -1551,7 +1662,7 @@ fn phase_order(observations: &[UpdateObservation]) -> PhaseOrder {
 /// is no "latest" to prefer, and the most actionable outcome is the one an
 /// administrator needs to see.
 fn chain_state(transactions: &[UpdateTransaction], signals: &DeviceSignals) -> UpdateChainState {
-    if signals.scan_failed.is_some() {
+    if signals.scans.scan_failed.is_some() {
         return UpdateChainState::ScanFailed;
     }
 
@@ -1618,7 +1729,7 @@ fn chain_state(transactions: &[UpdateTransaction], signals: &DeviceSignals) -> U
         }
     }
 
-    if signals.no_applicable_update.is_some() {
+    if signals.scans.no_applicable_update.is_some() {
         return UpdateChainState::NoApplicableUpdate;
     }
     if signals.client_evidence_present || !transactions.is_empty() {

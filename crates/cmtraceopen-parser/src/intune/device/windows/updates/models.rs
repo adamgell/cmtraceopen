@@ -719,6 +719,10 @@ pub struct UpdateChain {
     /// than dropped, but they never form a transaction, because an unkeyed
     /// failure cannot be attributed to any particular update.
     pub unkeyed_observations: Vec<UpdateObservation>,
+    /// Unkeyed evidence still supporting the current scan finding after
+    /// considering keyed detections, whose phase records omit source times.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_unkeyed_scan: Option<IntuneEvidenceRef>,
     pub reboot_pending: Option<bool>,
     pub evidence: Vec<IntuneEvidenceRef>,
 }

@@ -117,14 +117,13 @@ fn client_evidence(
     phases: &[UpdatePhase],
     outcome: UpdateOutcome,
 ) -> (Vec<IntuneEvidenceRef>, IntuneFindingConfidence) {
-    let unkeyed = &snapshot.update_chain.unkeyed_observations;
-    let device = super::reducer::device_level_signals(unkeyed);
-    let active_scan = match transaction_state {
-        UpdateTransactionState::ScanFailed => device.scan_failed,
-        UpdateTransactionState::NoApplicableUpdate => device.no_applicable_update,
-        _ => None,
-    };
-    let mut evidence: Vec<_> = active_scan.into_iter().collect();
+    // Only the reducer sees keyed scan times and service IDs together.
+    let mut evidence: Vec<_> = snapshot
+        .update_chain
+        .active_unkeyed_scan
+        .iter()
+        .cloned()
+        .collect();
 
     let mut confidence = IntuneFindingConfidence::High;
     for transaction in &snapshot.update_chain.transactions {
