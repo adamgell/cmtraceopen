@@ -2383,6 +2383,39 @@ describe("selecting an entry's record from the plot", () => {
     expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
   });
 
+  it("selects and scopes only the submitted representative of identical event copies", () => {
+    const first = { ...recordFor(1), id: 71, activityId: "x" };
+    const second = { ...first, id: 42 };
+    const partner = { ...recordFor(2), id: 93, activityId: "x" };
+    seedStore([first, partner, second]);
+    // Native correlation keeps one representative of identical copies. Its submitted
+    // ordinal differs from its current grid position and its place in the sequence.
+    const inputRecords = [partner, second, first];
+    const items = [second, first, partner].map((record) => {
+      const item = eventItem(record.eventRecordId, record.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected event fixture");
+      return { ...item, origin: {
+        ...item.origin, inputOrdinal: inputRecords.indexOf(record),
+        stableId: record === first ? `${rid(1)}-1` : item.origin.stableId,
+        recordIdText: String(record.eventRecordId), activityId: record.activityId,
+      } };
+    });
+    show({ ...pairData({ items }), inputRecords });
+
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(second.id);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+    fireEvent.click(screen.getByRole("button", { name: "Filter table to chain" }));
+    const scope = requireFixture(useEvtxStore.getState().recordScope);
+    expect(scope.kind).toBe("chain");
+    expect(scope.records.size).toBe(2);
+    expect(scope.records.has(second)).toBe(true);
+    expect(scope.records.has(partner)).toBe(true);
+    expect(scope.records.has(first)).toBe(false);
+    expect(scope.counts.ambiguous).toBe(0);
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+  });
+
   it("refuses to navigate to a replacement with identical fields", () => {
     seedStore([recordFor(1)]);
     show(pairData());
