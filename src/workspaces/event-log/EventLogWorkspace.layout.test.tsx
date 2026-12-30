@@ -457,14 +457,16 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 
-  it("keeps Correlation as the only placeholder behind the same tablist", () => {
+  it("shows the pending Correlation view behind the same tablist", async () => {
     render(<EventLogWorkspace />);
     const name = "Correlation";
     fireEvent.click(screen.getByRole("tab", { name }));
     expect(screen.getByRole("tablist", { name: "Layout" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText(`${name} view`)).toBeVisible();
-    expect(within(screen.getByRole("tabpanel", { name })).getByText(/Not implemented in this phase/)).toBeVisible();
+    const panel = screen.getByRole("tabpanel", { name });
+    const view = await within(panel).findByTestId("correlation-view");
+    expect(view).toBeVisible();
+    expect(view).toHaveTextContent("Reading correlation edges");
     expect(screen.getByTestId("records-table")).not.toBeVisible();
   });
 
