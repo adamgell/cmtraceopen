@@ -127,6 +127,8 @@ interface EvtxCorrelationOverviewProps {
   /** The chains the view lists (at most the 100-row cap), in the model's order. */
   chains: readonly CorrelationChain[];
   selectedId: string | null;
+  /** Stable across revisions of the same analysis. */
+  analysisKey?: string | undefined;
   /**
    * The window in effect for the selected chain: the one the operator set, else the chain's default.
    * Null when the selected chain has no loaded position, so there is no band to show.
@@ -155,6 +157,7 @@ export function EvtxCorrelationOverview({
   ref,
   chains,
   selectedId,
+  analysisKey,
   window: bandWindow,
   onWindowChange,
   timeZoneMode,
@@ -197,7 +200,7 @@ export function EvtxCorrelationOverview({
     if (domainStart === undefined || domainEnd === undefined || current === null) return;
     const legal = clampWindow(current, { startMs: domainStart, endMs: domainEnd });
     if (legal.startMs !== current.startMs || legal.endMs !== current.endMs) change(legal);
-  }, [domainStart, domainEnd, selectedId, coverageKey, hasBand]);
+  }, [analysisKey, domainStart, domainEnd, selectedId, coverageKey, hasBand]);
 
   const windowStart = bandWindow?.startMs;
   const windowEnd = bandWindow?.endMs;
