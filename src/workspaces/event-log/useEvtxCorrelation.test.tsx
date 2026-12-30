@@ -807,6 +807,44 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.duplicateOriginIds).toEqual(new Set());
   });
 
+  it.each(["record", "entry"] as const)("resolves a third claimant after a shorter preview drops both untimed log rivals (%s)", async (kind) => {
+    const { buildOriginIndex } = await import("./evtx-origin-record");
+    const { linkCountsByRecord, recordLinkStatus } = await import("./evtx-origin-links");
+    const { scopeForChain } = await import("./evtx-origin-scope");
+    const session = new FakeSession({ itemCount: 2, pairs: [[0, 1]], unplacedCount: 3 });
+    const records: EvtxRecord[] = session.items.map(({ origin, timestampMs }, index) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = index;
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
+    });
+    const archive = kind === "record";
+    const initialPage = session.page(0, 1);
+    initialPage.unplacedPreview.forEach((row, i) => {
+      const recordId = i + 3;
+      row.origin = { kind: "log", file: "archive.log", component: null, line: i + 1, source: "Live",
+        machine: null, bundle: null, recordId };
+      row.logInput = { kind, ordinal: i === 0 ? 2 : 1 };
+      if (archive) records.push({ ...recordFor(recordId), originKind: "log", timestampEpoch: null });
+    });
+    const props = session.props({ initialPage, inputRecords: records, needItems: false,
+      scope: { visibleCount: 2, loadedCount: 2, visibleTextCount: archive ? 3 : 0, textLogCount: archive ? 0 : 3 } });
+    const { result, rerender } = renderHook((input) => useEvtxCorrelation(input), { initialProps: props });
+    await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+    expect(session.originCalls).toHaveLength(0);
+    rerender({ ...props, needItems: true, initialPage: { ...initialPage, unplacedPreview: initialPage.unplacedPreview.slice(0, 1) } });
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    const data = result.current;
+    const index = buildOriginIndex(records, data.inputRecords);
+    const links = linkCountsByRecord(data.linkPartners, data.origins, index, {
+      records, edgeInputComplete: data.edges.complete, scanComplete: true, gaps: data.gaps,
+    });
+    expect(recordLinkStatus(links, requireFixture(records[0]))).toMatchObject({ kind: "linked", count: 1 });
+    expect.soft(recordLinkStatus(links, requireFixture(records[1])).kind).toBe(archive ? "unknown" : "linked");
+    const scope = scopeForChain(requireFixture(data.model?.chains[0]), data.origins, index,
+      { edgeInputComplete: data.edges.complete });
+    expect.soft(scope.records).toEqual(records.slice(0, archive ? 1 : 2));
+  });
+
   it("withholds a third claimant after a shorter preview drops both placed rivals", async () => {
     const { buildOriginIndex } = await import("./evtx-origin-record");
     const { linkCountsByRecord, recordLinkStatus } = await import("./evtx-origin-links");

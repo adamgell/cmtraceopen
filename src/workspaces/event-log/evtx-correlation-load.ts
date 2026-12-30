@@ -401,29 +401,25 @@ export function conflictingOriginIds(
       disputedIds.add(owner);
     }
   }
-  // Check placement before adding untimed owners, even for a matching stable ID.
+  function recordOrdinal({ origin, logInput }: UnplacedItem) {
+    return origin.kind === "event" ? origin.inputOrdinal
+      : logInput?.kind === "record" ? logInput.ordinal : undefined;
+  }
+  // Each untimed submission claims its own position, even when stable IDs match.
+  const untimedOrdinals = new Set<number>();
+  for (const row of unplaced) {
+    const ordinal = recordOrdinal(row);
+    if (ordinal === undefined) continue;
+    if (owners.has(ordinal) || pendingOrdinals?.has(ordinal) || untimedOrdinals.has(ordinal)) {
+      disputedOrdinals.add(ordinal);
+    }
+    untimedOrdinals.add(ordinal);
+  }
   const disputedRows = new Set<UnplacedItem>();
   for (const row of unplaced) {
-    const { origin, logInput } = row;
-    const ordinal = origin.kind === "event" ? origin.inputOrdinal
-      : logInput?.kind === "record" ? logInput.ordinal : undefined;
-    if (ordinal !== undefined && (owners.has(ordinal) || pendingOrdinals?.has(ordinal) ||
-        disputedOrdinals.has(ordinal))) {
-      disputedOrdinals.add(ordinal);
-      disputedRows.add(row);
-      veto(ordinal);
-    }
-  }
-  for (const row of unplaced) {
-    const ordinal = row.origin.kind === "event" ? row.origin.inputOrdinal : undefined;
-    const repeated = ordinal !== undefined && owners.has(ordinal);
     visit(row);
-    // Untimed occurrences are distinct submissions even when their stable IDs match.
-    if (ordinal !== undefined && (repeated || disputedRows.has(row))) veto(ordinal);
-  }
-  // An archive claim can also dispute an untimed event anywhere in the preview.
-  for (const { origin, logInput } of unplaced) {
-    if (origin.kind === "log" && logInput?.kind === "record") veto(logInput.ordinal);
+    const ordinal = recordOrdinal(row);
+    if (ordinal !== undefined && disputedOrdinals.has(ordinal)) disputedRows.add(row);
   }
   // A split lookup can repeat the preview owner. A rival remains disputed even
   // if a shorter retry drops that owner before the pending group completes.
