@@ -1032,6 +1032,39 @@ describe("EventLogWorkspace status summary", () => {
       );
     });
 
+    it("shows the active Correlation model counts on the bar until its input changes", async () => {
+      const pair = [recordFor(1), recordFor(2)];
+      const untimed = { ...recordFor(3), timestampEpoch: null };
+      loadFiles([...pair, untimed]);
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      const result = sessionResult("00000000-0000-4000-8000-000000000839", 1);
+      const edgesPreview = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 2, eventItems: 2, totalEdges: edgesPreview.length, totalUnplaced: 1 };
+      const unplacedPreview = [{
+        reason: "missingTimestamp" as const, message: untimed.message,
+        origin: { ...eventItem(3, 0).origin, inputOrdinal: 2 },
+      }];
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, edgesPreview, unplacedPreview,
+          items: pair.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
+          coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      render(<><EventLogWorkspace /><StatusBar /></>);
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      expect(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 })).toBeVisible();
+      expect(panel.getByRole("option", { name: /^Not placed \(1\)/ })).toBeVisible();
+      const left = () => screen.getByTestId("status-bar-left");
+      await waitFor(() => expect(left()).toHaveTextContent(
+        /Correlation · 1 chains? · 1 exact, 0 candidate, 0 ambiguous · 1 not placed/,
+      ));
+
+      act(() => loadFiles([recordFor(4)]));
+      expect(left()).not.toHaveTextContent(/1 chain|1 exact|1 not placed/);
+      expect(correlation().status).toBeNull();
+    });
+
     it("unnames the session at the start of a rebuild, so counts for it are dropped", async () => {
       vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce(
         sessionResult("session-7", 3) as never,
@@ -1068,6 +1101,44 @@ describe("EventLogWorkspace status summary", () => {
       expect(visibleSummary()).toBeNull();
       expect(correlation().analysis).toBeNull();
       expect(correlation().status).toBeNull();
+    });
+
+    it("withholds partial chain counts until Correlation Retry completes the edge input", async () => {
+      const records = [1, 2, 3, 4, 5].map(recordFor);
+      loadFiles(records);
+      const items = records.map(({ eventRecordId, timestampEpoch }, inputOrdinal) => {
+        const item = eventItem(eventRecordId, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000847", 1);
+      const edges = fixtureEdges("pairAndGroupDisjoint");
+      const status = { ...result.status, totalItems: 5, eventItems: 5, totalEdges: edges.length };
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, items,
+          edgesPreview: edges.slice(0, 1), unplacedPreview: [], coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      const page = { ...status, offset: 1, nextOffset: null, edges: edges.slice(1), serializedBytes: 2_048 };
+      table.edges.mockReset().mockResolvedValueOnce({ ...page, revision: 2 }).mockResolvedValue(page);
+      onTestFinished(() => { table.edges.mockReset(); });
+      render(<><EventLogWorkspace /><StatusBar /></>);
+      fireEvent.click(screen.getByRole("tab", { name: "Correlation" }));
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      const retry = await panel.findByRole("button", { name: "Retry" }, { timeout: 3_000 });
+      const left = () => screen.getByTestId("status-bar-left");
+      expect(panel.getAllByRole("option")).toHaveLength(1);
+      expect(correlation().status).toBeNull();
+      expect(left()).toHaveTextContent(/^Files · .*5 events/);
+      expect(left()).not.toHaveTextContent(/chain/);
+
+      fireEvent.click(retry);
+      await waitFor(() => expect(panel.getAllByRole("option")).toHaveLength(2), { timeout: 3_000 });
+      expect(left()).toHaveTextContent("Correlation · 1 chain · 1 exact, 0 candidate, 1 ambiguous · 0 not placed");
+      expect(table.edges).toHaveBeenCalledTimes(2);
+      expect(build).toHaveBeenCalledTimes(1);
     });
   });
 
