@@ -845,9 +845,65 @@ test.describe("event-logs screenshots", () => {
     await expect(card).toBeFocused();
   });
 
-  // The Grouped view (spec 8.8, #844) with its first group, the most severe in sort order,
-  // expanded: the summary rows, the trend sparklines, the group's newest events and its Show all
-  // action. The fixture has no correlation edges, so no event carries the Linked badge.
+  test("event-logs correlation", async ({ page }) => {
+    await page.getByRole("tab", { name: "Correlation", exact: true }).click();
+    const view = page.getByTestId("correlation-view");
+    const list = view.getByRole("listbox", { name: "Correlation chains, strongest first", exact: true });
+    const rows = list.getByRole("option");
+    const withBadge = (strength: string) => rows.filter({
+      has: page.locator(`[data-strength-badge="${strength}"]`),
+    });
+    await expect(rows).toHaveCount(5);
+    await expect(list).not.toHaveAttribute("aria-busy", "true");
+    await expect(withBadge("exact")).toHaveCount(3);
+    await expect(withBadge("candidate")).toHaveCount(0);
+    await expect(withBadge("ambiguous")).toHaveCount(1);
+    await expect(withBadge("coverageBlocked")).toHaveCount(1);
+    await expect(view.getByText("3 chains · strongest first. 1 ambiguous group. 1 coverage blocked group", { exact: true })).toBeVisible();
+    await expect(view.getByTestId("correlation-announcer")).toHaveText(
+      "3 chains. 1 ambiguous group. 1 coverage blocked group", { timeout: 10_000 },
+    );
+
+    const exact = withBadge("exact").first();
+    const plot = view.getByTestId("lane-plot");
+    const markers = plot.locator("button[data-marker]");
+    const connectors = plot.locator("[data-connector]");
+    await expect(exact).toHaveAttribute("aria-selected", "true");
+    await expect(markers).toHaveCount(2);
+    await expect(connectors).toHaveCount(1);
+    await expect(connectors).toHaveAttribute("data-strength", "exact");
+
+    const overview = view.getByTestId("correlation-overview");
+    await expect(overview.locator("[data-bar]")).toHaveCount(5);
+    const selectedBar = overview.locator('[data-bar][data-selected="true"]');
+    await expect(selectedBar).toHaveCount(1);
+    await expect(selectedBar).toHaveAttribute("data-bar", (await exact.getAttribute("data-chain-id")) ?? "");
+    await expect(overview.getByTestId("overview-axis").locator("span")).toHaveCount(5);
+    const band = overview.getByRole("slider", { name: "Zoom window of the lane plot" });
+    await expect(band).toBeVisible();
+    const alerts = page.getByRole("alert").filter({ hasText: /\S/ });
+    await expect(alerts).toHaveCount(0);
+    await captureScreenshot(page, "event-logs-correlation.png", { ready: plot });
+
+    const initial = await band.getAttribute("aria-valuetext");
+    if (!initial) throw new Error("Missing accessible zoom window value");
+    await band.press("ArrowRight");
+    await expect(band).not.toHaveAttribute("aria-valuetext", initial);
+    await band.press("Home");
+    await expect(band).toHaveAttribute("aria-valuetext", initial);
+
+    for (const [strength, count] of [["ambiguous", 3], ["coverageBlocked", 2]] as const) {
+      const group = withBadge(strength);
+      await group.click();
+      await expect(group).toHaveAttribute("aria-selected", "true");
+      await expect(selectedBar).toHaveAttribute("data-strength", strength);
+      await expect(markers).toHaveCount(count);
+      await expect(connectors).toHaveCount(0);
+      await expect(alerts).toHaveCount(0);
+    }
+  });
+
+  // The Grouped view uses the same captured correlation evidence.
   test("event-logs grouped view", async ({ page }) => {
     await page.getByRole("tab", { name: "Grouped" }).click();
     const grouped = page.getByRole("grid", { name: /^Grouped events, [\d,]+ groups by Event ID$/ });
