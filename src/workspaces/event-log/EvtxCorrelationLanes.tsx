@@ -26,7 +26,7 @@ import { createFocusOutlineStyle, makeStyles, tokens } from "@fluentui/react-com
 import { ArrowLeft12Regular, ArrowRight12Regular } from "@fluentui/react-icons";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useRailTextColors } from "./evtx-rail-text";
-import { eventDateKey, formatClock, formatDayClock, formatEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
+import { eventDateKey, formatClock, formatDayClock, formatEventTime, timeRangeNeedsYear, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import type { ChainPlot, PlotConnector, PlotLane, PlotMarker } from "./evtx-correlation-view-model";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 
@@ -596,11 +596,12 @@ export function EvtxCorrelationLanes({
   const hiddenLines = routes.filter((points) => points === null).length;
   const tickLast = plot.ticks.length - 1;
   const { startMs, endMs } = plot.window;
-  const multiDay = eventDateKey(startMs, timeZoneMode) !== eventDateKey(endMs, timeZoneMode);
+  const showDate = eventDateKey(startMs, timeZoneMode) !== eventDateKey(endMs, timeZoneMode) ||
+    timeRangeNeedsYear(startMs, endMs, timeZoneMode, Date.now());
   const subsecond = endMs - startMs < tickLast * 1_000;
   const offsetChanges = timeZoneLabel(timeZoneMode, startMs) !== timeZoneLabel(timeZoneMode, endMs);
   const tickLabels = plot.ticks.map((tick) => {
-    const clock = multiDay
+    const clock = showDate
       ? formatDayClock(tick, timeZoneMode, true, true)
       : formatClock(tick, timeZoneMode, true);
     const fraction = subsecond ? formatEventTime(tick, timeZoneMode).slice(-4) : "";

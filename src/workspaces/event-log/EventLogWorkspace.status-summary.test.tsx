@@ -986,6 +986,43 @@ describe("EventLogWorkspace status summary", () => {
       expect(table.timeline).not.toHaveBeenCalled();
     });
 
+    it("keeps the workspace time range while the Correlation zoom slider handles Escape and navigation", async () => {
+      const records = [1, 2, 3, 4, 5].map(recordFor);
+      loadFiles(records);
+      const startMs = recordFor(1).timestampEpoch;
+      const range = { startMs, endMs: startMs + 60_000 };
+      useEvtxStore.getState().setTimeRange(range);
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      const result = sessionResult("00000000-0000-4000-8000-000000000840", 1);
+      const edgesPreview = fixtureEdges("pairAndGroupDisjoint");
+      const status = { ...result.status, totalItems: 5, eventItems: 5, totalEdges: edgesPreview.length };
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, edgesPreview,
+          items: records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch)),
+          unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      render(<EventLogWorkspace />);
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      fireEvent.click(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 }));
+      const band = await panel.findByRole("slider", { name: "Zoom window of the lane plot" });
+      band.focus();
+      expect(band).toHaveFocus();
+      expect(fireEvent.keyDown(band, { key: "Escape" })).toBe(false);
+      expect(useEvtxStore.getState().timeRange).toEqual(range);
+      const initial = band.getAttribute("aria-valuenow");
+      fireEvent.keyDown(band, { key: "ArrowRight" });
+      expect(band.getAttribute("aria-valuenow")).not.toBe(initial);
+      expect(useEvtxStore.getState().timeRange).toEqual(range);
+      fireEvent.keyDown(band, { key: "Home" });
+      expect(band.getAttribute("aria-valuenow")).toBe(initial);
+      expect(useEvtxStore.getState().timeRange).toEqual(range);
+      band.blur();
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(useEvtxStore.getState().timeRange).toBeNull();
+    });
+
     it.each(["rejected build", "dropped input", "out-of-range position", "unplaced event", "archived record"])(
       "requires explicit Correlation Retry before copying after %s", async (fault) => {
         const records = [recordFor(1), recordFor(2)];
