@@ -159,9 +159,8 @@ describe("EvtxInsightsRail", () => {
       useEvtxLayoutStore.setState({ railTab: "chains" });
       render(<EvtxInsightsRail summary={null} records={records} chains={chains} unplacedLine={summary} />);
       const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
-      const card = panel.queryByRole("article", { name: "Not placed" });
       if (mode === "stale" || mode === "empty") {
-        expect(card).toBeNull();
+        expect(panel.queryByRole("article", { name: "Not placed" })).toBeNull();
         expect(panel.queryByText(line)).toBeNull();
         expect(panel.queryByRole("button", review)).toBeNull();
         expect(panel.getByRole("status")).toHaveTextContent(mode === "stale" ? /Updating correlation/ : /No linked events/);
@@ -170,10 +169,11 @@ describe("EvtxInsightsRail", () => {
       expect(tab("Chains")).toHaveAttribute("aria-selected", "true");
       expect(panel.getByRole("status")).toHaveTextContent("No chains were found among the edges that were loaded.");
       if (mode === "filtered") expect(panel.getByText("Correlation is limited to the current filters.")).toBeVisible();
+      const card = panel.getByRole("article", { name: "Not placed" });
       expect(card).toBeVisible();
       expect(panel.getAllByText(line)).toHaveLength(1);
-      expect(within(card!).getByText(line)).toBeVisible();
-      const button = within(card!).getByRole("button", review);
+      expect(within(card).getByText(line)).toBeVisible();
+      const button = within(card).getByRole("button", review);
       expect(button).toBeInstanceOf(HTMLButtonElement);
       expect(button.tabIndex).toBe(0);
       button.focus();
