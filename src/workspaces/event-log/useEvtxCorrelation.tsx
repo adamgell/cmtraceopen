@@ -974,7 +974,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   const displayed = run.detail ?? run.counts;
   if (enabled && displayed && displayed.builtFor === key) {
     let updated = displayed;
-    if (displayed.scope && scope && !Object.is(displayed.scope.loadedCount, scope.loadedCount)) {
+    if (displayed.scope && scope && (
+      !Object.is(displayed.scope.loadedCount, scope.loadedCount) ||
+      displayed.scope.archivedTextScoped !== scope.archivedTextScoped ||
+      displayed.scope.textLogsTimeClipped !== scope.textLogsTimeClipped
+    )) {
       updated = { ...updated, scope };
     }
     const total = displayed.unplacedList.total;
