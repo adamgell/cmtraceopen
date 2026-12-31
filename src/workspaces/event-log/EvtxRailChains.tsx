@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEventHandler } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
@@ -7,15 +7,16 @@ import {
   coverageGapNotice,
   edgeErrorNotice,
   edgeInputNotice,
+  keyKindLabel,
   renderCapNotice,
   scanNotice,
   scopeDisclosure,
   unresolvedNotice,
   whyStatement,
 } from "./evtx-correlation-copy";
-import { chainKeyEvidence } from "./evtx-correlation-chains";
+import { chainKeyEvidence, projectChainEvidence } from "./evtx-correlation-chains";
 import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
-import { chainAccessibleName, chainTitle, entriesText, levelOfSeverity, spanText } from "./evtx-correlation-view-model";
+import { chainAccessibleName, chainTitle, entriesText, keyHeader, levelOfSeverity, spanText } from "./evtx-correlation-view-model";
 import { ConnectorSwatch, LegendItem } from "./EvtxCorrelationLegendParts";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
@@ -110,28 +111,35 @@ function selectedCardId(
   if (memberId === null) return null;
   // The shared model already orders the strongest rows first.
   for (const chain of data.model.chains) {
-    if ((chain.strength === "exact" || chain.strength === "candidate") && chain.memberIds.includes(memberId)) {
-      return chain.id;
-    }
+    if (chain.memberIds.includes(memberId)) return chain.id;
   }
   return null;
 }
 
-function ChainAction({ children, onClick, style }: { children: string; onClick: () => void; style?: CSSProperties }) {
+function returnFocusToPanel(button: HTMLElement) {
+  if (button.ownerDocument.activeElement !== button || !button.ownerDocument.hasFocus()) return;
+  const { panels, railTab } = useEvtxLayoutStore.getState();
+  if (panels.insights && railTab === "chains") {
+    button.closest<HTMLElement>('[role="tabpanel"]')?.focus({ preventScroll: true });
+  }
+}
+
+function ChainAction({ children, chainName, onClick, style }: {
+  children: string;
+  chainName?: string;
+  onClick: MouseEventHandler<HTMLElement>;
+  style?: CSSProperties;
+}) {
   const ref = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const button = ref.current;
     if (!button) return;
-    return () => {
-      if (button.ownerDocument.activeElement !== button || !button.ownerDocument.hasFocus()) return;
-      const { panels, railTab } = useEvtxLayoutStore.getState();
-      if (panels.insights && railTab === "chains") {
-        button.closest<HTMLElement>('[role="tabpanel"]')?.focus({ preventScroll: true });
-      }
-    };
+    return () => returnFocusToPanel(button);
   }, []);
   return (
-    <Button ref={ref} size="small" appearance="subtle" style={{ maxWidth: "100%", whiteSpace: "normal", ...style }} onClick={onClick}>
+    <Button ref={ref} size="small" appearance="subtle"
+      aria-label={chainName === undefined ? undefined : `${children}: ${chainName}`}
+      style={{ maxWidth: "100%", whiteSpace: "normal", ...style }} onClick={onClick}>
       {children}
     </Button>
   );
@@ -164,8 +172,25 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
   useLayoutEffect(() => {
     setFailure(null);
   }, [data, chains?.model]);
+  const interrupted = current && !current.updating && (
+    current.edges.error !== null ||
+    (current.scan.state === "incomplete" && current.scan.stoppedBy === "error") ||
+    (!current.gaps.global && (current.gaps.sourceLoadFailed || current.gaps.sourcePageRejected))
+  );
+  const retry = data && data.stage !== "scanning" && data.nextScan?.state !== "running" &&
+    (data.error !== null || interrupted) ? (
+      <ChainAction style={{ justifySelf: "start" }} onClick={({ currentTarget }) => {
+        returnFocusToPanel(currentTarget);
+        data.retry();
+      }}>Retry</ChainAction>
+    ) : null;
   if (data?.error != null) {
-    return <div role="alert" style={{ color: text.primary }}>Correlation could not be built: {data.error}</div>;
+    return (
+      <>
+        <div role="alert" style={{ color: text.primary }}>Correlation could not be built: {data.error}</div>
+        {retry}
+      </>
+    );
   }
   if (!chains?.model) {
     return (
@@ -185,6 +210,7 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
           {notices.map((notice) => <li key={notice}>{notice}</li>)}
         </ul>
       )}
+      {retry}
       {model.chains.length > 0 && (
         <div
           role="group"
@@ -212,11 +238,15 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
         const badge = strengths[chain.strength];
         const Icon = badge.Icon;
         const linked = chain.strength === "exact" || chain.strength === "candidate";
+        const chainName = `${linked ? "" : `${badge.label}, `}${chainAccessibleName(chain)}`;
         const span = spanText(chain.startMs, chain.endMs, timeZoneMode);
         const partial = unresolvedNotice(chain, chains.data.unplaced);
-        const evidence = linked ? chainKeyEvidence(chain) : null;
-        const entries = evidence?.partial === null && !chains.data.updating
-          ? chain.memberIds : [];
+        const verified = linked && !chain.rejectedEvidence && !chains.data.updating
+          ? projectChainEvidence(chain, () => false) : null;
+        const evidence = chainKeyEvidence(verified ?? chain);
+        const canOrder = verified !== null && evidence.partial === null;
+        const header = canOrder ? keyHeader(evidence.keys) : null;
+        const entries = canOrder ? verified.memberIds : [];
         const steps = entries.slice(0, STEP_LIMIT).flatMap((id) => {
           const item = chains.data.itemsById.get(id);
           if (!item) return [];
@@ -233,7 +263,7 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
           <article
             key={chain.id}
             aria-current={selected || undefined}
-            aria-label={`${chainAccessibleName(chain)}${selected ? ", contains the selected entry" : ""}`}
+            aria-label={`${chainName}${selected ? ", contains the selected entry" : ""}`}
             style={{
               display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: linked ? "6px" : "3px",
               padding: linked ? "10px 12px" : "6px 12px", borderRadius: "6px",
@@ -264,7 +294,17 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
                 {entriesText(chain.memberCount)}
               </span>
             )}
-            {evidence?.partial && <span>{whyStatement(chain, evidence)}</span>}
+            {header && (
+              <span style={{ color: secondary, fontSize: caption }}>
+                key {keyKindLabel(header.kind)}{" "}
+                <span title={header.value} style={{ fontFamily: tokens.fontFamilyNumeric }}>{header.shortValue}</span>
+                {header.more > 0 ? ` and ${header.more.toLocaleString()} more` : ""}
+              </span>
+            )}
+            {(!linked || (!chains.data.updating && evidence.partial)) && <span>{whyStatement(chain, evidence)}</span>}
+            {linked && !chains.data.updating && !verified && evidence.partial === null && (
+              <span>Ordered steps are hidden because at least one pair lacks a verified observation citing both entries.</span>
+            )}
             {steps.length > 0 && (
               <ol aria-label="Entries in recorded time order" style={{
                 display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "4px", listStyle: "none", margin: 0, padding: 0,
@@ -315,26 +355,26 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
               <span style={{ fontSize: caption, color: secondary }}>+{(entries.length - steps.length).toLocaleString()} more</span>
             )}
             {partial && <span style={{ color: secondary }}>{partial}</span>}
-            {linked && (
-              <>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
-                  <ChainAction onClick={() => {
-                    setFailure(null);
-                    openCorrelationView(chain.id);
-                    document.getElementById(evtxViewTabId("correlation"))?.focus();
-                  }}>
-                    Open in correlation view
-                  </ChainAction>
-                  <ChainAction onClick={() => {
+            {!chains.data.updating && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                <ChainAction chainName={chainName} onClick={() => {
+                  setFailure(null);
+                  openCorrelationView(chain.id);
+                  document.getElementById(evtxViewTabId("correlation"))?.focus();
+                }}>
+                  Open in correlation view
+                </ChainAction>
+                {linked && (
+                  <ChainAction chainName={chainName} onClick={() => {
                     const reason = showChainInTable(chain, chains.data, disputedOrdinals);
                     setFailure(reason === null ? null : { chainId: chain.id, text: reason });
                   }}>
                     Show in table
                   </ChainAction>
-                </div>
-                {failure?.chainId === chain.id && <span role="alert">{failure.text}</span>}
-              </>
+                )}
+              </div>
             )}
+            {linked && failure?.chainId === chain.id && <span role="alert">{failure.text}</span>}
           </article>
         );
       })}

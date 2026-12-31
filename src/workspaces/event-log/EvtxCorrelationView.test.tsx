@@ -697,6 +697,29 @@ describe("Not placed in Correlation", () => {
       expect(announcer()).not.toHaveTextContent(notice);
     });
 
+    it("retires a pending Not placed loss when the fallback chain opens externally", () => {
+      vi.useFakeTimers();
+      const { update } = show(pairData({ builtFor: "session:1", unplacedList: one }));
+      open();
+      const next = pairData({ builtFor: "session:2", unplacedList: none });
+      update(next);
+      const replacement = requireFixture(next.model?.chains[0]).id;
+      expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", replacement);
+      expect(announcer()).not.toHaveTextContent(notice);
+      act(() => openCorrelationView(replacement));
+      settle();
+      expect.soft(announcer()).toHaveTextContent(/^1 chain$/);
+      update(pairData({ builtFor: "session:3", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(/^1 chain$/);
+
+      update(pairData({ builtFor: "session:4", unplacedList: one }));
+      open();
+      update(pairData({ builtFor: "session:5", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(`1 chain. ${notice}, showing a chain`);
+    });
+
     it("announces a second loss after the operator reopens the pane", () => {
       vi.useFakeTimers();
       const { update } = show(pairData({ builtFor: "session:1", unplacedList: one }));
@@ -3256,6 +3279,26 @@ describe("a model that is being rebuilt (acceptance 18)", () => {
     else expect(announcer()).toHaveTextContent(/^1 chain$/);
     if (mode === "original returns" || mode === "ended") expect(screen.queryByText(/^Could not keep the previous selection/)).toBeNull();
     else expect(screen.getByTestId("correlation-notices")).toHaveTextContent(message);
+  });
+
+  it("retires the automatic selection notice when the fallback chain itself opens externally", () => {
+    vi.useFakeTimers();
+    const initial = snapshot("session:1", [10]);
+    const { update } = show(initial);
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", requireFixture(initial.model?.chains[0]).id);
+
+    const next = snapshot("session:2", [20]);
+    const replacement = requireFixture(next.model?.chains[0]).id;
+    update(next);
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", replacement);
+    expectAutomaticSelectionNotice();
+
+    act(() => openCorrelationView(replacement));
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", replacement);
+    expect.soft(screen.queryByText(/^Could not keep the previous selection/)).toBeNull();
+    expect.soft(announcer()).not.toHaveTextContent("Could not keep the previous selection");
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent(/^1 chain$/);
   });
 
   it("retires the automatic selection notice when another chain opens externally", () => {

@@ -1492,7 +1492,6 @@ describe("EventLogWorkspace status summary", () => {
       const chains = within(await screen.findByRole("tabpanel", { name }, { timeout: 3_000 }));
       expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
       expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
-      const action = { name: "Open in correlation view" };
       if (mode === "cached") {
         expect(table.edges).toHaveBeenCalledTimes(1);
         const reads = [table.edges, table.origins, table.sources, table.timeline];
@@ -1506,11 +1505,11 @@ describe("EventLogWorkspace status summary", () => {
         for (const query of reads) expect(query).not.toHaveBeenCalled();
       } else if (mode === "empty") {
         expect(await chains.findByText("No linked events. Correlation requires a shared identifier; time proximity alone is not a link.")).toBeVisible();
-        expect(chains.queryByRole("button", action)).toBeNull();
+        expect(chains.queryByRole("button", { name: /^Open in correlation view\b/i })).toBeNull();
       } else {
         const candidate = await chains.findByRole("article", { name: "103 · message 3" });
         expect(chains.getAllByRole("article")).toEqual([chains.getByRole("article", { name: "101 · message 1" }), candidate]);
-        const open = within(candidate).getByRole("button", action);
+        const open = within(candidate).getByRole("button", { name: "Open in correlation view: 103 · message 3" });
         open.focus();
         fireEvent.click(open);
 
@@ -1574,7 +1573,7 @@ describe("EventLogWorkspace status summary", () => {
       }));
       render(<EventLogWorkspace />);
       const chains = () => within(screen.getByRole("tabpanel", { name: /^Chains\b/ }));
-      const show = { name: "Show in table" };
+      const show = { name: "Show in table: 101 · message 1" };
       expect(await chains().findByRole("button", show, { timeout: 3_000 })).toBeVisible();
       expect(table.timeline).toHaveBeenCalledWith(status.sessionId, 2, expect.any(Number));
       await act(async () => deliverPage());
@@ -1620,7 +1619,7 @@ describe("EventLogWorkspace status summary", () => {
       useEvtxLayoutStore.getState().setActiveView("correlation");
       const chains = renderChainsPreview(submitted, [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryGroup3", 2)]);
       const card = await chains.findByRole("article", { name: "103 · message 3" }, { timeout: 3_000 });
-      const show = within(card).getByRole("button", { name: "Show in table" });
+      const show = within(card).getByRole("button", { name: "Show in table: 103 · message 3" });
       show.focus();
       fireEvent.click(show);
 
@@ -1646,7 +1645,7 @@ describe("EventLogWorkspace status summary", () => {
       useEvtxLayoutStore.getState().setActiveView("correlation");
       const chains = renderChainsPreview(submitted, fixtureEdges("exactPair"));
       const card = await chains.findByRole("article", { name: "101 · message 1" }, { timeout: 3_000 });
-      const show = within(card).getByRole("button", { name: "Show in table" });
+      const show = within(card).getByRole("button", { name: "Show in table: 101 · message 1" });
       show.focus();
       fireEvent.click(show);
 

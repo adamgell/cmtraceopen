@@ -161,17 +161,19 @@ export function EvtxInsightsRail({
   }, [isLoading, railTab, selectedRecordId, setRailTab]);
 
   const activeTab = railTab;
-  const chainCount = chains?.count ?? null;
   const data = chains?.data;
   const counts = data?.counts;
+  const awaitingItems = data?.stage === "edgesOnly" || data?.stage === "scanning";
   const budgetLimited = data?.stage === "ready" && data.scan.state === "incomplete" && data.scan.stoppedBy === "budget";
   // Complete edge counts can precede the list or outlive a budget-limited item scan.
-  const summaryModel = data?.stage === "edgesOnly" || data?.stage === "scanning" ||
+  const summaryModel = awaitingItems ||
     (budgetLimited && chains?.model != null && !data.updating && data.scan.error === null && counts?.builtFor === data.builtFor)
     ? data.error === null && counts && !counts.updating && counts.edges.complete &&
       counts.edges.error === null && counts.model.edgeInputComplete &&
       !counts.gaps.global && !counts.gaps.previewCut ? counts.model : null
     : chains?.canCount ? chains.model : null;
+  const earlyLinks = awaitingItems && summaryModel ? summaryModel.counts.exact + summaryModel.counts.candidate : 0;
+  const chainCount = earlyLinks > 0 ? earlyLinks : chains?.count ?? null;
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.

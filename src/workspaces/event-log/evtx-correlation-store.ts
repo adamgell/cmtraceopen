@@ -23,8 +23,10 @@ interface EvtxCorrelationSelectionState {
   selectedChainId: string | null;
   /** The "Not placed" pane is the one shown, in place of a chain's detail. */
   unplacedOpen: boolean;
+  /** An explicit choice can accept the same row that reconciliation selected automatically. */
+  selectionSource: "explicit" | "automatic";
   /** Selects a chain (or none) and leaves the "Not placed" pane. */
-  selectChain: (chainId: string | null) => void;
+  selectChain: (chainId: string | null, source?: EvtxCorrelationSelectionState["selectionSource"]) => void;
   /** Shows the "Not placed" pane. The selected chain is kept, to be there when the pane is left. */
   showUnplaced: () => void;
 }
@@ -32,7 +34,8 @@ interface EvtxCorrelationSelectionState {
 export const useEvtxCorrelationStore = create<EvtxCorrelationSelectionState>()((set) => ({
   selectedChainId: null,
   unplacedOpen: false,
-  selectChain: (chainId) => set({ selectedChainId: chainId, unplacedOpen: false }),
+  selectionSource: "explicit",
+  selectChain: (chainId, selectionSource = "explicit") => set({ selectedChainId: chainId, unplacedOpen: false, selectionSource }),
   showUnplaced: () => set({ unplacedOpen: true }),
 }));
 

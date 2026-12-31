@@ -444,6 +444,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const railText = useRailTextColors();
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const selectedChainId = useEvtxCorrelationStore((s) => s.selectedChainId);
+  const selectionSource = useEvtxCorrelationStore((s) => s.selectionSource);
   const selectChain = useEvtxCorrelationStore((s) => s.selectChain);
   const listRef = useRef<HTMLDivElement>(null);
   const focusList = useCallback(() => listRef.current?.focus(), []);
@@ -548,7 +549,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // Revisions can change the counts before publication. A different analysis cannot inherit a loss.
   const analysisKey = data.builtFor?.slice(0, data.builtFor.lastIndexOf(":"));
   const [loss, setLoss] = useState<SelectionLoss | null>(null);
-  const lossApplies = loss !== null && model !== null && loss.analysisKey === analysisKey && !unplacedOpen &&
+  const automaticSelection = selectionSource === "automatic" && !unplacedOpen;
+  const lossApplies = automaticSelection && loss !== null && model !== null && loss.analysisKey === analysisKey &&
     (loss.kind === "unplaced" ? !unplacedPresent :
       selectedChainId === loss.replacementId && !model.chains.some((row) => row.id === loss.lostId));
   const selectionNotice = lossApplies && !selectionPending && loss.kind === "chain" &&
@@ -557,7 +559,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     : null;
   useEffect(() => {
     const current = useEvtxCorrelationStore.getState();
-    if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen) return;
+    if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen ||
+        current.selectionSource !== selectionSource) return;
     if (model === null || data.updating || awaitingSelection || showPane) return;
     if (unplacedOpen) {
       setLoss({ kind: "unplaced", analysisKey, speech: "pending" });
@@ -572,8 +575,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         ? { ...active, replacementId: reconciled.selectedId }
         : active);
     }
-    selectChain(reconciled.selectedId);
-  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectChain, unplacedOpen, showPane, analysisKey, lossApplies, loss]);
+    selectChain(reconciled.selectedId, "automatic");
+  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectionSource, selectChain, unplacedOpen, showPane, analysisKey, lossApplies, loss]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:
@@ -765,8 +768,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // changes, keeping a valid selection notice visible until the choice changes.
   const currentPublication = published === scopedAnnouncement;
   // A retry can temporarily release the model and its key before the same analysis returns.
-  const lossSuspended = model === null && data.stage === "pending" && data.builtFor === null &&
-    !unplacedOpen && (loss?.kind !== "chain" || selectedChainId === loss.replacementId);
+  const lossSuspended = automaticSelection && model === null && data.stage === "pending" && data.builtFor === null &&
+    (loss?.kind !== "chain" || selectedChainId === loss.replacementId);
   useLayoutEffect(() => {
     if (loss === null) return;
     if (!lossApplies && !lossSuspended) {
