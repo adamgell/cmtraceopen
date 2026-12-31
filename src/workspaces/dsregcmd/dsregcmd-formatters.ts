@@ -434,9 +434,12 @@ export function qualifyByCaptureConfidence(
   confidence: DsregcmdAnalysisResult["derived"]["captureConfidence"],
   text: string,
 ): string {
-  return confidence === "high"
+  if (confidence === "high") return text;
+
+  const clause = /^(?:[A-Z]{2}|Windows Hello\b|Primary Refresh Token\b)/.test(text)
     ? text
-    : `Based on this capture, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+    : text.charAt(0).toLowerCase() + text.slice(1);
+  return `Based on this capture, ${clause}`;
 }
 
 export function getDisplayPhaseAssessment(
