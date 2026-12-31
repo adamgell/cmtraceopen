@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Button, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
@@ -14,7 +14,7 @@ import {
   whyStatement,
 } from "./evtx-correlation-copy";
 import { chainKeyEvidence } from "./evtx-correlation-chains";
-import { openCorrelationView } from "./evtx-correlation-store";
+import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { chainAccessibleName, chainTitle, entriesText, levelOfSeverity, spanText } from "./evtx-correlation-view-model";
 import { ConnectorSwatch, LegendItem } from "./EvtxCorrelationLegendParts";
 import { EvtxKindChip } from "./EvtxKindChip";
@@ -54,7 +54,6 @@ export function railChainsFor(
     edgeErrorNotice(data.edges.error),
     gap,
     scanNotice(data.scan),
-    unplacedLine,
     model.ignoredRelationCount > 0 ? "Some relationships lacked distinct endpoints and could not be displayed." : null,
     data.duplicateOriginIds?.size ? "Some entries have conflicting identifiers." : null,
   ].filter((line): line is string => Boolean(line));
@@ -63,11 +62,11 @@ export function railChainsFor(
   const linked = model.counts.exact + model.counts.candidate;
   const canCount = data.edges.complete && model.edgeInputComplete && data.scan.state === "complete" &&
     data.edges.error === null && !data.gaps.global && !data.gaps.previewCut;
-  const count = canCount && (linked > 0 || (notices.length === 0 && model.counts.coverageBlocked === 0))
+  const count = canCount && (linked > 0 || (!unplacedLine && notices.length === 0 && model.counts.coverageBlocked === 0))
     ? linked : null;
   const cap = renderCapNotice({ ...model, shown: model.chains.length });
   if (cap) notices.push(cap);
-  return { data, model, count, canCount, notices };
+  return { data, model, count, canCount, notices, unplacedLine };
 }
 
 export type RailChains = ReturnType<typeof railChainsFor>;
@@ -118,7 +117,7 @@ function selectedCardId(
   return null;
 }
 
-function ChainAction({ children, onClick }: { children: string; onClick: () => void }) {
+function ChainAction({ children, onClick, style }: { children: string; onClick: () => void; style?: CSSProperties }) {
   const ref = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     const button = ref.current;
@@ -132,14 +131,15 @@ function ChainAction({ children, onClick }: { children: string; onClick: () => v
     };
   }, []);
   return (
-    <Button ref={ref} size="small" appearance="subtle" style={{ maxWidth: "100%", whiteSpace: "normal" }} onClick={onClick}>
+    <Button ref={ref} size="small" appearance="subtle" style={{ maxWidth: "100%", whiteSpace: "normal", ...style }} onClick={onClick}>
       {children}
     </Button>
   );
 }
 
-export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals }: {
+export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canReviewUnplaced }: {
   chains: RailChains | null;
+  canReviewUnplaced: boolean;
   selectedRecord: EvtxRecord | null;
   disputedOrdinals?: ReadonlySet<number>;
 }) {
@@ -338,6 +338,27 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals }: {
           </article>
         );
       })}
+      {chains.unplacedLine && (
+        <article aria-label="Not placed" style={{
+          display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "4px",
+          padding: "8px 12px", borderRadius: "6px",
+          backgroundColor: tokens.colorNeutralBackground3, color: tokens.colorNeutralForeground2,
+        }}>
+          <strong>Not placed</strong>
+          <span>{chains.unplacedLine}</span>
+          {canReviewUnplaced && (
+            <ChainAction
+              style={{ justifySelf: "start", color: tokens.colorNeutralForeground2, textDecoration: "underline" }}
+              onClick={() => {
+                openUnplacedList();
+                document.getElementById(evtxViewTabId("correlation"))?.focus();
+              }}
+            >
+              Review unplaced lines
+            </ChainAction>
+          )}
+        </article>
+      )}
     </div>
   );
 }

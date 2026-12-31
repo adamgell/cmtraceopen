@@ -147,6 +147,43 @@ describe("EvtxInsightsRail", () => {
       expect(useEvtxCorrelationStore.getState()).toMatchObject({ unplacedOpen: true, selectedChainId: "saved-chain" });
     });
 
+    it.each(["current", "filtered", "stale", "empty"] as const)("reviews unplaced lines from the Chains card (%s)", (mode) => {
+      const summary = mode === "empty" ? null : line;
+      const data = makeData({
+        items: [], edges: [], updating: mode === "stale",
+        unplacedList: { items: [], total: summary ? 1 : 0 },
+        unplaced: { unplacedListComplete: !summary },
+      });
+      data.inputRecords = records;
+      const chains = railChainsFor(data, !data.updating, { missing: false, filtered: mode === "filtered" }, summary);
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} unplacedLine={summary} />);
+      const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+      if (mode === "stale" || mode === "empty") {
+        expect(panel.queryByRole("article", { name: "Not placed" })).toBeNull();
+        expect(panel.queryByText(line)).toBeNull();
+        expect(panel.queryByRole("button", review)).toBeNull();
+        expect(panel.getByRole("status")).toHaveTextContent(mode === "stale" ? /Updating correlation/ : /No linked events/);
+        return;
+      }
+      expect(tab("Chains")).toHaveAttribute("aria-selected", "true");
+      expect(panel.getByRole("status")).toHaveTextContent("No chains were found among the edges that were loaded.");
+      if (mode === "filtered") expect(panel.getByText("Correlation is limited to the current filters.")).toBeVisible();
+      const card = panel.getByRole("article", { name: "Not placed" });
+      expect(card).toBeVisible();
+      expect(panel.getAllByText(line)).toHaveLength(1);
+      expect(within(card).getByText(line)).toBeVisible();
+      const button = within(card).getByRole("button", review);
+      expect(button).toBeInstanceOf(HTMLButtonElement);
+      expect(button.tabIndex).toBe(0);
+      button.focus();
+      expect(button).toHaveFocus();
+      // jsdom does not synthesize a native button's Enter click.
+      if (fireEvent.keyDown(button, { key: "Enter" })) fireEvent.click(button, { detail: 0 });
+      expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab: "chains" });
+      expect(useEvtxCorrelationStore.getState()).toMatchObject({ unplacedOpen: true, selectedChainId: "saved-chain" });
+    });
+
     it("omits the empty card without an unplaced line", () => {
       render(<EvtxInsightsRail summary={SUMMARY} records={records} unplacedLine={null} />);
       expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
