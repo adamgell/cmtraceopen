@@ -445,11 +445,9 @@ describe("active dock chain", () => {
     expect(buildDockPlot(binding, data)?.connectors).toHaveLength(1);
   });
 
-  it("retains a duplicate archived peer veto after a clean window retry", async () => {
-    const { bindDetailContext, detailLinkTargets } = await import("./evtx-detail-context-model");
+  function archivePeerFixture() {
     const { inputs, log, edges } = archiveFixture();
     const event = positioned(1);
-    const data = links(log("record"), edges, inputs);
     const read = (copies: number, kind: "record" | "entry" = "record") => {
       const items = [event, ...Array.from({ length: copies }, () => log(kind))];
       const window: LoadedCorrelationWindow = {
@@ -460,6 +458,37 @@ describe("active dock chain", () => {
       };
       return bindWindowSelection(window, window.sessionKey, inputs, inputs, inputs[0] ?? null, () => true);
     };
+    return { inputs, log, edges, event, read };
+  }
+
+  it.each(["identical", "different provider"])("checks an archived peer when another submission has no claim (%s)", mode => {
+    const { inputs, log, edges, event, read } = archivePeerFixture();
+    const original = inputs[1];
+    if (!original) throw new Error("Expected an archive fixture");
+    inputs.push(mode === "identical" ? { ...original, id: 3 } : { ...original, id: 3, provider: "Q" });
+    const binding = read(1);
+    const peer = binding?.window.items[1];
+    if (!binding || !peer) throw new Error("Expected a bound archive peer");
+    const data = links(log("record"), edges, inputs);
+    expect(binding.selected).toBe(event);
+    expect(data.model?.chains[0]?.strength).toBe("exact");
+    const plot = buildDockPlot(binding, data);
+    if (mode === "different provider") {
+      expect(bind(peer, inputs)?.selected).toBe(peer);
+      expect(activeDockChain(binding, data)).toBe(data.model?.chains[0]);
+      expect(plot?.connectors).toHaveLength(1);
+      return;
+    }
+    expect(bind(peer, inputs)?.selected).toBeNull();
+    expect.soft(activeDockChain(binding, data)).toBeNull();
+    expect.soft(plot?.members.map(marker => marker.id)).toEqual([rid(1)]);
+    expect.soft(plot?.connectors).toEqual([]);
+  });
+
+  it("retains a duplicate archived peer veto after a clean window retry", async () => {
+    const { bindDetailContext, detailLinkTargets } = await import("./evtx-detail-context-model");
+    const { inputs, log, edges, event, read } = archivePeerFixture();
+    const data = links(log("record"), edges, inputs);
     expect(activeDockChain(read(1), data)).toBe(data.model?.chains[0]);
     expect(buildDockPlot(read(1), data)?.connectors).toHaveLength(1);
     const standalone = read(1, "entry");

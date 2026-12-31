@@ -465,7 +465,7 @@ export function rankDetailContext(
   return { rows, nearestProven: coversNearest(window, rows) };
 }
 
-function archivedCenterItem(
+function verifiedArchiveItem(
   candidate: TimelineItem,
   submitted: readonly EvtxRecord[],
   ordinal: number,
@@ -511,7 +511,7 @@ export function bindWindowSelection(
     const claims = window.items.filter((item) => recordOrdinal(item) === ordinal);
     const claim = claims.length === 1 && claims[0]?.timestampMs === window.centerMs ? claims[0] : undefined;
     if (claim && selectedRecord.originKind === "log") {
-      candidate = archivedCenterItem(claim, submitted, ordinal);
+      candidate = verifiedArchiveItem(claim, submitted, ordinal);
     } else if (claim?.origin.kind === "event") {
       const observed = observedProcessIds?.get(ordinal);
       if ((observed === undefined || claim.origin.processId == null || claim.origin.processId === observed) &&
@@ -532,10 +532,8 @@ export function bindWindowSelection(
     const position = recordOrdinal(item);
     if (position === undefined || disputed.has(position) || disputedOrdinals?.has(position)) return false;
     if (origin.kind === "log") {
-      const archive = archiveRecordForEvidence(
-        { archiveRecordIndex: position, entryId: origin.recordId, lineNumber: origin.line }, submitted,
-      );
-      return !!archive && archive.timestampEpoch === item.timestampMs && archivedIdentityMatches(origin, archive);
+      return submitted[position]?.timestampEpoch === item.timestampMs &&
+        verifiedArchiveItem(item, submitted, position) !== null;
     }
     const record = submitted[position];
     return !!record && !record.computerMissing && submittedEventTime(record) === item.timestampMs &&
