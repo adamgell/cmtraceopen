@@ -1,16 +1,419 @@
+import { conflictingOriginIds, recordOrdinal, samePreviewOrigin } from "./evtx-correlation-load";
 import {
   DETAIL_CONTEXT_ROW_CAP,
   type CorrelationWindowWidening,
   type LoadedCorrelationWindow,
 } from "./evtx-correlation-window";
+import { trimUnicodeWhitespace } from "../../lib/bounded-utf8";
+import type { CorrelationEvidenceRow } from "./evtx-correlation-chains";
+import { normalizedProvenance } from "./evtx-origin-text";
 import { archiveRecordForEvidence } from "./evtx-insights-data";
 import { archivedIdentityMatches, buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
-import type { TimelineItem } from "./unified-timeline";
+import { timelineOriginId, type TimelineItem } from "./unified-timeline";
+import { gapsClearCompleteness } from "./evtx-correlation-gaps";
+import type { EvtxCorrelationData } from "./useEvtxCorrelation";
 
 export const DETAIL_CONTEXT_HALF_WIDTH_MS = 300_000;
 
 type Displayable = (item: TimelineItem) => boolean;
+
+/** Check all window claims before restricting peers to the displayed rows. */
+export function detailLinkTargets(
+  context: ReturnType<typeof bindDetailContext> | ReturnType<typeof bindWindowSelection>,
+  window: LoadedCorrelationWindow | null,
+  loaded: readonly EvtxRecord[],
+  submitted: readonly EvtxRecord[],
+  disputedOrdinals?: ReadonlySet<number>,
+  observedProcessIds?: ReadonlyMap<number, number>,
+  conflicts?: Set<string>,
+  preview: readonly TimelineItem[] = [],
+  cited?: ReturnType<typeof citedLinkClaims>,
+) {
+  // Rejected replies have no retained rows. A validated prefix can still disprove an identity.
+  if (!context || !window?.items.length) return null;
+  const { duplicateOriginIds } = "duplicateOriginIds" in context ? context
+    : conflictingOriginIds(window.items, [], [], undefined, undefined, undefined, submitted);
+  const index = buildOriginIndex(loaded, submitted);
+  // Index only records claimed by this window, then discard repeated submitted objects in one pass.
+  const positions = new Map<EvtxRecord, number>();
+  for (const { origin } of window.items) {
+    if (origin.kind !== "event" || origin.inputOrdinal === undefined) continue;
+    const record = submitted[origin.inputOrdinal];
+    if (record) positions.set(record, origin.inputOrdinal);
+  }
+  submitted.forEach((record, ordinal) => {
+    if (positions.get(record) !== ordinal) positions.delete(record);
+  });
+  const firstById = new Map<string, TimelineItem | null>();
+  for (const item of preview) {
+    const id = timelineOriginId(item.origin);
+    firstById.set(id, firstById.has(id) ? null : item);
+  }
+  const conflictingFields = new Map<number, readonly string[]>();
+  const verified = (item: TimelineItem) => {
+    const { origin, timestampMs } = item;
+    const id = timelineOriginId(origin);
+    if (duplicateOriginIds.has(id)) {
+      conflicts?.add(id);
+      return false;
+    }
+    if (origin.kind === "log") {
+      const first = firstById.get(id);
+      if (first && !sameWindowOccurrence(first, item)) {
+        conflicts?.add(id);
+        return false;
+      }
+      return true;
+    }
+    const ordinal = origin.inputOrdinal;
+    if (ordinal === undefined || disputedOrdinals?.has(ordinal) ||
+      (timestampMs === window.centerMs && window.offCenterRecordOrdinals?.has(ordinal))) return false;
+    const record = submitted[ordinal];
+    if (!record || positions.get(record) !== ordinal) return false;
+    const submittedTime = submittedEventTime(record);
+    if (submittedTime === null) return false;
+    const observed = record.processId ?? observedProcessIds?.get(ordinal);
+    const pidConflict = observed != null && origin.processId != null && observed !== origin.processId;
+    // Isolate a PID contradiction for veto only. Never authorize the conflicting occurrence.
+    const checked = pidConflict ? { ...origin, processId: null } : origin;
+    if (soleRecordForOrigin(checked, index) !== record) {
+      // Isolate a machine disagreement for veto only. This branch never authorizes a link.
+      const expected = identityValue("scope", record.computer);
+      const actual = machine(item);
+      if (conflicts && !record.computerMissing && expected && actual && expected !== actual &&
+        soleRecordForOrigin({ ...checked, machine: normalizedProvenance(record.computer) }, index) === record) {
+        conflicts.add(origin.stableId);
+      }
+      return false;
+    }
+    if (submittedTime !== timestampMs || pidConflict || origin.identityConflicts?.length) {
+      conflicts?.add(origin.stableId);
+      return false;
+    }
+    rememberSubmittedConflicts(conflictingFields, ordinal, record, origin);
+    const expected = cited?.get(origin.stableId);
+    if (expected) rememberSubmittedConflicts(conflictingFields, ordinal, expected, origin);
+    const first = firstById.get(origin.stableId);
+    if (first?.origin.kind === "event" && first.timestampMs === timestampMs &&
+      samePreviewOrigin(first.origin, origin)) {
+      claimsAgree(origin.stableId, [first.origin, origin], conflicts);
+    }
+    return true;
+  };
+  // A proven disagreement survives even when this read has no displayed edge or excludes the peer.
+  const verifiedRows = new Set(window.items.filter(verified));
+  const detail = "rows" in context ? context : null;
+  const selected = detail?.selected ?? null;
+  const peers = new Map<string, TimelineItem>();
+  for (const row of detail?.rows ?? []) {
+    if (row !== selected && verifiedRows.has(row)) peers.set(timelineOriginId(row.origin), row);
+  }
+  // Only a complete window with a verified center may request or display links.
+  const selectedId = detail?.nearestProven && window.complete && window.stoppedBy === null &&
+    window.error === null && !window.hasUnreadGap && selected?.origin.kind === "event" &&
+    verifiedRows.has(selected) && peers.size > 0 ? timelineOriginId(selected.origin) : null;
+  return { selected, selectedId, peers, verifiedRows, submitted, observedProcessIds, sessionKey: window.sessionKey,
+    ...(conflictingFields.size ? { conflictingFields } : {}),
+  };
+}
+
+type EventOrigin = Extract<TimelineItem["origin"], { kind: "event" }>;
+const CITED_FIELDS = ["activityId", "relatedActivityId", "sessionId", "deviceId", "enrollmentId", "userId"] as const;
+const LINK_IDENTITY_FIELDS = [...CITED_FIELDS, "processStartTime"] as const;
+type LinkClaim = Pick<EventOrigin, (typeof LINK_IDENTITY_FIELDS)[number]> & { processId?: number | null };
+
+/** Match unified_timeline's normalized_identity and its separate enrollment GUID rule. */
+function identityValue(field: (typeof LINK_IDENTITY_FIELDS)[number] | "scope", raw: string) {
+  if (field === "processStartTime") return instant(raw);
+  const text = trimUnicodeWhitespace(raw);
+  if (field === "enrollmentId") {
+    const guid = text.startsWith("{") && text.endsWith("}") ? text.slice(1, -1) : text;
+    return /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/.test(guid) &&
+      guid !== "00000000-0000-0000-0000-000000000000" ? guid.toLowerCase() : null;
+  }
+  const value = text.replace(/\.+$/u, "");
+  return normalizedProvenance(value) === null ? null : value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+// Keep fractional digits separate because Date truncates sub-milliseconds.
+function instant(raw: string) {
+  const text = trimUnicodeWhitespace(raw);
+  const wmi = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{6})([+-]\d{3})$/;
+  const offset = Number(wmi.exec(text)?.[8] ?? 0);
+  const iso = text.replace(wmi, "$1-$2-$3T$4:$5:$6.$7Z");
+  const m = /^(\d{4}-\d\d-\d\d)[Tt]((?:[01]\d|2[0-3]):[0-5]\d):([0-5]\d|60)(?:\.(\d{1,9})0*)?([Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(iso);
+  if (!m || m[5] === "-00:00") return null;
+  const day = Date.parse(m[1]);
+  if (!Number.isFinite(day) || !new Date(day).toISOString().startsWith(m[1])) return null;
+  // Both offset formats use whole minutes. Preserve second 60 outside Date.
+  const minute = Date.parse(m[1] + "T" + m[2] + ":00" + m[5].toUpperCase());
+  return Number.isFinite(minute) ? (minute - offset * 60000) + "/" + m[3] + "/" + (m[4] ?? "").replace(/0+$/, "") : null;
+}
+
+export function submittedEventTime(record: EvtxRecord) {
+  if (record.timestampEpoch !== null) return record.timestampEpoch;
+  const text = trimUnicodeWhitespace(record.timestamp);
+  const time = instant(text) === null ? NaN : Date.parse(text);
+  return Number.isFinite(time) ? time : null;
+}
+
+function sameWindowOccurrence(a: TimelineItem, b: TimelineItem) {
+  return a.timestampMs === b.timestampMs && a.logInput?.kind === b.logInput?.kind &&
+    a.logInput?.ordinal === b.logInput?.ordinal && samePreviewOrigin(a.origin, b.origin);
+}
+
+export function consistentLinkIdentity(claims: readonly LinkClaim[]) {
+  return LINK_IDENTITY_FIELDS.every((field) => {
+    const first = claims.find((claim) => claim[field] != null)?.[field];
+    if (first == null) return true;
+    const expected = identityValue(field, first);
+    return expected !== null && claims.every((claim) => {
+      const value = claim[field];
+      return value == null || identityValue(field, value) === expected;
+    });
+  });
+}
+
+/** Borrow one unambiguous supported value per endpoint field for the duration of a lookup. */
+export function citedLinkClaims(rows: Iterable<CorrelationEvidenceRow>) {
+  const claims = new Map<string, LinkClaim>();
+  for (const { originId, field, value } of rows) {
+    const name = field === "processStart" ? "processStartTime" : CITED_FIELDS.find((key) => key === field);
+    if (!name) continue;
+    let raw = value;
+    let pid: number | undefined;
+    if (name === "processStartTime") {
+      const parts = /^([1-9]\d{0,9})\|(.+)$/.exec(value);
+      if (!parts || Number(parts[1]) > 0xffffffff) continue;
+      pid = Number(parts[1]);
+      raw = parts[2];
+    }
+    if (!raw) continue;
+    const normalized = identityValue(name, raw);
+    if (normalized === null) continue;
+    const claim: LinkClaim = claims.get(originId) ?? {};
+    const prior = claim[name];
+    if (prior === undefined) {
+      claim[name] = raw;
+      if (pid !== undefined) claim.processId = pid;
+    } else if (prior !== null && (identityValue(name, prior) !== normalized ||
+      (pid !== undefined && claim.processId !== pid))) {
+      claim[name] = null;
+      if (pid !== undefined) claim.processId = null;
+    }
+    claims.set(originId, claim);
+  }
+  return claims;
+}
+
+export type PositionClaim = LinkClaim & { stableId: string };
+
+/** Only verified occurrences contribute evidence. Retain one value per position and field. */
+export function rememberPositionClaim(
+  seen: Map<number, PositionClaim>, firstOrdinalById: Map<string, number>, origin: EventOrigin,
+  conflicts: Map<number, readonly string[]>, disputed: Set<string>, cited?: ReturnType<typeof citedLinkClaims>,
+) {
+  const ordinal = origin.inputOrdinal;
+  if (ordinal === undefined) return;
+  const claim: PositionClaim = seen.get(ordinal) ?? { stableId: origin.stableId };
+  if (claim.stableId !== origin.stableId) {
+    disputed.add(claim.stableId);
+    disputed.add(origin.stableId);
+    return;
+  }
+  const first = firstOrdinalById.get(origin.stableId);
+  if (first === undefined) firstOrdinalById.set(origin.stableId, ordinal);
+  else if (first !== ordinal) disputed.add(origin.stableId);
+  if (claim.processId != null && origin.processId != null && claim.processId !== origin.processId) {
+    disputed.add(origin.stableId);
+  }
+  rememberSubmittedConflicts(conflicts, ordinal, claim, origin);
+  const expected = cited?.get(origin.stableId);
+  if (expected) rememberSubmittedConflicts(conflicts, ordinal, expected, origin);
+  if (origin.processId != null) claim.processId ??= origin.processId;
+  for (const field of LINK_IDENTITY_FIELDS) {
+    const raw = origin[field];
+    if (claim[field] == null && raw != null && identityValue(field, raw) !== null) claim[field] = raw;
+  }
+  seen.set(ordinal, claim);
+}
+
+/** A submitted disagreement vetoes only observations citing that field. */
+export function rememberSubmittedConflicts(
+  conflicts: Map<number, readonly string[]>, ordinal: number, record: LinkClaim, origin: LinkClaim,
+) {
+  for (const field of LINK_IDENTITY_FIELDS) {
+    const submitted = record[field];
+    const observed = origin[field];
+    const pidConflict = field === "processStartTime" && record.processId != null &&
+      origin.processId != null && record.processId !== origin.processId;
+    if (!pidConflict) {
+      if (submitted == null || observed == null || submitted === observed) continue;
+      const expected = identityValue(field, submitted);
+      const actual = identityValue(field, observed);
+      if (expected === null || actual === null || expected === actual) continue;
+    }
+    const cited = field === "processStartTime" ? "processStart" : field;
+    const prior = conflicts.get(ordinal) ?? [];
+    if (!prior.includes(cited)) conflicts.set(ordinal, [...prior, cited]);
+  }
+}
+
+function claimsAgree(id: string, claims: readonly LinkClaim[], conflicts?: Set<string>) {
+  if (consistentLinkIdentity(claims)) return true;
+  // Only individually valid claims can establish a revision-wide disagreement.
+  if (claims.every((claim) => consistentLinkIdentity([claim]))) conflicts?.add(id);
+  return false;
+}
+
+const encoder = new TextEncoder();
+const part = (s: string) => encoder.encode(s).length + ":" + s;
+export function machine({ origin }: TimelineItem) {
+  return identityValue("scope", (origin.machine ?? "").replace(/[.\p{White_Space}]+$/u, ""));
+}
+
+export function dockCitationVetoed(
+  row: CorrelationEvidenceRow, data: EvtxCorrelationData, occurrences: ReadonlyMap<string, TimelineItem>,
+) {
+  const { originId, field } = row;
+  const item = data.itemsById.get(originId);
+  if (!item) return data.linkIdentity?.unresolvedFields?.get(originId)?.has(field) === true;
+  const { origin } = item;
+  if (origin.kind !== "event" || origin.inputOrdinal === undefined) return false;
+  const sighted = occurrences.get(originId);
+  if (sighted?.origin.kind === "event" && !citationAgrees(row, [sighted.origin], sighted)) return true;
+  const ordinal = origin.inputOrdinal;
+  const record = data.inputRecords[ordinal];
+  if (field === "processStart") {
+    const observed = data.currentObservedProcessIds?.get(ordinal);
+    if ((observed !== undefined && observed !== origin.processId) ||
+      (record?.processId != null && record.processId !== origin.processId)) return true;
+  }
+  return !citationAgrees(row, record ? [origin, record] : [origin], item, data.linkIdentity?.conflictingFields);
+}
+
+function citationAgrees(
+  { field, value }: CorrelationEvidenceRow, claims: readonly LinkClaim[], item: TimelineItem,
+  conflictingFields?: ReadonlyMap<number, readonly string[]>,
+) {
+  const { origin } = item;
+  const [placed] = claims;
+  if (origin.kind !== "event" || !placed) return false;
+  if (origin.inputOrdinal !== undefined && conflictingFields?.get(origin.inputOrdinal)?.includes(field)) return false;
+  if (field === "secondary") {
+    const split = value.indexOf("|");
+    return split > 0 && value.slice(0, split) === machine(item) &&
+      trimUnicodeWhitespace(value.slice(split + 1)) !== "";
+  }
+  if (field === "processStart") {
+    const pid = origin.processId;
+    const start = instant(origin.processStartTime ?? "");
+    return pid != null && Number.isInteger(pid) && pid > 0 && pid <= 0xffffffff &&
+      placed.processId === pid && placed.processStartTime != null &&
+      start !== null && value.startsWith(pid + "|") && instant(value.slice(String(pid).length + 1)) === start &&
+      claims.every(c => c.processStartTime == null || instant(c.processStartTime) === start);
+  }
+  if (field === "providerChannelEventRecord") {
+    const raw = trimUnicodeWhitespace(origin.source).replace(/\.+$/, "");
+    const source = /^[A-Za-z]:/.test(raw) || (!raw.startsWith("/") && raw.includes("\\"))
+      ? identityValue("scope", raw) : normalizedProvenance(raw);
+    const provider = identityValue("scope", origin.provider);
+    const channel = identityValue("scope", origin.channel);
+    const record = origin.recordIdText ?? (Number.isSafeInteger(origin.recordId) ? String(origin.recordId) : "");
+    return !!source && !!provider && !!channel && !origin.providerMissing && !origin.eventIdMissing &&
+      /^[0-9]*[1-9][0-9]*$/.test(record) &&
+      value === [part(source), part(provider), part(channel), origin.eventId, part(record)].join("|");
+  }
+  const cited = CITED_FIELDS.find((name) => name === field);
+  if (!cited || placed[cited] == null || origin[cited] == null) return false;
+  const expected = identityValue(cited, value);
+  return expected !== null && claims.every((claim) => {
+    const raw = claim[cited];
+    return raw == null || identityValue(cited, raw) === expected;
+  });
+}
+
+export function detailLinks(
+  targets: ReturnType<typeof detailLinkTargets>,
+  data: EvtxCorrelationData,
+  conflicts?: Set<string>,
+) {
+  const links = new Map<TimelineItem, "exact" | "candidate">();
+  const { model, duplicateOriginIds, origins, gaps } = data;
+  if (!targets || data.builtFor !== targets.sessionKey || data.inputRecords !== targets.submitted ||
+    data.stage !== "ready" || data.updating || data.error !== null || !data.hasItems ||
+    !origins || !duplicateOriginIds) return links;
+
+  const { selectedId, selected, peers } = targets;
+  const preview = new Map<string, EventOrigin>();
+  for (const { origin } of data.linkIdentity?.preview ?? []) {
+    if (origin.kind === "event" && (origin.stableId === selectedId || peers.has(origin.stableId))) {
+      preview.set(origin.stableId, origin);
+    }
+  }
+  const claimsFor = (id: string, item: TimelineItem): LinkClaim[] | null => {
+    const placed = data.itemsById.get(id);
+    const origin = origins.get(id);
+    if (!placed || !origin || Array.isArray(origin) || origin.kind === "disputed" ||
+      duplicateOriginIds.has(id) || gaps.originIds.has(id) || data.unplaced.unplacedIds.has(id)) return null;
+    if (!sameWindowOccurrence(placed, item)) {
+      if (placed.origin.kind === "log") conflicts?.add(id);
+      return null;
+    }
+    if (placed.origin.kind === "log") return [];
+    const { inputOrdinal, processId, identityConflicts } = placed.origin;
+    if (inputOrdinal === undefined || identityConflicts?.length || item.origin.kind !== "event" ||
+      data.linkIdentity?.conflictingIds.has(id)) return null;
+    const observed = targets.observedProcessIds?.get(inputOrdinal);
+    if (observed !== undefined && processId != null && observed !== processId) return null;
+    const claims: LinkClaim[] = [placed.origin, item.origin];
+    const first = preview.get(id);
+    if (first) claims.push(first);
+    const record = targets.submitted[inputOrdinal];
+    if (!record || record.computerMissing) return null;
+    if (conflicts?.has(id) || !claimsAgree(id, claims, conflicts)) return null;
+    // The submitted record can disprove the specific field cited by an edge.
+    claims.push(record);
+    return claims;
+  };
+  // Compare the entire verified window before restricting badges to the selected pairs.
+  const checked = new Map<string, LinkClaim[]>();
+  for (const item of targets.verifiedRows) {
+    const id = timelineOriginId(item.origin);
+    const claims = claimsFor(id, item);
+    if (claims && (id === selectedId || peers.has(id))) checked.set(id, claims);
+  }
+  if (selectedId === null || !selected) return links;
+  const selectedClaims = checked.get(selectedId);
+  if (!selectedClaims || !data.edges.complete || data.edges.error !== null || !model?.edgeInputComplete ||
+    data.scan.state !== "complete" || !data.unplaced.unplacedListComplete || gapsClearCompleteness(gaps)) return links;
+  for (const pair of model.linkedPairs) {
+    if (!pair.endpointObservations) continue;
+    const id = pair.left === selectedId ? pair.right : pair.right === selectedId ? pair.left : null;
+    if (id === null) continue;
+    const peer = peers.get(id);
+    if (!peer || !machine(selected) || machine(peer) !== machine(selected)) continue;
+    const peerClaims = checked.get(id);
+    if (!peerClaims) continue;
+    // A competing observation vetoes only the field it contradicts at that endpoint.
+    const selectedVetoes = new Set<string>();
+    const peerVetoes = new Set<string>();
+    const vetoes = (row: CorrelationEvidenceRow) => row.originId === selectedId ? selectedVetoes : peerVetoes;
+    for (const rows of pair.endpointObservations) {
+      for (const row of rows) {
+        const agrees = row.originId === selectedId
+          ? citationAgrees(row, selectedClaims, selected, data.linkIdentity?.conflictingFields)
+          : citationAgrees(row, peerClaims, peer, data.linkIdentity?.conflictingFields);
+        if (!agrees) vetoes(row).add(row.field);
+      }
+    }
+    if (pair.endpointObservations.some(rows => rows.length > 0 && rows.every(row => !vetoes(row).has(row.field)))) {
+      links.set(peer, pair.strength);
+    }
+  }
+  return links;
+}
 
 function contextRows(window: LoadedCorrelationWindow, displayable: Displayable) {
   return window.items.filter((item) =>
@@ -62,35 +465,26 @@ export function rankDetailContext(
   return { rows, nearestProven: coversNearest(window, rows) };
 }
 
-function archivedCenterItem(
-  window: LoadedCorrelationWindow,
+function verifiedArchiveItem(
+  candidate: TimelineItem,
   submitted: readonly EvtxRecord[],
   ordinal: number,
 ): TimelineItem | null {
-  let candidate: TimelineItem | null = null;
-  for (const item of window.items) {
-    const { origin } = item;
-    if (origin.kind === "event" && origin.inputOrdinal === ordinal) return null;
-    if (item.timestampMs !== window.centerMs || origin.kind !== "log") continue;
-    const record = archiveRecordForEvidence(
-      { archiveRecordIndex: ordinal, entryId: origin.recordId, lineNumber: origin.line },
-      submitted,
-    );
-    if (!record || !archivedIdentityMatches(origin, record)) continue;
-    if (candidate) return null;
-    candidate = item;
-  }
+  const { origin } = candidate;
+  if (origin.kind !== "log") return null;
+  const record = archiveRecordForEvidence(
+    { archiveRecordIndex: ordinal, entryId: origin.recordId, lineNumber: origin.line },
+    submitted,
+  );
+  if (!record || !archivedIdentityMatches(origin, record)) return null;
 
-  // Timed log origins carry no ordinal. A second submitted owner makes the match ambiguous.
-  const origin = candidate?.origin;
-  if (origin?.kind !== "log") return null;
   const duplicate = submitted.some((record, index) => index !== ordinal && record.originKind === "log" &&
-    record.timestampEpoch === window.centerMs && record.eventRecordId === origin.recordId &&
+    record.timestampEpoch === candidate.timestampMs && record.eventRecordId === origin.recordId &&
     archivedIdentityMatches(origin, record));
   return duplicate ? null : candidate;
 }
 
-export function bindDetailContext(
+export function bindWindowSelection(
   window: LoadedCorrelationWindow | null,
   sessionKey: string | null,
   loaded: readonly EvtxRecord[],
@@ -111,20 +505,98 @@ export function bindDetailContext(
   const passedCenter = !window.hasUnreadGap && last && last.timestampMs > window.centerMs;
   let candidate: TimelineItem | null = null;
   if ((window.complete || window.centerComplete || passedCenter) &&
-    submitted.lastIndexOf(selectedRecord) === ordinal && !window.offCenterEventOrdinals?.has(ordinal) &&
+    submitted.lastIndexOf(selectedRecord) === ordinal && !window.offCenterRecordOrdinals?.has(ordinal) &&
     !disputedOrdinals?.has(ordinal)) {
-    if (selectedRecord.originKind === "log") {
-      candidate = archivedCenterItem(window, submitted, ordinal);
-    } else {
-      // Count ordinal claims before provenance or visibility can hide a conflict.
-      const claims = window.items.filter(({ origin }) => origin.kind === "event" && origin.inputOrdinal === ordinal);
-      const claim = claims.length === 1 ? claims[0] : undefined;
+    // Count ordinal claims before provenance or visibility can hide a conflict.
+    const claims = window.items.filter((item) => recordOrdinal(item) === ordinal);
+    const claim = claims.length === 1 && claims[0]?.timestampMs === window.centerMs ? claims[0] : undefined;
+    if (claim && selectedRecord.originKind === "log") {
+      candidate = verifiedArchiveItem(claim, submitted, ordinal);
+    } else if (claim?.origin.kind === "event") {
       const observed = observedProcessIds?.get(ordinal);
-      if (claim?.origin.kind === "event" && claim.timestampMs === window.centerMs &&
-        (observed === undefined || claim.origin.processId == null || claim.origin.processId === observed) &&
+      if ((observed === undefined || claim.origin.processId == null || claim.origin.processId === observed) &&
         soleRecordForOrigin(claim.origin, index) === selectedRecord) candidate = claim;
     }
   }
   const selected = candidate && displayable(candidate) ? candidate : null;
+  const disputed = new Set<number>();
+  const { duplicateOriginIds } = conflictingOriginIds(window.items, [], [], undefined, disputed, undefined, submitted);
+  const occurrences: ReadonlyMap<string, TimelineItem> = new Map(window.items.map(item => [timelineOriginId(item.origin), item]));
+  const verifiedMember = (item: TimelineItem) => {
+    const { origin } = item;
+    const id = timelineOriginId(origin);
+    const observed = occurrences.get(id);
+    if (duplicateOriginIds.has(id) || (observed && !sameWindowOccurrence(item, observed))) return false;
+    if (!observed && window.complete && item.timestampMs >= window.startMs && item.timestampMs <= window.endMs) return false;
+    if (origin.kind === "log" && item.logInput?.kind === "entry") return displayable(observed ?? item);
+    const position = recordOrdinal(item);
+    if (position === undefined || disputed.has(position) || disputedOrdinals?.has(position)) return false;
+    if (origin.kind === "log") {
+      return submitted[position]?.timestampEpoch === item.timestampMs &&
+        verifiedArchiveItem(item, submitted, position) !== null;
+    }
+    const record = submitted[position];
+    return !!record && !record.computerMissing && submittedEventTime(record) === item.timestampMs &&
+      (record.timestampEpoch !== null || observed !== undefined) && soleRecordForOrigin(origin, index) === record;
+  };
+  const nearbyCandidates = () => {
+    const blocked = new Set(disputed);
+    const seen = new Set<number>();
+    const entryCounts = new Map<number, number>();
+    // Two occurrences in one window compete even when their IDs match or one is hidden.
+    for (const item of window.items) {
+      if (item.origin.kind === "log" && item.logInput?.kind === "entry") {
+        const { ordinal } = item.logInput;
+        entryCounts.set(ordinal, (entryCounts.get(ordinal) ?? 0) + 1);
+        continue;
+      }
+      const position = recordOrdinal(item);
+      if (position === undefined) continue;
+      const pid = item.origin.kind === "event" ? item.origin.processId : null;
+      const observed = observedProcessIds?.get(position);
+      if (seen.has(position) || disputedOrdinals?.has(position) ||
+        (item.timestampMs === window.centerMs && window.offCenterRecordOrdinals?.has(position)) ||
+        (pid != null && observed !== undefined && pid !== observed)) blocked.add(position);
+      seen.add(position);
+    }
+    return window.items.filter((item) => {
+      if (!displayable(item)) return false;
+      const position = recordOrdinal(item);
+      if (position === undefined) {
+        return item.origin.kind === "log" && item.logInput?.kind === "entry" &&
+          entryCounts.get(item.logInput.ordinal) === 1;
+      }
+      const record = submitted[position];
+      return record !== undefined && record !== selectedRecord && !blocked.has(position) && index.has(record);
+    });
+  };
+  // A position can identify the selection even when another occurrence shares its chain ID.
+  let verifiedId: string | null | undefined;
+  const uniqueSelectedId = () => {
+    if (!selected) return null;
+    if (verifiedId !== undefined) return verifiedId;
+    const id = timelineOriginId(selected.origin);
+    verifiedId = window.items.some((item) => item !== selected && timelineOriginId(item.origin) === id) ? null : id;
+    return verifiedId;
+  };
+  return { selected, nearbyCandidates, uniqueSelectedId, verifiedMember, duplicateOriginIds, occurrences,
+    window, sessionKey: window.sessionKey, inputRecords: submitted };
+}
+
+export function bindDetailContext(
+  window: LoadedCorrelationWindow | null,
+  sessionKey: string | null,
+  loaded: readonly EvtxRecord[],
+  submitted: readonly EvtxRecord[],
+  selectedRecord: EvtxRecord | null,
+  displayable: Displayable,
+  disputedOrdinals?: ReadonlySet<number>,
+  observedProcessIds?: ReadonlyMap<number, number>,
+) {
+  const binding = bindWindowSelection(
+    window, sessionKey, loaded, submitted, selectedRecord, displayable, disputedOrdinals, observedProcessIds,
+  );
+  if (!window || !binding) return null;
+  const { selected } = binding;
   return { ...rankDetailContext(window, displayable, selected), selected };
 }

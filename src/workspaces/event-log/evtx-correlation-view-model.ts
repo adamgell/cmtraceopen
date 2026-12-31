@@ -401,7 +401,7 @@ export interface ChainPlot {
   /** Placed members not drawn because of the marker cap. */
   omittedMarkers: number;
   omittedNearby: number;
-  /** Drawable edges not drawn because of the connector cap. */
+  /** Supported connectors omitted by the connector cap or the dock's lane and marker caps. */
   omittedConnectors: number;
   /** Members with no item to draw: listed, never given a position. Why they have none is not said here. */
   membersWithoutItem: number;
@@ -417,7 +417,9 @@ export type PlotChain = Pick<
 >;
 
 export interface ChainPlotInput {
-  chain: CorrelationChain;
+  chain: CorrelationChain | null;
+  /** A dock selection has a position even when no chain is established. */
+  focus?: { id: string; maxLanes: number };
   itemsById: ReadonlyMap<string, TimelineItem>;
   /**
    * Every timeline edge of the session was loaded (`CorrelationChainModel.edgeInputComplete`).
@@ -449,7 +451,10 @@ function isLinkingStrength(strength: CorrelationChainStrength): strength is "exa
 }
 
 export function buildChainPlot(input: ChainPlotInput): ChainPlot {
-  const { chain, itemsById } = input;
+  const { focus, itemsById } = input;
+  const chain = input.chain ?? {
+    memberIds: focus ? [focus.id] : [], unresolvedMemberIds: [], edges: [], coverageGaps: [], strength: undefined,
+  };
   // "Not linked" is a claim about the whole session; it needs every edge, every event and every
   // origin correlated. A gap that names an entry's own origin withdraws it for that entry alone.
   // A gap that names a CHAIN MEMBER withdraws it for every entry and the legend: some gaps are
@@ -458,8 +463,10 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
   // counts, not only the drawn ones, because the key was lost whether or not the member is drawn.
   const selectedGaps = classifyCoverageGaps(chain.coverageGaps, chain.coverageGaps.length);
   const originHasGap = (id: string) => input.gaps.originIds.has(id);
+  // Dock context can include members of another chain. Only describe their proximity.
+  const contextLabel = focus ? "Nearby" : NO_LOADED_LINK_LABEL;
   const chainClear =
-    input.edgeInputComplete &&
+    !focus && input.edgeInputComplete &&
     !input.narrowed &&
     chain.strength !== "coverageBlocked" &&
     !gapsClearCompleteness(input.gaps) &&
@@ -467,7 +474,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     !gapsClearCompleteness(selectedGaps) && selectedGaps.originIds.size === 0 &&
     ![...chain.memberIds, ...chain.unresolvedMemberIds].some(originHasGap);
   const labelFor = (originId: string) =>
-    chainClear && !originHasGap(originId) ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL;
+    chainClear && !originHasGap(originId) ? NOT_LINKED_LABEL : contextLabel;
   const markerCap = input.markerCap ?? CORRELATION_MARKER_CAP;
   const connectorCap = input.connectorCap ?? CORRELATION_CONNECTOR_CAP;
   const placed = placedMembers(chain, itemsById);
@@ -495,7 +502,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     omittedConnectors: 0,
     membersWithoutItem,
     showsNotLinkedLegend: false,
-    notLinkedLabel: chainClear ? NOT_LINKED_LABEL : NO_LOADED_LINK_LABEL,
+    notLinkedLabel: chainClear ? NOT_LINKED_LABEL : contextLabel,
   };
   if (window === null) {
     for (const { left, right, strength } of chain.edges) {
@@ -511,13 +518,26 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
   const context = (input.nearby ?? [])
     .filter((item) => !chainIds.has(timelineOriginId(item.origin)))
     .sort((a, b) => a.timestampMs - b.timestampMs || compareStrings(timelineOriginId(a.origin), timelineOriginId(b.origin)));
-  const drawnMembers = placed.slice(0, markerCap);
-  const drawnContext = context.slice(0, markerCap);
+  const laneOrder = new Map<string, number>();
+  const admit = (item: TimelineItem) => {
+    if (!focus) return true;
+    const key = laneKeyOf(item.origin);
+    if (!laneOrder.has(key) && laneOrder.size < focus.maxLanes) laneOrder.set(key, laneOrder.size);
+    return laneOrder.has(key);
+  };
+  const selected = focus && placed.find(({ id }) => id === focus.id);
+  if (selected) admit(selected.item);
+  const drawnMembers = (focus ? placed.filter(({ item }) => admit(item)) : placed).slice(0, markerCap);
+  if (selected && drawnMembers.length && !drawnMembers.includes(selected)) {
+    drawnMembers[drawnMembers.length - 1] = selected;
+  }
+  const drawnContext = (focus ? context.filter(admit) : context).slice(0, markerCap);
 
   const laneInfos = describeLanes([
     ...drawnMembers.map((entry) => entry.item.origin),
     ...drawnContext.map((item) => item.origin),
   ]);
+  if (focus) laneInfos.sort((a, b) => (laneOrder.get(a.key) ?? 0) - (laneOrder.get(b.key) ?? 0));
   const laneByKey = new Map(laneInfos.map((lane) => [lane.key, lane]));
 
   const marker = (
@@ -568,6 +588,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
       continue;
     }
     if (!drawnIds.has(edge.left) || !drawnIds.has(edge.right)) {
+      if (focus && evidenceForEdge(edge).length > 0) omittedConnectors += 1;
       undrawnEdges.push({ ...base, reason: "beyondMarkerCap" });
       continue;
     }
@@ -606,7 +627,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     notLinkedLabel:
       chainClear && nearby.every((marker) => marker.linkLabel === NOT_LINKED_LABEL)
         ? NOT_LINKED_LABEL
-        : NO_LOADED_LINK_LABEL,
+        : contextLabel,
   };
 }
 
@@ -731,7 +752,7 @@ export interface ChainSequence {
   itemlessIds: string[];
 }
 
-function placedMembers(chain: CorrelationChain, itemsById: ReadonlyMap<string, TimelineItem>) {
+function placedMembers(chain: Pick<CorrelationChain, "memberIds">, itemsById: ReadonlyMap<string, TimelineItem>) {
   const placed = chain.memberIds.flatMap((id) => {
     const item = itemsById.get(id);
     return item === undefined ? [] : [{ id, item }];

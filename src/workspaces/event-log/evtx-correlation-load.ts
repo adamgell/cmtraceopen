@@ -328,10 +328,10 @@ export async function loadAnalysisEdges(input: LoadEdgesInput): Promise<LoadedEd
     if (page.serializedBytes > budget.remaining) return result(budgetError, "budget");
     budget.remaining -= page.serializedBytes;
     edges.push(...page.edges);
-    if (page.nextOffset === null) break;
-    if (page.nextOffset <= offset) {
+    if (page.nextOffset !== null && page.nextOffset <= offset) {
       return result("The event-log analysis returned a page that makes no progress.");
     }
+    if (page.nextOffset === null) break;
     offset = page.nextOffset;
   }
   return result(null);

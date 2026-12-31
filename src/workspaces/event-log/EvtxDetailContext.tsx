@@ -1,12 +1,15 @@
-import { useMemo, type CSSProperties } from "react";
+import { createContext, useContext, useEffect, useMemo, type CSSProperties } from "react";
 import { tokens } from "@fluentui/react-components";
-import type { EventLogAnalysisSessionStatus } from "../../lib/commands";
+import type { PublishedWindowStatus } from "./evtx-correlation-window";
 import { useUiStore } from "../../stores/ui-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { sessionKeyOf } from "./evtx-correlation-load";
 import {
   bindDetailContext,
+  citedLinkClaims,
+  detailLinkTargets,
+  detailLinks,
   DETAIL_CONTEXT_HALF_WIDTH_MS,
   detailContextWidening,
 } from "./evtx-detail-context-model";
@@ -18,10 +21,19 @@ import { useEvtxStore } from "./evtx-store";
 import { formatClock, timeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
-import { originLabel } from "./unified-timeline";
+import { supportedEndpointRows } from "./evtx-correlation-chains";
+import { originLabel, type TimelineCorrelationEdge, type TimelineItem } from "./unified-timeline";
+import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { useEvtxCorrelationWindow } from "./useEvtxCorrelationWindow";
 
-export type DetailContextStatus = Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision" | "totalItems">;
+export const DetailLinkDemand = createContext<{
+  key: string | null;
+  submitted: readonly EvtxRecord[];
+  preview: readonly TimelineItem[];
+  edgePreview?: readonly TimelineCorrelationEdge[];
+} | null>(null);
+
+export type DetailContextStatus = PublishedWindowStatus;
 
 interface EvtxDetailContextProps {
   status: DetailContextStatus | null;
@@ -44,6 +56,39 @@ function relativeTime(ms: number): string {
   return Math.abs(ms) < 1_000 ? `${sign}${ms} ms` : `${sign}${ms / 1_000} s`;
 }
 
+export function useWindowLinks(
+  context: Parameters<typeof detailLinkTargets>[0],
+  window: Parameters<typeof detailLinkTargets>[1],
+  loaded: readonly EvtxRecord[],
+  submitted: readonly EvtxRecord[],
+  disputedOrdinals?: ReadonlySet<number>,
+  observedProcessIds?: ReadonlyMap<number, number>,
+) {
+  const demand = useContext(DetailLinkDemand);
+  const preview = demand && demand.key === window?.sessionKey && demand.submitted === submitted ? demand.preview : undefined;
+  const correlation = useEvtxCorrelationData();
+  const counts = correlation.counts;
+  const edges = preview ? demand?.edgePreview : undefined;
+  const paged = preview && counts && !counts.updating && counts.builtFor === window?.sessionKey
+    ? counts.pagedClaims : undefined;
+  const cited = useMemo(() => paged ?? (edges?.length ? citedLinkClaims(supportedEndpointRows(edges)) : undefined), [paged, edges]);
+  const { targets, windowConflicts } = useMemo(() => {
+    const windowConflicts = new Set<string>();
+    const targets = detailLinkTargets(context, window, loaded, submitted, disputedOrdinals, observedProcessIds, windowConflicts, preview, cited);
+    return { targets, windowConflicts };
+  }, [context, window, loaded, submitted, disputedOrdinals, observedProcessIds, preview, cited]);
+  const { links, conflicts } = useMemo(() => {
+    const conflicts = new Set(windowConflicts);
+    return { links: detailLinks(targets, correlation, conflicts), conflicts };
+  }, [targets, correlation, windowConflicts]);
+  useEffect(() => {
+    const fields = preview ? targets?.conflictingFields : undefined;
+    const verifiedRows = preview && edges?.length !== 0 ? targets?.verifiedRows : undefined;
+    if (conflicts.size || fields || verifiedRows?.size) correlation.rememberLinkConflicts?.(conflicts, fields, verifiedRows);
+  }, [conflicts, correlation, preview, targets, edges]);
+  return { targets, links, conflicts };
+}
+
 export function EvtxDetailContext({
   status, loaded, submitted, disputedOrdinals, observedProcessIds, selection, headingStyle,
 }: EvtxDetailContextProps) {
@@ -59,7 +104,8 @@ export function EvtxDetailContext({
   );
   const { window } = useEvtxCorrelationWindow({
     status, centerMs, active, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
-    widening: { ...widening, selection, expectedTotalItems: status?.totalItems },
+    expectedTotalItems: status?.totalItems,
+    widening: { ...widening, selection },
   });
   const key = sessionKeyOf(status);
   const context = useMemo(
@@ -67,6 +113,9 @@ export function EvtxDetailContext({
       window, key, loaded, submitted, selection, displayable, disputedOrdinals, observedProcessIds,
     ) : null,
     [active, window, key, loaded, submitted, selection, disputedOrdinals, observedProcessIds],
+  );
+  useWindowLinks(
+    context, window, loaded, submitted, disputedOrdinals, observedProcessIds,
   );
   if (!active || centerMs === null) return null;
 

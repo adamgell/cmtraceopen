@@ -2,8 +2,8 @@
  * Presentation state for the Event Logs workbench layout (spec sections 5, 8.2 and 9).
  *
  * Kept apart from `evtx-store`, which is load-bearing for queries and holds record data. Nothing
- * here carries record content: it is the active view, which regions are shown, the rail tab and
- * two pixel sizes.
+ * here carries record content. The layout saves the active view, visible panels, rail tab,
+ * panel sizes and correlation window. Collapse lasts only while the dock is open.
  *
  * Persistence mirrors `ui-store` and `evtx-filter-store`: zustand `persist` over localStorage
  * under a dedicated key. Every persisted value is sanitized in `merge`, which runs on each
@@ -42,8 +42,15 @@ export const evtxRailPanelId = (tab: "insights" | "chains" | "details") => `evtx
 export const EVTX_RAIL_TAB_IDS = ["insights", "chains", "details"] as const;
 export type EvtxRailTabId = (typeof EVTX_RAIL_TAB_IDS)[number];
 
-export type EvtxPanelId = "channels" | "insights" | "dock";
+export const EVTX_PANEL_IDS = ["channels", "insights", "dock"] as const;
+export type EvtxPanelId = (typeof EVTX_PANEL_IDS)[number];
 export type EvtxPanels = Record<EvtxPanelId, boolean>;
+export const evtxPanelToggleId = (panel: EvtxPanelId) => `evtx-panel-toggle-${panel}`;
+
+/** Half-width around the selected event in milliseconds (spec 8.12). */
+export const EVTX_DOCK_WINDOW_OPTIONS_MS = [30_000, 75_000, 120_000, 300_000] as const;
+type EvtxDockWindowMs = (typeof EVTX_DOCK_WINDOW_OPTIONS_MS)[number];
+const DEFAULT_DOCK_WINDOW_MS: EvtxDockWindowMs = 75_000;
 
 export const EVTX_LAYOUT_STORAGE_KEY = "cmtraceopen-evtx-layout";
 
@@ -54,20 +61,6 @@ export const DEFAULT_DOCK_HEIGHT = 210;
 export const MIN_DOCK_HEIGHT = 160;
 /** The dock may take at most half the viewport height; applied in pixels at use time. */
 export const MAX_DOCK_HEIGHT_RATIO = 0.5;
-
-/**
- * Which panels have content to show. The correlation dock (Phase 11) is not built yet, so its
- * toggle is disabled and a persisted `true` is forced back to `false` on rehydration. The phase
- * that ships a panel flips it here AND in `DEFAULT_PANELS` and bumps the persist `version`. It
- * adds NO `migrate` function (AGENTS.md rules out compatibility migrations): an envelope written
- * under an older version is discarded, so the stored layout resets to the defaults and nobody
- * stays on a persisted `false` for the new panel. Phase 4 did this for Insights (version 2).
- */
-export const EVTX_PANELS_AVAILABLE: EvtxPanels = {
-  channels: true,
-  insights: true,
-  dock: false,
-};
 
 const DEFAULT_PANELS: EvtxPanels = { channels: true, insights: true, dock: false };
 
@@ -100,8 +93,8 @@ export function clampDockHeight(value: unknown, viewportHeight?: number): number
   return clampNumber(value, DEFAULT_DOCK_HEIGHT, MIN_DOCK_HEIGHT, max);
 }
 
-function isOneOf<T extends string>(list: readonly T[], value: unknown): value is T {
-  return typeof value === "string" && (list as readonly string[]).includes(value);
+function isOneOf<T extends string | number>(list: readonly T[], value: unknown): value is T {
+  return (list as readonly unknown[]).includes(value);
 }
 
 export interface EvtxPersistedLayout {
@@ -110,6 +103,7 @@ export interface EvtxPersistedLayout {
   railTab: EvtxRailTabId;
   railWidth: number;
   dockHeight: number;
+  dockWindowMs: EvtxDockWindowMs;
 }
 
 /** Builds a valid layout from anything read back from storage. Unknown keys are dropped. */
@@ -119,18 +113,21 @@ export function sanitizeLayout(raw: unknown): EvtxPersistedLayout {
     source.panels && typeof source.panels === "object" ? source.panels : {}
   ) as Record<string, unknown>;
   const panel = (id: EvtxPanelId): boolean =>
-    EVTX_PANELS_AVAILABLE[id] &&
-    (typeof rawPanels[id] === "boolean" ? (rawPanels[id] as boolean) : DEFAULT_PANELS[id]);
+    typeof rawPanels[id] === "boolean" ? (rawPanels[id] as boolean) : DEFAULT_PANELS[id];
   return {
     activeView: isOneOf(EVTX_VIEW_IDS, source.activeView) ? source.activeView : "table",
     panels: { channels: panel("channels"), insights: panel("insights"), dock: panel("dock") },
     railTab: isOneOf(EVTX_RAIL_TAB_IDS, source.railTab) ? source.railTab : "insights",
     railWidth: clampRailWidth(source.railWidth),
     dockHeight: clampDockHeight(source.dockHeight),
+    dockWindowMs: isOneOf(EVTX_DOCK_WINDOW_OPTIONS_MS, source.dockWindowMs) ? source.dockWindowMs : DEFAULT_DOCK_WINDOW_MS,
   };
 }
 
 interface EvtxLayoutState extends EvtxPersistedLayout {
+  dockCollapsed: boolean;
+  setDockCollapsed: (collapsed: boolean) => void;
+  setDockWindowMs: (windowMs: number) => void;
   setActiveView: (view: EvtxViewId) => void;
   setPanel: (panel: EvtxPanelId, visible: boolean) => void;
   togglePanel: (panel: EvtxPanelId) => void;
@@ -142,18 +139,26 @@ interface EvtxLayoutState extends EvtxPersistedLayout {
 
 export const useEvtxLayoutStore = create<EvtxLayoutState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       ...sanitizeLayout(undefined),
+      dockCollapsed: false,
+      setDockCollapsed: (collapsed) => set({ dockCollapsed: collapsed === true }),
+      setDockWindowMs: (windowMs) => {
+        if (isOneOf(EVTX_DOCK_WINDOW_OPTIONS_MS, windowMs)) set({ dockWindowMs: windowMs });
+      },
       setActiveView: (view) => {
         if (isOneOf(EVTX_VIEW_IDS, view)) set({ activeView: view });
       },
       setPanel: (panel, visible) => {
-        if (!EVTX_PANELS_AVAILABLE[panel]) return;
-        set((state) => ({ panels: { ...state.panels, [panel]: visible } }));
+        if (!isOneOf(EVTX_PANEL_IDS, panel)) return;
+        set((state) => ({
+          panels: { ...state.panels, [panel]: visible },
+          ...(panel === "dock" && visible ? { dockCollapsed: false } : {}),
+        }));
       },
       togglePanel: (panel) => {
-        if (!EVTX_PANELS_AVAILABLE[panel]) return;
-        set((state) => ({ panels: { ...state.panels, [panel]: !state.panels[panel] } }));
+        const { panels, setPanel } = get();
+        setPanel(panel, !panels[panel]);
       },
       setRailTab: (tab) => {
         if (isOneOf(EVTX_RAIL_TAB_IDS, tab)) set({ railTab: tab });
@@ -171,6 +176,7 @@ export const useEvtxLayoutStore = create<EvtxLayoutState>()(
         railTab: state.railTab,
         railWidth: state.railWidth,
         dockHeight: state.dockHeight,
+        dockWindowMs: state.dockWindowMs,
       }),
       merge: (persisted, current) => ({ ...current, ...sanitizeLayout(persisted) }),
     },
