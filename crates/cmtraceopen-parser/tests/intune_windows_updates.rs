@@ -3524,11 +3524,19 @@ fn keyed_adapter_applicability_cannot_establish_an_empty_device_scan() {
 
 #[test]
 fn a_later_capped_install_failure_blocks_only_the_matching_success() {
+    check_capped_install_failure(install_pair_with_adapter(None));
+}
+
+#[test]
+fn a_later_capped_adapter_install_failure_blocks_only_the_matching_success() {
+    check_capped_install_failure(install_pair_with_adapter(Some(1)));
+}
+
+fn check_capped_install_failure(bundle: UpdateEvidenceBundle) {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
     };
 
-    let bundle = install_with_later_capped_failure();
     let capped = bundle.events[1].context.evidence_ref.clone();
 
     let mut unrelated = bundle.clone();
@@ -3576,6 +3584,10 @@ fn a_later_capped_install_failure_blocks_only_the_matching_success() {
         );
         for snapshot in snapshots {
             assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+            assert!(!snapshot.update_chain.evidence.contains(&capped));
+            assert!(!snapshot.update_chain.transactions[0]
+                .evidence
+                .contains(&capped));
             assert_eq!(
                 snapshot.update_chain.transactions[0].state,
                 UpdateTransactionState::InsufficientEvidence
@@ -5670,23 +5682,43 @@ fn failed_and_empty_scans() -> UpdateEvidenceBundle {
 }
 
 #[test]
-fn only_a_supported_capped_event_16_can_withhold_an_earlier_empty_scan() {
-    use cmtraceopen_parser::intune::device::windows::updates::NAMED_SERVICE_GUID;
+fn only_supported_capped_scan_failures_can_withhold_an_earlier_empty_scan() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_ADAPTER_OUTCOME, NAMED_ADAPTER_PHASE, NAMED_SERVICE_GUID,
+    };
     let empty = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
-    for version in [1, 0] {
+    for (id, version, supported) in [
+        (16, Some(1), false),
+        (16, Some(0), true),
+        (9999, Some(0), false),
+        (9999, None, true),
+    ] {
         let mut bundle = failed_and_empty_scans();
         let zero = bundle.events[1].context.source_timestamp.as_mut().unwrap();
         zero.raw_text = "2026-07-31T01:00:00Z".into();
         zero.normalized_utc = Some(zero.raw_text.clone());
         let failure = &mut bundle.events[0];
-        failure.event_id = 16;
-        failure.event_version = Some(version);
+        failure.event_id = id;
+        failure.event_version = version;
         failure.message = None;
-        failure
-            .named_data
-            .retain(|v| !v.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+        if id == 9999 {
+            failure.named_data = [
+                (NAMED_ADAPTER_PHASE, "scan"),
+                (NAMED_ADAPTER_OUTCOME, "failed"),
+            ]
+            .into_iter()
+            .map(|(name, value)| IntuneNamedValue {
+                name: name.into(),
+                value: value.into(),
+            })
+            .collect();
+        } else {
+            failure
+                .named_data
+                .retain(|v| !v.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+        }
         failure.context.access_state = IntuneAccessState::Capped;
-        failure.context.evidence_ref.evidence_id = "wu-16".into();
+        failure.context.evidence_ref.evidence_id = format!("wu-{id}");
         let capped = failure.context.evidence_ref.clone();
         let time = failure.context.source_timestamp.as_mut().unwrap();
         time.raw_text = "2026-07-31T02:00:00Z".into();
@@ -5701,8 +5733,12 @@ fn only_a_supported_capped_event_16_can_withhold_an_earlier_empty_scan() {
                 .findings
                 .iter()
                 .any(|f| f.finding_id.ends_with("/scan-failed")));
-            if version == 0 {
-                assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+            if supported {
+                assert_eq!(
+                    chain.state,
+                    UpdateChainState::InsufficientEvidence,
+                    "id={id}, version={version:?}"
+                );
                 assert!(chain.active_unkeyed_scan.is_none());
                 assert!(!snapshot.findings.iter().any(|f| f.finding_id == empty));
             } else {

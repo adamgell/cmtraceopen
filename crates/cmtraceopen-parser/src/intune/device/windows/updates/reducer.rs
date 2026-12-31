@@ -41,6 +41,7 @@ pub fn reduce_bundle(
     let mut unmapped_ids = BTreeSet::new();
     let mut client_record_gap = false;
     let mut excluded_install_failures = Vec::new();
+    let mut excluded_scan_failures = Vec::new();
     let mut record_blocker = |failure: &UpdateObservation| {
         let Some(key) = super::sources::failure_identity(failure) else {
             return;
@@ -60,11 +61,17 @@ pub fn reduce_bundle(
             .eq_ignore_ascii_case(WINDOWS_UPDATE_CLIENT_PROVIDER);
         if !record_can_be_read(&event.context) {
             client_record_gap |= is_client;
-            // A recognized install failure can block success without becoming
-            // a reading. Event 20 uses the client template, never adapter hints.
-            if is_client && event.event_id == 20 {
+            // A recognized failure can block success without becoming a reading.
+            // The client classifier owns template precedence and adapter admission.
+            if is_client {
                 if let Some(failure) = super::sources::classify_update_client_event(event) {
-                    record_blocker(&failure);
+                    match (failure.phase, failure.outcome) {
+                        (UpdatePhase::Install, UpdateOutcome::Failed) => record_blocker(&failure),
+                        (UpdatePhase::Scan, UpdateOutcome::Failed) => {
+                            excluded_scan_failures.push(failure);
+                        }
+                        _ => {}
+                    }
                 }
             }
             exclude_unreadable(&mut input_coverage, &event.context);
@@ -252,6 +259,7 @@ pub fn reduce_bundle(
         bundle,
         update_observations,
         excluded_install_failures,
+        excluded_scan_failures,
         client_record_gap,
     );
     snapshot.linkage = link_chains(&snapshot.policy_chain);
@@ -915,6 +923,7 @@ fn build_update_chain(
     bundle: &UpdateEvidenceBundle,
     observations: Vec<UpdateObservation>,
     excluded_install_failures: Vec<(UpdateKey, InstallFailure)>,
+    excluded_scan_failures: Vec<UpdateObservation>,
     client_input_incomplete: bool,
 ) -> UpdateChain {
     let identities = client_identities(&observations);
@@ -1016,23 +1025,14 @@ fn build_update_chain(
         .map(|(key, group)| (key.clone(), scan_signals(group, true)))
         .collect();
     let mut blocked = keyed_scans.values().any(|scope| scope.blocks_empty);
-    for event in bundle.events.iter().filter(|event| {
-        matches!(event.event_id, 16 | 25)
-            && !record_can_be_read(&event.context)
-            && event
-                .provider
-                .eq_ignore_ascii_case(WINDOWS_UPDATE_CLIENT_PROVIDER)
-    }) {
-        let Some(failure) = super::sources::classify_update_client_event(event) else {
-            continue;
-        };
+    for failure in excluded_scan_failures {
         // Excluded records can veto a zero, never establish a failure or donate an identity.
         let local = super::sources::failure_identity(&failure)
             .and_then(|key| target(&key))
             .and_then(|key| keyed_scans.get_mut(&key));
         let scope = local.as_deref().unwrap_or(&scans);
         let recovered = matches!(
-            (context_instant(&event.context), verified_scan_service(&failure)),
+            (context_instant(&failure.context), verified_scan_service(&failure)),
             (Some(at), service @ Some(_)) if scope.empty_at.or(scans.empty_at).is_some_and(|zero| at < zero)
                 && scope.successes.get(&service).is_some_and(|retry| at < *retry)
                 && (!has_update_scope(&failure) || local.is_some())
