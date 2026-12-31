@@ -1253,6 +1253,7 @@ export function EventLogWorkspace() {
               {panels.dock && (
                 <Suspense fallback={null}>
                   <EvtxCorrelationDock
+                    analysisPending={correlationPending}
                     status={linkAnalysis?.status ?? null}
                     submitted={linkAnalysis?.snapshot.records ?? NO_EVENTS}
                     submittedEntries={linkAnalysis?.snapshot.entries}

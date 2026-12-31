@@ -474,14 +474,14 @@ describe("active dock chain", () => {
     expect(data.model?.chains[0]?.strength).toBe("exact");
     const plot = buildDockPlot(binding, data);
     if (mode === "different provider") {
-      expect(bind(peer, inputs)?.selected).toBe(peer);
+      expect(binding.verifyArchive(peer)).toBe(peer);
       expect(activeDockChain(binding, data)).toBe(data.model?.chains[0]);
       expect(plot?.connectors).toHaveLength(1);
       return;
     }
-    expect(bind(peer, inputs)?.selected).toBeNull();
+    expect(binding.verifyArchive(peer)).toBeNull();
     expect.soft(activeDockChain(binding, data)).toBeNull();
-    expect.soft(plot?.members.map(marker => marker.id)).toEqual([rid(1)]);
+    expect.soft(plot?.members.map(marker => marker.item)).toEqual([event]);
     expect.soft(plot?.connectors).toEqual([]);
   });
 
@@ -529,6 +529,57 @@ describe("active dock chain", () => {
     const data = links(log("record"), edges, inputs);
     expect(binding?.selected).toBe(archive);
     expect(activeDockChain(binding, data)).toBe(mode === "different ID" ? data.model?.chains[0] : null);
+  });
+
+  it.each([false, true])("plots distinct archive occurrences without linking their shared ID (remembered: %s)", (remembered) => {
+    const { inputs, log, edges } = archiveFixture();
+    const archive = log("record");
+    const original = inputs[1];
+    if (!original || archive.origin.kind !== "log") throw new Error("Expected an archive fixture");
+    inputs.push({ ...original, id: 3, provider: "Q", message: "neighbor" });
+    const peer: TimelineItem = {
+      ...archive, message: "neighbor", logInput: { kind: "record", ordinal: 2 },
+      origin: { ...archive.origin, component: "Q" },
+    };
+    const id = timelineOriginId(archive.origin);
+    expect(timelineOriginId(peer.origin)).toBe(id);
+    const binding = bind(archive, inputs, true, [positioned(1), peer]);
+    const data = links(archive, edges, inputs);
+    if (remembered) data.duplicateOriginIds = new Set([id]);
+    expect(binding?.selected).toBe(archive);
+    expect(binding?.nearbyCandidates()).toContain(peer);
+    expect(binding?.uniqueSelectedId()).toBeNull();
+    expect(activeDockChain(binding, data)).toBeNull();
+    const plot = buildDockPlot(binding, data);
+    expect(plot?.members.map(marker => marker.message)).toEqual([archive.message]);
+    expect(plot?.nearby).toContainEqual(expect.objectContaining({ message: peer.message, linkLabel: "Nearby" }));
+    expect(new Set(plot?.lanes.flatMap(lane => lane.markers.map(marker => marker.id))).size).toBe(3);
+    expect(plot?.connectors).toEqual([]);
+  });
+
+  it.each([1, 2])("centers identical archive lines by verified submitted position %i without linking", ordinal => {
+    const { inputs, log, edges } = archiveFixture();
+    const original = inputs[1];
+    if (!original) throw new Error("Expected an archive fixture");
+    inputs.push({ ...original, id: 3 });
+    const first = log("record");
+    const second: TimelineItem = { ...first, logInput: { kind: "record", ordinal: 2 } };
+    expect(bind(first, inputs)?.selected).toBeNull();
+    const window = bind(first, inputs, true, [positioned(1), second])?.window;
+    if (!window) throw new Error("Expected a bound archive window");
+    const binding = bindWindowSelection(window, window.sessionKey, inputs, inputs, inputs[ordinal] ?? null, () => true);
+    const data = links(first, edges, inputs);
+    const focus = ordinal === 1 ? first : second;
+    const other = ordinal === 1 ? second : first;
+    expect(binding?.selected).toBe(focus);
+    expect(binding?.uniqueSelectedId()).toBeNull();
+    expect(activeDockChain(binding, data)).toBeNull();
+    const plot = buildDockPlot(binding, data);
+    expect(plot?.members[0]?.item).toBe(focus);
+    const peer = plot?.nearby.find(marker => marker.item === other);
+    expect(peer?.linkLabel).toBe("Nearby");
+    expect(peer?.id).not.toBe(plot?.members[0]?.id);
+    expect(plot?.connectors).toEqual([]);
   });
 
   it("distinguishes a timed archive from the same standalone line at the same ordinal", () => {

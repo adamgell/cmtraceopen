@@ -345,6 +345,7 @@ export const NO_LOADED_LINK_LABEL = "No loaded link";
 
 export interface PlotMarker {
   id: string;
+  item: TimelineItem;
   laneKey: string;
   kind: "event" | "log";
   /** `member`: a placed entry of the chain. `nearby`: a "Not linked" context marker (the seam). */
@@ -419,7 +420,7 @@ export type PlotChain = Pick<
 export interface ChainPlotInput {
   chain: CorrelationChain | null;
   /** A dock selection has a position even when no chain is established. */
-  focus?: { id: string; maxLanes: number };
+  focus?: { id: string; maxLanes: number; occurrenceIds?: ReadonlyMap<TimelineItem, string> };
   itemsById: ReadonlyMap<string, TimelineItem>;
   /**
    * Every timeline edge of the session was loaded (`CorrelationChainModel.edgeInputComplete`).
@@ -515,8 +516,9 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
 
   // A context entry that belongs to the chain is a member, never a "Not linked" marker.
   const chainIds = new Set([...chain.memberIds, ...chain.unresolvedMemberIds]);
+  const contextId = (item: TimelineItem) => focus?.occurrenceIds?.get(item) ?? timelineOriginId(item.origin);
   const context = (input.nearby ?? [])
-    .filter((item) => !chainIds.has(timelineOriginId(item.origin)))
+    .filter((item) => !chainIds.has(contextId(item)))
     .sort((a, b) => a.timestampMs - b.timestampMs || compareStrings(timelineOriginId(a.origin), timelineOriginId(b.origin)));
   const laneOrder = new Map<string, number>();
   const admit = (item: TimelineItem) => {
@@ -552,6 +554,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
     const placement = placeInWindow(item.timestampMs, window);
     return {
       id,
+      item,
       laneKey,
       kind: item.origin.kind,
       role,
@@ -572,7 +575,7 @@ export function buildChainPlot(input: ChainPlotInput): ChainPlot {
 
   const members = drawnMembers.map((entry, index) => marker(entry.id, entry.item, "member", index));
   const nearby = drawnContext.map((item) =>
-    marker(timelineOriginId(item.origin), item, "nearby", null),
+    marker(contextId(item), item, "nearby", null),
   );
   const drawnIds = new Set(members.map((m) => m.id));
 
