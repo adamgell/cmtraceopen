@@ -60,6 +60,7 @@ import {
 import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
+  isWithinTimeRange,
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
@@ -292,7 +293,7 @@ export function EventLogWorkspace() {
   const loadError = useEvtxStore((s) => s.loadError);
   const clearError = useEvtxStore((s) => s.deferredClearError);
   const {
-    scopedLogEntries, analysisLogEntries, sourceScoped, untimedLogCount, logStoreLoading,
+    scopedLogEntries, analysisLogEntries, openLogsTimeClipped, sourceScoped, untimedLogCount, logStoreLoading,
     filterSearch, quickFilter, timeRange, timeZoneMode, columnOrder,
   } = useAnalysisLogEntries();
   const records = useEvtxStore((s) => s.records);
@@ -351,6 +352,13 @@ export function EventLogWorkspace() {
   const untimedHiddenCount = useMemo(
     () => (isLoading ? 0 : countHiddenForWantOfTimestamp(visibleInput)),
     [isLoading, visibleInput],
+  );
+  const textLogsTimeClipped = useMemo(
+    () => openLogsTimeClipped || (
+      timeRange !== null && sourceMode === "files" && visibleRecords.length < contextRecords.length &&
+      contextRecords.some((record) => !isWindowsEvent(record) && !isWithinTimeRange(record, timeRange))
+    ),
+    [openLogsTimeClipped, timeRange, sourceMode, visibleRecords.length, contextRecords],
   );
   const analysisRecords = useStableRecordMembership(visibleRecords);
 
@@ -543,8 +551,9 @@ export function EventLogWorkspace() {
       visibleCount, visibleTextCount: snapshot.records.length - visibleCount,
       loadedCount: countWindowsEvents(records, sourceMode), textLogCount: snapshot.entries.length,
       ...(snapshot.logsScoped ? { textLogsScoped: true as const } : {}),
+      ...(textLogsTimeClipped ? { textLogsTimeClipped: true as const } : {}),
     };
-  }, [linkAnalysis, records, needsCorrelation, sourceMode]);
+  }, [linkAnalysis, records, needsCorrelation, sourceMode, textLogsTimeClipped]);
   const correlationPending = timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis);
   const correlationError = analysisError ?? (currentAnalysis && !linkAnalysis
     ? "The analysis reply does not match this session or its inputs." : null);
