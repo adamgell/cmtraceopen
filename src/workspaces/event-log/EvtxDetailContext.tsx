@@ -1,10 +1,13 @@
 import { createContext, useContext, useEffect, useMemo, type CSSProperties } from "react";
-import { tokens } from "@fluentui/react-components";
+import { Link, tokens } from "@fluentui/react-components";
+import { ArrowRight12Regular, Link12Regular } from "@fluentui/react-icons";
 import type { PublishedWindowStatus } from "./evtx-correlation-window";
 import { useUiStore } from "../../stores/ui-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EvtxKindChip } from "./EvtxKindChip";
+import { scopeDisclosure } from "./evtx-correlation-copy";
 import { sessionKeyOf } from "./evtx-correlation-load";
+import { openCorrelationView, useEvtxCorrelationStore } from "./evtx-correlation-store";
 import {
   bindDetailContext,
   citedLinkClaims,
@@ -15,7 +18,7 @@ import {
 } from "./evtx-detail-context-model";
 import { hasUsableTimestamp } from "./evtx-filter";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
-import { useEvtxLayoutStore } from "./evtx-layout-store";
+import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
 import { formatClock, timeZoneLabel } from "./evtx-time";
@@ -27,6 +30,7 @@ import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { useEvtxCorrelationWindow } from "./useEvtxCorrelationWindow";
 
 export const DetailLinkDemand = createContext<{
+  request: (selectedId: string, peers: ReadonlySet<string>) => (() => void) | undefined;
   key: string | null;
   submitted: readonly EvtxRecord[];
   preview: readonly TimelineItem[];
@@ -86,7 +90,8 @@ export function useWindowLinks(
     const verifiedRows = preview && edges?.length !== 0 ? targets?.verifiedRows : undefined;
     if (conflicts.size || fields || verifiedRows?.size) correlation.rememberLinkConflicts?.(conflicts, fields, verifiedRows);
   }, [conflicts, correlation, preview, targets, edges]);
-  return { targets, links, conflicts };
+  const disclosure = links.size > 0 ? scopeDisclosure(correlation.scope) : null;
+  return { targets, requestLinks: demand?.request, links, conflicts, disclosure };
 }
 
 export function EvtxDetailContext({
@@ -114,9 +119,12 @@ export function EvtxDetailContext({
     ) : null,
     [active, window, key, loaded, submitted, selection, disputedOrdinals, observedProcessIds],
   );
-  useWindowLinks(
+  const { links, targets, requestLinks, disclosure } = useWindowLinks(
     context, window, loaded, submitted, disputedOrdinals, observedProcessIds,
   );
+  useEffect(() => {
+    if (requestLinks && targets?.selectedId != null) return requestLinks(targets.selectedId, new Set(targets.peers.keys()));
+  }, [requestLinks, targets]);
   if (!active || centerMs === null) return null;
 
   const zone = timeZoneLabel(timeZoneMode, centerMs);
@@ -129,6 +137,7 @@ export function EvtxDetailContext({
       : "Could not read context.";
   } else if (!context.nearestProven) notice = "Partial context. Closer entries may be missing.";
   else if (context.rows.length === 0) notice = "No timeline entries in this interval.";
+  else if (context.selected === null) notice = "The selected record could not be identified in this window.";
 
   return (
     <section aria-label={heading} style={{ flexShrink: 0, minWidth: 0, color: text.primary }}>
@@ -139,6 +148,8 @@ export function EvtxDetailContext({
         </span>
       </div>
       {notice && <div style={{ color: text.secondary }}>{notice}</div>}
+      {disclosure && <div style={{ color: text.secondary }}>{disclosure.strengthNote}</div>}
+      {disclosure?.textLogNote && <div style={{ color: text.secondary }}>{disclosure.textLogNote}</div>}
       {context && context.rows.length > 0 && (
         <ol style={{
           listStyle: "none", padding: 0, margin: 0, overflow: "hidden", lineHeight: 1.4,
@@ -147,6 +158,8 @@ export function EvtxDetailContext({
         }}>
           {context.rows.map((item, index) => {
             const current = item === context.selected;
+            const link = links.get(item);
+            const linkLabel = link && `${visuals.strengths[link].label} link to selected event`;
             const secondary = current ? visuals.selection.foreground : text.cardSecondary;
             const source = originLabel(item.origin);
             return (
@@ -168,6 +181,14 @@ export function EvtxDetailContext({
                     {formatClock(item.timestampMs, timeZoneMode, true)}
                   </span>
                   <EvtxKindChip chip={chipForOriginKind(item.origin.kind)} />
+                  {link && (
+                    <span role="img" aria-label={linkLabel} title={linkLabel} style={{
+                      display: "inline-flex", flexShrink: 0, color: visuals.strengthBars[link],
+                      borderBottom: `1px ${visuals.strengths[link].borderStyle} currentColor`,
+                    }}>
+                      <Link12Regular aria-hidden="true" />
+                    </span>
+                  )}
                   <span title={item.message} style={{ ...ellipsis, fontSize: Math.max(10, sizes.lane) }}>
                     {item.message || "Message unavailable"}
                   </span>
@@ -185,6 +206,28 @@ export function EvtxDetailContext({
           })}
         </ol>
       )}
+      <div style={{ padding: "6px 10px 8px" }}>
+        <Link
+          as="button"
+          type="button"
+          aria-description="Switches the main view to Correlation."
+          onClick={() => {
+            const selection = useEvtxCorrelationStore.getState();
+            if (selection.unplacedOpen) selection.selectChain(selection.selectedChainId);
+            openCorrelationView();
+            document.getElementById(evtxViewTabId("correlation"))?.focus();
+          }}
+          style={{
+            fontSize: Math.max(10, sizes.lane),
+            fontWeight: 600,
+            color: tokens.colorBrandForegroundLink,
+            fontFamily: "inherit",
+          }}
+        >
+          Open full correlation timeline{" "}
+          <ArrowRight12Regular aria-hidden="true" style={{ verticalAlign: "middle" }} />
+        </Link>
+      </div>
     </section>
   );
 }
