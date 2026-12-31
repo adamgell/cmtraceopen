@@ -958,7 +958,12 @@ fn push_coverage_gaps(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFindin
             "Expected update evidence was not usable",
             coverage_gap_summary(entry),
             &["Re-collect the named artifact and re-run the analysis"],
-            entry.evidence.clone(),
+            entry
+                .evidence
+                .iter()
+                .filter(|reference| reference.source_artifact_id == entry.artifact_id)
+                .cloned()
+                .collect(),
             vec![entry.artifact_id.clone()],
         ));
     }

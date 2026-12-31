@@ -89,6 +89,8 @@ pub use sources::{
 
 use thiserror::Error;
 
+use crate::intune::evidence::IntuneArtifactCoverage;
+
 /// Why an evidence bundle could not be read.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -99,6 +101,8 @@ pub enum UpdateBundleError {
         "evidence bundle declares schema version {found}, but this build understands {supported}"
     )]
     UnsupportedSchema { found: u32, supported: u32 },
+    #[error("evidence bundle contains conflicting coverage rows for the same artifact")]
+    ConflictingCoverage,
 }
 
 fn validate_schema(found: u32) -> Result<(), UpdateBundleError> {
@@ -111,20 +115,35 @@ fn validate_schema(found: u32) -> Result<(), UpdateBundleError> {
     Ok(())
 }
 
-/// Parse a serialized evidence bundle with an explicit supported schema.
+fn normalize_coverage(coverage: &mut Vec<IntuneArtifactCoverage>) -> Result<(), UpdateBundleError> {
+    coverage.sort_unstable_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
+    coverage.dedup();
+    if coverage
+        .windows(2)
+        .any(|pair| pair[0].artifact_id == pair[1].artifact_id)
+    {
+        return Err(UpdateBundleError::ConflictingCoverage);
+    }
+    Ok(())
+}
+
+/// Parse a supported bundle and retain one consistent coverage row per artifact.
 pub fn parse_update_bundle(json: &str) -> Result<UpdateEvidenceBundle, UpdateBundleError> {
-    let bundle: UpdateEvidenceBundle = serde_json::from_str(json)
+    let mut bundle: UpdateEvidenceBundle = serde_json::from_str(json)
         .map_err(|error| UpdateBundleError::InvalidJson(error.to_string()))?;
     validate_schema(bundle.schema_version)?;
+    normalize_coverage(&mut bundle.coverage)?;
     Ok(bundle)
 }
 
-/// Check the schema even when the caller built or deserialized the bundle directly.
+/// Check schema and coverage even when the caller built or deserialized the bundle directly.
 pub fn analyze_update_bundle(
     bundle: &UpdateEvidenceBundle,
 ) -> Result<UpdateSnapshot, UpdateBundleError> {
     validate_schema(bundle.schema_version)?;
-    Ok(reducer::reduce_bundle(bundle))
+    let mut coverage = bundle.coverage.clone();
+    normalize_coverage(&mut coverage)?;
+    Ok(reducer::reduce_bundle(bundle, coverage))
 }
 
 #[cfg(test)]

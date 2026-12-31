@@ -1177,6 +1177,67 @@ fn coverage_findings_cite_the_denied_artifact_path() {
 }
 
 #[test]
+fn identical_coverage_rows_reduce_to_one_gap() {
+    let gap = coverage_entry("cbs-log", "servicing", IntuneArtifactStatus::Missing);
+    let mut bundle = UpdateEvidenceBundle {
+        coverage: vec![gap.clone()],
+        ..Default::default()
+    };
+    let single = analyze_fixture(&bundle);
+    bundle.coverage.push(gap);
+    assert_eq!(analyze_fixture(&bundle), single);
+}
+
+#[test]
+fn contradictory_coverage_is_rejected_in_either_order_at_both_entry_points() {
+    use cmtraceopen_parser::intune::device::windows::updates::parse_update_bundle;
+
+    let mut bundle = UpdateEvidenceBundle {
+        coverage: vec![
+            coverage_entry("cbs-log", "servicing", IntuneArtifactStatus::Available),
+            coverage_entry("cbs-log", "servicing", IntuneArtifactStatus::Missing),
+        ],
+        ..Default::default()
+    };
+    let rejection = |bundle: &UpdateEvidenceBundle| {
+        let typed = analyze_update_bundle(bundle).unwrap_err();
+        let json = serde_json::to_string(bundle).unwrap();
+        assert_eq!(parse_update_bundle(&json).unwrap_err(), typed);
+        typed
+    };
+    let expected = rejection(&bundle);
+    bundle.coverage.reverse();
+    assert_eq!(rejection(&bundle), expected);
+}
+
+#[test]
+fn coverage_gap_cites_only_its_own_artifact_and_preserves_raw_evidence_on_replay() {
+    let mut gap = coverage_entry("cbs-log", "servicing", IntuneArtifactStatus::Missing);
+    let matching = evidence_ref("capture-note", "cbs-log");
+    gap.evidence = vec![matching.clone(), evidence_ref("other-note", "ghost")];
+    let bundle = UpdateEvidenceBundle {
+        coverage: vec![gap],
+        ..Default::default()
+    };
+    let snapshot = analyze_fixture(&bundle);
+    assert_eq!(snapshot.coverage, bundle.coverage);
+    let id = format!("{EVIDENCE_FINDING_PREFIX}/coverage-gap/cbs-log");
+    let finding = snapshot
+        .findings
+        .iter()
+        .find(|f| f.finding_id == id)
+        .unwrap();
+    assert_eq!(finding.coverage_gap_ids, ["cbs-log"]);
+    assert_eq!(finding.evidence, [matching]);
+
+    let mut replay: UpdateSnapshot =
+        serde_json::from_value(serde_json::to_value(&snapshot).unwrap()).unwrap();
+    replay.findings.clear();
+    replay.findings = derive_findings(&replay);
+    assert_eq!(replay, snapshot);
+}
+
+#[test]
 fn distinct_coverage_rows_keep_their_own_gap_citations() {
     let bundle = UpdateEvidenceBundle {
         coverage: [

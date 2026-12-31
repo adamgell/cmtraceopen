@@ -29,7 +29,10 @@ use super::sources::{
 };
 
 /// Reduce one evidence bundle into a snapshot, findings included.
-pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
+pub fn reduce_bundle(
+    bundle: &UpdateEvidenceBundle,
+    coverage: Vec<IntuneArtifactCoverage>,
+) -> UpdateSnapshot {
     let mut input_coverage = UpdateInputCoverage::default();
     let mut policy_observations = Vec::new();
     let mut update_observations = Vec::new();
@@ -205,7 +208,7 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
         generated_at_utc: bundle.generated_at_utc.clone(),
         device,
         input_coverage,
-        coverage: sorted_coverage(&bundle.coverage),
+        coverage,
         ..Default::default()
     };
     // Keep capture and gap evidence. Neither chain can interpret an unknown extraction.
@@ -254,12 +257,6 @@ pub fn reduce_bundle(bundle: &UpdateEvidenceBundle) -> UpdateSnapshot {
     snapshot.linkage = link_chains(&snapshot.policy_chain);
     snapshot.findings = derive_findings(&snapshot);
     snapshot
-}
-
-fn sorted_coverage(coverage: &[IntuneArtifactCoverage]) -> Vec<IntuneArtifactCoverage> {
-    let mut sorted = coverage.to_vec();
-    sorted.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
-    sorted
 }
 
 /// Whether a captured record may become evidence.
