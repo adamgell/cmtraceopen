@@ -285,11 +285,12 @@ describe("EvtxDetailPane rail layout", () => {
     });
   });
 
-  it.each([false, true, "prefix"] as const)("reads the nearest 12 only for visible timed Details and marks the exact occurrence (ambiguous: %s)", async (ambiguous) => {
+  it.each([false, true, "prefix", "partial"] as const)("reads the nearest 12 only for visible timed Details and marks the exact occurrence (ambiguous: %s)", async (ambiguous) => {
     const { T0, eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
     const reader = await import("./evtx-correlation-window");
     const { DEFAULT_CORRELATION_WINDOW_DEPS, loadCorrelationWindow } = reader;
-    const prefix = ambiguous === "prefix";
+    const prefix = ambiguous === "prefix" || ambiguous === "partial";
+    const limit = ambiguous === "partial" ? 12 : 14;
     const offsets = [-5000, -2000, -1600, -1200, -800, -400, 0, 0, 400, 800, 1200, 1600, 5000];
     if (prefix) offsets.push(5000);
     const status = { sessionId: "00000000-0000-4000-8000-000000000968", revision: 2, totalItems: offsets.length + 1 };
@@ -319,12 +320,12 @@ describe("EvtxDetailPane rail layout", () => {
     useEvtxStore.setState({ records: loaded, selectedRecordId: 7 });
     useEvtxLayoutStore.getState().setPanel("insights", false);
     const bounded = prefix ? vi.spyOn(reader, "loadCorrelationWindow").mockImplementation(
-      input => loadCorrelationWindow({ ...input, limit: 14, maxCalls: 1 }),
+      input => loadCorrelationWindow({ ...input, limit, maxCalls: 1 }),
     ) : undefined;
     const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
-      ...status, startMs: T0 - 5_000, endMs: T0 + 5_000, items: items.slice(0, 14),
-      offset: 0, nextOffset: prefix ? 14 : null, windowItems: items.length, windowItemsBeforeCenter: 6,
-      omittedItems: prefix ? 1 : 0, serializedBytes: 4_096,
+      ...status, startMs: T0 - 5_000, endMs: T0 + 5_000, items: items.slice(0, limit),
+      offset: 0, nextOffset: prefix ? limit : null, windowItems: items.length, windowItemsBeforeCenter: 6,
+      omittedItems: items.length - limit, serializedBytes: 4_096,
     });
     vi.useFakeTimers();
     const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
@@ -350,6 +351,15 @@ describe("EvtxDetailPane rail layout", () => {
       const context = screen.getByRole("region", { name: "Context ±5 min" });
       const rows = within(context).getAllByRole("listitem");
       expect(rows).toHaveLength(12);
+      if (ambiguous === "partial") {
+        expect(within(context).getByText("Partial context. Closer entries may be missing.")).toBeVisible();
+        expect(context).not.toHaveTextContent(/nearest 12/i);
+        return;
+      }
+      if (!prefix) {
+        expect(within(context).getByText("Showing the nearest 12 entries.")).toBeVisible();
+        expect(context).not.toHaveTextContent(/12 of \d+|14 entries in this interval/i);
+      }
       const notice = "The selected record could not be identified in this window.";
       if (ambiguous) {
         expect(within(context).queryByRole("listitem", { current: true })).toBeNull();
@@ -454,6 +464,7 @@ describe("EvtxDetailPane rail layout", () => {
       const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
       const rows = context.getAllByRole("listitem");
       expect(rows).toHaveLength(2);
+      expect(context.queryByText(/nearest 12/i)).toBeNull();
       expect(context.getByRole("listitem", { current: true })).toBe(rows[0]);
       for (const row of rows) {
         expect(within(row).getAllByRole("img")).toEqual([within(row).getByRole("img", { name: "Windows event" })]);
@@ -521,6 +532,7 @@ describe("EvtxDetailPane rail layout", () => {
       const rows = context.getAllByRole("listitem");
       expect(continuation).toHaveBeenCalledTimes(failed ? 1 : 0);
       expect(rows).toHaveLength(3);
+      expect(context.queryByText(/nearest 12/i)).toBeNull();
       expect(context.getByText(failed
         ? "Partial context. The read failed and closer entries may be missing."
         : "Partial context. Closer entries may be missing.")).toBeVisible();

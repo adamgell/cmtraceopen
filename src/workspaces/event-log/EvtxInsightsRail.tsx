@@ -411,6 +411,7 @@ export function EvtxInsightsRail({
               focusRequest.current = { findings, index: findings.indexOf(finding) };
             }}
             contextStatus={shown && !updating ? contextStatus : null}
+            contextUpdating={updating && !error}
             disputedOrdinals={shownDisputes}
             observedProcessIds={sameSummary && !updating ? observedProcessIds : undefined}
             submittedRecords={updating ? NO_RECORDS : shown?.records}

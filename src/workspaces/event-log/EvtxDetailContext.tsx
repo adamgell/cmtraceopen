@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, type CSSProperties } from "react";
 import { Link, tokens } from "@fluentui/react-components";
 import { ArrowRight12Regular, Link12Regular } from "@fluentui/react-icons";
-import type { LoadedCorrelationWindow, PublishedWindowStatus } from "./evtx-correlation-window";
+import { DETAIL_CONTEXT_ROW_CAP, type LoadedCorrelationWindow, type PublishedWindowStatus } from "./evtx-correlation-window";
 import { useUiStore } from "../../stores/ui-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EvtxKindChip } from "./EvtxKindChip";
@@ -41,6 +41,7 @@ export type DetailContextStatus = PublishedWindowStatus;
 
 interface EvtxDetailContextProps {
   status: DetailContextStatus | null;
+  updating?: boolean;
   loaded: readonly EvtxRecord[];
   submitted: readonly EvtxRecord[];
   disputedOrdinals?: ReadonlySet<number>;
@@ -99,7 +100,7 @@ export function useWindowLinks(
 }
 
 export function EvtxDetailContext({
-  status, loaded, submitted, disputedOrdinals, observedProcessIds, selection, headingStyle,
+  status, updating = false, loaded, submitted, disputedOrdinals, observedProcessIds, selection, headingStyle,
 }: EvtxDetailContextProps) {
   const visible = useEvtxLayoutStore((s) => s.panels.insights && s.railTab === "details");
   const text = useRailTextColors();
@@ -111,12 +112,13 @@ export function EvtxDetailContext({
     () => visible && ((status === null && submitted.length === 0) || submitted.includes(selection)),
     [visible, status, submitted, selection],
   );
-  const active = showContext && status !== null && centerMs !== null;
-  const { window } = useEvtxCorrelationWindow({
+  const active = showContext && !updating && status !== null && centerMs !== null;
+  const { window: lastWindow, reading } = useEvtxCorrelationWindow({
     status, centerMs, active, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
     expectedTotalItems: status?.totalItems,
     widening: { ...widening, selection },
   });
+  const window = reading ? null : lastWindow;
   const key = sessionKeyOf(status);
   const context = useMemo(
     () => active ? bindDetailContext(
@@ -136,6 +138,7 @@ export function EvtxDetailContext({
   const offsetChanges = context?.rows.some((row) => timeZoneLabel(timeZoneMode, row.timestampMs) !== zone);
   let notice: string | null = null;
   if (centerMs === null) notice = "This record has no usable timestamp and cannot be placed on the timeline.";
+  else if (updating) notice = "Updating event analysis…";
   else if (status === null) notice = "Event analysis is currently unavailable.";
   else if (!context) notice = "Reading context…";
   else if (window?.error) {
@@ -144,9 +147,11 @@ export function EvtxDetailContext({
       : "Could not read context.";
   } else if (!context.nearestProven) notice = "Partial context. Closer entries may be missing.";
   else if (context.rows.length === 0) notice = "No timeline entries in this interval.";
+  else if (context.rows.length === DETAIL_CONTEXT_ROW_CAP) notice = `Showing the nearest ${DETAIL_CONTEXT_ROW_CAP} entries.`;
 
+  const busy = (updating && centerMs !== null) || (active && !context);
   return (
-    <section aria-label={heading} style={{ flexShrink: 0, minWidth: 0, color: text.primary }}>
+    <section aria-label={heading} aria-busy={busy || undefined} style={{ flexShrink: 0, minWidth: 0, color: text.primary }}>
       <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", columnGap: "6px" }}>
         <div style={headingStyle}>{heading}</div>
         {zone !== null && (
