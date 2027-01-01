@@ -257,15 +257,15 @@ function countWindowsEvents(rows: readonly EvtxRecord[], sourceMode: EvtxSourceM
   return sourceMode === "live" ? rows.length : rows.reduce((n, row) => n + Number(isWindowsEvent(row)), 0);
 }
 
-// Count competing occurrences within one timeline read. A later page can replay the same row.
-function repeatedRecordOrdinals(page: EventLogAnalysisTimelinePage | LoadedCorrelationWindow) {
-  const seen = new Set<number>();
+// Timeline readers can replay the same absolute position. Window positions are local to one read.
+function repeatedRecordOrdinals(items: readonly TimelineItem[], offset = 0, positions = new Map<number, number>()) {
   const repeated = new Set<number>();
-  for (const item of page.items) {
+  for (const [index, item] of items.entries()) {
     const ordinal = recordOrdinal(item);
     if (ordinal === undefined) continue;
-    if (seen.has(ordinal)) repeated.add(ordinal);
-    seen.add(ordinal);
+    const first = positions.get(ordinal);
+    if (first === undefined) positions.set(ordinal, offset + index);
+    else if (first !== offset + index) repeated.add(ordinal);
   }
   return repeated;
 }
@@ -482,14 +482,15 @@ export function EventLogWorkspace() {
     if (!currentAnalysis) return null;
     const { status, page, snapshot } = currentAnalysis;
     if (!matchesCorrelationPage(status, page)) return null;
-    const firstPageDisputes = repeatedRecordOrdinals(page);
+    const timelinePositions = new Map<number, number>();
+    const firstPageDisputes = repeatedRecordOrdinals(page.items, page.offset, timelinePositions);
     const owners = new Map<number, OrdinalOwner>();
     const timedLogPositions: TimedLogPositions = new Map();
     const { observedProcessIds } = conflictingOriginIds(
       page.items, page.unplacedPreview, [], undefined, firstPageDisputes, owners, snapshot.records,
       timedLogPositions,
     );
-    return { firstPageDisputes, observedProcessIds, owners, timedLogPositions };
+    return { firstPageDisputes, observedProcessIds, owners, timedLogPositions, timelinePositions };
   }, [currentAnalysis]);
   const linkAnalysis = useMemo(() => {
     if (!currentAnalysis || !firstPageClaims) return null;
@@ -617,7 +618,8 @@ export function EventLogWorkspace() {
     const { snapshot, status } = currentAnalysis;
     // Window rows can disprove placement. Their positive identity claims stay with the link verifier.
     const windowOnly = "windowItems" in page;
-    const claims = repeatedRecordOrdinals(page);
+    const claims = windowOnly ? repeatedRecordOrdinals(page.items)
+      : repeatedRecordOrdinals(page.items, page.offset, firstPageClaims?.timelinePositions);
     // A discarded wider prefix can place a centered record at a different instant.
     if (windowOnly && page.offCenterRecordOrdinals) {
       for (const ordinal of page.offCenterRecordOrdinals) {

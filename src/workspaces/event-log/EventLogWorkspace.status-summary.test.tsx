@@ -2245,6 +2245,88 @@ describe("EventLogWorkspace status summary", () => {
       check();
     });
 
+    it.each([false, true])("checks Details against replayed timeline positions (second position for B: %s)", async duplicate => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const other = synthetic("other", rid(1), rid(4));
+      other.evidence[0].field = "relatedActivityId";
+      const edgesPreview = [...fixtureEdges("exactPair"), other];
+      const records = [1, 2, 3, 4].map(id => ({ ...recordFor(id), processId: 42,
+        activityId: id < 3 ? "x" : id === 4 ? other.key.value : null, relatedActivityId: id === 1 ? other.key.value : null }));
+      const items = records.map(({ id, timestampEpoch, eventRecordIdText, activityId, relatedActivityId, processId }, inputOrdinal) => {
+        const item = eventItem(id, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: eventRecordIdText, activityId, relatedActivityId, processId } };
+      });
+      const sessionId = "00000000-0000-4000-8000-000000000843";
+      const offset = duplicate ? 2 : 1;
+      const publish = (revision: number) => {
+        const result = sessionResult(sessionId, revision);
+        const status = { ...result.status, totalItems: 4, eventItems: 4, totalEdges: edgesPreview.length };
+        const page = { ...status, serializedBytes: 4_096, unplacedPreview: [], coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 } };
+        vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({ ...result, status, initialPage: {
+          ...page, offset: 0, nextOffset: revision === 1 ? offset : null, edgesPreview,
+          items: revision === 1 ? items.slice(0, offset) : items,
+        } });
+        return page;
+      };
+      let page = publish(1);
+      // Both readers see the same absolute positions. Only [A,B] followed by [B,D] repeats B.
+      table.timeline.mockReset().mockResolvedValue({ ...page, offset, nextOffset: null, edgesPreview: [],
+        items: duplicate ? [items[1], items[3]] : items.slice(1) });
+      table.origins.mockReset().mockResolvedValue({ sessionId, revision: 1, offset: 0, occurrenceOffset: 0,
+        nextOffset: null, nextOccurrenceOffset: 0, items: [items[0], items[1], items[3]], notFoundIds: [], omittedBy: null, serializedBytes: 1_024 });
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+        ...page, startMs, endMs, offset: 0, nextOffset: null, items, windowItems: 4, windowItemsBeforeCenter: 0, omittedItems: 0,
+      }));
+      table.visibleRows = 8;
+      vi.useFakeTimers();
+      onTestFinished(() => { table.visibleRows = 0; table.timeline.mockReset(); table.origins.mockReset(); query.mockRestore(); vi.useRealTimers(); });
+      loadFiles(records);
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ groupBy: ["level"], columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+      const layout = useEvtxLayoutStore.getState();
+      layout.setActiveView("table");
+      layout.setRailTab("details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(150);
+      await advance(1_500);
+      expect(table.timeline).toHaveBeenCalledExactlyOnceWith(sessionId, offset, expect.any(Number));
+      table.timeline.mockClear();
+      act(() => layout.setActiveView("grouped"));
+      await advance(150);
+      expect(table.timeline).toHaveBeenCalledExactlyOnceWith(sessionId, offset, expect.any(Number));
+      const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+      fireEvent.click(grid.getByRole("button", { expanded: false }));
+      const linked = grid.getAllByRole("row").filter(row => within(row).queryByText("Linked"))
+        .map(row => within(row).getByTestId("evtx-grouped-item-message").textContent).sort();
+      expect(linked).toEqual(duplicate ? ["message 1", "message 4"] : ["message 1", "message 2", "message 4"]);
+      const check = async (linkedB: boolean) => {
+        await advance(150);
+        await advance(1_500);
+        const details = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(details.getByRole("listitem", { current: true })).toHaveTextContent("message 1");
+        const rows = details.getAllByRole("listitem");
+        expect(rows).toHaveLength(4);
+        expect(rows[1]).toHaveTextContent("message 2");
+        const exact = { name: "Exact link to selected event" };
+        expect(within(rows[3]).getByRole("img", exact)).toBeVisible();
+        if (linkedB) expect(within(rows[1]).getByRole("img", exact)).toBeVisible();
+        else expect.soft(within(rows[1]).queryByRole("img", exact)).toBeNull();
+      };
+      fireEvent.click(grid.getByText("message 1"));
+      await check(!duplicate);
+      if (!duplicate) return;
+      page = publish(2);
+      act(() => useEvtxStore.getState().setSelectedRecordId(null));
+      act(() => useEvtxStore.setState({ records: records.map(row => row.id === 4 ? { ...row } : row) }));
+      await advance(150);
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 2 });
+      act(() => useEvtxStore.getState().setSelectedRecordId(1));
+      await check(true);
+    });
+
     it("shows only the chosen rail chain's submitted members in Table and focuses its tab", async () => {
       const first = recordFor(3);
       const middle = recordFor(4);
