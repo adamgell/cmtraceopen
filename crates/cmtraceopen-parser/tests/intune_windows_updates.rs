@@ -2428,6 +2428,28 @@ fn assert_retry_selector(mut bundle: UpdateEvidenceBundle, known: bool) {
 }
 
 #[test]
+fn a_source_selector_requires_an_exact_case_insensitive_final_component() {
+    let mut bundle = selector_retry_bundle();
+    bundle.setting_reports.remove(0);
+    let uri = bundle.setting_reports[0].setting_uri.take().unwrap();
+    let (parent, selector) = uri.rsplit_once('/').unwrap();
+    for (component, known) in [
+        (selector.to_ascii_lowercase(), true),
+        (format!("{selector}Metadata"), false),
+        (format!("Metadata{selector}"), false),
+        (format!("{selector}/Metadata"), false),
+    ] {
+        bundle.setting_reports[0].setting_uri = Some(format!("{parent}/{component}"));
+        assert_eq!(
+            analyze_fixture(&bundle).policy_chain.state,
+            PolicyChainState::Applied,
+            "{component}"
+        );
+        assert_retry_selector(bundle.clone(), known);
+    }
+}
+
+#[test]
 fn opposing_unsupported_value_markers_cannot_decide_an_applied_report() {
     use cmtraceopen_parser::intune::device::windows::updates::NAMED_UNSUPPORTED_VALUE;
     use PolicyChainState::{Applied, InsufficientEvidence, UnsupportedValue};
@@ -2651,9 +2673,22 @@ fn a_later_informational_selector_preserves_the_applied_choice() {
 fn a_later_capped_applied_selector_can_only_veto_the_earlier_choice() {
     use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
 
+    assert_later_capped_selector(NormalizedSettingOutcome::Applied);
+}
+
+#[test]
+fn a_later_capped_conflict_selector_can_only_veto_the_earlier_choice() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    assert_later_capped_selector(NormalizedSettingOutcome::Conflict);
+}
+
+fn assert_later_capped_selector(
+    outcome: cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome,
+) {
     let mut bundle = selector_retry_bundle();
     let report = &mut bundle.setting_reports[0];
-    report.outcome = NormalizedSettingOutcome::Applied;
+    report.outcome = outcome;
     report.error = None;
     report.context.access_state = IntuneAccessState::Capped;
     report.context.evidence_ref.evidence_id = "capped-selector".into();
@@ -2673,6 +2708,13 @@ fn a_later_capped_applied_selector_can_only_veto_the_earlier_choice() {
         snapshot.policy_chain.state,
         PolicyChainState::InsufficientEvidence
     );
+    assert!(snapshot.policy_chain.conflicts.is_empty());
+    assert!(!snapshot.findings.iter().any(|f| {
+        f.finding_id.starts_with(POLICY_FINDING_PREFIX)
+            && (f.finding_id.ends_with("/applied")
+                || f.finding_id.contains("/conflict/")
+                || f.evidence.contains(&capped))
+    }));
     assert_retry_selector(bundle, false);
 }
 

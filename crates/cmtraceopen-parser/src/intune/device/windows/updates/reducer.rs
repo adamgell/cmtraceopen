@@ -144,8 +144,8 @@ pub fn reduce_bundle(
             exclude_unreadable(&mut input_coverage, &report.context);
         }
 
-        // Excluded failures and disputed or unreadable Applied selectors can
-        // veto a matching success using only their identity and timestamp.
+        // Excluded failures, excluded Conflict selectors and disputed or unreadable
+        // Applied selectors can veto a matching success by identity and timestamp.
         let Some(node) = report
             .setting_uri
             .as_deref()
@@ -158,7 +158,9 @@ pub fn reduce_bundle(
         }
         let signal = match report.outcome {
             NormalizedSettingOutcome::Failed => PolicySignal::DeliveryFailed,
-            NormalizedSettingOutcome::Applied if super::sources::is_source_selector(node) => {
+            NormalizedSettingOutcome::Applied | NormalizedSettingOutcome::Conflict
+                if super::sources::is_source_selector(node) =>
+            {
                 PolicySignal::Informational
             }
             _ => continue,

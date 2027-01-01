@@ -863,10 +863,16 @@ pub fn classify_registry_fact(fact: &UpdateRegistryFact) -> Option<PolicyObserva
 }
 
 pub(super) fn is_source_selector(node: &str) -> bool {
-    let lowered = node.to_ascii_lowercase();
-    POLICY_DRIVEN_SOURCE_VALUES
-        .iter()
-        .any(|candidate| lowered.contains(&candidate.to_ascii_lowercase()))
+    let Some((parent, name)) = node.trim().rsplit_once('/') else {
+        return false;
+    };
+    parent
+        .rsplit('/')
+        .next()
+        .is_some_and(|area| area.eq_ignore_ascii_case("Update"))
+        && POLICY_DRIVEN_SOURCE_VALUES
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name))
 }
 
 /// Interpret a policy *value* as an update source, for the CSP nodes where the
