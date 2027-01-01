@@ -621,6 +621,32 @@ describe("EvtxInsightsRail", () => {
       },
     );
 
+    it("marks and scopes the submitted Windows event past an identical loaded twin", () => {
+      const cited = recordFor(2);
+      const twin = { ...cited, id: 42 };
+      const peer = recordFor(1);
+      const inputRecords = [cited, peer];
+      useEvtxStore.setState({ records: [twin, cited, peer], selectedRecordId: twin.id });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      const data = makeData({ ...positionedPair(), scope: { visibleCount: 2, loadedCount: 3, textLogCount: 0 } });
+      const chains = railChainsFor({ ...data, inputRecords }, true, { missing: false, filtered: true }, null);
+      render(<EvtxInsightsRail summary={null} records={inputRecords} chains={chains} />);
+      const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+      expect(panel.getByRole("article")).not.toHaveAttribute("aria-current");
+      expect(panel.getByRole("article")).not.toHaveAccessibleName(/contains the selected entry/);
+      act(() => useEvtxStore.setState({ selectedRecordId: cited.id }));
+      const card = panel.getByRole("article", { current: true });
+      expect(card).toHaveAccessibleName(/contains the selected entry$/);
+      fireEvent.click(within(card).getByRole("button", { name: /^Show in table:/ }));
+      const scope = useEvtxStore.getState().recordScope;
+      expect(scope?.kind).toBe("chain");
+      expect(scope?.records.size).toBe(2);
+      expect(scope?.records.has(cited)).toBe(true);
+      expect(scope?.records.has(peer)).toBe(true);
+      expect(scope?.records.has(twin)).toBe(false);
+      expect(scope?.counts.ambiguous).toBe(0);
+    });
+
     it("withdraws the selected Chain only when its submitted event is disputed outside the lookup", () => {
       const pair = positionedPair();
       const records = [recordFor(2), recordFor(1)];
