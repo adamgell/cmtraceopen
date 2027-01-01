@@ -160,6 +160,9 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
     expect(chip).toHaveTextContent(label);
     expect(within(chip).getByRole("img", { name: icon })).toBeVisible();
+    const flow = screen.getByText("PRT and session").parentElement;
+    assert.isNotNull(flow);
+    expect(flow.style.borderLeftColor).toBe(chip.style.borderColor);
     const caption = chip.getAttribute("aria-description");
     expect(caption).toBeTruthy();
     if (present) {
@@ -357,6 +360,88 @@ describe("DsregcmdWorkspace fixtures", () => {
       ]);
     },
   );
+
+  it("#865 gives all seven flow cards a neutral frame and a tone accent", () => {
+    seedReady();
+    const { container } = render(<DsregcmdWorkspace />);
+    const flows = container.querySelector<HTMLElement>('[data-dsregcmd-section="flows"]');
+    assert.isNotNull(flows);
+    for (const title of [
+      "Current phase", "Join posture", "Device authentication", "Management",
+      "PRT and session", "NGC readiness", "Capture trust",
+    ]) {
+      const card: HTMLElement | null = within(flows).getByText(title).parentElement;
+      assert.isNotNull(card);
+      expect(card.style.padding).toBe("12px 14px");
+      expect(card.style.borderRadius).toBe("6px");
+      expect(card.style.borderTop).toBe(`1px solid ${tokens.colorNeutralStroke2}`);
+      expect(card.style.borderLeftWidth).toBe("3px");
+    }
+  });
+
+  it.each([true, false])("#865 shares timeline and verdict tones when stalePrt is %s", (stale) => {
+    const result = analysisResult();
+    if (!stale) {
+      result.facts.ssoState.azureAdPrtUpdateTime = result.facts.diagnostics.clientTime;
+      result.derived.prtAgeHours = 0;
+      result.derived.stalePrt = false;
+      result.diagnostics = result.diagnostics.filter((item) => item.id !== "stale-prt");
+    }
+    useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext());
+    const { container } = render(<DsregcmdWorkspace />);
+    const timeline = container.querySelector<HTMLElement>('[data-dsregcmd-section="timeline"]');
+    assert.isNotNull(timeline);
+    const status = within(screen.getByRole("list", { name: "Status" }));
+    const chip = status.getByText("PRT").parentElement;
+    assert.isNotNull(chip);
+    const update = within(timeline).getByText("Azure AD PRT update").parentElement;
+    const reference = within(timeline).getByText("Client reference time").parentElement;
+    assert.isNotNull(update);
+    assert.isNotNull(reference);
+    expect(update.style.backgroundColor).toBe(chip.style.backgroundColor);
+    expect(update.style.borderColor).toBe(chip.style.borderColor);
+    expect(reference.style.backgroundColor).toBe(tokens.colorNeutralBackground3);
+    expect(reference.style.borderColor).toBe(tokens.colorNeutralStroke1);
+    for (const card of [update, reference]) {
+      const dot = card.previousElementSibling?.firstElementChild;
+      assert.instanceOf(dot, HTMLElement);
+      expect(dot.style.width).toBe("8px");
+      expect(dot.style.height).toBe("8px");
+      expect(dot.style.backgroundColor).toBe(card === update ? chip.style.color : tokens.colorNeutralForeground2);
+    }
+    const rail = update.previousElementSibling?.children[1];
+    assert.instanceOf(rail, HTMLElement);
+    expect(rail.style.backgroundColor).toBe(tokens.colorNeutralStroke1);
+    expect(reference.previousElementSibling?.children).toHaveLength(1);
+  });
+
+  it("#865 keeps Timeline, Flows and neutral flow headings readable on their Solarized Dark fill", () => {
+    const previousTheme = useUiStore.getState().themeId;
+    try {
+      useUiStore.setState({ themeId: "solarized-dark" });
+      const result = analysisResult(false);
+      result.facts.deviceDetails.deviceAuthStatus = null;
+      useDsregcmdStore.getState().setResults("AzureAdJoined : YES", result, sourceContext("file"));
+      const { container } = render(<DsregcmdWorkspace />);
+      const flows = container.querySelector<HTMLElement>('[data-dsregcmd-section="flows"]');
+      assert.isNotNull(flows);
+      const { fluentTheme } = getThemeById("solarized-dark");
+      const fill = fluentTheme.colorNeutralBackground3;
+      const foreground = readableOn(fill, fluentTheme.colorNeutralForeground1, 4.5);
+      expect(contrastRatio(foreground, fill)).toBeGreaterThanOrEqual(4.5);
+      for (const heading of [
+        within(flows).getByText("Device authentication"),
+        within(flows).getByText("Flows"),
+        screen.getByText("Timeline"),
+      ]) {
+        expect(heading.parentElement?.style.backgroundColor).toBe(tokens.colorNeutralBackground3);
+        expect(heading).toHaveStyle({ color: foreground });
+      }
+    } finally {
+      cleanup();
+      useUiStore.setState({ themeId: previousTheme });
+    }
+  });
 
   it("keeps the device authentication flow neutral when status is unreported", () => {
     const result = analysisResult(false);

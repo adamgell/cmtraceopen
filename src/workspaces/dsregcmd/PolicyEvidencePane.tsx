@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { tokens } from "@fluentui/react-components";
 import type { FactRow } from "./dsregcmd-formatters";
+import { useDsregcmdPalette } from "./use-dsregcmd-palette";
 
 export function SectionFrame({
   title,
@@ -11,6 +12,7 @@ export function SectionFrame({
   caption: string;
   children: ReactNode;
 }) {
+  const { neutralHeading } = useDsregcmdPalette();
   return (
     <section
       style={{
@@ -22,7 +24,7 @@ export function SectionFrame({
       }}
     >
       <div style={{ padding: "12px 12px", backgroundColor: tokens.colorNeutralBackground3 }}>
-        <div style={{ fontSize: "14px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}>
+        <div style={{ fontSize: "14px", fontWeight: 700, color: neutralHeading }}>
           {title}
         </div>
         <div style={{ marginTop: "4px", fontSize: "12px", color: tokens.colorNeutralForeground3 }}>
@@ -75,33 +77,37 @@ export function FlowBox({
   detail: string;
   tone?: FactRow["tone"];
 }) {
-  const colors = {
-    neutral: { border: tokens.colorNeutralStroke2, background: tokens.colorNeutralCardBackground, text: tokens.colorNeutralForeground1 },
-    good: { border: tokens.colorPaletteGreenBorder2, background: tokens.colorPaletteGreenBackground1, text: tokens.colorPaletteGreenForeground1 },
-    warn: { border: tokens.colorPaletteYellowBorder2, background: tokens.colorPaletteYellowBackground1, text: tokens.colorPaletteMarigoldForeground2 },
-    bad: { border: tokens.colorPaletteRedBorder2, background: tokens.colorPaletteRedBackground1, text: tokens.colorPaletteRedForeground1 },
-  } as const;
-  const palette = colors[tone ?? "neutral"];
+  const { chipStyles, neutralHeading } = useDsregcmdPalette();
+  const palette = chipStyles[tone];
+  const headingColor = tone === "neutral" ? neutralHeading : palette.color;
+  const frame = `1px solid ${tokens.colorNeutralStroke2}`;
 
   return (
     <div
       style={{
         flex: 1,
-        minWidth: "180px",
-        border: `1px solid ${palette.border}`,
-        backgroundColor: palette.background,
-        padding: "12px",
-        borderRadius: "8px",
+        minWidth: "min(180px, 100%)",
+        boxSizing: "border-box",
+        overflowWrap: "anywhere",
+        borderTop: frame,
+        borderRight: frame,
+        borderBottom: frame,
+        borderLeftStyle: "solid",
+        borderLeftWidth: "3px",
+        borderLeftColor: palette.borderColor,
+        backgroundColor: palette.backgroundColor,
+        color: palette.color,
+        padding: "12px 14px",
+        borderRadius: "6px",
       }}
     >
-      <div style={{ fontSize: "12px", fontWeight: 700, color: palette.text }}>
+      <div style={{ fontSize: "12px", fontWeight: 700, color: headingColor }}>
         {title}
       </div>
       <div
         style={{
           marginTop: "6px",
           fontSize: "12px",
-          color: tokens.colorNeutralForeground2,
           lineHeight: 1.5,
         }}
       >

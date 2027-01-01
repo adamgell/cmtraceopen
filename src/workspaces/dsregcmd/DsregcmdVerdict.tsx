@@ -24,7 +24,7 @@ import {
 } from "@fluentui/react-icons";
 import { readableOn } from "../../lib/color-contrast";
 import { getLogListMetrics } from "../../lib/log-accessibility";
-import { getThemeById } from "../../lib/themes";
+import { useDsregcmdPalette } from "./use-dsregcmd-palette";
 import { useUiStore } from "../../stores/ui-store";
 import {
   formatConfidenceLabel,
@@ -77,9 +77,8 @@ export function DsregcmdVerdict({
   onCopySummary, onCopyJson, onStatusExport, onSaveExport, onShowRawInput,
 }: DsregcmdVerdictProps) {
   const exportButton = useRef<HTMLButtonElement>(null);
-  const themeId = useUiStore((s) => s.themeId);
   const fontSize = getLogListMetrics(useUiStore((s) => s.logListFontSize)).fontSize;
-  const { fluentTheme, severityPalette } = getThemeById(themeId);
+  const { chipStyles, fluentTheme } = useDsregcmdPalette();
   const { derived, facts, diagnostics } = result;
   const tone = getVerdictTone(result);
   const topIssue = getTopIssueLine(result);
@@ -96,27 +95,8 @@ export function DsregcmdVerdict({
     : prtAgeHours === null ? "Present · stale"
     : `Present · stale ${Number(prtAgeHours.toFixed(1))} h`;
 
-  // Check the preferred severity colors against the Fluent fills painted below.
-  const success = {
-    ...severityPalette.status.success,
-    background: fluentTheme.colorPaletteGreenBackground1,
-  };
-  const warning = {
-    ...severityPalette.status.warning,
-    ...severityPalette.warning,
-    background: fluentTheme.colorPaletteYellowBackground1,
-  };
-  const warningMark = readableOn(warning.background, warning.foreground, 3);
-  const good = {
-    backgroundColor: tokens.colorPaletteGreenBackground1,
-    borderColor: tokens.colorPaletteGreenBackground3,
-    color: readableOn(success.background, success.foreground, 4.5),
-  };
-  const bad = {
-    backgroundColor: severityPalette.error.background,
-    borderColor: tokens.colorPaletteRedBorder2,
-    color: severityPalette.error.text,
-  };
+  const { good, bad } = chipStyles;
+  const warningMark = chipStyles.warn.borderColor;
   const banner = {
     error: { style: bad, icon: <ErrorCircle24Regular aria-label="Error" /> },
     warning: {
@@ -137,20 +117,6 @@ export function DsregcmdVerdict({
       icon: <Info24Regular aria-label="Neutral" />,
     },
   }[tone];
-  const chipStyles = {
-    good,
-    bad,
-    warn: {
-      backgroundColor: tokens.colorPaletteYellowBackground1,
-      borderColor: warningMark,
-      color: readableOn(warning.background, warning.text, 4.5),
-    },
-    neutral: {
-      backgroundColor: tokens.colorNeutralBackground3,
-      borderColor: tokens.colorNeutralStroke1,
-      color: tokens.colorNeutralForeground2,
-    },
-  };
 
   function chip(
     key: string,
@@ -202,7 +168,7 @@ export function DsregcmdVerdict({
             <div style={{
               marginTop: 4, fontSize: fontSize - 1, lineHeight: 1.5,
               color: tone === "error" ? "inherit"
-                : tone === "warning" ? readableOn(warning.background, fluentTheme.colorNeutralForeground2, 4.5)
+                : tone === "warning" ? readableOn(fluentTheme.colorPaletteYellowBackground1, fluentTheme.colorNeutralForeground2, 4.5)
                 : tokens.colorNeutralForeground2,
             }}>
               <span style={numeric}>

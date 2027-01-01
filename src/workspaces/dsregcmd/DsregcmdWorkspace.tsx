@@ -19,6 +19,7 @@ import {
   type DsregcmdSectionId,
 } from "./dsregcmd-store";
 import { useDsregcmdDerived } from "./use-dsregcmd-derived";
+import { useDsregcmdPalette } from "./use-dsregcmd-palette";
 import { DsregcmdEmptySourceActions } from "./DsregcmdToolbarAction";
 import { DsregcmdEventLogSurface } from "./DsregcmdEventLogSurface";
 import { writeTextOutputFile } from "../../lib/commands";
@@ -185,6 +186,7 @@ export function DsregcmdWorkspace() {
         : "",
     [displayConfidence, displayPhase, result, sourceContext.source?.kind],
   );
+  const { chipStyles } = useDsregcmdPalette();
   const timelineItems = useMemo(
     () => (result ? buildTimelineItems(result.facts, result) : []),
     [result],
@@ -648,24 +650,20 @@ export function DsregcmdWorkspace() {
               style={{ display: "flex", flexDirection: "column", gap: "10px" }}
             >
               {timelineItems.map((item, index) => {
-                const palette =
-                  item.tone === "warn"
-                    ? { line: tokens.colorPaletteMarigoldForeground1, dot: tokens.colorPaletteMarigoldForeground1, card: tokens.colorPaletteYellowBackground1 }
-                    : item.tone === "good"
-                      ? { line: tokens.colorPaletteGreenForeground1, dot: tokens.colorPaletteGreenForeground1, card: tokens.colorPaletteGreenBackground1 }
-                      : { line: tokens.colorNeutralStroke1, dot: tokens.colorNeutralForeground3, card: tokens.colorNeutralBackground3 };
+                const palette = chipStyles[item.tone];
 
                 return (
                   <div
                     key={item.id}
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "20px 1fr",
+                      gridTemplateColumns: "20px minmax(0, 1fr)",
                       gap: "10px",
                       alignItems: "stretch",
                     }}
                   >
                     <div
+                      aria-hidden="true"
                       style={{
                         display: "flex",
                         flexDirection: "column",
@@ -674,10 +672,10 @@ export function DsregcmdWorkspace() {
                     >
                       <div
                         style={{
-                          width: "10px",
-                          height: "10px",
+                          width: "8px",
+                          height: "8px",
                           borderRadius: tokens.borderRadiusCircular,
-                          backgroundColor: palette.dot,
+                          backgroundColor: palette.color,
                           marginTop: "8px",
                         }}
                       />
@@ -686,7 +684,7 @@ export function DsregcmdWorkspace() {
                           style={{
                             flex: 1,
                             width: "2px",
-                            backgroundColor: palette.line,
+                            backgroundColor: tokens.colorNeutralStroke1,
                             marginTop: "4px",
                           }}
                         />
@@ -694,16 +692,16 @@ export function DsregcmdWorkspace() {
                     </div>
                     <div
                       style={{
-                        border: `1px solid ${tokens.colorNeutralStroke2}`,
-                        backgroundColor: palette.card,
+                        border: "1px solid",
+                        ...palette,
                         padding: "10px 12px",
+                        overflowWrap: "anywhere",
                       }}
                     >
                       <div
                         style={{
                           fontSize: "12px",
                           fontWeight: 700,
-                          color: tokens.colorNeutralForeground1,
                         }}
                       >
                         {item.label}
@@ -712,8 +710,6 @@ export function DsregcmdWorkspace() {
                         style={{
                           marginTop: "4px",
                           fontSize: "12px",
-                          color: tokens.colorNeutralForeground2,
-                          wordBreak: "break-word",
                         }}
                       >
                         {item.value}
