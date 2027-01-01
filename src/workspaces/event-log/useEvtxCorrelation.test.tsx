@@ -7,7 +7,7 @@
 import { useLayoutEffect } from "react";
 import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   EventLogAnalysisEdgePage,
   EventLogAnalysisSessionStatus,
@@ -2770,7 +2770,9 @@ describe("items (the Correlation view and the Chains tab)", () => {
     }
   });
 
-  it.each([true, false])("retains an unplaced identity flag observed while edge paging is idle (enabled %s)", async (initiallyEnabled) => {
+  it.each([
+    [true, false], [false, false], [true, true], [false, true],
+  ] as const)("retains an unplaced identity flag observed while edge paging is idle (enabled %s, started active %s)", async (initiallyEnabled, startActive) => {
     const inputRecords = [0, 1, 2, 10_000].map((index, ordinal) => ({
       ...recordFor(index + 1), computer: "HOST", eventId: 100 + index % 50,
       activityId: ordinal === 0 || ordinal === 3 ? "k0" : "k1",
@@ -2778,7 +2780,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     }));
     const initialProps: UseEvtxCorrelationOptions = { ...NONE, enabled: initiallyEnabled };
     const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps });
-    for (const [revision, idle] of [[1, true], [1, false], [2, false]] as const) {
+    for (const [revision, idle] of [[1, true], [1, false], [2, true], [2, false]] as const) {
       const session = new FakeSession({ revision, itemCount: 3, unplacedCount: 1, previewEdges: 0,
         pairs: [[0, 10_000], [1, 2]] });
       const initialPage = session.page();
@@ -2788,12 +2790,36 @@ describe("items (the Correlation view and the Chains tab)", () => {
       const peer = requireFixture(initialPage.unplacedPreview[0]);
       if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
       peer.origin = { ...peer.origin, inputOrdinal: 3, activityId: "k0" };
-      if (idle) peer.origin = { ...peer.origin, identityConflicts: ["activityId"] };
-      rerender(session.props({ enabled: !idle || initiallyEnabled, needItems: !idle, allowEdgePaging: !idle, inputRecords, initialPage }));
+      if (idle && revision === 1) peer.origin = { ...peer.origin, identityConflicts: ["activityId"] };
+      const deps = session.deps();
+      const queryGapSources = vi.fn(requireFixture(deps.queryGapSources));
+      const props = session.props({ inputRecords, initialPage, deps: { ...deps, queryGapSources } });
+      if (startActive && idle && revision === 1) {
+        session.sleepGate = gate();
+        rerender({ ...props, enabled: true, needItems: true, allowEdgePaging: true });
+        await waitFor(() => expect(session.sleeps).toContain(CORRELATION_SETTLE_MS));
+      }
+      rerender({ ...props, enabled: !idle || initiallyEnabled, needItems: !idle,
+        allowEdgePaging: !idle || (startActive && !initiallyEnabled) });
       if (idle) {
         await act(async () => undefined);
+        if (session.sleepGate) {
+          expect.soft(result.current.currentLinkDisputes?.ids).toEqual(new Set(["item-10000"]));
+          act(() => session.sleepGate?.open());
+          await act(async () => undefined);
+        }
+        // Grouped consumes the published IDs even while the correlation model is idle.
+        if (revision === 1) {
+          expect.soft(result.current.currentLinkDisputes?.ids).toEqual(new Set(["item-10000"]));
+          const remember = requireFixture(result.current.rememberLinkConflicts);
+          act(() => remember(new Set(["item-10000"])));
+          expect.soft(result.current.currentLinkDisputes?.ids).toEqual(new Set(["item-10000"]));
+        } else {
+          expect(result.current.currentLinkDisputes?.ids.size ?? 0).toBe(0);
+        }
         expect(session.edgeCalls).toEqual([]);
         expect(session.originCalls).toEqual([]);
+        expect(queryGapSources).not.toHaveBeenCalled();
         expect(result.current.counts).toBeNull();
         continue;
       }
