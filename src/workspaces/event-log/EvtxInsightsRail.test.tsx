@@ -18,7 +18,8 @@ import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from
 import { evtxRailPanelId, evtxViewTabId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { railChainsFor } from "./EvtxRailChains";
-import { T0, eventItem, fixtureEdges, idsOf, makeData, numberOf, recordFor, rid, synthetic, type DataOptions } from "./evtx-correlation-test-fixtures";
+import { originLookup } from "./evtx-origin-scope";
+import { T0, eventItem, fixtureEdges, idsOf, makeCounts, makeData, numberOf, recordFor, rid, synthetic, type DataOptions } from "./evtx-correlation-test-fixtures";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 import { evtxMarkerFileKey } from "./evtx-marker-adapter";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
@@ -184,6 +185,52 @@ describe("EvtxInsightsRail", () => {
       expect(useEvtxCorrelationStore.getState()).toMatchObject({ unplacedOpen: true, selectedChainId: "saved-chain" });
     });
 
+    it.each(["insights", "chains"] as const)(
+      "opens a current unplaced preview despite a budget-limited linked lookup from %s", (railTab) => {
+        const target = { ...recordFor(1), timestamp: "", timestampEpoch: null };
+        const timed = recordFor(2);
+        const input = [timed, target];
+        const placed = eventItem(2, timed.timestampEpoch);
+        const row = { origin: { ...eventItem(1, T0).origin, inputOrdinal: 1 },
+          message: target.message, reason: "missingTimestamp" as const };
+        const preview = { items: [row], total: 1 };
+        useEvtxStore.setState({ records: input, selectedRecordId: target.id });
+        useEvtxLayoutStore.setState({ activeView: "table", railTab });
+        const rail = (list: DataOptions["unplacedList"], stale = false) => {
+          const data = makeData({
+            items: [placed], edges: fixtureEdges("exactPair"), updating: stale, unplacedList: list,
+            unplaced: { scanComplete: false, unplacedListComplete: list === preview,
+              unplacedIds: new Set(list === preview ? [rid(1)] : []) },
+            scan: { state: "incomplete", stoppedBy: "budget", error: null,
+              progress: { checkedIds: 1, totalIds: 2, retainedItems: 1 } },
+          });
+          const chains = railChainsFor({ ...data, inputRecords: input,
+            origins: list === preview ? originLookup([placed], [row]) : null,
+          }, !stale, { missing: false, filtered: false }, line);
+          return <EvtxInsightsRail summary={SUMMARY} records={input} chains={chains}
+            unplacedLine={line} unplacedListUpdating={stale} />;
+        };
+        const { rerender } = render(rail(null));
+        expect(screen.queryByRole("button", review)).toBeNull();
+        rerender(rail({ items: [], total: null }));
+        expect(screen.queryByRole("button", review)).toBeNull();
+        rerender(rail(preview, true));
+        expect(screen.queryByRole("button", review)).toBeNull();
+        rerender(rail(preview));
+        const card = railTab === "chains" ? screen.getByRole("article", { name: "Not placed" })
+          : screen.getByRole("region", { name: "Correlations" });
+        expect(within(card).getByText(line)).toBeVisible();
+        if (railTab === "chains") {
+          expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+          expect(screen.getByRole("article", { name: /, Exact,/ })).not.toHaveAttribute("aria-current");
+        }
+        fireEvent.click(within(card).getByRole("button", review));
+        expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab });
+        expect(useEvtxCorrelationStore.getState()).toMatchObject({ unplacedOpen: true, selectedChainId: "saved-chain" });
+        expect(useEvtxStore.getState().selectedRecordId).toBe(target.id);
+      },
+    );
+
     it("omits the empty card without an unplaced line", () => {
       render(<EvtxInsightsRail summary={SUMMARY} records={records} unplacedLine={null} />);
       expect(screen.queryByRole("region", { name: "Correlations" })).toBeNull();
@@ -346,7 +393,7 @@ describe("EvtxInsightsRail", () => {
         expect(chains.canCount).toBe(false);
         render(<EvtxInsightsRail summary={SUMMARY} records={records} chains={chains} />);
         expect(tab("Insights 1")).toHaveAttribute("aria-selected", "true");
-        expect(tab("Chains")).toBeVisible();
+        expect(tab(mode === "fresh" ? "Chains 1" : "Chains")).toBeVisible();
         const diagnosis = screen.getByRole("region", { name: "Operational diagnosis" });
         expect(within(diagnosis).queryByRole("button", { name: "Open correlation view" })).toBeNull();
         if (mode === "fresh") expect(diagnosis).toHaveTextContent("1 exact · 0 candidate · 0 ambiguous");
@@ -527,6 +574,53 @@ describe("EvtxInsightsRail", () => {
       expect(applied?.counts.unresolved ?? 0).toBe(0);
     });
 
+    it.each(["verified", "duplicate", "incomplete", "disputed", "missing position"])(
+      "marks only a verified unplaced Windows member's chain without adding a timed step (%s)", (mode) => {
+        const pair = positionedPair();
+        const [placed, untimed] = pair.items;
+        if (!placed || untimed?.origin.kind !== "event") throw new Error("Expected the positioned pair");
+        const target = { ...recordFor(1), timestamp: "", timestampEpoch: null };
+        const records = [recordFor(2), target];
+        const { inputOrdinal, ...fields } = untimed.origin;
+        if (inputOrdinal === undefined) throw new Error("Expected the untimed fixture to have an input ordinal");
+        const origin = mode === "missing position" ? fields : untimed.origin;
+        const row = { origin, message: target.message, reason: "missingTimestamp" as const };
+        const rows = mode === "duplicate"
+          ? [row, { ...row, origin: { ...fields, inputOrdinal: 2 } }] : [row];
+        if (mode === "duplicate") records.push({ ...target, id: 42 });
+        const complete = mode !== "incomplete";
+        const data = makeData({
+          ...pair, items: [placed], unplacedList: { items: rows, total: complete ? rows.length : null },
+          unplaced: { scanComplete: true, unplacedListComplete: complete, unplacedIds: new Set([rid(1)]) },
+        });
+        const chains = railChainsFor({ ...data, inputRecords: records,
+          origins: complete ? originLookup([placed], rows) : null,
+          currentDisputedOrdinals: new Set(mode === "disputed" ? [inputOrdinal] : []),
+        }, true, { missing: false, filtered: false }, null);
+        useEvtxStore.setState({ records, selectedRecordId: target.id });
+        useEvtxLayoutStore.setState({ railTab: "chains" });
+        const { rerender } = render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+        const card = () => within(screen.getByRole("tabpanel", { name: /^Chains/ })).getByRole("article");
+        expect(within(card()).getByRole("listitem")).toHaveTextContent(placed.message);
+        if (mode === "verified") {
+          expect(card()).toHaveAttribute("aria-current", "true");
+          expect(card()).toHaveAccessibleName(/, contains the selected entry$/);
+          const disputedOrdinals = new Set([inputOrdinal]);
+          const rail = (input: readonly EvtxRecord[]) => (
+            <EvtxInsightsRail summary={null} records={input} chains={chains} disputedOrdinals={disputedOrdinals} />
+          );
+          // The same ordinal belongs to a different record in the reordered input.
+          rerender(rail([...records].reverse()));
+          expect(card()).toHaveAttribute("aria-current", "true");
+          expect(card()).toHaveAccessibleName(/, contains the selected entry$/);
+          rerender(rail(records));
+          expect(within(card()).getByRole("listitem")).toHaveTextContent(placed.message);
+        }
+        expect(card()).not.toHaveAttribute("aria-current");
+        expect(card()).not.toHaveAccessibleName(/contains the selected entry/);
+      },
+    );
+
     it("withdraws the selected Chain only when its submitted event is disputed outside the lookup", () => {
       const pair = positionedPair();
       const records = [recordFor(2), recordFor(1)];
@@ -582,6 +676,28 @@ describe("EvtxInsightsRail", () => {
         expect(row.getByRole("img", { name: kind })).toHaveTextContent(chip);
         expect(row.getByText(message)).toBeVisible();
       });
+    });
+
+    it("names linked cards and their steps and explains recorded order even without ties", () => {
+      const panel = show({
+        items: [1, 2, 3, 4].map(n => eventItem(n, T0 + n * 1_000)),
+        edges: [synthetic("a", rid(1), rid(2)), synthetic("b", rid(3), rid(4), "candidate"),
+          synthetic("c", rid(4), rid(5), "candidate")],
+      });
+      const exact = panel.getByRole("article", { name: /101 · message 1/ });
+      const candidate = panel.getByRole("article", { name: /103 · message 3/ });
+      expect.soft(exact).toHaveAccessibleName(/\bExact\b/i);
+      expect.soft(exact).toHaveAccessibleName(/2 entries/);
+      expect.soft(exact).not.toHaveAccessibleName(/partial|no loaded timeline position/i);
+      expect.soft(candidate).toHaveAccessibleName(/\bCandidate\b/i);
+      expect.soft(candidate).toHaveAccessibleName(/3 entries/);
+      expect.soft(candidate).toHaveAccessibleName(/partial|1 of 3 entries has no loaded timeline position/i);
+      for (const [card, title] of [[exact, /101 · message 1/], [candidate, /103 · message 3/]] as const) {
+        const steps = within(card).getByRole("list");
+        expect.soft(steps).toHaveAccessibleName(title);
+        expect.soft(steps).toHaveAccessibleName(/recorded time order/i);
+      }
+      expect(panel.getByText(/recorded time order does not imply cause/i)).toBeVisible();
     });
 
     it("renders six steps without reading the seventh message from an assembled chain", () => {
@@ -676,6 +792,28 @@ describe("EvtxInsightsRail", () => {
       expect(card).not.toHaveTextContent("key-00");
     });
 
+    it("states that there are no exact or candidate links when only an ambiguous group was found", () => {
+      const edges = fixtureEdges("group3");
+      const panel = show({ edges, items: idsOf(edges).map(id => eventItem(numberOf(id), T0 + numberOf(id) * 1_000)) });
+      const card = panel.getByRole("article", { name: /^Ambiguous,/i });
+      expect(within(card).getByRole("button", { name: /^Open in correlation view: Ambiguous,/i })).toBeVisible();
+      expect(within(card).queryByRole("button", { name: /^Show in table/ })).toBeNull();
+      expect(panel.getByText(/no exact or candidate links/i)).toBeVisible();
+    });
+
+    it("groups chain articles in a named list with the strongest first", () => {
+      const edges = [...fixtureEdges("secondaryPair", 10), ...fixtureEdges("pairAndGroupDisjoint")];
+      const panel = show({ edges, items: idsOf(edges).map(id => eventItem(numberOf(id), T0 + numberOf(id) * 1_000)) });
+      expect(panel.queryByText(/no exact or candidate links/i)).toBeNull();
+      const list = panel.getByRole("list", { name: /chains.*strongest first/i });
+      const rows = within(list).getAllByRole("listitem").filter(row => within(row).queryByRole("article") !== null);
+      expect(rows.map(row => within(row).getByRole("article"))).toEqual([
+        panel.getByRole("article", { name: /, Exact,/i }),
+        panel.getByRole("article", { name: /, Candidate,/i }),
+        panel.getByRole("article", { name: /^Ambiguous,/i }),
+      ]);
+    });
+
     it("withholds steps for ambiguous, blocked, unsupported and unpositioned rows", () => {
       const edges = [
         ...fixtureEdges("pairAndGroupDisjoint").map((edge) => edge.strength === "exact" ? { ...edge, evidence: [] } : edge),
@@ -724,7 +862,8 @@ describe("EvtxInsightsRail", () => {
       const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
       const card = panel.getByRole("article", { name: `${badge}, ${target.title}` });
       const exactTitle = sameTitle ? target.title : "199 · message 99";
-      const exact = panel.getByRole("article", { name: `${exactTitle}, contains the selected entry` });
+      const exact = panel.getByRole("article", { current: true });
+      expect(exact).toHaveAccessibleName(`${exactTitle}, Exact, 2 entries, contains the selected entry`);
       expect(exact).toHaveAttribute("aria-current", "true");
       expect(card).not.toHaveAttribute("aria-current");
       act(() => useEvtxStore.setState({ selectedRecordId: only }));
@@ -750,6 +889,32 @@ describe("EvtxInsightsRail", () => {
       }
     });
 
+    function expectLookupProgress(panel: HTMLElement, view: "table" | "correlation", checkedIds: number) {
+      expect(panel).toHaveAttribute("aria-busy", "true");
+      const phrase = screen.getByText(/Looking up/i);
+      expect(phrase.textContent).toBe("Looking up timeline origins...");
+      const count = screen.getByText(/^\d+ of 2$/);
+      expect(count.textContent).toBe(`${checkedIds} of 2`);
+      for (const part of [phrase, count]) {
+        expect(part).toBeVisible();
+        expect(isInaccessible(part)).toBe(false);
+        expect(part.closest('[aria-busy="true"]')).toBeNull();
+      }
+      const live = '[aria-live]:not([aria-live="off"]), [role="status"], [role="alert"], [role="log"], output';
+      expect(count.closest(live)).toBeNull();
+      if (view === "correlation") {
+        expect(screen.queryByRole("status")).toBeNull();
+        expect(phrase.closest(live)).toBeNull();
+        return null;
+      }
+      const status = screen.getByRole("status");
+      expect(status).toBeVisible();
+      expect(status).toContainElement(phrase);
+      expect(status.textContent).toBe("Looking up timeline origins...");
+      expect(status.getAttribute("aria-live") ?? "polite").toBe("polite");
+      return status;
+    }
+
     function pairRail() {
       const records = [recordFor(2), recordFor(1)];
       useEvtxStore.setState({ records });
@@ -762,12 +927,68 @@ describe("EvtxInsightsRail", () => {
       return { data, rail };
     }
 
-    it.each(["build", "read", "stale"] as const)("offers Chains Retry only for a current failure (%s)", async (mode) => {
+    it.each(["current", "stale"])("shows replacement lookup progress only for current inputs while retaining older detail (%s counts)", (mode) => {
+      const { data } = pairRail();
+      useEvtxLayoutStore.setState({ activeView: "table" });
+      const chains = railChainsFor({
+        ...data, stage: "scanning", updating: true,
+        counts: makeCounts({ ...positionedPair(), builtFor: "session:2", updating: mode === "stale" }),
+        nextScan: { state: "running", stoppedBy: null, error: null,
+          progress: { checkedIds: 1, totalIds: 2, retainedItems: 0 } },
+      }, false, { missing: false, filtered: false }, null);
+      render(<EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />);
+      const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
+      expect(within(panel).queryByRole("article")).toBeNull();
+      expect(within(panel).queryByRole("button")).toBeNull();
+      if (mode === "current") {
+        expectLookupProgress(panel, "table", 1);
+      } else {
+        expect(panel).not.toHaveAttribute("aria-busy", "true");
+        expect(screen.queryByText(/Looking up/i)).toBeNull();
+        expect(screen.queryByText(/^\d+ of 2$/)).toBeNull();
+        expect(screen.getByRole("status")).toHaveTextContent(/^Updating correlation\.\.\.$/);
+      }
+    });
+
+    it.each(["table", "correlation"] as const)("keeps lookup counts out of live regions and clears progress when items arrive (%s)", (view) => {
+      const { data, rail } = pairRail();
+      useEvtxLayoutStore.setState({ activeView: view });
+      const page = (checkedIds: number) => {
+        const scanning = makeData({
+          items: [], edges: positionedPair().edges, hasItems: false, stage: "scanning", scan: { state: "idle" },
+          nextScan: { state: "running", stoppedBy: null, error: null,
+            progress: { checkedIds, totalIds: 2, retainedItems: 0 } },
+        });
+        scanning.inputRecords = data.inputRecords;
+        const chains = railChainsFor(scanning, true, { missing: false, filtered: false }, null);
+        return <EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />;
+      };
+      const { rerender } = render(page(1));
+      const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
+      const status = expectLookupProgress(panel, view, 1);
+      expect(screen.queryByText(/Reading correlation edges/i)).toBeNull();
+      expect(within(panel).queryByRole("button", { name: "Retry" })).toBeNull();
+      rerender(page(2));
+      expect(expectLookupProgress(panel, view, 2)).toBe(status);
+      rerender(rail(true));
+      expect(panel).not.toHaveAttribute("aria-busy", "true");
+      expect(screen.queryByText(/Looking up/i)).toBeNull();
+      expect(screen.queryByText(/^\d+ of 2$/)).toBeNull();
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(within(panel).getByRole("article")).toBeVisible();
+    });
+
+    it.each(["build", "read", "budget", "stale"] as const)("offers Chains Retry only for a current interruption (%s)", async (mode) => {
       const { UNAVAILABLE_CORRELATION } = await import("./useEvtxCorrelation");
       const { data } = pairRail();
       const retry = vi.fn(() => document.activeElement);
       const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
-      const interrupted = { ...data, retry, edges: { ...data.edges, complete: false, error: "Edge read failed" } };
+      const pair = positionedPair();
+      const interrupted = mode === "budget" ? { ...makeData({
+        ...pair, items: pair.items.slice(0, 1), retry, unplaced: { scanComplete: false },
+        scan: { state: "incomplete", stoppedBy: "budget", error: null,
+          progress: { checkedIds: 1, totalIds: 2, retainedItems: 1 } },
+      }), inputRecords: data.inputRecords } : { ...data, retry, edges: { ...data.edges, complete: false, error: "Edge read failed" } };
       const rail = (state: typeof UNAVAILABLE_CORRELATION) => {
         const chains = railChainsFor(state, state.builtFor !== null && !state.updating, { missing: false, filtered: false }, null);
         return <EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />;
@@ -781,6 +1002,7 @@ describe("EvtxInsightsRail", () => {
         expect(retry).not.toHaveBeenCalled();
         return;
       }
+      expect(panel).not.toHaveAttribute("aria-busy", "true");
       const button = within(panel).getByRole("button", action);
       button.focus();
       expect(button).toHaveFocus();

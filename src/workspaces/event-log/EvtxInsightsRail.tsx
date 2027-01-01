@@ -135,6 +135,7 @@ export function EvtxInsightsRail({
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
   const railVisible = useEvtxLayoutStore((s) => s.panels.insights);
+  const correlationActive = useEvtxLayoutStore((s) => s.activeView === "correlation");
   const storeRecords = useEvtxStore((s) => s.records);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const selectedRecord = useMemo(
@@ -161,10 +162,17 @@ export function EvtxInsightsRail({
   }, [isLoading, railTab, selectedRecordId, setRailTab]);
 
   const activeTab = railTab;
+  const chainsActive = railVisible && activeTab === "chains";
+  const lookup = chainsActive ? chains?.lookup : null;
   const data = chains?.data;
   const counts = data?.counts;
   const awaitingItems = data?.stage === "edgesOnly" || data?.stage === "scanning";
   const budgetLimited = data?.stage === "ready" && data.scan.state === "incomplete" && data.scan.stoppedBy === "budget";
+  // The first-page unplaced list is independent of the linked-item lookup budget.
+  const reviewBlocked = unplacedListUpdating || (budgetLimited && (
+    !chains?.model || data.updating || data.inputRecords !== records || Boolean(error) ||
+    (data.unplacedList?.total ?? 0) <= 0
+  ));
   // Complete edge counts can precede the list or outlive a budget-limited item scan.
   const summaryModel = awaitingItems ||
     (budgetLimited && chains?.model != null && !data.updating && data.scan.error === null && counts?.builtFor === data.builtFor)
@@ -172,8 +180,9 @@ export function EvtxInsightsRail({
       counts.edges.error === null && counts.model.edgeInputComplete &&
       !counts.gaps.global && !counts.gaps.previewCut ? counts.model : null
     : chains?.canCount ? chains.model : null;
-  const earlyLinks = awaitingItems && summaryModel ? summaryModel.counts.exact + summaryModel.counts.candidate : 0;
-  const chainCount = earlyLinks > 0 ? earlyLinks : chains?.count ?? null;
+  const summaryLinks = (awaitingItems || budgetLimited) && summaryModel
+    ? summaryModel.counts.exact + summaryModel.counts.candidate : 0;
+  const chainCount = summaryLinks > 0 ? summaryLinks : chains?.count ?? null;
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
@@ -361,7 +370,8 @@ export function EvtxInsightsRail({
           summary={shownSummary}
           chainCounts={sameSummary && summaryModel && summaryModel.totalCount > 0 ? summaryModel.counts : null}
           unplacedLine={unplacedLine}
-          unplacedListUpdating={unplacedListUpdating || budgetLimited}
+          unplacedListUpdating={reviewBlocked}
+          canOpenCorrelation={!budgetLimited}
           records={insightsActive ? shown?.records : undefined}
           chartRecords={cardRecords}
           updating={updating}
@@ -380,19 +390,30 @@ export function EvtxInsightsRail({
           activeEventId={activeEventId}
         />
       </div>
-      {railVisible && activeTab === "chains" && (
+      {lookup && (
+        <div style={{ color: railText.secondary, padding: "12px 12px 0", overflowWrap: "anywhere" }}>
+          <span role={correlationActive ? undefined : "status"}>Looking up timeline origins...</span>{" "}
+          {lookup.progress !== null && (
+            <span style={{ fontFamily: tokens.fontFamilyNumeric, fontVariantNumeric: "tabular-nums" }}>
+              {lookup.progress.checkedIds.toLocaleString()} of {lookup.progress.totalIds.toLocaleString()}
+            </span>
+          )}
+        </div>
+      )}
+      {chainsActive && (
         <div
           role="tabpanel"
           id={evtxRailPanelId("chains")}
           aria-labelledby={evtxRailTabId("chains")}
+          aria-busy={lookup ? true : undefined}
           tabIndex={0}
           style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "12px", overflowWrap: "anywhere" }}
         >
           <EvtxRailChains
             chains={chains}
             selectedRecord={selectedRecord ?? null}
-            disputedOrdinals={shownDisputes}
-            canReviewUnplaced={!updating && !error && !data?.updating && !unplacedListUpdating && !budgetLimited}
+            disputedOrdinals={data?.inputRecords === records ? disputedOrdinals : undefined}
+            canReviewUnplaced={!updating && !error && !data?.updating && !reviewBlocked}
           />
         </div>
       )}
