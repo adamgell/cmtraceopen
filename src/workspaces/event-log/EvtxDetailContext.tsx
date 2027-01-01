@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, type CSSProperties } from "react";
 import { Link, tokens } from "@fluentui/react-components";
 import { ArrowRight12Regular, Link12Regular } from "@fluentui/react-icons";
-import type { PublishedWindowStatus } from "./evtx-correlation-window";
+import type { LoadedCorrelationWindow, PublishedWindowStatus } from "./evtx-correlation-window";
 import { useUiStore } from "../../stores/ui-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EvtxKindChip } from "./EvtxKindChip";
@@ -16,12 +16,11 @@ import {
   DETAIL_CONTEXT_HALF_WIDTH_MS,
   detailContextWidening,
 } from "./evtx-detail-context-model";
-import { hasUsableTimestamp } from "./evtx-filter";
 import { chipForOriginKind } from "./evtx-kind-chip-value";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useRailTextColors } from "./evtx-rail-text";
 import { useEvtxStore } from "./evtx-store";
-import { formatClock, timeZoneLabel } from "./evtx-time";
+import { formatClock, submittedEventTime, timeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
 import { supportedEndpointRows } from "./evtx-correlation-chains";
@@ -30,6 +29,7 @@ import { useEvtxCorrelationData } from "./useEvtxCorrelation";
 import { useEvtxCorrelationWindow } from "./useEvtxCorrelationWindow";
 
 export const DetailLinkDemand = createContext<{
+  observeWindow: (window: LoadedCorrelationWindow) => void;
   request: (selectedId: string, peers: ReadonlySet<string>) => (() => void) | undefined;
   key: string | null;
   submitted: readonly EvtxRecord[];
@@ -70,6 +70,10 @@ export function useWindowLinks(
 ) {
   const demand = useContext(DetailLinkDemand);
   const preview = demand && demand.key === window?.sessionKey && demand.submitted === submitted ? demand.preview : undefined;
+  const observeWindow = context && preview ? demand?.observeWindow : undefined;
+  useEffect(() => {
+    if (window?.items.length && window.windowItems !== null) observeWindow?.(window);
+  }, [observeWindow, window]);
   const correlation = useEvtxCorrelationData();
   const counts = correlation.counts;
   const edges = preview ? demand?.edgePreview : undefined;
@@ -102,7 +106,7 @@ export function EvtxDetailContext({
   const visuals = useEvtxVisualTokens();
   const sizes = correlationSizes(useUiStore((s) => s.logListFontSize));
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
-  const centerMs = hasUsableTimestamp(selection) ? selection.timestampEpoch : null;
+  const centerMs = submittedEventTime(selection);
   const showContext = useMemo(
     () => visible && ((status === null && submitted.length === 0) || submitted.includes(selection)),
     [visible, status, submitted, selection],

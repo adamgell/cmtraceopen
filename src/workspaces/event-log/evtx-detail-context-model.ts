@@ -7,6 +7,7 @@ import {
 import { trimUnicodeWhitespace } from "../../lib/bounded-utf8";
 import type { CorrelationEvidenceRow } from "./evtx-correlation-chains";
 import { normalizedProvenance } from "./evtx-origin-text";
+import { instant, submittedEventTime } from "./evtx-time";
 import { archiveRecordForEvidence } from "./evtx-insights-data";
 import { archivedIdentityMatches, buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
@@ -134,28 +135,6 @@ function identityValue(field: (typeof LINK_IDENTITY_FIELDS)[number] | "scope", r
   }
   const value = text.replace(/\.+$/u, "");
   return normalizedProvenance(value) === null ? null : value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-}
-
-// Keep fractional digits separate because Date truncates sub-milliseconds.
-function instant(raw: string) {
-  const text = trimUnicodeWhitespace(raw);
-  const wmi = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{6})([+-]\d{3})$/;
-  const offset = Number(wmi.exec(text)?.[8] ?? 0);
-  const iso = text.replace(wmi, "$1-$2-$3T$4:$5:$6.$7Z");
-  const m = /^(\d{4}-\d\d-\d\d)[Tt]((?:[01]\d|2[0-3]):[0-5]\d):([0-5]\d|60)(?:\.(\d{1,9})0*)?([Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(iso);
-  if (!m || m[5] === "-00:00") return null;
-  const day = Date.parse(m[1]);
-  if (!Number.isFinite(day) || !new Date(day).toISOString().startsWith(m[1])) return null;
-  // Both offset formats use whole minutes. Preserve second 60 outside Date.
-  const minute = Date.parse(m[1] + "T" + m[2] + ":00" + m[5].toUpperCase());
-  return Number.isFinite(minute) ? (minute - offset * 60000) + "/" + m[3] + "/" + (m[4] ?? "").replace(/0+$/, "") : null;
-}
-
-export function submittedEventTime(record: EvtxRecord) {
-  if (record.timestampEpoch !== null) return record.timestampEpoch;
-  const text = trimUnicodeWhitespace(record.timestamp);
-  const time = instant(text) === null ? NaN : Date.parse(text);
-  return Number.isFinite(time) ? time : null;
 }
 
 function sameWindowOccurrence(a: TimelineItem, b: TimelineItem) {
@@ -495,7 +474,7 @@ export function bindWindowSelection(
   observedProcessIds?: ReadonlyMap<number, number>,
 ) {
   if (!window || window.sessionKey !== sessionKey || !selectedRecord ||
-    selectedRecord.timestampEpoch !== window.centerMs) return null;
+    submittedEventTime(selectedRecord) !== window.centerMs) return null;
   const index = buildOriginIndex(loaded, submitted);
   const ordinal = submitted.indexOf(selectedRecord);
   if (!index.has(selectedRecord) || ordinal < 0) return null;

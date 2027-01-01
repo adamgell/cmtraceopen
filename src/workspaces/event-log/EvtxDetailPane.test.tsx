@@ -536,6 +536,81 @@ describe("EvtxDetailPane rail layout", () => {
     }
   });
 
+  it.each(["verified", "disputed", "different time"])("centers Details on a Windows event with only a UTC timestamp (%s)", async mode => {
+    const { eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const first = recordFor(1);
+    const selected = recordFor(2);
+    const center = selected.timestampEpoch;
+    const records = [first, { ...selected, timestamp: new Date(center).toISOString(), timestampEpoch: null }];
+    const items = [eventItem(1, first.timestampEpoch), eventItem(2, mode === "different time" ? center + 1 : center)]
+      .map((item, inputOrdinal) => {
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: 2 };
+    useEvtxStore.setState({ records, selectedRecordId: selected.id });
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => ({
+        ...status, sessionId, startMs, endMs, items, offset: 0, nextOffset: null,
+        windowItems: 2, windowItemsBeforeCenter: 1, omittedItems: 0, serializedBytes: 1_024,
+      }),
+    );
+    vi.useFakeTimers();
+    try {
+      render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status}
+        disputedOrdinals={new Set(mode === "disputed" ? [1] : [])} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(query).toHaveBeenLastCalledWith(status.sessionId, center - 300_000, center + 300_000, expect.any(Number));
+      const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+      expect(context.getAllByRole("listitem")).toHaveLength(2);
+      if (mode === "verified") {
+        const current = context.getByRole("listitem", { current: true });
+        expect(current).toHaveTextContent(selected.message);
+        expect(within(current).getByText("0 ms")).toBeVisible();
+      } else {
+        expect(context.queryByRole("listitem", { current: true })).toBeNull();
+        expect(context.getByText(/selected record could not be identified/i)).toBeVisible();
+      }
+      expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+    } finally {
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["untimed event", ""],
+    ["unknown offset", RECORD.timestamp.replace("Z", "-00:00")],
+    ["invalid calendar date", "2026-02-30T12:00:00Z"],
+    ["archived log line", RECORD.timestamp],
+  ])("keeps general navigation without a context read for a null epoch and %s", async (kind, timestamp) => {
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const archive: Partial<EvtxRecord> = kind === "archived log line" ? {
+      originKind: "log", eventId: 0, eventRecordIdText: "42", eventData: [{ name: "Line", value: "42" }], rawXml: "",
+    } : {};
+    const records = [{ ...RECORD, ...archive, timestamp, timestampEpoch: null }];
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: 1 };
+    useEvtxStore.setState({ records, selectedRecordId: RECORD.id });
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockRejectedValue(new Error("Unexpected read"));
+    vi.useFakeTimers();
+    try {
+      render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(query).not.toHaveBeenCalled();
+      const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+      expect(context.getByText(/no usable timestamp/i)).toBeVisible();
+      expect(context.queryByRole("listitem")).toBeNull();
+      expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+      const open = context.getByRole("button", { name: "Open full correlation timeline" });
+      expect(open).toBeEnabled();
+      expect(open).not.toHaveAttribute("aria-disabled", "true");
+    } finally {
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("reports a context read error when the window contradicts the published session total", async () => {
     const { recordFor } = await import("./evtx-correlation-test-fixtures");
     const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");

@@ -689,6 +689,24 @@ describe("a reply that arrives after the load was superseded is never returned",
   });
 });
 
+it.each([
+  ["1970-01-01T00:00:00Z", true, false],
+  ["1970-01-01T00:00:00Z", false, true],
+  ["2026-02-30T12:00:00Z", true, true],
+  ["2026-02-30T12:00:00Z", false, false],
+] as const)("checks event text %s without an epoch (placed: %s, disputed: %s)", (timestamp, placed, veto) => {
+  const submitted = [{ ...recordFor(1), computer: "HOST", eventId: 100, timestampEpoch: null, timestamp }];
+  const item = itemAt(0);
+  if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+  item.origin.inputOrdinal = 0;
+  const row = { origin: item.origin, message: item.message, reason: "missingTimestamp" as const };
+  const disputed = new Set<number>();
+  const result = conflictingOriginIds(placed ? [item] : [], placed ? [] : [row], [], undefined, disputed, undefined, submitted);
+  expect(disputed.has(0)).toBe(veto);
+  expect(result.disputedIds.has(item.origin.stableId)).toBe(veto);
+  expect(result.disputedRows.has(row)).toBe(!placed && veto);
+});
+
 it.each([[0, 41], [41, 0]])("remembers placed PID %i across a missing PID before %i", (first, last) => {
   const owners = new Map<number, OrdinalOwner>();
   const disputed = new Set<number>();

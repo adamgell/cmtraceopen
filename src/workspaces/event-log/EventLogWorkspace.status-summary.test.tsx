@@ -1233,6 +1233,110 @@ describe("EventLogWorkspace status summary", () => {
       check(true);
     });
 
+    it.each([
+      [null, false], ["initial page", false], ["first window", false], ["wider prefix", false],
+      [null, true], ["initial page", true], ["first window", true],
+    ] as const)("checks the initial page against a recovered Details timestamp with Links hidden (shifted source: %s, twins: %s)", async (shift, twins) => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const first = recordFor(1);
+      const second = recordFor(2);
+      const selected = { ...second, timestamp: new Date(second.timestampEpoch).toISOString(), timestampEpoch: null };
+      const extra = twins ? [{ ...second, id: 3, message: recordFor(3).message }] : [];
+      let probing = shift === "wider prefix";
+      const older = probing ? [3, 4].map((id, i) => ({
+        ...recordFor(id), timestampEpoch: second.timestampEpoch - 12_000 + i * 1_000,
+      })) : [];
+      const items = [...older, first, second, ...extra].map((record, inputOrdinal) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch, "info", record.message);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText } };
+      });
+      const sessionId = "00000000-0000-4000-8000-000000000843";
+      const shifted = twins
+        ? [items[0], items[1], { ...items[2], origin: items[1].origin }]
+        : items.map((item, i) => i === 1 ? { ...item, timestampMs: item.timestampMs + 1 } : item);
+      const publish = (revision: number) => {
+        const result = sessionResult(sessionId, revision);
+        const status = { ...result.status, totalItems: items.length, eventItems: items.length };
+        const preview = shift === "initial page" && revision === 1 ? shifted : items;
+        vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: null, serializedBytes: 1_024, items: preview, edgesPreview: [],
+            unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          },
+        });
+        return status;
+      };
+      let status = publish(1);
+      let windowRows = shift === "first window" ? shifted : items;
+      const continuation = probing ? vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryTimelinePage")
+        .mockRejectedValue(new Error("Window continuation failed")) : null;
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+        async (_, startMs, endMs) => {
+          const rows = windowRows.filter(item => item.timestampMs >= startMs && item.timestampMs <= endMs);
+          const wider = probing && rows.length === items.length;
+          return {
+            ...status, startMs, endMs, offset: windowRows.filter(item => item.timestampMs < startMs).length,
+            items: wider ? [{ ...items[older.length + 1], timestampMs: items[0].timestampMs }] : rows,
+            nextOffset: wider ? 1 : null, windowItems: rows.length, omittedItems: wider ? rows.length - 1 : 0,
+            windowItemsBeforeCenter: rows.filter(item => item.timestampMs < (startMs + endMs) / 2).length, serializedBytes: 1_024,
+          };
+        },
+      );
+      vi.useFakeTimers();
+      onTestFinished(() => { continuation?.mockRestore(); query.mockRestore(); vi.useRealTimers(); });
+      table.origins.mockReset();
+      loadFiles([...older, first, selected, ...extra]);
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ selectedRecordId: 2, columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+      useEvtxLayoutStore.getState().setRailTab("details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const check = (current: number | null) => {
+        const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        const shown = context.getAllByRole("listitem");
+        expect(shown).toHaveLength(probing ? items.length - older.length : items.length);
+        const rows = shown.slice(probing ? 0 : older.length);
+        expect(rows[0]).toHaveTextContent(first.message);
+        expect(rows[1]).toHaveTextContent(second.message);
+        if (twins) expect(rows[2]).toHaveTextContent(extra[0].message);
+        if (current !== 1) {
+          expect(within(rows[1]).getByText(!twins && windowRows === shifted ? "+1 ms" : "0 ms")).toBeVisible();
+          if (twins) expect(within(rows[2]).getByText("0 ms")).toBeVisible();
+        }
+        expect.soft(context.queryByRole("listitem", { current: true })).toBe(current === null ? null : rows[current - 1]);
+        if (current === null) expect.soft(context.queryByText("Selected")).toBeNull();
+        expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+      };
+      await advance(150);
+      await advance(1_500);
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      if (continuation) {
+        expect(query.mock.calls.map(([, start, end]) => (end - start) / 2)).toEqual([5_000, 30_000]);
+        expect(continuation).toHaveBeenCalledWith(sessionId, 1, 3);
+        expect(screen.getByText(/Partial context. The read failed/)).toBeVisible();
+      }
+      check(shift ? null : 2);
+      probing = false;
+      windowRows = items;
+      for (const id of twins ? [1, 2, 3] : [1, 2]) {
+        act(() => useEvtxStore.getState().setSelectedRecordId(id));
+        await advance(1_500);
+        check(shift && id === 2 ? null : id);
+      }
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 1 });
+      expect(table.origins).not.toHaveBeenCalled();
+      if (!shift) return;
+      status = publish(2);
+      act(() => useEvtxStore.getState().setSelectedRecordId(null));
+      act(() => useEvtxStore.setState({ records: [...older, { ...first }, selected, ...extra] }));
+      await advance(150);
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 2 });
+      act(() => useEvtxStore.getState().setSelectedRecordId(2));
+      await advance(1_500);
+      check(2);
+    });
+
     it.each([false, true])("marks only backed direct peers in Details with Table Links hidden (filtered: %s)", async (filtered) => {
       const { T0, synthetic } = await import("./evtx-correlation-test-fixtures");
       const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");

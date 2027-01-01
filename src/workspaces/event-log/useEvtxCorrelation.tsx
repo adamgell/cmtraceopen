@@ -77,7 +77,8 @@ import {
   UNKNOWN_CORRELATION_GAPS,
   type CorrelationGaps,
 } from "./evtx-correlation-gaps";
-import { citedLinkClaims, consistentLinkIdentity, rememberPositionClaim, rememberSubmittedConflicts, submittedEventTime, type PositionClaim } from "./evtx-detail-context-model";
+import { citedLinkClaims, consistentLinkIdentity, rememberPositionClaim, rememberSubmittedConflicts, type PositionClaim } from "./evtx-detail-context-model";
+import { submittedEventTime } from "./evtx-time";
 import { linkPartnerCounts } from "./evtx-origin-links";
 import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { originLookup, withholdDisputedOrigins, type OriginLookup } from "./evtx-origin-scope";

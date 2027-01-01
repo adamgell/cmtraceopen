@@ -15,6 +15,32 @@
  * answer.
  */
 
+import { trimUnicodeWhitespace } from "../../lib/bounded-utf8";
+import type { EvtxRecord } from "./types";
+
+// Keep fractional digits separate because Date truncates sub-milliseconds.
+export function instant(raw: string) {
+  const text = trimUnicodeWhitespace(raw);
+  const wmi = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{6})([+-]\d{3})$/;
+  const offset = Number(wmi.exec(text)?.[8] ?? 0);
+  const iso = text.replace(wmi, "$1-$2-$3T$4:$5:$6.$7Z");
+  const m = /^(\d{4}-\d\d-\d\d)[Tt]((?:[01]\d|2[0-3]):[0-5]\d):([0-5]\d|60)(?:\.(\d{1,9})0*)?([Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(iso);
+  if (!m || m[5] === "-00:00") return null;
+  const day = Date.parse(m[1]);
+  if (!Number.isFinite(day) || !new Date(day).toISOString().startsWith(m[1])) return null;
+  // Both offset formats use whole minutes. Preserve second 60 outside Date.
+  const minute = Date.parse(m[1] + "T" + m[2] + ":00" + m[5].toUpperCase());
+  return Number.isFinite(minute) ? (minute - offset * 60000) + "/" + m[3] + "/" + (m[4] ?? "").replace(/0+$/, "") : null;
+}
+
+export function submittedEventTime(record: EvtxRecord) {
+  if (record.timestampEpoch !== null) return Number.isFinite(record.timestampEpoch) ? record.timestampEpoch : null;
+  if (record.originKind === "log") return null;
+  const text = trimUnicodeWhitespace(record.timestamp);
+  const time = instant(text) === null ? NaN : Date.parse(text);
+  return Number.isFinite(time) ? time : null;
+}
+
 /** Which clock event times are shown in. */
 export type EvtxTimeZoneMode = "local" | "utc";
 
