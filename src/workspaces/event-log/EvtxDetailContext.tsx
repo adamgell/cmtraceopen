@@ -137,7 +137,6 @@ export function EvtxDetailContext({
       : "Could not read context.";
   } else if (!context.nearestProven) notice = "Partial context. Closer entries may be missing.";
   else if (context.rows.length === 0) notice = "No timeline entries in this interval.";
-  else if (context.selected === null) notice = "The selected record could not be identified in this window.";
 
   return (
     <section aria-label={heading} style={{ flexShrink: 0, minWidth: 0, color: text.primary }}>
@@ -148,6 +147,9 @@ export function EvtxDetailContext({
         </span>
       </div>
       {notice && <div style={{ color: text.secondary }}>{notice}</div>}
+      {context && context.rows.length > 0 && context.selected === null && (
+        <div style={{ color: text.secondary }}>The selected record could not be identified in this window.</div>
+      )}
       {disclosure && <div style={{ color: text.secondary }}>{disclosure.strengthNote}</div>}
       {disclosure?.textLogNote && <div style={{ color: text.secondary }}>{disclosure.textLogNote}</div>}
       {context && context.rows.length > 0 && (

@@ -486,6 +486,56 @@ describe("EvtxDetailPane rail layout", () => {
     }
   });
 
+  it.each([
+    [false, false], [true, false], [false, true], [true, true],
+  ] as const)("reports selection identity independently of partial context (failed continuation: %s, identified: %s)", async (failed, identified) => {
+    const { T0, eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
+    const reader = await import("./evtx-correlation-window");
+    const { loadCorrelationWindow, DEFAULT_CORRELATION_WINDOW_DEPS } = reader;
+    const records = [0, 0, 1_000, 2_000].map((offset, id) => ({
+      ...recordFor(id === 0 ? 1 : id), id, timestampEpoch: T0 + offset,
+    }));
+    const items = records.slice(0, 3).map((row) => {
+      const item = eventItem(row.eventRecordId, row.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      // The two center rows compete for the selected ordinal only when identity is ambiguous.
+      const inputOrdinal = !identified && row.id === 0 ? 1 : row.id;
+      return { ...item, origin: { ...item.origin, inputOrdinal } };
+    });
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: records.length };
+    useEvtxStore.setState({ records, selectedRecordId: 1 });
+    const bounded = vi.spyOn(reader, "loadCorrelationWindow").mockImplementation(
+      input => loadCorrelationWindow({ ...input, limit: 3, maxCalls: failed ? 2 : 1 }),
+    );
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValueOnce({
+      ...status, startMs: T0 - 5_000, endMs: T0 + 5_000, items, offset: 0, nextOffset: 3,
+      windowItems: 4, windowItemsBeforeCenter: 0, omittedItems: 1, serializedBytes: 1_024,
+    });
+    const continuation = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryTimelinePage")
+      .mockRejectedValue(new Error("Continuation unavailable"));
+    vi.useFakeTimers();
+    try {
+      render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+      const rows = context.getAllByRole("listitem");
+      expect(continuation).toHaveBeenCalledTimes(failed ? 1 : 0);
+      expect(rows).toHaveLength(3);
+      expect(context.getByText(failed
+        ? "Partial context. The read failed and closer entries may be missing."
+        : "Partial context. Closer entries may be missing.")).toBeVisible();
+      expect(context.queryByRole("listitem", { current: true })).toBe(identified ? rows[1] : null);
+      const notice = "The selected record could not be identified in this window.";
+      if (identified) expect(context.queryByText(notice)).toBeNull();
+      else expect(context.getByText(notice)).toBeVisible();
+    } finally {
+      bounded.mockRestore();
+      query.mockRestore();
+      continuation.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("reports a context read error when the window contradicts the published session total", async () => {
     const { recordFor } = await import("./evtx-correlation-test-fixtures");
     const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
@@ -505,6 +555,7 @@ describe("EvtxDetailPane rail layout", () => {
       expect(query).toHaveBeenCalled();
       const context = screen.getByRole("region", { name: "Context ±5 min" });
       expect(context).toHaveTextContent("Could not read context.");
+      expect(context).not.toHaveTextContent("The selected record could not be identified in this window.");
       expect(context).not.toHaveTextContent("No timeline entries");
       expect(within(context).queryAllByRole("listitem")).toHaveLength(0);
     } finally {
