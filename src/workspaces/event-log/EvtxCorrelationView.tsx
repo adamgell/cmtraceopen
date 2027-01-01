@@ -42,7 +42,7 @@ import {
   whyHeading,
   whyStatement,
 } from "./evtx-correlation-copy";
-import { chainKeyEvidence, resolveOmittedChain, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
+import { chainKeyEvidence, LINK_DISPUTE_NOTICE, resolveOmittedChain, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
 import { archivedIdentityMatches, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
 import { chainListNotice, loadedOriginIndex, showChainInTable, withSelectedChain } from "./evtx-correlation-actions";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
@@ -596,13 +596,17 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     const current = useEvtxCorrelationStore.getState();
     if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen ||
         current.selectionSource !== selectionSource) return;
-    if (model === null || data.updating || awaitingSelection || showPane) return;
+    if (model === null || data.updating || showPane) return;
+    if (awaitingSelection && (!unplacedOpen || unplacedView.total !== 0)) return;
     if (unplacedOpen) {
       setLoss({ kind: "unplaced", analysisKey, speech: "pending" });
     } else if (reconciled.selectedId === selectedChainId) {
       return;
     } else if (selectedChainId !== null) {
-      setLoss({ kind: "chain", analysisKey, speech: "pending", lostId: selectedChainId, replacementId: reconciled.selectedId });
+      const pendingPaneLoss = lossApplies && loss.kind === "unplaced" && loss.speech === "pending" && unplacedView.total === 0;
+      if (!pendingPaneLoss) {
+        setLoss({ kind: "chain", analysisKey, speech: "pending", lostId: selectedChainId, replacementId: reconciled.selectedId });
+      }
     } else if (lossApplies && loss.kind === "chain") {
       // A later revision supplied the first replacement. Preserve any publication already recorded.
       setLoss((active) => active?.kind === "chain" && active.analysisKey === analysisKey &&
@@ -610,8 +614,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         ? { ...active, replacementId: reconciled.selectedId }
         : active);
     }
-    selectChain(reconciled.selectedId, "automatic");
-  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectionSource, selectChain, unplacedOpen, showPane, analysisKey, lossApplies, loss]);
+    selectChain(awaitingSelection ? selectedChainId : reconciled.selectedId, "automatic");
+  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectionSource, selectChain, unplacedOpen, showPane, unplacedView.total, analysisKey, lossApplies, loss]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:
@@ -835,7 +839,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   );
   const { exact = 0, candidate = 0, ambiguous = 0, coverageBlocked = 0 } = model?.counts ?? {};
   const chainCount = exact + candidate;
-  const chainLabel = `${chainCount.toLocaleString()} ${chainCount === 1 ? "chain" : "chains"}`;
+  const chainLabel = model?.linksWithheld && chainCount === 0
+    ? "Chains" : `${chainCount.toLocaleString()} ${chainCount === 1 ? "chain" : "chains"}`;
   const groupLabels = [
     ambiguous > 0 ? `${ambiguous.toLocaleString()} ambiguous ${ambiguous === 1 ? "group" : "groups"}` : null,
     coverageBlocked > 0 ? `${coverageBlocked.toLocaleString()} coverage blocked ${coverageBlocked === 1 ? "group" : "groups"}` : null,
@@ -852,13 +857,15 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       model.edgeInputComplete ? null : "Correlation edges are partial",
       data.updating ? "Updating" : null,
       model.chains.length === 0 ? gapNotice : null,
+      model.linksWithheld ? LINK_DISPUTE_NOTICE : null,
     ]
       .filter((part): part is string => part !== null)
       .join(". ");
   }, [model, chainLabel, groupLabels, data.updating, data.error, data.stage, gapNotice]);
   const showingChain = chain?.strength === "exact" || chain?.strength === "candidate";
-  const lossNotice = !lossApplies || selectionPending || loss.speech === "done" ? null
+  const lossNotice = !lossApplies || loss.speech === "done" ? null
     : loss.kind === "chain" ? selectionNotice
+    : data.updating || data.unplacedList?.total !== 0 ? null
     : `Nothing is listed under Not placed any more${showingChain ? ", showing a chain" : ""}`;
   const scopedAnnouncement = useMemo(
     () => ({
@@ -1150,6 +1157,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     edgeInputNotice({ edgeInputComplete: model.edgeInputComplete, unloadedEdgeCount: model.unloadedEdgeCount }),
     edgeErrorNotice(edges.error),
     gapNotice,
+    model.linksWithheld ? LINK_DISPUTE_NOTICE : null,
     scanNotice(scan),
     selectionNotice === null ? null : `${selectionNotice}.`,
     ...(scope === null ? [] : [scope.strengthNote, scope.textLogNote]),
@@ -1199,7 +1207,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         </div>
         {model.chains.length === 0 ? (
           <div ref={bindEmpty} tabIndex={-1} style={{ padding: "8px 12px", fontSize: `${sizes.lane}px`, color: palette.listPrimary }}>
-            {model.edgeInputComplete && gapNotice === null
+            {model.edgeInputComplete && gapNotice === null && !model.linksWithheld
               ? "No correlation chains were found in this session."
               : "No chains were found among the edges that were loaded."}
           </div>

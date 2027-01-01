@@ -3282,6 +3282,42 @@ describe("a session that changes", () => {
   const pairsOf = (count: number): [number, number][] =>
     Array.from({ length: count }, (_, i) => [i * 2, i * 2 + 1]);
 
+  it.each([0, 1, 2])("qualifies Chains absence after an ActivityId citation is disputed (%i pairs)", async count => {
+    const { railChainsFor, EvtxRailChains } = await import("./EvtxRailChains");
+    const session = new FakeSession({ itemCount: count * 2, pairs: pairsOf(count) });
+    const inputRecords = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = inputOrdinal;
+      origin.activityId = inputOrdinal === 1 ? null : `k${Math.floor(inputOrdinal / 2)}`;
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId,
+        timestampEpoch: timestampMs, activityId: origin.activityId ?? "other" };
+    });
+    const scope = { visibleCount: inputRecords.length, loadedCount: inputRecords.length, visibleTextCount: 0, textLogCount: 0 };
+    const props = session.props({ needItems: true, inputRecords, scope });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const data = result.current;
+    expect(data.scope).toEqual(scope);
+    expect(data.edges).toMatchObject({ loaded: count, complete: true, error: null });
+    expect(data.scan.state).toBe("complete");
+    expect(data.gaps).toMatchObject({ global: false, previewCut: false, originIds: new Set() });
+    expect(data.duplicateOriginIds?.size ?? 0).toBe(0);
+    expect(data.model?.linkedPairs.map(pair => pair.right)).toEqual(count === 2 ? ["item-3"] : []);
+    const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
+    expect.soft(chains.count).toBe(count === 1 ? null : count === 2 ? 1 : 0);
+    if (count === 2) return;
+    render(<EvtxRailChains chains={chains} selectedRecord={null} canReviewUnplaced={false} />);
+    const status = screen.getByRole("status");
+    if (count === 0) {
+      expect.soft(chains.notices).toEqual([]);
+      expect(status).toHaveTextContent("No linked events.");
+    } else {
+      expect.soft(chains.notices).toEqual([expect.stringMatching(/conflict|disput|withheld|could not be verified/i)]);
+      expect.soft(status).not.toHaveTextContent("No linked events.");
+      expect(status).toHaveTextContent("No chains were found among the edges that were loaded.");
+    }
+  });
+
   it.each([
     ["explicit flag", "k100", "k100", false],
     ["unpositioned contradiction", "k100", "other", false],

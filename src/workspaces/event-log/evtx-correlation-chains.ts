@@ -193,7 +193,11 @@ export interface CorrelationChainModel {
    * candidate relation with a missing, blank or repeated endpoint. Counted once per reduced pair.
    */
   ignoredRelationCount: number;
+  /** A citation or identity dispute removed an entire relationship. */
+  linksWithheld?: boolean;
 }
+
+export const LINK_DISPUTE_NOTICE = "Some links were withheld because the evidence conflicts.";
 
 /** Code-unit order, so a sort does not depend on the locale. The one comparator of the correlation modules. */
 export function compareStrings(a: string, b: string): number {
@@ -469,7 +473,7 @@ function reduceByPair(
   observations: readonly Relation[], disputedFields?: CorrelationChainInput["disputedFields"],
   disputedCitation?: CorrelationChainInput["disputedCitation"],
   disputedPairFields?: CorrelationChainInput["disputedPairFields"],
-): Relation[] {
+): { relations: Relation[]; linksWithheld: boolean } {
   const byPair = new Map<string, Relation[]>();
   for (const observation of observations) {
     const key =
@@ -481,8 +485,11 @@ function reduceByPair(
     else group.push(observation);
   }
   const ordered = [...byPair.entries()].sort(([a], [b]) => compareStrings(a, b));
-  if (!disputedFields?.size && !disputedCitation && !disputedPairFields?.size) return ordered.map(([, group]) => combine(group));
-  return ordered.flatMap(([pairKey, group]) => {
+  if (!disputedFields?.size && !disputedCitation && !disputedPairFields?.size) {
+    return { relations: ordered.map(([, group]) => combine(group)), linksWithheld: false };
+  }
+  const relations = ordered.flatMap(([pairKey, group]) => {
+    if (!group.some(isLinkedRelation)) return [combine(group)];
     const retained = disputedPairFields?.get(pairKey);
     let blocked = retained && new Set(retained);
     if (disputedCitation) {
@@ -509,6 +516,7 @@ function reduceByPair(
         group.some((row) => strengthIndex(row.strength) > strengthIndex(relation.strength)))) return [];
     return [relation];
   });
+  return { relations, linksWithheld: relations.length < ordered.length };
 }
 
 function memberSet(relation: Relation): string[] {
@@ -771,7 +779,7 @@ export function timelineLinkObservation(edge: TimelineCorrelationEdge): Relation
 }
 
 export function linkedTimelinePairs(observations: readonly Relation[]): CorrelationLinkedPair[] {
-  return reduceByPair(observations).filter(isLinkedRelation).map(({ left, right, strength, endpointObservations }) =>
+  return reduceByPair(observations).relations.filter(isLinkedRelation).map(({ left, right, strength, endpointObservations }) =>
     ({ left, right, strength, endpointObservations }));
 }
 
@@ -795,10 +803,13 @@ function groupRelations(
   const links: LinkedRelation[] = [];
   const nonLinking = new Map<string, Relation[]>();
   let ignoredRelationCount = 0;
-  for (const relation of reduced) {
+  let linksWithheld = reduced.linksWithheld;
+  for (const relation of reduced.relations) {
     if (isLinkedRelation(relation)) {
       if (!identityConflictIds?.has(relation.left) && !identityConflictIds?.has(relation.right)) {
         links.push(relation);
+      } else {
+        linksWithheld = true;
       }
       continue;
     }
@@ -827,7 +838,7 @@ function groupRelations(
     else group.push(relation);
   }
 
-  return { components, links, nonLinking, ignoredRelationCount };
+  return { components, links, nonLinking, ignoredRelationCount, linksWithheld };
 }
 
 function componentSummary(relations: readonly LinkedRelation[]) {
@@ -860,7 +871,7 @@ export function buildCorrelationChains(
   input: CorrelationChainInput,
 ): CorrelationChainModel {
   const itemsById = itemsByOriginId(input.items);
-  const { components, links, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges, input);
+  const { components, links, nonLinking, ignoredRelationCount, linksWithheld } = groupRelations(input.timelineEdges, input);
   const rows: ReturnType<typeof rankedRow>[] = [];
   for (const componentRelations of components.values()) {
     const { members, strength } = componentSummary(componentRelations);
@@ -912,5 +923,6 @@ export function buildCorrelationChains(
       ...(endpointObservations && itemsById.has(left) && itemsById.has(right) ? { endpointObservations } : {}),
     })),
     ignoredRelationCount,
+    ...(linksWithheld ? { linksWithheld } : {}),
   };
 }

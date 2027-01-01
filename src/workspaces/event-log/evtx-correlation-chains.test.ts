@@ -260,6 +260,16 @@ describe("chain formation", () => {
     expect(model.ignoredRelationCount).toBe(2);
   });
 
+  it.each(["b", null])("keeps a malformed candidate ignored when its citation is disputed (b to %s)", toId => {
+    const model = build({
+      timelineEdges: [tEdge("e1", "x", "y", "exact"), tEdge("e2", "b", toId, "candidate")],
+      disputedFields: new Map([["b", ["activityId"]]]),
+    });
+    expect(model.linkedPairs).toEqual([{ left: "x", right: "y", strength: "exact" }]);
+    expect.soft(model.ignoredRelationCount).toBe(1);
+    expect(model.linksWithheld).not.toBe(true);
+  });
+
   it("counts a degenerate non-linking relation as ignored too, once per reduced pair", () => {
     const degenerate = (id: string) =>
       tEdge(id, "a", "a", "ambiguous", {
