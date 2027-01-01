@@ -540,6 +540,16 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         timedLogPositions: options.inputRecords ? options.timedLogPositions ?? new Map() : undefined,
       };
     }
+    const pageMatches = key !== null && status !== null && initialPage !== null &&
+      matchesCorrelationPage(status, initialPage);
+    // A preview can establish a veto even when this consumer cannot page the edges.
+    if (pageMatches && revisionRef.current) {
+      for (const { origin } of initialPage.unplacedPreview) {
+        if (origin.kind === "event" && origin.identityConflicts?.length) {
+          revisionRef.current.identityConflictIds.add(origin.stableId);
+        }
+      }
+    }
     const cached = cacheRef.current;
     const needsPage = initialPage !== null && initialPage.edgesPreview.length !== initialPage.totalEdges &&
       !(cached?.page === initialPage && cached.key === key && cached.edges?.complete);
@@ -726,7 +736,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     };
     // Record conflicting positions before a shorter retry can replace this preview.
     let previewDuplicates: ReadonlySet<string> | undefined;
-    if (matchesCorrelationPage(status, initialPage)) {
+    if (pageMatches) {
       rememberIdentityConflicts(initialPage.items, true);
       const conflicts = conflictingOriginIds(
         initialPage.items, preview, [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,

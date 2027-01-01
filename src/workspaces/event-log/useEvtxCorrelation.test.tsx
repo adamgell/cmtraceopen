@@ -2742,6 +2742,73 @@ describe("items (the Correlation view and the Chains tab)", () => {
     });
   });
 
+  it("vetoes a timed event's ActivityId partner when its unplaced peer reports an identity conflict", async () => {
+    const inputRecords = [
+      { ...recordFor(1), computer: "HOST", eventId: 100, activityId: "k0", timestampEpoch: itemAt(0).timestampMs },
+      { ...recordFor(10_001), computer: "HOST", eventId: 100, activityId: "k0", timestamp: "", timestampEpoch: null },
+    ];
+    const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps: NONE });
+    for (const [revision, flagged, expected] of [[1, false, 1], [1, true, 0], [1, false, 0], [2, false, 1]] as const) {
+      const session = new FakeSession({ revision, itemCount: 1, unplacedCount: 1, pairs: [[0, 10_000]] });
+      const initialPage = session.page();
+      const timed = requireFixture(initialPage.items[0]);
+      const peer = requireFixture(initialPage.unplacedPreview[0]);
+      if (timed.origin.kind !== "event" || peer.origin.kind !== "event") throw new Error("Expected event fixtures");
+      timed.origin = { ...timed.origin, inputOrdinal: 0, activityId: "k0" };
+      peer.origin = { ...peer.origin, inputOrdinal: 1, activityId: "k0" };
+      if (flagged) peer.origin = { ...peer.origin, identityConflicts: ["activityId"] };
+      rerender(session.props({ needItems: true, inputRecords, initialPage }));
+      await waitFor(() => {
+        expect(result.current.stage).toBe("ready");
+        expect(result.current.unplacedList?.items).toBe(initialPage.unplacedPreview);
+      });
+      expect(result.current.itemsById.has("item-10000")).toBe(false);
+      for (const view of [result.current, requireFixture(result.current.counts)]) {
+        expect.soft(view.linkPartners.get("item-0") ?? 0).toBe(expected);
+        expect.soft(view.model?.linkedPairs).toHaveLength(expected);
+      }
+    }
+  });
+
+  it.each([true, false])("retains an unplaced identity flag observed while edge paging is idle (enabled %s)", async (initiallyEnabled) => {
+    const inputRecords = [0, 1, 2, 10_000].map((index, ordinal) => ({
+      ...recordFor(index + 1), computer: "HOST", eventId: 100 + index % 50,
+      activityId: ordinal === 0 || ordinal === 3 ? "k0" : "k1",
+      ...(ordinal === 3 ? { timestamp: "", timestampEpoch: null } : { timestampEpoch: itemAt(index).timestampMs }),
+    }));
+    const initialProps: UseEvtxCorrelationOptions = { ...NONE, enabled: initiallyEnabled };
+    const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps });
+    for (const [revision, idle] of [[1, true], [1, false], [2, false]] as const) {
+      const session = new FakeSession({ revision, itemCount: 3, unplacedCount: 1, previewEdges: 0,
+        pairs: [[0, 10_000], [1, 2]] });
+      const initialPage = session.page();
+      initialPage.items.forEach(({ origin }, inputOrdinal) => {
+        Object.assign(origin, { inputOrdinal, activityId: requireFixture(inputRecords[inputOrdinal]).activityId });
+      });
+      const peer = requireFixture(initialPage.unplacedPreview[0]);
+      if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
+      peer.origin = { ...peer.origin, inputOrdinal: 3, activityId: "k0" };
+      if (idle) peer.origin = { ...peer.origin, identityConflicts: ["activityId"] };
+      rerender(session.props({ enabled: !idle || initiallyEnabled, needItems: !idle, allowEdgePaging: !idle, inputRecords, initialPage }));
+      if (idle) {
+        await act(async () => undefined);
+        expect(session.edgeCalls).toEqual([]);
+        expect(session.originCalls).toEqual([]);
+        expect(result.current.counts).toBeNull();
+        continue;
+      }
+      await waitFor(() => {
+        expect(result.current.stage).toBe("ready");
+        expect(result.current.unplacedList?.items).toBe(initialPage.unplacedPreview);
+      });
+      for (const view of [result.current, requireFixture(result.current.counts)]) {
+        expect(view.linkPartners.get("item-1")).toBe(1);
+        expect.soft(view.linkPartners.get("item-0") ?? 0).toBe(revision === 1 ? 0 : 1);
+        expect.soft(view.model?.linkedPairs).toHaveLength(revision === 1 ? 1 : 2);
+      }
+    }
+  });
+
   it("gives the join the unplaced origins of the model's own page", async () => {
     const session = new FakeSession({ itemCount: 50, pairs: [[1, 2]], unplacedCount: 3 });
     const props = session.props({ needItems: true });
