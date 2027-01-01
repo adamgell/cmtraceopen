@@ -18,6 +18,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ExportPrivacyDialog } from "../../components/dialogs/ExportPrivacyDialog";
 import { Copy16Regular, Filter16Regular } from "@fluentui/react-icons";
 import { LOG_MONOSPACE_FONT_FAMILY, LOG_UI_FONT_FAMILY } from "../../lib/log-accessibility";
+import { useLogStore } from "../../stores/log-store";
 import { useUiStore } from "../../stores/ui-store";
 import {
   CorrelationLegend,
@@ -40,7 +41,7 @@ import {
   whyHeading,
   whyStatement,
 } from "./evtx-correlation-copy";
-import { chainKeyEvidence, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
+import { chainKeyEvidence, resolveOmittedChain, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
 import { archivedIdentityMatches, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
 import { chainListNotice, loadedOriginIndex, showChainInTable, withSelectedChain } from "./evtx-correlation-actions";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
@@ -415,6 +416,33 @@ function lanePlotLabel(chain: CorrelationChain, plot: ChainPlot, listed: number)
   return `${summary} Sequence lists ${rows}.`;
 }
 
+function sameList<T>(a: readonly T[], b: readonly T[], equal: (a: T, b: T) => boolean = Object.is) {
+  return a === b || (a.length === b.length && a.every((value, i) => {
+    const other = b[i];
+    return other !== undefined && equal(value, other);
+  }));
+}
+
+type ChainEdge = CorrelationChain["edges"][number];
+const sameKey = (a: ChainEdge["keys"][number], b: ChainEdge["keys"][number]) =>
+  a.kind === b.kind && a.value === b.value;
+const sameRow = (a: ChainEdge["evidence"][number], b: ChainEdge["evidence"][number]) =>
+  a.originId === b.originId && a.field === b.field && a.value === b.value;
+
+// Counts have no placed items. Both reductions retain the same ordered edge evidence.
+function sameCopyEvidence(a: CorrelationChain, b: CorrelationChain) {
+  return a.strength === b.strength && a.memberCount === b.memberCount &&
+    a.rejectedEvidence === b.rejectedEvidence &&
+    sameList(a.coverageGaps, b.coverageGaps, (x, y) => x.source === y.source && x.reason === y.reason) &&
+    sameList(a.edges, b.edges, (x, y) =>
+      x.left === y.left && x.right === y.right && x.strength === y.strength &&
+      sameList(x.candidateIds, y.candidateIds) && sameList(x.keys, y.keys, sameKey) &&
+      sameList(x.supportedKeys ?? x.keys, y.supportedKeys ?? y.keys, sameKey) &&
+      sameList(x.evidence, y.evidence, sameRow) &&
+      sameList(x.observations ?? [], y.observations ?? [], (p, q) =>
+        sameKey(p.key, q.key) && sameList(p.rows, q.rows, sameRow)));
+}
+
 function revealChainRow(list: HTMLDivElement | null, index: number): void {
   const row = list?.children[index];
   if (!list || !row) return;
@@ -680,10 +708,36 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const copyRequest = useRef(0);
   const loadGeneration = useEvtxStore((s) => s.loadGeneration);
   const loadedRecords = useEvtxStore((s) => s.records);
-  const isLoading = useEvtxStore((s) => s.isLoading);
+  const usesOpenLog = useMemo(() => {
+    if (!chain) return false;
+    for (const id of chain.memberIds) {
+      const item = itemsById.get(id);
+      if (item?.origin.kind === "log" && item.logInput?.kind !== "record") return true;
+    }
+    if (!chain.unresolvedMemberIds.length) return false;
+    // A stopped lookup can leave an open log endpoint outside the unplaced preview.
+    if ((data.scope?.textLogCount ?? 0) > 0) return true;
+    const preview = data.unplacedList?.items;
+    if (!preview?.length) return false;
+    const unresolved = new Set(chain.unresolvedMemberIds);
+    return preview.some(({ origin, logInput }) => logInput?.kind === "entry" && unresolved.has(timelineOriginId(origin)));
+  }, [chain, itemsById, data.scope?.textLogCount, data.unplacedList?.items]);
+  const logEntries = useLogStore((s) => usesOpenLog ? s.entries : null);
+  const logSource = useLogStore((s) => usesOpenLog ? s.activeSource : null);
+  const logMode = useLogStore((s) => usesOpenLog ? s.sourceOpenMode : null);
+  const logLoading = useLogStore((s) => usesOpenLog && s.isLoading);
+  const isLoading = useEvtxStore((s) => s.isLoading) || logLoading;
   const disputed = data.currentDisputedOrdinals;
+  const currentCounts = data.counts && !data.counts.updating && data.counts.builtFor === data.builtFor &&
+    data.counts.edges.complete && data.counts.model.edgeInputComplete ? data.counts.model : null;
   const copyDisputed = useMemo(() => {
-    if (!chain || !disputed?.size) return false;
+    if (!chain) return false;
+    if (currentCounts && (chain.strength === "exact" || chain.strength === "candidate")) {
+      const current = currentCounts.chains.find(row => row.id === chain.id) ??
+        resolveOmittedChain(currentCounts, { chainId: chain.id }, new Map<string, TimelineItem>());
+      if (!current || !sameCopyEvidence(chain, current)) return true;
+    }
+    if (!disputed?.size) return false;
     // An incomplete preview can disprove a member even when the origin lookup is unavailable.
     const disputedPreview = new Set<string>();
     for (const { origin, logInput } of data.unplacedList?.items ?? []) {
@@ -700,23 +754,35 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         origin.inputOrdinal !== undefined && disputed.has(origin.inputOrdinal);
     };
     return chain.memberIds.some(memberDisputed) || chain.unresolvedMemberIds.some(memberDisputed);
-  }, [chain, disputed, itemsById, origins, data.unplacedList?.items]);
+  }, [chain, currentCounts, disputed, itemsById, origins, data.unplacedList?.items]);
   const [copyTrigger, setCopyTrigger] = useState<{ element: HTMLElement; loadGeneration: number } | null>(null);
-  // A refreshed model can retain the same chain ID while changing its evidence.
+  const previousChain = useRef(chain);
+  useLayoutEffect(() => {
+    const prior = previousChain.current;
+    previousChain.current = chain;
+    if (!prior || !chain || prior === chain || prior.id !== chain.id) return;
+    if (prior.title === chain.title && sameList(prior.memberIds, chain.memberIds) &&
+        sameList(prior.unresolvedMemberIds, chain.unresolvedMemberIds) && sameCopyEvidence(prior, chain)) return;
+    setCopyTrigger(null);
+    copyRequest.current += 1;
+    setMessage(null);
+  }, [chain]);
   useLayoutEffect(() => {
     setCopyTrigger(null);
   }, [
-    chain, selectedChainId, unplacedOpen, model, itemsById, gaps, scan, unplaced,
+    chain?.id, selectedChainId, unplacedOpen, model?.edgeInputComplete, model?.unloadedEdgeCount,
+    itemsById, data.inputRecords, gaps, scan, unplaced,
     data.scope, data.builtFor, messageSource?.key, data.updating, hasItems, timeZoneMode,
-    loadGeneration, loadedRecords, isLoading, copyDisputed,
+    loadGeneration, loadedRecords, isLoading, copyDisputed, logEntries, logSource, logMode,
   ]);
   // The copied disclosure and timestamps can change without replacing the chain.
   useLayoutEffect(() => {
     copyRequest.current += 1;
     setMessage((current) => current?.chainCopy ? null : current);
   }, [
-    scope?.strengthNote, scope?.textLogNote, timeZoneMode, itemsById, gaps, scan, unplaced,
+    scope?.strengthNote, scope?.textLogNote, timeZoneMode, itemsById, data.inputRecords, gaps, scan, unplaced,
     model?.edgeInputComplete, model?.unloadedEdgeCount, loadGeneration, loadedRecords, isLoading, copyDisputed,
+    logEntries, logSource, logMode,
   ]);
   const setActionMessage = useCallback((next: ActionMessage | null) => {
     copyRequest.current += 1;
@@ -744,7 +810,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   useLayoutEffect(() => {
     setMessage(null);
     return () => { copyRequest.current += 1; };
-  }, [chain, showPane, data.builtFor, data.updating]);
+  }, [chain?.id, showPane, data.builtFor, data.updating]);
   const pickChain = useCallback(
     (chainId: string | null) => {
       setLoss(null);
@@ -950,6 +1016,11 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen ||
         live.isLoading || live.records !== loadedRecords || live.loadGeneration !== copyTrigger.loadGeneration ||
         live.timeZoneMode !== timeZoneMode) return;
+    if (logEntries !== null) {
+      const log = useLogStore.getState();
+      if (log.isLoading || log.entries !== logEntries || log.activeSource !== logSource ||
+          log.sourceOpenMode !== logMode) return;
+    }
     const text = chainCopyText({
       chain,
       itemsById,

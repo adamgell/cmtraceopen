@@ -855,7 +855,8 @@ export function buildCorrelationChains(
   const totalIsValid =
     Number.isSafeInteger(input.totalTimelineEdges) &&
     input.totalTimelineEdges >= 0;
-  const omitted = itemsById.size && totalIsValid && input.timelineEdges.length === input.totalTimelineEdges
+  // Complete counts can veto stale evidence even before placed items are available.
+  const omitted = totalIsValid && input.timelineEdges.length === input.totalTimelineEdges
     ? rows.slice(CORRELATION_CHAIN_RENDER_LIMIT) : [];
   return {
     chains,

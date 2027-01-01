@@ -1212,6 +1212,40 @@ describe("the chain list (spec 8.11)", () => {
     else expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 201[\s\S]*message 202/));
   });
 
+  it.each([false, true])("rechecks evidence below the counts cap before Full copy (withdrawn key: %s)", async withdrawn => {
+    const { resolveOmittedChain } = await import("./evtx-correlation-chains");
+    const { records, items, edges, scope, target } = positionedPairsOverCap();
+    const extra = synthetic("second-key", rid(201), rid(202));
+    extra.key = { kind: "sessionId", value: "session-201" };
+    extra.evidence = target.memberIds.map(originId => ({ originId, field: "sessionId", value: extra.key.value }));
+    const both = [...edges, extra];
+    seedStore(records);
+    const data = { ...makeData({ items, edges: both, scope }), inputRecords: records };
+    const selected = requireFixture(resolveOmittedChain(requireFixture(data.model), { chainId: target.id }, data.itemsById));
+    expect(selected.keys).toHaveLength(2);
+    const fresh = makeData({ items: [], edges: withdrawn ? edges : both, scope, hasItems: false, stage: "edgesOnly" });
+    const model = requireFixture(fresh.model);
+    expect(model.chains.some(row => row.id === target.id)).toBe(false);
+    expect(model.linkedPairs).toContainEqual(expect.objectContaining({
+      left: rid(201), right: rid(202), strength: selected.strength,
+    }));
+    useEvtxCorrelationStore.getState().selectChain(target.id);
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    const { update } = show(data);
+    const trigger = screen.getByRole("button", { name: "Copy as text" });
+    const dialog = openChainChoice(trigger);
+    update({ ...data, stage: "scanning", counts: { ...requireFixture(data.counts), model, linkPartners: fresh.linkPartners } });
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", target.id);
+    if (withdrawn) {
+      expect(dialog).not.toBeInTheDocument();
+      expect(trigger).toHaveAttribute("aria-disabled", "true");
+      expect(writeText).not.toHaveBeenCalled();
+    } else {
+      await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("sessionId session-201"));
+    }
+  });
+
   it("keeps the 101st chain visible but excludes a newly disputed event from marker and table actions during retry", () => {
     const { records, data, target } = positionedPairsOverCap();
     seedStore(records);
@@ -2140,6 +2174,60 @@ describe("Copy as text", () => {
     expect(ipc).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["stable", "positioned"], ["entries", "positioned"], ["loading", "positioned"], ["source", "positioned"],
+    ["stable", "unresolved"], ["entries", "unresolved"],
+    ["stable", "unpositioned"], ["entries", "unpositioned"],
+  ] as const)("rechecks the open text log before Full confirmation (%s, %s)", async (change, position) => {
+    const unresolved = position === "unresolved";
+    const { useLogStore } = await import("../../stores/log-store");
+    const previous = useLogStore.getState();
+    onTestFinished(() => { useLogStore.setState(previous); });
+    const { origin, message } = unplacedLog(7);
+    if (origin.kind !== "log") throw new Error("Expected a log fixture");
+    const timestamp = recordFor(7).timestampEpoch;
+    const entry = {
+      id: origin.recordId, lineNumber: origin.line, message, component: origin.component, timestamp,
+      timestampDisplay: null, severity: "Info", thread: null, threadDisplay: null, sourceFile: origin.source,
+      format: "Ccm", filePath: origin.file, timezoneOffset: null,
+    } as const;
+    useLogStore.setState({
+      entries: [entry], activeSource: { kind: "file", path: origin.file }, sourceOpenMode: null, isLoading: false,
+    });
+    const event = recordFor(1);
+    seedStore([event]);
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    const items = [eventItem(1, event.timestampEpoch)];
+    const log: TimelineItem = { origin, timestampMs: timestamp, severity: "info", message };
+    if (!unresolved) items.push(position === "positioned"
+      ? { ...log, logInput: { kind: "entry", ordinal: 0 } }
+      : log);
+    const data = pairData({
+      items, edges: [synthetic("open-log", rid(1), timelineOriginId(origin))],
+      scope: { visibleCount: 1, loadedCount: 1, textLogCount: 1 },
+      scan: unresolved ? { state: "incomplete", stoppedBy: "budget" } : {},
+      unplaced: { scanComplete: !unresolved },
+      unplacedList: { items: [], total: 0 },
+    });
+    show(data);
+    if (unresolved) expect(data.model?.chains[0]?.unresolvedMemberIds).toEqual([timelineOriginId(origin)]);
+    else expect(within(screen.getByRole("region", { name: "Sequence" })).getByText(message)).toBeVisible();
+    const dialog = openChainChoice();
+    const full = within(dialog).getByRole("button", { name: "Full" });
+    await act(async () => {
+      if (change === "entries") useLogStore.setState({ entries: [{ ...entry, message: unplacedLog(8).message }] });
+      if (change === "loading") useLogStore.setState({ isLoading: true });
+      if (change === "source") useLogStore.setState({ activeSource: null });
+      expect(full).toBeInTheDocument();
+      fireEvent.click(full);
+    });
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    if (change === "stable") {
+      const expected = unresolved ? "Reading the timeline stopped at its memory limit" : message;
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(expected));
+    } else expect(writeText).not.toHaveBeenCalled();
+  });
+
   it.each(["stable", "records", "generation", "loading", "time zone"] as const)("rechecks the live source before Full confirmation (%s)", async change => {
     const records = [recordFor(1), recordFor(2)];
     seedStore(records);
@@ -2166,6 +2254,98 @@ describe("Copy as text", () => {
     if (change === "stable") {
       expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
     } else expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["bridge", false], ["unrelated", false], ["bridge", true], ["unrelated", true],
+  ] as const)("rechecks the selected copy after a %s field dispute (pending write: %s)", async (kind, pending) => {
+    const bridge = kind === "bridge";
+    const records = [1, 2, 3, 4].map(id => ({ ...recordFor(id), activityId: "x" }));
+    seedStore(records);
+    const items = records.map(({ id, timestampEpoch, activityId }, inputOrdinal) => {
+      const item = eventItem(id, timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal, activityId } };
+    });
+    const edges = [...fixtureEdges("exactPair"), ...fixtureEdges("exactPair", bridge ? 1 : 2)];
+    const gaps = { ...classifyCoverageGaps([], 1), sourceLoadFailed: true };
+    const data = pairData({ items, edges, gaps });
+    const reduced = pairData({ items, edges: edges.slice(0, 1), gaps });
+    const selected = requireFixture(data.model?.chains.find(row => row.memberIds.includes(rid(1))));
+    const surviving = requireFixture(reduced.model?.chains[0]);
+    expect(surviving.id).toBe(selected.id);
+    if (bridge) expect(selected.memberIds).toContain(rid(3));
+    else expect(surviving).toEqual(selected);
+    useEvtxCorrelationStore.getState().selectChain(selected.id);
+    const { update } = show(bridge ? { ...data, stage: "scanning" } : data);
+    const trigger = screen.getByRole("button", { name: "Copy as text" });
+    const dialog = openChainChoice(trigger);
+    const full = within(dialog).getByRole("button", { name: "Full" });
+    const write = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(write.promise);
+    if (pending) {
+      fireEvent.click(full);
+      expect(writeText).toHaveBeenCalledOnce();
+    }
+    const latest = requireFixture(reduced.counts);
+    const counts = { ...requireFixture(data.counts), model: latest.model, linkPartners: latest.linkPartners };
+    // A gap retry retains the old detail. A ready refresh rebuilds both models over the same items.
+    update(bridge ? { ...data, stage: "scanning", counts }
+      : { ...data, model: reduced.model, linkPartners: reduced.linkPartners, counts });
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected.id);
+    if (!pending && bridge) {
+      expect(dialog).not.toBeInTheDocument();
+      expect(trigger).toHaveAttribute("aria-disabled", "true");
+      expect(writeText).not.toHaveBeenCalled();
+      return;
+    }
+    if (!pending) {
+      expect(dialog).toBeInTheDocument();
+      fireEvent.click(full);
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+    }
+    await act(async () => { write.resolve(undefined); await write.promise; });
+    if (bridge) expect(status()).toBeEmptyDOMElement();
+    else expect(status()).toHaveTextContent("Copied the chain as text.");
+  });
+
+  it.each([
+    [true, false], [false, false], [true, true], [false, true],
+  ] as const)("rechecks a changed coverage reason for Full copy (selected: %s, pending: %s)", async (selected, pending) => {
+    const edges = [...fixtureEdges("gappedPair"), ...fixtureEdges("gappedPair", 10)];
+    const items = idsOf(edges).map(id => eventItem(numberOf(id), T0 + numberOf(id) * 1_000));
+    const build = (changed: number) => makeData({ items, edges: edges.map((edge, index) => ({
+      ...edge, coverage: { state: "gap" as const, gap: { source: edge.fromId,
+        reason: index === changed ? "channel unavailable" : "log truncated" } },
+    })) });
+    const data = build(-1);
+    const first = requireFixture(edges[0]);
+    const target = requireFixture(data.model?.chains.find(row => row.memberIds.includes(first.fromId)));
+    expect(target.strength).toBe("coverageBlocked");
+    useEvtxCorrelationStore.getState().selectChain(target.id);
+    const { update } = show(data);
+    const write = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(write.promise);
+    const dialog = openChainChoice();
+    const full = within(dialog).getByRole("button", { name: "Full" });
+    if (pending) fireEvent.click(full);
+    const next = build(selected ? 0 : 1);
+    update({ ...data, model: next.model, counts: next.counts });
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(target.id);
+    expect(screen.getByTestId("correlation-detail")).toHaveTextContent(selected ? "channel unavailable" : "log truncated");
+    if (!pending && selected) {
+      expect(dialog).not.toBeInTheDocument();
+      expect(writeText).not.toHaveBeenCalled();
+      return;
+    }
+    if (!pending) {
+      expect(dialog).toBeInTheDocument();
+      fireEvent.click(full);
+    }
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("log truncated"));
+    await act(async () => { write.resolve(undefined); await write.promise; });
+    if (selected) expect(status()).toBeEmptyDOMElement();
+    else expect(status()).toHaveTextContent("Copied the chain as text.");
   });
 
   it.each(["chain", "model"])("retires an open privacy choice when the %s changes", async (change) => {
