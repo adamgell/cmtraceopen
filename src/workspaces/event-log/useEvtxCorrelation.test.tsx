@@ -1056,16 +1056,35 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(scope.records).not.toContain(records[2]);
   });
 
-  it("reports a repeated preview ID in counts while preserving both distinct ordinal matches", async () => {
+  it.each([
+    "distinct positions", "changed ActivityId", "repeated position", "out-of-range position",
+    "changed timestamp", "changed PID", "changed machine", "independent relatedActivityId",
+  ])("checks a repeated preview ID after opening Details (%s)", async (mode) => {
+    const { activeDockChain } = await import("./evtx-correlation-dock-model");
+    const { bindDetailContext, bindWindowSelection, detailLinkTargets, detailLinks, DETAIL_CONTEXT_HALF_WIDTH_MS } =
+      await import("./evtx-detail-context-model");
+    const { loadCorrelationWindow } = await import("./evtx-correlation-window");
     const { buildOriginIndex } = await import("./evtx-origin-record");
     const { scopeForChain } = await import("./evtx-origin-scope");
-    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1]] });
+    const fieldOnly = mode === "independent relatedActivityId";
+    const session = new FakeSession(fieldOnly
+      ? { itemCount: 4, pairs: [[0, 1], [1, 3]] } : { itemCount: 3, pairs: [[0, 1]] });
     session.items[2] = itemAt(1);
+    const first = requireFixture(session.edges[0]);
+    if (fieldOnly) requireFixture(first.evidence[1]).field = "relatedActivityId";
     const records = session.items.map(({ origin, timestampMs }, index) => {
       if (origin.kind !== "event") throw new Error("Expected an event fixture");
       origin.inputOrdinal = index;
+      origin.activityId = first.key.value;
+      if (fieldOnly && origin.stableId === "item-1") {
+        origin.activityId = "x";
+        origin.relatedActivityId = first.key.value;
+      }
+      if (fieldOnly && index === 3) origin.activityId = requireFixture(session.edges[1]).key.value;
+      if (mode === "changed PID" && index > 0) origin.processId = 41;
       return { ...recordFor(origin.recordId), id: index + 1, computer: "HOST",
-        eventId: origin.eventId, timestampEpoch: timestampMs };
+        eventId: origin.eventId, timestampEpoch: timestampMs, activityId: origin.activityId,
+        relatedActivityId: origin.relatedActivityId ?? null, processId: origin.processId };
     });
     const props = session.props({ needItems: false, inputRecords: records });
     const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
@@ -1078,7 +1097,67 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(data.duplicateOriginIds).toEqual(new Set(["item-1"]));
     const scope = scopeForChain(requireFixture(data.model?.chains[0]), data.origins,
       buildOriginIndex(records, data.inputRecords), { edgeInputComplete: data.edges.complete });
-    expect(scope.references).toEqual([[records[0]], records.slice(1)]);
+    const references = [[records[0]], records.slice(1, 3)];
+    const surviving = [{ left: "item-0", right: "item-1", strength: "exact" }];
+    expect(scope.references).toEqual(references);
+    expect(data.model?.linkedPairs).toMatchObject(surviving);
+    expect(data.counts?.model.linkedPairs).toMatchObject(surviving);
+
+    const selected = requireFixture(records[0]);
+    const status = session.status();
+    const items = session.items.map((item, index) => {
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const origin = { ...item.origin };
+      if (index === 2 && mode === "changed ActivityId") origin.activityId = "y";
+      if (index === 2 && mode === "repeated position") origin.inputOrdinal = 1;
+      if (index === 2 && mode === "out-of-range position") origin.inputOrdinal = records.length;
+      if (index === 2 && mode === "changed PID") origin.processId = 42;
+      if (index === 2 && mode === "changed machine") origin.machine = "OTHER";
+      const timestampMs = item.timestampMs + (index === 2 && mode === "changed timestamp" ? 1 : 0);
+      return { ...item, origin, timestampMs };
+    });
+    const window = await loadCorrelationWindow({
+      status, centerMs: selected.timestampEpoch, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, isCancelled: () => false,
+      deps: { queryWindow: async (_, startMs, endMs) => ({
+        ...status, startMs, endMs, offset: 0, nextOffset: null, items, windowItems: items.length,
+        windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 300,
+      }) },
+    });
+    const context = requireFixture(bindDetailContext(window, window.sessionKey, records, records, selected, () => true));
+    expect(context.selected).toBe(items[0]);
+    expect(context.rows).toHaveLength(records.length);
+    const conflicts = new Set<string>();
+    const targets = requireFixture(detailLinkTargets(context, window, records, records, undefined, undefined,
+      conflicts, session.items, data.counts?.pagedClaims));
+    expect(detailLinks(targets, data, conflicts).size).toBe(0);
+    act(() => result.current.rememberLinkConflicts?.(conflicts, targets.conflictingFields, targets.verifiedRows));
+    const after = result.current;
+    const binding = bindWindowSelection(window, window.sessionKey, records, records, selected, () => true);
+    expect(activeDockChain(binding, after)).toBeNull();
+    expect(detailLinks(targets, after).size).toBe(0);
+    if (mode !== "distinct positions" && !fieldOnly) {
+      expect(after.model?.linkedPairs).toHaveLength(0);
+      expect(after.counts?.model.linkedPairs).toHaveLength(0);
+      // A retry stops before the contradictory occurrence in this same revision.
+      const shorter = { ...window, items: items.slice(0, 2), complete: false,
+        stoppedBy: "error" as const, error: "window continuation down" };
+      const prefix = bindDetailContext(shorter, shorter.sessionKey, records, records, selected, () => true);
+      const retryConflicts = new Set<string>();
+      const retry = requireFixture(detailLinkTargets(prefix, shorter, records, records, undefined, undefined,
+        retryConflicts, session.items, after.counts?.pagedClaims));
+      expect(retry.verifiedRows.has(requireFixture(items[1]))).toBe(true);
+      act(() => result.current.rememberLinkConflicts?.(retryConflicts, retry.conflictingFields, retry.verifiedRows));
+      expect(result.current.model?.linkedPairs).toHaveLength(0);
+      expect(result.current.counts?.model.linkedPairs).toHaveLength(0);
+      return;
+    }
+    expect.soft(conflicts.has("item-1")).toBe(false);
+    expect.soft(after.counts?.linkPartners.get("item-0")).toBe(1);
+    expect.soft(after.model?.linkedPairs).toMatchObject(surviving);
+    expect.soft(after.counts?.model.linkedPairs).toMatchObject(surviving);
+    const inspected = scopeForChain(requireFixture(after.model?.chains[0]), after.origins,
+      buildOriginIndex(records, after.inputRecords), { edgeInputComplete: after.edges.complete });
+    expect(inspected.references).toEqual(references);
   });
 
   it.each([

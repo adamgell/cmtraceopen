@@ -37,11 +37,19 @@ export function detailLinkTargets(
     : conflictingOriginIds(window.items, [], [], undefined, undefined, undefined, submitted);
   const index = buildOriginIndex(loaded, submitted);
   // Index only records claimed by this window, then discard repeated submitted objects in one pass.
-  const positions = new Map<EvtxRecord, number>();
-  for (const { origin } of window.items) {
-    if (origin.kind !== "event" || origin.inputOrdinal === undefined) continue;
-    const record = submitted[origin.inputOrdinal];
-    if (record) positions.set(record, origin.inputOrdinal);
+  const positions = new Map<EvtxRecord, number | null>();
+  const repeated = new Map<string, TimelineItem[]>();
+  for (const item of window.items) {
+    const id = timelineOriginId(item.origin);
+    if (duplicateOriginIds.has(id)) {
+      const rows = repeated.get(id) ?? [];
+      rows.push(item);
+      repeated.set(id, rows);
+    }
+    const ordinal = recordOrdinal(item);
+    if (ordinal === undefined) continue;
+    const record = submitted[ordinal];
+    if (record) positions.set(record, positions.has(record) ? null : ordinal);
   }
   submitted.forEach((record, ordinal) => {
     if (positions.get(record) !== ordinal) positions.delete(record);
@@ -55,10 +63,6 @@ export function detailLinkTargets(
   const verified = (item: TimelineItem) => {
     const { origin, timestampMs } = item;
     const id = timelineOriginId(origin);
-    if (duplicateOriginIds.has(id)) {
-      conflicts?.add(id);
-      return false;
-    }
     if (origin.kind === "log") {
       const first = firstById.get(id);
       if (first && !sameWindowOccurrence(first, item)) {
@@ -103,7 +107,8 @@ export function detailLinkTargets(
     return true;
   };
   // A proven disagreement survives even when this read has no displayed edge or excludes the peer.
-  const verifiedRows = new Set(window.items.filter(verified));
+  const verifiedRows = new Set(window.items.filter(item =>
+    !duplicateOriginIds.has(timelineOriginId(item.origin)) && verified(item)));
   const detail = "rows" in context ? context : null;
   const selected = detail?.selected ?? null;
   const peers = new Map<string, TimelineItem>();
@@ -114,6 +119,30 @@ export function detailLinkTargets(
   const selectedId = detail?.nearestProven && window.complete && window.stoppedBy === null &&
     window.error === null && !window.hasUnreadGap && selected?.origin.kind === "event" &&
     verifiedRows.has(selected) && peers.size > 0 ? timelineOriginId(selected.origin) : null;
+  // Record matching positions for future shorter reads only after choosing direct targets.
+  for (const [id, rows] of repeated) {
+    const first = rows[0];
+    const claims: LinkClaim[] = [];
+    let pid: number | undefined;
+    const matches = first && rows.length > 1 && rows.every(item => {
+      const { origin } = item;
+      if (first.origin.kind !== "event" || origin.kind !== "event" || origin.inputOrdinal === undefined ||
+        first.timestampMs !== item.timestampMs || !verified(item) ||
+        !samePreviewOrigin(first.origin, { ...origin, inputOrdinal: first.origin.inputOrdinal })) return false;
+      const record = submitted[origin.inputOrdinal];
+      if (!record) return false;
+      const observed = origin.processId ?? record.processId ?? observedProcessIds?.get(origin.inputOrdinal);
+      if (pid !== undefined && observed !== undefined && pid !== observed) return false;
+      pid ??= observed;
+      claims.push(origin, record);
+      return true;
+    });
+    if (matches && consistentLinkIdentity(claims)) {
+      for (const row of rows) verifiedRows.add(row);
+    } else {
+      conflicts?.add(id);
+    }
+  }
   return { selected, selectedId, peers, verifiedRows, submitted, observedProcessIds, sessionKey: window.sessionKey,
     ...(conflictingFields.size ? { conflictingFields } : {}),
   };
