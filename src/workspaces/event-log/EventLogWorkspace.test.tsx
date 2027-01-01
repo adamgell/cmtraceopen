@@ -1308,12 +1308,13 @@ describe("event-viewer shared font metrics", () => {
   });
 });
 
-function fixtureRecord(): EvtxRecord {
+function fixtureRecord(secondsFromNoon = 0): EvtxRecord {
+  const timestampEpoch = Date.UTC(2026, 0, 15, 12, 0, secondsFromNoon);
   return {
     id: 0,
     eventRecordId: 42,
-    timestamp: "2026-01-15T12:00:00.000Z",
-    timestampEpoch: Date.parse("2026-01-15T12:00:00.000Z"),
+    timestamp: new Date(timestampEpoch).toISOString(),
+    timestampEpoch,
     provider: "Application Error",
     channel: "Application",
     eventId: 1000,
@@ -2015,16 +2016,28 @@ describe("EventLogWorkspace fixtures", () => {
 
     it("counts untimed events and archived text as hidden rows in the Time chip", () => {
       seedFixtureEvents();
-      const untimed = { ...fixtureRecord(), id: 1, eventRecordId: 43, timestampEpoch: null, message: "no clock" };
+      const timed = fixtureRecord();
+      const untimed = { ...timed, id: 1, eventRecordId: 43, timestamp: "", timestampEpoch: null, message: "no clock" };
+      const recovered = { ...untimed, id: 3, eventRecordId: 45, timestamp: "2026-01-15T14:30:00.000+02:00", message: "recovered at 12:30 UTC" };
+      const log = "bundle.zip::agent.log";
+      const names = [timed.channel, log];
       useEvtxStore.setState({
         sourceMode: "files",
         timeZoneMode: "utc",
-        records: [fixtureRecord(), untimed, { ...untimed, id: 2, eventRecordId: 44, originKind: "log" }],
+        channels: names.map(name => ({ name, eventCount: name === log ? 1 : 3, sourceType: { file: { path: name } } })),
+        loadedChannels: new Set(names), selectedChannels: new Set(names),
+        records: [timed, untimed, { ...untimed, id: 2, eventRecordId: 44, originKind: "log", channel: log, sourceLabel: log,
+          timestamp: recovered.timestamp, eventId: 0, rawXml: "", eventData: [], message: "archived text" }, recovered],
       });
       render(<EventLogWorkspace />);
+      expect(recordGridRows(document.body)).toHaveLength(4);
       act(() => {
-        useEvtxStore.getState().setTimeRange(RANGE);
+        expect(useEvtxStore.getState().setTimeRange(RANGE)).toBe(true);
       });
+      const visible = recordGridRows(document.body);
+      expect(visible).toHaveLength(2);
+      expect(visible[0]).toHaveTextContent(timed.message);
+      expect(visible[1]).toHaveTextContent(recovered.message);
       expect(screen.getByText(`Time: brushed 11:00${SEP}13:00`)).toHaveAttribute(
         "title",
         `Time: brushed 11:00${SEP}13:00 (UTC)\n2 rows without a timestamp are hidden by this range`,
@@ -2957,7 +2970,7 @@ describe("EventLogWorkspace fixtures", () => {
   it("keeps Grouped navigation during a tail merge without scrolling a renumbered selection", () => {
     seedFixtureEvents();
     const [first] = useEvtxStore.getState().records;
-    const second = { ...first, id: 1, eventRecordId: first.eventRecordId + 1 };
+    const second = { ...fixtureRecord(1), id: 1, eventRecordId: first.eventRecordId + 1 };
     useEvtxStore.setState({ records: [first, second] });
     render(<EventLogWorkspace />);
     fireEvent.click(screen.getByRole("tab", { name: "Grouped" }));
@@ -2971,7 +2984,7 @@ describe("EventLogWorkspace fixtures", () => {
     virtualizerState.scrollToIndex.mockClear();
 
     // A live merge reuses the record objects while inserting older rows.
-    const earlier = { ...first, id: 0, eventRecordId: 1, channel: "Unselected" };
+    const earlier = { ...fixtureRecord(-1), id: 0, eventRecordId: 1, channel: "Unselected" };
     act(() => {
       first.id = 1;
       second.id = 2;
@@ -2988,12 +3001,13 @@ describe("EventLogWorkspace fixtures", () => {
   it("defers a Details selection until Table is visible and scrolls to it only once", () => {
     seedFixtureEvents();
     const [first] = useEvtxStore.getState().records;
-    const second = { ...first, id: first.id + 1, eventRecordId: first.eventRecordId + 1 };
-    const third = { ...first, id: first.id + 2, eventRecordId: first.eventRecordId + 2 };
+    const second = { ...fixtureRecord(1), id: first.id + 1, eventRecordId: first.eventRecordId + 1 };
+    const third = { ...fixtureRecord(2), id: first.id + 2, eventRecordId: first.eventRecordId + 2 };
     useEvtxStore.setState({ records: [first, second, third] });
     virtualizerState.visibleCount = 1;
     render(<EventLogWorkspace />);
     fireEvent.click(requireSelector("[data-evtx-marker-key]"));
+    expect(useEvtxStore.getState().selectedRecordId).toBe(first.id);
     const table = requireSelector('[data-evtx-view="table"]');
     const switchTo = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
     switchTo("Grouped");
