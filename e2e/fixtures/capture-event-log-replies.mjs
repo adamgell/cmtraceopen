@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Regenerates Event Logs inputs and replies for the full dataset, both brushes, both resizes,
- * finding and Enrollment triage.
+ * finding, Enrollment triage and linked events.
  *
  * Why this exists
  * ---------------
@@ -10,7 +10,8 @@
  * REAL engine (`EventLogAnalysisSession` in src-tauri/src/event_log/analysis_session.rs) over the
  * fixture's events and text entries and records the same call sequence the UI makes
  * (event-analysis-session.ts). Create, append events then text in separate chunks, finalize, read every
- * timeline page of 1,000, the requested timeline windows, then diagnose with the coverage gaps.
+ * timeline page of 1,000, look up linked origins, read the requested timeline windows, then
+ * diagnose with the coverage gaps.
  *
  * Why not the debug IPC bridge (127.0.0.1:1422)
  * ---------------------------------------------
@@ -26,7 +27,8 @@
  * 2. Runs the ignored capture_event_log_replies test for each scope with distinct temporary
  *    input and output paths. The Rust test runs the real analysis engine.
  * 3. Checks the session ID, windows and diagnosis overview and adds provenance for every reply set.
- * 4. Publishes the seven input/reply pairs and full window requests together. Each file is staged
+ * 4. Publishes eight input/reply pairs and two window manifests together, one for the full
+ *    dataset and one for linked events. Each file is staged
  *    next to its target, existing targets are backed up, and the staged files are renamed into
  *    place (same directory, so each rename is atomic). If a rename fails, the files already
  *    renamed are restored from their backups. A failed or interrupted capture therefore leaves the

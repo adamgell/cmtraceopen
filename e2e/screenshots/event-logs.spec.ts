@@ -197,6 +197,25 @@ test.describe("event-logs screenshots", () => {
           }
           return captured.page;
         };
+        overrides["evtx_query_analysis_timeline_origins"] = (args: {
+          sessionId: string;
+          revision: number;
+          originIds: string[];
+          offset: number;
+          occurrenceOffset: number;
+        }) => {
+          const command = "evtx_query_analysis_timeline_origins";
+          const replies = finalized(command, args);
+          const captured = replies.timelineOrigins;
+          if (!captured || args.revision !== replies.finalize.revision ||
+            args.offset !== 0 || args.occurrenceOffset !== 0 || !same(args.originIds, captured.originIds)) {
+            throw stale(command, "the requested origin lookup was not recorded");
+          }
+          return captured.page;
+        };
+        overrides["evtx_query_analysis_edges"] = () => {
+          throw stale("evtx_query_analysis_edges", "no separate edge page was recorded");
+        };
         overrides["evtx_query_analysis_timeline_window"] = (args: {
           sessionId: string;
           startMs: number;

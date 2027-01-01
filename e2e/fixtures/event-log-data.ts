@@ -24,7 +24,8 @@
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed for the full dataset, both brushes, both resizes, finding and Enrollment triage. Regenerate with
+ *    are committed as eight input/reply pairs for the full dataset, both brushes, both resizes,
+ *    finding, Enrollment triage and linked events. Full and linked each have a window manifest. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
@@ -43,6 +44,7 @@ import type {
 } from "../../src/workspaces/event-log/types";
 import type {
   EventLogAnalysisSessionStatus,
+  EventLogAnalysisTimelineOrigins,
   EventLogAnalysisTimelinePage,
   EventLogAnalysisTimelineWindow,
 } from "../../src/lib/commands";
@@ -192,6 +194,32 @@ function generateEvents(): GeneratedEvent[] {
   return ev;
 }
 
+const CONTEXT_MAX_MS = 300_000;
+
+// Synthetic GUIDs avoid decimal runs that resemble error codes.
+const syntheticGuid = (series: number, n: number): string =>
+  `{5ee0a1d${series}-a${series}0b-4c${series}d-8e${series}f-c0de0a0b0c0${n}}`;
+
+function correlationIdentity(recordId: number): {
+  activityId?: string;
+  sessionId?: string;
+  eventDataActivityId?: string;
+} | undefined {
+  switch (recordId) {
+    case 91912: case 91915: return { activityId: syntheticGuid(1, 1) };
+    case 91921: case 91924: return { activityId: syntheticGuid(1, 2) };
+    case 91945: case 91948: return { activityId: syntheticGuid(1, 3) };
+    // A shared activity has three possible pairs.
+    case 89623: case 89638: case 89641: return { activityId: syntheticGuid(2, 1) };
+    // The session matches but the header and EventData disagree.
+    case 92008: return {
+      sessionId: "fixture-session-alpha", activityId: syntheticGuid(3, 1), eventDataActivityId: syntheticGuid(3, 2),
+    };
+    case 92011: return { sessionId: "fixture-session-alpha" };
+    default: return undefined;
+  }
+}
+
 function xmlEscape(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -205,10 +233,18 @@ function xmlEscape(value: string): string {
  * - `sourceLabel`: the manifest entry's path, written by `append_parsed_file`
  *   (`record.source_label = source_path`, parser.rs:1784-1787).
  */
-function toRecord(e: GeneratedEvent): EvtxRecord & { timestampEpoch: number } {
+function toRecord(e: GeneratedEvent, identity: ReturnType<typeof correlationIdentity> = {}): EvtxRecord & { timestampEpoch: number } {
   const channel = CHANNELS[e.chKey].name;
   const epoch = BASE_EPOCH_MS + e.s * 1000;
   const timestamp = new Date(epoch).toISOString();
+  const { activityId, sessionId, eventDataActivityId } = identity;
+  const correlationXml = activityId ? `<Correlation ActivityID="${activityId}"/>` : "";
+  const identityFields: { name: string; value: string }[] = [];
+  if (sessionId) identityFields.push({ name: "SessionId", value: sessionId });
+  if (eventDataActivityId) identityFields.push({ name: "ActivityId", value: eventDataActivityId });
+  const identityXml = identityFields.map(({ name, value }) =>
+    `<Data Name="${name}">${xmlEscape(value)}</Data>`,
+  ).join("");
   return {
     id: 0,
     eventRecordId: e.rec,
@@ -221,12 +257,12 @@ function toRecord(e: GeneratedEvent): EvtxRecord & { timestampEpoch: number } {
     level: e.lvl,
     computer: COMPUTER,
     message: e.msg,
-    eventData: [{ name: "Data", value: e.msg }],
+    eventData: [{ name: "Data", value: e.msg }, ...identityFields],
     rawXml:
       `<Event><System><Provider Name="${e.prov}"/><EventID>${e.id}</EventID>` +
       `<EventRecordID>${e.rec}</EventRecordID><TimeCreated SystemTime="${timestamp}"/>` +
-      `<Channel>${channel}</Channel><Computer>${COMPUTER}</Computer></System>` +
-      `<EventData><Data>${xmlEscape(e.msg)}</Data></EventData></Event>`,
+      `${correlationXml}<Channel>${channel}</Channel><Computer>${COMPUTER}</Computer></System>` +
+      `<EventData><Data>${xmlEscape(e.msg)}</Data>${identityXml}</EventData></Event>`,
     sourceLabel: channelPath(e.chKey),
     originKind: "event",
     task: null,
@@ -236,6 +272,8 @@ function toRecord(e: GeneratedEvent): EvtxRecord & { timestampEpoch: number } {
     userSid: null,
     keywords: null,
     mapped: [],
+    ...(activityId && { activityId }),
+    ...(sessionId && { sessionId }),
   };
 }
 
@@ -289,13 +327,21 @@ const ACCESS_DENIED_REASON = "source metadata access was denied";
  * - `totalRecords` is the record count (overwritten with `records.len()` at parser.rs:1562);
  *   `archiveMembers` is empty. The result is assembled at parser.rs:1757-1767.
  */
-export function buildParseResult(): EvtxParseResult {
+export function buildParseResult(scope: "full" | "linked" = "full"): EvtxParseResult {
   const order = (key: ChannelKey): number => CHANNEL_ORDER.indexOf(key);
-  const events = generateEvents().sort(
+  let events = generateEvents().sort(
     (a, b) => order(a.chKey) - order(b.chKey) || a.s - b.s || a.rec - b.rec,
   );
+  if (scope === "linked") {
+    const dock = events.find(event => event.rec === 91915);
+    if (!dock) throw new Error("Missing linked dock event 91915");
+    events = events.filter(event =>
+      Math.abs(event.s - dock.s) * 1000 <= CONTEXT_MAX_MS || correlationIdentity(event.rec) !== undefined,
+    );
+    if (events.length !== 16) throw new Error(`Unexpected linked event count: ${events.length}`);
+  }
   const records = events
-    .map(toRecord)
+    .map(event => toRecord(event, scope === "linked" ? correlationIdentity(event.rec) : undefined))
     .sort((a, b) => a.timestampEpoch - b.timestampEpoch)
     .map((record, index) => ({ ...record, id: index }));
 
@@ -338,7 +384,7 @@ function timelineWindowRequests({ records }: EvtxParseResult) {
   return centers.flatMap(({ name, record }) => {
     const centerMs = record?.timestampEpoch;
     if (centerMs == null || !Number.isSafeInteger(centerMs)) throw new Error(`Missing timed selection for ${name}`);
-    const widths = name === "dock" ? [75_000] : [5_000, 30_000, 120_000, 300_000];
+    const widths = name === "dock" ? [75_000] : [5_000, 30_000, 120_000, CONTEXT_MAX_MS];
     return widths.map(halfWidthMs => ({
       name: halfWidthMs === widths[widths.length - 1] ? name : `${name}-${halfWidthMs}`,
       centerMs, halfWidthMs, startMs: centerMs - halfWidthMs, endMs: centerMs + halfWidthMs, limit: ENGINE_PAGE_SIZE,
@@ -414,6 +460,7 @@ export interface EngineReplies {
   append: EventLogAnalysisSessionStatus[];
   finalize: EventLogAnalysisSessionStatus;
   timelinePages: { offset: number; limit: number; page: EventLogAnalysisTimelinePage }[];
+  timelineOrigins: { originIds: string[]; page: EventLogAnalysisTimelineOrigins } | null;
   timelineWindows: (ReturnType<typeof timelineWindowRequests>[number] & { window: EventLogAnalysisTimelineWindow })[];
   diagnosis: DiagnosisSummary;
 }
@@ -433,7 +480,7 @@ export function windowsMatch(requests: ReturnType<typeof timelineWindowRequests>
 }
 
 /** Preserve append order, record identities and the unread Security source in every scope. */
-export function captureInputs(parseResult: EvtxParseResult) {
+export function captureScopes(parseResult: EvtxParseResult) {
   // Build the expected subset independently of the query that the view applies.
   const triage = parseResult.records.filter(({ channel, provider, eventId, level }) =>
     (channel === CHANNELS.dm.name && (eventId === 75 || eventId === 76)) ||
@@ -458,25 +505,31 @@ export function captureInputs(parseResult: EvtxParseResult) {
   if (brush.length !== 23 || resizeStart.length !== 44 || resizeEnd.length !== 62 || finding.length !== 1) {
     throw new Error(`Unexpected scope counts: ${brush.length}, ${resizeStart.length}, ${resizeEnd.length}, ${finding.length}`);
   }
+  const fullWindows = timelineWindowRequests(parseResult);
+  const linkedWindows = fullWindows.filter(({ name }) => name === "dock" || name.startsWith("dockContext"));
   return [
-    { name: "full", records: parseResult.records },
+    { name: "full", records: parseResult.records, timelineWindows: fullWindows },
     { name: "brush", records: brush },
     { name: "brush-text", records: mixedBrush },
     { name: "resize-start", records: resizeStart },
     { name: "resize-end", records: resizeEnd },
     { name: "finding", records: finding },
     { name: "triage", records: triage },
-  ].map(({ name, records }) => {
+    { name: "linked", records: buildParseResult("linked").records, timelineWindows: linkedWindows },
+  ];
+}
+
+export function captureInputs(parseResult: EvtxParseResult) {
+  return captureScopes(parseResult).map(({ name, records, timelineWindows = [] }) => {
     const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
     const scoped = { ...parseResult, records, totalRecords: records.length };
     const inputSha256 = engineInputSha256(scoped, name);
-    const timelineWindows = name === "full" ? timelineWindowRequests(scoped) : [];
     return {
       name,
       parseResult: scoped,
       inputSha256,
       timelineWindows,
-      windowFile: name === "full" ? {
+      windowFile: timelineWindows.length > 0 ? {
         path: fileURLToPath(new URL(`${stem}-windows.json`, import.meta.url)),
         text: JSON.stringify({ inputSha256, timelineWindows }, null, 2) + "\n",
       } : null,
