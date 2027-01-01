@@ -8,6 +8,7 @@ import { EvtxKindChip } from "./EvtxKindChip";
 import { scopeDisclosure, textExclusionDisclosure, type ScopeDisclosureInput } from "./evtx-correlation-copy";
 import { sessionKeyOf } from "./evtx-correlation-load";
 import { openCorrelationView, useEvtxCorrelationStore } from "./evtx-correlation-store";
+import { hasUnreadSources } from "./evtx-coverage";
 import {
   bindDetailContext,
   citedLinkClaims,
@@ -75,6 +76,19 @@ function readLimitNotice(window: LoadedCorrelationWindow) {
     : omittedItems === 0 ? `Window ±${width}. ${reason}`
     : `${omittedItems} ${omittedItems === 1 ? "entry" : "entries"} unread within ±${width}. ${reason}`;
   return { text, retained };
+}
+
+export function useWindowSourceNotice(active: boolean) {
+  const details = useEvtxStore((s) => s.coverageDetails);
+  const manifest = useEvtxStore((s) => s.sourceManifest?.coverage);
+  const messages = useEvtxStore((s) => s.coverageGaps);
+  const tail = useEvtxStore((s) => s.tailCoverageGaps);
+  return useMemo(
+    () => active && hasUnreadSources(details, manifest ?? [], messages, tail)
+      ? "Some sources were not fully read, so entries may be missing from this window."
+      : null,
+    [active, details, manifest, messages, tail],
+  );
 }
 
 export function useWindowLinks(
@@ -155,6 +169,7 @@ export function EvtxDetailContext({
     ) : null,
     [active, window, key, loaded, submitted, selection, disputedOrdinals, observedProcessIds],
   );
+  const sourceNotice = useWindowSourceNotice(context !== null && window?.windowItems != null);
   const { links, targets, requestLinks, disclosure, linksIncomplete } = useWindowLinks(
     context, active ? window : null, loaded, submitted, disputedOrdinals, observedProcessIds,
   );
@@ -193,6 +208,7 @@ export function EvtxDetailContext({
       {/* A wider request can stop after every row in the retained interval was read. */}
       {!readLimit?.retained && notice && <div style={{ color: text.secondary }}>{notice}</div>}
       {readLimit && <div style={{ color: text.secondary }}>{readLimit.text}</div>}
+      {sourceNotice && <div style={{ color: text.secondary }}>{sourceNotice}</div>}
       {context && context.rows.length > 0 && context.selected === null && (
         <div style={{ color: text.secondary }}>The selected record could not be identified in this window.</div>
       )}

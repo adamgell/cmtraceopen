@@ -523,6 +523,61 @@ describe("EvtxDetailPane rail layout", () => {
     }
   });
 
+  it("discloses unread sources in complete Details context without rereading the window", async () => {
+    const { T0, eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const records = [0, 180_000].map((offset, i) => ({ ...recordFor(i + 1), timestampEpoch: T0 + offset }));
+    const items = records.map((record, inputOrdinal) => {
+      const item = eventItem(record.eventRecordId, record.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal } };
+    });
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: 2 };
+    const previous = useEvtxStore.getState();
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => {
+        const rows = items.filter(item => item.timestampMs <= endMs);
+        return {
+          ...status, sessionId, startMs, endMs, items: rows, offset: 0, nextOffset: null,
+          windowItems: rows.length, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 1_024,
+        };
+      },
+    );
+    vi.useFakeTimers();
+    let view: ReturnType<typeof render> | undefined;
+    try {
+      useEvtxStore.setState({
+        sourceMode: "live", records, selectedRecordId: records[0].id,
+        coverageDetails: [{ source: "Security", kind: "accessDenied", unreadChannel: "Security", reason: "Access denied" }],
+      });
+      view = render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      const reads = query.mock.calls.length;
+      const note = "Some sources were not fully read, so entries may be missing from this window.";
+      for (const denied of [true, false]) {
+        if (!denied) {
+          act(() => useEvtxStore.setState({ coverageDetails: [] }));
+          await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        }
+        const region = screen.getByRole("region", { name: "Context ±5 min" });
+        const context = within(region);
+        expect(context.getAllByRole("listitem")).toHaveLength(2);
+        expect(context.getByRole("listitem", { current: true })).toHaveTextContent("message 1");
+        expect(context.getByText("message 2")).toBeVisible();
+        expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+        expect(region).not.toHaveTextContent(/partial context|could not read context|link information is incomplete/i);
+        if (denied) expect(context.getByText(note, { exact: false })).toBeVisible();
+        else expect(region).not.toHaveTextContent(note);
+        expect(query).toHaveBeenCalledTimes(reads);
+      }
+    } finally {
+      view?.unmount();
+      useEvtxStore.setState(previous);
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])("opens the full correlation timeline from Details with Enter without linking nearby events (Not placed open: %s)", async (unplacedOpen) => {
     const { EvtxViewBar } = await import("./EvtxViewBar");
     const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");

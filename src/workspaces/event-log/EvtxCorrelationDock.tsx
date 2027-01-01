@@ -15,10 +15,9 @@ import { isRecordVisible, isUniqueArchiveTarget, selectRecordAndShowDetails, sho
 import { openCorrelationView } from "./evtx-correlation-store";
 import { chainTitle, keyHeader, type PlotMarker } from "./evtx-correlation-view-model";
 import { bindWindowSelection } from "./evtx-detail-context-model";
-import { useWindowLinks } from "./EvtxDetailContext";
+import { useWindowLinks, useWindowSourceNotice } from "./EvtxDetailContext";
 import { findRecordById, recordDetailsLabel } from "./evtx-insights-data";
 import { EVTX_DOCK_WINDOW_OPTIONS_MS, evtxPanelToggleId, evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
-import { hasUnreadSources } from "./evtx-coverage";
 import { useEvtxStore } from "./evtx-store";
 import { formatClock, formatEventTime, submittedEventTime, timeZoneLabel } from "./evtx-time";
 import { useRailTextColors } from "./evtx-rail-text";
@@ -81,14 +80,7 @@ export default function EvtxCorrelationDock({
   const setCollapsed = useEvtxLayoutStore((s) => s.setDockCollapsed);
   const active = useMemo(() => visible && !collapsed && status !== null && centerMs !== null &&
     selection !== null && submitted.includes(selection), [visible, collapsed, status, centerMs, selection, submitted]);
-  const details = useEvtxStore((s) => s.coverageDetails);
-  const manifest = useEvtxStore((s) => s.sourceManifest?.coverage);
-  const messages = useEvtxStore((s) => s.coverageGaps);
-  const tail = useEvtxStore((s) => s.tailCoverageGaps);
-  const unreadSources = useMemo(
-    () => active && hasUnreadSources(details, manifest ?? [], messages, tail),
-    [active, details, manifest, messages, tail],
-  );
+  const sourceNotice = useWindowSourceNotice(active);
   const read = useEvtxCorrelationWindow({ status, centerMs, halfWidthMs, active, expectedTotalItems: status?.totalItems });
   const key = sessionKeyOf(status);
   const window = active && !read.reading && read.window?.sessionKey === key &&
@@ -261,9 +253,7 @@ export default function EvtxCorrelationDock({
           <>
             {notice && <div role="status">{notice}</div>}
             {analysisNotice && <div role="status">{analysisNotice}</div>}
-            {window && unreadSources && (
-              <div role="status">Some sources were not fully read, so entries may be missing from this window.</div>
-            )}
+            {window && sourceNotice && <div role="status">{sourceNotice}</div>}
             {window?.stoppedBy === "error" && (
               <Button size="small" ref={(node) => bindAction(retryButton, node)} onClick={read.retry}>
                 Retry window
