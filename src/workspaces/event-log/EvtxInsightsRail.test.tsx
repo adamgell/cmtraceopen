@@ -18,6 +18,7 @@ import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from
 import { evtxRailPanelId, evtxViewTabId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import { railChainsFor } from "./EvtxRailChains";
+import { classifyCoverageGaps } from "./evtx-correlation-gaps";
 import { originLookup } from "./evtx-origin-scope";
 import { T0, eventItem, fixtureEdges, idsOf, makeCounts, makeData, numberOf, recordFor, rid, synthetic, type DataOptions } from "./evtx-correlation-test-fixtures";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
@@ -400,6 +401,76 @@ describe("EvtxInsightsRail", () => {
         else expect(within(diagnosis).queryByRole("region", { name: "Correlations" })).toBeNull();
       },
     );
+
+    it.each([false, true])("reports distinct affected origins in Chains (cut preview: %s)", cut => {
+      const sources = [{ source: rid(1) }, { source: rid(2) }, { source: "timeline-item-projection" }];
+      const gaps = classifyCoverageGaps(sources, cut ? 40 : sources.length);
+      const panel = show({ ...positionedPair(), gaps });
+      expect(panel.getByText(cut
+        ? "More coverage gaps may exist than are listed, so some entries may not have been correlated and chains may be incomplete."
+        : "Coverage gaps mean some entries may not have been correlated.")).toBeVisible();
+      const count = cut ? "At least 2" : "2";
+      expect(panel.getByText(`${count} events could not be fully correlated, so links involving them may be missing.`)).toBeVisible();
+    });
+
+    it.each(["unknown only", "unknown and known", "disputed and known"] as const)(
+      "counts only attributable affected origins in Chains (%s)", mode => {
+        const pair = positionedPair();
+        const disputed = mode === "disputed and known";
+        const items = disputed ? [...pair.items, eventItem(2, T0 + 3_000)] : pair.items;
+        const sources = [{ source: disputed ? rid(2) : rid(999) }];
+        if (mode !== "unknown only") sources.push({ source: rid(1) });
+        const panel = show({ ...pair, items, gaps: classifyCoverageGaps(sources, sources.length) });
+        expect(panel.getByText("Coverage gaps mean some entries may not have been correlated.")).toBeVisible();
+        const affected = panel.queryByText(/could not be fully correlated/);
+        if (mode === "unknown only") expect(affected).toBeNull();
+        else expect(affected).toHaveTextContent(
+          "At least 1 event could not be fully correlated, so links involving it may be missing.",
+        );
+      },
+    );
+
+    it("reports a lower bound for affected origins under global correlation projection", () => {
+      const sources = [{ source: rid(1) }, { source: "timeline-correlation-projection" }];
+      const gaps = classifyCoverageGaps(sources, sources.length);
+      expect(gaps).toMatchObject({ global: true, previewCut: false, originIds: new Set([rid(1)]) });
+      const panel = show({ ...positionedPair(), gaps });
+      expect(panel.getByText(
+        "At least 1 event could not be fully correlated, so links involving it may be missing.",
+      )).toBeVisible();
+    });
+
+    it.each([false, true])("counts mixed affected origins by submitted archive position (disputed: %s)", disputed => {
+      const file = "agent.log";
+      const event = recordFor(1);
+      const target = { ...recordFor(7), id: 42, originKind: "log" as const, eventId: 0, provider: "",
+        computer: "", sourceLabel: file, channel: file, message: "line 7" };
+      const inputRecords = [event, target];
+      const item = eventItem(1, event.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const placed = { ...item, origin: { ...item.origin, inputOrdinal: 0 } };
+      const log: TimelineItem = {
+        origin: { kind: "log", file, source: file, line: 7, recordId: 7, component: null, machine: null, bundle: null },
+        logInput: { kind: "record", ordinal: 1 }, timestampMs: target.timestampEpoch, severity: "info", message: target.message,
+      };
+      const id = timelineOriginId(log.origin);
+      const sources = [{ source: rid(1) }, { source: id }];
+      const data = makeData({
+        items: [placed, log], edges: [synthetic("archive", rid(1), id, "candidate")],
+        scope: { visibleCount: 1, loadedCount: 1, visibleTextCount: 1, textLogCount: 0 },
+        gaps: classifyCoverageGaps(sources, sources.length),
+      });
+      expect(data.origins?.get(id)).toEqual(log.origin);
+      const chains = railChainsFor({ ...data, inputRecords, currentDisputedOrdinals: new Set(disputed ? [1] : []) },
+        true, { missing: false, filtered: false }, null);
+      useEvtxStore.setState({ sourceMode: "files", records: inputRecords });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={inputRecords} chains={chains} />);
+      const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+      expect(panel.getByText(disputed
+        ? "At least 1 event could not be fully correlated, so links involving it may be missing."
+        : "2 entries could not be fully correlated, so links involving them may be missing.")).toBeVisible();
+    });
 
     it("shows only the two link strengths in one accessible Chains legend for a pair", () => {
       const panel = show(positionedPair());
