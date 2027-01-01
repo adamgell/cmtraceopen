@@ -3,7 +3,7 @@ import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import * as commands from "../../lib/commands";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT as limit } from "./event-analysis-session";
 import { eventItem, fixtureEdges, recordFor, T0 } from "./evtx-correlation-test-fixtures";
-import { groupedLinkedRecords } from "./evtx-group-links";
+import { groupedLinkedRecords, loadGroupedPairs } from "./evtx-group-links";
 import type { EvtxRecord } from "./types";
 
 function gridIds(records: ReadonlySet<EvtxRecord> | undefined) {
@@ -25,7 +25,7 @@ function session(items = [eventItem(1, T0 + 1_000), eventItem(2, T0 + 2_000)]) {
 
 function links(records: ReturnType<typeof recordFor>[], items: ReturnType<typeof eventItem>[]) {
   const { status, page } = session(items);
-  return groupedLinkedRecords(records, status, page, () => false).then(gridIds);
+  return loadGroupedPairs(records, status, page, () => false).then(groupedLinkedRecords).then(gridIds);
 }
 
 it.each([false, true])("uses final grid IDs after a hidden prepend while paging, collision=%s", async (collision) => {
@@ -39,7 +39,7 @@ it.each([false, true])("uses final grid IDs after a hidden prepend while paging,
   });
   onTestFinished(() => { query.mockRestore(); });
   const prefix = { ...page, items: page.items.slice(0, 1), nextOffset: 1 };
-  const linked = await groupedLinkedRecords([first, second], status, prefix, () => false);
+  const linked = groupedLinkedRecords(await loadGroupedPairs([first, second], status, prefix, () => false));
   expect(linked?.has(first)).toBe(!collision);
   expect(linked?.has(second)).toBe(!collision);
   expect(gridIds(linked)).toEqual(new Set(collision ? [] : [1, 2]));
@@ -108,14 +108,14 @@ it("does not redirect an endpoint from a contradictory input ordinal to a field 
 it.each(["totalEdges", "totalCoverageGaps"] as const)("withholds grouped links when the page disagrees on %s", async (field) => {
   const { status, page } = session();
   page[field]++;
-  expect(await groupedLinkedRecords([recordFor(1), recordFor(2)], status, page, () => false)).toBeUndefined();
+  expect(await loadGroupedPairs([recordFor(1), recordFor(2)], status, page, () => false)).toBeUndefined();
 });
 
 it("keeps a covered pair when only the gap preview is bounded", async () => {
   const { status, page } = session();
   status.totalCoverageGaps = page.totalCoverageGaps = 1;
   const records = [recordFor(1), recordFor(2)];
-  expect(await groupedLinkedRecords(records, status, page, () => false)).toEqual(new Set(records));
+  expect(groupedLinkedRecords(await loadGroupedPairs(records, status, page, () => false))).toEqual(new Set(records));
 });
 
 it.each([

@@ -94,6 +94,13 @@ export interface CorrelationChainInput {
    * to fill `edgeInputComplete` and `unloadedEdgeCount`.
    */
   totalTimelineEdges: number;
+  /** Verified event fields contradicted in this analysis revision, keyed by origin ID. */
+  disputedFields?: ReadonlyMap<string, readonly string[]>;
+  /** Competing citations veto the affected endpoint field only within their own pair. */
+  disputedPairFields?: ReadonlyMap<string, ReadonlySet<string>>;
+  disputedCitation?: (row: CorrelationEvidenceRow, pairKey: string, fieldKey: string) => boolean;
+  /** A disputed identity cannot establish a link through any observation. */
+  identityConflictIds?: ReadonlySet<string>;
   findings: readonly ChainFindingCoverage[];
 }
 
@@ -458,7 +465,11 @@ export function projectChainEvidence(
 }
 
 /** Reduces observations to one relation per ordered pair, taking the weakest label. */
-function reduceByPair(observations: readonly Relation[]): Relation[] {
+function reduceByPair(
+  observations: readonly Relation[], disputedFields?: CorrelationChainInput["disputedFields"],
+  disputedCitation?: CorrelationChainInput["disputedCitation"],
+  disputedPairFields?: CorrelationChainInput["disputedPairFields"],
+): Relation[] {
   const byPair = new Map<string, Relation[]>();
   for (const observation of observations) {
     const key =
@@ -469,9 +480,35 @@ function reduceByPair(observations: readonly Relation[]): Relation[] {
     if (group === undefined) byPair.set(key, [observation]);
     else group.push(observation);
   }
-  return [...byPair.entries()]
-    .sort(([a], [b]) => compareStrings(a, b))
-    .map(([, group]) => combine(group));
+  const ordered = [...byPair.entries()].sort(([a], [b]) => compareStrings(a, b));
+  if (!disputedFields?.size && !disputedCitation && !disputedPairFields?.size) return ordered.map(([, group]) => combine(group));
+  return ordered.flatMap(([pairKey, group]) => {
+    const retained = disputedPairFields?.get(pairKey);
+    let blocked = retained && new Set(retained);
+    if (disputedCitation) {
+      const weakest = group.reduce((a, b) => strengthIndex(a.strength) >= strengthIndex(b.strength) ? a : b);
+      if (isLinking(weakest.strength)) {
+        for (const observation of group) {
+          if (observation.strength !== weakest.strength || !citesBothEndpoints(observation)) continue;
+          for (const row of observation.evidence) {
+            const fieldKey = keyOf(row.originId, row.field);
+            if (!blocked?.has(fieldKey) && disputedCitation(row, pairKey, fieldKey)) {
+              (blocked ??= new Set<string>()).add(fieldKey);
+            }
+          }
+        }
+      }
+    }
+    const kept = group.filter((observation) => !isLinking(observation.strength) ||
+      !observation.evidence.some(({ originId, field }) => disputedFields?.get(originId)?.includes(field) ||
+        blocked?.has(keyOf(originId, field))));
+    if (kept.length === 0) return [];
+    const relation = combine(kept);
+    // Removing evidence must never promote a candidate to exact or create a link from rejected rows.
+    if ((kept.length !== group.length || retained?.size) && (relation.rejectedEvidence ||
+        group.some((row) => strengthIndex(row.strength) > strengthIndex(relation.strength)))) return [];
+    return [relation];
+  });
 }
 
 function memberSet(relation: Relation): string[] {
@@ -727,21 +764,15 @@ export function resolveOmittedChain(
   return row ? toRow(row, itemsById) : null;
 }
 
-/** The grouped view needs only endpoints and strength while paging the edge set. */
+/** Keep the citations needed to recheck Grouped after later observations. */
 export function timelineLinkObservation(edge: TimelineCorrelationEdge): Relation {
-  return {
-    ...orderEndpoints(edge.fromId, edge.toId), strength: timelineEdgeStrength(edge),
-    candidateIds: [], keys: [], evidence: [], gaps: [],
-  };
+  const relation = classifyTimelineEdge(edge);
+  return { ...relation, candidateIds: [], gaps: [] };
 }
 
-/** Keep endpoints paired so an ambiguous join vetoes only links touching that origin. */
-export function linkedTimelinePairs(observations: readonly Relation[]): [string, string][] {
-  const pairs: [string, string][] = [];
-  for (const relation of reduceByPair(observations)) {
-    if (isLinkedRelation(relation)) pairs.push([relation.left, relation.right]);
-  }
-  return pairs;
+export function linkedTimelinePairs(observations: readonly Relation[]): CorrelationLinkedPair[] {
+  return reduceByPair(observations).filter(isLinkedRelation).map(({ left, right, strength, endpointObservations }) =>
+    ({ left, right, strength, endpointObservations }));
 }
 
 export function itemsByOriginId(items: readonly TimelineItem[]): Map<string, TimelineItem> {
@@ -754,15 +785,21 @@ export function itemsByOriginId(items: readonly TimelineItem[]): Map<string, Tim
   return itemsById;
 }
 
-function groupRelations(edges: readonly TimelineCorrelationEdge[]) {
-  const reduced = reduceByPair(edges.map(classifyTimelineEdge));
+function groupRelations(
+  edges: readonly TimelineCorrelationEdge[],
+  { disputedFields, disputedCitation, disputedPairFields, identityConflictIds }: Pick<CorrelationChainInput,
+    "disputedFields" | "disputedCitation" | "disputedPairFields" | "identityConflictIds"> = {},
+) {
+  const reduced = reduceByPair(edges.map(classifyTimelineEdge), disputedFields, disputedCitation, disputedPairFields);
 
   const links: LinkedRelation[] = [];
   const nonLinking = new Map<string, Relation[]>();
   let ignoredRelationCount = 0;
   for (const relation of reduced) {
     if (isLinkedRelation(relation)) {
-      links.push(relation);
+      if (!identityConflictIds?.has(relation.left) && !identityConflictIds?.has(relation.right)) {
+        links.push(relation);
+      }
       continue;
     }
     const members = memberSet(relation);
@@ -823,7 +860,7 @@ export function buildCorrelationChains(
   input: CorrelationChainInput,
 ): CorrelationChainModel {
   const itemsById = itemsByOriginId(input.items);
-  const { components, links, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges);
+  const { components, links, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges, input);
   const rows: ReturnType<typeof rankedRow>[] = [];
   for (const componentRelations of components.values()) {
     const { members, strength } = componentSummary(componentRelations);

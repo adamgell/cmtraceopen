@@ -41,7 +41,7 @@ import {
   EVENT_LOG_TIMELINE_AUTOMATIC_RETRY_LIMIT,
   EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT,
 } from "./evtx-timeline-paging";
-import { hasUsableTimestamp } from "./evtx-filter";
+import { submittedEventTime } from "./evtx-time";
 import { archiveRecordForEvidence } from "./evtx-insights-data";
 import { archivedIdentityMatches, buildOriginIndex, resolveOriginRecords } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
@@ -419,7 +419,7 @@ export function conflictingOriginIds(
       const record = index.inputs?.[ordinal];
       // Native placement can recover a Windows timestamp from text when the epoch is absent.
       if (record && !disputedOrdinals.has(ordinal) &&
-        ((timestampMs !== null && hasUsableTimestamp(record) && record.timestampEpoch !== timestampMs) ||
+        ((timestampMs !== null && submittedEventTime(record) !== timestampMs) ||
           resolveOriginRecords(origin, index).kind === "unresolvedInput")) disputedOrdinals.add(ordinal);
     } else if (submitted && timestampMs !== null && origin.kind === "log" && logInput?.kind === "record") {
       const record = archiveRecordForEvidence(
@@ -456,7 +456,7 @@ export function conflictingOriginIds(
     const archive = kind === "archive" || archiveTimestampMs !== undefined;
     const contradictsRecord = submitted !== undefined && (
       !record || archive !== (record.originKind === "log") ||
-      (kind !== "placed" && hasUsableTimestamp(record)) ||
+      (kind !== "placed" && submittedEventTime(record) !== null) ||
       (archiveTimestampMs !== undefined && record.timestampEpoch !== archiveTimestampMs)
     );
     // A missing PID neither contradicts nor erases an explicit observation, including zero.

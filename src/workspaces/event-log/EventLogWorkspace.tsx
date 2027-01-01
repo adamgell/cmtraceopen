@@ -39,11 +39,15 @@ import { EvtxViewBar } from "./EvtxViewBar";
 import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
-import { groupedLinkedRecords } from "./evtx-group-links";
+import { createEventAliasVeto, groupedLinkedRecords, loadGroupedPairs, type GroupedPair } from "./evtx-group-links";
 import { conflictingOriginIds, recordOrdinal, sessionKeyOf, type OrdinalOwner, type TimedLogPositions } from "./evtx-correlation-load";
+import type { LoadedCorrelationWindow } from "./evtx-correlation-window";
+import { submittedEventTime } from "./evtx-time";
 import { findRecordById, isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
-import { buildOriginIndex } from "./evtx-origin-record";
+import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
+import { rememberSubmittedConflicts } from "./evtx-detail-context-model";
+import type { TimelineItem, UnplacedItem } from "./unified-timeline";
 import { withholdDisputedOrigins } from "./evtx-origin-scope";
 import { unplacedCardLine } from "./evtx-unplaced";
 import { EvtxCorrelationProvider, matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
@@ -251,6 +255,51 @@ function useClearTimeRangeOnEscape(): void {
 
 function countWindowsEvents(rows: readonly EvtxRecord[], sourceMode: EvtxSourceMode): number {
   return sourceMode === "live" ? rows.length : rows.reduce((n, row) => n + Number(isWindowsEvent(row)), 0);
+}
+
+interface TimelinePositions {
+  ordinals: Map<number, number>;
+  events: Map<string, { position: number | null; at: number; source: string; machine: string | null; channel: string; record: string }>;
+}
+
+// Timeline readers can replay the same absolute position. Window positions are local to one read.
+function repeatedTimelineClaims(
+  items: readonly TimelineItem[], aliasFor: ReturnType<typeof createEventAliasVeto> | undefined,
+  offset: number | null, positions?: TimelinePositions, unplaced: readonly UnplacedItem[] = [],
+) {
+  const seen = (offset === null ? undefined : positions?.ordinals) ?? new Map<number, number>();
+  const ordinals = new Set<number>();
+  const originIds = new Set<string>();
+  const fields = new Map<number, readonly string[]>();
+  function repeated(key: number, position: number) {
+    const first = seen.get(key);
+    if (first === undefined) seen.set(key, position);
+    return first !== undefined && first !== position;
+  }
+  function observe(item: TimelineItem | UnplacedItem, position: number) {
+    const ordinal = recordOrdinal(item);
+    if (ordinal !== undefined && repeated(ordinal, position)) ordinals.add(ordinal);
+    const { origin } = item;
+    const at = "timestampMs" in item ? item.timestampMs : null;
+    const alias = aliasFor?.(origin, at, ordinals, fields);
+    if (alias !== undefined && repeated(alias, position)) ordinals.add(alias);
+    if (positions && at !== null && origin.kind === "event") {
+      const { stableId, source, machine, channel } = origin;
+      const record = origin.recordIdText ?? String(origin.recordId);
+      const absolute = offset === null ? null : position;
+      const prior = positions.events.get(stableId);
+      if (!prior) positions.events.set(stableId, { position: absolute, at, source, machine, channel, record });
+      else if ((prior.position !== null && absolute !== null && prior.position !== absolute) ||
+          prior.at !== at || prior.source !== source || prior.machine !== machine ||
+          prior.channel !== channel || prior.record !== record) {
+        originIds.add(stableId);
+      } else if (absolute !== null) prior.position ??= absolute;
+    }
+  }
+  items.forEach((item, index) => observe(item, (offset ?? 0) + index));
+  // Unplaced positions never overlap placed offsets. Untimed rows may share stable IDs.
+  unplaced.forEach((item, index) => observe(item, -1 - index));
+  return { ordinals, originIds, fields };
 }
 
 function addPageClaims<T>(prior: ReadonlySet<T>, claims: ReadonlySet<T>): ReadonlySet<T> {
@@ -465,14 +514,18 @@ export function EventLogWorkspace() {
     if (!currentAnalysis) return null;
     const { status, page, snapshot } = currentAnalysis;
     if (!matchesCorrelationPage(status, page)) return null;
-    const firstPageDisputes = new Set<number>();
+    const timelinePositions: TimelinePositions = { ordinals: new Map(), events: new Map() };
+    const aliasFor = createEventAliasVeto(snapshot.records);
+    const { ordinals: firstPageDisputes, fields } = repeatedTimelineClaims(
+      page.items, aliasFor, page.offset, timelinePositions, page.unplacedPreview,
+    );
     const owners = new Map<number, OrdinalOwner>();
     const timedLogPositions: TimedLogPositions = new Map();
     const { observedProcessIds } = conflictingOriginIds(
       page.items, page.unplacedPreview, [], undefined, firstPageDisputes, owners, snapshot.records,
       timedLogPositions,
     );
-    return { firstPageDisputes, observedProcessIds, owners, timedLogPositions };
+    return { firstPageDisputes, fields, observedProcessIds, owners, timedLogPositions, timelinePositions, aliasFor };
   }, [currentAnalysis]);
   const linkAnalysis = useMemo(() => {
     if (!currentAnalysis || !firstPageClaims) return null;
@@ -538,13 +591,18 @@ export function EventLogWorkspace() {
     () => findRecordById(linkAnalysis?.snapshot.records ?? NO_EVENTS, dockSelectionId),
     [linkAnalysis, dockSelectionId],
   );
-  const detailLinkDemand = useMemo(() => linkAnalysis && ({
-    key: sessionKeyOf(linkAnalysis.status),
-    submitted: linkAnalysis.snapshot.records, preview: linkAnalysis.page.items,
-    edgePreview: linkAnalysis.page.edgesPreview.length === linkAnalysis.status.totalEdges
-      ? linkAnalysis.page.edgesPreview : undefined,
-  }), [linkAnalysis]);
+  const [detailStatus, setDetailStatus] = useState<EventLogAnalysisSessionStatus | null>(null);
+  const requestDetailLinks = useCallback((selectedId: string, peers: ReadonlySet<string>) => {
+    if (!linkAnalysis) return;
+    const { status, page } = linkAnalysis;
+    if (page.edgesPreview.length === status.totalEdges && !page.edgesPreview.some(({ fromId, toId }) =>
+      toId !== null && ((fromId === selectedId && peers.has(toId)) || (toId === selectedId && peers.has(fromId))),
+    )) return;
+    setDetailStatus(status);
+    return () => setDetailStatus(null);
+  }, [linkAnalysis]);
   const needItems = activeView === "correlation" || showTableLinks || visibleRailTab === "chains" ||
+    (visibleRailTab === "details" && detailStatus === linkAnalysis?.status) ||
     (dockRecord !== null && hasUsableTimestamp(dockRecord));
   const needsCorrelation = needItems || (visibleRailTab === "insights" && linkAnalysis !== null &&
     linkAnalysis.status.totalEdges > 0);
@@ -589,14 +647,55 @@ export function EventLogWorkspace() {
     originIds: ReadonlySet<string>;
     processIds: ReadonlyMap<number, number>;
   }>();
-  const observeTimelinePage = useCallback(({ items }: EventLogAnalysisTimelinePage) => {
+  const { rememberLinkConflicts } = linkData;
+  useEffect(() => {
+    if (firstPageClaims?.fields.size) rememberLinkConflicts?.(new Set(), firstPageClaims.fields);
+  }, [firstPageClaims, rememberLinkConflicts]);
+  const observeTimelinePage = useCallback((page: EventLogAnalysisTimelinePage | LoadedCorrelationWindow) => {
     if (!currentAnalysis) return;
     const { snapshot, status } = currentAnalysis;
-    // Later Table pages can contradict an owner before or after Links loads.
-    const claims = new Set<number>();
-    const { disputedIds: claimants, observedProcessIds: processIds } = conflictingOriginIds(
-      items, [], [], undefined, claims, firstPageClaims?.owners, snapshot.records, firstPageClaims?.timedLogPositions,
+    // Window rows can disprove placement. Their positive identity claims stay with the link verifier.
+    const windowOnly = "windowItems" in page;
+    const { ordinals: claims, originIds: repeatedIds, fields } = repeatedTimelineClaims(
+      page.items, firstPageClaims?.aliasFor, windowOnly ? null : page.offset, firstPageClaims?.timelinePositions,
     );
+    // A discarded wider prefix can place a centered record at a different instant.
+    if (windowOnly && page.offCenterRecordOrdinals) {
+      for (const ordinal of page.offCenterRecordOrdinals) {
+        const record = snapshot.records[ordinal];
+        if (record && submittedEventTime(record) === page.centerMs) claims.add(ordinal);
+      }
+    }
+    const { disputedIds: claimants, observedProcessIds } = conflictingOriginIds(
+      page.items, [], [], undefined, claims,
+      windowOnly ? new Map(firstPageClaims?.owners) : firstPageClaims?.owners, snapshot.records,
+      windowOnly ? new Map(firstPageClaims?.timedLogPositions) : firstPageClaims?.timedLogPositions,
+    );
+    if (status.totalEdges > 0 && rememberLinkConflicts) {
+      const ids = new Set<string>();
+      const verified = new Set<TimelineItem>();
+      for (const item of page.items) {
+        const { origin } = item;
+        if (origin.kind !== "event") continue;
+        // Positioned window claims belong to the window verifier. Unbound flags still veto their stable ID.
+        if (windowOnly && origin.inputOrdinal !== undefined) continue;
+        if (origin.identityConflicts?.length) {
+          ids.add(origin.stableId);
+          continue;
+        }
+        const ordinal = origin.inputOrdinal;
+        if (ordinal === undefined || claims.has(ordinal) || firstPageClaims?.firstPageDisputes.has(ordinal)) continue;
+        const record = snapshot.records[ordinal];
+        if (!record || submittedEventTime(record) !== item.timestampMs ||
+          soleRecordForOrigin(origin, buildOriginIndex([record], snapshot.records)) !== record) continue;
+        rememberSubmittedConflicts(fields, ordinal, record, origin);
+        verified.add(item);
+      }
+      if (!windowOnly) rememberLinkConflicts(ids, fields, verified);
+      else if (ids.size || fields.size) rememberLinkConflicts(ids, fields);
+    }
+    for (const id of repeatedIds) claimants.add(id);
+    const processIds = windowOnly ? new Map<number, number>() : observedProcessIds;
     if (!claims.size && !claimants.size && !processIds.size) return;
     setPageDisputes((prior) => {
       if (prior?.status !== status) return { status, ordinals: claims, originIds: claimants, processIds };
@@ -606,7 +705,13 @@ export function EventLogWorkspace() {
       return { status, ordinals, originIds,
         processIds: processIds.size ? new Map([...prior.processIds, ...processIds]) : prior.processIds };
     });
-  }, [currentAnalysis, firstPageClaims]);
+  }, [currentAnalysis, firstPageClaims, rememberLinkConflicts]);
+  const detailLinkDemand = useMemo(() => linkAnalysis && ({
+    request: requestDetailLinks, observeWindow: observeTimelinePage, key: sessionKeyOf(linkAnalysis.status),
+    submitted: linkAnalysis.snapshot.records, preview: linkAnalysis.page.items,
+    edgePreview: linkAnalysis.page.edgesPreview.length === linkAnalysis.status.totalEdges
+      ? linkAnalysis.page.edgesPreview : undefined,
+  }), [linkAnalysis, requestDetailLinks, observeTimelinePage]);
   const currentPageDisputes = pageDisputes?.status === currentAnalysis?.status ? pageDisputes : undefined;
   const currentPageOrdinals = currentPageDisputes?.ordinals;
   const currentPageProcessIds = currentPageDisputes?.processIds;
@@ -677,22 +782,26 @@ export function EventLogWorkspace() {
   }, [linksAreCurrent, linkData, origins, showTableLinks, records]);
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
-    members: ReadonlySet<EvtxRecord>;
+    pairs: readonly GroupedPair[];
   }>();
   useEffect(() => {
-    if (!groupedAnalysis || links?.status === groupedAnalysis.status) return;
+    if (!groupedAnalysis || groupedAnalysis !== currentAnalysis || links?.status === groupedAnalysis.status) return;
     const { snapshot, status, page } = groupedAnalysis;
     let cancelled = false;
-    void groupedLinkedRecords(snapshot.records, status, page, () => cancelled)
-      .then((members) => {
-        if (!cancelled && members) setLinks({ status, members });
+    void loadGroupedPairs(snapshot.records, status, page, () => cancelled, observeTimelinePage)
+      .then((pairs) => {
+        if (!cancelled && pairs) setLinks({ status, pairs });
       })
       .catch(() => {
         // A failed continuation leaves the link index unknown. Never publish a prefix.
       });
     return () => { cancelled = true; };
-  }, [groupedAnalysis, links?.status]);
-  const linkedRecords = links?.status === groupedAnalysis?.status ? links?.members : undefined;
+  }, [groupedAnalysis, currentAnalysis, links?.status, observeTimelinePage]);
+  const linkedRecords = useMemo(() => {
+    if (!groupedAnalysis || links?.status !== groupedAnalysis.status) return undefined;
+    return groupedLinkedRecords(links.pairs, groupedAnalysis.snapshot.records, disputedOrdinals,
+      currentPageDisputes?.originIds, linkData.currentLinkDisputes);
+  }, [groupedAnalysis, links, disputedOrdinals, currentPageDisputes?.originIds, linkData.currentLinkDisputes]);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
   const setRailWidth = useEvtxLayoutStore((s) => s.setRailWidth);

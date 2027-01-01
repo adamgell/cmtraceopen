@@ -1105,16 +1105,22 @@ describe("EventLogWorkspace status summary", () => {
       expect(table.origins).not.toHaveBeenCalled();
     });
 
-    it.each(["neither", "dock", "details", "submitted", "blank submitted", "conflicting citation", 41, 42, "preview PID only"] as const)("shares identity disputes across Details and the dock (%s)", async (flag) => {
-      const previewPid = flag === "preview PID only" ? 42 : typeof flag === "number" ? flag : null;
+    it.each([
+      "neither", "dock", "details", "submitted", "blank submitted", "conflicting citation", "shifted Details",
+      "Table activity", "Table flag", "Table match",
+      41, 42, "selected PID missing", "preview PID only", "selected start missing", "preview start only",
+    ] as const)("shares identity disputes across Details and the dock (%s)", async (flag) => {
+      const missingPid = flag === "selected PID missing" ? 0 : flag === "preview PID only" ? 1 : -1;
+      const missingStart = flag === "selected start missing" ? 0 : flag === "preview start only" ? 1 : -1;
+      const previewPid = typeof flag === "number" ? flag : missingPid >= 0 || missingStart >= 0 ? 42 : null;
       const start = "2026-10-06T10:19:00Z";
       const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
       const center = recordFor(1).timestampEpoch;
       const records = Array.from({ length: 12 }, (_, i) => ({
         ...recordFor(i + 1), timestampEpoch: center + i * 100,
         activityId: previewPid === null && i < 2 ? "x" : null,
-        processStartTime: previewPid !== null && i < 2 ? start : null,
-        processId: previewPid !== null && i < 2 && (i === 0 || flag !== "preview PID only") ? 42 : null,
+        processStartTime: previewPid !== null && i < 2 && i !== missingStart ? start : null,
+        processId: previewPid !== null && i < 2 && i !== missingPid ? 42 : null,
       }));
       const items = records.map(({ id, timestampEpoch, activityId, processId, processStartTime, eventRecordIdText }, inputOrdinal) => {
         const item = eventItem(id, timestampEpoch);
@@ -1124,14 +1130,17 @@ describe("EventLogWorkspace status summary", () => {
       const sessionId = "00000000-0000-4000-8000-000000000843";
       const publish = (revision: number) => {
         const edges = fixtureEdges("exactPair");
-        const preview = previewPid === null ? items : items.slice(0, 2).map((item, index) => ({
-          ...item, origin: { ...item.origin, processId: index === 0 ? 42 : previewPid },
+        const preview = laterPage && revision === 1 ? items.slice(0, 1)
+          : previewPid === null ? items : items.slice(0, 2).map((item, index) => ({
+          ...item, origin: { ...item.origin, processId: index === 0 ? 42 : previewPid, processStartTime: start },
         }));
         if (previewPid !== null) {
           for (const edge of edges) {
             edge.key = { kind: "processStart", value: `42|${start}` };
             edge.evidence = edge.evidence.map(({ originId }) => ({ originId, field: edge.key.kind, value: edge.key.value }));
           }
+        }
+        if (preview.length < items.length) {
           table.origins.mockReset().mockResolvedValueOnce({
             sessionId, revision, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
             items: items.slice(0, 2), notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
@@ -1151,13 +1160,32 @@ describe("EventLogWorkspace status summary", () => {
         });
         return status;
       };
+      const laterPage = flag === "Table activity" || flag === "Table flag" || flag === "Table match";
       let status = publish(1);
+      let deliverPage!: () => void;
+      if (laterPage) {
+        table.visibleRows = items.length;
+        onTestFinished(() => { table.visibleRows = 0; table.timeline.mockReset(); table.origins.mockReset(); });
+        const change = flag === "Table flag" ? { identityConflicts: ["activityId"] }
+          : { activityId: flag === "Table activity" ? "y" : "x" };
+        table.timeline.mockReset().mockReturnValue(new Promise(resolve => {
+          deliverPage = () => resolve({
+            ...status, offset: 1, nextOffset: null, serializedBytes: 4_096,
+            items: items.slice(1).map((item, i) => i === 0 ? { ...item, origin: { ...item.origin, ...change } } : item),
+            edgesPreview: [], unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          });
+        }));
+      }
       let firstRead = true;
       const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
         async (_, startMs, endMs) => {
           const surface = endMs - startMs === 150_000 ? "dock" : "details";
-          const rows = firstRead && surface === flag ? items.map(item => item.origin.recordId === 2
-            ? { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } } : item) : items;
+          const shifted = surface === "details" && flag === "shifted Details";
+          const rows = firstRead && (surface === flag || shifted) ? items.map(item => {
+            if (item.origin.recordId !== 2) return item;
+            return shifted ? { ...item, timestampMs: item.timestampMs + 1 }
+              : { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } };
+          }) : items;
           return { ...status, startMs, endMs, items: rows, offset: 0, nextOffset: null,
             windowItems: rows.length, omittedItems: 0, serializedBytes: 4_096,
             windowItemsBeforeCenter: rows.filter(item => item.timestampMs < (startMs + endMs) / 2).length };
@@ -1182,12 +1210,15 @@ describe("EventLogWorkspace status summary", () => {
         expect(details.getByRole("listitem", { current: true })).toHaveTextContent("message 1");
         expect(details.getByText("message 2")).toBeVisible();
         const dock = within(screen.getByRole("region", { name: "Correlation dock" }));
+        const link = details.queryByRole("img", { name: "Exact link to selected event" });
         const badge = dock.queryByText("Exact");
         const open = dock.queryByRole("button", { name: "Open in Correlation view" });
         if (linked) {
+          expect(link).toBeVisible();
           expect(badge).toBeVisible();
           expect(open).toBeEnabled();
         } else {
+          expect.soft(link).toBeNull();
           expect.soft(badge).toBeNull();
           expect.soft(open).toBeNull();
         }
@@ -1202,8 +1233,17 @@ describe("EventLogWorkspace status summary", () => {
         check(flag === 42);
         return;
       }
-      check(flag === "neither");
-      if (flag === "neither") return;
+      if (laterPage) {
+        expect(table.timeline).toHaveBeenCalledWith(sessionId, 1, expect.any(Number));
+        expect(table.origins).toHaveBeenCalledExactlyOnceWith(sessionId, 1, [rid(1), rid(2)], 0, 0);
+        check(true);
+        await act(async () => deliverPage());
+        const timeline = within(screen.getByRole("region", { name: "Unified timeline entries" }));
+        expect(timeline.getByText("message 2")).toBeVisible();
+      }
+      const clean = flag === "neither" || flag === "Table match";
+      check(clean);
+      if (clean) return;
       firstRead = false;
       for (const id of [3, 1]) {
         act(() => useEvtxStore.getState().setSelectedRecordId(id));
@@ -1219,6 +1259,524 @@ describe("EventLogWorkspace status summary", () => {
       act(() => useEvtxStore.getState().setSelectedRecordId(1));
       await advance(1_500);
       check(true);
+    });
+
+    it.each([
+      [null, false], ["initial page", false], ["first window", false], ["wider prefix", false],
+      [null, true], ["initial page", true], ["first window", true],
+    ] as const)("checks the initial page against a recovered Details timestamp with Links hidden (shifted source: %s, twins: %s)", async (shift, twins) => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const first = recordFor(1);
+      const second = recordFor(2);
+      const selected = { ...second, timestamp: new Date(second.timestampEpoch).toISOString(), timestampEpoch: null };
+      const extra = twins ? [{ ...second, id: 3, message: recordFor(3).message }] : [];
+      let probing = shift === "wider prefix";
+      const older = probing ? [3, 4].map((id, i) => ({
+        ...recordFor(id), timestampEpoch: second.timestampEpoch - 12_000 + i * 1_000,
+      })) : [];
+      const items = [...older, first, second, ...extra].map((record, inputOrdinal) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch, "info", record.message);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText } };
+      });
+      const sessionId = "00000000-0000-4000-8000-000000000843";
+      const shifted = twins
+        ? [items[0], items[1], { ...items[2], origin: items[1].origin }]
+        : items.map((item, i) => i === 1 ? { ...item, timestampMs: item.timestampMs + 1 } : item);
+      const publish = (revision: number) => {
+        const result = sessionResult(sessionId, revision);
+        const status = { ...result.status, totalItems: items.length, eventItems: items.length };
+        const preview = shift === "initial page" && revision === 1 ? shifted : items;
+        vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: null, serializedBytes: 1_024, items: preview, edgesPreview: [],
+            unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          },
+        });
+        return status;
+      };
+      let status = publish(1);
+      let windowRows = shift === "first window" ? shifted : items;
+      const continuation = probing ? vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryTimelinePage")
+        .mockRejectedValue(new Error("Window continuation failed")) : null;
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+        async (_, startMs, endMs) => {
+          const rows = windowRows.filter(item => item.timestampMs >= startMs && item.timestampMs <= endMs);
+          const wider = probing && rows.length === items.length;
+          return {
+            ...status, startMs, endMs, offset: windowRows.filter(item => item.timestampMs < startMs).length,
+            items: wider ? [{ ...items[older.length + 1], timestampMs: items[0].timestampMs }] : rows,
+            nextOffset: wider ? 1 : null, windowItems: rows.length, omittedItems: wider ? rows.length - 1 : 0,
+            windowItemsBeforeCenter: rows.filter(item => item.timestampMs < (startMs + endMs) / 2).length, serializedBytes: 1_024,
+          };
+        },
+      );
+      vi.useFakeTimers();
+      onTestFinished(() => { continuation?.mockRestore(); query.mockRestore(); vi.useRealTimers(); });
+      table.origins.mockReset();
+      loadFiles([...older, first, selected, ...extra]);
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ selectedRecordId: 2, columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+      useEvtxLayoutStore.getState().setRailTab("details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const check = (current: number | null) => {
+        const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        const shown = context.getAllByRole("listitem");
+        expect(shown).toHaveLength(probing ? items.length - older.length : items.length);
+        const rows = shown.slice(probing ? 0 : older.length);
+        expect(rows[0]).toHaveTextContent(first.message);
+        expect(rows[1]).toHaveTextContent(second.message);
+        if (twins) expect(rows[2]).toHaveTextContent(extra[0].message);
+        if (current !== 1) {
+          expect(within(rows[1]).getByText(!twins && windowRows === shifted ? "+1 ms" : "0 ms")).toBeVisible();
+          if (twins) expect(within(rows[2]).getByText("0 ms")).toBeVisible();
+        }
+        expect.soft(context.queryByRole("listitem", { current: true })).toBe(current === null ? null : rows[current - 1]);
+        if (current === null) expect.soft(context.queryByText("Selected")).toBeNull();
+        expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+      };
+      await advance(150);
+      await advance(1_500);
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      if (continuation) {
+        expect(query.mock.calls.map(([, start, end]) => (end - start) / 2)).toEqual([5_000, 30_000]);
+        expect(continuation).toHaveBeenCalledWith(sessionId, 1, 3);
+        expect(screen.getByText(/Partial context. The read failed/)).toBeVisible();
+      }
+      check(shift ? null : 2);
+      probing = false;
+      windowRows = items;
+      for (const id of twins ? [1, 2, 3] : [1, 2]) {
+        act(() => useEvtxStore.getState().setSelectedRecordId(id));
+        await advance(1_500);
+        check(shift && id === 2 ? null : id);
+      }
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 1 });
+      expect(table.origins).not.toHaveBeenCalled();
+      if (!shift) return;
+      status = publish(2);
+      act(() => useEvtxStore.getState().setSelectedRecordId(null));
+      act(() => useEvtxStore.setState({ records: [...older, { ...first }, selected, ...extra] }));
+      await advance(150);
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 2 });
+      act(() => useEvtxStore.getState().setSelectedRecordId(2));
+      await advance(1_500);
+      check(2);
+    });
+
+    it.each([false, true])("marks only backed direct peers in Details with Table Links hidden (filtered: %s)", async (filtered) => {
+      const { T0, synthetic } = await import("./evtx-correlation-test-fixtures");
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const records = Array.from({ length: 12 }, (_, i) => ({
+        ...recordFor(i + 1), timestampEpoch: T0 + i * 100, processId: null,
+        activityId: i < 2 ? "x" : null,
+      }));
+      const items = records.map((record, inputOrdinal) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: {
+          ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText,
+          activityId: record.activityId, processId: record.id === 6 ? 0 : null,
+        } };
+      });
+      // The window contradicts event 6's observed PID and gives event 7's position a second owner.
+      const windowItems = items.map((item, i) => ({ ...item, origin: {
+        ...item.origin, processId: i === 5 ? 41 : null, inputOrdinal: i === 11 ? 6 : i,
+      } }));
+      const unsupported = synthetic("one-sided", rid(2), rid(5));
+      const edges = [
+        ...fixtureEdges("exactPair"), ...fixtureEdges("secondaryPair", 1),
+        synthetic("transitive", rid(3), rid(4)),
+        { ...unsupported, evidence: unsupported.evidence.slice(0, 1) },
+        synthetic("pid-conflict", rid(2), rid(6)), synthetic("ordinal-conflict", rid(2), rid(7)),
+      ];
+      const result = sessionResult("00000000-0000-4000-8000-000000000843", 1);
+      const status = { ...result.status, totalItems: items.length, eventItems: items.length, totalEdges: edges.length };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, items, unplacedPreview: [],
+          edgesPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      table.edges.mockReset().mockResolvedValue({ ...status, offset: 0, nextOffset: null, edges, serializedBytes: 4_096 });
+      table.origins.mockReset();
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+        async (sessionId, startMs, endMs) => ({
+          ...status, sessionId, startMs, endMs, items: windowItems, offset: 0, nextOffset: null,
+          windowItems: windowItems.length, omittedItems: 0, serializedBytes: 4_096,
+          windowItemsBeforeCenter: windowItems.filter((item) => item.timestampMs < (startMs + endMs) / 2).length,
+        }),
+      );
+      vi.useFakeTimers();
+      onTestFinished(() => { query.mockRestore(); vi.useRealTimers(); });
+      loadFiles(filtered ? [...records, { ...recordFor(13), activityId: "x" }] : records);
+      if (filtered) useEvtxStore.setState({ filterEventIds: "101-112" });
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ selectedRecordId: 2, columnConfig: { ...columns, order: columns.order.filter((id) => id !== "links") } });
+      const layout = useEvtxLayoutStore.getState();
+      layout.setRailTab("details");
+      layout.setPanel("insights", false);
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(150);
+      await advance(1_500);
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ records }));
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      expect(query).not.toHaveBeenCalled();
+      expect(table.edges).not.toHaveBeenCalled();
+      act(() => { useEvtxStore.getState().setSelectedRecordId(null); layout.setPanel("insights", true); });
+      await advance(1_500);
+      expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+      expect(query).not.toHaveBeenCalled();
+      expect(table.edges).not.toHaveBeenCalled();
+
+      act(() => useEvtxStore.getState().setSelectedRecordId(2));
+      await advance(150);
+      await advance(1_500);
+      const context = () => within(screen.getByRole("region", { name: "Context ±5 min" }));
+      const rows = context().getAllByRole("listitem");
+      expect(rows).toHaveLength(12);
+      expect(context().getByRole("listitem", { current: true })).toBe(rows[1]);
+      expect(within(rows[0]).getByRole("img", { name: "Exact link to selected event" })).toBeVisible();
+      expect(within(rows[2]).getByRole("img", { name: "Candidate link to selected event" })).toBeVisible();
+      const warning = context().queryByText(/computed over the 12 events visible\. Events outside the view can make an Exact link ambiguous\./);
+      if (filtered) expect(warning).toBeVisible();
+      else expect(warning).toBeNull();
+      rows.forEach((row, i) => {
+        expect(within(row).getByText(`message ${i + 1}`)).toBeVisible();
+        if (i !== 0 && i !== 2) expect(within(row).getAllByRole("img")).toEqual([
+          within(row).getByRole("img", { name: "Windows event" }),
+        ]);
+      });
+      for (const id of [6, 7]) {
+        act(() => useEvtxStore.getState().setSelectedRecordId(id));
+        await advance(1_500);
+        expect(within(context().getAllByRole("listitem")[id - 1]).getByText("0 ms")).toBeVisible();
+        expect(context().queryByRole("listitem", { current: true })).toBeNull();
+        expect(context().queryAllByRole("img", { name: /link to selected event/i })).toHaveLength(0);
+      }
+      expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "table", railTab: "details" });
+      expect(query).toHaveBeenCalledTimes(3);
+      expect(table.edges).toHaveBeenCalledTimes(1);
+      expect(table.origins).not.toHaveBeenCalled();
+      expect(buildEventLogAnalysisSession).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["matching", 0, "occurrence"],
+      ["window", 1, "occurrence"], ["window", 2, "occurrence"], ["window", 3, "occurrence"],
+      ["window flag", 1, "occurrence"], ["window flag", 2, "occurrence"],
+      ["window machine", 1, "occurrence"],
+      ["window pid", 1, "occurrence"], ["before lookup", 1, "occurrence"],
+      ["before lookup", 2, "occurrence"], ["matching before lookup", 2, "occurrence"],
+      ["unbound machine before lookup", 2, "occurrence"], ["matching unbound machine", 2, "occurrence"],
+      ["unbound machine after lookup", 2, "occurrence"],
+      ["unbound flag before lookup", 2, "occurrence"], ["matching unbound flag", 2, "occurrence"],
+      ["edge before lookup", 2, "occurrence"], ["conflicting observations", 2, "activityId"],
+      ["paged edge", 2, "occurrence"], ["matching paged edge", 2, "occurrence"],
+      ["early page", 2, "occurrence"], ["matching early page", 2, "occurrence"],
+      ["short edge", 2, "occurrence"], ["matching short edge", 2, "occurrence"],
+      ["cancelled page", 2, "occurrence"], ["matching cancelled page", 2, "occurrence"],
+      ["cancelled PID", 2, "occurrence"], ["matching cancelled PID", 2, "occurrence"],
+      ["late window", 2, "occurrence"], ["matching late window", 2, "occurrence"],
+      ["suppressed pair", 2, "occurrence"],
+      ["process key", 2, "occurrence"], ["matching process key", 2, "occurrence"],
+      ["conflicting citation", 2, "activityId"], ["matching citation", 0, "activityId"],
+      ["offscreen flag", 1, "occurrence"],
+      ["other pair", 3, "activityId"], ["prefix flag", 1, "occurrence"],
+      ["first page", 1, "occurrence"], ["first page", 2, "occurrence"], ["first page", 3, "occurrence"],
+      ["normalized", 0, "activityId"],
+      ["origins", 1, "activityId"], ["origins", 2, "activityId"],
+      ["origins", 2, "relatedActivityId"], ["origins", 3, "activityId"],
+      ["submitted", 1, "activityId"], ["submitted", 2, "activityId"],
+      ["submitted", 2, "relatedActivityId"], ["submitted", 3, "activityId"],
+    ] as const)("checks Details activity claims against the paged lookup (%s, event %i, %s)", async (source, disputedId, field) => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const { synthetic } = await import("./evtx-correlation-test-fixtures");
+      const directional = field !== "occurrence";
+      // The parser groups both activity fields under one key but cites the field used at each endpoint.
+      const candidate = synthetic("child", rid(2), rid(3), "candidate");
+      candidate.confidence = "low";
+      candidate.evidence[0].field = "relatedActivityId";
+      const partial = source === "prefix flag";
+      const lateWindow = source === "late window" || source === "matching late window";
+      const lookupFirst = source === "unbound machine after lookup";
+      const unboundMachine = lookupFirst || source === "unbound machine before lookup" || source === "matching unbound machine";
+      const deferWindow = lateWindow || lookupFirst;
+      const suppressedPair = source === "suppressed pair";
+      const pidRetry = source === "cancelled PID" || source === "matching cancelled PID";
+      const cancelledPage = pidRetry || lateWindow || source === "cancelled page" || source === "matching cancelled page";
+      const shortEdge = cancelledPage || source === "short edge" || source === "matching short edge";
+      let finishEdge!: () => void;
+      const processKey = source === "process key" || source === "matching process key";
+      const processStartTime = "1970-01-01T00:10:00Z";
+      const early = suppressedPair || shortEdge || source === "early page" || source === "matching early page";
+      const edgeOffset = suppressedPair ? 2 : early ? 0 : 1;
+      const paged = early || source === "paged edge" || source === "matching paged edge";
+      const unboundFlag = source === "unbound flag before lookup" || source === "matching unbound flag";
+      const matching = source === "matching unbound flag" ||
+        source === "matching before lookup" || source === "matching paged edge" || source === "matching early page" ||
+        source === "matching short edge" || source === "matching cancelled page" || source === "matching process key" ||
+        source === "matching late window" || source === "matching cancelled PID" || source === "matching unbound machine" || suppressedPair;
+      const beforeLookup = source === "before lookup" || source === "edge before lookup" || (paged && !matching);
+      const firstId = source === "other pair" ? 1 : source === "offscreen flag" ? 12
+        : beforeLookup || matching || processKey || unboundMachine || unboundFlag ? 4 : 2;
+      const outsidePreview = firstId === 4 && disputedId === 2;
+      const linkedId = outsidePreview ? 1 : 2;
+      const center = recordFor(firstId).timestampEpoch;
+      const records = Array.from({ length: firstId === 12 || partial ? 13 : 12 }, (_, i) => ({
+        ...(unboundFlag && i === 10 ? { ...recordFor(2), id: 11, message: recordFor(11).message } : recordFor(i + 1)),
+        timestampEpoch: center + (i + 1 - firstId) * 100,
+        ...(source === "window pid" && i === 0 ? { processId: null } : {}),
+        ...(pidRetry && i === 1 ? { processId: null, activityId: "x" } : {}),
+        ...(outsidePreview && !paged && source !== "edge before lookup" && i === 1 ? { activityId: "x" } : {}),
+        ...(source === "normalized" && i < 3 ? {
+          activityId: i === 2 ? candidate.key.value : "x",
+          relatedActivityId: i === 1 ? candidate.key.value : null,
+        } : {}),
+        ...(source === "submitted" && i + 1 === disputedId ? { [field]: "different" } : {}),
+      }));
+      const items = records.map((record, inputOrdinal) => {
+        const item = eventItem(record.eventRecordId, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: {
+          ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText,
+          ...(unboundFlag && record.id === 11 ? { stableId: `${rid(2)}-1` } : {}),
+          activityId: record.id <= 2 ? (source === "normalized" ? " X... " : "x") : `activity-${record.id}`,
+          ...(source === "window pid" && record.id === 1 ? { processId: 0 } : {}),
+          ...(pidRetry && record.id === 2 ? { processId: 42 } : {}),
+          ...(processKey && record.id <= 2 ? { processId: 123, processStartTime } : {}),
+          ...(directional && record.id === 2 ? {
+            relatedActivityId: source === "normalized" ? " KEY-CHILD. " : candidate.key.value,
+          } : {}),
+          ...(directional && record.id === 3 ? { activityId: candidate.key.value } : {}),
+          ...(source === "origins" && record.id === disputedId ? { [field]: "different" } : {}),
+        } };
+      });
+      const lookup = items.slice(0, 3);
+      const preview = outsidePreview ? lookup.slice(0, 1) : firstId === 1 ? lookup.slice(0, 2)
+        : lookup.map((item) => source === "first page" && item.origin.recordId === disputedId
+        ? { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } } : item);
+      const windowItems = items.map((item) => {
+        if (item.origin.recordId !== disputedId) return item;
+        if (unboundFlag) {
+          if (item.origin.stableId !== rid(2)) return item;
+          const { inputOrdinal: _ordinal, ...origin } = item.origin;
+          return { ...item, origin: matching ? origin : { ...origin, identityConflicts: ["activityId"] } };
+        }
+        if (unboundMachine) {
+          const { inputOrdinal: _ordinal, ...origin } = item.origin;
+          return { ...item, origin: matching ? origin : { ...origin, machine: "DESKTOP-02" } };
+        }
+        if (source === "window flag" || source === "offscreen flag" || partial) {
+          return { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } };
+        }
+        if (source === "window pid" || source === "cancelled PID") return { ...item, origin: { ...item.origin, processId: 41 } };
+        if (source === "process key") return { ...item, origin: { ...item.origin, processId: 124 } };
+        if (beforeLookup || source === "other pair") return { ...item, origin: { ...item.origin, activityId: "y" } };
+        if (source === "window machine") return { ...item, origin: { ...item.origin, machine: "DESKTOP-02" } };
+        return source === "window" ? { ...item, origin: { ...item.origin, activityId: "contradictory" } } : item;
+      });
+      const edges = [...fixtureEdges("exactPair"), ...(directional ? [candidate] : fixtureEdges("secondaryPair", 1))];
+      if (processKey) {
+        const value = `123|${processStartTime}`;
+        edges[0].key = { kind: "processStart", value };
+        edges[0].evidence = edges[0].evidence.map(({ originId }) => ({ originId, field: "processStart", value }));
+      }
+      if (suppressedPair || pidRetry) edges[1] = synthetic("ambiguous", rid(1), rid(3), "ambiguous");
+      if (source === "conflicting observations" || suppressedPair) {
+        const other = synthetic("other-exact", rid(1), rid(suppressedPair ? 3 : 2));
+        other.key.value = "y";
+        for (const citation of other.evidence) citation.value = "y";
+        edges.push(other);
+      }
+      if (source === "conflicting citation" || source === "matching citation") {
+        edges[0].evidence.push({ originId: rid(2), field: "activityId", value: source === "conflicting citation" ? "y" : "x" });
+      }
+      const result = sessionResult("00000000-0000-4000-8000-000000000843", 1);
+      const status = { ...result.status, totalItems: items.length, eventItems: items.length, totalEdges: edges.length };
+      vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: preview.length, serializedBytes: 1_024, items: preview, unplacedPreview: [],
+          edgesPreview: paged ? edges.slice(0, edgeOffset) : edges, coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      if (paged) {
+        const page = { ...status, offset: edgeOffset, nextOffset: null, edges: edges.slice(edgeOffset), serializedBytes: 512 };
+        table.edges.mockReset().mockResolvedValue(page);
+        if (shortEdge) {
+          table.edges.mockResolvedValueOnce({ ...page, nextOffset: 1, edges: edges.slice(0, 1) });
+          const tail = { ...page, offset: 1, edges: edges.slice(1) };
+          if (cancelledPage) {
+            table.edges.mockReturnValueOnce(new Promise(resolve => { finishEdge = () => resolve(tail); }));
+          } else table.edges.mockResolvedValueOnce({ ...tail, totalEdges: edges.length + 1 });
+        }
+        onTestFinished(() => { table.edges.mockReset(); });
+      }
+      table.timeline.mockReset().mockReturnValue(new Promise(() => undefined));
+      table.origins.mockReset().mockResolvedValueOnce({
+        sessionId: status.sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
+        items: lookup, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+      });
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
+        ...status, startMs: center - 5_000, endMs: center + 5_000, offset: 0,
+        items: partial ? windowItems.slice(0, 12) : windowItems, nextOffset: partial ? 12 : null,
+        windowItems: items.length, windowItemsBeforeCenter: firstId - 1, omittedItems: partial ? 1 : 0, serializedBytes: 4_096,
+      });
+      const continuation = partial ? vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryTimelinePage")
+        .mockRejectedValue(new Error("Window continuation failed")) : null;
+      onTestFinished(() => { continuation?.mockRestore(); });
+      vi.useFakeTimers();
+      onTestFinished(() => { query.mockRestore(); vi.useRealTimers(); });
+      loadFiles(records);
+      const columns = defaultColumnConfig();
+      const hidden = { ...columns, order: columns.order.filter((id) => id !== "links") };
+      useEvtxStore.setState({ selectedRecordId: firstId, columnConfig: deferWindow ? columns : hidden });
+      useEvtxLayoutStore.getState().setRailTab(deferWindow ? "insights" : "details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(150); // Publish the analysis session.
+      if (deferWindow) {
+        await advance(lookupFirst ? 1_500 : 550);
+        if (lookupFirst) expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, [rid(1), rid(2), rid(3)], 0, 0);
+        else expect(table.edges.mock.calls.map(call => call[1])).toEqual([0, 1]);
+        expect(query).not.toHaveBeenCalled();
+        act(() => useEvtxLayoutStore.getState().setRailTab("details"));
+      }
+      await advance(150); // Commit the window so Details can request linked origins.
+      if (deferWindow) act(() => useEvtxStore.setState({ columnConfig: hidden }));
+      expect(query).toHaveBeenCalledExactlyOnceWith(status.sessionId, center - 5_000, center + 5_000, expect.any(Number));
+      if (early) {
+        await advance(550);
+        if (shortEdge) expect(table.edges.mock.calls.map(call => call[1])).toEqual([0, 1]);
+        else expect(table.edges).toHaveBeenCalledExactlyOnceWith(status.sessionId, edgeOffset, expect.any(Number));
+      } else if (paged) expect(table.edges).not.toHaveBeenCalled();
+      else await advance(1_500);
+      const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+      const rows = context.getAllByRole("listitem");
+      expect(rows).toHaveLength(12);
+      expect(useEvtxStore.getState().selectedRecordId).toBe(firstId);
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      if (firstId === 2) expect(rows[1]).toHaveTextContent("message 2");
+      if (partial) {
+        expect(continuation).toHaveBeenCalledWith(status.sessionId, 12, 1);
+        expect(context.getByText(/Partial context. The read failed/)).toBeVisible();
+        expect(context.getByRole("listitem", { current: true })).toBe(rows[1]);
+        expect(within(rows[0]).getByText("message 1")).toBeVisible();
+        expect(table.origins).not.toHaveBeenCalled();
+      } else if (firstId > 2) {
+        if (!lookupFirst) expect(table.origins).not.toHaveBeenCalled();
+        if (unboundMachine) expect(rows[1]).toHaveTextContent("message 2");
+        expect(context.getByRole("listitem", { current: true })).toHaveTextContent(`message ${firstId}`);
+        expect(context.queryByText("message 1") !== null).toBe(firstId === 4);
+      } else if (source === "window flag" && disputedId === 2) {
+        expect(table.origins).not.toHaveBeenCalled();
+        expect(context.getByRole("listitem", { current: true })).toBe(rows[1]);
+      } else if (source !== "first page" || disputedId !== 2) {
+        expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, [rid(1), rid(2), rid(3)], 0, 0);
+      }
+      if (directional) expect(context.getByRole("listitem", { current: true })).toBe(rows[firstId - 1]);
+      const expected = [];
+      if (disputedId !== 1 && (disputedId !== 2 || field === "relatedActivityId")) {
+        expected.push(within(rows[firstId === 1 ? 1 : 0]).getByRole("img", { name: "Exact link to selected event" }));
+      }
+      if (!partial && firstId === 2 && disputedId !== 3 && (disputedId !== 2 || field === "activityId")) {
+        expected.push(within(rows[2]).getByRole("img", { name: "Candidate link to selected event" }));
+      }
+      expect(context.queryAllByRole("img", { name: /link to selected event/i })).toEqual(expected);
+      if (!partial && firstId === 2 && source !== "window pid" && source !== "window flag" &&
+        source !== "window machine" && (source !== "window" || disputedId !== 1)) return;
+
+      // Subsequent reads are clean, including the return to this same center.
+      let revision = 1;
+      query.mockImplementation(async (sessionId, startMs, endMs) => ({
+        ...status, sessionId, revision, startMs, endMs, items, offset: 0, nextOffset: null,
+        windowItems: items.length, omittedItems: 0, serializedBytes: 4_096,
+        windowItemsBeforeCenter: items.filter((item) => item.timestampMs < (startMs + endMs) / 2).length,
+      }));
+      const checkLinks = (restored: boolean) => {
+        const current = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        const peers = current.getAllByRole("listitem");
+        expect(peers).toHaveLength(12);
+        expect(within(peers[0]).getByText("message 1")).toBeVisible();
+        expect(current.getByRole("listitem", { current: true })).toBe(peers[linkedId - 1]);
+        if (outsidePreview) {
+          expect(within(peers[1]).getByText("message 2")).toBeVisible();
+          const exact = within(peers[1]).queryByRole("img", { name: "Exact link to selected event" });
+          if (restored || matching) expect(exact).toBeVisible();
+          else expect.soft(exact).toBeNull();
+          return;
+        }
+        const candidateLink = within(peers[2]).queryByRole("img", { name: "Candidate link to selected event" });
+        if (!restored && (disputedId === 2 || disputedId === 3)) expect.soft(candidateLink).toBeNull();
+        else expect(candidateLink).toBeVisible();
+        const exact = within(peers[0]).queryByRole("img", { name: "Exact link to selected event" });
+        if (restored || disputedId === 3) expect(exact).toBeVisible();
+        else expect.soft(exact).toBeNull();
+      };
+      const selections = firstId === 2 ? [4, 2] : [linkedId];
+      for (const id of selections) {
+        act(() => useEvtxStore.getState().setSelectedRecordId(id));
+        await advance(150);
+        if (cancelledPage) await act(async () => finishEdge());
+        await advance(1_500);
+        const current = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(current.getAllByRole("listitem")).toHaveLength(12);
+        expect(current.getByRole("listitem", { current: true })).toHaveTextContent(`message ${id}`);
+      }
+      expect(query).toHaveBeenCalledTimes(1 + selections.length);
+      expect(correlation().analysis).toMatchObject({ sessionId: status.sessionId, revision });
+      if (firstId !== 2 || partial) {
+        expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, revision, [rid(1), rid(2), rid(3)], 0, 0);
+      }
+      if (shortEdge) expect(table.edges.mock.calls.map(call => call[1])).toEqual([0, 1, 0]);
+      else if (paged) expect(table.edges).toHaveBeenCalledExactlyOnceWith(status.sessionId, edgeOffset, expect.any(Number));
+      checkLinks(false);
+      if (pidRetry) {
+        // Opening the dock earlier would keep the first lookup active.
+        act(() => useEvtxLayoutStore.getState().setPanel("dock", true));
+        await act(async () => { await import("./EvtxCorrelationDock"); });
+        await advance(1_500);
+        const time = items[0].timestampMs;
+        expect(query).toHaveBeenCalledWith(status.sessionId, time - 75_000, time + 75_000, expect.any(Number));
+        const dock = within(screen.getByRole("region", { name: "Correlation dock" }));
+        const badge = dock.queryByText("Exact");
+        const open = dock.queryByRole("button", { name: "Open in Correlation view" });
+        if (matching) {
+          expect(badge).toBeVisible();
+          expect(open).toBeEnabled();
+        } else {
+          expect.soft(badge).toBeNull();
+          expect.soft(open).toBeNull();
+        }
+        act(() => useEvtxLayoutStore.getState().setPanel("dock", false));
+      }
+
+      revision = 2;
+      const next = { ...status, revision };
+      vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({
+        ...sessionResult(status.sessionId, revision), status: next, initialPage: {
+          ...next, offset: 0, nextOffset: preview.length, serializedBytes: 1_024, items: preview, unplacedPreview: [],
+          edgesPreview: edges, coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      table.origins.mockReset().mockResolvedValueOnce({
+        sessionId: status.sessionId, revision, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
+        items: lookup, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+      });
+      act(() => useEvtxStore.getState().setSelectedRecordId(null));
+      act(() => useEvtxStore.setState({ records: records.map((row) => row.id === 12 ? { ...row } : row) }));
+      await advance(150);
+      expect(correlation().analysis).toMatchObject({ sessionId: status.sessionId, revision });
+      const previousReads = 1 + selections.length + Number(pidRetry);
+      expect(query).toHaveBeenCalledTimes(previousReads);
+      act(() => useEvtxStore.getState().setSelectedRecordId(linkedId));
+      await advance(150);
+      await advance(1_500);
+      expect(query).toHaveBeenCalledTimes(previousReads + 1);
+      expect(table.origins).toHaveBeenLastCalledWith(status.sessionId, revision, [rid(1), rid(2), rid(3)], 0, 0);
+      checkLinks(true);
     });
 
     it("binds Table Links to paged gap sources and retires counts on refresh", async () => {
@@ -1609,6 +2167,244 @@ describe("EventLogWorkspace status summary", () => {
       return within(screen.getByRole("tabpanel", { name: /^Chains\b/ }));
     }
 
+    it.each(["unchanged", "timestamp", "ActivityId", "unbound ActivityId", "unbound wrong machine", "unbound clean",
+      "grouped clean", "grouped flag"])("rechecks Grouped badges after a same-revision Details window reads one peer (%s)", async (change) => {
+      const paged = change === "grouped clean" || change === "grouped flag";
+      const matching = change === "unchanged" || change === "grouped clean";
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const other = synthetic("other", rid(3), rid(4));
+      const edgesPreview = [...fixtureEdges("exactPair"), other];
+      const records = [1, 2, 3, 4].map(id => ({ ...recordFor(id), activityId: id < 3 ? "x" : other.key.value }));
+      const items = records.map(({ eventRecordId, eventRecordIdText, timestampEpoch, activityId }, inputOrdinal) => {
+        const item = eventItem(eventRecordId, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: eventRecordIdText, activityId } };
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000844", 1);
+      const status = { ...result.status, totalItems: 4, eventItems: 4, totalEdges: edgesPreview.length };
+      const page = { ...status, offset: 0, nextOffset: paged ? 1 : null, serializedBytes: 4_096,
+        items: paged ? items.slice(0, 1) : items, edgesPreview, unplacedPreview: [], coverageGapsPreview: [],
+        coverageGapSources: { sources: [], totalSources: 0 } };
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: page,
+      });
+      if (paged) {
+        // Keep Table's mounted timeline from observing the Grouped-only continuation.
+        table.timeline.mockReset().mockReturnValueOnce(new Promise(() => undefined)).mockResolvedValueOnce({
+          ...page, offset: 1, nextOffset: null, edgesPreview: [],
+          items: items.slice(1).map((item, i) => i === 0 && change === "grouped flag"
+            ? { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } } : item),
+        });
+        table.origins.mockReset().mockResolvedValueOnce({
+          sessionId: status.sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
+          items, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+        });
+        onTestFinished(() => { table.timeline.mockReset(); table.origins.mockReset(); });
+      }
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+        ...status, startMs, endMs, offset: 0, nextOffset: null, windowItems: 4, windowItemsBeforeCenter: 0,
+        omittedItems: 0, serializedBytes: 4_096,
+        items: items.map((item, i) => {
+          if (i !== 1 || paged || change === "unchanged") return item;
+          if (change.startsWith("unbound ")) {
+            const { inputOrdinal: _ordinal, ...origin } = item.origin;
+            if (change === "unbound wrong machine") return { ...item, origin: { ...origin, machine: "DESKTOP-02" } };
+            if (change === "unbound ActivityId") return { ...item, origin: { ...origin, activityId: "y" } };
+            return { ...item, origin };
+          }
+          return change === "timestamp"
+            ? { ...item, timestampMs: item.timestampMs + 1 }
+            : { ...item, origin: { ...item.origin, activityId: "y" } };
+        }),
+      }));
+      table.visibleRows = 8;
+      vi.useFakeTimers();
+      onTestFinished(() => { table.visibleRows = 0; query.mockRestore(); vi.useRealTimers(); });
+      loadFiles(records);
+      useEvtxStore.setState({ groupBy: ["level"] });
+      if (paged) {
+        const columns = defaultColumnConfig();
+        useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+      }
+      useEvtxLayoutStore.getState().setActiveView(paged ? "table" : "grouped");
+      useEvtxLayoutStore.getState().setRailTab("details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(150);
+      await advance(1_500);
+      if (paged) {
+        expect(table.timeline).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, expect.any(Number));
+        expect(table.origins).not.toHaveBeenCalled();
+        table.timeline.mockClear();
+        act(() => useEvtxLayoutStore.getState().setActiveView("grouped"));
+        await advance(150);
+      }
+      const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+      fireEvent.click(grid.getByRole("button", { expanded: false }));
+      const linked = () => grid.getAllByRole("row").filter(row => within(row).queryByText("Linked"))
+        .map(row => within(row).getByTestId("evtx-grouped-item-message").textContent).sort();
+      const all = records.map(record => record.message);
+      expect(linked()).toEqual(change === "grouped flag" ? all.slice(2) : all);
+      if (paged) {
+        expect(table.timeline).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, expect.any(Number));
+        expect(table.origins).not.toHaveBeenCalled();
+      }
+      expect(query).not.toHaveBeenCalled();
+      fireEvent.click(grid.getByText("message 1"));
+      await advance(150); // Commit the window before settling the dependent link lookup.
+      await advance(1_500);
+      const check = () => {
+        const details = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(details.getByRole("listitem", { current: true })).toHaveTextContent("message 1");
+        expect(details.getByText("message 2")).toBeVisible();
+        const peer = details.getAllByRole("listitem")[1];
+        expect(peer).toHaveTextContent("message 2");
+        const exact = within(peer).queryByRole("img", { name: "Exact link to selected event" });
+        if (paged) {
+          expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, [rid(1), rid(2), rid(3), rid(4)], 0, 0);
+          expect(table.timeline).toHaveBeenCalledTimes(1);
+        }
+        if (matching) expect(exact).toBeVisible();
+        else expect(exact).toBeNull();
+        expect(query).toHaveBeenCalled();
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(linked()).toEqual(matching || change === "unbound clean" ? all : all.slice(2));
+      };
+      check();
+      await advance(1_500);
+      check();
+    });
+
+    it.each(["clean replay", "same ordinal", "missing first, inconsistent lookup", "missing first, matching lookup",
+      "missing second", "out of range second", "malformed alias", "canonical alias", "canonical alias without ordinal",
+      "valid C", "same offset unbound", "same offset unbound shifted", "same offset positioned shifted",
+      "same offset unbound wrong provider", "same offset unbound wrong PID", "same offset unbound missing PID",
+      "same offset unbound wrong eventId", "same offset unbound wrong ActivityId", "same offset unbound wrong machine",
+      "same offset unbound recovered time", "same offset sparse PID", "same offset sparse PID conflict",
+      "same offset sparse ActivityId", "same offset sparse ActivityId conflict"])("checks Details against replayed timeline positions (%s)", async mode => {
+      const sameOffset = mode.startsWith("same offset");
+      const duplicate = !sameOffset && mode !== "clean replay" && mode !== "valid C";
+      const recovered = mode === "same offset unbound recovered time";
+      const healthy = recovered || mode === "same offset unbound" || mode === "same offset unbound missing PID" ||
+        mode === "same offset sparse PID" || mode === "same offset sparse ActivityId";
+      const disputed = duplicate || (sameOffset && !healthy);
+      const missingFirst = mode === "missing first, inconsistent lookup" || mode === "missing first, matching lookup";
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const other = synthetic("other", rid(1), rid(4));
+      other.evidence[0].field = "relatedActivityId";
+      const edgesPreview = [...fixtureEdges("exactPair"), other];
+      const timed = [1, 2, 3, 4].map(id => ({ ...recordFor(id), processId: 42,
+        activityId: id < 3 ? "x" : id === 4 ? other.key.value : null, relatedActivityId: id === 1 ? other.key.value : null }));
+      const records = timed.map(row => {
+        if (row.id !== 2) return row;
+        if (mode.startsWith("same offset sparse PID")) return { ...row, processId: null };
+        if (mode.startsWith("same offset sparse ActivityId")) return { ...row, activityId: null };
+        return recovered ? { ...row, timestamp: new Date(row.timestampEpoch).toISOString(), timestampEpoch: null } : row;
+      });
+      const items = timed.map(({ id, timestampEpoch, eventRecordIdText, activityId, relatedActivityId, processId }, inputOrdinal) => {
+        const item = eventItem(id, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: eventRecordIdText, activityId, relatedActivityId, processId } };
+      });
+      const sessionId = "00000000-0000-4000-8000-000000000843";
+      const offset = mode === "clean replay" || sameOffset ? 1 : 2;
+      const b = items[1];
+      const { inputOrdinal: _ordinal, ...unboundOrigin } = b.origin;
+      const unbound = { ...b, origin: unboundOrigin };
+      const alias = { ...unboundOrigin, stableId: items[2].origin.stableId };
+      const secondB = mode === "missing second" ? unbound
+        : mode === "canonical alias without ordinal" ? { ...b, origin: alias }
+        : mode === "canonical alias" ? { ...b, origin: { ...alias, inputOrdinal: 2 } }
+        : mode === "malformed alias" ? { ...b, origin: { ...alias, inputOrdinal: 2, recordIdText: "2x" } }
+        : mode === "out of range second" ? { ...b, origin: { ...b.origin, inputOrdinal: records.length } } : b;
+      const publish = (revision: number) => {
+        const result = sessionResult(sessionId, revision);
+        const status = { ...result.status, totalItems: 4, eventItems: 4, totalEdges: edgesPreview.length };
+        const page = { ...status, serializedBytes: 4_096, unplacedPreview: [], coverageGapsPreview: [],
+          coverageGapSources: { sources: [], totalSources: 0 } };
+        vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({ ...result, status, initialPage: {
+          ...page, offset: 0, nextOffset: revision === 1 ? offset : null, edgesPreview,
+          items: revision !== 1 ? items : missingFirst ? [items[0], unbound] : items.slice(0, offset),
+        } });
+        return page;
+      };
+      let page = publish(1);
+      const continuation = { ...page, offset, nextOffset: null, edgesPreview: [],
+        items: duplicate ? [secondB, items[3]] : items.slice(offset) };
+      table.timeline.mockReset().mockResolvedValueOnce(continuation);
+      // Table reads the original B. Only Grouped sees the changed occurrence at offset one.
+      const replayB = mode === "same offset unbound shifted" ? { ...unbound, timestampMs: b.timestampMs + 1 }
+        : mode === "same offset positioned shifted" ? { ...b, timestampMs: b.timestampMs + 1 }
+        : mode === "same offset unbound wrong provider" ? { ...unbound, origin: { ...unboundOrigin, provider: "Other" } }
+        : mode === "same offset unbound wrong PID" ? { ...unbound, origin: { ...unboundOrigin, processId: 43 } }
+        : mode === "same offset unbound missing PID" ? { ...unbound, origin: { ...unboundOrigin, processId: null } }
+        : mode === "same offset unbound wrong eventId" ? { ...unbound, origin: { ...unboundOrigin, eventId: 999 } }
+        : mode === "same offset unbound wrong ActivityId" ? { ...unbound, origin: { ...unboundOrigin, activityId: "y" } }
+        : mode === "same offset unbound wrong machine" ? { ...unbound, origin: { ...unboundOrigin, machine: "DESKTOP-02" } }
+        : mode === "same offset sparse PID conflict" ? { ...unbound, origin: { ...unboundOrigin, processId: 43 } }
+        : mode === "same offset sparse ActivityId conflict" ? { ...unbound, origin: { ...unboundOrigin, activityId: "y" } }
+        : unbound;
+      table.timeline.mockResolvedValue(sameOffset ? { ...continuation, items: [replayB, items[2], items[3]] } : continuation);
+      table.origins.mockReset().mockResolvedValue({ sessionId, revision: 1, offset: 0, occurrenceOffset: 0,
+        nextOffset: null, nextOccurrenceOffset: 0,
+        items: [items[0], mode === "missing first, matching lookup" ? unbound : items[1], items[3]],
+        notFoundIds: [], omittedBy: null, serializedBytes: 1_024 });
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+        ...page, startMs, endMs, offset: 0, nextOffset: null, items, windowItems: 4, windowItemsBeforeCenter: 0, omittedItems: 0,
+      }));
+      table.visibleRows = 8;
+      vi.useFakeTimers();
+      onTestFinished(() => { table.visibleRows = 0; table.timeline.mockReset(); table.origins.mockReset(); query.mockRestore(); vi.useRealTimers(); });
+      loadFiles(records);
+      const columns = defaultColumnConfig();
+      useEvtxStore.setState({ groupBy: ["level"], columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+      const layout = useEvtxLayoutStore.getState();
+      layout.setActiveView("table");
+      layout.setRailTab("details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(150);
+      await advance(1_500);
+      expect(table.timeline).toHaveBeenCalledExactlyOnceWith(sessionId, offset, expect.any(Number));
+      table.timeline.mockClear();
+      act(() => layout.setActiveView("grouped"));
+      await advance(150);
+      expect(table.timeline).toHaveBeenCalledExactlyOnceWith(sessionId, offset, expect.any(Number));
+      const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+      fireEvent.click(grid.getByRole("button", { expanded: false }));
+      const linked = grid.getAllByRole("row").filter(row => within(row).queryByText("Linked"))
+        .map(row => within(row).getByTestId("evtx-grouped-item-message").textContent).sort();
+      expect.soft(linked).toEqual(disputed ? ["message 1", "message 4"] : ["message 1", "message 2", "message 4"]);
+      const check = async (linkedB: boolean) => {
+        await advance(150);
+        await advance(1_500);
+        const details = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(details.getByRole("listitem", { current: true })).toHaveTextContent("message 1");
+        const rows = details.getAllByRole("listitem");
+        expect(rows).toHaveLength(4);
+        expect(rows[1]).toHaveTextContent("message 2");
+        expect(rows[3]).toHaveTextContent("message 4");
+        const exact = { name: "Exact link to selected event" };
+        if (mode === "missing first, inconsistent lookup" && page.revision === 1) {
+          expect(within(rows[3]).queryByRole("img", exact)).toBeNull();
+        } else {
+          expect(within(rows[3]).getByRole("img", exact)).toBeVisible();
+        }
+        if (linkedB) expect(within(rows[1]).getByRole("img", exact)).toBeVisible();
+        else expect.soft(within(rows[1]).queryByRole("img", exact)).toBeNull();
+      };
+      fireEvent.click(grid.getByText("message 1"));
+      await check(!disputed);
+      if (!duplicate && !sameOffset) return;
+      page = publish(2);
+      act(() => useEvtxStore.getState().setSelectedRecordId(null));
+      act(() => useEvtxStore.setState({ records: records.map(row => row.id === 4 ? { ...row } : row) }));
+      await advance(150);
+      expect(correlation().analysis).toMatchObject({ sessionId, revision: 2 });
+      act(() => useEvtxStore.getState().setSelectedRecordId(1));
+      await check(true);
+    });
+
     it("shows only the chosen rail chain's submitted members in Table and focuses its tab", async () => {
       const first = recordFor(3);
       const middle = recordFor(4);
@@ -1770,6 +2566,76 @@ describe("EventLogWorkspace status summary", () => {
       expect(within(diagnosis()).queryByText("Review unplaced lines")).toBeNull();
       expect(diagnosis()).not.toHaveTextContent("1 exact · 0 candidate · 0 ambiguous");
       expect(within(diagnosis()).queryByRole("button", { name: "Open correlation view" })).toBeNull();
+    });
+
+    it.each(["missing timestamp", "no analysis session"] as const)("opens Correlation from Details with Enter despite %s", async (reason) => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const first = recordFor(1);
+      const second = recordFor(2);
+      const untimed = reason === "missing timestamp";
+      const selected = untimed ? { ...second, timestamp: "", timestampEpoch: null } : second;
+      loadFiles([first, selected]);
+      useEvtxStore.setState({ selectedRecordId: selected.id });
+      const layout = useEvtxLayoutStore.getState();
+      layout.setPanel("dock", false);
+      layout.setRailTab("details");
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear();
+      if (untimed) {
+        const result = sessionResult("00000000-0000-4000-8000-000000000843", 1);
+        const status = { ...result.status, totalItems: 1, eventItems: 1, totalUnplaced: 1 };
+        const origin = eventItem(second.eventRecordId, second.timestampEpoch).origin;
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        build.mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: null, serializedBytes: 1_024,
+            items: [eventItem(first.eventRecordId, first.timestampEpoch)],
+            unplacedPreview: [{
+              reason: "missingTimestamp", message: selected.message,
+              origin: { ...origin, inputOrdinal: 1 },
+            }],
+            edgesPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          },
+        });
+      } else {
+        build.mockRejectedValueOnce(new Error("session unavailable"));
+      }
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow");
+      vi.useFakeTimers();
+      onTestFinished(() => { query.mockRestore(); vi.useRealTimers(); });
+      render(<EventLogWorkspace />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(build).toHaveBeenCalledTimes(1);
+      if (untimed) expect(correlation().analysis).not.toBeNull();
+      else expect(correlation().analysis).toBeNull();
+      expect(query).not.toHaveBeenCalled();
+      const region = screen.getByRole("region", { name: "Context ±5 min" });
+      const context = within(region);
+      expect(region).toHaveTextContent(untimed ? /no (?:usable )?timestamp|timestamp is missing/i : /analysis/i);
+      expect(region).toHaveTextContent(untimed ? /cannot be placed|could not be placed|can't be placed/i : /unavailable|not (?:yet )?available|no .*analysis|not ready/i);
+      expect(region).not.toHaveTextContent(/1970-01-01|\d{2}:\d{2}:\d{2}|\bUTC\b|Reading context|No timeline entries/i);
+      expect(context.queryAllByRole("listitem")).toHaveLength(0);
+      expect(context.queryByRole("link")).toBeNull();
+      expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+      const open = context.getByRole("button", { name: "Open full correlation timeline" });
+      expect(open).toBeInstanceOf(HTMLButtonElement);
+      expect(open).toBeEnabled();
+      expect(open.tabIndex).toBeGreaterThanOrEqual(0);
+      act(() => open.focus());
+      expect(open).toHaveFocus();
+      const enter = { key: "Enter", code: "Enter" };
+      // jsdom omits the native button's default keyboard click.
+      if (fireEvent.keyDown(open, enter)) fireEvent.click(open, { detail: 0 });
+      fireEvent.keyUp(document.activeElement ?? open, enter);
+      expect(screen.getByRole("tab", { name: "Correlation", selected: true })).toHaveFocus();
+      expect(useEvtxStore.getState().selectedRecordId).toBe(selected.id);
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      vi.useRealTimers();
+      if (!untimed) {
+        expect(await panel.findByRole("button", { name: "Retry" }, { timeout: 3_000 })).toBeEnabled();
+        expect(panel.getByRole("alert")).toHaveTextContent("session unavailable");
+      }
+      expect(build).toHaveBeenCalledTimes(1);
     });
 
     it("reuses one session and confirms chain copies with Table Links hidden", async () => {
