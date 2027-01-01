@@ -22,7 +22,7 @@
 import { formatCoverageGap } from "./evtx-coverage";
 import type { ChannelReadRecord } from "./evtx-store";
 import { buildGroupedRows, type EvtxGroupField } from "./evtx-filter";
-import { compareEventTimes, subMillisecondTicks, type EvtxTimeZoneMode } from "./evtx-time";
+import { compareEventTimes, subMillisecondTicks, submittedEventTime as placedMs, type EvtxTimeZoneMode } from "./evtx-time";
 import {
   EVTX_TIME_WINDOW_MS,
   type EventLogSourceCoverage,
@@ -69,11 +69,6 @@ const LEVEL_RANK: Record<EvtxLevel, number> = {
   Information: 3,
   Verbose: 4,
 };
-
-function placedMs(record: EvtxRecord): number | null {
-  const epoch = record.timestampEpoch;
-  return epoch !== null && Number.isFinite(epoch) ? epoch : null;
-}
 
 // ── Which channels were read, from the coverage the store holds ─────────────
 
@@ -432,14 +427,40 @@ function bucketsFor(input: GroupSummariesInput): Bucket[] {
   return buckets;
 }
 
-function compareNewest(a: EvtxRecord, b: EvtxRecord): number {
-  const at = placedMs(a);
-  const bt = placedMs(b);
-  if (at !== bt || at === null) return compareEventTimes(bt, at);
-  return subMillisecondTicks(b.timestamp) - subMillisecondTicks(a.timestamp);
+type CompareNewest = (a: EvtxRecord, b: EvtxRecord) => number;
+
+function createNewestComparator(): CompareNewest {
+  const recovered = new Map<EvtxRecord, number | null>();
+  const fractions = new Map<EvtxRecord, number>();
+
+  function time(record: EvtxRecord) {
+    if (record.timestampEpoch !== null) return placedMs(record);
+    let value = recovered.get(record);
+    if (value === undefined) {
+      value = placedMs(record);
+      recovered.set(record, value);
+    }
+    return value;
+  }
+
+  function ticks(record: EvtxRecord) {
+    let value = fractions.get(record);
+    if (value === undefined) {
+      value = subMillisecondTicks(record.timestamp);
+      fractions.set(record, value);
+    }
+    return value;
+  }
+
+  return (a, b) => {
+    const at = time(a);
+    const bt = time(b);
+    if (at !== bt || at === null) return compareEventTimes(bt, at);
+    return ticks(b) - ticks(a);
+  };
 }
 
-function typicalMessage(records: readonly EvtxRecord[]): string {
+function typicalMessage(records: readonly EvtxRecord[], compareNewest: CompareNewest): string {
   const seen = new Map<string, { count: number; latest: EvtxRecord }>();
   for (const record of records) {
     const message = record.message.trim();
@@ -465,10 +486,6 @@ function typicalMessage(records: readonly EvtxRecord[]): string {
   return best;
 }
 
-function newestFirst(a: EvtxRecord, b: EvtxRecord): number {
-  return compareNewest(a, b) || b.id - a.id;
-}
-
 /** Which bins of a group's trend were read: the scope's, narrowed by any channel outside it. */
 interface ReadBins {
   span: TrendSpan;
@@ -484,6 +501,7 @@ function summarize(
   field: EvtxGroupField,
   span: TrendSpan | null,
   readBins: ReadBins | null,
+  compareNewest: CompareNewest,
 ): EvtxGroupSummary {
   let level: EvtxLevel = "Verbose";
   let lastSeenMs: number | null = null;
@@ -532,11 +550,13 @@ function summarize(
     count: bucket.records.length,
     eventIds: [...eventIds].sort((a, b) => a - b),
     providers: [...providers].sort((a, b) => a.localeCompare(b)),
-    typicalMessage: typicalMessage(bucket.records),
+    typicalMessage: typicalMessage(bucket.records, compareNewest),
     lastSeenMs,
     trend,
     unplaced,
-    recent: [...bucket.records].sort(newestFirst).slice(0, GROUP_RECENT_ITEMS),
+    recent: [...bucket.records]
+      .sort((a, b) => compareNewest(a, b) || b.id - a.id)
+      .slice(0, GROUP_RECENT_ITEMS),
   };
 }
 
@@ -585,8 +605,9 @@ export function buildGroupSummaries(source: GroupSummariesInput): GroupSummaries
       scopeRead: none ? [] : binsRead(span, scope, spansOf),
     };
   }
+  const compareNewest = createNewestComparator();
   const summaries = bucketsFor(input).map((bucket) =>
-    summarize(bucket, input.field, span, readBins),
+    summarize(bucket, input.field, span, readBins, compareNewest),
   );
   summaries.sort(
     (a, b) =>

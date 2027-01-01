@@ -14,6 +14,7 @@ import { parseU64Text } from "./evtx-coverage";
 import { hasExactTimelineIdentity, timelineRecordIdentity } from "./evtx-insights-data";
 import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { normalizedProvenance, timelineTextMatches } from "./evtx-origin-text";
+import { submittedEventTime } from "./evtx-time";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId } from "./unified-timeline";
 
@@ -212,7 +213,7 @@ export async function loadGroupedPairs(
       if (seen.has(claim)) conflicts.add(claim);
       seen.add(claim);
     }
-    const resolved = unique && !origin.identityConflicts?.length && record && record.timestampEpoch === at &&
+    const resolved = unique && !origin.identityConflicts?.length && record && submittedEventTime(record) === at &&
       (origin.inputOrdinal !== undefined
         ? ordinalRecord === record
         : hasExactTimelineIdentity(record) &&

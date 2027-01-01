@@ -56,7 +56,7 @@ import {
 import { useEvtxLayoutStore } from "./evtx-layout-store";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { groupedLoadReads, useEvtxStore } from "./evtx-store";
-import { formatEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
+import { formatEventTime, submittedEventTime, timeZoneLabel, type EvtxTimeZoneMode } from "./evtx-time";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { EvtxRecord } from "./types";
 
@@ -805,6 +805,7 @@ export function EvtxGroupedTable({
 
   const renderItem = (row: Extract<GroupedRow, { kind: "item" }>, index: number) => {
     const { record } = row;
+    const at = submittedEventTime(record);
     const linked = linkedRecords?.has(record) ?? false;
     const selected = record.id === selectedRecordId;
     const ink = selected ? visual.selection.foreground : palette.items.ink;
@@ -824,9 +825,7 @@ export function EvtxGroupedTable({
             color: secondary,
           }}
         >
-          {record.timestampEpoch !== null && Number.isFinite(record.timestampEpoch)
-            ? formatEventTime(record.timestampEpoch, timeZoneMode, record.timestamp)
-            : "No timestamp"}
+          {at !== null ? formatEventTime(at, timeZoneMode, record.timestamp) : "No timestamp"}
         </span>
         <span
           data-testid="evtx-grouped-item-message"
