@@ -567,13 +567,17 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     const current = useEvtxCorrelationStore.getState();
     if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen ||
         current.selectionSource !== selectionSource) return;
-    if (model === null || data.updating || awaitingSelection || showPane) return;
+    if (model === null || data.updating || showPane) return;
+    if (awaitingSelection && (!unplacedOpen || unplacedView.total !== 0)) return;
     if (unplacedOpen) {
       setLoss({ kind: "unplaced", analysisKey, speech: "pending" });
     } else if (reconciled.selectedId === selectedChainId) {
       return;
     } else if (selectedChainId !== null) {
-      setLoss({ kind: "chain", analysisKey, speech: "pending", lostId: selectedChainId, replacementId: reconciled.selectedId });
+      const pendingPaneLoss = lossApplies && loss.kind === "unplaced" && loss.speech === "pending" && unplacedView.total === 0;
+      if (!pendingPaneLoss) {
+        setLoss({ kind: "chain", analysisKey, speech: "pending", lostId: selectedChainId, replacementId: reconciled.selectedId });
+      }
     } else if (lossApplies && loss.kind === "chain") {
       // A later revision supplied the first replacement. Preserve any publication already recorded.
       setLoss((active) => active?.kind === "chain" && active.analysisKey === analysisKey &&
@@ -581,8 +585,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         ? { ...active, replacementId: reconciled.selectedId }
         : active);
     }
-    selectChain(reconciled.selectedId, "automatic");
-  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectionSource, selectChain, unplacedOpen, showPane, analysisKey, lossApplies, loss]);
+    selectChain(awaitingSelection ? selectedChainId : reconciled.selectedId, "automatic");
+  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectionSource, selectChain, unplacedOpen, showPane, unplacedView.total, analysisKey, lossApplies, loss]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:

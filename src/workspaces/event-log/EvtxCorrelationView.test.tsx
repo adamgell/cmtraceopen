@@ -664,6 +664,52 @@ describe("Not placed in Correlation", () => {
       expect(announcer()).toHaveTextContent(/^1 chain$/);
     });
 
+    it.each(["returns", "automatic", "explicit"] as const)("closes a confirmed empty pane without discarding a chain missing from partial edges (%s)", mode => {
+      vi.useFakeTimers();
+      const first = fixtureEdges("exactPair");
+      const edges = [...first, ...fixtureEdges("exactPair", 10)];
+      const firstItems = [eventItem(1, T0), eventItem(2, T0 + 1_000)];
+      const items = [...firstItems, eventItem(11, T0 + 20_000), eventItem(12, T0 + 21_000)];
+      const initial = makeData({ edges, items, builtFor: "session:1", unplacedList: one });
+      const { update } = show(initial);
+      const wanted = requireFixture(initial.model?.chains[1]);
+      fireEvent.click(requireFixture(rows()[1]));
+      open();
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
+
+      update(makeData({
+        edges: first, items: firstItems, totalEdges: 2, builtFor: "session:2",
+        edgeState: { error: "edges down", complete: false },
+        unplacedList: none, unplaced: { unplacedListComplete: true },
+        scan: { state: "complete" }, updating: false,
+      }));
+      expect.soft(useEvtxCorrelationStore.getState().unplacedOpen).toBe(false);
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
+      expect(screen.queryByRole("option", { selected: true })).toBeNull();
+      if (mode !== "returns") {
+        const complete = makeData({ edges: first, items: firstItems, builtFor: "session:3", unplacedList: none });
+        const replacement = requireFixture(complete.model?.chains[0]).id;
+        expect(replacement).not.toBe(wanted.id);
+        update(complete);
+        const selected = screen.getByRole("option", { selected: true });
+        expect(selected).toHaveAttribute("data-chain-id", replacement);
+        expect(announcer()).not.toHaveTextContent(notice);
+        if (mode === "explicit") fireEvent.click(selected);
+        settle();
+        expect.soft(announcer().textContent).toBe(mode === "explicit" ? "1 chain" : `1 chain. ${notice}, showing a chain`);
+        update(makeData({ edges: first, items: firstItems, builtFor: "session:4", unplacedList: none }));
+        settle();
+        expect(announcer()).toHaveTextContent(/^1 chain$/);
+        return;
+      }
+      settle();
+      expect.soft(announcer().textContent).toBe(`1 chain. Correlation edges are partial. ${notice}`);
+      update(makeData({ edges, items, builtFor: "session:2", unplacedList: none }));
+      settle();
+      expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", wanted.id);
+      expect(announcer()).toHaveTextContent(/^2 chains$/);
+    });
+
     it("names no replacement when no chains remain", () => {
       vi.useFakeTimers();
       const { update } = show(makeData({ items: [], edges: [], builtFor: "session:1", unplacedList: one }));
