@@ -1015,8 +1015,10 @@ describe("the chain list (spec 8.11)", () => {
       .mockImplementation(function (this: Element) {
         if (isListbox(this)) return new DOMRect(0, 100, 200, 112);
         const list = this.closest<HTMLElement>('[role="listbox"]');
-        return list && this.getAttribute("data-chain-id") === selected.id
-          ? new DOMRect(0, 104 + selectedOffset - list.scrollTop, 200, 20)
+        const offset = this.hasAttribute("data-unplaced-option") ? 210
+          : this.getAttribute("data-chain-id") === selected.id ? selectedOffset : null;
+        return list && offset !== null
+          ? new DOMRect(0, 104 + offset - list.scrollTop, 200, 20)
           : new DOMRect();
       });
     const prototype = HTMLElement.prototype;
@@ -1060,6 +1062,17 @@ describe("the chain list (spec 8.11)", () => {
       expect(screen.getByTestId("correlation-updating")).toHaveTextContent("2 of 4");
       expect(list.scrollTop).toBe(80);
       expect(focusTarget).toHaveFocus();
+      expect(scroll).not.toHaveBeenCalled();
+
+      view.rerender(content({ ...reordered, unplacedList: { items: unplacedItems(1), total: 1 } }));
+      const option = within(list).getByRole("option", { name: /^Not placed/ });
+      list.focus();
+      fireEvent.keyDown(list, { key: "End" });
+      expect(list).toHaveFocus();
+      expect(option).toHaveAttribute("aria-selected", "true");
+      expect(list).toHaveAttribute("aria-activedescendant", option.id);
+      expect(list.scrollTop).toBe(130);
+      expect(ancestor.scrollTop).toBe(17);
       expect(scroll).not.toHaveBeenCalled();
     } finally {
       rect.mockRestore();

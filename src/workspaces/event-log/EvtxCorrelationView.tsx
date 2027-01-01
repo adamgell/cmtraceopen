@@ -44,7 +44,8 @@ import {
 } from "./evtx-correlation-copy";
 import { chainKeyEvidence, resolveOmittedChain, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
 import { archivedIdentityMatches, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
-import { chainListNotice, loadedOriginIndex, showChainInTable, withSelectedChain } from "./evtx-correlation-actions";
+import { chainListNotice, loadedOriginIndex, showChainInTable } from "./evtx-correlation-actions";
+import { withSelectedChain } from "./evtx-correlation-selection";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import {

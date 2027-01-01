@@ -13,7 +13,7 @@ import { activeDockChain, buildDockPlot, dockEdgesComplete } from "./evtx-correl
 import { recordOrdinal, sessionKeyOf } from "./evtx-correlation-load";
 import { isRecordVisible, isUniqueArchiveTarget, selectRecordAndShowDetails, showArchiveRecord } from "./evtx-select-record";
 import { openCorrelationView } from "./evtx-correlation-store";
-import { chainTitle, keyHeader, type PlotMarker } from "./evtx-correlation-view-model";
+import { chainTitle, entriesText, keyHeader, laneKeyOf, type PlotMarker } from "./evtx-correlation-view-model";
 import { bindWindowSelection } from "./evtx-detail-context-model";
 import { useWindowLinks } from "./EvtxDetailContext";
 import { findRecordById, recordDetailsLabel } from "./evtx-insights-data";
@@ -124,6 +124,22 @@ export default function EvtxCorrelationDock({
   const { conflicts } = useWindowLinks(binding, window, loaded, submitted, disputedOrdinals, observedProcessIds);
   const plot = useMemo(() => buildDockPlot(binding, data, conflicts), [binding, data, conflicts]);
   const chain = useMemo(() => activeDockChain(binding, data, conflicts), [binding, data, conflicts]);
+  // Count observations before excluding disputed markers and applying the lane limit.
+  const observedSources = useMemo(() => window
+    ? new Set(window.items.map(item => laneKeyOf(item.origin))).size : 0, [window]);
+  const memberNotice = useMemo(() => {
+    if (!chain || !binding) return null;
+    const { window, occurrences } = binding;
+    let missing = 0;
+    for (const id of chain.memberIds) {
+      if (occurrences.has(id)) continue;
+      const item = data.itemsById.get(id);
+      if (item && (!window.complete || item.timestampMs < window.startMs || item.timestampMs > window.endMs)) missing++;
+    }
+    if (!missing) return null;
+    const where = window.complete ? "outside this window" : "not among the entries read";
+    return `${missing.toLocaleString()} of ${entriesText(chain.memberIds.length)} ${missing === 1 ? "is" : "are"} ${where}.`;
+  }, [chain, binding, data.itemsById]);
   const evidence = useMemo(() => chain && chainKeyEvidence(chain), [chain]);
   const header = evidence && keyHeader(evidence.keys);
   const badge = chain && visuals.strengths[chain.strength];
@@ -208,7 +224,9 @@ export default function EvtxCorrelationDock({
         <span style={{ fontSize: sizes.lane, marginRight: "auto", fontFamily: tokens.fontFamilyNumeric }}>
           {selection && centerMs !== null && (
             <>around {recordDetailsLabel(selection)} · {formatClock(centerMs, timeZoneMode, true)} {timeZoneLabel(timeZoneMode, centerMs)}
-              {plot && ` · ${plot.lanes.length} ${plot.lanes.length === 1 ? "source" : "sources"} shown`}</>
+              {plot && ` · ${plot.lanes.length} ${plot.lanes.length === 1 ? "source" : "sources"} shown`}
+              {plot && window && (observedSources > plot.lanes.length || !window.complete) &&
+                ` · ${window.complete ? "" : "at least "}${observedSources.toLocaleString()} ${observedSources === 1 ? "source" : "sources"} in this window`}</>
           )}
         </span>
         <div id={controlsId} hidden={collapsed}>
@@ -301,6 +319,7 @@ export default function EvtxCorrelationDock({
                       </ol>
                     )}
                     {plot.members.length > 4 && !evidence.partial && <div>+{plot.members.length - 4} more shown on the plot</div>}
+                    {memberNotice && <div>{memberNotice}</div>}
                     {unresolvedNotice(chain, data.unplaced)}
                   </div>
                 )}
