@@ -350,14 +350,26 @@ pub fn named(values: &[IntuneNamedValue], key: &str) -> Option<String> {
         .map(|entry| entry.value.clone())
 }
 
-/// Event 26 establishes a count only when all supplied values agree numerically.
-pub(super) fn agreed_update_count(values: &[IntuneNamedValue]) -> Option<u64> {
-    let mut counts = values
+fn update_counts(
+    values: &[IntuneNamedValue],
+) -> impl Iterator<Item = Result<u64, std::num::ParseIntError>> + '_ {
+    values
         .iter()
         .filter(|field| field.name.eq_ignore_ascii_case(NAMED_UPDATE_COUNT))
-        .map(|field| field.value.trim().parse::<u64>());
+        .map(|field| field.value.trim().parse::<u64>())
+}
+
+/// Event 26 establishes a count only when all supplied values agree numerically.
+pub(super) fn agreed_update_count(values: &[IntuneNamedValue]) -> Option<u64> {
+    let mut counts = update_counts(values);
     let first = counts.next()?.ok()?;
     counts.all(|count| count == Ok(first)).then_some(first)
+}
+
+/// Different positive counts still agree that the scan found updates.
+pub(super) fn all_update_counts_positive(values: &[IntuneNamedValue]) -> bool {
+    let mut counts = update_counts(values).peekable();
+    counts.peek().is_some() && counts.all(|count| count.is_ok_and(|n| n > 0))
 }
 
 /// Build an error code from a raw token, keeping every form it was seen in.
@@ -1007,9 +1019,10 @@ pub fn classify_update_client_event(event: &NormalizedWindowsEvent) -> Option<Up
 
     // Active hours can postpone a required restart without clearing the requirement.
     let outcome = if phase != UpdatePhase::Reboot
-        && named(&event.named_data, NAMED_DEFERRAL_REASON).is_some()
         && matches!(outcome, UpdateOutcome::Pending | UpdateOutcome::Started)
-    {
+        && event.named_data.iter().any(|field| {
+            field.name.eq_ignore_ascii_case(NAMED_DEFERRAL_REASON) && !field.value.trim().is_empty()
+        }) {
         UpdateOutcome::Deferred
     } else {
         outcome

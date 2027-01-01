@@ -82,9 +82,7 @@ pub fn reduce_bundle(
         match classify_event(event) {
             EventClassification::Policy(observation) => policy_observations.push(*observation),
             EventClassification::Update(observation) => {
-                if is_client_install(&observation, UpdateOutcome::Failed)
-                    && !observation.key.is_identified()
-                {
+                if is_client_execution_failure(&observation) && !observation.key.is_identified() {
                     record_blocker(&observation);
                 }
                 if observation.source.is_none() {
@@ -1230,7 +1228,7 @@ fn positive_detection(reading: &UpdateObservation) -> bool {
             reading.outcome,
             UpdateOutcome::Succeeded | UpdateOutcome::Unknown
         )
-        && super::sources::agreed_update_count(&reading.named_data).is_some_and(|n| n > 0)
+        && super::sources::all_update_counts_positive(&reading.named_data)
 }
 
 fn has_update_scope(reading: &UpdateObservation) -> bool {
@@ -1384,6 +1382,12 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
     }
 }
 
+fn is_client_execution_failure(reading: &UpdateObservation) -> bool {
+    reading.is_update_client_evidence()
+        && matches!(reading.phase, UpdatePhase::Install | UpdatePhase::Download)
+        && reading.outcome == UpdateOutcome::Failed
+}
+
 fn is_client_install(reading: &UpdateObservation, outcome: UpdateOutcome) -> bool {
     reading.is_update_client_evidence()
         && reading.phase == UpdatePhase::Install
@@ -1402,15 +1406,18 @@ fn install_failures_cleared(
     let excluded = excluded_failures
         .iter()
         .map(|failure| (failure.at, failure.activity_id.as_deref()));
-    let readable = observations
-        .iter()
-        .filter(|reading| is_client_install(reading, UpdateOutcome::Failed))
-        .map(|reading| {
-            (
-                context_instant(&reading.context),
-                reading.activity_id.as_deref(),
-            )
-        });
+    let readable = observations.iter().filter_map(|reading| {
+        if !is_client_execution_failure(reading) {
+            return None;
+        }
+        let at = context_instant(&reading.context);
+        // Dated downloads already participate in terminal ordering. An undated
+        // failure cannot be shown to precede the successful installation.
+        if reading.phase == UpdatePhase::Download && at.is_some() {
+            return None;
+        }
+        Some((at, reading.activity_id.as_deref()))
+    });
 
     // A success after the latest failure in an activity clears all earlier failures there.
     let mut pending = BTreeMap::<String, RecordedInstant>::new();
@@ -1603,7 +1610,9 @@ fn transaction_state(
                 && Some(*at) > last_scan_failure
         })
         .map(|(_, evidence)| evidence.clone());
-    if active_empty_detection.is_some() {
+    let tied_counts = state == UpdateTransactionState::InsufficientEvidence
+        && last_empty_detection.is_some_and(|(at, _)| Some(at) == last_positive_detection);
+    if active_empty_detection.is_some() || tied_counts {
         // A detection cannot establish recovery from a download or installation failure.
         let independent = select(false);
         if matches!(

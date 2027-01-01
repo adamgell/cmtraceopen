@@ -4053,6 +4053,40 @@ fn pending_restart_cannot_clear_a_later_capped_install_failure() {
 }
 
 #[test]
+fn an_install_start_requires_a_nonblank_deferral_reason() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_DEFERRAL_REASON;
+    use UpdateTransactionState::{Deferred, InProgress};
+
+    for (reasons, expected) in [
+        (&["", "ActiveHoursHold"][..], Deferred),
+        (&[""], InProgress),
+        (&["   "], InProgress),
+    ] {
+        let mut bundle = single_install_event();
+        let event = &mut bundle.events[0];
+        event.event_id = 43;
+        event.context.evidence_ref.evidence_id = "wu-43".into();
+        for &value in reasons {
+            event.named_data.push(IntuneNamedValue {
+                name: NAMED_DEFERRAL_REASON.into(),
+                value: value.into(),
+            });
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let tx = &snapshot.update_chain.transactions[0];
+            assert_eq!(tx.state, expected, "{reasons:?}");
+            let id = format!("{UPDATE_FINDING_PREFIX}/deferred/{}", tx.key.label());
+            assert_eq!(
+                snapshot.findings.iter().any(|f| f.finding_id == id),
+                expected == Deferred
+            );
+            bundle.events[0].named_data.reverse();
+        }
+    }
+}
+
+#[test]
 fn a_deferred_update_agrees_with_a_pending_service_report() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         ServiceReportedState, NAMED_DEFERRAL_REASON,
@@ -4144,6 +4178,85 @@ fn keyed_adapter_applicability_cannot_establish_an_empty_device_scan() {
             input.events[0].named_data.reverse();
         }
     }
+}
+
+fn install_with_readable_download_failure() -> UpdateEvidenceBundle {
+    let mut bundle = install_with_later_capped_failure();
+    let failure = &mut bundle.events[1];
+    failure.event_id = 31;
+    failure.context.evidence_ref.evidence_id = "wu-31".into();
+    failure.context.access_state = IntuneAccessState::Available;
+    bundle
+}
+
+fn assert_indeterminate_download(mut bundle: UpdateEvidenceBundle) {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_REVISION;
+
+    let mut unrelated = bundle.clone();
+    unrelated.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_REVISION)
+        .unwrap()
+        .value = "2".into();
+    for _ in 0..2 {
+        assert_eq!(
+            analyze_fixture(&unrelated).update_chain.state,
+            UpdateChainState::Installed
+        );
+        let snapshot = analyze_fixture(&bundle);
+        let chain = &snapshot.update_chain;
+        assert_eq!(chain.transactions.len(), 1);
+        assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+        assert_eq!(
+            chain.transactions[0].state,
+            UpdateTransactionState::InsufficientEvidence
+        );
+        assert!(chain.transactions[0].error.is_none());
+        assert!(!snapshot.findings.iter().any(|finding| {
+            finding.finding_id.contains("/installed/")
+                || finding.finding_id.contains("/download-failed/")
+        }));
+        bundle.events.reverse();
+        unrelated.events.reverse();
+    }
+}
+
+#[test]
+fn conflicting_download_articles_block_a_matching_install_until_a_later_retry() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_KB_ARTICLE_IDS;
+
+    let mut bundle = install_with_readable_download_failure();
+    for value in ["KB5000001", "KB5000002"] {
+        bundle.events[1].named_data.push(IntuneNamedValue {
+            name: NAMED_KB_ARTICLE_IDS.into(),
+            value: value.into(),
+        });
+    }
+    let mut recovered = bundle.clone();
+    let mut retry = recovered.events[0].clone();
+    retry.context.evidence_ref.evidence_id = "wu-19-retry".into();
+    let time = retry.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T01:17:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    recovered.events.push(retry);
+    for _ in 0..2 {
+        let chain = analyze_fixture(&recovered).update_chain;
+        assert_eq!(chain.state, UpdateChainState::Installed);
+        assert_eq!(
+            chain.transactions[0].state,
+            UpdateTransactionState::Installed
+        );
+        recovered.events.reverse();
+    }
+    assert_indeterminate_download(bundle);
+}
+
+#[test]
+fn an_undated_download_failure_cannot_confirm_or_clear_a_matching_install() {
+    let mut bundle = install_with_readable_download_failure();
+    bundle.events[1].context.source_timestamp = None;
+    assert_indeterminate_download(bundle);
 }
 
 #[test]
@@ -6123,8 +6236,35 @@ fn conflicting_error_fields_on_one_download_failure_cannot_choose_a_code() {
     }
 }
 
+fn add_positive_scan_tied_with_zero(bundle: &mut UpdateEvidenceBundle) {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_COUNT;
+    let mut positive = bundle.events.last().unwrap().clone();
+    assert_eq!(positive.event_id, 26);
+    positive.context.evidence_ref.evidence_id = "tied-positive".into();
+    positive
+        .named_data
+        .iter_mut()
+        .find(|v| v.name == NAMED_UPDATE_COUNT)
+        .unwrap()
+        .value = "1".into();
+    positive.named_data.push(IntuneNamedValue {
+        name: "UPDATECOUNT".into(),
+        value: "2".into(),
+    });
+    bundle.events.push(positive);
+}
+
 #[test]
 fn a_later_wsus_zero_cannot_resolve_a_download_failure() {
+    check_download_failure_after_wsus_zero(false);
+}
+
+#[test]
+fn tied_scan_counts_cannot_resolve_a_download_failure() {
+    check_download_failure_after_wsus_zero(true);
+}
+
+fn check_download_failure_after_wsus_zero(tied: bool) {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_ERROR_CODE, NAMED_UPDATE_GUID,
     };
@@ -6159,6 +6299,9 @@ fn a_later_wsus_zero_cannot_resolve_a_download_failure() {
             bundle.events.retain(|e| e.event_id == 31);
         }
         bundle.events.push(zero.clone());
+        if tied {
+            add_positive_scan_tied_with_zero(&mut bundle);
+        }
         let mut recovered = bundle.clone();
         recovered.events.push(retry.clone());
         for (mut input, resolved) in [(recovered, true), (bundle, false)] {
@@ -6202,6 +6345,15 @@ fn a_later_wsus_zero_cannot_resolve_a_download_failure() {
 
 #[test]
 fn a_later_wsus_zero_cannot_resolve_a_windows_update_install_failure() {
+    check_install_failure_after_wsus_zero(false);
+}
+
+#[test]
+fn tied_scan_counts_cannot_resolve_an_install_failure() {
+    check_install_failure_after_wsus_zero(true);
+}
+
+fn check_install_failure_after_wsus_zero(tied: bool) {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_SERVICE_GUID, NAMED_UPDATE_GUID,
     };
@@ -6238,13 +6390,16 @@ fn a_later_wsus_zero_cannot_resolve_a_windows_update_install_failure() {
         .as_ref()
         .unwrap();
     bundle.events.push(zero);
+    if tied {
+        add_positive_scan_tied_with_zero(&mut bundle);
+    }
     for _ in 0..2 {
         let snapshot = analyze_fixture(&bundle);
         let chain = &snapshot.update_chain;
         let [tx] = chain.transactions.as_slice() else {
             panic!("expected one update")
         };
-        assert_eq!(tx.evidence.len(), 2);
+        assert_eq!(tx.evidence.len(), if tied { 3 } else { 2 });
         assert_eq!(tx.state, UpdateTransactionState::InstallFailed);
         assert_eq!(chain.state, UpdateChainState::InstallFailed);
         assert_eq!(tx.error.as_ref(), Some(error));
@@ -7236,7 +7391,7 @@ fn positive_adapter_counts_resolve_keyed_applicability_by_time() {
     let empty = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
     for (hour, second, active) in [
         (3, "01", true),
-        (2, "2", true),
+        (2, "2", false),
         (2, "01", false),
         (1, "01", false),
     ] {
@@ -7804,15 +7959,15 @@ fn keyed_scan_success_cannot_decide_an_install_or_hide_a_tie() {
 }
 
 #[test]
-fn only_agreed_positive_counts_supersede_an_earlier_keyed_zero() {
-    let mut bundle = failed_and_empty_scans();
+fn uniformly_positive_counts_supersede_an_earlier_keyed_zero() {
+    let mut bundle = keyed_zero_with_scan_peer(1);
     bundle.events.remove(0);
-    bundle.events[0].named_data.push(IntuneNamedValue {
-        name: "updateGuid".into(),
-        value: "{aaaaaaaa-0000-0000-0000-000000000001}".into(),
-    });
     let finding = format!("{UPDATE_FINDING_PREFIX}/no-applicable-update");
-    for (second, positive) in [("01", true), ("invalid", false), (" ", false), ("2", false)] {
+    assert_eq!(
+        cited_evidence(&analyze_fixture(&bundle), &finding),
+        ["wu-26"]
+    );
+    for (second, positive) in [("01", true), ("invalid", false), (" ", false), ("2", true)] {
         let mut later = bundle.events[0].clone();
         later.context.evidence_ref.evidence_id = "later-count".into();
         let time = later.context.source_timestamp.as_mut().unwrap();
@@ -7842,7 +7997,12 @@ fn only_agreed_positive_counts_supersede_an_earlier_keyed_zero() {
                 UpdateTransactionState::NoApplicableUpdate
             };
             assert_eq!(tx.state, expected, "second={second:?}, reversed={reversed}");
+            assert_eq!(tx.active_empty_detection.is_some(), !positive);
             if positive {
+                assert_eq!(
+                    snapshot.update_chain.state,
+                    UpdateChainState::InsufficientEvidence
+                );
                 assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding));
             } else {
                 assert_eq!(cited_evidence(&snapshot, &finding), ["wu-26"]);
