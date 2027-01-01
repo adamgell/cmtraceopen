@@ -1813,6 +1813,88 @@ describe("items (the Correlation view and the Chains tab)", () => {
     }
   });
 
+  it.each([false, true])("checks competing citations against both tied submitted positions (reversed: %s)", async reversed => {
+    const session = new FakeSession({ itemCount: 4, pairs: [[0, 1], [1, 3]] });
+    session.items[2] = itemAt(1);
+    const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = inputOrdinal;
+      const activityId = inputOrdinal < 2 ? "k0" : "k1";
+      origin.activityId = origin.stableId === "item-1" ? null : activityId;
+      return { ...recordFor(origin.recordId), id: inputOrdinal + 1, computer: "HOST",
+        eventId: origin.eventId, timestampEpoch: timestampMs, activityId };
+    });
+    if (reversed) session.items.splice(1, 2, ...session.items.slice(1, 3).reverse());
+    const props = session.props({ inputRecords: records });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+    expect(result.current.duplicateOriginIds).toEqual(new Set(["item-1"]));
+    expect(result.current.counts?.model.linkedPairs).toEqual([]);
+    expect(result.current.linkPartners.size).toBe(0);
+    expect(session.originCalls).toEqual([]);
+  });
+
+  it.each(["x", "y"])("checks a newly verified peer against a shortened edge read (submitted %s)", async activityId => {
+    const { session, records } = supportedActivities("x");
+    session.edges.splice(1, 1);
+    const peer = requireFixture(session.items[1]).origin;
+    if (peer.kind !== "event") throw new Error("Expected an event fixture");
+    peer.activityId = null;
+    requireFixture(records[1]).activityId = activityId;
+    const props = session.props({ inputRecords: records, initialPage: session.page(0, 1) });
+    const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps: props });
+    const partners = () => result.current.counts?.model.linkedPairs.map(pair => pair.right);
+    await waitFor(() => expect(result.current.edges.complete).toBe(true));
+    expect(partners()).toEqual(["item-1", "item-2"]);
+    rerender({ ...props, status: null, initialPage: null, pending: true });
+    expect(result.current.stage).toBe("pending");
+    session.failEdgePages.remaining = 99;
+    rerender({ ...props, initialPage: { ...session.page(0, 2), edgesPreview: session.edges.slice(0, 1) } });
+    await waitFor(() => expect(result.current.edges).toMatchObject({ loaded: 1, complete: false, error: "edges down" }));
+    expect(result.current.stage).toBe("edgesOnly");
+    expect(partners()).toEqual(activityId === "x" ? ["item-1"] : []);
+    expect(result.current.linkPartners.has("item-1")).toBe(activityId === "x");
+    expect(session.originCalls).toEqual([]);
+  });
+
+  it("checks a single citation against a submitted ActivityId omitted by the peer origin", async () => {
+    const setup = (revision: number, activityId: string) => {
+      const { session, records } = supportedActivities("x", "x", revision);
+      session.edges.splice(1, 1);
+      const peer = requireFixture(session.items[1]).origin;
+      if (peer.kind !== "event") throw new Error("Expected an event fixture");
+      peer.activityId = null;
+      requireFixture(records[1]).activityId = activityId;
+      return { session, props: session.props({ inputRecords: records, needItems: true, initialPage: session.page(0, 2) }) };
+    };
+    const { session, props } = setup(1, "y");
+    const held = gate();
+    session.originGate = held;
+    const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps: props });
+    const partners = () => result.current.counts?.model.linkedPairs.map(pair => pair.right);
+    await waitFor(() => expect(session.originCalls).toHaveLength(1));
+    expect.soft(partners()).toEqual(["item-2"]);
+    held.open();
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(result.current.itemsById.has("item-1")).toBe(true);
+    expect.soft(result.current.model?.linkedPairs.map(pair => pair.right)).toEqual(["item-2"]);
+    expect.soft(result.current.linkPartners.get("item-0")).toBe(1);
+    expect.soft(partners()).toEqual(["item-2"]);
+
+    rerender({ ...props, status: null, initialPage: null, pending: true });
+    rerender({ ...props, initialPage: session.page(0, 1), needItems: false });
+    await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+    expect.soft(partners()).toEqual(["item-2"]);
+    expect(session.originCalls).toHaveLength(1);
+
+    const next = setup(2, "x");
+    rerender(next.props);
+    await waitFor(() => expect(result.current.builtFor).toBe(`${session.id}:2`));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    expect(partners()).toEqual(["item-1", "item-2"]);
+    expect(result.current.linkPartners.get("item-0")).toBe(2);
+  });
+
   it("keeps a preview and lookup activity contradiction after a clean retry of the same revision", async () => {
     const { detailLinks } = await import("./evtx-detail-context-model");
     const session = new FakeSession({ itemCount: 4, pairs: [[0, 1], [1, 2]] });

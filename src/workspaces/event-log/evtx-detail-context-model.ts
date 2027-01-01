@@ -217,21 +217,24 @@ export function citedLinkClaims(rows: Iterable<CorrelationEvidenceRow>) {
 
 export type PositionClaim = LinkClaim & { stableId: string };
 
-/** Only citedLinkClaims uses null for two distinct, valid citations. A missing position field proves nothing. */
+/** Keep one verified value per field for competing citations or a partial edge read. */
 export function rememberCompetingCitations(
   known: Map<string, PositionClaim>, position: PositionClaim, cited: LinkClaim | undefined,
+  submitted?: LinkClaim, partial = false,
 ) {
-  if (!cited) return false;
+  if (!cited && !partial) return false;
   const claim = known.get(position.stableId) ?? { stableId: position.stableId } as PositionClaim;
   let changed = false;
   for (const field of LINK_IDENTITY_FIELDS) {
-    const value = position[field];
-    if (cited[field] !== null || value == null || claim[field] != null) continue;
+    if ((!partial && cited?.[field] !== null) || claim[field] != null) continue;
+    const value = position[field] ?? submitted?.[field];
+    if (value == null || identityValue(field, value) === null) continue;
     claim[field] = value;
     changed = true;
   }
-  if (cited.processId === null && position.processId != null && claim.processId == null) {
-    claim.processId = position.processId;
+  const pid = position.processId ?? submitted?.processId;
+  if ((partial || cited?.processId === null) && pid != null && claim.processId == null) {
+    claim.processId = pid;
     changed = true;
   }
   if (changed) known.set(position.stableId, claim);

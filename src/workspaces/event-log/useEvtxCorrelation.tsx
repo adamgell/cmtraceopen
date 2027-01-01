@@ -395,7 +395,18 @@ function rememberVerifiedFields(cache: SessionCache, ordinal: number) {
   const owner = cache.owners.get(ordinal);
   if (!claim || owner?.kind !== "placed" || owner.archiveTimestampMs !== undefined || owner.id !== claim.stableId) return false;
   const id = claim.stableId;
-  const competing = rememberCompetingCitations(cache.competingCitations, claim, cache.counts?.pagedClaims?.get(id));
+  const cited = cache.counts?.pagedClaims?.get(id);
+  const record = cache.counts?.inputRecords[ordinal];
+  const submitted = record?.originKind === "log" ? undefined : record;
+  if (submitted && cited) rememberSubmittedConflicts(cache.conflictingFields, ordinal, submitted, cited);
+  // A short read can be contradicted by verified positions, but supplies no authoritative claims.
+  const partial = cache.counts?.pagedClaims === undefined && cache.counts?.linkPartners.has(id) === true;
+  const competing = rememberCompetingCitations(cache.competingCitations, claim, cited, submitted, partial);
+  const known = cache.competingCitations.get(id);
+  if (known) {
+    rememberSubmittedConflicts(cache.conflictingFields, ordinal, known, claim);
+    if (submitted) rememberSubmittedConflicts(cache.conflictingFields, ordinal, known, submitted);
+  }
   const fields = cache.conflictingFields.get(ordinal);
   if (!fields?.length) return competing;
   const prior = cache.disputedFields.get(id) ?? [];
