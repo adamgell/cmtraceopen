@@ -416,8 +416,9 @@ function applyLinkDisputes(cache: SessionCache, detailOnly = false) {
       items, timelineEdges: edges.edges, totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
       disputedFields, identityConflictIds, findings: NO_FINDINGS,
       disputedPairFields,
-      disputedCitation: competingCitations.size ? (row, pairKey, fieldKey) => {
-        if (!competingCitationDisagrees(row, competingCitations)) return false;
+      disputedCitation: competingCitations.size || (canRemember && disputedFields.size) ? (row, pairKey, fieldKey) => {
+        if (!disputedFields.get(row.originId)?.includes(row.field) &&
+            !competingCitationDisagrees(row, competingCitations)) return false;
         if (canRemember) {
           const fields = disputedPairFields.get(pairKey) ?? new Set<string>();
           fields.add(fieldKey);

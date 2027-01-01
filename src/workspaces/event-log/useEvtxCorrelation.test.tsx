@@ -1632,7 +1632,10 @@ describe("items (the Correlation view and the Chains tab)", () => {
     return { session, records, other };
   }
 
-  it.each(["x", "y", "one-sided x", "empty x"])("keeps a disputed ActivityId pair out of a shorter counts preview after a pending gap (%s first)", async (first) => {
+  it.each([
+    ["x", false], ["y", false], ["one-sided x", false], ["empty x", false],
+    ["one-sided x", true], ["empty x", true],
+  ] as const)("keeps a disputed ActivityId pair out of a shorter counts preview after a pending gap (%s first, single citation %s)", async (first, single) => {
     const { session, records, other } = supportedActivities("y");
     // The same field and value still support item-0's independent pair with item-2.
     other.key.value = "x";
@@ -1648,8 +1651,18 @@ describe("items (the Correlation view and the Chains tab)", () => {
     if (evidenceCount < 2) {
       const x = requireFixture(session.edges[0]);
       const y = requireFixture(session.edges[1]);
-      // Both supported citations follow the retry prefix.
-      session.edges.splice(0, 3, { ...x, id: "partial-x", evidence: x.evidence.slice(0, evidenceCount) }, other, x, y);
+      const prefix = { ...x, id: "partial-x", evidence: x.evidence.slice(0, evidenceCount) };
+      session.edges.splice(0, 3, prefix, other, x);
+      if (single) {
+        // Only the full citation reaches item-1, whose verified ActivityId disagrees.
+        const contested = requireFixture(session.items[1]).origin;
+        if (contested.kind !== "event") throw new Error("Expected an event fixture");
+        contested.activityId = "y";
+        requireFixture(records[1]).activityId = "y";
+        expect(prefix.evidence.map(row => row.originId)).toEqual(evidenceCount ? ["item-0"] : []);
+      } else {
+        session.edges.push(y);
+      }
     } else {
       session.edges.push(...session.edges.splice(first === "x" ? 1 : 0, 1));
     }
@@ -1661,6 +1674,7 @@ describe("items (the Correlation view and the Chains tab)", () => {
     const partners = () => result.current.counts?.model.linkedPairs.map(pair => pair.right);
     await waitFor(() => expect(result.current.edges.complete).toBe(true));
     expect(partners()).toEqual(["item-2"]);
+    expect(result.current.linkPartners.get("item-0")).toBe(1);
     rerender({ ...props, status: null, initialPage: null, pending: true });
     expect(result.current.stage).toBe("pending");
     session.failEdgePages.remaining = 99;
