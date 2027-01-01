@@ -34,7 +34,6 @@ import {
   edgeInputNotice,
   keyKindLabel,
   plotOmissionNotice,
-  renderCapNotice,
   scanNotice,
   scopeDisclosure,
   unresolvedNotice,
@@ -43,7 +42,7 @@ import {
 } from "./evtx-correlation-copy";
 import { chainKeyEvidence, type CorrelationChain, type CorrelationChainStrength } from "./evtx-correlation-chains";
 import { archivedIdentityMatches, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
-import { loadedOriginIndex, showChainInTable } from "./evtx-correlation-actions";
+import { chainListNotice, loadedOriginIndex, showChainInTable, withSelectedChain } from "./evtx-correlation-actions";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
 import {
@@ -436,7 +435,7 @@ function revealChainRow(list: HTMLDivElement | null, index: number): void {
 
 export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource }: EvtxCorrelationViewProps = {}) {
   const styles = useStyles();
-  const data = useEvtxCorrelationData();
+  const sourceData = useEvtxCorrelationData();
   const uid = useId();
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const sizes = useMemo(() => correlationSizes(logListFontSize), [logListFontSize]);
@@ -444,6 +443,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const railText = useRailTextColors();
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const selectedChainId = useEvtxCorrelationStore((s) => s.selectedChainId);
+  const selectionSource = useEvtxCorrelationStore((s) => s.selectionSource);
+  const data = useMemo(() => selectedChainId !== null
+    ? withSelectedChain(sourceData, { chainId: selectedChainId }) : sourceData,
+  [sourceData, selectedChainId]);
   const selectChain = useEvtxCorrelationStore((s) => s.selectChain);
   const listRef = useRef<HTMLDivElement>(null);
   const focusList = useCallback(() => listRef.current?.focus(), []);
@@ -548,16 +551,22 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // Revisions can change the counts before publication. A different analysis cannot inherit a loss.
   const analysisKey = data.builtFor?.slice(0, data.builtFor.lastIndexOf(":"));
   const [loss, setLoss] = useState<SelectionLoss | null>(null);
-  const lossApplies = loss !== null && model !== null && loss.analysisKey === analysisKey && !unplacedOpen &&
+  const automaticSelection = selectionSource === "automatic" && !unplacedOpen;
+  const lostId = loss?.kind === "chain" ? loss.lostId : null;
+  const originalAvailable = useMemo(() => lostId !== null &&
+    withSelectedChain(sourceData, { chainId: lostId }).model?.chains.some(row => row.id === lostId),
+  [sourceData, lostId]);
+  const lossApplies = automaticSelection && loss !== null && model !== null && loss.analysisKey === analysisKey &&
     (loss.kind === "unplaced" ? !unplacedPresent :
-      selectedChainId === loss.replacementId && !model.chains.some((row) => row.id === loss.lostId));
+      selectedChainId === loss.replacementId && !originalAvailable);
   const selectionNotice = lossApplies && !selectionPending && loss.kind === "chain" &&
     (chain?.id ?? null) === loss.replacementId
     ? chain === null ? SELECTION_LOST_TEXT : SELECTION_FALLBACK_TEXT
     : null;
   useEffect(() => {
     const current = useEvtxCorrelationStore.getState();
-    if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen) return;
+    if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen ||
+        current.selectionSource !== selectionSource) return;
     if (model === null || data.updating || awaitingSelection || showPane) return;
     if (unplacedOpen) {
       setLoss({ kind: "unplaced", analysisKey, speech: "pending" });
@@ -572,8 +581,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         ? { ...active, replacementId: reconciled.selectedId }
         : active);
     }
-    selectChain(reconciled.selectedId);
-  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectChain, unplacedOpen, showPane, analysisKey, lossApplies, loss]);
+    selectChain(reconciled.selectedId, "automatic");
+  }, [model, data.updating, awaitingSelection, reconciled.selectedId, selectedChainId, selectionSource, selectChain, unplacedOpen, showPane, analysisKey, lossApplies, loss]);
 
   // The scope of the session the shown model was built from; it travels with the model, so it is
   // never a newer session's. A scope that is not known is disclosed as such and reads as narrowed:
@@ -765,8 +774,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // changes, keeping a valid selection notice visible until the choice changes.
   const currentPublication = published === scopedAnnouncement;
   // A retry can temporarily release the model and its key before the same analysis returns.
-  const lossSuspended = model === null && data.stage === "pending" && data.builtFor === null &&
-    !unplacedOpen && (loss?.kind !== "chain" || selectedChainId === loss.replacementId);
+  const lossSuspended = automaticSelection && model === null && data.stage === "pending" && data.builtFor === null &&
+    (loss?.kind !== "chain" || selectedChainId === loss.replacementId);
   useLayoutEffect(() => {
     if (loss === null) return;
     if (!lossApplies && !lossSuspended) {
@@ -876,7 +885,8 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         return;
       }
       const origin = origins?.get(marker.id);
-      if (item.logInput !== undefined || origin === undefined || Array.isArray(origin) || origin.kind !== "event") {
+      if (item.logInput !== undefined || origin === undefined || Array.isArray(origin) || origin.kind !== "event" ||
+          (origin.inputOrdinal !== undefined && data.currentDisputedOrdinals?.has(origin.inputOrdinal))) {
         reply("This entry cannot be matched to a unique origin, so no record is selected.");
         return;
       }
@@ -1037,11 +1047,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     scanNotice(scan),
     selectionNotice === null ? null : `${selectionNotice}.`,
     ...(scope === null ? [] : [scope.strengthNote, scope.textLogNote]),
-    renderCapNotice({
-      shown: model.chains.length,
-      totalCount: model.totalCount,
-      omittedCount: model.omittedCount,
-    }),
+    chainListNotice(model),
   ].filter((text): text is string => text !== null);
   const header = keyEvidence === null ? null : keyHeader(keyEvidence.keys);
   const memberHasGap = (id: string) => gaps.originIds.has(id);
