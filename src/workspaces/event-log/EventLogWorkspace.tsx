@@ -82,6 +82,7 @@ import {
   countTextLogSources,
   loadedChannelCountFor,
   readStateFor,
+  summarizeEvtxCorrelationStatus,
   summarizeVisibleRecords,
   useEvtxCorrelationStatusStore,
   useEvtxVisibleSummaryStore,
@@ -695,6 +696,23 @@ export function EventLogWorkspace() {
   const linksAreCurrent = linkAnalysis !== null && !linkData.updating &&
     linkData.builtFor === sessionKeyOf(linkAnalysis.status) &&
     linkData.inputRecords === linkAnalysis.snapshot.records;
+  const statusModel = activeView === "correlation" && linksAreCurrent && linkData.edges.complete
+    ? linkData.model
+    : null;
+  useEffect(() => {
+    if (!statusModel || !linkAnalysis) return;
+    const { snapshot, status } = linkAnalysis;
+    const summary = summarizeEvtxCorrelationStatus(statusModel, status.totalUnplaced, {
+      generation: snapshot.generation, sessionId: status.sessionId, revision: status.revision,
+    });
+    if (!summary) return;
+    const { publish } = useEvtxCorrelationStatusStore.getState();
+    publish(summary);
+    return () => {
+      if (useEvtxCorrelationStatusStore.getState().status === summary) publish(null);
+    };
+  }, [statusModel, linkAnalysis]);
+
   const unplacedList = useMemo(() => {
     const list = linkData.unplacedList;
     if (!linksAreCurrent || !list || !currentPageOrdinals?.size) return list;
