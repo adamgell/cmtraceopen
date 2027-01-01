@@ -732,7 +732,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     data.counts.edges.complete && data.counts.model.edgeInputComplete ? data.counts.model : null;
   const copyDisputed = useMemo(() => {
     if (!chain) return false;
-    if (currentCounts && (chain.strength === "exact" || chain.strength === "candidate")) {
+    if (currentCounts) {
       const current = currentCounts.chains.find(row => row.id === chain.id) ??
         resolveOmittedChain(currentCounts, { chainId: chain.id }, new Map<string, TimelineItem>());
       if (!current || !sameCopyEvidence(chain, current)) return true;

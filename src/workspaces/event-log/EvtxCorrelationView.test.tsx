@@ -58,6 +58,7 @@ import {
   eventItem,
   fixtureEdges,
   idsOf,
+  makeCounts,
   makeData,
   numberOf,
   recordFor,
@@ -2346,6 +2347,64 @@ describe("Copy as text", () => {
     await act(async () => { write.resolve(undefined); await write.promise; });
     if (selected) expect(status()).toBeEmptyDOMElement();
     else expect(status()).toHaveTextContent("Copied the chain as text.");
+  });
+
+  it.each([
+    ["ambiguous", "matching", false], ["ambiguous", "unrelated", true],
+    ["ambiguous", "selected", false], ["ambiguous", "selected", true],
+    ["coverageBlocked", "matching", false], ["coverageBlocked", "unrelated", true],
+    ["coverageBlocked", "selected", false], ["coverageBlocked", "selected", true],
+  ] as const)("rechecks retained %s warnings before Full copy (%s counts, omitted: %s)", async (strength, change, omitted) => {
+    const group = (offset: number, changed: boolean) => {
+      if (strength === "coverageBlocked") {
+        return fixtureEdges("gappedPair", offset).map(edge => ({
+          ...edge, coverage: { state: "gap" as const, gap: { source: edge.fromId,
+            reason: changed ? "channel unavailable" : "log truncated" } },
+        }));
+      }
+      const value = changed ? "replacement-activity" : "original-activity";
+      const edges = fixtureEdges("pairAndGroupDisjoint", offset).filter(edge => edge.strength === "ambiguous");
+      for (const edge of edges) {
+        edge.key = { kind: "activityId", value };
+        edge.evidence = edge.evidence.map(row => ({ ...row, field: "activityId", value }));
+      }
+      return edges;
+    };
+    const prefix = Array.from({ length: omitted ? 100 : 0 }, (_, i) =>
+      synthetic(`prefix-${i}`, rid(100 + 2 * i), rid(101 + 2 * i)));
+    const original = group(0, false);
+    const edges = [...prefix, ...original, ...group(10, false)];
+    const items = idsOf(edges).map(id => eventItem(numberOf(id), T0 + numberOf(id) * 1_000));
+    const data = makeData({ items, edges });
+    const target = requireFixture(makeData({ items, edges: original }).model?.chains[0]);
+    expect(target.strength).toBe(strength);
+    useEvtxCorrelationStore.getState().selectChain(target.id);
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    const { update } = show(data);
+    const trigger = screen.getByRole("button", { name: "Copy as text" });
+    const dialog = openChainChoice(trigger);
+    const counts = makeCounts({ items: [], edges: [
+      ...prefix, ...group(0, change === "selected"), ...group(10, change === "unrelated"),
+    ] });
+    expect(counts.model.chains.some(row => row.id === target.id)).toBe(!omitted);
+    if (omitted) expect(counts.model.beyondCap?.some(row => row.id === target.id)).toBe(true);
+    update({ ...data, stage: "scanning", counts });
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", target.id);
+    const warning = strength === "ambiguous" ? "ActivityId original-activity" : "log truncated";
+    expect(screen.getByTestId("correlation-detail")).toHaveTextContent(warning);
+    if (change === "selected") {
+      expect.soft(dialog).not.toBeInTheDocument();
+      expect.soft(trigger).toHaveAttribute("aria-disabled", "true");
+      if (dialog.isConnected) await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+      expect(writeText).not.toHaveBeenCalled();
+      return;
+    }
+    expect(dialog).toBeInTheDocument();
+    expect(writeText).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(warning));
+    expect(requireFixture(vi.mocked(writeText).mock.calls[0])[0]).toContain(strength === "ambiguous"
+      ? "No single link between two of them is established." : "A coverage gap stops a link");
   });
 
   it.each(["chain", "model"])("retires an open privacy choice when the %s changes", async (change) => {
