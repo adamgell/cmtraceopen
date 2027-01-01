@@ -1641,7 +1641,7 @@ describe("linkedPairs, the uncapped reduced pair list the links index counts fro
     }).toEqual({
       edges: pairs,
       linked: pairs,
-      grouped: [["a", "b"], [" a ", "b"]],
+      grouped: pairs.map(pair => expect.objectContaining(pair)),
     });
   });
 
@@ -1659,7 +1659,9 @@ describe("linkedPairs, the uncapped reduced pair list the links index counts fro
       tEdge("e2", "b", "a", "exact"),
     ];
     expect(pairsOf(build({ timelineEdges }))).toEqual(["a+b:candidate"]);
-    expect(linkedTimelinePairs(timelineEdges.map(timelineLinkObservation))).toEqual([["a", "b"]]);
+    expect(linkedTimelinePairs(timelineEdges.map(timelineLinkObservation))).toMatchObject([
+      { left: "a", right: "b", strength: "candidate" },
+    ]);
   });
 
   it("never lists a pair from an ambiguous group", () => {

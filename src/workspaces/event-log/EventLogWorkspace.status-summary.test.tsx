@@ -1107,6 +1107,7 @@ describe("EventLogWorkspace status summary", () => {
 
     it.each([
       "neither", "dock", "details", "submitted", "blank submitted", "conflicting citation", "shifted Details",
+      "Table activity", "Table flag", "Table match",
       41, 42, "selected PID missing", "preview PID only", "selected start missing", "preview start only",
     ] as const)("shares identity disputes across Details and the dock (%s)", async (flag) => {
       const missingPid = flag === "selected PID missing" ? 0 : flag === "preview PID only" ? 1 : -1;
@@ -1129,7 +1130,8 @@ describe("EventLogWorkspace status summary", () => {
       const sessionId = "00000000-0000-4000-8000-000000000843";
       const publish = (revision: number) => {
         const edges = fixtureEdges("exactPair");
-        const preview = previewPid === null ? items : items.slice(0, 2).map((item, index) => ({
+        const preview = laterPage && revision === 1 ? items.slice(0, 1)
+          : previewPid === null ? items : items.slice(0, 2).map((item, index) => ({
           ...item, origin: { ...item.origin, processId: index === 0 ? 42 : previewPid, processStartTime: start },
         }));
         if (previewPid !== null) {
@@ -1137,6 +1139,8 @@ describe("EventLogWorkspace status summary", () => {
             edge.key = { kind: "processStart", value: `42|${start}` };
             edge.evidence = edge.evidence.map(({ originId }) => ({ originId, field: edge.key.kind, value: edge.key.value }));
           }
+        }
+        if (preview.length < items.length) {
           table.origins.mockReset().mockResolvedValueOnce({
             sessionId, revision, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
             items: items.slice(0, 2), notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
@@ -1156,7 +1160,22 @@ describe("EventLogWorkspace status summary", () => {
         });
         return status;
       };
+      const laterPage = flag === "Table activity" || flag === "Table flag" || flag === "Table match";
       let status = publish(1);
+      let deliverPage!: () => void;
+      if (laterPage) {
+        table.visibleRows = items.length;
+        onTestFinished(() => { table.visibleRows = 0; table.timeline.mockReset(); table.origins.mockReset(); });
+        const change = flag === "Table flag" ? { identityConflicts: ["activityId"] }
+          : { activityId: flag === "Table activity" ? "y" : "x" };
+        table.timeline.mockReset().mockReturnValue(new Promise(resolve => {
+          deliverPage = () => resolve({
+            ...status, offset: 1, nextOffset: null, serializedBytes: 4_096,
+            items: items.slice(1).map((item, i) => i === 0 ? { ...item, origin: { ...item.origin, ...change } } : item),
+            edgesPreview: [], unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          });
+        }));
+      }
       let firstRead = true;
       const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
         async (_, startMs, endMs) => {
@@ -1214,8 +1233,17 @@ describe("EventLogWorkspace status summary", () => {
         check(flag === 42);
         return;
       }
-      check(flag === "neither");
-      if (flag === "neither") return;
+      if (laterPage) {
+        expect(table.timeline).toHaveBeenCalledWith(sessionId, 1, expect.any(Number));
+        expect(table.origins).toHaveBeenCalledExactlyOnceWith(sessionId, 1, [rid(1), rid(2)], 0, 0);
+        check(true);
+        await act(async () => deliverPage());
+        const timeline = within(screen.getByRole("region", { name: "Unified timeline entries" }));
+        expect(timeline.getByText("message 2")).toBeVisible();
+      }
+      const clean = flag === "neither" || flag === "Table match";
+      check(clean);
+      if (clean) return;
       firstRead = false;
       for (const id of [3, 1]) {
         act(() => useEvtxStore.getState().setSelectedRecordId(id));
@@ -2115,6 +2143,107 @@ describe("EventLogWorkspace status summary", () => {
       render(<EventLogWorkspace />);
       return within(screen.getByRole("tabpanel", { name: /^Chains\b/ }));
     }
+
+    it.each(["unchanged", "timestamp", "ActivityId", "grouped clean", "grouped flag"])("rechecks Grouped badges after a same-revision Details window reads one peer (%s)", async (change) => {
+      const paged = change === "grouped clean" || change === "grouped flag";
+      const matching = change === "unchanged" || change === "grouped clean";
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const other = synthetic("other", rid(3), rid(4));
+      const edgesPreview = [...fixtureEdges("exactPair"), other];
+      const records = [1, 2, 3, 4].map(id => ({ ...recordFor(id), activityId: id < 3 ? "x" : other.key.value }));
+      const items = records.map(({ eventRecordId, eventRecordIdText, timestampEpoch, activityId }, inputOrdinal) => {
+        const item = eventItem(eventRecordId, timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: eventRecordIdText, activityId } };
+      });
+      const result = sessionResult("00000000-0000-4000-8000-000000000844", 1);
+      const status = { ...result.status, totalItems: 4, eventItems: 4, totalEdges: edgesPreview.length };
+      const page = { ...status, offset: 0, nextOffset: paged ? 1 : null, serializedBytes: 4_096,
+        items: paged ? items.slice(0, 1) : items, edgesPreview, unplacedPreview: [], coverageGapsPreview: [],
+        coverageGapSources: { sources: [], totalSources: 0 } };
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: page,
+      });
+      if (paged) {
+        // Keep Table's mounted timeline from observing the Grouped-only continuation.
+        table.timeline.mockReset().mockReturnValueOnce(new Promise(() => undefined)).mockResolvedValueOnce({
+          ...page, offset: 1, nextOffset: null, edgesPreview: [],
+          items: items.slice(1).map((item, i) => i === 0 && change === "grouped flag"
+            ? { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } } : item),
+        });
+        table.origins.mockReset().mockResolvedValueOnce({
+          sessionId: status.sessionId, revision: 1, offset: 0, occurrenceOffset: 0, nextOffset: null, nextOccurrenceOffset: 0,
+          items, notFoundIds: [], omittedBy: null, serializedBytes: 1_024,
+        });
+        onTestFinished(() => { table.timeline.mockReset(); table.origins.mockReset(); });
+      }
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+        ...status, startMs, endMs, offset: 0, nextOffset: null, windowItems: 4, windowItemsBeforeCenter: 0,
+        omittedItems: 0, serializedBytes: 4_096,
+        items: items.map((item, i) => {
+          if (i !== 1 || paged || change === "unchanged") return item;
+          return change === "timestamp"
+            ? { ...item, timestampMs: item.timestampMs + 1 }
+            : { ...item, origin: { ...item.origin, activityId: "y" } };
+        }),
+      }));
+      table.visibleRows = 8;
+      vi.useFakeTimers();
+      onTestFinished(() => { table.visibleRows = 0; query.mockRestore(); vi.useRealTimers(); });
+      loadFiles(records);
+      useEvtxStore.setState({ groupBy: ["level"] });
+      if (paged) {
+        const columns = defaultColumnConfig();
+        useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
+      }
+      useEvtxLayoutStore.getState().setActiveView(paged ? "table" : "grouped");
+      useEvtxLayoutStore.getState().setRailTab("details");
+      render(<EventLogWorkspace />);
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(150);
+      await advance(1_500);
+      if (paged) {
+        expect(table.timeline).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, expect.any(Number));
+        expect(table.origins).not.toHaveBeenCalled();
+        table.timeline.mockClear();
+        act(() => useEvtxLayoutStore.getState().setActiveView("grouped"));
+        await advance(150);
+      }
+      const grid = within(screen.getByRole("grid", { name: /^Grouped events/ }));
+      fireEvent.click(grid.getByRole("button", { expanded: false }));
+      const linked = () => grid.getAllByRole("row").filter(row => within(row).queryByText("Linked"))
+        .map(row => within(row).getByTestId("evtx-grouped-item-message").textContent).sort();
+      const all = records.map(record => record.message);
+      expect(linked()).toEqual(change === "grouped flag" ? all.slice(2) : all);
+      if (paged) {
+        expect(table.timeline).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, expect.any(Number));
+        expect(table.origins).not.toHaveBeenCalled();
+      }
+      expect(query).not.toHaveBeenCalled();
+      fireEvent.click(grid.getByText("message 1"));
+      await advance(150); // Commit the window before settling the dependent link lookup.
+      await advance(1_500);
+      const check = () => {
+        const details = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(details.getByRole("listitem", { current: true })).toHaveTextContent("message 1");
+        expect(details.getByText("message 2")).toBeVisible();
+        const peer = details.getAllByRole("listitem")[1];
+        expect(peer).toHaveTextContent("message 2");
+        const exact = within(peer).queryByRole("img", { name: "Exact link to selected event" });
+        if (paged) {
+          expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, [rid(1), rid(2), rid(3), rid(4)], 0, 0);
+          expect(table.timeline).toHaveBeenCalledTimes(1);
+        }
+        if (matching) expect(exact).toBeVisible();
+        else expect(exact).toBeNull();
+        expect(query).toHaveBeenCalled();
+        expect(build).toHaveBeenCalledTimes(1);
+        expect(linked()).toEqual(matching ? all : all.slice(2));
+      };
+      check();
+      await advance(1_500);
+      check();
+    });
 
     it("shows only the chosen rail chain's submitted members in Table and focuses its tab", async () => {
       const first = recordFor(3);

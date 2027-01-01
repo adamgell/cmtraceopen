@@ -7,7 +7,9 @@ import {
 } from "../../lib/commands";
 import { boundUtf8WithDigest } from "../../lib/bounded-utf8";
 import { EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, EVENT_LOG_ANALYSIS_PAGE_SIZE } from "./event-analysis-session";
-import { linkedTimelinePairs, timelineLinkObservation } from "./evtx-correlation-chains";
+import { linkedTimelinePairs, timelineLinkObservation, type CorrelationLinkedPair } from "./evtx-correlation-chains";
+import { competingCitationDisagrees } from "./evtx-detail-context-model";
+import type { EvtxCorrelationData } from "./useEvtxCorrelation";
 import { parseU64Text } from "./evtx-coverage";
 import { hasExactTimelineIdentity, timelineRecordIdentity } from "./evtx-insights-data";
 import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
@@ -88,7 +90,7 @@ async function loadPairs(
   status: EventLogAnalysisSessionStatus,
   first: EventLogAnalysisTimelinePage,
   cancelled: () => boolean,
-): Promise<[string, string][] | undefined> {
+): Promise<CorrelationLinkedPair[] | undefined> {
   const observations = first.edgesPreview.map(timelineLinkObservation);
   if (observations.length > status.totalEdges) return undefined;
   while (observations.length < status.totalEdges) {
@@ -99,12 +101,58 @@ async function loadPairs(
   return linkedTimelinePairs(observations);
 }
 
-export async function groupedLinkedRecords(
+export interface GroupedPair extends CorrelationLinkedPair {
+  a: EvtxRecord | null;
+  b: EvtxRecord | null;
+}
+
+export function groupedLinkedRecords(
+  pairs: readonly GroupedPair[] | undefined, records: readonly EvtxRecord[] = [],
+  ordinals?: ReadonlySet<number>, originIds?: ReadonlySet<string>,
+  disputes?: EvtxCorrelationData["currentLinkDisputes"],
+): ReadonlySet<EvtxRecord> | undefined {
+  if (!pairs) return undefined;
+  const disputed = new Set<EvtxRecord>();
+  for (const ordinal of ordinals ?? []) {
+    const record = records[ordinal];
+    if (record) disputed.add(record);
+  }
+  const fields = new Map<EvtxRecord, readonly string[]>();
+  for (const [ordinal, names] of disputes?.fields ?? []) {
+    const record = records[ordinal];
+    if (record) fields.set(record, names);
+  }
+  const linked = new Set<EvtxRecord>();
+  for (const { left, right, a, b, endpointObservations } of pairs) {
+    if (originIds?.has(left) || originIds?.has(right) || disputes?.ids.has(left) || disputes?.ids.has(right) ||
+        (a && disputed.has(a)) || (b && disputed.has(b))) continue;
+    if (endpointObservations && disputes && (fields.size || disputes.competing.size)) {
+      const blocked = new Map<string, Set<string>>();
+      for (const rows of endpointObservations) {
+        for (const row of rows) {
+          const record = row.originId === left ? a : b;
+          if (!(record && fields.get(record)?.includes(row.field)) &&
+              !competingCitationDisagrees(row, disputes.competing)) continue;
+          const names = blocked.get(row.originId) ?? new Set<string>();
+          names.add(row.field);
+          blocked.set(row.originId, names);
+        }
+      }
+      if (!endpointObservations.some(rows => rows.every(row => !blocked.get(row.originId)?.has(row.field)))) continue;
+    }
+    if (a) linked.add(a);
+    if (b) linked.add(b);
+  }
+  return linked;
+}
+
+export async function loadGroupedPairs(
   records: readonly EvtxRecord[],
   status: EventLogAnalysisSessionStatus,
   first: EventLogAnalysisTimelinePage,
   cancelled: () => boolean,
-): Promise<ReadonlySet<EvtxRecord> | undefined> {
+  onValidatedPage?: (page: EventLogAnalysisTimelinePage) => void,
+): Promise<readonly GroupedPair[] | undefined> {
   // Unplaced origins are returned only on the first page. They are outside the placed counts.
   if (!status.finalized || !status.totalEdges ||
       first.unplacedPreview.length > status.totalUnplaced ||
@@ -113,7 +161,7 @@ export async function groupedLinkedRecords(
   const pairs = await loadPairs(status, first, cancelled);
   if (cancelled() || !pairs) return undefined;
   // A live merge can renumber the same records even after publication.
-  const linked = new Set<EvtxRecord>();
+  const linked: GroupedPair[] = [];
   if (!pairs.length) return linked;
 
   const ambiguous = new Set<string>();
@@ -184,12 +232,14 @@ export async function groupedLinkedRecords(
       if (origin.kind === "event") placedEvents++;
       observe(origin, timestampMs);
     }
+    const placedLogs = page.offset + page.items.length - placedEvents;
+    if (placedEvents > status.eventItems || placedLogs > status.logItems) return undefined;
+    if (page !== first) onValidatedPage?.(page);
     const offset = page.nextOffset;
     if (offset === null) break;
     page = await queryEventLogAnalysisTimeline(status.sessionId, offset, EVENT_LOG_ANALYSIS_PAGE_SIZE);
     if (cancelled() || !validPage(page, status, offset)) return undefined;
   }
-  if (placedEvents !== status.eventItems) return undefined;
 
   // A malformed origin can contradict a different projection of the same row on any page.
   for (const key of mismatchedKeys) {
@@ -206,12 +256,11 @@ export async function groupedLinkedRecords(
     if (record == null) return record;
     return !conflicts.has(record) && gridCounts.get(record.id) === 1 ? record : undefined;
   }
-  for (const [left, right] of pairs) {
-    const a = resolve(left);
-    const b = resolve(right);
+  for (const pair of pairs) {
+    const a = resolve(pair.left);
+    const b = resolve(pair.right);
     if (a === undefined || b === undefined) continue;
-    if (a !== null) linked.add(a);
-    if (b !== null) linked.add(b);
+    linked.push({ ...pair, a, b });
   }
   return linked;
 }

@@ -188,10 +188,45 @@ export function citedLinkClaims(rows: Iterable<CorrelationEvidenceRow>) {
 
 export type PositionClaim = LinkClaim & { stableId: string };
 
+/** Only citedLinkClaims uses null for two distinct, valid citations. A missing position field proves nothing. */
+export function rememberCompetingCitations(
+  known: Map<string, PositionClaim>, position: PositionClaim, cited: LinkClaim | undefined,
+) {
+  if (!cited) return false;
+  const claim = known.get(position.stableId) ?? { stableId: position.stableId } as PositionClaim;
+  let changed = false;
+  for (const field of LINK_IDENTITY_FIELDS) {
+    const value = position[field];
+    if (cited[field] !== null || value == null || claim[field] != null) continue;
+    claim[field] = value;
+    changed = true;
+  }
+  if (cited.processId === null && position.processId != null && claim.processId == null) {
+    claim.processId = position.processId;
+    changed = true;
+  }
+  if (changed) known.set(position.stableId, claim);
+  return changed;
+}
+
+export function competingCitationDisagrees(row: CorrelationEvidenceRow, known: ReadonlyMap<string, PositionClaim>) {
+  const claim = known.get(row.originId);
+  if (!claim) return false;
+  const cited = citedLinkClaims([row]).get(row.originId);
+  if (!cited) return false;
+  if (cited.processId != null && claim.processId != null && cited.processId !== claim.processId) return true;
+  return LINK_IDENTITY_FIELDS.some(field => {
+    const expected = cited[field];
+    const observed = claim[field];
+    return expected != null && observed != null && identityValue(field, expected) !== identityValue(field, observed);
+  });
+}
+
 /** Only verified occurrences contribute evidence. Retain one value per position and field. */
 export function rememberPositionClaim(
   seen: Map<number, PositionClaim>, firstOrdinalById: Map<string, number>, origin: EventOrigin,
-  conflicts: Map<number, readonly string[]>, disputed: Set<string>, cited?: ReturnType<typeof citedLinkClaims>,
+  conflicts: Map<number, readonly string[]>, disputed: Set<string>, ambiguousPositionIds: Set<string>,
+  cited?: ReturnType<typeof citedLinkClaims>,
 ) {
   const ordinal = origin.inputOrdinal;
   if (ordinal === undefined) return;
@@ -203,7 +238,8 @@ export function rememberPositionClaim(
   }
   const first = firstOrdinalById.get(origin.stableId);
   if (first === undefined) firstOrdinalById.set(origin.stableId, ordinal);
-  else if (first !== ordinal) disputed.add(origin.stableId);
+  // Distinct submitted occurrences can share a stable ID. Only their direct lookup is ambiguous.
+  else if (first !== ordinal) ambiguousPositionIds.add(origin.stableId);
   if (claim.processId != null && origin.processId != null && claim.processId !== origin.processId) {
     disputed.add(origin.stableId);
   }

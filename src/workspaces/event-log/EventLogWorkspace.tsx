@@ -39,13 +39,15 @@ import { EvtxViewBar } from "./EvtxViewBar";
 import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
-import { groupedLinkedRecords } from "./evtx-group-links";
+import { groupedLinkedRecords, loadGroupedPairs, type GroupedPair } from "./evtx-group-links";
 import { conflictingOriginIds, recordOrdinal, sessionKeyOf, type OrdinalOwner, type TimedLogPositions } from "./evtx-correlation-load";
 import type { LoadedCorrelationWindow } from "./evtx-correlation-window";
 import { submittedEventTime } from "./evtx-time";
 import { findRecordById, isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
-import { buildOriginIndex } from "./evtx-origin-record";
+import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
+import { rememberSubmittedConflicts } from "./evtx-detail-context-model";
+import type { TimelineItem } from "./unified-timeline";
 import { withholdDisputedOrigins } from "./evtx-origin-scope";
 import { unplacedCardLine } from "./evtx-unplaced";
 import { EvtxCorrelationProvider, matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
@@ -609,6 +611,7 @@ export function EventLogWorkspace() {
     originIds: ReadonlySet<string>;
     processIds: ReadonlyMap<number, number>;
   }>();
+  const { rememberLinkConflicts } = linkData;
   const observeTimelinePage = useCallback((page: EventLogAnalysisTimelinePage | LoadedCorrelationWindow) => {
     if (!currentAnalysis) return;
     const { snapshot, status } = currentAnalysis;
@@ -627,6 +630,27 @@ export function EventLogWorkspace() {
       windowOnly ? new Map(firstPageClaims?.owners) : firstPageClaims?.owners, snapshot.records,
       windowOnly ? new Map(firstPageClaims?.timedLogPositions) : firstPageClaims?.timedLogPositions,
     );
+    if (!windowOnly && status.totalEdges > 0 && rememberLinkConflicts) {
+      const ids = new Set<string>();
+      const fields = new Map<number, readonly string[]>();
+      const verified = new Set<TimelineItem>();
+      for (const item of page.items) {
+        const { origin } = item;
+        if (origin.kind !== "event") continue;
+        if (origin.identityConflicts?.length) {
+          ids.add(origin.stableId);
+          continue;
+        }
+        const ordinal = origin.inputOrdinal;
+        if (ordinal === undefined || claims.has(ordinal) || firstPageClaims?.firstPageDisputes.has(ordinal)) continue;
+        const record = snapshot.records[ordinal];
+        if (!record || submittedEventTime(record) !== item.timestampMs ||
+          soleRecordForOrigin(origin, buildOriginIndex([record], snapshot.records)) !== record) continue;
+        rememberSubmittedConflicts(fields, ordinal, record, origin);
+        verified.add(item);
+      }
+      rememberLinkConflicts(ids, fields, verified);
+    }
     const processIds = windowOnly ? new Map<number, number>() : observedProcessIds;
     if (!claims.size && !claimants.size && !processIds.size) return;
     setPageDisputes((prior) => {
@@ -637,7 +661,7 @@ export function EventLogWorkspace() {
       return { status, ordinals, originIds,
         processIds: processIds.size ? new Map([...prior.processIds, ...processIds]) : prior.processIds };
     });
-  }, [currentAnalysis, firstPageClaims]);
+  }, [currentAnalysis, firstPageClaims, rememberLinkConflicts]);
   const detailLinkDemand = useMemo(() => linkAnalysis && ({
     request: requestDetailLinks, observeWindow: observeTimelinePage, key: sessionKeyOf(linkAnalysis.status),
     submitted: linkAnalysis.snapshot.records, preview: linkAnalysis.page.items,
@@ -714,22 +738,26 @@ export function EventLogWorkspace() {
   }, [linksAreCurrent, linkData, origins, showTableLinks, records]);
   const [links, setLinks] = useState<{
     status: EventLogAnalysisSessionStatus;
-    members: ReadonlySet<EvtxRecord>;
+    pairs: readonly GroupedPair[];
   }>();
   useEffect(() => {
-    if (!groupedAnalysis || links?.status === groupedAnalysis.status) return;
+    if (!groupedAnalysis || groupedAnalysis !== currentAnalysis || links?.status === groupedAnalysis.status) return;
     const { snapshot, status, page } = groupedAnalysis;
     let cancelled = false;
-    void groupedLinkedRecords(snapshot.records, status, page, () => cancelled)
-      .then((members) => {
-        if (!cancelled && members) setLinks({ status, members });
+    void loadGroupedPairs(snapshot.records, status, page, () => cancelled, observeTimelinePage)
+      .then((pairs) => {
+        if (!cancelled && pairs) setLinks({ status, pairs });
       })
       .catch(() => {
         // A failed continuation leaves the link index unknown. Never publish a prefix.
       });
     return () => { cancelled = true; };
-  }, [groupedAnalysis, links?.status]);
-  const linkedRecords = links?.status === groupedAnalysis?.status ? links?.members : undefined;
+  }, [groupedAnalysis, currentAnalysis, links?.status, observeTimelinePage]);
+  const linkedRecords = useMemo(() => {
+    if (!groupedAnalysis || links?.status !== groupedAnalysis.status) return undefined;
+    return groupedLinkedRecords(links.pairs, groupedAnalysis.snapshot.records, disputedOrdinals,
+      currentPageDisputes?.originIds, linkData.currentLinkDisputes);
+  }, [groupedAnalysis, links, disputedOrdinals, currentPageDisputes?.originIds, linkData.currentLinkDisputes]);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
   const setRailWidth = useEvtxLayoutStore((s) => s.setRailWidth);

@@ -1343,6 +1343,19 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(result.current.scan.progress).toMatchObject({ checkedIds: 1, retainedItems: 1 });
       expect(result.current.itemsById.has("item-1")).toBe(false);
     } else expect(result.current.itemsById.get("item-1")).toEqual(firstPeer);
+    if (mode === "pending without submitted activity") {
+      // The validated page can disprove a citation before the peer's occurrence group finishes.
+      const disputed = activityId === "y";
+      expect(result.current.linkIdentity?.unresolvedFields?.get("item-1")?.has("activityId") ?? false).toBe(disputed);
+      const surviving = disputed ? [other] : [exact, other];
+      for (const view of [result.current, result.current.counts]) {
+        expect.soft(view?.model?.linkedPairs).toMatchObject(surviving.map(edge => ({
+          left: edge.fromId, right: edge.toId, strength: "exact",
+        })));
+        expect.soft(view?.model?.chains.map(row => row.memberCount)).toEqual([disputed ? 2 : 3]);
+        expect.soft(view?.linkPartners.get("item-1")).toBe(surviving.length);
+      }
+    }
     if (mode !== "delayed Details") {
       const conflicts = new Set<string>();
       let firstTargets = targets;
@@ -1515,6 +1528,143 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(result.current.itemsById.get("item-1")).toEqual(peer);
     expect.soft(detailLinks(targets, result.current).get(peer)).toBe(disagrees ? undefined : "exact");
     expect(activeDockChain(binding, result.current)?.strength).toBe(disagrees ? undefined : "exact");
+  });
+
+  it.each(["activity change", "identity flag"])("withdraws a contradicted Exact peer from shared chains while retaining an independent observation (%s)", async source => {
+    const { activeDockChain } = await import("./evtx-correlation-dock-model");
+    const { bindDetailContext, bindWindowSelection, detailLinkTargets, detailLinks, DETAIL_CONTEXT_HALF_WIDTH_MS } =
+      await import("./evtx-detail-context-model");
+    const { loadCorrelationWindow } = await import("./evtx-correlation-window");
+    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1], [0, 2]] });
+    const exact = requireFixture(session.edges[0]);
+    exact.key.value = "x";
+    for (const row of exact.evidence) row.value = "x";
+    const other = requireFixture(session.edges[1]);
+    requireFixture(other.evidence[0]).field = "relatedActivityId";
+    const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = inputOrdinal;
+      origin.activityId = inputOrdinal < 2 ? "x" : other.key.value;
+      if (inputOrdinal === 0) origin.relatedActivityId = other.key.value;
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs,
+        activityId: origin.activityId };
+    });
+    const selected = requireFixture(records[0]);
+    const peer = requireFixture(session.items[1]);
+    const independent = requireFixture(session.items[2]);
+    if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
+    const props = session.props({ needItems: true, inputRecords: records });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const status = session.status();
+    const window = await loadCorrelationWindow({
+      status, centerMs: selected.timestampEpoch, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS, isCancelled: () => false,
+      deps: { queryWindow: async (_, startMs, endMs) => ({
+        ...status, startMs, endMs, offset: 0, nextOffset: null, items: session.items, windowItems: 3,
+        windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 300,
+      }) },
+    });
+    const binding = bindWindowSelection(window, window.sessionKey, records, records, selected, () => true);
+    const context = bindDetailContext(window, window.sessionKey, records, records, selected, () => true);
+    const clean = detailLinkTargets(context, window, records, records);
+    expect(detailLinks(clean, result.current).get(peer)).toBe("exact");
+    expect(activeDockChain(binding, result.current)?.memberIds).toContain("item-1");
+
+    expect(result.current.linkPartners.get("item-0")).toBe(2);
+    const flagged = source === "identity flag";
+    const changed: TimelineItem = { ...peer, origin: flagged
+      ? { ...peer.origin, identityConflicts: ["activityId"] }
+      : { ...peer.origin, activityId: "y" } };
+    const later = { ...window, items: window.items.map(item => item === peer ? changed : item) };
+    const details = bindDetailContext(later, later.sessionKey, records, records, selected, () => true);
+    const conflicts = new Set<string>();
+    const targets = requireFixture(detailLinkTargets(details, later, records, records, undefined, undefined,
+      conflicts, session.items, result.current.counts?.pagedClaims));
+    expect(targets.verifiedRows.has(changed)).toBe(!flagged);
+    expect(detailLinks(targets, result.current, conflicts).has(changed)).toBe(false);
+    if (flagged) {
+      expect(conflicts).toEqual(new Set(["item-1"]));
+      // A flagged Timeline occurrence contributes its ID alone, never a positive field claim.
+      act(() => result.current.rememberLinkConflicts?.(conflicts));
+      expect(result.current.linkIdentity?.conflictingFields?.size ?? 0).toBe(0);
+    } else {
+      act(() => result.current.rememberLinkConflicts?.(conflicts, targets.conflictingFields, targets.verifiedRows));
+    }
+
+    // Revisit the clean window to check the retained disagreement, independent of the later reply.
+    const data = result.current;
+    const links = detailLinks(clean, data);
+    expect(links.has(peer)).toBe(false);
+    expect(links.get(independent)).toBe("exact");
+    expect(activeDockChain(binding, data)?.memberIds ?? []).not.toContain("item-1");
+    expect(data.inputRecords).toBe(records);
+    expect(data.itemsById.get("item-1")).toEqual(peer);
+    for (const view of [data, data.counts]) {
+      expect.soft(view?.model?.linkedPairs).toMatchObject([
+        { left: "item-0", right: "item-2", strength: "exact" },
+      ]);
+      const surviving = ["item-0", "item-2"];
+      expect.soft(view?.model?.chains.filter(row => row.strength === "exact")).toMatchObject([{
+        memberIds: view === data ? surviving : [],
+        unresolvedMemberIds: view === data ? [] : surviving,
+        memberCount: 2, keys: [other.key],
+      }]);
+      expect.soft(view?.linkPartners).toEqual(new Map([["item-0", 1], ["item-2", 1]]));
+    }
+  });
+
+  it.each([
+    ["x", false], ["y", false], ["x", true], ["y", true],
+  ] as const)("checks two supported ActivityId citations against resolved x events (second value %s, needItems %s)", async (second, needItems) => {
+    const { detailLinks } = await import("./evtx-detail-context-model");
+    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1], [0, 1], [0, 2]] });
+    for (const [index, edge] of session.edges.slice(0, 2).entries()) {
+      edge.key.value = index === 0 ? "x" : second;
+      for (const row of edge.evidence) row.value = edge.key.value;
+    }
+    const other = requireFixture(session.edges[2]);
+    requireFixture(other.evidence[0]).field = "relatedActivityId";
+    const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+      if (origin.kind !== "event") throw new Error("Expected an event fixture");
+      origin.inputOrdinal = inputOrdinal;
+      origin.activityId = inputOrdinal < 2 ? "x" : other.key.value;
+      if (inputOrdinal === 0) origin.relatedActivityId = other.key.value;
+      return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs,
+        activityId: origin.activityId };
+    });
+    const props = session.props({ needItems, inputRecords: records });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    if (!needItems) {
+      await waitFor(() => expect(result.current.stage).toBe("edgesOnly"));
+      expect(session.originCalls).toHaveLength(0);
+      expect(session.edgeCalls).toHaveLength(0);
+      expect(result.current.hasItems).toBe(false);
+      const counts = requireFixture(result.current.counts);
+      const expected = second === "x" ? ["item-1", "item-2"] : ["item-2"];
+      expect.soft(counts.model.linkedPairs.map(pair => pair.right)).toEqual(expected);
+      expect.soft(counts.linkPartners.get("item-0")).toBe(expected.length);
+      if (second === "y") expect.soft(counts.model.chains).toMatchObject([{ keys: [other.key], memberCount: 2 }]);
+      return;
+    }
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const data = result.current;
+    const selected = requireFixture(data.itemsById.get("item-0"));
+    const peer = requireFixture(data.itemsById.get("item-1"));
+    const independent = requireFixture(data.itemsById.get("item-2"));
+    const links = detailLinks({
+      selected, selectedId: "item-0", submitted: records, observedProcessIds: undefined,
+      sessionKey: `${session.id}:${session.revision}`, verifiedRows: new Set([selected, peer, independent]),
+      peers: new Map([["item-1", peer], ["item-2", independent]]),
+    }, data);
+    expect(links.has(peer)).toBe(second === "x");
+    expect(links.get(independent)).toBe("exact");
+    for (const view of [data, data.counts]) {
+      expect.soft(view?.model?.linkedPairs.map(pair => pair.right)).toEqual(
+        second === "x" ? ["item-1", "item-2"] : ["item-2"],
+      );
+      expect.soft(view?.linkPartners.get("item-0")).toBe(links.size);
+      if (second === "y") expect.soft(view?.model?.chains).toMatchObject([{ keys: [other.key], memberCount: 2 }]);
+    }
   });
 
   it("keeps a preview and lookup activity contradiction after a clean retry of the same revision", async () => {
