@@ -190,12 +190,14 @@ function ChainAction({ children, chainName, onClick, style }: {
   );
 }
 
-export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canReviewUnplaced }: {
+export function EvtxRailChains({ chains, announceSharedUpdates, selectedRecord, disputedOrdinals, canReviewUnplaced }: {
   chains: RailChains | null;
+  announceSharedUpdates: boolean;
   canReviewUnplaced: boolean;
   selectedRecord: EvtxRecord | null;
   disputedOrdinals?: ReadonlySet<number>;
 }) {
+  const statusRole = announceSharedUpdates ? "status" : undefined;
   const { strengths, levels, selection, markOutline } = useEvtxVisualTokens();
   const text = useRailTextColors();
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
@@ -241,7 +243,9 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
   if (data?.error != null) {
     return (
       <>
-        <div role="alert" style={{ color: text.primary }}>Correlation could not be built: {data.error}</div>
+        <div role={announceSharedUpdates ? "alert" : undefined} style={{ color: text.primary }}>
+          Correlation could not be built: {data.error}
+        </div>
         {retry}
       </>
     );
@@ -250,7 +254,7 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
   if (chains?.lookup) return null;
   if (!chains || !displayed?.model) {
     return (
-      <div role="status" style={{ color: text.secondary }}>
+      <div role={statusRole} style={{ color: text.secondary }}>
         {!data || data.stage === "unavailable"
           ? "No event analysis is available. Load events to see correlation."
           : data.updating ? "Updating correlation..." : "Reading correlation edges..."}
@@ -290,7 +294,7 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
         <span style={{ color: text.secondary, fontSize: caption }}>Recorded time order does not imply cause.</span>
       )}
       {model.chains.length === 0 && (
-        <div role="status">
+        <div role={statusRole}>
           {count === 0
             ? "No linked events. Correlation requires a shared identifier; time proximity alone is not a link."
             : "No chains were found among the edges that were loaded."}
@@ -298,7 +302,7 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
       )}
       {!chains.data.updating && chains.data.nextScan?.state !== "running" && model.chains.length > 0 &&
         model.counts.exact === 0 && model.counts.candidate === 0 && (
-          <div role="status">
+          <div role={statusRole}>
             {count === 0 ? "No exact or candidate links." : "No exact or candidate links in the loaded results."}
           </div>
         )}
